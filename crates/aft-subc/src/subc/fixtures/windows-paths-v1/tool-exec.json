@@ -1,0 +1,458 @@
+{
+  "local_desktop": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-exec",
+            "command": "wc -l report.txt",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Runs a command"
+              },
+              {
+                "label": "Paths",
+                "value": "C:\\Users\\zoe\\garden"
+              },
+              {
+                "label": "Command",
+                "value": "wc -l report.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              },
+              {
+                "label": "Covers",
+                "value": "wc *"
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "exec",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "C:\\Users\\zoe\\garden"
+            ],
+            "pattern": "wc *",
+            "prompt": "ALF wants to run: wc -l report.txt",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "exec"
+          },
+          "ok": true
+        }
+      },
+      "route": "local_desktop"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-exec",
+        "command": "wc -l report.txt",
+        "kind": "tool_permission",
+        "operation": "exec",
+        "paths": [
+          "C:\\Users\\zoe\\garden"
+        ],
+        "pattern": "wc *",
+        "reason": "Bring the garden report up to date.",
+        "tool": "exec"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-exec",
+          "command": "wc -l report.txt",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Runs a command"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\garden"
+            },
+            {
+              "label": "Command",
+              "value": "wc -l report.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "wc *"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "exec",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\garden"
+          ],
+          "pattern": "wc *",
+          "prompt": "ALF wants to run: wc -l report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "exec"
+        }
+      },
+      "route": "local_desktop"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-exec",
+          "command": "wc -l report.txt",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "exec",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "C:\\Users\\zoe\\garden"
+          ],
+          "pattern": "wc *",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "exec"
+        }
+      },
+      "route": "requester"
+    }
+  },
+  "phone": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-exec",
+            "command": "wc -l report.txt",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Runs a command"
+              },
+              {
+                "label": "Paths",
+                "value": "C:\\Users\\zoe\\garden"
+              },
+              {
+                "label": "Command",
+                "value": "wc -l report.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              },
+              {
+                "label": "Covers",
+                "value": "wc *"
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "exec",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "C:\\Users\\zoe\\garden"
+            ],
+            "pattern": "wc *",
+            "prompt": "ALF wants to run: wc -l report.txt",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "exec"
+          },
+          "ok": true
+        }
+      },
+      "route": "phone"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-exec",
+        "command": "wc -l report.txt",
+        "kind": "tool_permission",
+        "operation": "exec",
+        "paths": [
+          "C:\\Users\\zoe\\garden"
+        ],
+        "pattern": "wc *",
+        "reason": "Bring the garden report up to date.",
+        "tool": "exec"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-exec",
+          "command": "wc -l report.txt",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Runs a command"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\garden"
+            },
+            {
+              "label": "Command",
+              "value": "wc -l report.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "wc *"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "exec",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\garden"
+          ],
+          "pattern": "wc *",
+          "prompt": "ALF wants to run: wc -l report.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "exec"
+        }
+      },
+      "route": "phone"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-exec",
+          "command": "wc -l report.txt",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "exec",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "C:\\Users\\zoe\\garden"
+          ],
+          "pattern": "wc *",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "exec"
+        }
+      },
+      "route": "requester"
+    }
+  }
+}

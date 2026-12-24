@@ -18,6 +18,82 @@ pub fn display_path_text(path: &Path) -> Cow<'_, str> {
     text
 }
 
+/// The spelling of `path` in every path field of a permission question, or
+/// `None` when the question must not be asked because the path has no such
+/// spelling. Unix paths are sent as they are.
+pub fn consent_path_text(path: &Path) -> Option<Cow<'_, str>> {
+    let text = path.to_str()?;
+    #[cfg(windows)]
+    return windows_consent_path_text(text).map(Cow::Owned);
+    #[cfg(not(windows))]
+    (text.starts_with('/') && !text.contains('\0')).then_some(Cow::Borrowed(text))
+}
+
+/// The Windows half of [`consent_path_text`], usable on every system:
+/// `C:\folder\file` with a capital drive letter, or `\\server\share\folder`,
+/// without a verbatim prefix, `.`, `..` or a trailing backslash (a whole drive
+/// is `C:\`). The letter case of names stays as given.
+///
+/// Refuses relative paths, devices, alternate data streams, and names that
+/// Windows would open under another name than the one shown.
+pub fn windows_consent_path_text(path: &str) -> Option<String> {
+    // Paths are compared as text on Windows, where a name that isn't valid
+    // Unicode has already become one with replacement characters.
+    if path.contains(['\0', char::REPLACEMENT_CHARACTER]) {
+        return None;
+    }
+    let text = path.replace('/', "\\");
+    let verbatim = [r"\\?\", r"\\??\", r"\??\"]
+        .iter()
+        .any(|prefix| text.starts_with(prefix));
+    let plain = if verbatim {
+        non_verbatim_path_text(&text)?
+    } else {
+        text
+    };
+    let (root, rest) = if let Some(tail) = plain.strip_prefix(r"\\") {
+        let mut parts = tail.splitn(3, '\\');
+        let mut name = || {
+            parts
+                .next()
+                .filter(|name| !matches!(*name, "" | "." | ".." | "?") && !name.contains(':'))
+        };
+        let (server, share) = (name()?, name()?);
+        (
+            format!(r"\\{server}\{share}"),
+            parts.next().unwrap_or_default(),
+        )
+    } else {
+        let bytes = plain.as_bytes();
+        if !(bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\')
+        {
+            return None;
+        }
+        (plain[..2].to_ascii_uppercase(), &plain[3..])
+    };
+    let mut names = Vec::new();
+    for name in rest.split('\\') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop();
+            }
+            // Windows drops dots and spaces at the end of a name, and a colon
+            // names a data stream of the file before it.
+            name if name.ends_with(['.', ' ']) || name.contains(':') => return None,
+            name => names.push(name),
+        }
+    }
+    let names = names.join("\\");
+    Some(match (names.is_empty(), root.starts_with('\\')) {
+        (true, true) => root,
+        _ => format!(r"{root}\{names}"),
+    })
+}
+
 /// Normalize a Windows path for comparisons and Win32 APIs.
 ///
 /// Valid DOS and UNC extended-length paths lose their verbatim prefix. Other
@@ -154,6 +230,87 @@ mod tests {
             normalize_windows_path(Path::new(r"\\??\d:\repo")),
             PathBuf::from(r"D:\repo")
         );
+    }
+
+    #[test]
+    fn permission_questions_get_one_spelling_per_windows_path() {
+        use super::windows_consent_path_text as wire;
+
+        for (path, expected) in [
+            (r"C:\Users\zoe\report.txt", r"C:\Users\zoe\report.txt"),
+            (r"c:\Users\ZOE\Report.TXT", r"C:\Users\ZOE\Report.TXT"),
+            ("c:/Users/zoe/", r"C:\Users\zoe"),
+            (r"C:\work\.\a\..\\b\", r"C:\work\b"),
+            (r"C:\..\b", r"C:\b"),
+            (r"C:\", r"C:\"),
+            (r"\\?\c:\", r"C:\"),
+            (r"\\?\C:\work\.git", r"C:\work\.git"),
+            (r"C:\work\...a b", r"C:\work\...a b"),
+            (r"\\?\UNC\server\share\a.txt", r"\\server\share\a.txt"),
+            (
+                r"\\server\share\folder\a.txt",
+                r"\\server\share\folder\a.txt",
+            ),
+            (r"\\server\share\", r"\\server\share"),
+            (r"//server/share/..", r"\\server\share"),
+            (
+                r"\\wsl.localhost\Ubuntu\home\zoe",
+                r"\\wsl.localhost\Ubuntu\home\zoe",
+            ),
+            (r"\\wsl$\Ubuntu\home", r"\\wsl$\Ubuntu\home"),
+        ] {
+            assert_eq!(wire(path).as_deref(), Some(expected), "{path}");
+            assert_eq!(wire(expected).as_deref(), Some(expected), "{path}");
+        }
+        for path in [
+            "",
+            "file.txt",
+            r"folder\file.txt",
+            r"..\file.txt",
+            r"\folder\file.txt",
+            "/folder/file.txt",
+            "C:",
+            "C:a",
+            r"\\?\C:",
+            r"\\?\C:a",
+            r"\\server",
+            r"\\server\",
+            r"\\.\C:\file.txt",
+            r"\\.\pipe\name",
+            "//./nul",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\a",
+            r"\\?\Volume{1234}\a",
+            r"\\?\C:\work\..\other",
+            r"\\?\C:\work\name.",
+            r"\\?\UNC\server",
+            r"\\?\UNC\?\C:\a",
+            r"C:\work\a.txt:stream",
+            r"C:\work\a.txt::$DATA",
+            r"C:\a:b\..\c",
+            r"\\server\share:x\a",
+            r"\\server\share\a:x",
+            r"C:\work\.ssh.\id",
+            r"C:\work\.ssh \id",
+            "C:\\work\\a\0.txt",
+            "C:\\work\\a\u{fffd}.txt",
+        ] {
+            assert_eq!(wire(path), None, "{path:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_permission_questions_keep_the_path_unchanged() {
+        use std::os::unix::ffi::OsStrExt;
+        for path in ["/", "/a/../b//c/", "/a\\b:c. ", "/a\u{fffd}"] {
+            let text = super::consent_path_text(Path::new(path));
+            assert_eq!(text.as_deref(), Some(path));
+        }
+        for path in ["", "a/b", r"C:\a", r"\\server\share\a", "/a\0b"] {
+            assert_eq!(super::consent_path_text(Path::new(path)), None, "{path:?}");
+        }
+        let bytes = std::ffi::OsStr::from_bytes(b"/a\xff");
+        assert_eq!(super::consent_path_text(Path::new(bytes)), None);
     }
 
     #[test]
