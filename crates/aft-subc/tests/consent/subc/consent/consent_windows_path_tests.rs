@@ -18,7 +18,8 @@ fn other_case(path: &Path) -> PathBuf {
     PathBuf::from(swapped)
 }
 
-/// The 8.3 name of `path`, or `None` where the volume makes none.
+/// The short spelling that Windows keeps for `path` (such as `PROGRA~1`), or
+/// `None` where the volume makes none.
 fn short_name(path: &Path) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt as _;
     let shown = std::process::Command::new("cmd")
