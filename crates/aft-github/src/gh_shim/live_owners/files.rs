@@ -21,7 +21,10 @@ pub(super) struct Disk {
 const LOCK_FILE_NAME: &str = "gh-live-owners.lock";
 /// Another process holds the lock for a few milliseconds. If one hangs there,
 /// writing without the lock is better than not writing.
-const LONGEST_LOCK_WAIT: Duration = Duration::from_millis(500);
+const LONGEST_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// How long to wait for a file that Windows refuses for the moment.
+#[cfg(windows)]
+const LONGEST_FILE_WAIT: Duration = Duration::from_millis(500);
 
 impl Disk {
     pub(super) fn load(root: &Path) -> Self {
@@ -50,10 +53,46 @@ fn lock(root: &Path) -> Option<fs::File> {
     Some(file)
 }
 
+/// Do one file operation. On Windows, a virus scanner or a shell that reads the
+/// file makes it fail for some milliseconds. Giving up at once would let this
+/// process miss what another one wrote.
+fn when_free<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_LOCK_VIOLATION,
+            ERROR_SHARING_VIOLATION,
+        };
+        let deadline = Instant::now() + LONGEST_FILE_WAIT;
+        loop {
+            let result = run();
+            let held = matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::raw_os_error)
+                    .map(|code| code as u32),
+                Some(
+                    ERROR_ACCESS_DENIED
+                        | ERROR_DELETE_PENDING
+                        | ERROR_LOCK_VIOLATION
+                        | ERROR_SHARING_VIOLATION
+                )
+            );
+            if !held || Instant::now() >= deadline {
+                return result;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[cfg(not(windows))]
+    run()
+}
+
 /// The bytes of a file, or `None` without one. One that can't be read has none
 /// that anyone could have written.
 fn content(path: &Path) -> Option<Vec<u8>> {
-    match fs::read(path) {
+    match when_free(|| fs::read(path)) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => Some(Vec::new()),
@@ -180,7 +219,7 @@ impl LiveOwners {
 
     fn store(path: &Path, bytes: Option<&[u8]>) -> bool {
         let result = match bytes {
-            None => match fs::remove_file(path) {
+            None => match when_free(|| fs::remove_file(path)) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                 _ => Ok(()),
             },
@@ -209,7 +248,8 @@ impl LiveOwners {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let result = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
+        let result =
+            write_new(&temporary, bytes).and_then(|()| when_free(|| fs::rename(&temporary, path)));
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
         }
