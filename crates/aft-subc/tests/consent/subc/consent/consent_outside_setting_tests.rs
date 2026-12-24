@@ -243,6 +243,8 @@ async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
     let f = unstored_head();
     set_hold_budget_for_test(Some(Duration::from_millis(300)));
     set_outside(&f, OutsideProject::Ask);
+    // `inspect` refuses a session whose harness it doesn't know.
+    f.ctx.set_harness(aft_engine::harness::Harness::Runner);
     let root = f.worker.project_root.clone();
     let linked = aft_base::policy_path::policy_path(f.dir.path()).join("linked");
     let git = |args: &[&str]| {
@@ -272,24 +274,27 @@ async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
     ]);
     let mut head = identity(&root, Some(stamp("head", "head", None)));
     Arc::get_mut(&mut head.0).unwrap().session = "linked-head".into();
-    for (corr, path, cards) in [
-        (1, linked.join("lib.rs"), 0),
-        (2, f.dir.path().join("elsewhere.txt"), 1),
-    ] {
-        let _replies = f
-            .send_tool(
-                &head,
-                "inspect",
-                json!({"scope": path, "sections": ["todos"]}),
-                corr,
-                |req, _| panic!("inspect is not dispatched here: {}", req.command),
-            )
-            .await;
-        // The call leaves the registry once its setup has answered, asked, or
-        // handed it to its own thread.
-        wait_for(|| !active_tool_call_is_registered(&f.active, route_key(41, 1), corr)).await;
-        assert_eq!(f.fake.calls("consent.request").len(), cards, "{path:?}");
-    }
+    let inspect = |path: PathBuf, corr| {
+        f.send_tool(
+            &head,
+            "inspect",
+            json!({"scope": path, "sections": ["todos"]}),
+            corr,
+            |req, _| panic!("inspect is not dispatched here: {}", req.command),
+        )
+    };
+    let mut replies = inspect(linked.join("lib.rs"), 1).await;
+    // The call leaves the registry once it was answered here or handed to its
+    // own thread. Only the second is a read without a question.
+    wait_for(|| !active_tool_call_is_registered(&f.active, route_key(41, 1), 1)).await;
+    let answered = replies
+        .try_recv()
+        .map(|reply| String::from_utf8_lossy(&reply.body).into_owned());
+    assert!(answered.is_err(), "{answered:?}");
+
+    let asked = receive_tool_reply(inspect(f.dir.path().join("elsewhere.txt"), 2).await).await;
+    assert_eq!(code(&asked), "access_pending", "{asked}");
+    assert_eq!(cards(&f).len(), 1);
 }
 
 /// Searches find the files of an approved folder as they do in the project,
