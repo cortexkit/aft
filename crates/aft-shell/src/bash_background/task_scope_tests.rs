@@ -2236,8 +2236,9 @@ fn pty_task_runs_in_its_task_scope() {
 /// Kernels before 5.14 have no `cgroup.kill`. A scoped kill then ends the
 /// scope's processes with SIGKILL through their pidfds, so a command that
 /// ignores SIGTERM is still stopped and the kill is confirmed. SIGTERM ends the
-/// command's wrapper first, and older kernels answer `pidfd_open` for that
-/// reaped group leader with EINVAL; both answers must lead to the same result.
+/// command's wrapper first. `pidfd_open` then answers ESRCH for that reaped
+/// group leader, or EINVAL on older kernels, and the kill must succeed with
+/// either.
 #[test]
 fn task_scope_kill_without_cgroup_kill_sigkills_each_process() {
     for gone_errno in [None, Some(libc::EINVAL)] {

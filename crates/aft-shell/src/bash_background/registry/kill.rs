@@ -1192,7 +1192,6 @@ impl BgTaskRegistry {
             KillSignalPlan::Pty {
                 pid,
                 master,
-                #[cfg_attr(windows, allow(unused_mut))]
                 mut evidence,
             } => {
                 #[cfg(windows)]

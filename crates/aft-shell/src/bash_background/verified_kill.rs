@@ -841,7 +841,7 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
         pid: u32,
-        #[cfg_attr(windows, allow(unused_variables))] evidence: &mut Option<GroupEvidence>,
+        evidence: &mut Option<GroupEvidence>,
     ) -> Option<String> {
         let metadata = task.lock_state().ok()?.metadata.clone();
         // The kill commits when its first signal is sent: from then on an exit

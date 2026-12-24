@@ -399,10 +399,10 @@ mod linux {
         // A missing folder alone does not show that the scope has ended: it is
         // also missing where the hierarchy is mounted elsewhere. The scope is
         // absent only when no process is still placed in it either.
-        let ended = || format!("task scope {unit} could not be killed");
-        if !cgroup.try_exists().map_err(|_| ended())?
+        let unconfirmed = || format!("task scope {unit} could not be killed");
+        if !cgroup.try_exists().map_err(|_| unconfirmed())?
             && super::scope_kill::processes_naming(&cgroup)
-                .map_err(|_| ended())?
+                .map_err(|_| unconfirmed())?
                 .is_empty()
         {
             return Ok(LocalScopeLookup::Absent);
