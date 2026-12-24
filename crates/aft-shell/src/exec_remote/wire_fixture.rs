@@ -1804,6 +1804,9 @@ pub enum OutageReplay {
     Silent,
     Finished,
     NotFound,
+    /// Answer the first attach with an Error frame and no record; later ones
+    /// return the finished job.
+    NotFoundOnce,
     Unknown,
     Close,
     RejectedFrame,
@@ -2060,9 +2063,9 @@ async fn outage_daemon_with(
                                 }
                                 "exec.attach" => {
                                     assert_eq!(body["params"]["job_id"], id().to_string());
+                                    let first_attach = log.lock().unwrap().iter().filter(|request| request["method"] == "exec.attach").count() == 1;
                                     let reject_frame = matches!(replay, OutageReplay::RejectedFrame)
-                                        || (matches!(replay, OutageReplay::RejectedFrameOnce)
-                                            && log.lock().unwrap().iter().filter(|request| request["method"] == "exec.attach").count() == 1);
+                                        || (matches!(replay, OutageReplay::RejectedFrameOnce) && first_attach);
                                     if matches!(replay, OutageReplay::Close) {
                                         return;
                                     }
@@ -2070,7 +2073,7 @@ async fn outage_daemon_with(
                                         let terminal = TerminalRecord::new(id(), Outcome::OutcomeUnknown, 0, 0, 0);
                                         replies.push(record(&StreamRecord::Terminal(terminal)));
                                         replies.push(frame_of(FrameType::StreamEnd, vec![]));
-                                    } else if matches!(replay, OutageReplay::NotFound) {
+                                    } else if matches!(replay, OutageReplay::NotFound) || (matches!(replay, OutageReplay::NotFoundOnce) && first_attach) {
                                         replies.push(reply(FrameType::Error, json!({"code":"job_not_found", "message":"job not found"})));
                                     } else if reject_frame {
                                         replies.push(frame_of(FrameType::StreamData, b"not JSON".to_vec()));

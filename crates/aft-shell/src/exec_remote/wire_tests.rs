@@ -72,6 +72,38 @@ async fn daemon_route_uses_hyphenated_capability_and_dotted_operations() {
     }
 }
 
+/// The SDK hands out a subscription's end once and panics if it is awaited
+/// again, so the stream has to remember an error it already reported.
+#[tokio::test]
+async fn reading_a_failed_stream_again_repeats_its_error() {
+    let daemon = daemon(
+        Script::RestartRunning {
+            auth_refusals: 1,
+            lost: false,
+        },
+        client::CAPABILITY,
+    )
+    .await;
+    let client = client(&daemon).await;
+    let point = ResumePoint {
+        job_id: id(),
+        last_seq: None,
+        gap_recovery: None,
+        last_output_seq: None,
+    };
+    let mut stream = client.attach(point.clone()).await.unwrap();
+    let mut sink = MemorySink::default();
+    for _ in 0..3 {
+        match drain(&mut stream, &mut sink).await {
+            Err(Error::RecoveryRequired { resume, reason }) => {
+                assert_eq!(resume.as_ref(), Some(&point));
+                assert!(reason.contains("host refused caller attach"), "{reason}");
+            }
+            other => panic!("the refused attach must stay an error: {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn remote_progress_is_requested_only_with_the_advertised_capability() {
     for supported in [false, true] {

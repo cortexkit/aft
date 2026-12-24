@@ -292,6 +292,53 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     remote_worker_exited(&task_id).await;
 }
 
+/// AFT starts after a queued job's admission time has passed, and the runner
+/// answers the attach with an error instead of a record. The worker reports
+/// the unknown outcome, then must go on following the job.
+#[tokio::test]
+async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed() {
+    use crate::exec_remote::wire_fixture::{outage_daemon_with_replay, OutageReplay};
+
+    let daemon = outage_daemon_with_replay(OutageReplay::NotFoundOnce).await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = PausedReattachClock::new(dir.path());
+    let (original, task_id, paths) = persist_accepted_with_snapshot(
+        dir.path(),
+        daemon.connection.clone(),
+        "printf must-not-run",
+    );
+    let mut saved = read_task(&paths.json).unwrap();
+    let remote = saved.remote.as_mut().unwrap();
+    remote.accepted = false;
+    remote.queue_position = None;
+    remote.admission_deadline_ms =
+        Some(source_cancel::runner_wall_now_ms(Some(dir.path())) + duration_ms(ADMISSION_WAIT));
+    write_task(&paths.json, &saved).unwrap();
+    original.dual_write_task(&paths, &saved);
+    drop(original);
+    clock.advance(ADMISSION_WAIT + Duration::from_secs(60));
+
+    let restarted = registry();
+    restarted.replay_session(dir.path(), "session").unwrap();
+    let done = terminal(&restarted, &task_id).await;
+    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
+    assert_eq!(daemon.methods("exec.attach").len(), 1);
+
+    remote_worker_exited(&task_id).await;
+    let saved = read_task(&paths.json).unwrap();
+    assert_eq!(saved.status, BgTaskStatus::Completed);
+    assert_eq!(fs::read(&paths.stdout).unwrap(), b"AB");
+    assert!(!saved.remote.unwrap().cancel_pending);
+    assert!(!owed_cancel_marker(&paths).unwrap().exists());
+    assert_eq!(daemon.methods("exec.attach").len(), 2);
+    assert!(daemon.methods("exec.run").is_empty(), "never resubmit");
+    let task = restarted.task(&task_id).unwrap();
+    wait_for("the finished worker must free the task", || {
+        (!task.remote_worker_running.load(Ordering::Acquire)).then_some(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn remote_cancel_placement_progress_id_cancels_before_acceptance() {
     let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(

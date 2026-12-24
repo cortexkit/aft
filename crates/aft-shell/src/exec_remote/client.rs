@@ -634,6 +634,7 @@ impl ExecRemoteClient {
             consumer,
             lookahead: None,
             finished: false,
+            end_error: None,
             received_frame: false,
             attached,
             sent_at: (!attached).then_some(sent_at),
@@ -748,6 +749,10 @@ pub struct RemoteStream {
     consumer: StreamConsumer,
     lookahead: Option<Vec<u8>>,
     finished: bool,
+    /// Why the subscription ended, when it ended with an error. The SDK gives
+    /// that result once and panics if it is awaited again, but a worker that
+    /// takes over an interrupted read can read a stream that already failed.
+    end_error: Option<String>,
     received_frame: bool,
     #[cfg_attr(not(unix), allow(dead_code))]
     attached: bool,
@@ -817,12 +822,21 @@ impl RemoteStream {
                 self.subscription = next.subscription;
                 self.consumer = next.consumer;
                 self.sent_at = next.sent_at;
+                self.end_error = None;
             }
             if let Some(request) = self.return_request.take() {
                 sink.return_request(&request, false)?;
             }
             if self.finished {
                 return self.consumer.finish().map(StreamProgress::Complete);
+            }
+            if let Some(reason) = &self.end_error {
+                // Recovering an output gap can complete a stream that ended
+                // with an error; its outcome stays the answer.
+                return match self.consumer.finish() {
+                    Ok(verdict) => Ok(StreamProgress::Complete(verdict)),
+                    Err(_) => Err(self.consumer.recovery(reason.clone())),
+                };
             }
             let bytes = match self.lookahead.take() {
                 Some(bytes) => Some(bytes),
@@ -853,6 +867,7 @@ impl RemoteStream {
                 return Ok(StreamProgress::Record);
             }
             if let Err(error) = self.subscription.closed().await {
+                self.end_error = Some(error.to_string());
                 // Only this typed submit refusal proves no job was created. A
                 // record (including acceptance) rules out resubmitting the call.
                 if !self.received_frame && self.consumer.known_job_id().is_none() {
