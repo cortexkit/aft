@@ -6,7 +6,7 @@ use super::{
     policy::is_static_word,
     Command,
 };
-use crate::bash_permissions::{path_resolution, scan::FILE_COMMANDS};
+use crate::bash_permissions::{path_resolution, scan::FILE_COMMANDS, scan_report};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -237,10 +237,15 @@ fn operands<'a>(binding: &'a Binding<'_>) -> Option<Operands<'a>> {
 }
 
 pub(super) fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
-    if !is_static_word(raw) {
-        return None;
+    let resolved = if is_static_word(raw) {
+        resolve_literal(word, literal, cwd)
+    } else {
+        None
+    };
+    if resolved.is_none() {
+        scan_report::note(scan_report::Reason::Dynamic, Some(raw));
     }
-    resolve_literal(word, literal, cwd)
+    resolved
 }
 
 pub(super) fn resolve_literal(word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -254,6 +259,7 @@ pub(super) fn resolve_literal(word: &str, literal: bool, cwd: Option<&Path>) -> 
         cwd?.join(path)
     };
     path_resolution::resolve(&absolute, false)
+        .inspect(|resolved| scan_report::leads_to(&absolute, resolved))
 }
 
 pub(super) fn literal_operand(word: &str, literal: bool) -> bool {

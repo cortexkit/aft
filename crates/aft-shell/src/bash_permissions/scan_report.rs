@@ -34,7 +34,10 @@ pub const MAX_ENTRIES: usize = 256;
 const MAX_TEXT: usize = 256 * 1024;
 /// Places in the project that a report keeps for the caller's check of
 /// protected files.
-const MAX_INSIDE: usize = 4096;
+const MAX_INSIDE: usize = 1024;
+/// The longest path a report follows, more than any system allows. The scan
+/// looks at each folder of a path, which takes too long for a longer one.
+const MAX_PATH: usize = 8192;
 
 /// The language a line is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,8 +119,9 @@ struct Collector {
     /// Names the scan found by listing a folder, with that folder. A report
     /// tells only about what the line names, so it gives the folder.
     listed: HashMap<PathBuf, PathBuf>,
-    /// Folders of an unreadable line whose use the scan doesn't know.
-    folders: Vec<PathBuf>,
+    /// Places of an unreadable line that are read or written; the scan
+    /// doesn't know which.
+    unknown_uses: Vec<PathBuf>,
     unreadable: Vec<Unreadable>,
     /// Whether the readability check that runs now has given its reason.
     explained: bool,
@@ -129,8 +133,8 @@ thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-/// The payload that unwinds a scan whose time is over.
-struct OutOfTime;
+/// The payload that unwinds a scan which a report ends.
+struct Stopped;
 
 /// The shell a line is read for: `wanted`, or the one the shell tool uses.
 /// `None` when the scanner can't read that one on this system.
@@ -176,9 +180,7 @@ pub fn scan(
     DEADLINE.set(None);
     match asks {
         Ok(asks) => take_asks(asks),
-        Err(payload) if payload.is::<OutOfTime>() => {
-            with(|report| report.limited = true);
-        }
+        Err(payload) if payload.is::<Stopped>() => {}
         Err(payload) => resume_unwind(payload),
     }
     let collector = active.finish()?;
@@ -227,7 +229,7 @@ impl Active {
             known: HashMap::new(),
             spelled: HashMap::new(),
             listed: HashMap::new(),
-            folders: Vec::new(),
+            unknown_uses: Vec::new(),
             unreadable: Vec::new(),
             explained: false,
             limited: false,
@@ -267,10 +269,15 @@ pub(super) fn checkpoint() {
         .get()
         .is_some_and(|deadline| Instant::now() >= deadline)
     {
-        // The scan's guards run while this unwinds and must not end it twice.
-        DEADLINE.set(None);
-        resume_unwind(Box::new(OutOfTime));
+        with(|report| report.limited = true);
+        stop();
     }
+}
+
+fn stop() -> ! {
+    // The scan's guards run while this unwinds and must not stop it again.
+    DEADLINE.set(None);
+    resume_unwind(Box::new(Stopped));
 }
 
 /// `parser.parse(source, None)`, which the time limit of a report can stop.
@@ -423,22 +430,25 @@ fn is_part(node: Node<'_>) -> bool {
     }
 }
 
-/// `node` as written, with the redirects of its own statement.
+/// `node` as written, with the redirects behind it.
 fn part_text<'a>(node: Node<'_>, command: &'a str, source: &str) -> &'a str {
     let own = command.get(node.byte_range()).unwrap_or_default();
-    let Some(statement) = node.parent().filter(|parent| {
-        parent.kind() == "redirected_statement" && parent.child_by_field_name("body") == Some(node)
-    }) else {
+    // Redirects behind a list or pipeline belong to its last command.
+    let Some((statement, body)) = scan::redirect_wrapper(node) else {
         return own;
     };
+    if own != &source[node.byte_range()] && body == node {
+        // The tree has the words of this statement in another order.
+        return command.get(statement.byte_range()).unwrap_or(own);
+    }
     let mut cursor = statement.walk();
-    let whole = own != &source[node.byte_range()]
-        || statement
-            .children_by_field_name("redirect", &mut cursor)
-            // The tree of a heredoc holds the commands piped behind it too.
-            .all(|redirect| redirect.kind() == "file_redirect");
-    if whole {
-        command.get(statement.byte_range()).unwrap_or(own)
+    let plain = statement
+        .children_by_field_name("redirect", &mut cursor)
+        // The tree of a heredoc holds the commands piped behind it too.
+        .all(|redirect| redirect.kind() == "file_redirect");
+    if plain {
+        let whole = node.start_byte()..statement.end_byte();
+        command.get(whole).unwrap_or(own)
     } else {
         own
     }
@@ -452,6 +462,10 @@ pub(super) fn commands<'a>(commands: impl Iterator<Item = &'a str>) {
 /// The scan followed `path`, absolute but as spelled, to `resolved`.
 pub(super) fn leads_to(path: &Path, resolved: &Path) {
     checkpoint();
+    if active() && resolved.as_os_str().len() > MAX_PATH {
+        note(Reason::TooComplex, None);
+        stop();
+    }
     with(|report| {
         report.listed.remove(resolved);
         let spelled: PathBuf = path.components().collect();
@@ -502,11 +516,12 @@ pub(super) fn place(path: &Path, operation: AccessOperation, kind: GrantKind) {
     with(|report| report.place(path, operation, folder));
 }
 
-/// The scan names the folder of `path` for a line it can't read.
-pub(super) fn folder(path: &Path) {
+/// The scan knows that an unreadable line names `path`, but not what for.
+pub(super) fn unknown_use(path: &Path) {
+    checkpoint();
     with(|report| {
-        if report.folders.len() <= MAX_ENTRIES {
-            report.folders.push(path.to_owned());
+        if report.unknown_uses.len() <= MAX_ENTRIES {
+            report.unknown_uses.push(path.to_owned());
         }
     });
 }
@@ -524,10 +539,11 @@ fn take_asks(asks: Vec<PermissionAsk>) {
                 report.place(&target.path, target.operation, folder);
             }
         }
-        for path in std::mem::take(&mut report.folders) {
+        for path in std::mem::take(&mut report.unknown_uses) {
             // The scanner takes a use it doesn't know for a write.
             if !report.has(&path) {
-                report.place(&path, AccessOperation::Write, true);
+                let folder = path.is_dir();
+                report.place(&path, AccessOperation::Write, folder);
             }
         }
         let incomplete = asks

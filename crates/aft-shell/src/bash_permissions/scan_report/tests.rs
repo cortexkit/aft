@@ -183,8 +183,8 @@ fn reasons_name_what_the_scanner_could_not_read() {
         ("eval \"$CMD\"", Reason::Dynamic, Some("eval \"$CMD\"")),
         ("$TOOL x", Reason::Dynamic, Some("$TOOL x")),
         ("ls; cat \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
-        ("echo x > \"$FILE\"", Reason::Dynamic, None),
-        ("cat < \"$FILE\"", Reason::Dynamic, None),
+        ("echo x > \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
+        ("cat < \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
         ("cat {a,b}", Reason::UnsupportedSyntax, Some("{a,b}")),
         ("if ls; then", Reason::UnsupportedSyntax, None),
         (
@@ -282,6 +282,8 @@ fn a_full_report_says_so() {
         "{:?}",
         reasons(&report)
     );
+    let endless = world.report(&format!("rm /{}", "a/".repeat(30_000)));
+    assert_eq!(reasons(&endless), [Reason::TooComplex]);
     let kept: usize = report.commands.iter().map(String::len).sum();
     assert!(kept <= super::MAX_TEXT);
 }
@@ -316,20 +318,23 @@ fn the_time_limit_stops_the_scan_itself() {
     let world = world();
     // An unoptimized build is much slower between two looks at the clock.
     let slack = Duration::from_secs(1);
+    let mut late = Vec::new();
     for shell in [Shell::Posix, Shell::PowerShell] {
         for (shape, line) in long_lines() {
             for time in [Duration::ZERO, Duration::from_millis(200)] {
                 let started = Instant::now();
                 let report = scan(&line, &world.project, &world.project, shell, time).unwrap();
                 let took = started.elapsed();
-                println!("{shell:?} {shape} {time:?}: {took:?}");
-                assert!(took < time + slack, "{shell:?} {shape} {time:?}: {took:?}");
+                if took >= time + slack {
+                    late.push(format!("{shell:?} {shape} {time:?}: {took:?}"));
+                }
                 if time.is_zero() {
                     assert_eq!(reasons(&report), [Reason::Limit], "{shell:?} {shape}");
                 }
             }
         }
     }
+    assert!(late.is_empty(), "{late:#?}");
     // The next scan on this thread is not limited by the ones before.
     assert_eq!(reasons(&world.report("ls")), []);
 }
@@ -363,5 +368,6 @@ fn powershell_lines_are_read_as_powershell() {
     );
     assert_eq!(reasons(&report), []);
     assert_eq!(reasons(&read("Get-Content $file")), [Reason::Dynamic]);
+    assert_eq!(reasons(&read("Get-Content @/archive/*")), [Reason::Dynamic]);
     assert_eq!(reasons(&read("bash -c 'ls'")), [Reason::StartsOtherShell]);
 }
