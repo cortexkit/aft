@@ -63,7 +63,6 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | Question | What your answer covers |
 | --- | --- |
 | Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
-| Run a command that works outside the project, or that AFT can't check | This one command. |
 | Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
@@ -405,7 +404,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/file_access/outside_project`
 
-**Access outside the project.** Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. In a shell command, AFT sees only the paths that are written in the command. The sandbox level is the real limit for commands.
+**Access outside the project.** Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
 
 - **Values:** `allow`, `ask` (Ask me), `refuse`
 - **Default:** `ask`
