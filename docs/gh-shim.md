@@ -93,8 +93,9 @@ Four limits remain:
   your own GitHub login.
 - A shell that started before the first bot was connected has no shim until it
   ends.
-- A repository that was renamed or transferred is known only by its current name,
-  so a write that uses the old one runs under your own login.
+- A write that names a renamed or transferred repository by a former name is
+  looked up on GitHub, at most once a day for each name, and goes to the bot
+  under today's name. If GitHub doesn't answer, the write is refused.
 - The shim sees only the command line. What an extension sends to GitHub by
   itself outside a checkout with a bot goes out under your own login.
 
