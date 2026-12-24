@@ -119,7 +119,6 @@ pub(super) fn pointer(path: &str) -> String {
 pub(super) const ORDER: &[(&[&str], Option<&str>)] = &[
     (&["file_access"], None),
     (&["sandbox"], None),
-    (&["approvals"], None),
     (&["bash"], None),
     (
         &[

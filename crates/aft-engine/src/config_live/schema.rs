@@ -51,12 +51,17 @@ const STACK_HIDDEN_SETTINGS: &[&str] = &[
 // until its platform and card flows are verified.
 const UNRELEASED_SETTINGS: &[&str] = &["secrets", "secrets.local", "secrets.local.enabled"];
 
+// Approvals shows this choice for the cards of every module and gives it safety
+// levels. The key here still works for a person who set it in the file.
+const SETTINGS_OF_APPROVALS: &[&str] = &["approvals", "approvals.card_check"];
+
 /// Hide settings from the page without removing daemon validation.
 fn hide_page_settings(fields: &mut Value) {
     for path in PLUGIN_ONLY_KEYS
         .iter()
         .chain(STACK_HIDDEN_SETTINGS)
         .chain(UNRELEASED_SETTINGS)
+        .chain(SETTINGS_OF_APPROVALS)
     {
         let pointer = format!("/{}", path.replace('.', "/properties/"));
         if let Some(node) = fields.pointer_mut(&pointer) {

@@ -367,7 +367,6 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 
 - **File access:** `/file_access`
 - **Command sandbox:** `/sandbox`
-- **Approvals:** `/approvals`
 - **Shell commands:** `/bash`
 - **Edits:** `/edit_mode`, `/format_on_edit`, `/formatter`, `/formatter_timeout_secs`, `/validate_on_edit`, `/checker`, `/type_checker_timeout_secs`
 - **Undo backups:** `/backup`
@@ -397,7 +396,6 @@ A CortexKit safety level sets these AFT settings:
 | `/sandbox/profile/worker` | `credentials` | `standard` | `standard` | `strict` |
 | `/sandbox/profile/head` | `off` | `credentials` | `credentials` | `strict` |
 | `/sandbox/escape` | `allow` | `ask` | `ask` | `ask` |
-| `/approvals/card_check` | `tap` | `tap` | `tap_and_check` | `tap_and_check` |
 | `/bash/project_filters` | `always` | `trusted_only` | `trusted_only` | `trusted_only` |
 
 ### `/file_access`
@@ -492,19 +490,6 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `person` (Ask you), `head` (Ask the worker's Fonso)
 - **Default:** `person`
 - **Set in:** user or project settings; a project can only choose a stricter value
-- **Applies:** at once
-
-### `/approvals`
-
-**Approvals.** Settings for AFT approval cards.
-
-### `/approvals/card_check`
-
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
-
-- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
-- **Default:** `tap`
-- **Set in:** your user settings only
 - **Applies:** at once
 
 ### `/bash`
@@ -1600,6 +1585,19 @@ A CortexKit safety level sets these AFT settings:
 - **Set in:** user or project settings; a project can only turn it on
 - **Applies:** when the coding app next starts, at the latest
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
+
+### `/approvals`
+
+**Approvals.** Settings for AFT approval cards.
+
+### `/approvals/card_check`
+
+**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
+
+- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
+- **Default:** `tap`
+- **Set in:** your user settings only
+- **Applies:** at once
 
 ### `/auto_update`
 
