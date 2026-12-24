@@ -971,6 +971,7 @@ pub fn scrub_inherited_process_markers() {
     std::env::remove_var(crate::gh_shim::automatic::AUTOMATIC_ENV);
     std::env::remove_var(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
     std::env::remove_var(crate::gh_shim::automatic::STATE_DIR_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::UNWRITTEN_ENV);
     let original: HashMap<String, OsString> = std::env::vars_os()
         .filter_map(|(key, value)| {
             key.into_string()
@@ -1176,6 +1177,7 @@ pub fn inject(
     environment.remove(crate::gh_shim::automatic::AUTOMATIC_ENV);
     environment.remove(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
     environment.remove(crate::gh_shim::automatic::STATE_DIR_ENV);
+    environment.remove(crate::gh_shim::automatic::UNWRITTEN_ENV);
     if !use_shim {
         if let Some(stale_shims) = environment.remove(GH_SHIMS_DIR_ENV) {
             if let Some(inherited) = environment.get("PATH").map(OsString::from) {

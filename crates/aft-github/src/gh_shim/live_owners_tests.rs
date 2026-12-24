@@ -855,3 +855,27 @@ fn an_offered_list_ends_the_signed_ownership_before_it_is_read() {
     assert!(owners.has_list());
     forget_for_test(&fixture.paths.root);
 }
+
+#[test]
+fn files_that_change_between_two_looks_are_looked_at_again() {
+    let file = |generation: u64, repositories: &[(&str, &str)]| {
+        let list = Arc::new(list(generation, repositories));
+        files::Content::Bytes(OwnerView::Live(Some(list)).encode().unwrap())
+    };
+    let none = || files::Content::Absent;
+    let bot = [(LIVE_REPO, AGENT)];
+    // The first look met the first file before a newer list came, and the
+    // second file after the bot had moved out of it.
+    let mut looks = vec![(file(7, &bot), none()), (file(5, &[]), none())];
+    let last = looks[0].clone();
+    let disk = files::Disk::settled(|| looks.pop().unwrap_or_else(|| last.clone()));
+    let (_, known) = known::of_files(&disk);
+    assert_eq!(known, known::Known::List(Arc::new(list(7, &bot))));
+    // Files that never stay the same may hold any bot.
+    let mut generation = 0;
+    let disk = files::Disk::settled(|| {
+        generation += 1;
+        (file(generation, &[]), none())
+    });
+    assert_eq!(known::of_files(&disk).1, known::Known::Lost);
+}
