@@ -162,8 +162,8 @@ pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>, values: &Values) -> 
     paths
 }
 
-/// Record what the words of the known commands may match where a part of the
-/// word isn't known. The scan asks nothing about most of them.
+/// Record the files that the words of known commands may name when a part of a
+/// word isn't known, for the comparison with the protected files.
 fn record_possible(command: &str, cwd: &Path) {
     if !command.contains(['*', '?', '[', '{']) || !command.contains(['$', '`']) {
         return;
@@ -182,7 +182,7 @@ fn record_possible(command: &str, cwd: &Path) {
         let words = redirect_args::arguments(node, command).filter(|_| known);
         for word in words.unwrap_or_default() {
             let raw = node_text(command, word);
-            // `$HOME` and `$PWD` alone are written out.
+            // The values of `$HOME` and `$PWD` are known.
             let spelled = raw.replace("$HOME", "").replace("$PWD", "");
             if !spelled.contains(['$', '`']) {
                 continue;
@@ -727,7 +727,7 @@ impl Writer<'_> {
             {
                 return None;
             }
-            // Without its redirect the `cd` doesn't happen.
+            // When a redirect fails, the shell doesn't run the `cd`.
             if !redirect_args::owned(command)
                 .iter()
                 .all(|&redirect| always_opens(line, redirect))
