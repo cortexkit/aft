@@ -1780,9 +1780,10 @@ assert sys.stdin.buffer.read() == b''
     #[test]
     fn sudo_commands_give_way_while_the_setting_is_on() {
         use std::os::unix::fs::PermissionsExt;
-        // On a macOS build server that lowers everything it runs, a command at
-        // normal priority looks lowered too.
-        let already_lowered = cfg!(target_os = "macos") && {
+        // On a build server that lowers everything it runs, a command at normal
+        // priority looks lowered too.
+        #[cfg(target_os = "macos")]
+        let already_lowered = {
             let ps = std::process::Command::new("/bin/ps")
                 .args(["-o", "pri=", "-p", &std::process::id().to_string()])
                 .output()
@@ -1790,6 +1791,9 @@ assert sys.stdin.buffer.read() == b''
             let priority = String::from_utf8_lossy(&ps.stdout);
             priority.trim().parse::<u32>().expect("a priority") <= 20
         };
+        // SAFETY: the call takes plain integers and reads the caller's priority.
+        #[cfg(not(target_os = "macos"))]
+        let already_lowered = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= 10;
         for give_way in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("sudo");

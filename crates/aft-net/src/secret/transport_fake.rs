@@ -66,6 +66,10 @@ pub struct State {
     pub module_error_message: Option<String>,
     pub open_error: Option<Value>,
     pub request_error: Option<Value>,
+    /// Answer like a vault that files the card itself: this reply stands for
+    /// "a card is open".
+    pub filed_card: Option<Value>,
+    filed: HashSet<PendingKey>,
     approved: HashSet<PendingKey>,
     pub(super) pending: HashMap<PendingKey, Value>,
 }
@@ -87,6 +91,18 @@ impl State {
             .iter()
             .filter(|(_, reply)| reply["statement_b64url"] == statement_b64url)
             .map(|(key, _)| key.clone())
+            .collect();
+        assert!(!keys.is_empty());
+        self.approved.extend(keys);
+    }
+
+    /// The person allows the card the vault filed for `name`.
+    pub fn allow_filed(&mut self, name: &str) {
+        let keys: Vec<_> = self
+            .filed
+            .iter()
+            .filter(|key| key.0 == name)
+            .cloned()
             .collect();
         assert!(!keys.is_empty());
         self.approved.extend(keys);
@@ -228,6 +244,11 @@ impl State {
         }
         if self.setup_incomplete {
             return refusal("secret_setup_incomplete", "permanent");
+        }
+        if let Some(card) = &self.filed_card {
+            let reply = json!({"result":card});
+            self.filed.insert(key);
+            return reply;
         }
         if let Some(pending) = self.pending.get(&key) {
             return json!({"result":pending});

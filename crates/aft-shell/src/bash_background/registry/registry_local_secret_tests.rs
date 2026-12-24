@@ -341,7 +341,7 @@ fn local_proxy_failed_pty_setup_rolls_back_registered_resources() {
     }
     let mut plan = SpawnPlan::launcher_for_test(profile, launcher).with_prepared_task(prepared);
     let _call = super::super::secrets::local_call_scope(Some(local_proxy_test_call()));
-    super::super::secrets::prepare_local(&mut plan, &layout, &HashMap::new(), &root)
+    super::super::secrets::prepare_local(&mut plan, &layout, "", &HashMap::new(), &root)
         .unwrap()
         .unwrap();
     let registry = BgTaskRegistry::default();

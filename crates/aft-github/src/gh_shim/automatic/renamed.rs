@@ -74,7 +74,7 @@ pub(super) fn decide(
             Today::NotFound => continue,
             Today::Unknown => {
                 let command = write_command(args);
-                let text = live_owners::owner_unread(&command, Some(repository));
+                let text = live_owners::former_name_unread(&command, repository);
                 return Some(Decision::Refused(text));
             }
         };

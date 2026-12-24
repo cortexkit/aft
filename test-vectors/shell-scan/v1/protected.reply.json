@@ -9,7 +9,11 @@
     "readable": true,
     "commands": [
       {
-        "text": "cat /home/ada/vault/key.txt"
+        "text": "cat /home/ada/vault/key.txt",
+        "argv": [
+          "cat",
+          "/home/ada/vault/key.txt"
+        ]
       }
     ],
     "outside": [

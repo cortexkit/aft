@@ -176,7 +176,12 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
         }
         let started = std::time::Instant::now();
         let error = transport.dispatch(golden(0), principal("aft")).unwrap_err();
-        assert_eq!(error, UNAVAILABLE, "{phase}");
+        let expected = if phase == "no-daemon" {
+            NO_ROUTE
+        } else {
+            UNAVAILABLE
+        };
+        assert_eq!(error, expected, "{phase}");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{phase} exceeded the call deadline"
@@ -357,7 +362,17 @@ fn assert_failure_log(
     expected: &str,
 ) -> String {
     let (result, lines) = aft_base::logging::capture_log_lines(call);
-    assert_eq!(result.unwrap_err(), UNAVAILABLE);
+    let unreachable = [
+        "stage=connect",
+        "stage=route_open",
+        "stage=identity_missing",
+    ]
+    .iter()
+    .any(|stage| expected.starts_with(stage));
+    assert_eq!(
+        result.unwrap_err(),
+        if unreachable { NO_ROUTE } else { UNAVAILABLE }
+    );
     assert_eq!(lines.len(), 1, "one WARN per failed call: {lines:?}");
     let line = &lines[0];
     assert!(

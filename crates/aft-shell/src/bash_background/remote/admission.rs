@@ -156,15 +156,12 @@ pub(super) const ADMISSION_UNCONFIRMED_NOTE: &str =
 /// are no longer admitted that way.
 const QUEUE_WAIT_LIMIT_CAP_S: u64 = 21_600;
 
-/// How long a job without an explicit timeout waits for a build machine. The
-/// machines are few on every platform, so a queue can take several hours, and
-/// a job that gives up early starts again at the end of it.
+/// How long a job waits for a build machine at least. The machines are few on
+/// every platform, so a queue can take several hours, and a job that gives up
+/// early starts again at the end of it. An explicit timeout limits how long the
+/// command runs; a caller who gives a job a short limit doesn't mean that it
+/// should give up its place in the queue as quickly.
 const DEFAULT_QUEUE_WAIT_S: u64 = 14_400;
-
-/// The shortest wait for a job with an explicit timeout. That timeout limits
-/// how long the command runs; a caller who gives a short job a short limit
-/// doesn't mean that it should give up its place in the queue as quickly.
-const MIN_QUEUE_WAIT_S: u64 = 3_600;
 
 /// When the runner's limits for a task's latest submission pass.
 pub(super) struct JobLimits {
@@ -237,7 +234,7 @@ pub(super) fn request_queue_wait_limit_s(
 
 /// The queue wait for a job with this explicit timeout.
 pub(super) fn queue_wait_limit_s(timeout_seconds: u64) -> u64 {
-    timeout_seconds.clamp(MIN_QUEUE_WAIT_S, QUEUE_WAIT_LIMIT_CAP_S)
+    timeout_seconds.clamp(DEFAULT_QUEUE_WAIT_S, QUEUE_WAIT_LIMIT_CAP_S)
 }
 
 impl BgTaskRegistry {

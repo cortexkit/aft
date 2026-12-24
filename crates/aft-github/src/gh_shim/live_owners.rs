@@ -33,8 +33,8 @@ pub(super) mod known;
 mod texts;
 mod unread;
 pub(super) use texts::{
-    auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    other_remote, owner_unread, target_unread, unusable_bot,
+    auth_status_bound, auth_status_unbound, former_name_unread, no_bot_for_ticket, no_possible_bot,
+    not_bot_bound, other_remote, owner_unread, target_unread, unusable_bot,
 };
 pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;

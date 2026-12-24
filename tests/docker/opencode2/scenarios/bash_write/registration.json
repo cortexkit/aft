@@ -170,6 +170,413 @@
         "call-tool",
         "finish"
       ]
+    },
+    {
+      "schema_version": 1,
+      "id": "bash_write/T3/text_ask_allow",
+      "tool": "bash_write",
+      "trajectory": "T3",
+      "auto": true,
+      "execution": "shared-server",
+      "prompt": "Allow the text for a terminal and restore the file that the terminal saves it to.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "checkpoint",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow-checkpoint",
+                "name": "aft_safety",
+                "arguments": {
+                  "op": "checkpoint",
+                  "name": "bash_write-t3",
+                  "files": [
+                    "terminal-input.txt"
+                  ]
+                },
+                "non_mutating_evidence": {
+                  "reason": "checkpoint creation leaves fixture bytes unchanged"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "start-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow-terminal",
+                "name": "bash",
+                "arguments": {
+                  "command": "printf 'ready\\n'; read -r line && printf '%s\\n' \"$line\" > terminal-input.txt && printf 'saved\\n' && sleep 30",
+                  "description": "Save a line typed into the terminal",
+                  "pty": true,
+                  "background": true
+                },
+                "non_mutating_evidence": {
+                  "reason": "the terminal changes its file only after it receives a line"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "await-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow-ready",
+                "name": "bash_watch",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-ask_allow-terminal}}",
+                  "pattern": "ready",
+                  "timeoutMs": 10000
+                },
+                "non_mutating_evidence": {
+                  "reason": "bash_watch only observes the terminal"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow",
+                "name": "bash_write",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-ask_allow-terminal}}",
+                  "input": "typed into the terminal\n"
+                },
+                "disk_effects": [
+                  "terminal-input.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "await-saved",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow-saved",
+                "name": "bash_watch",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-ask_allow-terminal}}",
+                  "pattern": "saved",
+                  "timeoutMs": 10000
+                },
+                "disk_effects": [
+                  "terminal-input.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "restore",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_allow-restore",
+                "name": "aft_safety",
+                "arguments": {
+                  "op": "restore",
+                  "name": "bash_write-t3"
+                },
+                "disk_effects": [
+                  "terminal-input.txt"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "checkpoint",
+        "start-terminal",
+        "await-terminal",
+        "call-tool",
+        "await-saved",
+        "restore",
+        "finish"
+      ],
+      "restore_evidence": {
+        "operation": "checkpoint_restore",
+        "identifier": "bash_write-t3",
+        "calls": [
+          {
+            "tool": "aft_safety",
+            "arguments": {
+              "op": "checkpoint",
+              "name": "bash_write-t3",
+              "files": [
+                "terminal-input.txt"
+              ]
+            }
+          },
+          {
+            "tool": "bash_write",
+            "arguments": {
+              "taskId": "{{task_id:bash_write-ask_allow-terminal}}",
+              "input": "typed into the terminal\n"
+            }
+          },
+          {
+            "tool": "aft_safety",
+            "arguments": {
+              "op": "restore",
+              "name": "bash_write-t3"
+            }
+          }
+        ],
+        "paths": [
+          {
+            "path": "terminal-input.txt",
+            "transition": "edit",
+            "expected_intermediate_sha256": "a822f76d7a5ddbe307b3c11998dfad54b9a4f1a6501adf0a82e88eff138086fd"
+          }
+        ]
+      },
+      "metadata": {
+        "permission": {
+          "operation": "bash_write",
+          "reply": "once"
+        }
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "bash_write/T3/text_ask_deny",
+      "tool": "bash_write",
+      "trajectory": "T3",
+      "execution": "shared-server",
+      "prompt": "Reject the text for a terminal.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "start-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_deny-terminal",
+                "name": "bash",
+                "arguments": {
+                  "command": "printf 'ready\\n'; read -r line && printf '%s\\n' \"$line\" > terminal-input.txt && printf 'saved\\n' && sleep 30",
+                  "description": "Save a line typed into the terminal",
+                  "pty": true,
+                  "background": true
+                },
+                "non_mutating_evidence": {
+                  "reason": "the terminal changes its file only after it receives a line"
+                },
+                "outlives_result": true
+              }
+            ]
+          }
+        },
+        {
+          "label": "await-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_deny-ready",
+                "name": "bash_watch",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-ask_deny-terminal}}",
+                  "pattern": "ready",
+                  "timeoutMs": 10000
+                },
+                "non_mutating_evidence": {
+                  "reason": "bash_watch only observes the terminal"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-ask_deny",
+                "name": "bash_write",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-ask_deny-terminal}}",
+                  "input": "typed into the terminal\n"
+                },
+                "non_mutating_evidence": {
+                  "reason": "the rejected question keeps the text out of the terminal"
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "expected_turns": [
+        "start-terminal",
+        "await-terminal",
+        "call-tool"
+      ],
+      "metadata": {
+        "permission": {
+          "operation": "bash_write",
+          "reply": "reject"
+        },
+        "accepted_exit_codes": [
+          0,
+          1
+        ]
+      }
+    },
+    {
+      "schema_version": 1,
+      "id": "bash_write/T3/text_config_deny",
+      "tool": "bash_write",
+      "trajectory": "T3",
+      "execution": "shared-server",
+      "prompt": "Configuration-deny the text for a terminal.",
+      "fixture": "./fixture",
+      "turns": [
+        {
+          "label": "start-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-config_deny-terminal",
+                "name": "bash",
+                "arguments": {
+                  "command": "printf 'ready\\n'; read -r line && printf '%s\\n' \"$line\" > terminal-input.txt && printf 'saved\\n' && sleep 30",
+                  "description": "Save a line typed into the terminal",
+                  "pty": true,
+                  "background": true
+                },
+                "non_mutating_evidence": {
+                  "reason": "the terminal changes its file only after it receives a line"
+                },
+                "outlives_result": true
+              }
+            ]
+          }
+        },
+        {
+          "label": "await-terminal",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-config_deny-ready",
+                "name": "bash_watch",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-config_deny-terminal}}",
+                  "pattern": "ready",
+                  "timeoutMs": 10000
+                },
+                "non_mutating_evidence": {
+                  "reason": "bash_watch only observes the terminal"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "call-tool",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-config_deny",
+                "name": "bash_write",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-config_deny-terminal}}",
+                  "input": "typed into the terminal\n"
+                },
+                "non_mutating_evidence": {
+                  "reason": "the deny rule keeps the text out of the terminal"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "await-no-text",
+          "response": {
+            "kind": "tool_calls",
+            "calls": [
+              {
+                "id": "bash_write-config_deny-unsaved",
+                "name": "bash_watch",
+                "arguments": {
+                  "taskId": "{{task_id:bash_write-config_deny-terminal}}",
+                  "pattern": "saved",
+                  "timeoutMs": 1000
+                },
+                "non_mutating_evidence": {
+                  "reason": "the denied text cannot make the terminal save its file"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "label": "finish",
+          "response": {
+            "kind": "text",
+            "content": "done"
+          }
+        }
+      ],
+      "expected_turns": [
+        "start-terminal",
+        "await-terminal",
+        "call-tool",
+        "await-no-text",
+        "finish"
+      ],
+      "compare_call_id": "bash_write-config_deny",
+      "comparison": {
+        "mode": "shape",
+        "rules": [
+          {
+            "kind": "field",
+            "field": "refusal",
+            "pattern": "^[\\s\\S]*(?<value>Permission denied: shell)[\\s\\S]*$",
+            "min_lines": 1,
+            "max_lines": 100
+          }
+        ],
+        "expected": {
+          "refusal": "Permission denied: shell"
+        }
+      },
+      "metadata": {
+        "permission": {
+          "operation": "bash_write",
+          "reply": "config_deny"
+        }
+      }
     }
   ]
 }

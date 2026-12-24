@@ -5,6 +5,8 @@ use aft_subc::testing::consent::*;
 #[cfg(unix)]
 #[path = "card_check_tests.rs"]
 mod card_check_tests;
+#[cfg(unix)]
+use card_check_tests::demand_check;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]

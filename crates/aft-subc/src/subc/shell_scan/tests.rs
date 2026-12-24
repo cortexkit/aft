@@ -116,7 +116,7 @@ impl World {
 }
 
 fn sample(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    Path::new(crate::test_support::manifest_dir())
         .join("../../test-vectors/shell-scan/v1")
         .join(name)
 }
@@ -153,6 +153,19 @@ const ANSWERED: &[&str] = &[
     "protected-inside",
     "too-many-parts",
     "powershell",
+    "launcher",
+    "code-text",
+    "launcher-in-launcher",
+    "option-before-command",
+    "quoted-word",
+    "assignment-in-front",
+    "unknown-word",
+    "one-part-unreadable",
+    "known-start",
+    "known-start-write",
+    "known-start-process",
+    "known-start-link",
+    "known-start-protected",
 ];
 
 #[tokio::test]

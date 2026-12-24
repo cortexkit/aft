@@ -1232,6 +1232,10 @@ fn plexus_contract_accepts_every_governed_wire_request_the_shim_builds() {
     let built_in = command_list::from_snapshot(&command_list::snapshot()).unwrap();
     for (raw, kind) in [
         (vec!["run", "cancel", "123"], "github.actions.run.cancel"),
+        (
+            vec!["run", "cancel", "123", "--force"],
+            "github.actions.run.force_cancel",
+        ),
         (vec!["run", "rerun", "123"], "github.actions.run.rerun"),
         (
             vec!["run", "rerun", "123", "--failed"],

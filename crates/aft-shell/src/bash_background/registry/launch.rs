@@ -431,7 +431,13 @@ impl BgTaskRegistry {
         let local_proxy = if host_sudo {
             None
         } else {
-            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?
+            super::super::secrets::prepare_local(
+                &mut spawn_plan,
+                &task_layout,
+                command,
+                &env,
+                &workdir,
+            )?
         };
         let mut secret_launch = SecretLaunchGuard::new(
             self,

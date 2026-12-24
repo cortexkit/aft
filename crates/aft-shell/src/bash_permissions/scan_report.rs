@@ -20,7 +20,14 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::Node;
 
+mod argv;
+mod commands;
+
+pub use commands::Command;
+use commands::Commands;
+
 use super::executable_case::{basename, program_name, ExecutableNames};
+use super::indirect::{self, Script};
 use super::scan::{self, LaunchSyntax};
 use super::PermissionAsk;
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
@@ -28,8 +35,9 @@ use crate::bash_parse::decode_literal_word;
 
 /// The most commands, places and unreadable parts one report holds, each.
 pub const MAX_ENTRIES: usize = 256;
-/// The most text of the line one report repeats. A command inside another
-/// one is written out twice, so deep nesting could multiply a long line.
+/// The most text of the line one report repeats, with the words of `argv`. A
+/// command inside another one is written out twice, so deep nesting could
+/// multiply a long line.
 const MAX_TEXT: usize = 256 * 1024;
 /// Places in the project that a report keeps for the caller's check of
 /// protected files.
@@ -96,8 +104,8 @@ pub struct Report {
     /// compares paths with them.
     pub project: PathBuf,
     pub cwd: PathBuf,
-    /// The commands of the line in order, each as written.
-    pub commands: Vec<String>,
+    /// The commands of the line in order, each followed by those it starts.
+    pub commands: Vec<Command>,
     pub outside: Vec<Place>,
     pub inside: Vec<Place>,
     /// Empty when the scanner read the whole line.
@@ -106,8 +114,7 @@ pub struct Report {
 
 struct Collector {
     project: PathBuf,
-    /// `None` until the scan has read the commands of the line.
-    commands: Option<Vec<String>>,
+    commands: Commands,
     text_left: usize,
     outside: Vec<Place>,
     inside: Vec<Place>,
@@ -221,7 +228,7 @@ impl Active {
     fn start(project: PathBuf, deadline: Instant) -> Self {
         COLLECTOR.set(Some(Collector {
             project,
-            commands: None,
+            commands: Commands::new(),
             text_left: MAX_TEXT,
             outside: Vec::new(),
             inside: Vec::new(),
@@ -257,7 +264,7 @@ fn with(change: impl FnOnce(&mut Collector)) {
     });
 }
 
-fn active() -> bool {
+pub(super) fn active() -> bool {
     COLLECTOR.with_borrow(Option::is_some)
 }
 
@@ -381,24 +388,66 @@ fn expands(node: Node<'_>) -> bool {
     })
 }
 
-/// The parsed commands of the line. `depth` is above zero for code that a
-/// command of the line runs; that code is part of its command already.
+/// The parsed commands of the line, or of the code that [`started`] is about.
 /// `source` is what the tree was parsed from: a copy of `command` that can
 /// have redirects of a statement in another place.
-pub(super) fn parts(depth: usize, root: Node<'_>, command: &str, source: &str) {
+pub(super) fn parts(root: Node<'_>, command: &str, source: &str) {
     checkpoint();
-    if depth != 0 || !active() {
+    let mut spelling = None;
+    with(|report| spelling = report.commands.begin());
+    let Some(spelling) = spelling else {
         return;
-    }
+    };
     let mut parts: Vec<Node<'_>> = super::heredoc::preorder(root)
         .into_iter()
         .filter(|node| is_part(*node))
         .collect();
     parts.sort_by_key(|node| (node.start_byte(), std::cmp::Reverse(node.end_byte())));
-    let texts = parts
-        .into_iter()
-        .map(|node| part_text(node, command, source).trim());
-    with(|report| report.set_commands(texts));
+    // An argv is one command. The parts below it are commands of `$( )`.
+    let count = if spelling.argv { 1 } else { parts.len() };
+    for &node in parts.get(..count).unwrap_or_default() {
+        checkpoint();
+        let mut text = part_text(node, command, source).trim();
+        if spelling.input_tail {
+            text = indirect::without_input_word(text);
+        }
+        let text = match text.strip_prefix(indirect::QUOTED_ARGV_TIME) {
+            Some(rest) if spelling.quoted_time => format!("time{rest}"),
+            _ => text.to_owned(),
+        };
+        let argv = argv::of(node, source);
+        if !add(node.byte_range(), Command { text, argv }) {
+            break;
+        }
+    }
+}
+
+/// Add a command of the code that the scan reads now, unless the report is
+/// full.
+fn add(place: std::ops::Range<usize>, command: Command) -> bool {
+    let mut added = true;
+    with(|report| {
+        added = report.commands.add(place, command, &mut report.text_left);
+        report.limited |= !added;
+    });
+    added
+}
+
+/// Follow `script` with `scan`: the code with the number `number` that the
+/// command `node` of the scanned code starts. Its commands come after that one.
+pub(super) fn started<T>(
+    node: Node<'_>,
+    number: usize,
+    script: &Script,
+    scan: impl FnOnce() -> T,
+) -> T {
+    let mut outer = None;
+    with(|report| outer = Some(report.commands.enter(node.byte_range(), number, script)));
+    let result = scan();
+    if let Some(outer) = outer {
+        with(|report| report.commands.leave(outer));
+    }
+    result
 }
 
 fn is_part(node: Node<'_>) -> bool {
@@ -442,9 +491,17 @@ fn part_text<'a>(node: Node<'_>, command: &'a str, source: &str) -> &'a str {
     }
 }
 
-/// The commands of a PowerShell line, each as written.
-pub(super) fn commands<'a>(commands: impl Iterator<Item = &'a str>) {
-    with(|report| report.set_commands(commands));
+/// The commands of a PowerShell line.
+pub(super) fn commands(commands: impl Iterator<Item = Command>) {
+    let mut new = false;
+    with(|report| new = report.commands.begin().is_some());
+    if new {
+        // The scan starts no code of these commands, so their places are only
+        // numbers.
+        let _ = commands
+            .enumerate()
+            .all(|(index, command)| add(index..index, command));
+    }
 }
 
 /// The scan followed `path`, absolute but as spelled, to `resolved`.
@@ -537,8 +594,10 @@ fn take_asks(asks: Vec<PermissionAsk>) {
         let incomplete = asks
             .iter()
             .any(|ask| ask.unreadable || ask.reason.is_some());
-        if incomplete && report.unreadable.is_empty() {
-            let reason = if report.commands.is_none() {
+        // A limit that ended the scan is the reason then, and the report
+        // names it itself.
+        if incomplete && report.unreadable.is_empty() && !report.limited {
+            let reason = if !report.commands.read() {
                 Reason::UnsupportedSyntax
             } else {
                 Reason::Other
@@ -551,9 +610,10 @@ fn take_asks(asks: Vec<PermissionAsk>) {
 impl Collector {
     fn note(&mut self, reason: Reason, text: Option<&str>) {
         self.explained = true;
+        // The word that stands for a launcher's input isn't in the line.
         let text = text
-            .map(str::trim)
-            .filter(|text| !text.is_empty())
+            .map(|text| indirect::without_input_word(text.trim()))
+            .filter(|text| !text.is_empty() && !indirect::is_input_word(text))
             .map(str::to_owned);
         let entry = Unreadable { reason, text };
         if self.unreadable.contains(&entry) {
@@ -567,24 +627,6 @@ impl Collector {
         }
         self.text_left -= length;
         self.unreadable.push(entry);
-    }
-
-    fn set_commands<'a>(&mut self, commands: impl Iterator<Item = &'a str>) {
-        // The scan can read the line several times, always with the same
-        // commands.
-        if self.commands.is_some() {
-            return;
-        }
-        let mut kept = Vec::new();
-        for command in commands {
-            if kept.len() >= MAX_ENTRIES || command.len() > self.text_left {
-                self.limited = true;
-                break;
-            }
-            self.text_left -= command.len();
-            kept.push(command.to_owned());
-        }
-        self.commands = Some(kept);
     }
 
     /// The scan found `path` by reading the contents of `folder`.
@@ -664,7 +706,7 @@ impl Collector {
             shell,
             project: shown(&project),
             cwd: shown(&cwd),
-            commands: self.commands.unwrap_or_default(),
+            commands: self.commands.list(),
             outside: self.outside,
             inside: self.inside,
             unreadable: self.unreadable,

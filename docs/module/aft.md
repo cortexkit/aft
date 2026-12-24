@@ -1598,16 +1598,11 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/approvals`
 
-**Approvals.** Settings for AFT approval cards.
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ### `/approvals/card_check`
 
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
-
-- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
-- **Default:** `tap`
-- **Set in:** your user settings only
-- **Applies:** at once
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ### `/auto_update`
 

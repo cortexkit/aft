@@ -35,7 +35,7 @@ fn key() -> ssh_key::PrivateKey {
 fn public(key: &ssh_key::PrivateKey) -> Vec<u8> {
     key.public_key().to_bytes().unwrap()
 }
-fn encrypted(path: &Path, key: &ssh_key::PrivateKey) {
+pub(super) fn encrypted(path: &Path, key: &ssh_key::PrivateKey) {
     let encrypted = key
         .encrypt(&mut rand::rngs::OsRng, b"correct passphrase")
         .unwrap();
@@ -124,6 +124,34 @@ impl EnrolledKeys for Enrolled {
     }
 }
 
+/// The answer of a card's text field `input`, as the person's device seals it.
+pub(super) fn sealed_passphrase(input: &Value, card: &str, passphrase: &[u8]) -> Value {
+    use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
+    use hpke::{Deserializable, Serializable};
+    let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bytes = encoding
+        .decode(input["hpke"]["public_key"].as_str().unwrap())
+        .unwrap();
+    let recipient = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes).unwrap();
+    let info = format!(
+        "{{\"card\":\"{card}\",\"field\":\"passphrase\",\"round\":0,\"v\":\"ck-sealed-text/v1\"}}"
+    );
+    let (enc, mut sender) =
+        hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
+            &hpke::OpModeS::Base,
+            &recipient,
+            info.as_bytes(),
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap();
+    let ciphertext = sender.seal(passphrase, &[]).unwrap();
+    json!([{
+        "id":"passphrase",
+        "enc":encoding.encode(enc.to_bytes()),
+        "ciphertext":encoding.encode(ciphertext)
+    }])
+}
+
 struct Cards {
     requests: Mutex<Vec<Value>>,
     answers: Mutex<Vec<Value>>,
@@ -145,25 +173,9 @@ impl Consent for Cards {
             let id = format!("el_{}", requests.len() + 1);
             let mut answer = json!({"kind":"consent", "state":"answered", "elicitation_id":id,"round":0,"answered_choice_id":self.choice.lock().unwrap().clone()});
             if let Some(input) = params.get("inputs").and_then(|v| v.get(0)) {
-                use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
-                use hpke::{Deserializable, Serializable};
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(input["hpke"]["public_key"].as_str().unwrap())
-                    .unwrap();
-                let recipient =
-                    <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes).unwrap();
-                let info = format!("{{\"card\":\"{id}\",\"field\":\"passphrase\",\"round\":0,\"v\":\"ck-sealed-text/v1\"}}");
-                let (enc, mut sender) =
-                    hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-                        &hpke::OpModeS::Base,
-                        &recipient,
-                        info.as_bytes(),
-                        &mut rand::rngs::OsRng,
-                    )
-                    .unwrap();
-                let ciphertext = sender.seal(&self.passphrase.lock().unwrap(), &[]).unwrap();
                 answer["answered_choice_id"] = json!("send");
-                answer["answer_inputs"] = json!([{"id":"passphrase", "enc":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(enc.to_bytes()),"ciphertext":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext)}]);
+                answer["answer_inputs"] =
+                    sealed_passphrase(input, &id, &self.passphrase.lock().unwrap());
             }
             if params["kind"] == "secret_use" {
                 let request = params["secret_use"]["items"][0]["request_id"]

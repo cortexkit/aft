@@ -4127,25 +4127,13 @@ impl LspManager {
             == wait.expected_versions.len()
     }
 
+    /// Report what the last poll found. Call it with the manager still locked
+    /// from that poll, so its fresh reports are still the current ones.
     pub(crate) fn finish_post_edit_diagnostics_wait(
         &mut self,
-        mut wait: PostEditDiagnosticsWait,
+        wait: PostEditDiagnosticsWait,
     ) -> PostEditWaitOutcome {
-        self.deliver_pending_watched_backlog();
-        self.apply_ingress_overflows();
         self.post_edit_waiters.remove(&wait.waiter_id);
-        wait.fresh.retain(|key, diagnostics| {
-            self.diagnostics
-                .entries_for_file(&wait.lookup_path)
-                .into_iter()
-                .any(|(stored, entry)| {
-                    stored == key
-                        && entry.push_settled_by(wait.deadline)
-                        && self.report_matches_current_content(key, &wait.lookup_path, entry)
-                        && reused_content_matches(&wait.reused_content, key, entry)
-                        && entry.diagnostics == *diagnostics
-                })
-        });
         // A notification requires no reply. Missing diagnostics leave a gap,
         // but only transport or request failures can establish unresponsiveness.
         let unresponsive_servers = wait

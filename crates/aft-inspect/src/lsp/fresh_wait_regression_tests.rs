@@ -116,3 +116,66 @@ fn fresh_wait_releases_manager_and_requires_each_producer_version() {
         .iter()
         .all(|snapshot| snapshot.document_version == 2));
 }
+
+#[test]
+fn accepted_report_is_returned_when_another_thread_withdraws_it_next() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("app.py");
+    std::fs::write(&file, "VALUE: int = 1\n").unwrap();
+    let file = crate::path_identity::canonicalize_normalized(&file);
+    let key = ServerKey {
+        kind: ServerKind::Python,
+        root: root.path().to_path_buf(),
+    };
+    let manager = parking_lot::Mutex::new(LspManager::new());
+    {
+        let mut lsp = manager.lock();
+        let client = LspClient::spawn_with_reclaim_root(
+            key.kind.clone(),
+            key.root.clone(),
+            Path::new("sh"),
+            &["-c".into(), "exec sleep 60".into()],
+            &HashMap::new(),
+            lsp.event_sender_for_test(),
+            LspChildRegistry::new(),
+            None,
+            false,
+        )
+        .unwrap();
+        lsp.insert_client_for_test(client);
+        lsp.sync_document_version_for_test(&key, &file, 1);
+        lsp.enqueue_event_for_test(LspEvent::Notification {
+            server_kind: key.kind.clone(),
+            root: key.root.clone(),
+            method: "textDocument/publishDiagnostics".into(),
+            params: Some(json!({
+                "uri": uri_for_path(&file).unwrap(),
+                "version": 1,
+                "diagnostics": [],
+            })),
+        });
+    }
+    // Stand in for a thread that takes the manager whenever the waiter lets go
+    // of it, and withdraws a report the waiter has just accepted.
+    let lock = || {
+        let mut lsp = manager.lock();
+        if lsp.has_authoritative_report_for_file(&file) {
+            lsp.mark_diagnostics_stale_for_file(&file);
+        }
+        lsp
+    };
+    let started = Instant::now();
+    let result = wait_for_post_edit_diagnostics_unlocked(
+        lock,
+        &file,
+        &[(key, 1)],
+        &HashMap::new(),
+        started + Duration::from_secs(5),
+    );
+    assert!(
+        result.complete(),
+        "gave up after {:?} on a server that had answered: {result:?}",
+        started.elapsed()
+    );
+    assert_eq!(result.accepted_snapshots.len(), 1);
+}

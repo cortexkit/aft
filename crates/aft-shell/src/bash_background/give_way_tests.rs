@@ -90,11 +90,10 @@ fn session_nice(pid: u32) -> Option<String> {
 #[test]
 fn commands_and_their_children_give_way_only_at_low_priority() {
     use crate::config::CommandPriority::{Low, Normal};
-    // A macOS build server can run everything at the utility class already. A
-    // command at normal priority then looks lowered too, so only the lowered
-    // ones are checked there.
+    // A build server can run everything at a lower priority already. A command
+    // at normal priority then looks lowered too, so only the lowered ones are
+    // checked there.
     let already_lowered = gives_way(std::process::id());
-    assert!(!already_lowered || cfg!(target_os = "macos"));
     let registry = BgTaskRegistry::default();
     let mut config = crate::config::Config::default();
     assert_eq!(config.bash.priority, Low, "commands give way by default");

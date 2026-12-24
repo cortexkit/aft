@@ -1728,13 +1728,13 @@ async fn runon_timeout_uses_the_task_limit_and_preserves_long_explicit_timeouts(
 }
 
 #[tokio::test]
-async fn runon_queue_wait_limit_follows_timeouts_of_more_than_an_hour() {
+async fn runon_waits_four_hours_for_a_build_machine_or_as_long_as_its_timeout() {
     for background in [false, true] {
         for (timeout_ms, expected_seconds) in [
             (None, Some(14_400)),
-            (Some(5_400_000), Some(5_400)),
-            (Some(3_300_001), Some(3_600)),
-            (Some(30_001), Some(3_600)),
+            (Some(18_000_000), Some(18_000)),
+            (Some(5_400_000), Some(14_400)),
+            (Some(30_001), Some(14_400)),
             (Some(21_600_001), Some(21_600)),
         ] {
             let daemon = daemon(Script::Plain, "exec-remote/v1").await;

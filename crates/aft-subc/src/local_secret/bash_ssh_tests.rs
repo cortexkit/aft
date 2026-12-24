@@ -83,9 +83,9 @@ fn exchange(socket: &mut UnixStream, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     receive(socket)
 }
 
-pub(super) struct Upstream {
+pub(crate) struct Upstream {
     pub(super) socket: PathBuf,
-    signs: Arc<AtomicUsize>,
+    pub(crate) signs: Arc<AtomicUsize>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     _root: tempfile::TempDir,
@@ -168,6 +168,8 @@ pub(super) struct Cards(
     pub(super) Mutex<Vec<serde_json::Value>>,
     /// Members that replace those of the approving answer.
     pub(super) Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// What the person types into a card that asks for a passphrase.
+    pub(super) Mutex<Vec<u8>>,
 );
 
 impl approval::Consent for Cards {
@@ -191,6 +193,18 @@ impl approval::Consent for Cards {
     ) -> approval::ApprovalFuture<'a, serde_json::Value> {
         Box::pin(async move {
             let mut record = json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":"once"});
+            let number = id
+                .strip_prefix("ssh-wire-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let input = self.0.lock().unwrap()[number - 1]["inputs"][0].clone();
+            if input.is_object() {
+                let typed = self.2.lock().unwrap();
+                record["answered_choice_id"] = json!("send");
+                record["answer_inputs"] =
+                    super::ssh_sources_tests::sealed_passphrase(&input, id, &typed);
+            }
             record
                 .as_object_mut()
                 .unwrap()
@@ -307,7 +321,7 @@ fn wait_for_file(path: &Path, ctx: &AppContext, task: &str, root: &Path) {
     }
 }
 
-pub(super) fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
+pub(crate) fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
     let storage = crate::bash_background::task_storage_dir(ctx);
     let start = std::time::Instant::now();
     loop {
@@ -326,19 +340,28 @@ pub(super) fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
     }
 }
 
+/// The agent whose calls these tests run.
+pub(crate) fn stamp(root: &Path) -> subc_protocol::scope::ScopeStamp {
+    serde_json::from_value(json!({
+        "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
+        "ref":root.to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
+    }))
+    .unwrap()
+}
+
 /// Real bash calls whose test client plays ssh and logs in to one synthetic host.
-pub(super) struct Wiring {
-    pub(super) root: tempfile::TempDir,
+pub(crate) struct Wiring {
+    pub(crate) root: tempfile::TempDir,
     pub(super) storage: tempfile::TempDir,
     home: PathBuf,
     host: ssh_key::PrivateKey,
-    upstream: Upstream,
-    pub(super) ctx: AppContext,
+    pub(crate) upstream: Upstream,
+    pub(crate) ctx: AppContext,
     pub(super) cards: Arc<Cards>,
 }
 
 impl Wiring {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         super::approval::install_shell_provider();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -365,11 +388,11 @@ impl Wiring {
         }
     }
 
-    pub(super) fn known_hosts(&self) -> PathBuf {
+    pub(crate) fn known_hosts(&self) -> PathBuf {
         self.home.join(".ssh/known_hosts")
     }
 
-    pub(super) fn known_hosts_line(&self) -> String {
+    pub(crate) fn known_hosts_line(&self) -> String {
         let key = self.host.public_key().to_openssh().unwrap();
         format!("example.com {key}\n")
     }
@@ -382,8 +405,18 @@ impl Wiring {
         calls: impl FnOnce(),
     ) {
         let (_lost, lost) = tokio::sync::watch::channel(false);
+        self.admitted_by((self.cards.clone(), lost), plan, calls);
+    }
+
+    /// Like `admitted`, but `route` answers the cards.
+    pub(crate) fn admitted_by(
+        &self,
+        (consent, lost): approval::ConsentRoute,
+        plan: Option<crate::sandbox_spawn::SpawnPlan>,
+        calls: impl FnOnce(),
+    ) {
         let setup = crate::bash_background::secrets::SshTestSetup {
-            consent: self.cards.clone(),
+            consent,
             vault: Arc::new(crate::local_secret::statement::fake::StrictVault::default()),
             lost,
             home: self.home.clone(),
@@ -402,18 +435,15 @@ impl Wiring {
                 },
             )),
         };
-        let stamp = serde_json::from_value(json!({
-            "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
-            "ref":self.root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
-        }))
-        .unwrap();
-        crate::subc::with_secret_identity_for_test(self.root.path(), stamp, || {
-            crate::bash_background::secrets::with_ssh_test_setup(setup, calls)
-        });
+        crate::subc::with_secret_identity_for_test(
+            self.root.path(),
+            stamp(self.root.path()),
+            || crate::bash_background::secrets::with_ssh_test_setup(setup, calls),
+        );
     }
 
     /// Start one call and return its task and where its client writes the outcome.
-    fn start(&self, name: &str, env: &[(&str, &Path)]) -> (String, PathBuf) {
+    pub(crate) fn start(&self, name: &str, env: &[(&str, &Path)]) -> (String, PathBuf) {
         self.start_then(name, env, "")
     }
 
@@ -450,12 +480,12 @@ impl Wiring {
         (task, result)
     }
 
-    fn outcome(&self, task: &str, result: &Path) -> String {
+    pub(crate) fn outcome(&self, task: &str, result: &Path) -> String {
         wait_for_file(result, &self.ctx, task, self.root.path());
         std::fs::read_to_string(result).unwrap()
     }
 
-    fn finish(&self, task: &str, result: &Path) {
+    pub(crate) fn finish(&self, task: &str, result: &Path) {
         std::fs::write(result.with_extension("release"), b"go").unwrap();
         await_terminal(&self.ctx, self.root.path(), task);
     }
