@@ -475,7 +475,7 @@ fn a_typed_passphrase_stays_in_the_card_log_until_ssh_has_its_signature() {
         ),
     ] {
         let (result, cards) = file_key_log(passphrase, || delivery);
-        assert_eq!(result, Err(refusal));
+        assert_eq!(result, Err(refusal), "{reason}: {cards:?}");
         assert_eq!(
             cards,
             [format!(
