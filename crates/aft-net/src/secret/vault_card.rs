@@ -9,6 +9,11 @@ use super::wire::{FiledCard, RefusalReason, VaultError};
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Says in AFT's manifest that keys, ssh, Git and sudo all understand a vault
+/// that files its cards itself. The vault changes to that by itself when it
+/// sees this name, so every one of those readers must stay in place.
+pub const CAPABILITY: &str = "secret-use-fleet/v1";
+
 /// The pause between two asks. The vault ends a card that nobody has asked
 /// about for 60 seconds, so a wait must never stay silent for long.
 pub const ASK_INTERVAL: Duration = Duration::from_secs(2);
