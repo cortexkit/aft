@@ -22,13 +22,15 @@ AFT uses these modules when they are there:
 
 - [Approvals](https://docs.cortexkit.io/modules/cingulate) shows AFT's questions in the Alfonso apps and lists what you allowed.
 - [Credential Vault](https://docs.cortexkit.io/modules/claustrum) keeps the keys and other secrets that AFT may use.
-- [Local AI Engine](https://docs.cortexkit.io/modules/synapse) runs the models for meaning search on your computer.
+- [Local AI Engine](https://docs.cortexkit.io/modules/synapse) runs the models for search by meaning on your computer.
 - [Service Connections](https://docs.cortexkit.io/modules/plexus) holds the GitHub bots that agents write as.
 - [Remote Builds](https://docs.cortexkit.io/modules/motor) runs commands on a build server.
 - [Fonsos and Projects](https://docs.cortexkit.io/modules/entorhinal) knows your projects and the GitHub identity of each Fonso.
 - [Connected Devices](https://docs.cortexkit.io/modules/callosum) lets a Fonso on another of your computers ask to work in a folder on this one.
 
 ## How to use it
+
+Run the commands on this page in a terminal on the computer where CortexKit runs.
 
 ### Start using AFT
 
@@ -94,14 +96,14 @@ The [Settings](#settings) part shows what each level writes for AFT. You can als
 
 ### Change settings
 
-Use the Settings page in the Alfonso apps, or edit the settings file. The file is JSON with comments.
+In the Alfonso app, open Settings and choose Agent Foundational Toolkit. Or edit the settings file, which is JSON with comments. A name such as `/sandbox/escape` on this page is the setting `escape` inside `sandbox`.
 
 | Settings | macOS and Linux | Windows |
 | --- | --- | --- |
 | Yours | `~/.config/cortexkit/aft.jsonc` | `%APPDATA%\cortexkit\aft.jsonc` |
 | A project's | `.cortexkit/aft.jsonc` in the project folder | the same |
 
-If `XDG_CONFIG_HOME` is set, AFT looks for `cortexkit/aft.jsonc` in that folder instead. A project's settings go on top of yours, but a project can't loosen the settings that protect you. CortexKit reads them only from a project folder that you approved.
+If `XDG_CONFIG_HOME` is set, AFT looks for `cortexkit/aft.jsonc` in that folder instead. If both files have the same setting, the project's one counts there. But a project can't weaken the settings that protect you. CortexKit reads them only from a project folder that you approved.
 
 After you edit the file, check that CortexKit accepts it:
 
@@ -120,7 +122,7 @@ To name a co-author in the commits that agents make, set `/git/co_author`.
 
 ### Use a paid provider for search
 
-Under CortexKit, meaning search runs on your computer. It needs a model, which you download once with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB). Until then, search works with text and names. To use an online provider instead, save its key in Credential Vault. Then name the key in your settings. Don't write the key itself there:
+Search by meaning finds code by what it does. Under CortexKit, it runs on your computer and needs a model, which you download once with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB). Until then, search works with text and names. To use an online provider instead, save its key in Credential Vault. Then name the key in your settings. Don't write the key itself there:
 
 ```jsonc
 {
@@ -159,7 +161,7 @@ Setup finds the coding apps on your computer, asks which ones should use AFT, an
 
 - Your coding app asks the questions. There are no cards and no Permissions page.
 - Agents can't ask to leave the sandbox, use saved secrets or use a build server.
-- Meaning search uses a small model on your processor. AFT downloads it at first use.
+- Search by meaning uses a small model on your processor. AFT downloads it at first use.
 - Pi and OMP don't get the tools for patches and for finding files by name.
 
 ## Features
@@ -173,12 +175,12 @@ Setup finds the coding apps on your computer, asks which ones should use AFT, an
 - Format a file after an edit, and check it for errors, if you turn that on.
 - Undo the last step, or go back to a saved point. AFT keeps up to 20 steps for each file. It removes the steps of a session that has been idle for 72 hours, and saved points after 14 days.
 
-AFT outlines these languages: TypeScript, JavaScript, Python, Rust, Go, C, C++, C#, CUDA, Metal, Zig, Java, Kotlin, Scala, Swift, Ruby, PHP, Lua, Perl, Pascal, R, Groovy, Objective-C, Solidity, Nix, Bash, HTML, SCSS, Vue, Markdown, YAML, JSON and TOML. For Luau, SystemVerilog and HLSL (shader files), it downloads a small add-on the first time a project needs it. After that, it works without a network. SystemVerilog files aren't part of meaning search. Text search works in every text file.
+AFT outlines these languages: TypeScript, JavaScript, Python, Rust, Go, C, C++, C#, CUDA, Metal, Zig, Java, Kotlin, Scala, Swift, Ruby, PHP, Lua, Perl, Pascal, R, Groovy, Objective-C, Solidity, Nix, Bash, HTML, SCSS, Vue, Markdown, YAML, JSON and TOML. For Luau, SystemVerilog and HLSL (shader files), it downloads a small add-on the first time a project needs it. After that, it works without a network. SystemVerilog files aren't part of search by meaning. Text search works in every text file.
 
 ### Search
 
 - Text and file name search work at once, even while AFT still builds its index. An answer says when it isn't complete.
-- Meaning search finds code by what it does, also if you don't know the right word. It covers code files, not documents.
+- Search by meaning finds code by what it does, also if you don't know the right word. It covers code files, not documents.
 - A ranking model puts the best results first when the question is a sentence.
 
 ### Commands
@@ -218,7 +220,7 @@ On the phone, you answer cards and remove permissions. AFT itself runs on your c
 
 AFT runs in your user account, so AFT itself can open every file that you can open. It limits what it does for an agent:
 
-- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts of its own Git project without a question. Workers can't.
+- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts (working copies) of its own Git project without a question. Workers can't.
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
 - **File tools always refuse some saved logins:** the SSH, GPG, AWS, Google Cloud and Azure folders. For the others, such as the GitHub, Docker, npm, Python, Kubernetes and Cargo logins, they ask you, as for any place outside the project. If you chose `allow` for `/file_access/outside_project`, they open them without a question. To close such a file always, add it to `/sandbox/read_deny`.
 - **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
@@ -236,7 +238,7 @@ On macOS:
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
 | `credentials` | Closes your saved logins, the macOS keychain, your SSH agent and the paths in `/sandbox/read_deny`. Protects the folders in `/sandbox/write_deny` from changes. | All other files, for reading and changing. |
-| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings, the programs that start when you log in and other checkouts that AFT knows from changes. | Other files. Secrets in places that AFT doesn't know. |
+| `standard` | Also closes CortexKit's own data. Commands can't change your shell start-up files, your Git settings, the programs that start when you log in, or other checkouts that AFT knows. | Other files. Secrets in places that AFT doesn't know. |
 | `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. | Reading most files. |
 
 On Linux with bubblewrap, a small program that hides files from a command:
@@ -245,7 +247,7 @@ On Linux with bubblewrap, a small program that hides files from a command:
 | --- | --- | --- |
 | `off` | No fence. | Everything that you can do yourself. |
 | `credentials` | Closes your saved logins, your SSH agent and the paths in `/sandbox/read_deny`. Protects the folders in `/sandbox/write_deny` from changes. | All other files, for reading and changing. |
-| `standard` | Also closes CortexKit's own data. Protects your shell start-up files, your Git settings and other checkouts that AFT knows from changes. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
+| `standard` | Also closes CortexKit's own data. Commands can't change your shell start-up files, your Git settings, or other checkouts that AFT knows. | Other files. A protected settings file that doesn't exist yet can be created in the project. |
 | `strict` | Commands can write only in the project, in folders that you added, in temporary folders and in the caches of build tools. They can read little more than that and the system's own files. Needs Linux 6.2 or newer; without it, AFT refuses the command. | Some connections to other programs on the computer. |
 
 On Linux without bubblewrap:
@@ -273,7 +275,7 @@ On Windows:
 | `standard` | Also protects settings files in the project from changes by workers. | The same. |
 | `strict` | Also blocks workers from shared build helpers on the computer. | The same. |
 
-The Windows sandbox needs Windows 11 build 26100.9278, 26200.9278 or later. It also needs PowerShell 7, or Git Bash from Git for Windows 2.98 or later. If something is missing, a level that you chose yourself makes AFT refuse the command. If you chose nothing, commands run without a fence.
+The Windows sandbox needs Windows 11, build 26100.9278 or a later 26100 build, or build 26200.9278 or later. The command `winver` shows yours. It also needs PowerShell 7, or Git Bash from Git for Windows 2.98 or later. If something is missing, a level that you chose yourself makes AFT refuse the command. If you chose nothing, commands run without a fence.
 
 On every system:
 
@@ -289,7 +291,7 @@ On every system:
 With `/github/shim` on, AFT checks each `gh` command that an agent runs:
 
 - **Reading** passes, with your own GitHub login.
-- **Posting** goes out as the GitHub bot of the repository. Examples are a comment, a review, a new issue or a pull request. If the repository has no bot, AFT refuses, unless the agent says `GH_SHIM_BYPASS=operator`. Then it posts with your login, and AFT writes it to a list.
+- **Posting** goes out as the GitHub bot of the repository. Examples are a comment, a review, a new issue or a pull request. If the repository has no bot, AFT refuses, unless the agent puts `GH_SHIM_BYPASS=operator` in front of the command. Then it posts with your login, and AFT writes it to a list.
 - **Managing** is refused at first. Examples are a merge, a release and repository settings. An agent can run such a command under your login only if it says `GH_SHIM_BYPASS=operator`. AFT writes each of these to a list. The words are only a statement by the agent; they don't prove that you agreed.
 - **Commands that AFT doesn't know** are refused, and so are changes to your GitHub login.
 - **Workers** can only read.
@@ -317,7 +319,7 @@ With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` 
 | Indexes, copies for undo, command output and logs | `~/.local/share/cortexkit/aft` | `%LOCALAPPDATA%\cortexkit\aft` |
 | Downloaded language servers | `~/.cache/aft` | `%LOCALAPPDATA%\aft` |
 
-`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result. While it runs, it also deletes other data that nobody needs any more: the index of a checkout that nobody used for a week, web pages after a day, and undo and code check data of folders that are gone. The next use of a checkout builds its index again.
+`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result. It also deletes data that nobody needs any more: indexes that nobody used for a week, web pages after a day, and the undo steps and check results of deleted folders. The next use of a checkout builds its index again.
 
 ### What leaves your computer
 
@@ -325,7 +327,7 @@ AFT itself connects to other computers mainly in these cases:
 
 - **Search:** if you choose an online provider, it gets pieces of your code and your search text. The default provider under CortexKit runs on your computer.
 - **Web pages:** when an agent opens an address, AFT gets the page. It refuses addresses in your own network unless you turn on `/url_fetch_allow_private`.
-- **Downloads:** language servers come from npm and GitHub, and add-ons for some languages from GitHub. A local search model can be downloaded, too. AFT waits seven days before it uses a new language server version, unless you pin a version in `/lsp/versions`.
+- **Downloads:** language servers come from npm and GitHub, and add-ons for some languages from GitHub. A local search model can be downloaded, too. AFT waits seven days before it uses a new version of a language server, because a harmful one is usually found by then. In `/lsp/versions` you can name the version yourself.
 - **Updates:** if you use AFT as a plugin for OpenCode, the plugin checks for a newer version.
 - **Saved secrets:** a web request with a placeholder goes to the address that the secret is meant for.
 - **GitHub:** what agents read and write there.
@@ -2001,7 +2003,7 @@ Apple's developer tools aren't installed. Run `xcode-select --install`, then res
 ### Search finds too little
 
 - **The index isn't ready.** For a new or large project, it takes some minutes. Text search works in the meantime.
-- **Meaning search is off or can't reach its model.** Run `ck health aft` and `ck health synapse`. For an online provider, check the credential's name in `/semantic/api_key`.
+- **Search by meaning is off or can't reach its model.** Run `ck health aft` and `ck health synapse`. For an online provider, check the credential's name in `/semantic/api_key`.
 - **The file is left out.** Look in `.gitignore` and `.aftignore`. In a very large project, raise `/semantic/max_files`.
 
 ### No errors are shown for a file
