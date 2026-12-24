@@ -86,7 +86,8 @@ fn register_agent_kind(
     Ok(())
 }
 
-/// Whom the calls of a live scope run for, as the daemon attested it.
+/// Who makes the calls of a live scope, as the daemon attested when it was
+/// registered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScopeRole {
     /// A main agent, or a run of its own that names no parent.

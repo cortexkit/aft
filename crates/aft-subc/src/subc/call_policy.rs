@@ -69,7 +69,7 @@ pub(super) fn head_scope_guard(
 }
 
 /// The session of the head that `identity`'s calls run for: its own, or that
-/// of the agent whose codemode program it is.
+/// of the agent whose program makes the calls.
 fn head_session(identity: &RouteIdentity) -> Option<&str> {
     use subc_protocol::scope::ScopeKind;
     let session = match &identity.run_owner {

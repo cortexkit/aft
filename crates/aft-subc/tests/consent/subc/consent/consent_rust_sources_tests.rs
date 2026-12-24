@@ -354,8 +354,8 @@ async fn worker_rust_sources_floor_still_denies() {
 }
 
 #[tokio::test]
-async fn head_explicit_ask_does_not_get_worker_rust_grants() {
-    if !in_rust_home("head_explicit_ask_does_not_get_worker_rust_grants", false) {
+async fn head_that_asks_reads_rust_sources_like_its_worker() {
+    if !in_rust_home("head_that_asks_reads_rust_sources_like_its_worker", false) {
         return;
     }
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -367,8 +367,7 @@ async fn head_explicit_ask_does_not_get_worker_rust_grants() {
             1,
         )
         .await;
-    assert_eq!(code(&response), "access_pending", "{response}");
-    assert_eq!(f.fake.calls("consent.request").len(), 1);
+    assert_no_ask(&f, &response);
 }
 
 #[tokio::test]
@@ -392,8 +391,11 @@ async fn worker_codemode_inherits_rust_read_grants() {
 // Policies built by the subc layer itself (consent head checks, launch-param
 // validation) must hold the same built-in grants the tool checks above see.
 #[tokio::test]
-async fn worker_scope_policy_holds_rust_read_grants() {
-    if !in_rust_home("worker_scope_policy_holds_rust_read_grants", false) {
+async fn worker_and_head_scope_policies_hold_rust_read_grants() {
+    if !in_rust_home(
+        "worker_and_head_scope_policies_hold_rust_read_grants",
+        false,
+    ) {
         return;
     }
     use aft_engine::access_policy::{AccessDecision, AccessOperation};
@@ -405,7 +407,7 @@ async fn worker_scope_policy_holds_rust_read_grants() {
     let conn = db.lock().unwrap();
     for (identity, expected) in [
         (&f.worker, AccessDecision::Allow),
-        (&f.head, AccessDecision::Ask),
+        (&f.head, AccessDecision::Allow),
     ] {
         let policy =
             access_grants::policy_for_scope(&conn, &access_grants::scope_key(identity), &f.ctx)

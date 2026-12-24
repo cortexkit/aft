@@ -141,8 +141,8 @@ async fn head_bash_folder_question_follows_the_setting() {
             }
         }
     }
-    // Without the shell permission check, a command that stays in its sandbox
-    // is never read for its paths: its sandbox is the limit.
+    // Without the shell permission check, AFT doesn't look for paths in a
+    // command that stays in its sandbox: the sandbox is the limit.
     f.ctx
         .update_config(|config| config.bash_permissions = false);
     let reply = run(4).await;
