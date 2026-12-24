@@ -69,7 +69,10 @@ pub(super) fn scan(
     if !super::capturing_omitted_targets() || super::list_arguments::active() {
         return None;
     }
-    let (line, matched) = written_out(command, cwd, syntax, cdpath)?;
+    let (line, matched) = match written_out(command, cwd, syntax, cdpath) {
+        Ok(line) => line?,
+        Err(TooDeep) => return Some(vec![super::parse_failed_ask(true)]),
+    };
     // The commands as typed, for the rules that name them. What this scan
     // found out about paths is replaced by the scan of the new line.
     let (typed, _) = super::capture_omitted_targets(|| scan(command));
@@ -89,20 +92,25 @@ pub(super) fn scan(
     Some(merged)
 }
 
-/// The new line, and the places of the names its wildcards matched.
+/// A word holds more braces than the scan reads.
+#[derive(Debug, PartialEq, Eq)]
+struct TooDeep;
+
+/// The new line, and the places of the names its wildcards matched. `None`
+/// when nothing in `command` needs writing out.
 fn written_out(
     command: &str,
     cwd: &Path,
     syntax: ShellSyntax,
     cdpath: bool,
-) -> Option<(String, Vec<PathBuf>)> {
+) -> Result<Option<(String, Vec<PathBuf>)>, TooDeep> {
     if !matches!(syntax, ShellSyntax::Bash | ShellSyntax::Posix)
         || !(command.contains(['*', '?', '[', '{', '~', '$']))
         || SHELL_SETTINGS
             .iter()
             .any(|name| std::env::var_os(name).is_some())
     {
-        return None;
+        return Ok(None);
     }
     let home = std::env::var("HOME").ok();
     let mut writer = Writer {
@@ -119,15 +127,19 @@ fn written_out(
     };
     let mut line = command.to_owned();
     for _ in 0..MAX_ROUNDS {
-        let Some(next) = writer.round(&line) else {
+        let next = writer.round(&line);
+        if writer.budget.too_deep {
+            return Err(TooDeep);
+        }
+        let Some(next) = next else {
             break;
         };
         if next.len() > MAX_BYTES {
-            return None;
+            return Ok(None);
         }
         line = next;
     }
-    (line != command).then_some((line, writer.matched))
+    Ok((line != command).then_some((line, writer.matched)))
 }
 
 /// The paths that `raw`, a word with a wildcard, may stand for. Empty when it
@@ -483,7 +495,7 @@ impl Writer<'_> {
     /// the shell does that first: `$f{a,b}` is `$fa $fb`. `None` when it has
     /// none, and `Some(None)` when what they give isn't known.
     fn spread(
-        &self,
+        &mut self,
         line: &Line<'_, '_>,
         node: Node<'_>,
         variable: &str,
@@ -496,7 +508,7 @@ impl Writer<'_> {
             for word in line.arguments(command).unwrap_or_default() {
                 let raw = node_text(line.source, word);
                 if raw.contains(&format!("${variable}")) && braces::any(raw) {
-                    let Some(words) = braces::spread_beside(raw, variable) else {
+                    let Some(words) = braces::spread_beside(raw, variable, &mut self.budget) else {
                         return Some(None);
                     };
                     edits.push((word.byte_range(), words));

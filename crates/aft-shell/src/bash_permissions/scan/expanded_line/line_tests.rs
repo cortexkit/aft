@@ -30,7 +30,9 @@ impl Project {
     }
 
     fn written(&self, line: &str, syntax: ShellSyntax) -> String {
-        written_out(line, &self.root, syntax, false).map_or_else(|| line.into(), |(line, _)| line)
+        written_out(line, &self.root, syntax, false)
+            .unwrap()
+            .map_or_else(|| line.into(), |(line, _)| line)
     }
 
     /// Each line stays as written, so it keeps its question.
@@ -88,4 +90,30 @@ fn braces_are_spread_before_variables_are_read() {
         ("cat ${HOME}{x,y}", &format!("cat {home}x {home}y")),
         ("cat {$HOME,x}/b", &format!("cat {home}/b x/b")),
     ]);
+}
+
+/// Every level of braces takes a level of the stack.
+#[test]
+fn a_line_with_too_many_braces_in_a_word_is_unreadable() {
+    let project = Project::new(&["a"]);
+    for word in [
+        "{}".repeat(5_000),
+        "{a,".repeat(5_000) + "b" + &"}".repeat(5_000),
+        format!("{{{}}}", vec!["{1..4000}"; 1_000].join(",")),
+    ] {
+        for line in [format!("cat {word}"), format!("for f in {word}; do cat a; done")] {
+            let (asks, _) = super::super::capture_omitted_targets(|| {
+                super::super::scan_with_syntax(
+                    &line,
+                    &project.root,
+                    &project.root,
+                    None,
+                    ShellSyntax::Bash,
+                )
+            });
+            assert!(asks.iter().any(|ask| ask.unreadable), "{} bytes", line.len());
+        }
+        assert!(possible_paths(&format!("{word}*"), Some(&project.root)).is_empty());
+    }
+    project.gives(&[(&format!("cat {}", "{}".repeat(50)), &format!("cat '{}'", "{}".repeat(50)))]);
 }

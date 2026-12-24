@@ -48,6 +48,8 @@ pub(super) struct Found {
 pub(super) struct Budget {
     entries: usize,
     words: usize,
+    /// Whether a word holds more braces than the scan reads.
+    pub(super) too_deep: bool,
 }
 
 impl Budget {
@@ -55,6 +57,7 @@ impl Budget {
         Self {
             entries: MAX_ENTRIES,
             words: MAX_WORDS,
+            too_deep: false,
         }
     }
 
@@ -99,7 +102,7 @@ fn text(word: &[Ch]) -> String {
 /// The words bash makes of `raw`; `None` when the scan can't tell.
 pub(super) fn expand(raw: &str, setting: &Setting<'_>, budget: &mut Budget) -> Option<Found> {
     let raws = if setting.braces {
-        braces::spread(raw)?
+        braces::spread(raw, budget)?
     } else if braces::any(raw) {
         // Shells disagree about braces here.
         return None;

@@ -1,7 +1,10 @@
 //! Brace expansion of a word as written. The shell does it first, and only
 //! then reads variables, `~` and quotes: `$HOME{a,b}` is `$HOMEa $HOMEb`.
 
-use super::words::MAX_WORDS;
+use super::words::{Budget, MAX_WORDS};
+
+/// Braces in one word. Reading them goes one call deeper for each.
+const MAX_BRACES: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -20,11 +23,15 @@ struct Part<'a> {
 
 /// The words, as written, that the shell makes of the braces in `raw`. `None`
 /// when that isn't certain.
-pub(super) fn spread(raw: &str) -> Option<Vec<String>> {
+pub(super) fn spread(raw: &str, budget: &mut Budget) -> Option<Vec<String>> {
     if !raw.contains('{') {
         return Some(vec![raw.to_owned()]);
     }
     let parts = parts(raw)?;
+    if parts.iter().filter(|part| part.kind == Kind::Open).count() > MAX_BRACES {
+        budget.too_deep = true;
+        return None;
+    }
     expand(&parts)
 }
 
@@ -199,8 +206,8 @@ fn range(inner: &str) -> Option<Vec<String>> {
 
 /// `raw` with its braces spread, for a word in a loop over `variable`.
 /// `None` also when a part of a brace would give `$variable` another name.
-pub(super) fn spread_beside(raw: &str, variable: &str) -> Option<String> {
-    let words = spread(raw)?;
+pub(super) fn spread_beside(raw: &str, variable: &str, budget: &mut Budget) -> Option<String> {
+    let words = spread(raw, budget)?;
     let longer = |word: &String| {
         parts(word).is_none_or(|parts| {
             parts.iter().any(|part| {
