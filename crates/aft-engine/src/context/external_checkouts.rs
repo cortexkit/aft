@@ -176,6 +176,14 @@ impl AppContext {
         self.data_checkout.lock().clone()
     }
 
+    /// Whether this context only searches a checkout another context opened
+    /// (see [`Self::pin_data_checkout`]). Such a context has no call graph
+    /// whatever the `indexes.callgraph` setting says.
+    #[doc(hidden)]
+    pub fn searches_pinned_checkout(&self) -> bool {
+        self.data_checkout_pinned.load(Ordering::Acquire)
+    }
+
     fn holds_project_folder_index(&self) -> bool {
         self.project_folder_index_held
             .load(std::sync::atomic::Ordering::Acquire)

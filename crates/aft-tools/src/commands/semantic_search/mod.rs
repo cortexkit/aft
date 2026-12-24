@@ -1499,7 +1499,7 @@ fn handle_split_search<'a>(
     disclose_missing_on_disk(ranked.missing_on_disk, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
     if let Some(gaps) = &semantic.checkout_gaps {
-        gaps.disclose(project_root, &mut text, &mut extras);
+        gaps.disclose(ctx, req, &ranked.results, &mut text, &mut extras);
     }
     meaning_off::record(&mut extras, semantic.off);
     let partial = (!semantic.served && semantic.off.is_none())
@@ -6087,7 +6087,7 @@ fn handle_semantic_or_hybrid_search(
         let mut escalation_extras = serde_json::Map::new();
         if let Some(gaps) = &semantic_gaps {
             let mut note = String::new();
-            gaps.disclose(project_root, &mut note, &mut escalation_extras);
+            gaps.disclose(ctx, req, &[], &mut note, &mut escalation_extras);
             warnings.extend(
                 note.lines()
                     .filter(|line| !line.is_empty())
@@ -6167,7 +6167,7 @@ fn handle_semantic_or_hybrid_search(
     disclose_exact_gaps(&engine_ranking.exact_disclosures, &mut text, &mut extras);
     disclose_index_gaps(&engine_ranking.index_disclosures, &mut text, &mut extras);
     if let Some(gaps) = &semantic_gaps {
-        gaps.disclose(project_root, &mut text, &mut extras);
+        gaps.disclose(ctx, req, &results, &mut text, &mut extras);
     }
 
     search_response(

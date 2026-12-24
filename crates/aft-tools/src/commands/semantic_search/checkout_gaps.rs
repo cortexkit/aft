@@ -4,9 +4,10 @@
 use std::path::{Path, PathBuf};
 
 use super::{
-    callgraph_enrichment_json, project_relative_path, AppContext, IndexEffective, RawRequest,
-    Response, SearchLaneStatus, SemanticResult,
+    callgraph_enrichment_json, project_relative_path, public_query, AppContext, HybridResult,
+    IndexEffective, RawRequest, Response, SearchLaneStatus, SemanticResult,
 };
+use crate::grammar::{manifest_for_path, GrammarManifest};
 
 impl SearchLaneStatus {
     /// The refusal when no lane is ready: `no_search_lanes_enabled` when both
@@ -114,6 +115,37 @@ pub(super) fn data_meaning_search(
     }
 }
 
+/// Whether `text` names the language of `grammar`: its name as a word, or a
+/// file name or pattern with one of its extensions.
+fn names_language(text: &str, grammar: &GrammarManifest) -> bool {
+    let text = text.to_lowercase();
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .any(|word| {
+            word.split('.').any(|part| {
+                part == grammar.language
+                    || (part == "verilog" && grammar.language == "systemverilog")
+            }) || word
+                .trim_end_matches('.')
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| grammar.extensions.iter().any(|e| e == extension))
+        })
+}
+
+/// Whether a reply to `req` with `hits` says that meaning search did not cover
+/// the file at `path`. Only files of languages with a downloaded grammar have
+/// such gaps, and a caller who asked about another language has no use for them.
+fn concerns_language_of(path: &Path, req: &RawRequest, hits: &[HybridResult]) -> bool {
+    let Some(grammar) = manifest_for_path(path) else {
+        return true;
+    };
+    let pattern = req.params.get("pattern").and_then(|value| value.as_str());
+    names_language(public_query(req), grammar)
+        || pattern.is_some_and(|pattern| names_language(pattern, grammar))
+        || hits.iter().any(|hit| {
+            manifest_for_path(&hit.file).is_some_and(|hit| hit.language == grammar.language)
+        })
+}
+
 /// How many gap paths the response text names before summarizing the rest.
 const CHECKOUT_SEMANTIC_GAP_NAMES: usize = 5;
 
@@ -177,12 +209,18 @@ impl CheckoutSemanticGaps {
         }
     }
 
+    /// Adds the gaps to the reply. The structured gap counts every file; the
+    /// text names a file of a language with a downloaded grammar only when the
+    /// request or a hit concerns that language.
     pub(super) fn disclose(
         &self,
-        project_root: &Path,
+        ctx: &AppContext,
+        req: &RawRequest,
+        hits: &[HybridResult],
         text: &mut String,
         extras: &mut serde_json::Map<String, serde_json::Value>,
     ) {
+        let project_root = &crate::grep_executor::project_root(ctx);
         let relative = |paths: &[PathBuf]| {
             paths
                 .iter()
@@ -194,14 +232,16 @@ impl CheckoutSemanticGaps {
                 .collect::<Vec<_>>()
         };
         let pending = relative(&self.pending);
-        let failed = relative(
-            &self
-                .failed
-                .iter()
+        let failed_rows = |failed: Vec<&(PathBuf, String)>| {
+            failed
+                .into_iter()
                 .take(crate::data_layer::surfaces::INDEX_GAP_PREVIEW)
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>(),
-        );
+                .map(|(path, reason)| {
+                    let path = project_relative_path(path, project_root);
+                    (path.display().to_string(), reason.clone())
+                })
+                .collect::<Vec<_>>()
+        };
         let named = |label: &str, paths: &[String]| {
             let shown = paths
                 .iter()
@@ -220,28 +260,46 @@ impl CheckoutSemanticGaps {
             }
         };
         let mut lines = Vec::new();
-        let skipped = self
+        let skipped_rows = |skipped: Vec<&serde_json::Value>| {
+            skipped
+                .into_iter()
+                .take(crate::data_layer::surfaces::INDEX_GAP_PREVIEW)
+                .map(|gap| {
+                    let mut gap = gap.clone();
+                    if let Some(path) = gap["path"].as_str() {
+                        gap["path"] =
+                            serde_json::json!(project_relative_path(Path::new(path), project_root));
+                    }
+                    gap
+                })
+                .collect::<Vec<_>>()
+        };
+        // Another checkout is searched without a call graph even when the
+        // person's index is on, so there "the call-graph index is off" is false.
+        let untrue = |gap: &serde_json::Value| {
+            ctx.searches_pinned_checkout() && gap["code"] == "callgraph_off"
+        };
+        let named_skipped = self
             .skipped
             .iter()
-            .take(crate::data_layer::surfaces::INDEX_GAP_PREVIEW)
-            .map(|gap| {
-                let mut gap = gap.clone();
-                if let Some(path) = gap["path"].as_str() {
-                    gap["path"] =
-                        serde_json::json!(project_relative_path(Path::new(path), project_root));
-                }
-                gap
+            .filter(|gap| {
+                let path = Path::new(gap["path"].as_str().unwrap_or_default());
+                !untrue(gap) && concerns_language_of(path, req, hits)
             })
             .collect::<Vec<_>>();
-        for gap in &skipped {
+        let named_skipped_count = named_skipped.len();
+        let named_skipped = skipped_rows(named_skipped);
+        for gap in &named_skipped {
             lines.push(format!(
                 "{}: {}",
                 gap["path"].as_str().unwrap_or_default(),
                 gap["message"].as_str().unwrap_or_default()
             ));
         }
-        let preview =
-            crate::data_layer::surfaces::parse_gap_preview(skipped.len(), self.skipped.len());
+        let preview = crate::data_layer::surfaces::parse_gap_preview(
+            named_skipped.len(),
+            named_skipped_count,
+        );
         if let Some(trailer) = crate::subc_format::render_envelope_trailer(&preview) {
             lines.push(trailer);
         }
@@ -251,12 +309,19 @@ impl CheckoutSemanticGaps {
         if !pending.is_empty() {
             lines.push(named("not yet embedded", &pending));
         }
-        for (path, (_, reason)) in failed.iter().zip(&self.failed) {
+        let named_failed = self
+            .failed
+            .iter()
+            .filter(|(path, _)| concerns_language_of(path, req, hits))
+            .collect::<Vec<_>>();
+        let named_failed_count = named_failed.len();
+        let named_failed = failed_rows(named_failed);
+        for (path, reason) in &named_failed {
             lines.push(format!("{path}: {reason}"));
         }
-        let failed_preview =
-            crate::data_layer::surfaces::parse_gap_preview(failed.len(), self.failed.len());
-        if let Some(trailer) = crate::subc_format::render_envelope_trailer(&failed_preview) {
+        let preview =
+            crate::data_layer::surfaces::parse_gap_preview(named_failed.len(), named_failed_count);
+        if let Some(trailer) = crate::subc_format::render_envelope_trailer(&preview) {
             lines.push(trailer);
         }
         if self.unvouched {
@@ -276,19 +341,23 @@ impl CheckoutSemanticGaps {
                 self.past_cap
             ));
         }
+        let skipped = skipped_rows(self.skipped.iter().collect());
+        let preview =
+            crate::data_layer::surfaces::parse_gap_preview(skipped.len(), self.skipped.len());
+        let failed = failed_rows(self.failed.iter().collect());
+        let failed_preview =
+            crate::data_layer::surfaces::parse_gap_preview(failed.len(), self.failed.len());
         extras.insert("complete".into(), serde_json::json!(false));
         let mut gap = serde_json::json!({
             "pending": pending,
-            "failed": failed,
+            "failed": failed.iter().map(|(path, _)| path).collect::<Vec<_>>(),
             "unvouched": self.unvouched,
             "unavailable": self.unavailable,
         });
         if !failed.is_empty() {
-            gap["failed_files"] = serde_json::json!(self
-                .failed
+            gap["failed_files"] = serde_json::json!(failed
                 .iter()
-                .zip(&failed)
-                .map(|((_, reason), path)| serde_json::json!({"path":path,"reason":reason}))
+                .map(|(path, reason)| serde_json::json!({"path":path,"reason":reason}))
                 .collect::<Vec<_>>());
             gap["failed_files_count"] = serde_json::json!(self.failed.len());
             gap["failed_files_omitted"] = serde_json::json!(self.failed.len() - failed.len());
@@ -313,5 +382,96 @@ impl CheckoutSemanticGaps {
             text.push('\n');
             text.push_str(&line);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(root: &Path) -> AppContext {
+        crate::tools_test_support::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.to_path_buf()),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn hit(file: PathBuf) -> HybridResult {
+        HybridResult {
+            file,
+            name: "render".into(),
+            kind: crate::symbols::SymbolKind::Function,
+            start_line: 0,
+            end_line: 0,
+            exported: false,
+            score: 0.5,
+            source: "lexical",
+            semantic_score: None,
+            lexical_score: Some(0.5),
+            hybrid_boosted: false,
+            exact: false,
+            textual_evidence: false,
+            fusion_score: 0.0,
+            snippet: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_reply_names_only_the_languages_a_question_or_a_hit_concerns() {
+        const FAILED: &str = "outline failed";
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ctx = context(&root);
+        let skipped = |file: &str, language: &str| {
+            let message = format!("{language} was not covered");
+            serde_json::json!({"code":"callgraph_off", "language":language, "path":root.join(file), "message":message})
+        };
+        let gaps = CheckoutSemanticGaps {
+            skipped: vec![
+                skipped("symbols.luau", "luau"),
+                skipped("LICENSE.luau", "luau"),
+                skipped("shaders/sky.hlsl", "hlsl"),
+            ],
+            failed: vec![(root.join("broken.v"), FAILED.into())],
+            ..CheckoutSemanticGaps::unavailable("test".into())
+        };
+        let disclosed = |params: serde_json::Value, hits: &[&str]| {
+            let req = RawRequest {
+                id: "gaps".into(),
+                command: "semantic_search".into(),
+                session_id: None,
+                lsp_hints: None,
+                params,
+            };
+            let hits: Vec<_> = hits.iter().map(|file| hit(root.join(file))).collect();
+            let (mut text, mut extras) = (String::new(), serde_json::Map::new());
+            gaps.disclose(&ctx, &req, &hits, &mut text, &mut extras);
+            // The structured gap still counts every file.
+            assert_eq!(extras["complete"], false);
+            assert_eq!(extras["semantic_gap"]["skipped_files_count"], 3);
+            assert_eq!(extras["semantic_gap"]["failed_files_count"], 1);
+            ["luau was", "hlsl was", FAILED].map(|line| text.contains(line))
+        };
+        let query = |query: &str| serde_json::json!({ "query": query });
+        let rust = "how does the Rust renderer value its frames";
+        assert_eq!(disclosed(query(rust), &["src/lib.rs"]), [false; 3]);
+        assert_eq!(disclosed(query(rust), &["a.luau"]), [true, false, false]);
+        for (asked, expected) in [
+            ("where does Luau code load modules?", [true, false, false]),
+            ("what is in symbols.luau.", [true, false, false]),
+            ("the HLSL sky shader", [false, true, false]),
+            (
+                "which Verilog module drives the clock",
+                [false, false, true],
+            ),
+            ("ports in *.sv files", [false, false, true]),
+        ] {
+            assert_eq!(disclosed(query(asked), &[]), expected, "{asked}");
+        }
+        let split = serde_json::json!({"query": rust, "pattern": r"sky\.hlsl"});
+        assert_eq!(disclosed(split, &[]), [false, true, false]);
     }
 }
