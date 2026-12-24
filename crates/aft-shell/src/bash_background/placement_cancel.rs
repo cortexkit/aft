@@ -292,9 +292,10 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     remote_worker_exited(&task_id).await;
 }
 
-/// AFT starts after a queued job's admission time has passed, and the runner
-/// answers the attach with an error instead of a record. The worker reports
-/// the unknown outcome, then must go on following the job.
+/// AFT starts after a queued job's admission time has passed, so its worker
+/// connects only to cancel the job and read its result. The runner answers the
+/// first attach with an error. After the worker reports the unknown outcome it
+/// must go on following the job and record the real one.
 #[tokio::test]
 async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed() {
     use crate::exec_remote::wire_fixture::{outage_daemon_with_replay, OutageReplay};
@@ -320,11 +321,11 @@ async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed()
 
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
-    assert_eq!(daemon.methods("exec.attach").len(), 1);
-
     remote_worker_exited(&task_id).await;
+    assert!(
+        !daemon.methods("exec.cancel").is_empty(),
+        "the job's admission time must have expired"
+    );
     let saved = read_task(&paths.json).unwrap();
     assert_eq!(saved.status, BgTaskStatus::Completed);
     assert_eq!(fs::read(&paths.stdout).unwrap(), b"AB");

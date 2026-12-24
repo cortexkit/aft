@@ -631,6 +631,7 @@ impl ExecRemoteClient {
         let return_retry = return_request.clone().map(|run| (self.clone(), run));
         Ok(RemoteStream {
             subscription,
+            client: self.clone(),
             consumer,
             lookahead: None,
             finished: false,
@@ -746,6 +747,9 @@ type PendingReturnRetry =
 /// ID. Persist its resume point before dropping when recovery is needed.
 pub struct RemoteStream {
     subscription: Subscription,
+    /// Dropping the last client closes the connection that carries this
+    /// stream, so the stream keeps one for callers that connect only to attach.
+    client: ExecRemoteClient,
     consumer: StreamConsumer,
     lookahead: Option<Vec<u8>>,
     finished: bool,
@@ -820,6 +824,7 @@ impl RemoteStream {
                 self.pending_return_retry = None;
                 let next = result?;
                 self.subscription = next.subscription;
+                self.client = next.client;
                 self.consumer = next.consumer;
                 self.sent_at = next.sent_at;
                 self.end_error = None;
