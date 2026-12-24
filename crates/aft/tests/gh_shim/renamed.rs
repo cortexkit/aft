@@ -6,8 +6,8 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use super::*;
 
-/// Answers like `gh api` for repositories with several fates, and writes down
-/// every question and every other start.
+/// Answers which name a repository has today: another one, the same, none, or
+/// no answer at all. Writes down every question and every other start.
 const FAKE_GH: &str = r#"#!/bin/sh
 case "$*" in
 "api repos/"*" --hostname github.com --jq .full_name")

@@ -1,6 +1,6 @@
 //! Writes that name a bot's repository by a former name.
 
-use super::super::former_names::tests::GitHub;
+use super::super::former_names::{self, tests::GitHub};
 use super::super::live_owners::OwnerList;
 use super::super::speech_policy_tests::Env;
 use super::tests::*;
@@ -341,7 +341,9 @@ fn github_is_asked_only_about_a_write_without_a_bot() {
         assert_eq!(route(&comment_on(FORMER)), "governed");
     }
     assert_eq!(github.asked(), [""; 0]);
+    assert!(!former_names::leads_to_a_bot(FORMER));
     assert_eq!(route(&comment_on(FORMER)), "renamed");
+    assert!(former_names::leads_to_a_bot(FORMER), "the daemon finds it");
     assert_eq!(route(&comment_on(FORMER)), "renamed");
     assert_eq!(github.asked(), [FORMER]);
 }

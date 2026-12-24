@@ -88,7 +88,7 @@ pub(super) fn decide(
         };
         let renamed = rewrite(args, repository, &today);
         if *spelled && renamed == args {
-            // It stands in a form that can't be replaced here.
+            // The command spells the name in a way that `rewrite` can't replace.
             let text = live_owners::target_unread(&write_command(args), Some(&today));
             return Some(Decision::Refused(text));
         }

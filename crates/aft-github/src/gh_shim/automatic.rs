@@ -288,8 +288,9 @@ fn decide_command(
             let targets = renamed::targets(args, cwd, bots);
             renamed::decide(args, &targets, bots, root).unwrap_or(Decision::Plain)
         }
-        // This runs nowhere as it is. Only the bot's repository behind a former
-        // name changes that.
+        // The person's `gh` won't get this command. It is only worth a question
+        // whether the bot can send it, because it names the bot's repository by
+        // a former name.
         decision => {
             if named::bot(args, bots).is_some() || api_rules::command_is_hidden(args) {
                 return decision;
