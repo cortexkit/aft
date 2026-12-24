@@ -14,6 +14,9 @@ pub(super) fn kill(cgroup: &Path) -> io::Result<()> {
 pub(crate) struct ListingFaults {
     /// Fail every `pidfd_open` with this errno (EMFILE: no descriptors left).
     pub pidfd_errno: Option<i32>,
+    /// Answer `pidfd_open` for a process that is gone with this errno instead
+    /// of ESRCH (EINVAL: an older kernel asked about a reaped group leader).
+    pub gone_errno: Option<i32>,
     /// Refuse every `pidfd_send_signal` with this errno (EPERM: a sandbox that
     /// lets AFT open a pidfd but not signal through it).
     pub signal_errno: Option<i32>,
@@ -174,7 +177,24 @@ fn member_pids(cgroup: &Path) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
+/// Open a pidfd for `pid`; ESRCH means that no such process is left. Older
+/// kernels (6.8 does, 6.18 no longer) answer EINVAL instead for a process that
+/// was reaped while its number still names the process group or session of
+/// another one, as when a command's shell has exited and its child runs on.
+/// EINVAL counts as gone only if signal 0 finds no such process either.
 fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    use crate::process_identity::{probe_process, ProcessLiveness};
+    raw_pidfd_open(pid).map_err(|error| {
+        if error.raw_os_error() == Some(libc::EINVAL)
+            && probe_process(pid).0 == ProcessLiveness::Gone
+        {
+            return io::Error::from_raw_os_error(libc::ESRCH);
+        }
+        error
+    })
+}
+
+fn raw_pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     #[cfg(test)]
     if let Some(errno) = LISTING_FAULTS.with(|slot| slot.borrow().pidfd_errno) {
         return Err(io::Error::from_raw_os_error(errno));
@@ -182,7 +202,15 @@ fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     let pid = libc::pid_t::try_from(pid).map_err(|_| io::Error::from_raw_os_error(libc::ESRCH))?;
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        #[cfg(test)]
+        if let (Some(libc::ESRCH), Some(errno)) = (
+            error.raw_os_error(),
+            LISTING_FAULTS.with(|slot| slot.borrow().gone_errno),
+        ) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        return Err(error);
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
@@ -549,6 +577,29 @@ mod membership_tests {
         assert!(above.contains(&child.id()), "{above:?}");
         assert!(elsewhere.is_empty(), "{elsewhere:?}");
         assert!(!after_exit.contains(&child.id()), "{after_exit:?}");
+    }
+
+    /// EINVAL from `pidfd_open` means that a process is gone only when it is:
+    /// for one that still runs it stays an error, so the scope is not taken for
+    /// empty.
+    #[test]
+    fn task_scope_invalid_pidfd_answer_counts_as_gone_only_for_a_dead_process() {
+        let mut child = sleeper();
+        let pid = child.id();
+        let refused = ListingFaults {
+            pidfd_errno: Some(libc::EINVAL),
+            ..Default::default()
+        };
+        let running = with_listing_faults_for_test(refused, || pidfd_open(pid).unwrap_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let old_kernel = ListingFaults {
+            gone_errno: Some(libc::EINVAL),
+            ..Default::default()
+        };
+        let reaped = with_listing_faults_for_test(old_kernel, || pidfd_open(pid).unwrap_err());
+        assert_eq!(running.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(reaped.raw_os_error(), Some(libc::ESRCH));
     }
 
     /// A process that refuses the signal keeps running: nothing is committed,

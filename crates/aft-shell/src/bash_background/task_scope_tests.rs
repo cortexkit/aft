@@ -2235,65 +2235,45 @@ fn pty_task_runs_in_its_task_scope() {
 
 /// Kernels before 5.14 have no `cgroup.kill`. A scoped kill then ends the
 /// scope's processes with SIGKILL through their pidfds, so a command that
-/// ignores SIGTERM is still stopped and the kill is confirmed.
+/// ignores SIGTERM is still stopped and the kill is confirmed. SIGTERM ends the
+/// command's wrapper first, and older kernels answer `pidfd_open` for that
+/// reaped group leader with EINVAL; both answers must lead to the same result.
 #[test]
 fn task_scope_kill_without_cgroup_kill_sigkills_each_process() {
-    let root = tempfile::tempdir().unwrap();
-    let r = BgTaskRegistry::default();
-    r.inner.shutdown.store(true, Ordering::SeqCst);
-    let id = r
-        .spawn(
-            SpawnPlan::Unsandboxed,
-            "trap '' TERM; echo ready; exec sleep 300",
-            "no-cgroup-kill".into(),
-            root.path().into(),
-            HashMap::new(),
-            super::super::HardKill::Default,
-            None,
-            root.path().into(),
-            8,
-            false,
-            false,
-            None,
-        )
-        .unwrap();
-    let task = r.task(&id).unwrap();
-    until(|| {
-        std::fs::read_to_string(&task.paths.stdout)
-            .unwrap_or_default()
-            .contains("ready")
-    });
-    let pgid = task.lock_state().unwrap().metadata.pgid.unwrap();
-    let members = super::super::process::live_process_group_members(pgid).unwrap();
-    let procs: String = members
-        .identities
-        .iter()
-        .map(|identity| format!("{}\n", identity.pid))
-        .collect();
-    // A scope with processes listed but no `cgroup.kill` file.
-    let cgroup = root.path().join("old-kernel-scope");
-    std::fs::create_dir(&cgroup).unwrap();
-    std::fs::write(cgroup.join("cgroup.procs"), procs).unwrap();
-    r.inner
-        .task_scopes
-        .register(super::super::task_scope::handle_for_test(&id, cgroup));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let killed = super::super::task_scope::with_kill_events_for_test(events.clone(), || {
-        r.kill(&id, "no-cgroup-kill").unwrap()
-    });
-    let stopped = super::super::process::group_exited(pgid);
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
+    for gone_errno in [None, Some(libc::EINVAL)] {
+        let root = tempfile::tempdir().unwrap();
+        let r = BgTaskRegistry::default();
+        // A scope with processes listed but no `cgroup.kill` file.
+        let (id, pgid) = fake_scoped_command(&r, root.path(), "no-cgroup-kill", false, true);
+        assert!(
+            group_pids(pgid).len() > 1,
+            "requires a wrapper that exits before the command"
+        );
+        let faults = super::super::task_scope::ListingFaults {
+            gone_errno,
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let killed = super::super::task_scope::with_kill_events_for_test(events.clone(), || {
+            super::super::task_scope::with_listing_faults_for_test(faults, || {
+                r.kill(&id, "no-cgroup-kill").unwrap()
+            })
+        });
+        let stopped = super::super::process::group_exited(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        assert!(
+            stopped,
+            "gone={gone_errno:?}: the TERM-ignoring command survived the scoped kill"
+        );
+        assert_eq!(killed.info.status, BgTaskStatus::Killed);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["scope-term", "scope-kill", "scope-member-kill"],
+            "gone={gone_errno:?}"
+        );
     }
-    assert!(
-        stopped,
-        "the TERM-ignoring command survived the scoped kill"
-    );
-    assert_eq!(killed.info.status, BgTaskStatus::Killed);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec!["scope-term", "scope-kill", "scope-member-kill"]
-    );
 }
 
 /// When a PTY's scope cannot be ended, the kill still publishes the task's
@@ -2704,6 +2684,10 @@ fn handed_back_wrapper_is_reaped_by_the_watchdog() {
     let (id, pgid) = fake_scoped_command(&r, root.path(), "hand-back", false, true);
     // Neither the scope's processes nor the group can be sent SIGKILL.
     super::super::process::test_hooks::deny_sigkill(pgid);
+    // A stopped process acts on no SIGTERM, so the wrapper outlives the kill.
+    unsafe {
+        libc::kill(pgid, libc::SIGSTOP);
+    }
     let faults = super::super::task_scope::ListingFaults {
         pidfd_errno: Some(libc::EMFILE),
         ..Default::default()
