@@ -1319,9 +1319,9 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     }
     let snapshot = match inspect_preflight(req, &ctx, force_restrict) {
         Ok(snapshot) => snapshot,
-        // Only an answer given here can still become a card: a deferred one is
-        // sent as it is, and a main agent would read about a permission that
-        // nobody was asked for.
+        // Only an answer given here can still be put to the person as a
+        // permission question: a deferred one is sent as it is, and a main
+        // agent would read about a permission that nobody was asked for.
         Err(response)
             if crate::access_policy::linked_worktree::head_session().is_some()
                 && crate::access_policy::is_access_request(&response) =>

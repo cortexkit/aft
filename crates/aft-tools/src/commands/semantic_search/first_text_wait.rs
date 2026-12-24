@@ -23,8 +23,9 @@ pub fn handle_first_index_search_deferred(
     wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
 ) -> crate::response_finalize::DispatchOutcome {
     use crate::response_finalize::{DispatchOutcome, PendingResponse};
-    // A main agent's question must be answered before the search leaves for its
-    // own thread: a deferred answer is sent as it is and never becomes a card.
+    // Find out whether a main agent needs a permission before the search leaves
+    // for its own thread: a deferred answer is sent as it is, so the person
+    // would never be asked.
     if crate::access_policy::linked_worktree::head_session().is_some() {
         if let Some(response) = super::folder_scope::access_request(req, &ctx) {
             return DispatchOutcome::Immediate(response);
