@@ -876,29 +876,73 @@ fn secret_filer_vectors_are_pinned_and_decode_the_published_card_states() {
     );
 }
 
-/// The app on the same computer tells the vault first and then answers the card
-/// without a signed answer.
+/// What Approvals serves to AFT after an answer in the app on the same computer,
+/// recorded from the real program. The app tells the vault first and then
+/// answers the card without a signed answer.
 #[test]
 fn an_answer_from_the_app_on_this_computer_counts_by_its_choice() {
-    let request = "01HF7YAT000000000000000001";
-    let mut record = filer_reply("allowed").unwrap();
-    let card = record.as_object_mut().unwrap();
-    card.remove("secret_use_answer");
-    card.remove("answered_device");
-    card.insert("answered_surface".into(), json!("operator_app"));
-    let with = |member: &str, value: serde_json::Value| {
-        let mut record = record.clone();
-        record[member] = value;
-        decode_secret_record(&record, request)
+    macro_rules! recorded {
+        ($name:literal) => {
+            (
+                $name,
+                include_str!(concat!(
+                    "../../fixtures/desktop-answers-requester-v1/",
+                    $name,
+                    ".json"
+                )),
+            )
+        };
+    }
+    let read = |text: &str, call: &str| -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(text).unwrap()[call]["reply"]["result"].clone()
     };
-    assert_eq!(
-        with("answered_choice_id", json!("allow")),
-        ConsentOutcome::Answered
+    let decode = |record: &serde_json::Value| {
+        let request = record["secret_use"]["items"][0]["request_id"].as_str();
+        decode_secret_record(record, request.unwrap())
+    };
+    for ((name, text), outcome) in [
+        (
+            recorded!("secret-use-api-key-allow"),
+            ConsentOutcome::Answered,
+        ),
+        (
+            recorded!("secret-use-api-key-decline"),
+            ConsentOutcome::Declined,
+        ),
+        (
+            recorded!("secret-use-local-program-allow"),
+            ConsentOutcome::Answered,
+        ),
+        (
+            recorded!("secret-use-local-program-decline"),
+            ConsentOutcome::Declined,
+        ),
+        (
+            recorded!("expired-secret-use-api-key"),
+            ConsentOutcome::Expired,
+        ),
+    ] {
+        for call in ["requester_await", "requester_get"] {
+            assert_eq!(decode(&read(text, call)), outcome, "{name} {call}");
+        }
+    }
+    let phone = read(
+        recorded!("secret-use-api-key-phone-allow").1,
+        "requester_await",
     );
-    assert_eq!(
-        with("answered_choice_id", json!("decline")),
-        ConsentOutcome::Declined
-    );
+    assert!(matches!(
+        decode(&phone),
+        ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
+    ));
+
+    // Without its signed answer, one from another device is a fault.
+    let mut unsigned = phone;
+    unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("secret_use_answer");
+    assert_eq!(decode(&unsigned), ConsentOutcome::Indeterminate);
+    let record = read(recorded!("secret-use-api-key-allow").1, "requester_await");
     for (member, value) in [
         ("answered_choice_id", json!("later")),
         ("answered_choice_id", json!(null)),
@@ -907,8 +951,10 @@ fn an_answer_from_the_app_on_this_computer_counts_by_its_choice() {
         ("answered_device", json!("11111111111111111111111111111111")),
         ("secret_use_answer", json!({"decision":"later"})),
     ] {
+        let mut record = record.clone();
+        record[member] = value.clone();
         assert_eq!(
-            with(member, value.clone()),
+            decode(&record),
             ConsentOutcome::Indeterminate,
             "{member}: {value}"
         );
