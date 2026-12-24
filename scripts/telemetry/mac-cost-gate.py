@@ -322,6 +322,38 @@ def measured_command(argv, log, end):
                     process.wait()
 
 
+def build_release(source, environment, hold_from, duration, end, request_hold):
+    """Build the measured binary; False when no useful measurement fits any more.
+
+    Other jobs share the Mac mini until the hold drains them, and can triple the
+    build time. A build that is still running at hold_from therefore gets the
+    hold then, and may go on for as long as a measurement still fits after it.
+    """
+    argv = ["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"]
+    process = subprocess.Popen(argv, cwd=source, env=environment, start_new_session=True)
+    try:
+        while True:
+            if utcnow() >= hold_from:
+                request_hold()
+            if not enough_time(end, duration):
+                return False
+            try:
+                code = process.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                continue
+            if code:
+                raise subprocess.CalledProcessError(code, argv)
+            return True
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+
+
 def run(args):
     gate = gate_module()
     home = args.home.expanduser().resolve()
@@ -371,17 +403,19 @@ def run(args):
     environment = os.environ.copy()
     environment["CARGO_TARGET_DIR"] = str(home / "target")
     hold = Hold(args.hold_dir, end, args.grant_dir)
-    # A run started inside the measurement window asks for the hold before
-    # building, so MOTOR stops admitting long fleet jobs while the build runs.
-    # An earlier start builds first and asks at 03:00.
-    hold_first = launched >= hold_from
+
+    # From 03:00 on the run holds the Mac mini, so MOTOR stops admitting long
+    # fleet jobs while the rest of the preparation runs.
+    def request_hold():
+        if not hold.created:
+            hold.request()
+
     monitor = None
     try:
-        if hold_first:
-            hold.request()
         print("preparing release binary", flush=True)
-        subprocess.run(["cargo", "build", "--features", "wasm-grammars", "--release", "-p", "agent-file-tools"],
-                       cwd=source, env=environment, check=True, timeout=75 * 60)
+        if not build_release(source, environment, hold_from, duration, end, request_hold):
+            status("not run: too late in the window")
+            return 0
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise RuntimeError(f"prepared binary missing: {binary}")
         print("preparing pinned corpus", flush=True)
@@ -392,8 +426,7 @@ def run(args):
         if not enough_time(end, duration):
             status("not run: too late in the window")
             return 0
-        if not hold_first:
-            hold.request()
+        request_hold()
         if not hold.wait():
             status("not run: machine busy")
             return 0

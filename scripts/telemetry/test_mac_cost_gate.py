@@ -380,9 +380,9 @@ class WrapperTests(unittest.TestCase):
         """Run the wrapper against stand-in folders on an injected clock.
 
         build_until moves the clock to that time when the release build ends;
-        build_error makes the build raise. Returns the step order, the results
-        folder, the times the hold was requested, whether the hold record
-        existed while the build ran, and the seconds spent waiting.
+        build_error is the exit code of a failing build. Returns the step order,
+        the results folder, the times the hold was requested, whether the hold
+        record existed when the build ended, and the seconds spent waiting.
         """
         root = root.resolve()
         script_dir = root / "checkout" / "scripts" / "telemetry"
@@ -410,15 +410,37 @@ class WrapperTests(unittest.TestCase):
             requested_at.append(clock[0])
             real_request(hold)
 
-        def build(argv, **kwargs):
-            self.assertEqual(argv[:2], ["cargo", "build"])
-            self.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(home / "target"))
-            hold_during_build.append((holds / "hold.json").exists())
-            order.append("build")
-            if build_until is not None:
-                clock[0] = build_until
-            if build_error is not None:
-                raise build_error
+        test = self
+
+        class Build:
+            """A cargo process that ends when the clock reaches build_until."""
+
+            pid = 4242
+
+            def __init__(self, argv, **kwargs):
+                test.assertEqual(argv[:2], ["cargo", "build"])
+                test.assertEqual(kwargs["env"]["CARGO_TARGET_DIR"], str(home / "target"))
+                test.assertTrue(kwargs["start_new_session"], "stopping it must not reach the runner")
+                order.append("build")
+                self.ends = build_until or clock[0]
+                self.code = None
+
+            def wait(self, timeout):
+                if self.ends - clock[0] > timedelta(seconds=timeout):
+                    clock[0] += timedelta(seconds=timeout)
+                    raise subprocess.TimeoutExpired("cargo", timeout)
+                clock[0] = max(clock[0], self.ends)
+                hold_during_build.append((holds / "hold.json").exists())
+                self.code = build_error or 0
+                return self.code
+
+            def poll(self):
+                return self.code
+
+        def stop_build(pid, _signal):
+            self.assertEqual(pid, Build.pid)
+            order.append("stop build")
+            Build.wait = lambda process, timeout: 0
 
         def sleep(seconds):
             self.assertGreater(seconds, 0)
@@ -456,7 +478,8 @@ class WrapperTests(unittest.TestCase):
                 patch.object(mac, "utcnow", side_effect=lambda: clock[0]), \
                 patch.object(mac.time, "sleep", side_effect=sleep), \
                 patch.object(mac, "gate_module", return_value=fake_gate), \
-                patch.object(mac.subprocess, "run", side_effect=build), \
+                patch.object(mac.subprocess, "Popen", Build), \
+                patch.object(mac.os, "killpg", side_effect=stop_build), \
                 patch.object(mac, "command_output", side_effect=output_for), \
                 patch.object(mac.Hold, "request", request), \
                 patch.object(mac.Hold, "wait", admit), \
@@ -467,7 +490,7 @@ class WrapperTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "fixture measurement failure"):
                     mac.run(args)
             elif build_error is not None:
-                with self.assertRaises(type(build_error)):
+                with self.assertRaises(subprocess.CalledProcessError):
                     mac.run(args)
             else:
                 self.assertEqual(mac.run(args), 0)
@@ -482,7 +505,7 @@ class WrapperTests(unittest.TestCase):
     def test_start_in_window_requests_hold_before_build_and_candidate_follows_verification(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = self.exercise(Path(temporary))
-            self.assertEqual(result.order, ["request hold", "build", "prepare corpus", "await grant", "capture", "verify"])
+            self.assertEqual(result.order, ["build", "request hold", "prepare corpus", "await grant", "capture", "verify"])
             self.assertEqual(self.status(result), "judged")
             candidate = mac.read_json(result.output / "cost-baselines.candidate.json")
             self.assertEqual(candidate["measured_on"]["platform"], "darwin-arm64")
@@ -492,7 +515,7 @@ class WrapperTests(unittest.TestCase):
         start = NOW.replace(minute=10)
         with tempfile.TemporaryDirectory() as temporary:
             result = self.exercise(Path(temporary), now=start, build_until=start + timedelta(minutes=50))
-            self.assertEqual(result.order[:3], ["request hold", "build", "prepare corpus"])
+            self.assertEqual(result.order[:3], ["build", "request hold", "prepare corpus"])
             self.assertEqual(result.requested_at, [start])
             self.assertEqual(result.hold_during_build, [True], "MOTOR must see the hold while the build runs")
             self.assertEqual(self.status(result), "judged")
@@ -507,22 +530,28 @@ class WrapperTests(unittest.TestCase):
             self.assertEqual(result.hold_during_build, [False])
             self.assertEqual(self.status(result), "judged")
 
-    def test_early_start_with_preparation_past_0300_requests_hold_right_after_it(self):
-        start = NOW.replace(hour=2, minute=10)
-        prepared = NOW.replace(minute=20)
+    def test_a_build_still_running_at_0300_goes_on_under_the_hold(self):
+        start = NOW.replace(hour=2, minute=2)
         with tempfile.TemporaryDirectory() as temporary:
-            result = self.exercise(Path(temporary), now=start, build_until=prepared)
+            result = self.exercise(Path(temporary), now=start, build_until=NOW.replace(minute=25))
             self.assertEqual(result.slept, 0)
-            self.assertEqual(result.order, ["build", "prepare corpus", "request hold", "await grant", "capture", "verify"])
-            self.assertEqual(result.requested_at, [prepared])
-            self.assertEqual(result.hold_during_build, [False])
+            self.assertEqual(result.order, ["build", "request hold", "prepare corpus", "await grant", "capture", "verify"])
+            self.assertEqual(result.requested_at, [NOW.replace(minute=0)])
+            self.assertEqual(result.hold_during_build, [True])
+            self.assertEqual(self.status(result), "judged")
+
+    def test_a_build_that_leaves_no_time_to_measure_is_stopped(self):
+        start = NOW.replace(hour=2, minute=2)
+        with tempfile.TemporaryDirectory() as temporary:
+            result = self.exercise(Path(temporary), now=start, build_until=END)
+            self.assertEqual(result.order, ["build", "request hold", "stop build"])
+            self.assertEqual(self.status(result), "not run: too late in the window")
 
     def test_preparation_failure_after_early_request_removes_hold(self):
         start = NOW.replace(minute=10)
         with tempfile.TemporaryDirectory() as temporary:
-            error = subprocess.CalledProcessError(101, ["cargo", "build"])
-            result = self.exercise(Path(temporary), now=start, build_error=error)
-            self.assertEqual(result.order, ["request hold", "build"])
+            result = self.exercise(Path(temporary), now=start, build_error=101)
+            self.assertEqual(result.order, ["build", "request hold"])
             self.assertEqual(result.hold_during_build, [True])
 
     def test_start_outside_0200_to_0500_is_not_run_and_never_requests_hold(self):
@@ -535,7 +564,7 @@ class WrapperTests(unittest.TestCase):
     def test_busy_machine_is_not_a_failure_and_never_measures(self):
         with tempfile.TemporaryDirectory() as temporary:
             result = self.exercise(Path(temporary), grant=False)
-            self.assertEqual(result.order, ["request hold", "build", "prepare corpus", "await grant"])
+            self.assertEqual(result.order, ["build", "request hold", "prepare corpus", "await grant"])
             self.assertEqual(self.status(result), "not run: machine busy")
             self.assertFalse((result.output / "cost-baselines.candidate.json").exists())
 
@@ -558,10 +587,9 @@ class WrapperTests(unittest.TestCase):
         cases = (
             # Started too late: no hold is requested at all.
             (late, None, []),
-            # Started before 03:00 and prepared too slowly: the hold is never requested.
-            (NOW.replace(hour=2, minute=10), late, ["build", "prepare corpus"]),
-            # Started after 03:00: the early hold is removed when preparation runs too long.
-            (NOW, late, ["request hold", "build", "prepare corpus"]),
+            # Built too slowly: the hold taken at 03:00 is removed.
+            (NOW.replace(hour=2, minute=10), late, ["build", "request hold", "prepare corpus"]),
+            (NOW, late, ["build", "request hold", "prepare corpus"]),
         )
         for start, prepared, expected in cases:
             with self.subTest(start=start), tempfile.TemporaryDirectory() as temporary:
