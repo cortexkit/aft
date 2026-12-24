@@ -1,5 +1,6 @@
-//! Generated multi-line scripts: no parse that runs a statement across the
-//! end of a line stays readable.
+//! Generated multi-line scripts: a script for which the grammar runs a
+//! statement across the end of a line is unreadable, or read as the same
+//! script with `;` at the ends of its statements.
 //!
 //! Each script is built from lines whose ends are known. Every line end that
 //! bash reads as the end of a statement (not a line continuation, not a line
@@ -310,11 +311,41 @@ fn grammar_joins(script: &str, ends: &[usize]) -> bool {
     joined(tree.root_node(), ends)
 }
 
+/// The commands that `line` runs, or `None` when it is unreadable.
+fn commands(line: &str) -> Option<Vec<String>> {
+    let asks = scan(line);
+    (!unreadable(&asks)).then(|| {
+        asks.iter()
+            .filter(|ask| ask.kind == super::PermissionKind::Bash)
+            .flat_map(|ask| ask.patterns.iter())
+            .map(|pattern| pattern.replace('\n', ";"))
+            .collect()
+    })
+}
+
+/// `line` with `;` in place of the newlines at `ends`, except where a comment
+/// would swallow it and after a word that opens a block, where bash refuses it.
+fn separated(line: &str, ends: &[usize]) -> String {
+    let mut text = line.as_bytes().to_vec();
+    for &end in ends {
+        let start = line[..end].rfind('\n').map_or(0, |at| at + 1);
+        let before = &line[start..end];
+        let opens = before == "a)"
+            || ["{", "(", "; do", "; then"]
+                .iter()
+                .any(|opener| before.ends_with(opener));
+        if !before.contains('#') && !opens {
+            text[end] = b';';
+        }
+    }
+    String::from_utf8(text).unwrap()
+}
+
 #[test]
-fn no_line_joined_parse_stays_readable() {
+fn a_line_joined_parse_is_unreadable_or_read_as_separate_commands() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut failures = Vec::new();
-    let (mut total, mut joins, mut readable) = (0, 0, 0);
+    let (mut total, mut joins, mut repaired, mut readable) = (0, 0, 0, 0);
     for round in 0..6000 {
         let mut script = Script::default();
         lines(&mut rng, &mut script, 0);
@@ -324,12 +355,12 @@ fn no_line_joined_parse_stays_readable() {
         // as the body of a redirected group.
         let (line, offset, oracle) = match round % 4 {
             0 => (inner.clone(), 0, true),
-            1 => (format!("bash -c '{inner}'"), 0, false),
+            1 => (format!("bash -c '{inner}'"), "bash -c '".len(), false),
             2 => (format!("y=$({inner})"), "y=$(".len(), true),
             _ => (format!("{{ {inner}\n}} > out"), "{ ".len(), true),
         };
+        let ends: Vec<_> = script.ends.iter().map(|end| end + offset).collect();
         let is_joined = if oracle {
-            let ends: Vec<_> = script.ends.iter().map(|end| end + offset).collect();
             grammar_joins(&line, &ends)
         } else {
             grammar_joins(&inner, &script.ends)
@@ -340,22 +371,28 @@ fn no_line_joined_parse_stays_readable() {
         if is_joined {
             joins += 1;
             if !is_unreadable {
-                failures.push(line.clone());
+                repaired += 1;
+                let apart = separated(&line, &ends);
+                let (read, expected) = (commands(&line), commands(&apart));
+                if read != expected {
+                    failures.push((line.clone(), read, expected));
+                }
             }
         }
         if !is_unreadable {
             readable += 1;
         }
     }
-    println!("scripts={total} joined_by_grammar={joins} readable={readable}");
+    println!("scripts={total} joined_by_grammar={joins} repaired={repaired} readable={readable}");
     assert!(
         failures.is_empty(),
-        "{} joined parses read: {failures:#?}",
+        "{} joined parses misread: {failures:#?}",
         failures.len()
     );
     // The generator must reach the shapes the grammar joins, and still
     // produce readable scripts.
     assert!(joins >= 50, "only {joins} joined parses generated");
+    assert!(repaired >= 10, "only {repaired} joined parses repaired");
     assert!(readable >= 200, "only {readable} readable scripts");
 }
 

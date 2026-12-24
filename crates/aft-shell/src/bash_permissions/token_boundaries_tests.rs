@@ -550,3 +550,68 @@ fn token_boundaries_join_a_word_the_grammar_cuts_in_two() {
     }
     assert_unreadable("cat 'a.m'\\\nd");
 }
+
+/// After an expansion in the same word, the grammar ends the word at the next
+/// `$` when text follows the name. The shell reads one word.
+#[test]
+fn token_boundaries_join_a_word_cut_at_a_later_variable() {
+    for line in [
+        "cat $a/$b/$c",
+        "cat $S/$n.log",
+        "cat $S/$n.log $S/$n-x.$m.txt",
+        "cat x$a/$b,$c:d",
+        "cat $S/$1.log > out.txt",
+        "cat \"$S\"/$n.log",
+        "for f in $a/$b.x; do cat $f; done",
+    ] {
+        assert_programs(line, BOTH, &["cat"]);
+    }
+    // One word, so the text behind the name is no argument of its own.
+    let written = super::scan::scan_with_project_root(
+        "touch $S/$n./../../aft-fixture-key",
+        std::path::Path::new("."),
+        std::path::Path::new("."),
+    );
+    let braced = super::scan::scan_with_project_root(
+        "touch $S/${n}./../../aft-fixture-key",
+        std::path::Path::new("."),
+        std::path::Path::new("."),
+    );
+    let folders = |asks: &[super::PermissionAsk]| {
+        asks.iter()
+            .filter(|ask| ask.kind == super::PermissionKind::ExternalDirectory)
+            .map(|ask| ask.patterns.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(folders(&written), folders(&braced));
+    assert_unreadable("cat $S/$12.log");
+    // `:h` changes the value in zsh, wherever the variable stands.
+    let readable = |line: &str| {
+        !super::scan::scan_with_project_root(
+            line,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+        )
+        .iter()
+        .any(|ask| ask.unreadable)
+    };
+    assert_eq!(readable("cat $S/$n:h"), readable("cat x$n:h"));
+}
+
+/// The grammar reads the line after a longer pipeline as arguments of its last
+/// command. The shell starts a command there.
+#[test]
+fn token_boundaries_end_a_long_pipeline_at_its_line() {
+    for line in [
+        "ls | grep a | head -3\nrm x 2>&1",
+        "ls | grep a | head -3 \n\nrm x 2>&1",
+        "ls | grep a | head -3\n# next\nrm x 2>&1",
+    ] {
+        assert_programs(line, BOTH, &["ls", "grep", "head", "rm"]);
+    }
+    assert_programs(
+        "ls | grep a | head -3 \\\n -v 2>&1",
+        BOTH,
+        &["ls", "grep", "head"],
+    );
+}
