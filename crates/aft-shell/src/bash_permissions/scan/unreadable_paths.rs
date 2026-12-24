@@ -120,6 +120,7 @@ impl Recovery<'_> {
         let mut report = |target, operation, exemption| {
             let grant = match target {
                 PathArgTarget::Path(path) => {
+                    super::super::scan_report::place(&path, operation, GrantKind::File);
                     external_target(self.project_root, &path, operation, exemption)
                 }
                 // A literal word names one place.

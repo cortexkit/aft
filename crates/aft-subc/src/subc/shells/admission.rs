@@ -313,6 +313,21 @@ mod tests {
     }
 
     #[test]
+    fn shells_v1_refuses_a_module_route_for_shell_scan() {
+        let module = ManagementIdentity {
+            principal: Some(Principal::Reserved {
+                module_id: "house-rules".into(),
+            }),
+            admission: ManagementAdmission::ShellScanOnly,
+            ..Default::default()
+        };
+        for method in OPERATIONS {
+            let request = serde_json::json!({"op": method, "params": {"task_id": "bg_1"}});
+            assert!(admit(&module, &request).is_err(), "{method}");
+        }
+    }
+
+    #[test]
     fn shells_v1_stop_requires_an_attested_person_route() {
         let request = serde_json::json!({"op":"shells.stop","task_id":"bash-0123456789abcdef"});
         assert!(is_request(&request));

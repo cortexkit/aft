@@ -154,6 +154,7 @@ pub(crate) use secret_consent::{
     desktop_choice, SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
 };
 mod settings;
+mod shell_scan;
 
 #[cfg(test)]
 mod views_idle_checkout_tests;

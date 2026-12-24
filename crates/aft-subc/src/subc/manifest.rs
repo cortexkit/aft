@@ -502,6 +502,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
+                super::shell_scan::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
                 // Ask the daemon to name, at route bind, the person's own app that opened
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
@@ -678,6 +679,13 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         kind: ManagementOperationKind::Mutate,
                         description: Some("Removes one saved permission, so an agent has to ask again the next time it needs it.".into()),
                     },
+                    // A person's own module asks what a shell line would touch
+                    // before its rules decide about the call (`shell-scan/v1`).
+                    ManagementOperation {
+                        name: super::shell_scan::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Query,
+                        description: Some("Reads a shell command and names the files and folders it would touch, without running it.".into()),
+                    },
                     ManagementOperation {
                         name: "shells.list".into(),
                         kind: ManagementOperationKind::Query,
@@ -734,6 +742,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             "Remove a saved permission",
         )
         .expect("valid permissions.revoke title")
+        .operation_title(
+            super::shell_scan::OPERATION,
+            "Read what a shell command would touch",
+        )
+        .expect("valid shell.scan title")
         .operation_requires("shells.output", vec!["shells.list".into()])
         .expect("shells.output depends on a declared operation")
         .operation_requires("shells.stop", vec!["shells.list".into()])
@@ -1052,6 +1065,7 @@ mod tests {
                 "scope-workdir/v1",
                 "page-collect/v1",
                 "permissions/v1",
+                "shell-scan/v1",
                 "shells/v1",
                 "operator-app/v1",
                 "system-text-facts/v1",
@@ -1077,7 +1091,12 @@ mod tests {
         );
     }
 
-    const APP_OPERATION_COPY: [(&str, &str, &str); 7] = [
+    const APP_OPERATION_COPY: [(&str, &str, &str); 8] = [
+        (
+            "shell.scan",
+            "Read what a shell command would touch",
+            "Reads a shell command and names the files and folders it would touch, without running it.",
+        ),
         (
             "shells.list",
             "List running commands",
@@ -1265,6 +1284,10 @@ mod tests {
                 (
                     super::super::permissions::REVOKE_OPERATION,
                     &ManagementOperationKind::Mutate,
+                ),
+                (
+                    super::super::shell_scan::OPERATION,
+                    &ManagementOperationKind::Query,
                 ),
                 ("shells.list", &ManagementOperationKind::Query),
                 ("shells.watch", &ManagementOperationKind::Query),

@@ -7,6 +7,7 @@ use tree_sitter::{Node, Tree};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
+use super::scan_report::{self, Reason};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
 use super::{arity, Directories, PermissionAsk, PermissionKind};
@@ -216,7 +217,10 @@ pub(super) enum LaunchSyntax {
 
 /// Select the grammar, and keep path resolution in the same interpreter for
 /// the duration of the scan.
-fn with_launch_shell<T>(use_mxc_shell: bool, scan: impl FnOnce(Option<LaunchSyntax>) -> T) -> T {
+pub(super) fn with_launch_shell<T>(
+    use_mxc_shell: bool,
+    scan: impl FnOnce(Option<LaunchSyntax>) -> T,
+) -> T {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
         return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
@@ -393,7 +397,7 @@ pub fn scan_with_project_root_for_sandbox(
     })
 }
 
-fn default_shell_syntax() -> ShellSyntax {
+pub(super) fn default_shell_syntax() -> ShellSyntax {
     crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash)
         .as_deref()
         .map_or(ShellSyntax::Posix, shell_syntax)
@@ -488,7 +492,7 @@ pub(super) fn scan_with_syntax_and_names(
 
 /// Whether the launched shell may inherit a `CDPATH` from this process or
 /// from the names it is known to get.
-fn inherited_cdpath(launch_names: Option<&HashSet<String>>) -> bool {
+pub(super) fn inherited_cdpath(launch_names: Option<&HashSet<String>>) -> bool {
     std::env::var_os("CDPATH").is_some_and(|value| !value.is_empty())
         || launch_names.is_some_and(|names| names.contains("CDPATH"))
 }
@@ -572,6 +576,7 @@ fn scan_at_depth(
     known_vars: unreadable_paths::KnownVars,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
+        scan_report::note(Reason::TooComplex, None);
         return vec![parse_failed_ask(true)];
     }
     // Code a launcher starts in a per-process folder has no folder the scan
@@ -604,6 +609,7 @@ fn scan_at_depth(
     if !super::readability::trusted_boundaries(root, source, syntax) {
         return vec![parse_failed_ask(true)];
     }
+    scan_report::parts(depth, root, command, source);
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
@@ -1732,6 +1738,7 @@ fn scan_at_depth(
 
 /// The ask for exactly `command`, with nothing to allow always.
 fn exact_command_ask(command: &str, input_tail: bool, quoted_argv_time: bool) -> PermissionAsk {
+    scan_report::note(Reason::Dynamic, None);
     // Even an exact approval must omit the word added for launcher analysis.
     let visible_command = if input_tail {
         super::indirect::without_input_word(command)
@@ -1771,7 +1778,8 @@ fn permission_tree(command: &str) -> Option<(Tree, Option<String>)> {
     if let Some(tree) = parse_tree(command) {
         Some((tree, None))
     } else {
-        super::heredoc::opener::repair(command).map(|(tree, repaired)| (tree, Some(repaired)))
+        scan_report::parsed(super::heredoc::opener::repair(command))
+            .map(|(tree, repaired)| (tree, Some(repaired)))
     }
 }
 
@@ -3445,7 +3453,7 @@ fn push_redirect_target(
             input_only,
             descriptor,
         } if !reads_only(input_only, descriptor) => *unknown_cwd = true,
-        RedirectTarget::Dynamic { .. } => {}
+        RedirectTarget::Dynamic { .. } => scan_report::note(Reason::Dynamic, None),
     }
 }
 
@@ -4270,6 +4278,7 @@ pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, Pat
         if per_process_prefix(&text) {
             return Err(PathArgTarget::RelativeToUnknown);
         }
+        scan_report::note(Reason::Dynamic, Some(&arg));
         return Err(PathArgTarget::Dynamic);
     }
     Ok(text)
@@ -4416,6 +4425,7 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     if process.is_empty() && (unknown || paths.is_empty()) {
         return PathArgTarget::RelativeToUnknown;
     }
+    scan_report::pattern(&folder, &paths);
     PathArgTarget::Paths(paths, process)
 }
 
@@ -4674,7 +4684,9 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without
 /// the links the line itself creates.
 pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
-    resolve_existing(path)
+    let resolved = resolve_existing(path);
+    scan_report::leads_to(path, &resolved);
+    resolved
 }
 
 /// [`resolve_existing`] for a path the line uses, which also follows the
@@ -4682,7 +4694,7 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// `created_links`). `None` when it leads through one whose target the
 /// scan can't tell, or through a per-process folder (see [`on_disk`]).
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
-    resolve_physical_using(path, on_disk)
+    resolve_physical_using(path, on_disk).inspect(|resolved| scan_report::leads_to(path, resolved))
 }
 
 fn resolve_physical_using(
@@ -4837,6 +4849,7 @@ fn push_scoped_external_path(
     {
         record_omitted_target(path, operation, kind);
     }
+    scan_report::place(path, operation, kind);
     let Some(grant) = external_target(project_root, path, operation, read_exemption) else {
         return;
     };
@@ -4915,7 +4928,7 @@ fn omitted_from_external_asks(project_root: &Path, path: &Path) -> bool {
 /// Whether `path` lies in `root`. A `cd` keeps the logical spelling bash
 /// gives `$PWD`, so on Windows a path built from it may lack the `\\?\`
 /// prefix that a canonical project folder has; compare both without it.
-fn within(path: &Path, root: &Path) -> bool {
+pub(super) fn within(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
         crate::windows_path::normalize_windows_path(path)

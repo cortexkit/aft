@@ -4,6 +4,7 @@ use super::*;
 
 impl Directories {
     pub(super) fn add(&mut self, target: &AccessGrant) {
+        super::super::scan_report::folder(&target.path);
         let pattern = external_pattern(target);
         if self.directories.contains(&pattern) {
             return;

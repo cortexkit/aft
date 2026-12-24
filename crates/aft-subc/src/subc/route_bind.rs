@@ -771,6 +771,11 @@ pub(super) async fn handle_control_request(
                     && !metadata_route::is_occipital(principal.as_ref())
                     && !display_admitted
                     && !federated_operator
+                    && !shell_scan::admits_bind(
+                        &identity.harness,
+                        principal.as_ref(),
+                        scope.as_ref(),
+                    )
                 {
                     return send_route_bind_error(
                         tx,
@@ -817,6 +822,8 @@ pub(super) async fn handle_control_request(
                     ManagementAdmission::PermissionsOnly
                 } else if !matches!(bind_trust, BindTrust::FirstParty) && display_admitted {
                     ManagementAdmission::DisplayOnly
+                } else if !matches!(bind_trust, BindTrust::FirstParty) {
+                    ManagementAdmission::ShellScanOnly
                 } else {
                     ManagementAdmission::FirstParty
                 };
@@ -900,6 +907,7 @@ pub(super) async fn handle_control_request(
                                 principal,
                                 harness: Some(identity.harness.clone()),
                                 operator_app,
+                                folder: shell_scan::route_folder(scope.as_ref(), legacy_root),
                                 scope,
                                 admission,
                                 lifetime: ManagementRouteLifetime::default(),
