@@ -122,6 +122,7 @@ const POSSIBLE_LAUNCH_ADDITIONS: &[&str] = &[
     crate::gh_shim::automatic::AUTOMATIC_ENV,
     crate::gh_shim::automatic::CONNECTION_FILE_ENV,
     crate::gh_shim::automatic::STATE_DIR_ENV,
+    crate::gh_shim::automatic::UNWRITTEN_ENV,
     GIT_CO_AUTHOR_ENV,
     GIT_CO_AUTHOR_LINE_ENV,
     STORAGE_DIR_ENV,

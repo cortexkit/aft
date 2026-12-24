@@ -37,6 +37,10 @@ pub const CONNECTION_FILE_ENV: &str = "AFT_GH_SHIM_CONNECTION_FILE";
 /// The state folder of the daemon that marked such a shell.
 pub const STATE_DIR_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_STATE_DIR";
 
+/// The bots that the daemon knows but couldn't write to its state folder before
+/// it started such a shell.
+pub const UNWRITTEN_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_UNWRITTEN";
+
 static DAEMON_CONNECTION: OnceLock<PathBuf> = OnceLock::new();
 
 /// Note the connection file this daemon module was started with.
@@ -79,6 +83,9 @@ pub fn shell_environment() -> Vec<(&'static str, String)> {
     ];
     if let Some(path) = DAEMON_CONNECTION.get() {
         environment.push((CONNECTION_FILE_ENV, path.to_string_lossy().into_owned()));
+    }
+    if let Some(bots) = live_owners::for_daemon().unwritten() {
+        environment.push((UNWRITTEN_ENV, bots));
     }
     environment
 }
