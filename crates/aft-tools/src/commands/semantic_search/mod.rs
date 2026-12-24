@@ -18,9 +18,12 @@ pub(crate) use folder_scope::path_allowed_by_include_tests;
 use folder_scope::{
     grep_path_exclusion, path_is_hidden_test_file, path_is_test_support_file, project_relative_path,
 };
+mod lane_gap;
 pub mod lexical_lane;
 pub use crate::search_state::memo;
 pub(crate) mod matching_source_cache;
+mod meaning_off;
+pub(crate) use meaning_off::end_with_meaning_off;
 mod nearest_names;
 pub mod paging;
 mod path_lookup;
@@ -132,6 +135,7 @@ use crate::commands::symbol_render::{
 };
 use crate::config::IndexKind;
 use crate::context::{AppContext, SemanticIndexStatus};
+use crate::data_layer::{outline::fill_owed, status::MeaningOff};
 use crate::feature_status::{
     cause as feature_cause, observed_index_status, IndexEffective, IndexObservation, IndexPlane,
 };
@@ -149,13 +153,17 @@ use crate::semantic_index::{
     EmbeddingModel, QueryBudget, SemanticIndex, SemanticResult,
 };
 use crate::symbols::{Range, Symbol, SymbolKind};
-use checkout_gaps::CheckoutSemanticGaps;
+use checkout_gaps::{data_meaning_search, CheckoutSemanticGaps};
 use exact_lane::lexical_candidate_exactness;
 #[cfg(test)]
 use exact_lane::normalize_exact_phrase;
 use extensions::try_read_with_budget;
 use first_text_wait::wait_for_first_text_index;
 pub use first_text_wait::{first_text_index_wait_needed, handle_first_index_search_deferred};
+use lane_gap::{
+    semantic_artifacts_busy_gap, semantic_embed_gap, semantic_not_loaded_gap, semantic_status_gap,
+    SemanticLaneGap,
+};
 #[cfg(test)]
 use path_lookup::with_watcher_live_for_test;
 use path_lookup::{disclose_excluded_test_match, path_lookup_paths};
@@ -354,7 +362,7 @@ impl extensions::ReadinessSource for RuntimeReadinessSource<'_> {
 
         let symbol_cache = self.ctx.symbol_cache();
         let symbol = match try_read_with_budget(&symbol_cache, INTERACTIVE_ARTIFACT_READ_BUDGET) {
-            Some(cache) if cache.len() > 0 => SymbolReadiness {
+            Some(cache) if cache.len() > 0 && !fill_owed(&symbol_cache) => SymbolReadiness {
                 status: SymbolIndexStatus::Ready,
                 snapshot: Some(Arc::new(cache.clone())),
                 evicted: false,
@@ -978,6 +986,8 @@ struct SplitSemantic {
     /// The data layer's meaning plane the candidates came from, which then
     /// scores the pattern's definitions too.
     data_meaning: Option<Arc<crate::commands::data_search::DataMeaning>>,
+    /// Set when this computer cannot search by meaning; see [`meaning_off`].
+    off: Option<MeaningOff>,
 }
 
 impl SplitSemantic {
@@ -992,6 +1002,7 @@ impl SplitSemantic {
             not_ready: None,
             checkout_gaps: None,
             data_meaning: None,
+            off: None,
         }
     }
 
@@ -1006,6 +1017,7 @@ impl SplitSemantic {
             gap: state.opening_line(),
             served: false,
             query_vector: None,
+            off: meaning_off::from_status(&status),
             not_ready: Some(status),
             checkout_gaps: None,
             data_meaning: None,
@@ -1013,7 +1025,12 @@ impl SplitSemantic {
     }
 
     fn from_gap(gap: SemanticLaneGap) -> Self {
-        Self::unavailable(gap.semantic_status, gap.detail)
+        let mut lane = Self::unavailable(gap.semantic_status, gap.detail);
+        lane.off = gap.off;
+        if lane.off.is_some() {
+            lane.gap = None;
+        }
+        lane
     }
 }
 
@@ -1103,6 +1120,7 @@ fn split_semantic_results(
         not_ready: None,
         checkout_gaps,
         data_meaning: None,
+        off: None,
     }
 }
 
@@ -1158,6 +1176,7 @@ fn split_semantic_from_data(
         not_ready: None,
         checkout_gaps,
         data_meaning: Some(meaning),
+        off: None,
     }
 }
 
@@ -1482,7 +1501,8 @@ fn handle_split_search<'a>(
     if let Some(gaps) = &semantic.checkout_gaps {
         gaps.disclose(project_root, &mut text, &mut extras);
     }
-    let partial = !semantic.served
+    meaning_off::record(&mut extras, semantic.off);
+    let partial = (!semantic.served && semantic.off.is_none())
         || semantic_gap.is_some()
         || semantic.checkout_gaps.is_some()
         || !lexical_ready
@@ -1729,9 +1749,11 @@ impl SearchLaneStatus {
                     .unwrap_or_else(|| "semantic: partial (checkout coverage gaps)".to_string())
             })
         });
+        let off = meaning_off::of_reply(data, &self.semantic);
         let labels = lanes.text(ctx, req.worker_session());
         let labels = labels
             .lines()
+            .filter(|line| off.is_none() || !line.starts_with("semantic:"))
             .map(|line| {
                 if line.starts_with("semantic:") {
                     semantic_label.as_deref().unwrap_or(line)
@@ -1741,11 +1763,13 @@ impl SearchLaneStatus {
                     line
                 }
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(text) = data.get_mut("text") {
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if let Some(off) = off {
+            meaning_off::attach(data, req.session(), off, &labels);
+        } else if let Some(text) = data.get_mut("text") {
             if let Some(current) = text.as_str() {
-                *text = serde_json::json!(format!("{current}\n{labels}"));
+                *text = serde_json::json!(format!("{current}\n{}", labels.join("\n")));
             }
         }
         data.insert("lanes".to_string(), lanes.lanes_json());
@@ -2081,7 +2105,7 @@ fn handle_semantic_search_inner(
         }
     };
     match checkout_failure {
-        Some(reason) => with_semantic_query_failure(response, reason),
+        Some(reason) => with_semantic_query_failure(response, reason, None),
         None => response,
     }
 }
@@ -5229,7 +5253,8 @@ fn run_engine_ranking(
     drop(fusion_cost);
     let rerank_cost = telemetry::CostPhase::start("rerank");
     let rerank_note = waits::timed(waits::SearchWait::Rerank, || {
-        rerank::rerank_canonical_head(
+        rerank::rerank_page(
+            ctx,
             &mut page.reply,
             page_request.offset(),
             page_request.top_k(),
@@ -5243,6 +5268,7 @@ fn run_engine_ranking(
             },
         )
     })?;
+    let rerank_note = meaning_off::rerank_note(rerank_note);
     drop(rerank_cost);
     let fusion_cost = telemetry::CostPhase::start("fusion");
     // A split request then reorders the first block, which every request
@@ -5643,7 +5669,7 @@ fn handle_engine_only_search(
         ranked.exact_match_files,
     );
     let semantic_status = lane_state.semantic_status;
-    if semantic_status != "ready" {
+    if !matches!(semantic_status, "ready" | meaning_off::STATUS) {
         warnings.push("Semantic search unavailable; using lexical-only fallback.".to_string());
     }
     let enrich_cost = telemetry::CostPhase::start("enrich");
@@ -5747,7 +5773,7 @@ fn handle_engine_only_search(
             } else {
                 "ready"
             },
-            complete: semantic_status == "ready",
+            complete: matches!(semantic_status, "ready" | meaning_off::STATUS),
             text,
             results: ranked.results.iter().map(result_to_json).collect(),
             more_available: ranked.more_available,
@@ -5780,9 +5806,11 @@ fn handle_semantic_or_hybrid_search(
     // the semantic lane partial instead of presenting it as complete.
     let mass_refresh_pending = status.mass_refresh_pending();
     match &status {
-        SemanticIndexStatus::Disabled | SemanticIndexStatus::Failed(_) => {
+        SemanticIndexStatus::Disabled
+        | SemanticIndexStatus::Off(_)
+        | SemanticIndexStatus::Failed(_) => {
             let gap = semantic_status_gap(ctx, &status)
-                .expect("a disabled or failed semantic index always has a gap");
+                .expect("a disabled, off or failed semantic index always has a gap");
             return semantic_unavailable_or_fallback_response(
                 req,
                 ctx,
@@ -5926,6 +5954,7 @@ fn handle_semantic_or_hybrid_search(
                 return cancelled_search_response(req);
             }
             let gap = semantic_embed_gap(&error);
+            let off = gap.off;
             let reason = query_embedding_failure_reason(&error, gap.footer_reason.as_ref());
             let response = semantic_unavailable_or_fallback_response(
                 req,
@@ -5945,7 +5974,7 @@ fn handle_semantic_or_hybrid_search(
                 extensions,
                 engine_plan,
             );
-            return with_semantic_query_failure(response, reason);
+            return with_semantic_query_failure(response, reason, off);
         }
     };
     if search_cancellation_requested() {
@@ -5995,7 +6024,7 @@ fn handle_semantic_or_hybrid_search(
                     extensions,
                     engine_plan,
                 );
-                return with_semantic_query_failure(response, reason);
+                return with_semantic_query_failure(response, reason, None);
             }
         }
     };
@@ -6543,9 +6572,11 @@ fn semantic_unavailable_or_fallback_response(
             text.push_str("\n\n");
             text.push_str(line);
         }
-        warnings.push(
-            "Semantic search unavailable; returning lexical-only fallback results.".to_string(),
-        );
+        if semantic_status != meaning_off::STATUS {
+            warnings.push(
+                "Semantic search unavailable; returning lexical-only fallback results.".to_string(),
+            );
+        }
         let mut extras = semantic_unavailable_extras(true);
         crate::list_surfaces::search::attach_projected_search_envelope(
             &mut extras,
@@ -6571,7 +6602,7 @@ fn semantic_unavailable_or_fallback_response(
                 query_kind: query_kind_label(shape.kind),
                 semantic_status,
                 status: "ready",
-                complete: false,
+                complete: semantic_status == meaning_off::STATUS,
                 text,
                 results: ranked.results.iter().map(result_to_json).collect(),
                 more_available: ranked.more_available,
@@ -6670,8 +6701,11 @@ fn semantic_unavailable_grep_fallback_response(
         );
     }
     warnings.extend(walk_cut_warnings.iter().cloned());
-    warnings
-        .push("Semantic search unavailable; returning lexical-only fallback results.".to_string());
+    if semantic_status != meaning_off::STATUS {
+        warnings.push(
+            "Semantic search unavailable; returning lexical-only fallback results.".to_string(),
+        );
+    }
 
     let result_values = result
         .matches
@@ -7426,6 +7460,7 @@ fn collect_degraded_grep_files(
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(project_root);
     let permission_root = project_root.to_path_buf();
     let filters = folder_scope::filters();
+    let fence = crate::context::confinement::capture();
     let mut builder = ignore::WalkBuilder::new(project_root);
     builder.same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
@@ -7461,6 +7496,7 @@ fn collect_degraded_grep_files(
             }
             if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref())
                 || crate::search_index::is_nested_worktree_entry(entry, &worktrees)
+                || (entry.depth() > 0 && !fence.admits_walk_entry(entry.path()))
             {
                 return false;
             }
@@ -7724,34 +7760,6 @@ fn embed_query_for_data(
     embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
 }
 
-/// The semantic lane's candidates from the data layer's meaning plane, and
-/// what the answer could not cover: files still waiting for vectors while a
-/// fill is under way, or the plane's store failing to read.
-fn data_meaning_search(
-    meaning: &crate::commands::data_search::DataMeaning,
-    query_vector: &[f32],
-    fetch_limit: usize,
-    include: &dyn Fn(&Path) -> bool,
-) -> (Vec<SemanticResult>, Option<CheckoutSemanticGaps>) {
-    match crate::commands::data_search::MeaningIndex::Data(meaning).search_filtered(
-        query_vector,
-        fetch_limit,
-        include,
-    ) {
-        Ok(results) => (
-            results,
-            (!meaning.complete()
-                || !meaning.coverage().skipped_parses.is_empty()
-                || meaning.coverage().past_cap > 0)
-                .then(|| CheckoutSemanticGaps::from_data(meaning)),
-        ),
-        Err(error) => (
-            Vec::new(),
-            Some(CheckoutSemanticGaps::unavailable(error.to_string())),
-        ),
-    }
-}
-
 fn search_index_ready(ctx: &AppContext) -> bool {
     crate::commands::data_search::DataText::ready(ctx).is_some()
 }
@@ -8000,6 +8008,9 @@ fn format_lexical_unavailable_text_counted(
     literal_absent: Option<&str>,
 ) -> (String, usize) {
     if results.is_empty() {
+        if footer_reason == meaning_off::STATUS {
+            return (meaning_off::body(None, 0), 0);
+        }
         let retry = retry_nudge_for_unavailable_detail(detail);
         return (format!(
             "{detail}\n0 lexical matches; the semantic lane is unavailable ({footer_reason}), so prose-style queries may match only via semantic.{retry} [semantic: {footer_reason}]"
@@ -8022,6 +8033,9 @@ fn format_lexical_unavailable_text_counted(
     if let Some(literal) = literal_absent {
         sections = format!("{}\n\n{sections}", absent_literal_line(literal));
     }
+    if footer_reason == meaning_off::STATUS {
+        return (meaning_off::body(Some(&sections), results.len()), shown);
+    }
     (format!(
         "{detail}\nSemantic search unavailable; returning lexical-only fallback results.\n\n{}\n\nFound {} lexical fallback result(s). [semantic: {footer_reason}]",
         sections,
@@ -8036,6 +8050,11 @@ fn format_grep_lexical_unavailable_text(
     footer_reason: &str,
 ) -> String {
     let project_root = result_display_root(project_root);
+    if footer_reason == meaning_off::STATUS {
+        let sections = (!result.matches.is_empty())
+            .then(|| crate::commands::grep::format_grep_text(result, project_root));
+        return meaning_off::body(sections.as_deref(), result.matches.len());
+    }
     if result.matches.is_empty() {
         let retry = retry_nudge_for_unavailable_detail(detail);
         return format!(
@@ -8097,80 +8116,6 @@ impl SemanticLaneDisclosure {
     }
 }
 
-/// Why the semantic lane cannot serve an `aft_search` request. Every search
-/// path (query alone, or query with `pattern`) takes its wording from the
-/// functions below, so the same lane state reads the same way in every reply.
-struct SemanticLaneGap {
-    /// The reply's `semantic_status`.
-    semantic_status: &'static str,
-    /// Short status word for the fallback reply (`disabled`, `reloading`,
-    /// `unavailable`, `not_ready`).
-    status: &'static str,
-    /// The line that opens the reply text.
-    detail: String,
-    /// Reason shown in the reply footer's `[semantic: ...]` tag.
-    footer_reason: std::borrow::Cow<'static, str>,
-}
-
-/// The gap for an index configured off or failed; `None` for a ready or
-/// building index. A failure on a read-only root may start a reload of the
-/// shared snapshot, which the reply then reports instead of the failure.
-fn semantic_status_gap(ctx: &AppContext, status: &SemanticIndexStatus) -> Option<SemanticLaneGap> {
-    match status {
-        SemanticIndexStatus::Disabled => Some(SemanticLaneGap {
-            semantic_status: "disabled",
-            status: "disabled",
-            detail: "Semantic search is not enabled.".to_string(),
-            footer_reason: "disabled".into(),
-        }),
-        SemanticIndexStatus::Failed(error) => {
-            // A read-only root can lose its snapshot to idle eviction and get
-            // it back by reloading. A missing ONNX Runtime is a different kind
-            // of failure: the reload would re-read the same shared artifact
-            // with the same absent runtime, so telling the reader to retry
-            // shortly sends them back to a lane that cannot recover until the
-            // runtime is installed. Skip the reload and report what is missing.
-            let retrying_read_only_snapshot =
-                !crate::semantic_index::is_onnx_runtime_unavailable(error)
-                    && ctx.shared_artifacts_read_only()
-                    && false;
-            Some(if retrying_read_only_snapshot {
-                SemanticLaneGap {
-                    semantic_status: "building",
-                    status: "reloading",
-                    detail: "Semantic index is reloading from the shared read-only snapshot; retry shortly.".to_string(),
-                    footer_reason: "reloading".into(),
-                }
-            } else {
-                SemanticLaneGap {
-                    semantic_status: "unavailable",
-                    status: "unavailable",
-                    detail: format!("Semantic search unavailable: {error}"),
-                    footer_reason: "unavailable".into(),
-                }
-            })
-        }
-        SemanticIndexStatus::Building { .. } | SemanticIndexStatus::Ready { .. } => None,
-    }
-}
-
-/// The gap for a ready index that is not loaded in memory. Starts a reload
-/// when the index was evicted, and says so.
-fn semantic_not_loaded_gap(_ctx: &AppContext) -> SemanticLaneGap {
-    let reloading = false;
-    SemanticLaneGap {
-        semantic_status: "unavailable",
-        status: "not_ready",
-        detail: if reloading {
-            "Semantic index is reloading; retry shortly."
-        } else {
-            "Semantic index is not ready yet."
-        }
-        .to_string(),
-        footer_reason: "not_ready".into(),
-    }
-}
-
 /// Response key naming why this request's semantic lane failed although the
 /// lane itself stayed loaded, for example a failed query embedding. The lane
 /// footer reads it so it never calls that lane ready for this answer.
@@ -8207,9 +8152,14 @@ fn query_embedding_failure_reason(error: &str, footer_reason: &str) -> String {
 }
 
 /// Record on a successful fallback reply why its semantic lane failed.
-fn with_semantic_query_failure(mut response: Response, reason: String) -> Response {
+fn with_semantic_query_failure(
+    mut response: Response,
+    reason: String,
+    off: Option<MeaningOff>,
+) -> Response {
     if response.success {
         if let Some(data) = response.data.as_object_mut() {
+            meaning_off::record(data, off);
             data.insert(
                 SEMANTIC_QUERY_FAILURE_KEY.to_string(),
                 serde_json::json!(reason),
@@ -8217,31 +8167,6 @@ fn with_semantic_query_failure(mut response: Response, reason: String) -> Respon
         }
     }
     response
-}
-
-/// The gap for a query embedding that failed or timed out.
-fn semantic_embed_gap(error: &str) -> SemanticLaneGap {
-    let classified = classify_embed_query_error(error);
-    SemanticLaneGap {
-        semantic_status: "unavailable",
-        status: "unavailable",
-        detail: classified.detail,
-        footer_reason: classified.footer_reason,
-    }
-}
-
-/// The gap for semantic artifacts that stayed locked past the interactive
-/// read budget.
-fn semantic_artifacts_busy_gap() -> SemanticLaneGap {
-    SemanticLaneGap {
-        semantic_status: "unavailable",
-        status: "unavailable",
-        detail: format!(
-            "Semantic search artifacts remained busy beyond {}ms.",
-            INTERACTIVE_ARTIFACT_READ_BUDGET.as_millis()
-        ),
-        footer_reason: "artifact contention".into(),
-    }
 }
 
 /// How a reply served while the semantic lane is building (or not serving
@@ -8290,7 +8215,7 @@ fn semantic_lane_state(
     snapshot: &SemanticIndexStatus,
     exact_match_files: usize,
 ) -> SemanticLaneState {
-    if semantic_status == "ready" {
+    if matches!(semantic_status, "ready" | meaning_off::STATUS) {
         return SemanticLaneState {
             semantic_status,
             backend_unavailable: None,
@@ -8348,7 +8273,9 @@ fn semantic_lane_disclosure(
     exact_match_files: usize,
 ) -> Option<SemanticLaneDisclosure> {
     match status {
-        SemanticIndexStatus::Ready { .. } | SemanticIndexStatus::Disabled => None,
+        SemanticIndexStatus::Ready { .. }
+        | SemanticIndexStatus::Disabled
+        | SemanticIndexStatus::Off(_) => None,
         SemanticIndexStatus::Failed(error) => {
             let error = error.trim().trim_end_matches('.');
             Some(SemanticLaneDisclosure::new(&format!(
@@ -9488,6 +9415,14 @@ fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<O
     let Some((graph, view)) = warm_callgraph(ctx) else {
         return vec![None; results.len()];
     };
+    // Callers in a file the request may not read are neither counted nor
+    // named.
+    let denied = crate::context::confinement::read_deny::current()
+        .map(|deny| deny.below(view.root()))
+        .filter(|denied| !denied.is_empty());
+    let graph = graph.with_path_admission(
+        denied.map(|denied| move |path: &str| denied.entry_of_member(path.as_bytes()).is_none()),
+    );
 
     let annotations = results
         .iter()
@@ -9520,7 +9455,7 @@ fn warm_callgraph(
 }
 
 fn blast_radius_annotation_for_result(
-    graph: &crate::commands::data_callgraph::DataGraph,
+    graph: &impl crate::callgraph_store::CallGraphRead,
     view: &crate::data_layer::checkout::CheckoutView,
     result: &HybridResult,
 ) -> Option<String> {
@@ -9649,6 +9584,7 @@ fn semantic_status_label(status: &SemanticIndexStatus) -> &'static str {
         SemanticIndexStatus::Ready { .. } => "ready",
         SemanticIndexStatus::Building { .. } => "building",
         SemanticIndexStatus::Disabled => "disabled",
+        SemanticIndexStatus::Off(_) => meaning_off::STATUS,
         // A failed index needs an install, a reconfigure, or a restart; no word
         // here should suggest an attempt is under way. `unavailable` is the
         // existing search-reply word for "this lane will not serve your query".
@@ -15863,6 +15799,92 @@ mod tests {
         );
         outside.source = "semantic";
         assert!(blast_radius_annotation_for_result(&view.callgraph(), &view, &outside).is_none());
+    }
+
+    /// Until a root's symbols are all loaded, search does not rank by the
+    /// few tables that single outlines left in the cache.
+    #[test]
+    fn a_symbol_cache_that_is_still_to_be_filled_is_not_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("one.rs"), "pub fn one() {}\n").unwrap();
+        std::fs::write(root.join("two.rs"), "pub fn two() {}\n").unwrap();
+        let ctx = test_context(&root);
+        ctx.set_canonical_cache_root(root.clone());
+        ctx.set_worker_only_routes(true);
+        crate::data_layer::outline::root_bound(&ctx, ctx.subc_lifecycle_admission());
+        let extensions = crate::commands::semantic_search::planner::install_defaults();
+        let source = RuntimeReadinessSource { ctx: &ctx };
+        let ready = || {
+            extensions
+                .sample_readiness(&extensions::Root::new(
+                    &root,
+                    &source as &dyn extensions::ReadinessSource,
+                ))
+                .symbol_index
+        };
+        ctx.provider().list_symbols(&root.join("one.rs")).unwrap();
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 1);
+        assert!(!ready(), "one outlined file passed for the whole root");
+
+        ctx.note_tool_call();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ctx.symbol_cache().read().unwrap().len(), 2);
+    }
+
+    /// After a restart a worker checkout's waiting changes are resolved by
+    /// its first call-graph call. A search before that starts no refresh and
+    /// shows no caller count, which could be out of date.
+    #[test]
+    fn a_search_in_an_unused_worker_checkout_shows_no_callers_and_starts_no_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let text = "pub mod callers;\npub fn target() {}\n";
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), text).unwrap();
+        let callers = root.join("src/callers.rs");
+        std::fs::write(&callers, "fn a() { crate::target(); }\n").unwrap();
+        let mut hit = snippet_hit(
+            root.join("src/lib.rs"),
+            "target",
+            SymbolKind::Function,
+            1,
+            1,
+            0.5,
+        );
+        hit.source = "semantic";
+        let results = vec![hit];
+        let ctx = test_context(&root);
+        let outcome = crate::data_layer::surfaces::index_root(
+            &root,
+            &ctx.storage_dir(),
+            crate::data_layer::checkout::Planes::ALL,
+        )
+        .unwrap();
+        assert!(outcome.published);
+        let text = "fn a() { crate::target(); }\nfn b() { crate::target(); }\n";
+        std::fs::write(&callers, text).unwrap();
+
+        ctx.set_canonical_cache_root(root.clone());
+        ctx.set_worker_only_routes(true);
+        crate::data_layer::runtime::root_bound(&ctx);
+        let checkout = ctx.data_checkout().expect("the checkout binds");
+        let search = || format_semantic_text(&results, &root, false, false, Some(&ctx));
+        let text = search();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!text.contains('↩') && !search().contains('↩'), "{text}");
+        assert_eq!(checkout.checkout().status().callgraph_pending, 1);
+
+        assert!(matches!(
+            checkout.fresh_view(Duration::from_secs(60)),
+            crate::data_layer::runtime::Fresh::Ready(_)
+        ));
+        let text = search();
+        assert!(text.contains("↩2"), "{text}");
     }
 
     #[test]

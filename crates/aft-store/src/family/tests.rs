@@ -1363,13 +1363,13 @@ fn state_payload(format: u8, languages: usize) -> Vec<u8> {
     use crate::ids::ContentKey;
     let records = (0..languages)
         .map(|index| PathRecord {
-            path: format!("file-{index}").into_bytes(),
+            path: format!("file-{index}").into_bytes().into(),
             mode: 0o100_644,
             kind: PathKind::Text,
             content: ContentKey::of(b"text"),
-            link: Vec::new(),
-            stat: StatEvidence::default(),
-            language: format!("{index:0>200}"),
+            link: Vec::new().into(),
+            stat: StatEvidence::default().into(),
+            language: format!("{index:0>200}").into(),
         })
         .collect();
     CheckoutState::new(Vec::new(), Digest128::of(b"conversion"), records)

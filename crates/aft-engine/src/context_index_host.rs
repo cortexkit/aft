@@ -218,6 +218,9 @@ impl IndexHost for AppContext {
     fn symbol_cache(&self) -> SharedSymbolCache {
         self.symbol_cache()
     }
+    fn symbol_prewarm(&self) -> &Arc<crate::data_layer::outline::SymbolPrewarm> {
+        &self.symbol_prewarm
+    }
 }
 
 impl ReadPolicy for AppContext {
@@ -271,6 +274,25 @@ pub struct SearchReadPolicy<'a> {
 }
 
 impl AppContext {
+    /// A full bind timed out under exclusive admission. A topology timeout
+    /// can coincide with a configure memo hit. Keep the reader key, but don't
+    /// let the next bind reuse that memo or rescan into the old family store.
+    #[doc(hidden)]
+    pub fn forget_unverified_git_binding(&self, storage: &Path, canonical: &Path, raw: &Path) {
+        {
+            let mut verified = self.configure_artifact_cache_keys.lock();
+            for root in [canonical, raw] {
+                verified.remove(&(storage.to_path_buf(), root.to_path_buf()));
+            }
+        }
+        let mut slot = self.data_checkout.lock();
+        if !self.data_checkout_pinned.load(Ordering::Acquire) {
+            let retired = slot.take();
+            drop(slot);
+            drop(retired);
+        }
+    }
+
     #[doc(hidden)]
     pub fn search_read_policy(&self, tool: WorkerSearchTool) -> SearchReadPolicy<'_> {
         SearchReadPolicy {

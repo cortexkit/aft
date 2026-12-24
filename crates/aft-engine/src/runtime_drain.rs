@@ -568,6 +568,7 @@ pub fn drain_inspect_events_for_generation(ctx: &AppContext, generation: u64) {
             // The inspect snapshot keys its project-scoped jobs by the
             // normalized root, so look the todos result up under the same form.
             ctx.refresh_background_status_bar_todos(|| {
+                let _read_deny = ctx.read_deny_guard();
                 ctx.inspect_manager().latest_project_todos_count(
                     ctx.inspect_dir(),
                     crate::path_identity::canonicalize_normalized(&project_root),

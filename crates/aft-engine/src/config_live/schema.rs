@@ -31,14 +31,21 @@ const PLUGIN_ONLY_KEYS: &[&str] = &[
     "bash.host_fallback",
     "bash.subagent_background",
     "bash.detach_on_user_message",
+    "bash.match_unreadable_text",
     "subc.client_reaper",
 ];
 
 // The Settings page serves the stack, so it also hides these settings that
 // only plugins act on: `subc` holds the connection file that only plugins
 // read, every stack session runs as one harness so per-app overrides never
-// apply there, and the persona alone picks a stack session's tools.
-const STACK_HIDDEN_SETTINGS: &[&str] = &["subc", "harnesses", "disabled_tools"];
+// apply there, and the persona alone picks a stack session's tools. Stack main
+// agents don't get `bash_watch`, and workers wait up to `worker_wait_max_ms`.
+const STACK_HIDDEN_SETTINGS: &[&str] = &[
+    "subc",
+    "harnesses",
+    "disabled_tools",
+    "bash.watch_sync_max_ms",
+];
 
 // Keep local secret delivery configurable in files but off the Settings page
 // until its platform and card flows are verified.
@@ -248,11 +255,7 @@ fn annotate_nested_choices(fields: &mut Value) {
 
 fn setup_sections(fields: &mut Value) {
     for (feature, order, recommended) in [
-        (
-            "github",
-            10,
-            json!({"/github/read": true, "/github/shim": false}),
-        ),
+        ("github", 10, json!({"/github/read": true})),
         ("remote_exec", 20, json!({"/remote_exec/enabled": true})),
         // Offer backend selection without recommending a backend. Disabling
         // meaning search is a separate setting under `indexes`.
@@ -349,6 +352,8 @@ fn declare(
         "x-ck-apply".into(),
         json!(if settings_restart_required(path) {
             "module_restart"
+        } else if layers::new_sessions(path) {
+            "new_sessions"
         } else {
             "live"
         }),

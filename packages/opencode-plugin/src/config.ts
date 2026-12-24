@@ -379,6 +379,11 @@ const BashFeaturesSchema = z.object({
    */
   subagent_background: z.boolean().optional(),
   /**
+   * User-only. On OpenCode 2, compare the text of a command that AFT cannot
+   * read with the permission rules instead of always asking. Default false.
+   */
+  match_unreadable_text: z.boolean().optional(),
+  /**
    * Detach a wait:true bash call when a new user message arrives. Default: true.
    * Set false to keep the wait blocking; a message containing `&detach` still
    * forces detachment; a token-only message becomes `(requested background detach)`.
@@ -478,7 +483,9 @@ const SandboxConfigSchema = z.object({
   /** Additional absolute directories where sandboxed commands may write. User config only. */
   // (write_allow weakens confinement, so it never merges from project tier.)
   write_allow: z.array(z.string()).optional(),
-  /** Additional absolute paths sandboxed commands may not read. Project config may add entries. */
+  /** Additional absolute folders sandboxed commands may not change. User config only. */
+  write_deny: z.array(z.string()).max(64).optional(),
+  /** Additional absolute paths agents may not read. Project config may add entries. */
   read_deny: z.array(z.string()).optional(),
 });
 
@@ -535,7 +542,7 @@ const RemoteExecConfigSchema = z.object({
 });
 
 const GithubConfigSchema = z.object({
-  /** Interpose the governed `gh` shim in agent child PATHs. Default: true. */
+  /** The governed `gh` shim: everywhere (true) or never (false). Not set: only where a repository has a bot. */
   shim: z.boolean().optional(),
   /** Allow structured issue:// and pr:// reads. Default: false. */
   read: z.boolean().optional(),
@@ -633,8 +640,8 @@ const IdleConfigSchema = z.object({
     .optional()
     .transform((value) => (value === undefined ? undefined : clampIdleRootTtlMinutes(value))),
   /**
-   * Hours without use after which a checkout counts as idle and drops its
-   * in-memory index state. Default 168; clamped to 1..=8760. Replaces
+   * Hours without use after which a checkout counts as idle: its index
+   * leaves memory and disk, and the next use builds it again. Default 168; clamped to 1..=8760. Replaces
    * `views.idle_checkout_hours`.
    */
   checkout_hours: z
@@ -777,8 +784,8 @@ const AftConfigFieldsSchema = z.object({
   inspect: InspectConfigSchema.optional(),
   /**
    * Idle windows: when the indexes of a root no session is using any more are
-   * evicted, and when an unused checkout drops its in-memory index state. User
-   * and project tiers, merged per key.
+   * evicted, and when the index of an unused checkout is deleted. User and project
+   * tiers, merged per key.
    */
   idle: IdleConfigSchema.optional(),
   /** Undo backup config. User-only: project config cannot disable or shrink a user's safety net. */
@@ -975,9 +982,11 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
     warn(`Ignoring harnesses.${ACTIVE_HARNESS}.sandbox.escape (${escapeReason})`);
   }
   merged.sandbox = mergeSandboxConfig(base.sandbox, sandboxOverride, true);
-  if (!trusted && override.sandbox?.write_allow !== undefined) {
-    // Retain the attempted grant until the project-tier warning names it.
-    merged.sandbox = { ...merged.sandbox, write_allow: override.sandbox.write_allow };
+  for (const key of ["write_allow", "write_deny"] as const) {
+    if (!trusted && override.sandbox?.[key] !== undefined) {
+      // Retain the attempted change until the project-tier warning names it.
+      merged.sandbox = { ...merged.sandbox, [key]: override.sandbox[key] };
+    }
   }
   return merged;
 }
@@ -1239,6 +1248,8 @@ export interface ResolvedBashConfig {
   host_fallback: boolean;
   /** See BashFeaturesSchema.subagent_background. Default true. */
   subagent_background: boolean;
+  /** See BashFeaturesSchema.match_unreadable_text. Default false. */
+  match_unreadable_text: boolean;
   /** Detach wait:true bash calls on user messages; `&detach` overrides and is stripped before delivery. */
   detach_on_user_message: boolean;
   /** Read-only database CLI schema hints after missing-table/column errors. */
@@ -1336,6 +1347,8 @@ export function resolveBashConfig(config: AftConfig): ResolvedBashConfig {
     background: false,
     host_fallback: false,
     subagent_background: true,
+    match_unreadable_text:
+      typeof top === "object" && top !== null ? (top.match_unreadable_text ?? false) : false,
     detach_on_user_message: true,
     changed_files: typeof top === "object" && top !== null ? (top.changed_files ?? "off") : "off",
     db_schema_hints: typeof top === "object" && top !== null ? (top.db_schema_hints ?? true) : true,
@@ -2167,11 +2180,16 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
   if (typeof override.bash === "object" && override.bash.runon_env !== undefined)
     stripped.push("bash.runon_env");
   if (typeof override.bash === "object") {
-    for (const key of ["linux_scope", "linux_scope_max_runtime_secs"] as const) {
+    for (const key of [
+      "match_unreadable_text",
+      "linux_scope",
+      "linux_scope_max_runtime_secs",
+    ] as const) {
       if (override.bash[key] !== undefined) stripped.push(`bash.${key}`);
     }
   }
   if (override.sandbox?.write_allow !== undefined) stripped.push("sandbox.write_allow");
+  if (override.sandbox?.write_deny !== undefined) stripped.push("sandbox.write_deny");
   if (override.subc !== undefined) stripped.push("subc");
   if (override.pi?.external_access_ask === false) stripped.push("pi.external_access_ask");
 
@@ -2259,6 +2277,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   if (typeof projectBash === "object") {
     if (projectBash.changed_files !== "off") delete projectBash.changed_files;
     delete projectBash.runon_env;
+    delete projectBash.match_unreadable_text;
     delete projectBash.linux_scope;
     delete projectBash.linux_scope_max_runtime_secs;
     delete projectBash.env;

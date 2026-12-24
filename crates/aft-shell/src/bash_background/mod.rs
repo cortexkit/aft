@@ -1380,10 +1380,13 @@ pub fn spawn_with_secrets(
     // The ticket lets this command's `gh` shim relay bot writes for the
     // session that spawned it. Dropping it on any early return revokes it; a
     // spawned task's terminal transition revokes it after `bind_task`.
+    let shim_launch = crate::gh_shim::automatic::launch(&config.github);
     let gh_shim_ticket = crate::gh_shim_ticket::PendingTicket::issue_for_project(
         session_id,
         project_root.as_deref(),
     );
+    drop(shim_launch);
+    crate::gh_shim::automatic::ask_again(&config.github, &child_storage_root);
     let _speech_ticket = crate::gh_shim_ticket::spawn_ticket_guard(gh_shim_ticket.value());
     crate::gh_shim_ticket::mark_spawn_background(require_background_flag || pty);
     let mut start_view = None;
@@ -1556,7 +1559,7 @@ pub fn spawn_with_secrets(
                 std::time::Instant::now() + hard_kill.limit(),
                 ctx.bash_background().clone(),
                 &mut env,
-                config.github.shim,
+                crate::gh_shim::automatic::serves_workers(&config.github),
             );
             enter_bash_startup_step(BashStartupStep::Environment);
             let mut environment = crate::sandbox_spawn::approved_environment_for_plan(&plan, &env);
@@ -1887,7 +1890,12 @@ pub fn spawn_with_secrets(
             if startup_deadline {
                 Response::error(request_id, "bash_start_deadline", message)
             } else {
-                execution_error_response(request_id, cleanup_plan.is_native_launcher(), message)
+                execution_error_response(
+                    request_id,
+                    cleanup_plan.is_native_launcher(),
+                    message,
+                    ctx.is_daemon_mode(),
+                )
             }
         }
     }
@@ -2003,7 +2011,12 @@ fn provision_worker_read_broker(
     }
 }
 
-fn execution_error_response(request_id: &str, native: bool, message: String) -> Response {
+fn execution_error_response(
+    request_id: &str,
+    native: bool,
+    message: String,
+    service: bool,
+) -> Response {
     if message.starts_with("failed to start PTY reader:")
         || message.starts_with("failed to start PTY waiter:")
     {
@@ -2013,10 +2026,10 @@ fn execution_error_response(request_id: &str, native: bool, message: String) -> 
         Response::error(request_id, "internal_error", message)
     } else if native {
         crate::slog_warn!("native sandbox failed before command execution: {message}");
-        #[cfg(windows)]
-        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
-        #[cfg(not(windows))]
-        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        let message = crate::sandbox_spawn::start_failure::message(
+            &format!("sandbox_unavailable: {message}"),
+            service,
+        );
         Response::error(request_id, "sandbox_unavailable", message)
     } else {
         Response::error(request_id, "execution_failed", message)
@@ -2030,7 +2043,7 @@ mod worker_admission_response_tests {
     #[cfg(windows)]
     #[test]
     fn mxc_start_failure_reply_uses_the_sandbox_message_without_a_wrapper() {
-        let response = execution_error_response("mxc-start", true, "could not spawn".into());
+        let response = execution_error_response("mxc-start", true, "could not spawn".into(), true);
         let wire = serde_json::to_value(response).unwrap();
         assert_eq!(wire["code"], "sandbox_unavailable");
         assert_eq!(
@@ -2046,6 +2059,7 @@ mod worker_admission_response_tests {
                 "worker-refused",
                 native,
                 "failed to start PTY reader: injected worker admission failure".into(),
+                true,
             );
             let wire = serde_json::to_value(response).unwrap();
             assert_eq!(wire["code"], "internal_error");

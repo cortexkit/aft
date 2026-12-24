@@ -20,15 +20,20 @@ pub(super) const POLICY_CHANGED: &str =
 /// or GraphQL operation kind, so an undeclared mutation does not look like a
 /// refusal of all API reads. Output flags are not the classification boundary.
 pub(super) fn unclassified_refusal_text(args: &[OsString], manifest_version: u64) -> String {
-    let subject = match invocation_verb(args) {
+    format!(
+        "{} is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration",
+        undeclared_subject(args)
+    )
+}
+
+/// How a refusal names a command that no list declares.
+pub(super) fn undeclared_subject(args: &[OsString]) -> String {
+    match invocation_verb(args) {
         Some(verb) if verb == "api" => api_refusal_subject(args),
         Some(verb) => format!("verb \"{verb}\""),
         // A non-UTF-8 argument vector has no verb that can be quoted back.
         None => "this invocation".to_string(),
-    };
-    format!(
-        "{subject} is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
-    )
+    }
 }
 
 pub(super) fn api_refusal_subject(args: &[OsString]) -> String {

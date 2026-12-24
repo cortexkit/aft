@@ -38,14 +38,43 @@ impl Digest128 {
     pub const fn as_bytes(&self) -> &[u8; Self::LEN] {
         &self.0
     }
+
+    /// The digest `text` spells the way `Display` writes one: exactly two
+    /// lowercase hexadecimal digits a byte.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 2 * Self::LEN {
+            return None;
+        }
+        let mut bytes = [0; Self::LEN];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(text.get(2 * index..2 * index + 2)?, 16).ok()?;
+        }
+        let digest = Self(bytes);
+        digest.is_spelled(text).then_some(digest)
+    }
+
+    /// Whether `text` is how `Display` writes this digest.
+    #[must_use]
+    pub fn is_spelled(&self, text: &str) -> bool {
+        self.hex() == text.as_bytes()
+    }
+
+    /// The digest as lowercase hexadecimal digits, in ASCII.
+    fn hex(&self) -> [u8; 2 * Self::LEN] {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let mut hex = [0; 2 * Self::LEN];
+        for (pair, byte) in hex.chunks_exact_mut(2).zip(self.0) {
+            pair[0] = DIGITS[usize::from(byte >> 4)];
+            pair[1] = DIGITS[usize::from(byte & 0xf)];
+        }
+        hex
+    }
 }
 
 impl fmt::Display for Digest128 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        f.write_str(std::str::from_utf8(&self.hex()).expect("hexadecimal digits are ASCII"))
     }
 }
 
@@ -248,6 +277,21 @@ mod tests {
         let digest = Digest128::of(b"fn main() {}\n");
         assert_eq!(digest.as_bytes()[..], full.as_bytes()[..16]);
         assert_eq!(digest.to_string(), full.to_hex()[..32]);
+    }
+
+    #[test]
+    fn a_digest_reads_back_only_from_its_own_spelling() {
+        let digest = Digest128::of(b"a");
+        let text = digest.to_string();
+        assert_eq!(Digest128::from_hex(&text), Some(digest));
+        for other in [
+            text.to_uppercase(),
+            text[1..].to_string(),
+            format!("+{}", &text[1..]),
+        ] {
+            assert_eq!(Digest128::from_hex(&other), None, "{other}");
+            assert!(!digest.is_spelled(&other), "{other}");
+        }
     }
 
     #[test]

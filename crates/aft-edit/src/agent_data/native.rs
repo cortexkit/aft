@@ -89,6 +89,28 @@ impl NativeStores {
             .map_or(native, |agent| Namespace::agent(&agent)))
     }
 
+    /// Whether the history folders of `ns` hold anything but their own
+    /// bookkeeping.
+    pub(super) fn holds_files(&self, ns: &Namespace) -> Result<bool, String> {
+        let session = crate::backup::hash_session(&ns.session);
+        for domain in ["backups", "checkpoints"] {
+            let root = self.storage_root.join(&ns.segment).join(domain);
+            let entries = match std::fs::read_dir(root.join(&session)) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let name = entry.map_err(|error| error.to_string())?.file_name();
+                let name = name.to_string_lossy();
+                if name != "session.json" && !name.ends_with(".lock") {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn stores(&self, session: &ResolvedSession, ns: &Namespace) -> (BackupStore, CheckpointStore) {
         let mut backups = BackupStore::for_history_namespace(&self.storage_root, &ns.segment);
         backups.set_portable_registry(self.registry.clone());

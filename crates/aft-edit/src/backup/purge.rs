@@ -852,7 +852,7 @@ fn namespace_working_store(
     // The working store addresses this namespace explicitly; a route
     // harness installed on the calling thread must not redirect it.
     working.follow_request_harness = false;
-    working.set_storage_dir_inner(storage_dir.to_path_buf(), namespace.cloned(), 0);
+    working.set_storage_dir_inner(storage_dir.to_path_buf(), namespace.cloned());
     if let (Some(db), Some(segment)) = (db, namespace) {
         working.set_db_pool(Arc::clone(db));
         working.set_db_harness_segment(segment.clone());

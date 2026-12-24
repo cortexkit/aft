@@ -1926,7 +1926,7 @@ with socket.socket(socket.AF_UNIX) as call:
     assert_eq!(snapshot.info.mode, BgMode::Pty);
     assert_eq!(snapshot.info.status, BgTaskStatus::Killed);
     let transcript = std::fs::read_to_string(snapshot.output_path.unwrap()).unwrap();
-    Fixture::assert_report(&transcript);
+    fixture.assert_report(&transcript);
     for expected in [
         "terminal-size=24 80",
         "payload-received:from-engine",

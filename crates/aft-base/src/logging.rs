@@ -55,6 +55,7 @@ const INDEX_EVENT_MAX_BYTES: usize = 300;
 /// must not crowd every stack frame out of the diagnostic.
 const PANIC_MESSAGE_BYTES: usize = 4 * 1024;
 const PANIC_BACKTRACE_BYTES: usize = 24 * 1024;
+const PANIC_ADDRESSES_BYTES: usize = 4 * 1024;
 const PANIC_TRUNCATION: &str = "\n[panic diagnostic truncated]";
 
 /// Standing-index plane recorded on every `index_event` line.
@@ -969,15 +970,20 @@ pub fn subc_stderr_tee_for_test() -> impl Write + Send {
 /// Log before delegating to the previous hook. Do not change RUST_BACKTRACE:
 /// stderr retains the default hook's normal short/full/disabled behavior while
 /// the durable diagnostic always includes the stack needed after a respawn.
+/// The shipped program is stripped, so its backtrace names no functions; the
+/// `build_id= frames=` line lets `atos -offset` or `addr2line` name them from
+/// the stored symbol file.
 fn install_panic_hook(initial_path: PathBuf) {
+    let build_id = crate::alloc_trace::build_id();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let message = bounded_panic_text(format_args!("{info}"), PANIC_MESSAGE_BYTES);
+        let addresses = crate::alloc_trace::stack_addresses(build_id, PANIC_ADDRESSES_BYTES);
         let trace = std::backtrace::Backtrace::force_capture();
         let trace = bounded_panic_text(format_args!("{trace}"), PANIC_BACKTRACE_BYTES);
         let report = crate::log_redact::aft_redact_bytes(
             format!(
-                "{} [aft] ERROR panic {message}\nforced backtrace:\n{trace}\n",
+                "{} [aft] ERROR panic {message}\n{addresses}\nforced backtrace:\n{trace}\n",
                 format_utc_timestamp()
             )
             .as_bytes(),
@@ -3425,6 +3431,12 @@ pub mod tests {
         assert!(health.snapshot()["failing_since"].is_null());
     }
 
+    #[cfg(test)]
+    #[inline(never)]
+    fn panic_at_a_known_address() {
+        panic!("durable panic diagnostic probe");
+    }
+
     #[test]
     fn panic_hook_child_probe() {
         if std::env::var_os("AFT_TEST_PANIC_LOG_CHILD").is_none() {
@@ -3442,7 +3454,7 @@ pub mod tests {
         }));
         init();
         let backtrace_env = std::env::var_os("RUST_BACKTRACE");
-        let panic = std::panic::catch_unwind(|| panic!("durable panic diagnostic probe"));
+        let panic = std::panic::catch_unwind(panic_at_a_known_address);
         assert!(panic.is_err());
         assert_eq!(std::env::var_os("RUST_BACKTRACE"), backtrace_env);
         // No writer flush or destructor: exercise persistence before an abrupt
@@ -3478,6 +3490,7 @@ pub mod tests {
             assert!(log.contains("durable panic diagnostic probe"), "{log}");
             assert!(log.contains("forced backtrace:"), "{log}");
             assert!(log.contains("panic_hook_child_probe"), "{log}");
+            assert_known_address(&log);
             assert!(stderr.contains("panic diagnostic persisted before previous hook: true"));
             assert!(stderr.contains("durable panic diagnostic probe"));
             assert_eq!(
@@ -3492,6 +3505,39 @@ pub mod tests {
                 );
             }
         }
+    }
+
+    /// The child runs this same binary at another load address, so only an
+    /// offset into the image can match this process's copy of the function.
+    #[cfg(test)]
+    fn assert_known_address(log: &str) {
+        let line = log
+            .lines()
+            .find(|line| line.starts_with("build_id="))
+            .unwrap_or_else(|| panic!("no address line: {log}"));
+        let (id, frames) = line
+            .strip_prefix("build_id=")
+            .and_then(|line| line.split_once(" frames="))
+            .unwrap_or_else(|| panic!("unexpected address line: {line}"));
+        assert_eq!(id, crate::alloc_trace::build_id(), "{line}");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(id.len() >= 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        let known =
+            crate::alloc_trace::frame_location(panic_at_a_known_address as *const () as usize)
+                .expect("the test binary is a loaded image");
+        // A return address inside the function, which is only a few
+        // instructions long.
+        let body = known.offset..known.offset + 512;
+        assert!(
+            frames.split(',').any(|frame| {
+                frame.rsplit_once("+0x").is_some_and(|(image, offset)| {
+                    image == known.image
+                        && usize::from_str_radix(offset, 16)
+                            .is_ok_and(|offset| body.contains(&offset))
+                })
+            }),
+            "no frame inside {known}: {line}"
+        );
     }
 
     #[test]

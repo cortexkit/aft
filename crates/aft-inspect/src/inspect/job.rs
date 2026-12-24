@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cache_freshness::SourceStamp;
 use crate::config::Config;
+use crate::data_layer::read_fence::read_deny::{self, ReadDeny};
 use crate::parser::{LangId, SharedSymbolCache};
 
 pub use crate::inspect_category::{InspectCategory, InspectCategoryParseError, InspectTier};
@@ -25,6 +26,10 @@ pub struct JobScope {
     project_root: PathBuf,
     roots: Vec<PathBuf>,
     scope_hash: String,
+    /// What `sandbox.read_deny` keeps out of the caller's results. The
+    /// project-wide analysis covers those files too, because its stored
+    /// result serves callers with other settings.
+    denied: Option<ReadDeny>,
 }
 
 impl JobScope {
@@ -34,7 +39,26 @@ impl JobScope {
             roots: Vec::new(),
             scope_hash: "project".to_string(),
             project_root,
+            denied: None,
         }
+    }
+
+    /// This scope without the files that the call on this thread may not
+    /// read under `sandbox.read_deny`.
+    pub fn without_denied(mut self) -> Self {
+        self.denied = read_deny::current().filter(|deny| {
+            std::iter::once(&self.project_root)
+                .chain(&self.roots)
+                .any(|root| !deny.below(root).is_empty())
+        });
+        if let Some(deny) = &self.denied {
+            // Requests with the same scope share a running scan by this key.
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.scope_hash.hash(&mut hasher);
+            deny.configured().hash(&mut hasher);
+            self.scope_hash = format!("{:016x}", hasher.finish());
+        }
+        self
     }
 
     pub fn from_roots(project_root: impl Into<PathBuf>, roots: Vec<PathBuf>) -> Self {
@@ -60,6 +84,7 @@ impl JobScope {
             project_root,
             roots,
             scope_hash: format!("{:016x}", hasher.finish()),
+            denied: None,
         }
     }
 
@@ -75,16 +100,37 @@ impl JobScope {
         &self.scope_hash
     }
 
+    /// Whether the project-wide result is this scope's result as it stands.
     pub fn is_project_wide(&self) -> bool {
-        self.roots.is_empty()
+        self.roots.is_empty() && self.denied.is_none()
+    }
+
+    /// Whether the caller named folders or files to look at.
+    pub fn names_roots(&self) -> bool {
+        !self.roots.is_empty()
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        if self.roots.is_empty() {
-            return true;
+        if !self.roots.is_empty() {
+            let normalized = normalize_path(path);
+            if !self.roots.iter().any(|root| normalized.starts_with(root)) {
+                return false;
+            }
         }
-        let normalized = normalize_path(path);
-        self.roots.iter().any(|root| normalized.starts_with(root))
+        !self.denies(path)
+    }
+
+    /// Whether the caller may not read `path` under `sandbox.read_deny`.
+    pub fn denies(&self, path: &Path) -> bool {
+        self.denied
+            .as_ref()
+            .is_some_and(|deny| deny.leaves_out(path))
+    }
+
+    /// [`Self::denies`] for a path as a stored result names it.
+    pub fn denies_display_path(&self, value: &str) -> bool {
+        // Joining an absolute path keeps it as it is.
+        self.denied.is_some() && self.denies(&self.project_root.join(value))
     }
 
     pub fn contains_display_path(&self, value: &str) -> bool {

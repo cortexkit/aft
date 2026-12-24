@@ -80,7 +80,7 @@ fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     };
     let resolved = |paths: &StatePaths| {
         let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-            panic!("the signed list stays active");
+            panic!("a list is active");
         };
         (manifest.owner_source, manifest.bindings)
     };
@@ -103,12 +103,9 @@ fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
     let (_, captured, _) = capture_speech_policy_at(paths).unwrap().unwrap();
     assert_eq!(captured, signed.1);
 
-    // A damaged list is explained from its last valid copy, with live owners.
+    // A damaged signed list means nothing here: the built-in list decides.
     fs::write(&paths.manifest, "damaged").unwrap();
-    let ManifestResolution::Regressed { manifest, .. } = resolve_manifest(paths, now) else {
-        panic!("a damaged list regresses");
-    };
-    assert_eq!((manifest.owner_source, manifest.bindings), live);
+    assert_eq!(resolved(paths), live);
     forget_for_test(&paths.root);
 }
 
@@ -349,8 +346,8 @@ fn shells_that_read_while_the_daemon_writes_always_see_a_whole_list() {
     });
     assert_eq!(
         fs::read_dir(&root).unwrap().count(),
-        1,
-        "no temporary file stays behind"
+        2,
+        "the list and the lock; no temporary file stays behind"
     );
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -723,7 +720,7 @@ fn a_list_in_flight_when_the_capability_goes_away_does_not_turn_live_mode_on() {
 }
 
 #[test]
-fn a_file_the_daemon_never_wrote_is_removed_while_the_signed_list_decides() {
+fn a_file_the_daemon_never_wrote_goes_once_service_connections_says_so() {
     let temp = tempfile::tempdir().unwrap();
     let owners = for_root(temp.path());
     let path = temp.path().join(FILE_NAME);
@@ -732,6 +729,10 @@ fn a_file_the_daemon_never_wrote_is_removed_while_the_signed_list_decides() {
         r#"{"format_version":1,"generation":1,"repositories":{}}"#,
     )
     .unwrap();
+    // Another AFT process can have learned it from Service Connections.
+    owners.restore_file();
+    assert!(path.exists());
+    owners.described(owners.describe_started(), false);
     owners.restore_file();
     assert!(!path.exists());
 }
@@ -759,6 +760,27 @@ fn a_settled_difference_is_asked_about_again_after_five_minutes() {
     assert!(after(300));
 }
 
+/// The older list agrees with what a command's start reads, so only this makes
+/// AFT ask for it again and accept it.
+#[test]
+fn an_older_list_is_read_again_after_a_minute() {
+    let temp = tempfile::tempdir().unwrap();
+    let owners = for_root(temp.path());
+    let observed = Observed::from_reply(
+        &json!({"result":{"repo_binding_generation":2,"bindings":[]}}),
+        AGENT,
+    )
+    .unwrap();
+    owners.described(owners.describe_started(), true);
+    owners.list_read(owners.read_started(), Ok(list(7, &[(LIVE_REPO, AGENT)])));
+    owners.list_read(owners.read_started(), Ok(list(2, &[])));
+    let after =
+        |seconds| owners.needs_list_at(&observed, Instant::now() + Duration::from_secs(seconds));
+    assert!(!after(0));
+    assert!(!after(50));
+    assert!(after(60));
+}
+
 #[test]
 fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
     let temp = tempfile::tempdir().unwrap();
@@ -777,6 +799,33 @@ fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
     owners.describe_failed(owners.describe_started());
     owners.list_read(owners.read_started(), Ok(list(6, &[(LIVE_REPO, AGENT)])));
     assert!(!after(300), "live ownership is known");
+}
+
+/// An earlier process recorded that the list never came, or an old list. In a
+/// session without an agent, nothing but this question finds out more.
+#[test]
+fn a_restart_asks_for_what_an_earlier_process_recorded() {
+    for file in [
+        r#"{"format_version":1}"#,
+        r#"{"format_version":1,"generation":5,"repositories":{"live/only":"agent"}}"#,
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join(FILE_NAME), file).unwrap();
+        let owners = for_root(temp.path());
+        let now = Instant::now();
+        let asks = |seconds| owners.describe_first(now + Duration::from_secs(seconds));
+        assert!(asks(0), "{file}");
+        assert!(!asks(59));
+        owners.describe_failed(owners.describe_started());
+        assert!(asks(60), "a failure is no answer");
+        // It answers, but its list fails again.
+        owners.described(owners.describe_started(), true);
+        owners.list_read(owners.read_started(), Err("no answer in time".into()));
+        assert_eq!(asks(120), file.len() < 30, "only a list that never came");
+        owners.list_read(owners.read_started(), Ok(list(6, &[])));
+        assert!(!asks(900), "the list is known");
+        assert!(!owners.knows_a_bot());
+    }
 }
 
 /// Between the first description that offers the list and the list itself, a

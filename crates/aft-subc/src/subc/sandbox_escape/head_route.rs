@@ -315,7 +315,7 @@ fn request_params(call: &HeldCall, prep: &Prepared) -> Value {
     json!({
         "request_key": prep.call_key,
         "command": command,
-        "folder": cwd.to_string_lossy(),
+        "folder": path_field(cwd),
         "reason": reason,
         "shell": if powershell { "powershell" } else { "bash" },
     })

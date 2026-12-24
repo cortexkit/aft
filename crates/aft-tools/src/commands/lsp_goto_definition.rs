@@ -119,13 +119,20 @@ pub fn handle_lsp_goto_definition(req: &RawRequest, ctx: &AppContext) -> Respons
     match result {
         Ok(Some(response)) => {
             let definitions = match response {
-                GotoDefinitionResponse::Scalar(location) => vec![location_to_json(&location)],
-                GotoDefinitionResponse::Array(locations) => {
-                    locations.iter().map(location_to_json).collect()
-                }
-                GotoDefinitionResponse::Link(links) => {
-                    links.iter().map(location_link_to_json).collect()
-                }
+                GotoDefinitionResponse::Scalar(location) => std::iter::once(&location)
+                    .filter(|location| super::lsp_navigation::may_name(&location.uri))
+                    .map(location_to_json)
+                    .collect::<Vec<_>>(),
+                GotoDefinitionResponse::Array(locations) => locations
+                    .iter()
+                    .filter(|location| super::lsp_navigation::may_name(&location.uri))
+                    .map(location_to_json)
+                    .collect(),
+                GotoDefinitionResponse::Link(links) => links
+                    .iter()
+                    .filter(|link| super::lsp_navigation::may_name(&link.target_uri))
+                    .map(location_link_to_json)
+                    .collect(),
             };
 
             Response::success(&req.id, serde_json::json!({ "definitions": definitions }))

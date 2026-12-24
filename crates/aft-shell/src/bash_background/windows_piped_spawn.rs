@@ -358,6 +358,12 @@ impl BgTaskRegistry {
             #[cfg(any(test, feature = "test-support"))]
             super::super::secrets::windows_test_support::run_before_release(child_pid, job);
         }
+        // A bot write counts only from the running process that this launch is
+        // tied to, so tie it before the command may start.
+        let release = |metadata: &PersistedTask, child: &mut _| {
+            crate::gh_shim_ticket::seal_spawn(metadata);
+            release_piped_child(child, &spawn_plan, &paths, &env, suspended)
+        };
         let released = if windows_job.is_some() {
             // Kill-on-close only protects the root after assignment. Rust's
             // std::process::Command cannot assign the root atomically at creation,
@@ -377,7 +383,7 @@ impl BgTaskRegistry {
                 .and_then(|()| {
                     #[cfg(test)]
                     super::windows_job_tests::pause_piped_launch("after-persist", &paths, &child);
-                    release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
+                    release(&metadata, &mut child)
                 })
                 .and_then(|()| {
                     if let Some(job) = &windows_job {
@@ -402,7 +408,9 @@ impl BgTaskRegistry {
                     Ok(())
                 })
         } else {
-            release_piped_child(&mut child, &spawn_plan, &paths, &env, suspended)
+            metadata.child_pid = Some(child_pid);
+            metadata.record_child_identity(child_pid);
+            release(&metadata, &mut child)
         };
         if let Err(error) = released {
             self.stop_secret_proxy(&task_id);
@@ -427,8 +435,6 @@ impl BgTaskRegistry {
         log_bash_spawn(&task_id, child_pid, &session_id, &spawn_log_root, command);
         if metadata.status == BgTaskStatus::Starting {
             metadata.status = BgTaskStatus::Running;
-            metadata.child_pid = Some(child_pid);
-            metadata.record_child_identity(child_pid);
             if let Err(error) = self.persist_task(&paths, &metadata) {
                 crate::slog_warn!(
                     "running bash task {task_id} persistence failed; retaining live task: {error}"

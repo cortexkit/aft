@@ -367,7 +367,7 @@ fn session_callgraph_first_build_failure_shows_only_text_naming_no_file() {
     assert!(!names(&naming, "private.rs"), "{naming:?}");
 
     deny(&ctx, &f.main.join("src/private.rs"));
-    let busy = "Another AFT process is writing this repository's index; try again shortly.";
+    let busy = "Another build is writing this repository's index; try again shortly.";
     let shown = failed(busy, true);
     assert!(!shown.success, "{shown:?}");
     assert!(names(&shown, busy), "{shown:?}");

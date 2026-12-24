@@ -4,8 +4,30 @@ pub(super) const TEST_SEED: [u8; 32] = [
 ];
 
 pub(super) fn fixture_manifest() -> Manifest {
-    serde_json::from_str(include_str!("fixtures/initial-manifest-v1.json"))
-        .expect("initial manifest fixture")
+    on_this_system(
+        serde_json::from_str(include_str!("fixtures/initial-manifest-v1.json"))
+            .expect("initial manifest fixture"),
+    )
+}
+
+/// The list as it would be signed for the system the test runs on. The fixtures
+/// name macOS and Linux; the reads of workers exist nowhere else.
+pub(super) fn on_this_system(manifest: Manifest) -> Manifest {
+    fn add(rows: &mut Value) {
+        for row in rows.as_array_mut().into_iter().flatten() {
+            let Some(platforms) = row.get_mut("platform").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            if !platforms.iter().any(|name| name == current_platform()) {
+                platforms.push(current_platform().into());
+            }
+        }
+    }
+    let mut list = serde_json::to_value(manifest).expect("manifest is JSON");
+    let tiers = list["tiers"].as_object_mut().into_iter().flatten();
+    tiers.for_each(|(_, rows)| add(rows));
+    add(&mut list["api_rules"]);
+    serde_json::from_value(list).expect("manifest is unchanged otherwise")
 }
 
 pub(super) fn signed_with(

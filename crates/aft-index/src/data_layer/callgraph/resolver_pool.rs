@@ -46,11 +46,16 @@ impl Waiters {
         Waiting(&self.count)
     }
 
+    /// Whether a call waits now.
+    pub(in crate::data_layer) fn any(&self) -> bool {
+        self.count.load(Ordering::Relaxed) != 0
+    }
+
     fn priority(&self) -> Priority {
-        if self.count.load(Ordering::Relaxed) == 0 {
-            Priority::Background
-        } else {
+        if self.any() {
             Priority::Awaited
+        } else {
+            Priority::Background
         }
     }
 

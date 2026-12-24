@@ -248,6 +248,18 @@ describe("semantic index status as this harness imports it", () => {
     expect(formatSemanticIndexStatus("backend_unavailable", null)).toBe("backend unavailable");
   });
 
+  test("a computer without a usable model shows off with the reason", () => {
+    const reason =
+      "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).";
+    const status = coerceAftStatus({
+      semantic_index: { status: "off", reason },
+    });
+
+    expect(formatStatusDialogMessage(status)).toContain(`- status: off. ${reason}`);
+    // The reason marks its command as code, so the row adds no code of its own.
+    expect(formatStatusMarkdown(status)).toContain(`- **Status:** off. ${reason}`);
+  });
+
   test("an unreachable backend names its URL and reason instead of loading", () => {
     const status = coerceAftStatus({
       semantic_index: {

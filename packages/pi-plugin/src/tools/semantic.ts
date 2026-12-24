@@ -170,6 +170,12 @@ const SearchParams = Type.Object(
   // with the OpenCode schema.
 );
 
+/** `off` is a healthy computer without a usable model, not a warning. */
+function semanticStatusColor(status: string): "success" | "muted" | "warning" {
+  if (status === "ready") return "success";
+  return status === "off" ? "muted" : "warning";
+}
+
 /** Exported for renderer unit tests. */
 export function buildSemanticSections(args: unknown, payload: unknown, theme: Theme): string[] {
   const safeArgs = asRecordOrEmpty(args);
@@ -192,7 +198,7 @@ export function buildSemanticSections(args: unknown, payload: unknown, theme: Th
     : responseText;
   const sections = [
     ...(hasGenerationDisclosure ? [theme.fg("warning", GENERATION_CHANGED_DISCLOSURE)] : []),
-    `${theme.fg(semanticStatus === "ready" ? "success" : "warning", `semantic: ${semanticStatus}`)} ${theme.fg("muted", `mode=${interpretedAs}${queryKind ? ` kind=${queryKind}` : ""}${query !== undefined ? ` query=${JSON.stringify(query)}` : ""}${pattern !== undefined ? ` pattern=${JSON.stringify(pattern)}` : ""} topK=${topK}`)}`,
+    `${theme.fg(semanticStatusColor(semanticStatus), `semantic: ${semanticStatus}`)} ${theme.fg("muted", `mode=${interpretedAs}${queryKind ? ` kind=${queryKind}` : ""}${query !== undefined ? ` query=${JSON.stringify(query)}` : ""}${pattern !== undefined ? ` pattern=${JSON.stringify(pattern)}` : ""} topK=${topK}`)}`,
   ];
 
   const warnings = Array.isArray(response.warnings)

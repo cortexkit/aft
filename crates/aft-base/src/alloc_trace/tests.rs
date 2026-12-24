@@ -89,6 +89,18 @@ fn burst_crossing_is_recorded_once_until_it_falls_below_half() {
 }
 
 #[test]
+fn stack_addresses_over_the_limit_leave_out_whole_frames() {
+    let ip = event_lines_name_size_label_thread_and_root as *const () as usize;
+    let one = report::addresses_line("AB", &[ip], usize::MAX);
+    let frame = one.strip_prefix("build_id=AB frames=").unwrap();
+    assert!(frame.contains("+0x"), "{one}");
+    let two = format!("{one},{frame}");
+    for (limit, expected) in [(two.len(), &two), (two.len() - 1, &one), (one.len(), &one)] {
+        assert_eq!(&report::addresses_line("AB", &[ip, ip], limit), expected);
+    }
+}
+
+#[test]
 fn event_lines_name_size_label_thread_and_root() {
     let mut event = ring::Event::new(EventKind::Realloc);
     event.size = 512 << 20;

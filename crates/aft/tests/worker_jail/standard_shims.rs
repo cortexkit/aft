@@ -23,6 +23,10 @@ async fn standard_pinned_worker_keeps_refusing_shims_on_path() {
             quote(&shims)
         ))
         .await;
-    assert!(reply.contains("profile=standard backend=bwrap"), "{reply}");
+    let report = jail.launch_reports();
+    assert!(
+        report.contains("profile=standard backend=bwrap"),
+        "{report}"
+    );
     assert!(reply.contains("PINNED_SHIMS_2"), "{reply}");
 }

@@ -1207,6 +1207,8 @@ impl DerefMut for TrackedConnection {
 
 impl Drop for TrackedConnection {
     fn drop(&mut self) {
+        #[cfg(test)]
+        super::retention_page_tests::note_closing(self.connection.as_ref());
         if self.background_close.load(Ordering::Relaxed) && self.connection.is_some() {
             // Move the original SQLite handle and its hook state together. No
             // path is reopened, and the hook allocation outlives the handle.

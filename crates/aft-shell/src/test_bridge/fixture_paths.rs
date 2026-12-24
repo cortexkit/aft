@@ -172,7 +172,9 @@ pub mod sandbox_spawn {
     #[cfg(target_os = "macos")]
     pub use super::super::sandbox::probe_command_for_plan;
     #[cfg(unix)]
-    pub use crate::sandbox_spawn::launcher_fixture::install_sandbox_launcher_for_test;
+    pub use crate::sandbox_spawn::launcher_fixture::{
+        install_sandbox_launcher_for_test, launch_reports_for_test,
+    };
 
     #[cfg(target_os = "linux")]
     pub mod remote {
@@ -235,7 +237,6 @@ pub mod gh_shim_worker_broker {
 }
 
 pub mod gh_shim_speech {
-    #[cfg(unix)]
     pub mod service {
         pub use crate::gh_shim_speech::service::RuntimeGuard;
     }
@@ -246,7 +247,10 @@ pub mod gh_shim_relay {
         pub use crate::gh_shim_relay::bindings_fixture::{agent_reply, stand_in_reply};
     }
 
-    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     pub mod tests {
         pub use crate::gh_shim_relay::daemon_fixture::{fake_daemon_with_reply, FakeDaemon};
     }

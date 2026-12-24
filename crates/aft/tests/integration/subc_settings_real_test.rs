@@ -228,7 +228,7 @@ async fn subc_settings_real_daemon_declares_then_filters_ready_catalog_and_appli
         (
             "github",
             json!({"feature":"github", "order":10, "recommended":{
-                "/github/read":true, "/github/shim":false
+                "/github/read":true
             }}),
         ),
         (

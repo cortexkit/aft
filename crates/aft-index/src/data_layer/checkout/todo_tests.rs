@@ -110,31 +110,102 @@ fn todo_count_memo_bounds_entries_and_path_storage() {
     let record = view.current_state().get(&paths[0]).unwrap();
     let key = RecordKey::new(record.content, &record.language, EXTRACTOR_VERSION);
     let mut memo = TodoCountMemo::default();
-    for index in 0..(TodoCountMemo::MAX_ENTRIES + 2) {
+    let insert = |memo: &mut TodoCountMemo, path: &[u8]| {
+        memo.insert_all(vec![TodoEntry::new(path.into(), key, None)]);
+    };
+    let path = |index: usize| {
         let mut path = vec![b'x'; 64];
         path[..std::mem::size_of::<usize>()].copy_from_slice(&index.to_le_bytes());
-        memo.insert(&path, key, PathTodoCounts::Recorded(None));
-        assert!(memo.entries.len() <= TodoCountMemo::MAX_ENTRIES);
-        assert!(memo.path_bytes <= TodoCountMemo::MAX_PATH_BYTES);
+        path
+    };
+    // Most of them in one batch, as a checkout's first count adds them.
+    let batch = TodoCountMemo::MAX_ENTRIES - 100;
+    memo.insert_all(
+        (0..batch)
+            .map(|index| TodoEntry::new(path(index).into(), key, None))
+            .collect(),
+    );
+    assert_eq!(memo.len(), batch);
+    for index in batch..(TodoCountMemo::MAX_ENTRIES + 2) {
+        insert(&mut memo, &path(index));
+        assert!(memo.len() <= TodoCountMemo::MAX_ENTRIES);
+        assert!(memo.path_bytes() <= TodoCountMemo::MAX_PATH_BYTES);
         if index + 1 == TodoCountMemo::MAX_ENTRIES {
             use aft_store::heap::HeapBytes as _;
-            eprintln!(
-                "TODO_MEMO_BOUND entries={} path_bytes={} heap_bytes={}",
-                memo.entries.len(),
-                memo.path_bytes,
-                memo.heap_bytes(&mut aft_store::heap::Seen::new())
-            );
+            assert_eq!(memo.len(), TodoCountMemo::MAX_ENTRIES);
+            let bytes = memo.heap_bytes(&mut aft_store::heap::Seen::new());
+            assert!(bytes <= 50 * memo.len(), "{bytes} bytes");
         }
     }
     let path = vec![b'x'; TodoCountMemo::MAX_PATH_BYTES];
-    memo.insert(&path, key, PathTodoCounts::Recorded(None));
-    assert_eq!(memo.entries.len(), 1);
-    memo.insert(b"another", key, PathTodoCounts::Recorded(None));
-    assert_eq!(memo.path_bytes, 7);
-    memo.insert(
-        &vec![b'x'; TodoCountMemo::MAX_PATH_BYTES + 1],
-        key,
-        PathTodoCounts::Recorded(None),
+    insert(&mut memo, &path);
+    assert_eq!(memo.len(), 1);
+    insert(&mut memo, b"another");
+    assert_eq!(memo.path_bytes(), 7);
+    insert(&mut memo, &vec![b'x'; TodoCountMemo::MAX_PATH_BYTES + 1]);
+    assert_eq!(memo.len(), 1);
+}
+
+#[test]
+fn todo_counts_read_back_as_they_were_kept() {
+    use crate::data_layer::todo_counts::TodoCounts;
+    use crate::parser::todo_markers::TodoLanguage;
+    let key = |text: &str| RecordKey::from_digest(Digest128::of(text.as_bytes()));
+    let marked = TodoCounts {
+        total: 3,
+        by_kind: [1, 0, 2, 0, 0],
+    };
+    let language = TodoLanguage::from_name("rust");
+    assert!(language.is_some());
+    let summaries = [
+        None,
+        Some(TodoSummary {
+            language,
+            counts: None,
+        }),
+        Some(TodoSummary {
+            language: None,
+            counts: Some(TodoCounts::default()),
+        }),
+        Some(TodoSummary {
+            language,
+            counts: Some(marked),
+        }),
+    ];
+    let paths = (0..summaries.len())
+        .map(|index| vec![b'a' + index as u8])
+        .collect::<Vec<_>>();
+    let mut memo = TodoCountMemo::default();
+    // Added last to first, the last one twice.
+    for index in [3, 2, 1, 0, 3] {
+        memo.insert_all(vec![TodoEntry::new(
+            paths[index].as_slice().into(),
+            key("old"),
+            summaries[index].as_ref(),
+        )]);
+    }
+    assert_eq!(memo.len(), 4);
+    let same = |found: &Option<PathTodoCounts>, kept: &Option<TodoSummary>| {
+        let Some(PathTodoCounts::Recorded(found)) = found else {
+            return false;
+        };
+        let fields = |summary: &Option<TodoSummary>| {
+            summary
+                .as_ref()
+                .map(|summary| (summary.language, summary.counts.clone()))
+        };
+        fields(found) == fields(kept)
+    };
+    for order in [[0, 1, 2, 3], [3, 1, 0, 2]] {
+        let asked = order.map(|index| paths[index].clone());
+        let found = memo.get_all(&asked, &[Some(key("old")); 4]);
+        for (found, index) in found.iter().zip(order) {
+            assert!(same(found, &summaries[index]), "{found:?}");
+        }
+    }
+    let found = memo.get_all(
+        &[paths[0].clone(), paths[1].clone(), b"unknown".to_vec()],
+        &[Some(key("new")), None, Some(key("old"))],
     );
-    assert_eq!(memo.entries.len(), 1);
+    assert!(found.iter().all(Option::is_none), "{found:?}");
 }

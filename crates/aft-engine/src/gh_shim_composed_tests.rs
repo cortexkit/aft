@@ -73,7 +73,7 @@ fn audit_head_child_adapters_do_not_inherit_worker_markers() {
     crate::agent_child_env::apply_to_command(&mut child, &std::collections::HashMap::new());
     assert_eq!(child.output().unwrap().stdout, b"unset");
     let root = tempfile::tempdir().unwrap();
-    let (pty, _) = crate::sandbox_spawn::pty_command_for_plan(
+    let pty = crate::sandbox_spawn::pty_command_for_plan(
         &crate::sandbox_spawn::SpawnPlan::Unsandboxed,
         OsStr::new("/bin/sh"),
         &[],

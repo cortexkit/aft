@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "A timer starts a refused call-graph refresh again. It does not change search routing, candidates, scoring, or rendering."
+}

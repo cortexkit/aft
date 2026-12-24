@@ -31,7 +31,6 @@ fn snapshot(manifest: &Manifest) -> crate::gh_shim_speech::model::PolicySnapshot
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn comment_input(manifest: &Manifest, body: &Path) -> (Vec<OsString>, AgentBinding) {
     let (repo, agent) = manifest.bindings.iter().next().unwrap();
     (
@@ -52,7 +51,6 @@ fn comment_input(manifest: &Manifest, body: &Path) -> (Vec<OsString>, AgentBindi
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn frozen_body_is_replayed_under_both_signed_envelopes_without_reopening_the_file() {
     let _lock = crate::test_env::process_env_lock();
     let manifest = super::tests::fixture_manifest();
@@ -96,7 +94,6 @@ fn frozen_body_is_replayed_under_both_signed_envelopes_without_reopening_the_fil
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn a_current_only_classification_cannot_expand_the_start_envelope() {
     let _lock = crate::test_env::process_env_lock();
     let mut old = super::tests::fixture_manifest();
@@ -512,6 +509,7 @@ impl RunWithFixture {
         .unwrap();
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(config, r#"{"github":{"shim":true}}"#).unwrap();
+        let manifest = &super::tests::on_this_system(manifest.clone());
         super::tests::write_signed_manifest(&paths, manifest.clone(), unix_seconds());
         load_manifest(&paths, unix_seconds()).unwrap();
         std::fs::write(
@@ -590,7 +588,6 @@ fn captured_rung_refusals_distinguish_discovery_failures_from_policy() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn protected_writes_refuse_during_restart_but_operator_disable_passes_through() {
     let _lock = crate::test_env::process_env_lock();
     for disabled in [false, true] {
@@ -678,7 +675,6 @@ fn protected_writes_refuse_during_restart_but_operator_disable_passes_through() 
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
     let _lock = crate::test_env::process_env_lock();
     let mut manifest: Manifest = serde_json::from_str(include_str!(
@@ -689,6 +685,7 @@ fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
         serde_json::from_value(json!({ "tuple": "run rerun", "platform": ["macos", "linux"] }))
             .unwrap(),
     );
+    let manifest = super::tests::on_this_system(manifest);
     let _fixture = RunWithFixture::new(&manifest);
     let _provisioned = Env::set(
         crate::gh_shim_speech::start_view::PROVISIONED_ENV,
@@ -897,21 +894,11 @@ fn operator_write_after_manifest_loss() -> (bool, Vec<String>) {
     (fixture.paths.bypass_audit.is_file(), lines)
 }
 
-// Only the macOS and Linux manifest policy reaches the audited operator path.
-#[cfg(not(windows))]
 #[test]
 fn audited_operator_write_rechecks_manifest_before_native_delegation() {
     let (audited, lines) = operator_write_after_manifest_loss();
     assert!(audited);
     assert_eq!(lines, ["gh-shim: gh_shim_manifest_unavailable: GitHub routing policy changed before the command could run. Start the command again."]);
-}
-
-#[cfg(windows)]
-#[test]
-fn windows_refuses_operator_write_when_manifest_disappears_without_auditing() {
-    let (audited, lines) = operator_write_after_manifest_loss();
-    assert!(!audited);
-    assert_eq!(lines, ["gh-shim: gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid; without it the write would run as the operator's own account. Ask the operator to repair the manifest. Reads still work."]);
 }
 
 #[test]
@@ -988,7 +975,6 @@ fn post_probe_policy_arms_recheck_protection_and_refuse_provisioned_writes() {
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn provisioned_admin_or_pr_labels_without_bypass_cannot_delegate() {
     let _lock = crate::test_env::process_env_lock();
     let workflow: Manifest =
@@ -1008,6 +994,7 @@ fn provisioned_admin_or_pr_labels_without_bypass_cannot_delegate() {
             ],
         ),
     ] {
+        let manifest = super::tests::on_this_system(manifest);
         let _fixture = RunWithFixture::new(&manifest);
         let _provisioned = Env::set(
             crate::gh_shim_speech::start_view::PROVISIONED_ENV,

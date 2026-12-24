@@ -214,6 +214,8 @@ pub(super) struct DeadOwner {
 pub(super) struct LeaseScan {
     /// The generation of every lease held by a live process.
     pub(super) live: Vec<Generation>,
+    /// Owner files whose process has the family open, holding a lease or not.
+    pub(super) live_owners: usize,
     /// Leases of live processes whose records could not be read yet: one is
     /// being written, or its write failed. The reclaimer cannot know what
     /// they protect, so it removes nothing this time.
@@ -255,6 +257,7 @@ pub(super) fn scan(layout: &Layout, family: FamilyId) -> Result<LeaseScan, Famil
                 scan.dead_owners.push(DeadOwner { path, _lock: lock });
             }
             None => {
+                scan.live_owners += 1;
                 alive.insert(stem, true);
             }
         }

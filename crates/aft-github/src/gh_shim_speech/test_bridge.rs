@@ -15,7 +15,10 @@ pub use gh_shim_speech::service::launch_types::{LaunchContext, PreparedLaunch};
 pub use gh_shim_speech::store::store_types::{GateError, StoredAuthority};
 pub use gh_shim_ticket::ticket_type::SpeechTicket;
 
-#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub use crate::gh_shim::speech_dispatch_support::SpeechManifest;
 
 pub const START_VIEW_ENV: &str = gh_shim_speech::start_view::START_VIEW_ENV;
@@ -75,14 +78,20 @@ pub fn queued_bot_response(
     QueuedBotResponse::new(response)
 }
 
-#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub fn reserved_bot_request_for_test(
     commit: impl FnOnce() -> Result<QueuedBotResponse, Refusal> + Send + 'static,
 ) -> ReservedBotRequest {
     ReservedBotRequest::for_test(commit)
 }
 
-#[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub fn queued_bot_response_for_test(reply: Value) -> QueuedBotResponse {
     QueuedBotResponse::for_test(reply)
 }
@@ -134,6 +143,11 @@ impl PreparedLaunch {
 
     pub fn denial(&self) -> Option<&Refusal> {
         self.denial.as_ref()
+    }
+
+    /// Whether the command got anything for bot writes.
+    pub fn provisioned(&self) -> bool {
+        self.provisioned
     }
 }
 
@@ -287,7 +301,10 @@ impl TestPartners {
 }
 
 impl Service {
-    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     pub fn test_install_partners(&self, partners: Arc<TestPartners>) {
         self.install_test_partners(partners);
     }
@@ -296,7 +313,10 @@ impl Service {
         self.test_partners()
     }
 
-    #[cfg(all(debug_assertions, any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        debug_assertions,
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
     pub fn test_expire_scope_cache(&self) {
         self.expire_test_scope_cache();
     }

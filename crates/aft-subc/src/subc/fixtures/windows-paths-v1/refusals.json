@@ -1,0 +1,310 @@
+{
+  "backslash_at_the_end": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\zoe\\"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "device": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "\\\\.\\PhysicalDrive0"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "device_without_checks": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "\\\\?\\C:\\Users\\zoe\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "double_dot_part": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\zoe\\..\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "drive_only": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "empty_part": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\\\zoe\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "forward_slashes": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:/Users/zoe/report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "lowercase_drive_letter": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "c:\\Users\\zoe\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "nul": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\zoe\\report.txt\u0000"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "relative": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "Users\\zoe\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "relative_to_the_drives_folder": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "second_colon": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\zoe\\report.txt:notes"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "share_missing": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "\\\\server"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  },
+  "single_dot_part": {
+    "method": "consent.request",
+    "params": {
+      "args_hash": "example-hash",
+      "call_key": "windows-read",
+      "kind": "tool_permission",
+      "operation": "read",
+      "paths": [
+        "C:\\Users\\zoe\\.\\report.txt"
+      ],
+      "pattern": "*",
+      "reason": "Bring the garden report up to date.",
+      "tool": "read"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "paths must contain at most 16 absolute paths"
+      }
+    },
+    "route": "requester"
+  }
+}

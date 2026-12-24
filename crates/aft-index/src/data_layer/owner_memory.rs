@@ -146,6 +146,21 @@ pub fn retained_memory() -> [MemoryEstimate; 4] {
     ]
 }
 
+/// The names every checkout's per-file lists share. The lists' own figures
+/// leave them out.
+pub fn path_names_memory() -> MemoryEstimate {
+    let names = aft_store::names::memory();
+    let bytes = u64::try_from(names.bytes).unwrap_or(u64::MAX);
+    let memory = if names.locked_parts == 0 {
+        MemoryEstimate::estimated(bytes)
+    } else {
+        MemoryEstimate::partial(bytes)
+            .count("locked_parts", names.locked_parts)
+            .gap("locked_parts")
+    };
+    memory.count("entries", names.names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

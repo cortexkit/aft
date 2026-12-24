@@ -170,9 +170,9 @@ fn declared(
     };
     if !action.declared(&manifest, current_platform()) {
         let text = if action == Action::List {
-            format!("read verb \"variable list\" is not declared in manifest {}; ask the operator to update the manifest.", manifest.manifest_version)
+            command_list::texts::undeclared_read(action.tuple(), &manifest)
         } else {
-            unclassified_refusal_text(args, manifest.manifest_version)
+            command_list::texts::undeclared(args, &manifest)
         };
         return Err(refuse(RefusalCode::Unclassified, &text));
     }

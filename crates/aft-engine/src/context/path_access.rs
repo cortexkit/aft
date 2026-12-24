@@ -11,6 +11,7 @@ use crate::policy_path::{
 };
 use crate::protocol::Response;
 
+use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
 
 impl AppContext {
@@ -26,6 +27,33 @@ impl AppContext {
         path: &Path,
     ) -> Result<PathBuf, Response> {
         self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
+    }
+
+    /// Keep the paths under `sandbox.read_deny` out of everything the call on
+    /// this thread finds by itself, such as the files of a folder walk or of
+    /// an index, until the guard is dropped. A path the call names is checked
+    /// by [`Self::validate_read_path`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_deny_guard(&self) -> Option<super::confinement::ReadDenyGuard> {
+        let config = self.config();
+        if config.sandbox.read_deny.is_empty() {
+            return None;
+        }
+        super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// `sandbox.read_deny` as published at the time of asking, not as a
+    /// request on the asking thread started with.
+    #[doc(hidden)]
+    pub fn read_deny_source(&self) -> super::confinement::read_deny::Source {
+        let config = std::sync::Arc::clone(&self.config);
+        std::sync::Arc::new(move || {
+            let config = config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (config.sandbox.read_deny.clone(), home_folder())
+        })
     }
 
     /// Apply the regular read policy to a discovered outline leaf, reusing its
@@ -119,6 +147,47 @@ fn shell_policy_path(path: &Path) -> Cow<'_, Path> {
     return Cow::Owned(crate::windows_path::normalize_windows_path(path));
     #[cfg(not(windows))]
     Cow::Borrowed(path)
+}
+
+/// Refuse a path that names its file in a way that can't be compared with
+/// the protected files, such as by its number.
+fn refuse_unknown_place(req_id: &str, path: &Path) -> Result<(), Response> {
+    if aft_base::path_aliases::unknown_place(path) {
+        return Err(Response::error(
+            req_id,
+            "path_access_denied",
+            format!("path '{}' is denied by the access policy", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse what a path's text alone tells is not a file AFT may open, before
+/// anything on disk or on the network is touched.
+pub(super) fn refuse_by_name(
+    ctx: &super::AppContext,
+    req_id: &str,
+    path: &Path,
+) -> Result<(), Response> {
+    super::reject_github_address(req_id, path)?;
+    if unknown_windows_place(ctx, path) {
+        return refuse_unknown_place(req_id, path);
+    }
+    Ok(())
+}
+
+/// Whether a file tool's path reaches this computer through a share of its own
+/// (`\\localhost\C$`) or through a device (`\\?\GLOBALROOT`). It can name a
+/// protected file in a way no comparison recognises. A project opened under
+/// such a name stays usable.
+fn unknown_windows_place(ctx: &super::AppContext, path: &Path) -> bool {
+    if !cfg!(windows) || !aft_base::path_aliases::unknown_place(path) {
+        return false;
+    }
+    let path = crate::path_identity::normalize_path(path);
+    !ctx.config().project_root.as_ref().is_some_and(|root| {
+        crate::policy_path::permission_reaches(&path, &crate::path_identity::normalize_path(root))
+    })
 }
 
 fn shell_escape_floor_refusal(
@@ -285,6 +354,85 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Remove the questions about folders outside the project that the
+    /// approval card of a sandbox escape stands for, and return their targets.
+    /// The card shows the exact command and says that it gets full access, so
+    /// a session with nobody to answer a separate folder question needs only
+    /// that one approval.
+    ///
+    /// Nothing is removed on a route that cannot show the card or when
+    /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
+    /// a target is unknown, is denied by the access policy, or is one of the
+    /// login files that the sandbox protects or a folder holding one. The
+    /// access policy itself covers only some of those login files.
+    ///
+    /// `omitted` holds the scan's other targets, for which it asks nothing,
+    /// such as where the links in a zipped folder lead. A login file among
+    /// them keeps the questions too. The ones outside the project join the
+    /// returned targets, so that a link added while the card waits is new.
+    pub fn take_outside_asks_for_escape_card(
+        &self,
+        req_id: &str,
+        asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
+        omitted: &[access_policy::AccessGrant],
+    ) -> Result<Vec<access_policy::AccessGrant>, Response> {
+        use crate::access_policy::AskRoute;
+        use crate::bash_permissions::PermissionKind::ExternalDirectory;
+        use crate::sandbox_spawn::credential_floor::CredentialList;
+
+        if self.request_outside_roots(req_id) != OutsideRoots::Ask
+            || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
+            || !asks.iter().any(|ask| ask.kind == ExternalDirectory)
+        {
+            return Ok(Vec::new());
+        }
+        let policy = self.access_policy(req_id)?;
+        let home = home_folder();
+        let logins = match CredentialList::load(&home, &policy.roots) {
+            Ok(logins) => logins,
+            Err(error) => {
+                log::warn!("folder questions stay beside the escape card: {error}");
+                return Ok(Vec::new());
+            }
+        };
+        let elsewhere: Vec<_> = omitted
+            .iter()
+            .filter(|target| {
+                let path = shell_policy_path(&target.path);
+                !policy.roots.iter().any(|root| path.starts_with(root))
+                    && !aft_base::system_temp::is_system_temp_path(&path)
+            })
+            .collect();
+        if elsewhere
+            .iter()
+            .any(|target| logins.touches(&shell_policy_path(&target.path)))
+        {
+            return Ok(Vec::new());
+        }
+        let mut taken = Vec::new();
+        asks.retain(|ask| {
+            let covered = ask.kind == ExternalDirectory
+                && !ask.unreadable
+                && ask.reason.is_none()
+                && !ask.targets.is_empty()
+                && ask.targets.iter().all(|target| {
+                    let path = shell_policy_path(&target.path);
+                    matches!(
+                        policy.decide_capability(target.operation, target.kind, &path),
+                        AccessDecision::Allow | AccessDecision::Ask
+                    ) && !logins.touches(&path)
+                });
+            if covered {
+                taken.extend(ask.targets.iter().cloned());
+            }
+            !covered
+        });
+        if !taken.is_empty() {
+            taken.extend(elsewhere.into_iter().cloned());
+        }
+        Ok(taken)
+    }
+
     /// Escape approval is not file access approval. Refuse known policy denials
     /// even when the ordinary shell permission scan omits a project or temp path.
     pub fn check_shell_escape_targets(
@@ -302,6 +450,7 @@ impl super::AppContext {
         for (target, captured) in named.chain(omitted.iter().map(|target| (target, true))) {
             let path = target.path.as_path();
             let (operation, kind) = (target.operation, target.kind);
+            refuse_unknown_place(req_id, path)?;
             let identity = shell_policy_path(path);
             match policy.decide_capability(operation, kind, &identity) {
                 // The ordinary outside-ask filter handles configured outside
@@ -357,6 +506,7 @@ impl super::AppContext {
         let policy = self.access_policy(req_id)?;
         for target in targets {
             let path = target.path.as_path();
+            refuse_unknown_place(req_id, path)?;
             let identity = shell_policy_path(path);
             if policy
                 .capability_floor(target.operation, target.kind, &identity)
@@ -419,10 +569,7 @@ impl super::AppContext {
                 }
             }
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = home_folder();
         let storage = self.storage_dir();
         let StoredPolicy {
             grants,
@@ -537,6 +684,16 @@ pub(super) fn decide(
     preserve_final: bool,
     owned_artifact: bool,
 ) -> AccessDecision {
+    // A link can lead to a place that the spelling didn't show. So can the
+    // drive letter a project was opened under; the project's own files stay
+    // readable and writable then.
+    let in_project = policy
+        .roots
+        .iter()
+        .any(|root| crate::policy_path::permission_reaches(identity, root));
+    if !in_project && unknown_windows_place(ctx, identity) {
+        return AccessDecision::Deny(AccessDenial::Floor);
+    }
     if operation == AccessOperation::Read && !preserve_final {
         return policy.decide_resolved(operation, identity, owned_artifact);
     }
@@ -848,6 +1005,109 @@ fn outside_project_keeps_restriction_readers_and_standalone_exemptions() {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_place_tests {
+    use super::*;
+
+    fn context(root: &Path) -> super::super::AppContext {
+        super::super::AppContext::new(
+            Box::new(crate::language::StubProvider),
+            crate::config::Config {
+                project_root: Some(root.to_path_buf()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn only_own_shares_and_devices_outside_the_project_are_refused_by_name() {
+        let ctx = context(Path::new(r"C:\Work"));
+        for path in [
+            r"\\localhost\C$\Users\zoe\a.txt",
+            r"\\?\UNC\LOCALHOST\C$\Users\zoe\a.txt",
+            "//127.0.0.1/C$/Users/zoe/a.txt",
+            r"\\.\UNC\server\share\a.txt",
+            r"\\.\C:\Users\zoe\a.txt",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\a.txt",
+        ] {
+            let refused = refuse_by_name(&ctx, "read", Path::new(path)).unwrap_err();
+            assert_eq!(refused.data["code"], "path_access_denied", "{path}");
+        }
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\zoe\a.txt",
+            r"\\WSL$\Ubuntu\home\zoe\a.txt",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\zoe\a.txt",
+            r"\\server\share\a.txt",
+            r"\\?\C:\Users\zoe\a.txt",
+            r"C:\Users\zoe\a.txt",
+            "src/a.txt",
+        ] {
+            assert!(
+                refuse_by_name(&ctx, "read", Path::new(path)).is_ok(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_on_a_share_stays_open_by_name() {
+        for root in [
+            r"\\localhost\share\project",
+            r"\\wsl.localhost\Ubuntu\home\zoe\project",
+            r"\\server\share\project",
+        ] {
+            let ctx = context(Path::new(root));
+            for path in [
+                PathBuf::from("src/a.txt"),
+                Path::new(root).join("src").join("a.txt"),
+                PathBuf::from(root.to_ascii_uppercase().replace('\\', "/")).join("a.txt"),
+                PathBuf::from(format!(r"\\?\UNC\{}\a.txt", &root[2..])),
+            ] {
+                assert!(
+                    refuse_by_name(&ctx, "read", &path).is_ok(),
+                    "{root}: {}",
+                    path.display()
+                );
+            }
+        }
+        let ctx = context(Path::new(r"\\localhost\share\project"));
+        for path in [r"\\localhost\share\project2\a.txt", r"\\localhost\C$\a.txt"] {
+            assert!(
+                refuse_by_name(&ctx, "read", Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    /// The same through the file tools' own way in, with real files, where
+    /// this computer opens its drives as shares.
+    #[test]
+    fn files_of_a_project_on_an_own_share_can_be_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
+        let text = plain.to_str().unwrap();
+        let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !share.is_dir() {
+            eprintln!("skipped: {} can't be opened here", share.display());
+            return;
+        }
+        let root = share.join("project");
+        std::fs::create_dir(&root).unwrap();
+        for file in [root.join("a.txt"), share.join("beside.txt")] {
+            std::fs::write(file, "fixture").unwrap();
+        }
+        let ctx = context(&root);
+        for path in [root.join("a.txt"), PathBuf::from("a.txt")] {
+            let read = ctx.validate_read_path("read", "session", &path);
+            assert!(read.is_ok(), "{}: {read:?}", path.display());
+            let write = ctx.validate_path("write", &path);
+            assert!(write.is_ok(), "{}: {write:?}", path.display());
+        }
+        let beside = share.join("beside.txt");
+        assert!(ctx.validate_read_path("read", "session", &beside).is_err());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::symlink;
@@ -987,5 +1247,50 @@ mod tests {
             .validate_discovered_outline_path("read", "session", &leaf)
             .unwrap_err();
         assert_eq!(denied.data["code"], "path_outside_root", "{denied:?}");
+    }
+}
+
+/// macOS also reaches a file through the data volume's own folder, and
+/// `realpath` keeps that name.
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn file_tools_refuse_a_protected_file_through_the_data_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let blocked = root.join("key");
+    let plain = root.join("plain");
+    for file in [&blocked, &plain] {
+        std::fs::write(file, "fixture").unwrap();
+    }
+    let ctx = super::AppContext::new(
+        Box::new(crate::language::StubProvider),
+        crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(base.join("store")),
+            ..Default::default()
+        },
+    );
+    ctx.update_config(|config| config.sandbox.read_deny.push(blocked.clone()));
+    let through =
+        |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+    for path in [&blocked, &through(&blocked)] {
+        assert!(path.exists());
+        for refused in [
+            ctx.validate_read_path("read", "session", path),
+            ctx.validate_path("write", path),
+        ] {
+            assert_eq!(
+                refused.unwrap_err().data["code"],
+                "denied_floor",
+                "{}",
+                path.display()
+            );
+        }
+    }
+    for path in [&plain, &through(&plain)] {
+        ctx.validate_read_path("read", "session", path).unwrap();
+        ctx.validate_path("write", path).unwrap();
     }
 }

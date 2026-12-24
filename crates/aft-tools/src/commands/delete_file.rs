@@ -166,7 +166,7 @@ mod incident_tests {
             let ctx = Arc::new(context(project.path()));
             ctx.backup()
                 .lock()
-                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode, 0);
+                .set_storage_dir_for_harness(storage.clone(), Harness::Opencode);
             let path = external.path().join("file");
             std::fs::write(&path, "outside").unwrap();
             let req = serde_json::from_value(serde_json::json!({"id":"deferred-skip", "command":"delete_file", "session_id":"native", "file":path})).unwrap();

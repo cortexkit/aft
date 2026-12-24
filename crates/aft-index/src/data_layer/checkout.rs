@@ -35,7 +35,7 @@ use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
-use super::graph_store::{Held, SectionsWriter, StoredSlices};
+use super::graph_store::{Held, SectionsWriter, StoredFile, StoredSlices};
 use super::incremental::{LiveCheckout, UpdateError, UpdateStats};
 use super::overlay::{CacheKey, OverlaySlices, PreparedSlice};
 use super::query::{SliceReader, SliceSource};
@@ -43,6 +43,7 @@ use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{ColdGrowth, MemoryLimit, RefreshChecks, RefreshMemory, RefreshStop};
 use super::slice::FileSlice;
 use crate::callgraph_store::join::ParseBlob;
+use crate::path_identity::folder_is_gone;
 use build_report::{BuildCause, ColdBuildLog};
 use conversion::{extract_recorded, parse_record, staged_failure, warn_conversion_failure};
 use staged_records::StagedKind;
@@ -79,8 +80,12 @@ mod refresh;
 mod refresh_test_access;
 pub use refresh::{RefreshCounts, SupersededOverlay};
 pub(crate) mod resume;
+mod segments_read;
 pub(crate) mod staged_records;
 mod status_view;
+use segments_read::SegmentsRead;
+mod storage_upkeep;
+pub use storage_upkeep::{StorageUpkeep, UpkeepReport, UpkeepRequest};
 mod stored_records;
 use stored_records::StoredRecords;
 mod text_build;
@@ -97,6 +102,8 @@ pub(super) mod publication_tests;
 pub(super) mod refresh_cost_measure;
 #[cfg(test)]
 mod resume_tests;
+#[cfg(test)]
+mod shared_names_tests;
 #[cfg(test)]
 mod todo_tests;
 
@@ -212,7 +219,7 @@ pub enum DataError {
     Scan(String),
     /// The call graph could not be resolved.
     Resolve(String),
-    /// Another process kept the repository's store busy past the wait.
+    /// Another build or process kept the repository's store busy past the wait.
     Busy(String),
     /// A stored record or fragment could not be read back, or reading it
     /// stopped the update; the checkout is built again from its files.
@@ -237,7 +244,7 @@ impl std::fmt::Display for DataError {
             Self::NewerFormat(refusal) => f.write_str(&refusal_message(refusal)),
             Self::Scan(error) => write!(f, "AFT could not scan this checkout: {error}"),
             Self::Resolve(error) => write!(f, "AFT could not build this checkout's call graph: {error}"),
-            Self::Busy(_) => f.write_str("Another AFT process is writing this repository's index; try again shortly."),
+            Self::Busy(_) => f.write_str("Another build is writing this repository's index; try again shortly."),
             Self::Damaged(error) => write!(f, "AFT found damaged index data and rebuilds it from the files: {error}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::DiskFull | Self::DiskFullWaiting => f.write_str(crate::view_disk_full::MESSAGE),
@@ -379,6 +386,32 @@ impl DataLayer {
     pub fn set_engine_budget(&self, bytes: u64) {
         self.engines.set_budget(bytes);
     }
+
+    /// The live data of every checkout of the family in `family_dir` bound
+    /// through this data layer.
+    fn bound_in(&self, family_dir: &Path) -> Vec<Arc<RwLock<Live>>> {
+        self.bound
+            .lock()
+            .expect("no panics while holding it")
+            .iter()
+            .filter(|(dir, _)| dir.as_path() == family_dir)
+            .filter_map(|(_, live)| live.upgrade())
+            .collect()
+    }
+
+    /// The current state of every checkout of the family in `family_dir`
+    /// bound through this data layer: its publication's state with the
+    /// changes recorded since, which its views read whether published or
+    /// not. Taken before the store's writer, never under it.
+    fn bound_states(&self, family_dir: &Path) -> Vec<CheckoutState> {
+        self.bound_in(family_dir)
+            .iter()
+            .filter_map(|live| {
+                let live = live.read().expect("no panics while holding it");
+                live.current().cloned()
+            })
+            .collect()
+    }
 }
 
 impl Drop for DataLayer {
@@ -440,8 +473,12 @@ pub struct Checkout {
     /// Wakes readers at publication, including the text-only publication
     /// that precedes the rest of a checkout's first build.
     readiness: (Mutex<u64>, std::sync::Condvar),
-    pub(super) resolver_waiters: super::callgraph::resolver_pool::Waiters,
+    pub(super) resolver_waiters: Arc<super::callgraph::resolver_pool::Waiters>,
     todo_counts: Mutex<TodoCountMemo>,
+    used: storage_upkeep::UseMark,
+    /// Whether only workers use the checkout, which then keeps no copy of its
+    /// previous call graph (see [`kept_graph`]).
+    only_workers: std::sync::atomic::AtomicBool,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -815,8 +852,8 @@ impl ChangeContent {
         }
         Arc::new(Self {
             source: Mutex::new(Some(Arc::new(RecordedSource {
-                path: record.path.clone(),
-                language: record.language.clone(),
+                path: record.path.to_vec(),
+                language: record.language.to_string(),
                 content: record.content,
                 bytes,
             }))),
@@ -973,7 +1010,7 @@ impl Checkout {
         root: &Path,
         planes: Planes,
     ) -> Result<Self, DataError> {
-        let checkout = CheckoutId::from_digest(Digest128::of(root.as_os_str().as_encoded_bytes()));
+        let checkout = storage_upkeep::checkout_id(root);
         let family = Family::open(family_dir, family).map_err(DataError::store)?;
         let live = Arc::new(RwLock::new(Live::default()));
         {
@@ -1000,44 +1037,20 @@ impl Checkout {
             readiness: (Mutex::new(0), std::sync::Condvar::new()),
             resolver_waiters: Default::default(),
             todo_counts: Mutex::new(TodoCountMemo::default()),
+            used: storage_upkeep::UseMark::default(),
+            only_workers: Default::default(),
         };
+        // Renewed before its publication is read: comparing the files with it
+        // can take seconds, in which an upkeep pass could retire a checkout
+        // that was unused until now. One without a mark is not retired.
+        if handle.family.is_marked(handle.checkout) {
+            handle.note_used();
+        }
         handle.adopt_at_bind()?;
+        if handle.serves() {
+            handle.note_used();
+        }
         Ok(handle)
-    }
-
-    pub fn readiness_generation(&self) -> u64 {
-        *self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Capture the generation before checking readiness, then wait with no
-    /// checkout or writer lock held. A publication between the check and this
-    /// wait changes the generation, so its wake cannot be lost.
-    pub fn wait_for_readiness_change(&self, generation: &mut u64, wait: std::time::Duration) {
-        let guard = self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (guard, _) = self
-            .readiness
-            .1
-            .wait_timeout_while(guard, wait, |current| *current == *generation)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = *guard;
-    }
-
-    pub(crate) fn notify_readiness_change(&self) {
-        let mut generation = self
-            .readiness
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *generation = generation.wrapping_add(1);
-        self.readiness.1.notify_all();
     }
 
     /// The checkout's root folder.
@@ -1461,8 +1474,8 @@ impl Checkout {
             .map(|record| PathRecord {
                 language: collected
                     .languages
-                    .get(&record.path)
-                    .cloned()
+                    .get(record.path.as_slice())
+                    .map(|language| language.as_str().into())
                     .unwrap_or_default(),
                 ..record.clone()
             })
@@ -1821,7 +1834,7 @@ impl Checkout {
         let records = sibling
             .paths()
             .iter()
-            .map(|record| match scanned.state.get(&record.path) {
+            .map(|record| match scanned.state.get(record.path.as_slice()) {
                 Some(now) if same_member(record, now) => PathRecord {
                     stat: now.stat,
                     ..record.clone()
@@ -2126,186 +2139,10 @@ impl Checkout {
         Ok(published)
     }
 
-    /// For each segment of `snapshot`, in manifest order, whether a member
-    /// of `states` reads a text unit, content record or call-graph fragment
-    /// from it. For each one a member needs, readers take the newest
-    /// segment that holds it, so only that segment is marked. A member that
-    /// needs something no usable segment holds may find it in one this
-    /// build cannot read (an older format version, or damaged), so then
-    /// every such segment is marked too. A segment a newer build wrote fails
-    /// the call with its refusal instead: none is ever left unmarked.
-    fn segments_read_by(
-        &self,
-        snapshot: &Snapshot,
-        states: &[&CheckoutState],
-    ) -> Result<SegmentsRead, DataError> {
-        self.segments_read_noting(snapshot, states, |_, _, _| {})
-    }
-
-    /// [`Self::segments_read_by`], also calling `note` with each unit a
-    /// member of `states` reads: the member's place in `states`, the unit,
-    /// and the place in the manifest of the segment it reads it from.
-    fn segments_read_noting(
-        &self,
-        snapshot: &Snapshot,
-        states: &[&CheckoutState],
-        mut note: impl FnMut(usize, ReadUnit, usize),
-    ) -> Result<SegmentsRead, DataError> {
-        let known = known_sections();
-        let entries = snapshot.manifest().segments().to_vec();
-        // Each segment this build can use, by its place in the manifest;
-        // `None` for one it cannot.
-        let mut opened = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            match snapshot.open_shared_segment(entry.id, &known, &self.layer.cache) {
-                Ok(segment) => opened.push(Some(segment)),
-                Err(error) if error.is_unusable_file() => opened.push(None),
-                Err(error) => return Err(DataError::store(error)),
-            }
-        }
-        let usable = (0..opened.len())
-            .filter(|&index| opened[index].is_some())
-            .collect::<Vec<_>>();
-        let mut needed = vec![false; entries.len()];
-        let mut unheld = HashSet::new();
-        {
-            let segment = |index: usize| opened[index].as_ref().expect("usable segments are open");
-            // TextLocator numbers only the segments that have a text
-            // section, so keep each one's place in the manifest beside it.
-            let mut text_index = Vec::new();
-            let mut texts = Vec::new();
-            for &index in &usable {
-                if let Some(text) = TextSegment::open(segment(index)).map_err(DataError::store)? {
-                    text_index.push(index);
-                    texts.push(text);
-                }
-            }
-            let contents = usable
-                .iter()
-                .map(|&index| ContentSegment::open(segment(index)).map_err(DataError::store))
-                .collect::<Result<Vec<_>, _>>()?;
-            let graphs = usable
-                .iter()
-                .map(|&index| GraphSegment::open(segment(index)).map_err(DataError::store))
-                .collect::<Result<Vec<_>, _>>()?;
-            let locator = TextLocator::build(&texts).map_err(DataError::store)?;
-            // Sibling worktrees usually name the same units. Their newest
-            // holders depend only on this snapshot, not on the member asking.
-            // Cache misses too, so absent units keep the same unusable-segment
-            // fallback without searching every table again for every sibling.
-            let mut record_holders = HashMap::new();
-            let mut fragment_holders = HashMap::new();
-            let reuse = states.len() > 1;
-            #[cfg(test)]
-            let reuse = reuse && publication_tests::reuse_lookups();
-            let mut needs_unusable = false;
-            for (member, state) in states.iter().enumerate() {
-                for (position, record) in state.paths().iter().enumerate() {
-                    match locator.get(record.content) {
-                        Some(Located::Indexed { segment, .. }) => {
-                            let holder = text_index[segment as usize];
-                            needed[holder] = true;
-                            note(member, ReadUnit::Text(record.content), holder);
-                        }
-                        located => {
-                            unheld.insert(ReadUnit::Text(record.content));
-                            needs_unusable |= located.is_none()
-                                && record.kind == PathKind::Text
-                                && record.stat.size <= self.layer.policy.max_indexed_len;
-                        }
-                    }
-                    if !record.language.is_empty() {
-                        let key = crate::data_layer::content::record_key(
-                            record.content,
-                            &record.language,
-                        );
-                        let holder = if reuse {
-                            *match record_holders.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => entry
-                                    .insert(newest_holder(&contents, |content| content.find(key))?),
-                            }
-                        } else {
-                            newest_holder(&contents, |content| content.find(key))?
-                        };
-                        match holder {
-                            Some(holder) => {
-                                needed[usable[holder]] = true;
-                                note(member, ReadUnit::Record(key), usable[holder]);
-                            }
-                            None => {
-                                unheld.insert(ReadUnit::Record(key));
-                                needs_unusable = true;
-                            }
-                        }
-                    }
-                    if let Some(fragment) = state.fragment(position) {
-                        let key = FragmentKey::from_digest(fragment);
-                        let holder = if reuse {
-                            *match fragment_holders.entry(key) {
-                                std::collections::hash_map::Entry::Occupied(entry) => {
-                                    entry.into_mut()
-                                }
-                                std::collections::hash_map::Entry::Vacant(entry) => {
-                                    entry.insert(newest_holder(&graphs, |graph| graph.find(key))?)
-                                }
-                            }
-                        } else {
-                            newest_holder(&graphs, |graph| graph.find(key))?
-                        };
-                        match holder {
-                            Some(holder) => {
-                                needed[usable[holder]] = true;
-                                note(member, ReadUnit::Fragment(key), usable[holder]);
-                            }
-                            None => {
-                                unheld.insert(ReadUnit::Fragment(key));
-                                needs_unusable = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if needs_unusable {
-                for (index, segment) in opened.iter().enumerate() {
-                    if segment.is_none() {
-                        needed[index] = true;
-                    }
-                }
-            }
-        }
-        Ok(SegmentsRead {
-            entries,
-            opened,
-            usable,
-            needed,
-            unheld,
-        })
-    }
-
-    /// The current state of every checkout of this family bound through
-    /// this data layer, this one included: its publication's state with
-    /// the changes recorded since, which its views read whether published
-    /// or not. Taken before the store's writer, never under it.
+    /// [`DataLayer::bound_states`] of this checkout's family, this checkout
+    /// included.
     pub(crate) fn bound_states(&self) -> Vec<CheckoutState> {
-        let lives = self
-            .layer
-            .bound
-            .lock()
-            .expect("no panics while holding it")
-            .iter()
-            .filter(|(dir, _)| dir == self.family.dir())
-            .filter_map(|(_, live)| live.upgrade())
-            .collect::<Vec<_>>();
-        lives
-            .iter()
-            .filter_map(|live| {
-                let live = live.read().expect("no panics while holding it");
-                live.current().cloned()
-            })
-            .collect()
+        self.layer.bound_states(self.family.dir())
     }
 
     /// Leaves out of a build's new segment the text units, content records
@@ -2992,11 +2829,7 @@ impl Checkout {
             .configs(&published.state)
             .map_err(DataError::Store)?;
         timings.push(("configs", started.elapsed().as_secs_f64() * 1000.0));
-        let inputs = CheckoutInputs {
-            state: published.state.clone(),
-            parses,
-            configs,
-        };
+        let inputs = CheckoutInputs::new(published.state.clone(), parses, configs);
         let live = LiveCheckout::from_resolved(inputs, resolved, Arc::clone(&published.graph));
         Ok(GraphEngine {
             measure_after_publication: false,
@@ -3242,19 +3075,16 @@ impl Published {
             let Some(fragment) = state.fragment(index) else {
                 if graph_built
                     && is_unparsed(record)
-                    && !state.skipped_parses().contains_key(&record.path)
+                    && !state.skipped_parses().contains_key(record.path.as_slice())
                 {
-                    unparsed.insert(record.path.clone());
+                    unparsed.insert(record.path.to_vec());
                 }
                 continue;
             };
-            let Ok(path) = std::str::from_utf8(&record.path) else {
-                continue;
-            };
-            let key = crate::data_layer::content::record_key(record.content, &record.language);
-            files.push((
-                path.to_string(),
-                key.digest().to_string(),
+            // A path that is not UTF-8 is never parsed.
+            files.extend(StoredFile::new(
+                record.path.clone(),
+                crate::data_layer::content::record_key(record.content, &record.language),
                 FragmentKey::from_digest(fragment),
             ));
         }
@@ -3262,7 +3092,7 @@ impl Published {
         // alone. Missing records or fragments also make the graph unbuilt;
         // the checkout's own bind builds it again (see `needs_build`), while a read-only bind
         // answers text alone instead of failing.
-        let (graph, graph_built) = match StoredSlices::open_files_if_held(segments.clone(), &files)
+        let (graph, graph_built) = match StoredSlices::open_files_if_held(segments.clone(), files)
             .map_err(DataError::Store)?
         {
             Held::All(graph) => (graph, graph_built),
@@ -3271,7 +3101,7 @@ impl Published {
                     "index store call graph of {} needs a rebuild: {what}",
                     root.display()
                 );
-                let graph = match StoredSlices::open_files_if_held(segments.clone(), &[])
+                let graph = match StoredSlices::open_files_if_held(segments.clone(), Vec::new())
                     .map_err(DataError::Store)?
                 {
                     Held::All(graph) => graph,
@@ -3811,7 +3641,7 @@ impl ViewGraphFiles<'_> {
         }
         let (record, fragment) = self.published.identity_of(path)?;
         Some(GraphIdentity {
-            record: record.to_string(),
+            record: record.digest().to_string(),
             fragment: Some(format!("{fragment:?}")),
             digest: None,
         })
@@ -3829,7 +3659,7 @@ impl ViewGraphFiles<'_> {
             return Ok(None);
         };
         Ok(Some(GraphIdentity {
-            record: record.to_string(),
+            record: record.digest().to_string(),
             fragment: Some(format!("{fragment:?}")),
             digest: self.published.fragment_digest(path)?,
         }))
@@ -3871,14 +3701,14 @@ fn next_inputs(
             | None => {}
         }
     }
-    Ok(CheckoutInputs {
-        state: state
+    Ok(CheckoutInputs::new(
+        state
             .clone()
             .with_skipped_parses(gaps)
             .expect("typed gaps name current members"),
         parses,
         configs,
-    })
+    ))
 }
 
 /// A scan's sink that keeps nothing: the scan records each file's content
@@ -3896,22 +3726,6 @@ impl ContentSink for ContentOnly {
 fn is_unparsed(record: &PathRecord) -> bool {
     matches!(record.kind, PathKind::Text | PathKind::Large)
         && super::content::is_parsed_language(&record.language)
-}
-
-/// The index of the newest segment `find` locates a key in.
-/// What [`Checkout::segments_read_by`] found in one generation.
-struct SegmentsRead {
-    entries: Vec<aft_store::family::SegmentEntry>,
-    /// Each segment by its place in the manifest; `None` when this build
-    /// cannot use it.
-    opened: Vec<Option<Arc<Segment>>>,
-    /// The places of the segments in `opened` that are open.
-    usable: Vec<usize>,
-    /// By place in the manifest: some given state reads from it.
-    needed: Vec<bool>,
-    /// Units the given states name that no segment in `opened` holds. A text
-    /// that is stored without an index counts as one.
-    unheld: HashSet<ReadUnit>,
 }
 
 /// A unit a checkout's state reads from a segment.
@@ -3969,23 +3783,6 @@ impl ReadByOthers {
     }
 }
 
-fn newest_holder<T>(
-    segments: &[Option<T>],
-    find: impl Fn(&T) -> Result<Option<u32>, aft_store::segment::SegmentError>,
-) -> Result<Option<usize>, DataError> {
-    for (index, segment) in segments.iter().enumerate().rev() {
-        let Some(segment) = segment else {
-            continue;
-        };
-        #[cfg(test)]
-        publication_tests::note_holder_probe();
-        if find(segment).map_err(DataError::store)?.is_some() {
-            return Ok(Some(index));
-        }
-    }
-    Ok(None)
-}
-
 /// Keeps the bytes of every text file a change scan reads, for the text
 /// overlay and the call graph.
 #[derive(Default)]
@@ -4030,21 +3827,6 @@ pub struct SharedUnits {
     pub text_units: usize,
     pub records: usize,
     pub fragments: usize,
-}
-
-/// Whether the checkout folder `root` is confirmed gone: it is not found
-/// while its parent folder can be listed. Any other answer is "can't tell"
-/// and keeps the checkout: a volume that is not mounted (its parent is
-/// missing too), a folder that cannot be read, or one that exists. Worker
-/// worktrees are created and deleted all day, and a deleted one's state
-/// would otherwise keep every segment it read for good.
-fn folder_is_gone(root: &Path) -> bool {
-    match std::fs::symlink_metadata(root) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        _ => return false,
-    }
-    root.parent()
-        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
 }
 
 /// What a build's scan collects from the files it reads.
@@ -4359,7 +4141,7 @@ impl Collected {
             };
             match &stored.data {
                 RecordBody::Config { source } => {
-                    configs.insert(record.path.clone(), Arc::from(source.as_slice()));
+                    configs.insert(record.path.to_vec(), Arc::from(source.as_slice()));
                 }
                 RecordBody::Parsed { .. } => {
                     converts
@@ -4396,11 +4178,11 @@ impl Collected {
             parses.push((path.to_string(), parse_key, Arc::clone(stored)));
         }
         (
-            CheckoutInputs {
-                state: state.clone(),
-                parses: super::callgraph::Parses::encoded(parses),
+            CheckoutInputs::new(
+                state.clone(),
+                super::callgraph::Parses::encoded(parses),
                 configs,
-            },
+            ),
             InputsContent::Built(encoded),
         )
     }
@@ -4428,7 +4210,7 @@ impl Collected {
             };
             match &entry.kind {
                 StagedKind::Config(source) => {
-                    configs.insert(record.path.clone(), Arc::clone(source));
+                    configs.insert(record.path.to_vec(), Arc::clone(source));
                 }
                 StagedKind::Parsed {
                     converts: true,
@@ -4461,11 +4243,11 @@ impl Collected {
             .map(|entry| (entry.key, entry.at))
             .collect();
         (
-            CheckoutInputs {
-                state: state.clone(),
-                parses: super::callgraph::Parses::staged(parses),
+            CheckoutInputs::new(
+                state.clone(),
+                super::callgraph::Parses::staged(parses),
                 configs,
-            },
+            ),
             InputsContent::Staged(super::graph_store::StagedContent { records, units }),
         )
     }
@@ -5003,41 +4785,7 @@ impl CheckoutView {
 
 #[doc(hidden)]
 pub use super::todo_counts::{PathTodoCounts, PathTodos, TodoSummary};
-
-/// One entry per path, replaced on edits and reused across publications by
-/// record key. Limits bound both entry overhead and unusually long paths.
-#[derive(Default)]
-struct TodoCountMemo {
-    entries: HashMap<Vec<u8>, (RecordKey, PathTodoCounts)>,
-    path_bytes: usize,
-}
-
-aft_store::heap_bytes_none!(PathTodoCounts);
-aft_store::heap_bytes_of_fields!(TodoCountMemo {
-    entries,
-    path_bytes
-});
-
-impl TodoCountMemo {
-    const MAX_ENTRIES: usize = 16_384;
-    const MAX_PATH_BYTES: usize = 1_048_576;
-
-    fn insert(&mut self, path: &[u8], key: RecordKey, counts: PathTodoCounts) {
-        if path.len() > Self::MAX_PATH_BYTES {
-            return;
-        }
-        if !self.entries.contains_key(path) {
-            if self.entries.len() == Self::MAX_ENTRIES
-                || self.path_bytes + path.len() > Self::MAX_PATH_BYTES
-            {
-                self.entries.clear();
-                self.path_bytes = 0;
-            }
-            self.path_bytes += path.len();
-        }
-        self.entries.insert(path.to_vec(), (key, counts));
-    }
-}
+use super::todo_counts::{TodoCountMemo, TodoEntry};
 
 impl Checkout {
     #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
@@ -5046,7 +4794,7 @@ impl Checkout {
         use aft_store::heap::HeapBytes as _;
         let memo = self.todo_counts.lock().unwrap();
         (
-            memo.entries.len(),
+            memo.len(),
             memo.heap_bytes(&mut aft_store::heap::Seen::new()),
         )
     }
@@ -5096,17 +4844,11 @@ impl Checkout {
                 })
                 .collect::<Vec<_>>()
         };
-        let mut counts = {
-            let memo = self.todo_counts.lock().expect("no panics while holding it");
-            paths
-                .iter()
-                .zip(&keys)
-                .map(|(path, key)| {
-                    let (cached_key, counts) = memo.entries.get(path)?;
-                    (Some(cached_key) == key.as_ref()).then(|| counts.clone())
-                })
-                .collect::<Vec<_>>()
-        };
+        let mut counts = self
+            .todo_counts
+            .lock()
+            .expect("no panics while holding it")
+            .get_all(paths, &keys);
         let missing = paths
             .iter()
             .zip(&counts)
@@ -5115,17 +4857,24 @@ impl Checkout {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             let mut found = self.todo_markers(view, &missing, max_len)?.into_iter();
-            let mut memo = self.todo_counts.lock().expect("no panics while holding it");
+            let mut decoded = Vec::new();
             for ((path, key), counts) in paths.iter().zip(keys).zip(&mut counts) {
                 if counts.is_some() {
                     continue;
                 }
                 let summary = PathTodoCounts::from(found.next().expect("one result per path"));
-                if let (Some(key), PathTodoCounts::Recorded(_)) = (key, &summary) {
-                    memo.insert(path, key, summary.clone());
+                if let (Some(key), PathTodoCounts::Recorded(summary)) = (key, &summary) {
+                    // A path with a key is one of the view's.
+                    if let Some(record) = view.current_state().get(path) {
+                        decoded.push(TodoEntry::new(record.path.clone(), key, summary.as_ref()));
+                    }
                 }
                 *counts = Some(summary);
             }
+            self.todo_counts
+                .lock()
+                .expect("no panics while holding it")
+                .insert_all(decoded);
             self.touch_memory();
         }
         Ok(counts
@@ -6143,7 +5892,7 @@ pub fn other() { callee(); }
         let mut records = HashMap::new();
         let mut encoded = ContentSectionsBuilder::default();
         for index in 0..state.paths().len() {
-            let path = state.paths()[index].path.clone();
+            let path = state.paths()[index].path.to_vec();
             let Some(language) = collected.languages.get(&path) else {
                 continue;
             };
@@ -6167,11 +5916,7 @@ pub fn other() { callee(); }
             }
             records.insert(key.digest().to_string(), (key, Arc::new(record)));
         }
-        let inputs = CheckoutInputs {
-            state,
-            parses: parses.into(),
-            configs,
-        };
+        let inputs = CheckoutInputs::new(state, parses.into(), configs);
         let resolved = super::super::callgraph::resolve_checkout(&inputs, 2).unwrap();
         super::super::graph_store::LEGACY_FRAGMENTS.with(|legacy| legacy.set(true));
         let mut sections = super::super::graph_store::SectionsWriter::new(
@@ -8703,7 +8448,7 @@ pub fn other() { callee(); }
     /// Rewrites the segment format version of every segment the newest
     /// generation in `store` names, keeping the length the manifest
     /// published, and returns each path with its new bytes.
-    fn set_segment_versions(store: &Path, version: u16) -> Vec<(PathBuf, Vec<u8>)> {
+    pub(super) fn set_segment_versions(store: &Path, version: u16) -> Vec<(PathBuf, Vec<u8>)> {
         let snapshot = Family::open(store, family()).unwrap().snapshot().unwrap();
         snapshot
             .manifest()
@@ -9008,7 +8753,7 @@ pub fn other() { callee(); }
             .cloned()
             .map(|mut record| {
                 if !record.language.is_empty() {
-                    record.language.push_str("-older");
+                    record.language = format!("{}-older", record.language).into();
                 }
                 record
             })

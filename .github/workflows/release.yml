@@ -1247,6 +1247,11 @@ jobs:
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
 
+      # The rehearsal version has no release notes file yet, so this leaves
+      # that version out. A tag run (publish-npm below) fails instead.
+      - name: Generate Pi extension changelog
+        run: node scripts/build-pi-changelog.mjs --allow-missing-version
+
       - name: Rehearse every npm package
         run: |
           # The Windows packages were dry-packed during validation above.
@@ -1372,6 +1377,11 @@ jobs:
 
       - name: Sync versions from tag
         run: node scripts/version-sync.mjs --from-tag
+
+      # Pi shows this file under "Extension Updates" after an upgrade. It is
+      # generated here, never committed, and packed into the tarball below.
+      - name: Generate Pi extension changelog
+        run: node scripts/build-pi-changelog.mjs
 
       - name: Validate packages
         run: node scripts/validate-packages.mjs --check-platform-packs
@@ -1786,6 +1796,8 @@ jobs:
           retention-days: 14
           path: |
             release-assets/ck-aft-*
+            release-assets/module-aft.md
+            release-assets/module-aft.md.sha256
             release-assets/release-manifest.json
             release-assets/THIRD-PARTY-NOTICES-*.md
           compression-level: 0
@@ -1889,9 +1901,10 @@ jobs:
           sha256sum aft-* > checksums.sha256
           cat checksums.sha256
 
-      # The ZIPs, their checksums, release-manifest.json and the notices for the
-      # bare binaries. No other step may make them: a rehearsal checks this
-      # artifact, so it is what gets published.
+      # The ZIPs, AFT's documentation page, their checksums,
+      # release-manifest.json and the notices for the bare binaries. No other
+      # step may make them: a manual or nightly run of this workflow builds the
+      # same artifact for testing, so what was tested is what gets published.
       - name: Download installer assets
         uses: actions/download-artifact@v4
         with:

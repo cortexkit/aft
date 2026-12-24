@@ -1,0 +1,442 @@
+{
+  "local_desktop": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-write",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Changes files"
+              },
+              {
+                "label": "Paths",
+                "value": "\\\\server\\share\\folder\\a.txt\n\\\\server\\share\\folder\\b.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              },
+              {
+                "label": "Covers",
+                "value": "\\\\server\\share\\folder\\*.txt"
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "write",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "\\\\server\\share\\folder\\a.txt",
+              "\\\\server\\share\\folder\\b.txt"
+            ],
+            "pattern": "\\\\server\\share\\folder\\*.txt",
+            "prompt": "ALF wants to write 2 paths under \\\\server\\share\\folder",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "write"
+          },
+          "ok": true
+        }
+      },
+      "route": "local_desktop"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-write",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "\\\\server\\share\\folder\\a.txt",
+          "\\\\server\\share\\folder\\b.txt"
+        ],
+        "pattern": "\\\\server\\share\\folder\\*.txt",
+        "reason": "Bring the garden report up to date.",
+        "tool": "write"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-write",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Changes files"
+            },
+            {
+              "label": "Paths",
+              "value": "\\\\server\\share\\folder\\a.txt\n\\\\server\\share\\folder\\b.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "\\\\server\\share\\folder\\*.txt"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "\\\\server\\share\\folder\\a.txt",
+            "\\\\server\\share\\folder\\b.txt"
+          ],
+          "pattern": "\\\\server\\share\\folder\\*.txt",
+          "prompt": "ALF wants to write 2 paths under \\\\server\\share\\folder",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "write"
+        }
+      },
+      "route": "local_desktop"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-write",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "\\\\server\\share\\folder\\a.txt",
+            "\\\\server\\share\\folder\\b.txt"
+          ],
+          "pattern": "\\\\server\\share\\folder\\*.txt",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "write"
+        }
+      },
+      "route": "requester"
+    }
+  },
+  "phone": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "allow_once",
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredBy": "user",
+            "answeredChoiceId": "allow_once",
+            "argsHash": "example-hash",
+            "asker": {
+              "agent_id": "agent-alf",
+              "scope_epoch": 7,
+              "scope_ref": "sc_head_alf"
+            },
+            "callKey": "windows-write",
+            "createdAtMs": 10000,
+            "default": "deny",
+            "elicitationId": "acc_1",
+            "facts": [
+              {
+                "label": "Action",
+                "value": "Changes files"
+              },
+              {
+                "label": "Paths",
+                "value": "\\\\server\\share\\folder\\a.txt\n\\\\server\\share\\folder\\b.txt"
+              },
+              {
+                "label": "Reason",
+                "value": "Bring the garden report up to date."
+              },
+              {
+                "label": "Covers",
+                "value": "\\\\server\\share\\folder\\*.txt"
+              }
+            ],
+            "kind": "tool_permission",
+            "operation": "write",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "allow_once",
+                "label": "Allow once"
+              },
+              {
+                "effect": "grant",
+                "id": "allow_scope",
+                "label": "Allow for this task"
+              },
+              {
+                "effect": "decline",
+                "id": "deny",
+                "label": "Don't allow"
+              }
+            ],
+            "outcome": "allow_once",
+            "paths": [
+              "\\\\server\\share\\folder\\a.txt",
+              "\\\\server\\share\\folder\\b.txt"
+            ],
+            "pattern": "\\\\server\\share\\folder\\*.txt",
+            "prompt": "ALF wants to write 2 paths under \\\\server\\share\\folder",
+            "reason": "Bring the garden report up to date.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "title": "Fonso permission",
+            "tool": "write"
+          },
+          "ok": true
+        }
+      },
+      "route": "phone"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "windows-write",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "\\\\server\\share\\folder\\a.txt",
+          "\\\\server\\share\\folder\\b.txt"
+        ],
+        "pattern": "\\\\server\\share\\folder\\*.txt",
+        "reason": "Bring the garden report up to date.",
+        "tool": "write"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "windows-write",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Changes files"
+            },
+            {
+              "label": "Paths",
+              "value": "\\\\server\\share\\folder\\a.txt\n\\\\server\\share\\folder\\b.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "\\\\server\\share\\folder\\*.txt"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "\\\\server\\share\\folder\\a.txt",
+            "\\\\server\\share\\folder\\b.txt"
+          ],
+          "pattern": "\\\\server\\share\\folder\\*.txt",
+          "prompt": "ALF wants to write 2 paths under \\\\server\\share\\folder",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "write"
+        }
+      },
+      "route": "phone"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_by": "user",
+          "answered_uptime_ms": 0,
+          "args_hash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "call_key": "windows-write",
+          "created_at_ms": 10000,
+          "default": "deny",
+          "elicitation_id": "acc_1",
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [],
+          "outcome": "allow_once",
+          "paths": [
+            "\\\\server\\share\\folder\\a.txt",
+            "\\\\server\\share\\folder\\b.txt"
+          ],
+          "pattern": "\\\\server\\share\\folder\\*.txt",
+          "reason": "Bring the garden report up to date.",
+          "requester_label": "reserved:aft",
+          "state": "settled",
+          "tool": "write"
+        }
+      },
+      "route": "requester"
+    }
+  }
+}

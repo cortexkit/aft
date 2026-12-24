@@ -226,6 +226,23 @@ impl Fixture {
         } else {
             self.finish(&start())
         };
+        assert!(!output.contains("sandbox-launch:"), "{output}");
+        let report = if mode == SandboxMode::Off {
+            String::new()
+        } else {
+            // It holds the reports of the levels before, too, and this
+            // launch's own one can arrive after the command has ended.
+            let own = format!("sandbox-launch: profile={mode} ");
+            let start = Instant::now();
+            loop {
+                let report = crate::sandbox_spawn::launch_reports_for_test(None);
+                if report.contains(&own) || start.elapsed() > Duration::from_secs(20) {
+                    break report;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+        let output = format!("{output}\n{report}");
         println!("--- {mode} secrets={secrets} admitted={admitted}\n{command}\n{output}");
         // Direct Landlock limits less, so a run that must prove bubblewrap can't use it.
         if std::env::var_os("AFT_TEST_REQUIRE_BWRAP").is_some() && mode != SandboxMode::Off {

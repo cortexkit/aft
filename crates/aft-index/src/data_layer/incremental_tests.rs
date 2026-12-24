@@ -68,13 +68,13 @@ pub(super) fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Checko
         let bytes = text.as_bytes();
         let language = language_for(path, bytes).unwrap_or_default();
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o100_644,
             kind: PathKind::Text,
             content: ContentKey::of(bytes),
-            link: Vec::new(),
-            stat: StatEvidence::default(),
-            language: language.clone(),
+            link: Vec::new().into(),
+            stat: StatEvidence::default().into(),
+            language: language.as_str().into(),
         });
         if language.is_empty() {
             continue;
@@ -96,21 +96,21 @@ pub(super) fn checkout(files: &[(&str, &str)], links: &[(&str, &str)]) -> Checko
     }
     for (path, target) in links {
         records.push(PathRecord {
-            path: path.as_bytes().to_vec(),
+            path: (*path).into(),
             mode: 0o120_000,
             kind: PathKind::Symlink,
             content: ContentKey::of(target.as_bytes()),
-            link: target.as_bytes().to_vec(),
-            stat: StatEvidence::default(),
-            language: String::new(),
+            link: target.as_bytes().to_vec().into(),
+            stat: StatEvidence::default().into(),
+            language: "".into(),
         });
     }
     records.sort_by(|a, b| a.path.cmp(&b.path));
-    CheckoutInputs {
-        state: CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
-        parses: parses.into(),
+    CheckoutInputs::new(
+        CheckoutState::new(Vec::new(), Digest128::of(b""), records).unwrap(),
+        parses.into(),
         configs,
-    }
+    )
 }
 
 #[test]
@@ -200,6 +200,16 @@ fn update_checked_inner(
         .map(|path| (*path).to_string())
         .collect::<BTreeSet<_>>();
     let stats = live.update(after, &changed).unwrap();
+    let cold = assert_same_as_cold(&mut live, compare_bytes);
+    (stats, cold)
+}
+
+/// Checks an updated resolution against a cold resolution of the same
+/// checkout, which it returns.
+fn assert_same_as_cold(
+    live: &mut LiveCheckout,
+    compare_bytes: bool,
+) -> BTreeMap<String, super::callgraph::FileResolution> {
     // What the update resolved is kept encoded: let go of every decoded
     // copy, so the comparison below reads each back from its encoding.
     live.resolved.release_decoded();
@@ -227,7 +237,7 @@ fn update_checked_inner(
             );
         }
     }
-    (stats, cold)
+    cold
 }
 
 #[test]
@@ -552,6 +562,121 @@ fn js_workspace(members: usize, extra_files: &[(&str, &str)]) -> CheckoutInputs 
     checkout(&files, &[])
 }
 
+/// A workspace of `packages` packages of `files` files each, and the count
+/// of its folder listings. Every file imports the package after its own, a
+/// package no member provides, and `@scope/first`; `p0` is named `first`.
+fn counted_js_workspace(
+    packages: usize,
+    files: usize,
+    first: &str,
+    extra_files: &[(&str, &str)],
+) -> (CheckoutInputs, Listings) {
+    let mut owned = vec![(
+        "package.json".to_string(),
+        r#"{"workspaces":["packages/*"]}"#.to_string(),
+    )];
+    for package in 0..packages {
+        let name = if package == 0 {
+            first.to_string()
+        } else {
+            format!("@scope/p{package}")
+        };
+        owned.push((
+            format!("packages/p{package}/package.json"),
+            format!(r#"{{"name":"{name}","main":"src/f0.ts"}}"#),
+        ));
+        let next = package + 1;
+        for file in 0..files {
+            owned.push((
+                format!("packages/p{package}/src/f{file}.ts"),
+                format!(
+                    "import {{ f0 as near }} from '@scope/p{next}';\n\
+                     import {{ f0 as first }} from '@scope/first';\n\
+                     import {{ outside }} from 'outside-{package}';\n\
+                     export function f{file}() {{ near(); first(); outside(); }}\n"
+                ),
+            ));
+        }
+    }
+    let mut all = owned
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect::<Vec<_>>();
+    all.extend_from_slice(extra_files);
+    let inputs = checkout(&all, &[]);
+    let listings = Arc::clone(&inputs.js_workspaces.listings);
+    (inputs, listings)
+}
+
+type Listings = Arc<std::sync::Mutex<BTreeMap<String, usize>>>;
+
+/// The folders of `listings` listed more than once, once it shows that the
+/// workspace was walked.
+fn listed_again(listings: &Listings) -> BTreeMap<String, usize> {
+    let mut listings = listings.lock().unwrap().clone();
+    assert!(listings.contains_key("packages/p7"), "{listings:?}");
+    listings.retain(|_, count| *count > 1);
+    listings
+}
+
+/// Updates `live`, holding nothing bound as after a restart, on `threads`
+/// threads.
+fn update_after_restart(
+    live: &mut LiveCheckout,
+    next: CheckoutInputs,
+    changed: &str,
+    threads: usize,
+) -> super::incremental::UpdateStats {
+    use super::callgraph::resolver_pool::{pool, Priority};
+
+    live.forget_bound_for_test();
+    live.inputs.js_workspaces.listings.lock().unwrap().clear();
+    let mut stats = super::incremental::UpdateStats::default();
+    live.update_with_budget(
+        next,
+        &BTreeSet::from([changed.to_string()]),
+        None,
+        None,
+        &mut stats,
+        &pool(threads, Priority::Awaited).unwrap(),
+    )
+    .map_err(super::incremental::UpdateError::unguarded)
+    .unwrap();
+    stats
+}
+
+#[test]
+fn a_refresh_lists_each_workspace_folder_once_however_many_threads_bind() {
+    let (before, _) = counted_js_workspace(200, 3, "@scope/p0", &[]);
+    let mut live = LiveCheckout::cold(before).unwrap();
+
+    // `p0` takes the name every file imports, so all are bound under the
+    // manifests from before and under those after: each is a checkout of its
+    // own, listed once.
+    let before = Arc::clone(&live.inputs.js_workspaces.listings);
+    let (renamed, after) = counted_js_workspace(200, 3, "@scope/first", &[]);
+    let stats = update_after_restart(&mut live, renamed, "packages/p0/package.json", 4);
+    assert_eq!(stats.rebound, 600, "every file imports the renamed package");
+    assert_eq!(listed_again(&before), BTreeMap::new());
+    assert_eq!(listed_again(&after), BTreeMap::new());
+    assert_same_as_cold(&mut live, true);
+
+    // An edited file changes no manifest: what binding it under the old
+    // checkout found is not looked for again under the new one.
+    let edited = "packages/p1/src/f0.ts";
+    let text = "import { f0 } from '@scope/p9';\nexport function f0() { f0(); }\n";
+    let (mut next, _) = counted_js_workspace(200, 3, "@scope/first", &[]);
+    let other = checkout(&[(edited, text)], &[]);
+    next.parses
+        .insert(edited.to_string(), other.parses.read(edited).unwrap());
+    let both = Arc::clone(&live.inputs.js_workspaces.listings);
+    next.js_workspaces.listings = Arc::clone(&both);
+    let stats = update_after_restart(&mut live, next, edited, 4);
+    assert_eq!(stats.rebound, 1, "{stats:?}");
+    assert_eq!(listed_again(&both), BTreeMap::new());
+    assert_same_as_cold(&mut live, true);
+}
+
 #[test]
 fn a_workspace_package_lookup_records_its_name_not_every_member() {
     // Finding `@scope/lib` reads every member's manifest. Recorded in the
@@ -619,6 +744,51 @@ fn a_second_member_taking_a_package_name_rebinds_its_importer() {
             .any(|(_, path, _)| path.as_deref() == Some("packages/alt/src/index.ts")),
         "the fixture must move the import: {rows:?}"
     );
+}
+
+#[test]
+fn a_package_removed_after_a_plain_edit_is_no_longer_found() {
+    // The edit changes no manifest, so it goes on with the packages found
+    // before it. The removal after it must not.
+    let edited = "packages/m0/src/index.ts";
+    let text = "export function f0(): number { return 10; }\n";
+    let removed = ["packages/lib/package.json", "packages/lib/src/index.ts"];
+    let without = |gone: &[&str]| {
+        let mut inputs = js_workspace(3, &[]);
+        let other = checkout(&[(edited, text)], &[]);
+        inputs
+            .parses
+            .insert(edited.to_string(), other.parses.read(edited).unwrap());
+        for path in gone {
+            inputs.parses.remove(path);
+            inputs.configs.remove(path.as_bytes());
+        }
+        let kept = inputs
+            .state
+            .paths()
+            .iter()
+            .filter(|record| !gone.iter().any(|path| path.as_bytes() == &*record.path))
+            .cloned()
+            .collect();
+        inputs.state = CheckoutState::new(Vec::new(), Digest128::of(b""), kept).unwrap();
+        inputs
+    };
+    let targets = |live: &LiveCheckout| {
+        live.resolved.get("packages/app/src/main.ts").unwrap().rows[..]
+            .iter()
+            .filter_map(|row| row.target_path.clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let library = removed[1].as_bytes().to_vec();
+    let mut live = LiveCheckout::cold(js_workspace(3, &[])).unwrap();
+    live.update(without(&[]), &BTreeSet::from([edited.to_string()]))
+        .unwrap();
+    assert_same_as_cold(&mut live, true);
+    assert!(targets(&live).contains(&library));
+    live.update(without(&removed), &removed.map(str::to_string).into())
+        .unwrap();
+    assert_same_as_cold(&mut live, true);
+    assert!(!targets(&live).contains(&library));
 }
 
 #[test]

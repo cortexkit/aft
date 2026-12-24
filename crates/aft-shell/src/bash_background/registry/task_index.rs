@@ -1161,7 +1161,7 @@ impl BgTaskRegistry {
         }
     }
 
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn wait_before_bootstrap_release_for_test(&self, task_id: &str) {
         let gate = self.inner.before_bootstrap_release.lock().unwrap().take();
         if let Some((arrived, release)) = gate {

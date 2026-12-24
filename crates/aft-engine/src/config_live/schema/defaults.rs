@@ -15,6 +15,7 @@ pub(super) fn values() -> Value {
         ("compress", json!(config.experimental_bash_compress)),
         ("background", json!(config.experimental_bash_background)),
         ("subagent_background", json!(true)),
+        ("match_unreadable_text", json!(false)),
         ("env", json!(config.bash.env)),
         ("runon_env", json!(config.bash.runon_env)),
         (
@@ -32,6 +33,9 @@ pub(super) fn values() -> Value {
     ] {
         bash[key] = value;
     }
+    // Not set is a third state, so there is no default to show or to write.
+    let mut github = json!(config.github);
+    github["shim"] = Value::Null;
     json!({
         "durability": config.durability,
         "storage": {"cache_dir": {"kind": "default"}},
@@ -51,7 +55,7 @@ pub(super) fn values() -> Value {
         "inspect": config.inspect,
         "idle": config.idle,
         "backup": config.backup,
-        "github": config.github,
+        "github": github,
         "gh_shim": config.gh_shim,
         "git": config.git,
         "pi": {"tool_presentation": "top_level", "external_access_ask": true},

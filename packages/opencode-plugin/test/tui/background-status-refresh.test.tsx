@@ -12,6 +12,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AftTransportPool } from "@cortexkit/aft-bridge";
 import { Effect } from "effect";
+import type { AftGetStatusInput } from "../../src/rpc/contract.js";
 import { type AftRpcContext, registerAftRpc } from "../../src/rpc/register.js";
 import { __resetRpcNotificationsForTest } from "../../src/shared/rpc-notifications.js";
 import { coerceAftStatus, formatSemanticIndexLabel } from "../../src/shared/status.js";
@@ -22,6 +23,7 @@ type EventName = "statusInvalidated" | "showStatusDialog" | "indexProgress";
 type EventHandler = (event: { data: { sessionID?: string } }) => void | Promise<void>;
 
 const TUI_SESSION = "ses_tui";
+const passiveStatus = { sessionID: TUI_SESSION, passive: true } as const;
 
 /**
  * A status snapshot in the shape the daemon sends for an empty project (one
@@ -156,7 +158,7 @@ function pool(bridge: DaemonBridge): AftTransportPool {
 function host() {
   const handlers = new Map<EventName, Set<EventHandler>>();
   let getStatus:
-    | ((input: { sessionID?: string }) => Effect.Effect<Record<string, unknown>, unknown>)
+    | ((input: AftGetStatusInput) => Effect.Effect<Record<string, unknown>, unknown>)
     | undefined;
   const pending: Array<Promise<unknown>> = [];
   const context: AftRpcContext = {
@@ -181,7 +183,7 @@ function host() {
     },
   };
   const tuiRpc = {
-    getStatus(input: { sessionID?: string }) {
+    getStatus(input: AftGetStatusInput) {
       if (!getStatus) throw new Error("getStatus was not registered");
       return Effect.runPromise(getStatus(input));
     },
@@ -215,13 +217,12 @@ describe("background status pushes reach the OpenCode 2 sidebar and footer", () 
       Effect.scoped(registerAftRpc(h.context, { directory: "/work/empty" }, pool(bridge))),
     );
 
-    // What the TUI's useAftStatus does: fetch once, then fetch again on every
-    // invalidation or progress event for its session.
+    // Exercise the same passive RPC as the mounted slots.
     let shown: Record<string, unknown> | null = null;
     let fetches = 0;
     const refresh = async () => {
       fetches += 1;
-      shown = await h.tuiRpc.getStatus({ sessionID: TUI_SESSION });
+      shown = await h.tuiRpc.getStatus(passiveStatus);
     };
     const unsubscribe = subscribeV2StatusRefresh(
       h.tuiRpc as never,
@@ -262,7 +263,7 @@ describe("background status pushes reach the OpenCode 2 sidebar and footer", () 
       h.tuiRpc as never,
       () => TUI_SESSION,
       () => {
-        void h.tuiRpc.getStatus({ sessionID: TUI_SESSION }).then((next) => {
+        void h.tuiRpc.getStatus(passiveStatus).then((next) => {
           shown = next;
         });
       },

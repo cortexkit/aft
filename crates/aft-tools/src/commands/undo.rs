@@ -24,7 +24,7 @@ mod audit_regressions {
         ));
         ctx.backup()
             .lock()
-            .set_storage_dir(dir.path().join("backup"), 72);
+            .set_storage_dir(dir.path().join("backup"));
         let req: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "preview-lock", "command": "undo_preview", "file": file,
         }))
@@ -94,7 +94,6 @@ mod audit_regressions {
             store.set_storage_dir_for_harness(
                 storage.path().to_owned(),
                 crate::harness::Harness::Pi,
-                72,
             );
             store.permit_temp_path_snapshots_for_test();
         }

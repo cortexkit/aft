@@ -291,8 +291,13 @@ mod tests {
             ..SemanticBackendConfig::default()
         };
 
-        let filled = crate::data_layer::surfaces::fill_root(&root, storage.path(), &config)
-            .expect("the fill");
+        let filled = crate::data_layer::surfaces::fill_root(
+            &root,
+            storage.path(),
+            &config,
+            std::sync::Arc::new(Default::default),
+        )
+        .expect("the fill");
         assert_eq!(
             (filled.files, filled.files_embedded, filled.files_past_cap),
             (300, 300, 0),
@@ -302,8 +307,13 @@ mod tests {
         let embedded = gate.texts_embedded();
         assert!(embedded >= 300, "{embedded} texts embedded");
 
-        let again = crate::data_layer::surfaces::fill_root(&root, storage.path(), &config)
-            .expect("the second fill");
+        let again = crate::data_layer::surfaces::fill_root(
+            &root,
+            storage.path(),
+            &config,
+            std::sync::Arc::new(Default::default),
+        )
+        .expect("the second fill");
         assert_eq!(again, filled);
         assert_eq!(
             gate.texts_embedded(),

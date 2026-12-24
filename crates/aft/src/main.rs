@@ -1375,6 +1375,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
     aft::slog_info!("shutdown phase=runtime_cleanup_start");
     let mut clients = Vec::new();
     for runtime in registry.iter() {
+        runtime.provisional_identity_retry().shutdown();
         clients.extend(runtime.lsp().take_all_clients());
         runtime.bash_background().detach();
     }
@@ -1447,6 +1448,7 @@ fn drain_non_configure_runtime_events(registry: &RuntimeRegistry) {
     aft::runtime_drain::spawn_standalone_log_maintenance();
     let maintenance_db = runtime.database_for_background_observation();
     aft::db::write_ledger::maybe_spawn_fold(maintenance_db.clone());
+    aft::stale_storage::maybe_spawn(maintenance_db.clone(), || Some(vec![runtime.config()]));
     aft::bash_background::persistence::retention::maybe_spawn_retention(maintenance_db, || {
         Some(signal_bg_registries(registry))
     });
@@ -1865,10 +1867,12 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
     ) && ctx.config().sandbox.close_cortexkit_data;
+    let _read_deny = ctx.read_deny_guard();
+    let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
             // An implicit search root needs the same check as an explicit path.
-            if close_data_walks
+            if (close_data_walks || aft::context::confinement::read_deny::current().is_some())
                 && req.command == "semantic_search"
                 && req.params["path"]
                     .as_str()
@@ -1883,6 +1887,9 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
             }
             dispatch_command(req, ctx)
         });
+    if !wraps_tool {
+        aft::context::confinement::count_denied(&mut response);
+    }
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,
@@ -1992,7 +1999,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
         "edit_symbol" => aft::commands::edit_symbol::handle_edit_symbol(&req, ctx),
         "edit_match" => aft::commands::edit_match::handle_edit_match(&req, ctx),
         "batch" => aft::commands::batch::handle_batch(&req, ctx),
-        "configure" => {
+        "configure" => aft::root_identity::key::bind_git::foreground(|| {
             let response = aft::commands::configure::handle_configure(&req, ctx);
             if response.success {
                 if let Some(retain) = req.params["retain_unrouted_completions"].as_bool() {
@@ -2001,7 +2008,7 @@ fn dispatch_command(req: RawRequest, ctx: &AppContext) -> Response {
                 aft::runtime_drain::standalone_root_configured(ctx);
             }
             response
-        }
+        }),
         "glob" => aft::commands::glob::handle_glob(&req, ctx),
         "grep" => aft::commands::grep::handle_grep(&req, ctx),
         "semantic_search" => {
@@ -2571,6 +2578,7 @@ fn wait_for_semantic_index_before_search(req: &RawRequest, ctx: &AppContext) -> 
         {
             SemanticIndexStatus::Ready { .. }
             | SemanticIndexStatus::Disabled
+            | SemanticIndexStatus::Off(_)
             | SemanticIndexStatus::Failed(_) => return None,
             SemanticIndexStatus::Building { stage, .. } => {
                 if Instant::now() >= deadline {
@@ -2699,6 +2707,57 @@ mod mutation_index_membership_tests {}
 #[cfg(test)]
 mod core_framing_tests {
     use super::*;
+
+    #[test]
+    fn standalone_configure_git_timeout_acknowledges_without_a_path_key() {
+        use aft::root_identity::key::bind_git;
+        let _env = crate::test_env::process_env_lock();
+        let _git = aft_base::test_env::hermetic_git_env_guard();
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join("hello.rs"), "fn hello() {}\n").unwrap();
+        let config = crate::context_storage::isolate(Config::default());
+        let storage = config.storage_dir.clone().unwrap();
+        let ctx = AppContext::new(Box::new(aft::parser::TreeSitterProvider::new()), config)
+            .with_test_checkpoint_store();
+        let request = |command: &str, params| RawRequest {
+            id: command.into(),
+            command: command.into(),
+            params,
+            session_id: Some("deadline".into()),
+            lsp_hints: None,
+        };
+        let response = bind_git::expired_for_test(|| {
+            dispatch(
+                request(
+                    "configure",
+                    serde_json::json!({
+                        "project_root": root, "harness": "opencode", "storage_dir": storage,
+                    }),
+                ),
+                &ctx,
+            )
+        });
+        assert!(response.success, "{}", response.data);
+        assert_eq!(response.data["project_root"], root.display().to_string());
+        assert!(response.data["warnings"].is_array());
+        assert!(response.data["warnings_pending"].is_boolean());
+        assert!(response.data["config_dropped_keys"].is_array());
+        assert_eq!(
+            ctx.artifact_identity_provisional_reason().as_deref(),
+            Some(bind_git::TIMED_OUT)
+        );
+        assert!(aft::root_identity::read(&root, &storage).unwrap().is_none());
+        assert!(ctx.cached_artifact_cache_key(&root).is_none());
+        assert!(!storage.join("data").exists());
+        assert!(dispatch(request("ping", serde_json::json!({})), &ctx).success);
+        let read = dispatch(
+            request("read", serde_json::json!({"file": root.join("hello.rs")})),
+            &ctx,
+        );
+        assert!(read.success, "{}", read.data);
+    }
 
     #[test]
     fn input_limit_refusals_preserve_error_envelope_and_correlation_rules() {

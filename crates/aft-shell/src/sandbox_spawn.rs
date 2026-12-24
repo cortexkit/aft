@@ -35,6 +35,7 @@ use std::collections::{HashSet, VecDeque};
 
 use std::ffi::{OsStr, OsString};
 
+#[cfg(unix)]
 use std::fs::File;
 
 #[cfg(unix)]
@@ -109,7 +110,7 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-mod credential_floor;
+pub mod credential_floor;
 #[cfg(any(unix, windows))]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
@@ -126,6 +127,8 @@ pub use level_policy::{effective_profile_mode, effective_sandbox_mode};
 
 #[cfg(unix)]
 mod linux_mount_policy;
+#[cfg(any(unix, windows))]
+mod protected_folders;
 #[cfg(unix)]
 use linux_mount_policy::{build_relaxed_profile, configured_shell_read_denies};
 
@@ -541,13 +544,17 @@ mod plan;
 pub use plan::SpawnPlan;
 
 #[cfg(unix)]
-#[path = "sandbox_spawn/launcher_argv.rs"]
+pub(crate) mod launch_report;
+pub mod start_failure;
+#[cfg(unix)]
+use launch_report::LaunchReport;
+#[cfg(not(unix))]
+type LaunchReport = std::convert::Infallible;
+#[cfg(unix)]
 mod launcher_argv;
 #[cfg(unix)]
 use launcher_argv::{launcher_argv, LauncherWireMode};
-
 #[cfg(unix)]
-#[path = "sandbox_spawn/local_launch.rs"]
 pub(crate) mod local_launch;
 
 #[cfg(unix)]
@@ -1641,7 +1648,13 @@ fn build_native_profile(
         };
         if mode == SandboxMode::Credentials {
             enter_profile_step(ProfileStep::Credentials);
-            return finalize(build_credentials_profile(ctx, &env_home, &temp_dir)?);
+            return finalize(protected_folders::build_credentials_profile(
+                ctx,
+                &env_home,
+                &project_roots,
+                &task_io_dir,
+                &temp_dir,
+            )?);
         }
         enter_profile_step(ProfileStep::CheckoutControls);
         let git_policies = project_roots
@@ -1969,34 +1982,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-#[cfg(unix)]
-fn build_credentials_profile(
-    ctx: &dyn SandboxHost,
-    home: &Path,
-    temp: &Path,
-) -> Result<SandboxProfile, String> {
-    let mut profile = SandboxProfile::build(
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        temp.to_path_buf(),
-    )
-    .map_err(|error| error.to_string())?;
-    profile.mode = SandboxMode::Credentials;
-    profile.worker_jail = worker_jail_active();
-    if profile.worker_jail {
-        profile.worker_gh_fence = Some(crate::sandbox_profile::WorkerGhFence::Unenforced);
-    }
-    let denies = configured_shell_read_denies(ctx, home)?;
-    profile.read_deny.extend(denies.iter().cloned());
-    profile.write_deny.extend(denies);
-    Ok(profile)
 }
 
 #[cfg(unix)]
@@ -4866,7 +4851,7 @@ fn native_launcher_path(ctx: &dyn SandboxHost) -> std::io::Result<PathBuf> {
 pub(crate) mod launcher_fixture;
 
 #[cfg(all(unix, any(test, feature = "test-hooks", feature = "test-support")))]
-pub use launcher_fixture::install_sandbox_launcher_for_test;
+pub use launcher_fixture::*;
 
 #[cfg(any(feature = "test-support", all(test, unix)))]
 pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() -> R) -> R {
@@ -4902,8 +4887,8 @@ pub(crate) fn detached_command_for_plan(
     task_marker: &Path,
     exit_fd: RawFd,
     failure_fd: RawFd,
-) -> Result<(Command, Option<File>), String> {
-    let (program, args, profile_handle) = command_argv_for_plan(
+) -> Result<(Command, Option<LaunchReport>), String> {
+    let (program, args, report) = command_argv_for_plan(
         plan,
         program,
         args,
@@ -4913,7 +4898,7 @@ pub(crate) fn detached_command_for_plan(
     // Session setup requires pre_exec, so execvp can resolve the final child PATH.
     let mut command = crate::effective_path::new_command(program).build_unresolved();
     command.args(args);
-    Ok((command, profile_handle))
+    Ok((command, report))
 }
 
 #[cfg(unix)]
@@ -5284,9 +5269,8 @@ pub(crate) fn pty_command_for_plan(
     task_marker: &Path,
     workdir: &Path,
     env: &HashMap<String, String>,
-) -> Result<(CommandBuilder, Option<File>), String> {
-    let (program, args, profile_handle) =
-        command_argv_for_plan(plan, program, args, task_marker, None)?;
+) -> Result<(CommandBuilder, Option<LaunchReport>), String> {
+    let (program, args, report) = command_argv_for_plan(plan, program, args, task_marker, None)?;
     let mut command = CommandBuilder::new(program);
     #[cfg(windows)]
     {
@@ -5345,7 +5329,7 @@ pub(crate) fn pty_command_for_plan(
     }
     #[cfg(unix)]
     local_secrets::apply_secret_runtime_to_pty(plan, &mut command, env);
-    Ok((command, profile_handle))
+    Ok((command, report))
 }
 
 fn command_argv_for_plan(
@@ -5354,7 +5338,7 @@ fn command_argv_for_plan(
     args: &[OsString],
     task_marker: &Path,
     marker_fds: Option<(RawFd, RawFd)>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
+) -> Result<(OsString, Vec<OsString>, Option<LaunchReport>), String> {
     match plan.policy() {
         SpawnPlan::Unsandboxed | SpawnPlan::Unenforced { .. } | SpawnPlan::Host { .. } => {
             Ok((program.to_os_string(), args.to_vec(), None))
@@ -5381,15 +5365,8 @@ fn command_argv_for_plan(
             }
             #[cfg(not(unix))]
             {
-                launcher_argv(
-                    profile,
-                    launcher_path,
-                    program,
-                    args,
-                    task_marker,
-                    marker_fds,
-                    None,
-                )
+                let _ = (profile, launcher_path, task_marker, marker_fds);
+                Err("sandbox_unavailable".to_string())
             }
         }
         #[cfg(unix)]
@@ -5614,8 +5591,10 @@ pub(crate) fn probe_command_for_plan(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> Result<Command, String> {
-    let (program, args, _profile_handle) =
-        command_argv_for_plan(plan, program, args, Path::new(""), None)?;
+    let (program, args, report) = command_argv_for_plan(plan, program, args, Path::new(""), None)?;
+    if let Some(report) = report {
+        report.log_later();
+    }
     // Session setup requires pre_exec, so execvp can resolve the final child PATH.
     let mut command = crate::effective_path::new_command(program).build_unresolved();
     command.args(args).current_dir(cwd);
@@ -5624,20 +5603,6 @@ pub(crate) fn probe_command_for_plan(
     crate::bash_background::process::start_new_session(&mut command);
     disclaim_command_for_plan(plan, &mut command, env)?;
     Ok(command)
-}
-
-#[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)]
-fn launcher_argv(
-    _profile: &SandboxProfile,
-    _launcher_path: &Path,
-    _program: &OsStr,
-    _args: &[OsString],
-    _task_marker: &Path,
-    _marker_fds: Option<(i32, i32)>,
-    _prepared: Option<&()>,
-) -> Result<(OsString, Vec<OsString>, Option<File>), String> {
-    Err("sandbox_unavailable".to_string())
 }
 
 #[cfg(all(test, windows))]
@@ -6590,9 +6555,9 @@ pub(crate) mod tests {
     }
 
     /// The fake launcher's argv is `sandbox-launch --profile-json <json>
-    /// --failure-fd <fd> -- <target...>`.
+    /// --failure-fd <fd> --report-file <path> -- <target...>`.
     const FAILING_LAUNCHER: &str = "#!/bin/sh\nprintf %s sandbox_unavailable >&\"$5\"\nexit 78\n";
-    const EXEC_LAUNCHER: &str = "#!/bin/sh\nshift 6\nexec \"$@\"\n";
+    const EXEC_LAUNCHER: &str = "#!/bin/sh\nshift 8\nexec \"$@\"\n";
 
     #[test]
     fn supervisor_reports_unavailable_only_when_the_launcher_says_so() {
@@ -6880,7 +6845,7 @@ pub(crate) mod tests {
             temp,
         )
         .unwrap();
-        let (_program, args, retained) = launcher_argv(
+        let (_program, args, report) = launcher_argv(
             &profile,
             Path::new("/bin/aft"),
             OsStr::new("/bin/sh"),
@@ -6893,7 +6858,10 @@ pub(crate) mod tests {
         assert_eq!(args[0], "sandbox-launch");
         assert_eq!(args[1], "--profile-json");
         assert!(serde_json::from_str::<SandboxProfile>(args[2].to_str().unwrap()).is_ok());
-        assert!(retained.is_none());
+        let report = report.unwrap();
+        assert_eq!(args[3], "--report-file");
+        assert_eq!(args[4], report.path());
+        assert_eq!(args[5], "--");
         assert!(!root.path().join("sandbox-profile.json").exists());
     }
 }
@@ -7273,7 +7241,7 @@ mod policy_tests {
         let ctx = context(project);
         ctx.update_config(|config| config.storage_dir = Some(root.path().join("store")));
         let launcher = root.path().join("launcher");
-        std::fs::write(&launcher, "#!/bin/sh\nshift 4\nexec \"$@\"\n").unwrap();
+        std::fs::write(&launcher, "#!/bin/sh\nshift 6\nexec \"$@\"\n").unwrap();
         std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut policy = ToolLaunchPolicy::resolve(&ctx);
         let temp = match &mut policy.resolved_mut_for_test().plan {
@@ -9815,10 +9783,15 @@ pub(crate) mod bwrap_composition_fixture {
             SpawnPlan::launcher_for_test(profile, self.launcher.clone())
         }
 
-        pub(crate) fn assert_report(text: &str) {
-            for expected in ["credential-blocked", "profile=standard backend=bwrap"] {
-                assert!(text.contains(expected), "missing {expected}: {text}");
-            }
+        /// The command ran in bubblewrap, and its output says nothing about it.
+        pub(crate) fn assert_report(&self, output: &str) {
+            assert!(output.contains("credential-blocked"), "{output}");
+            assert!(!output.contains("sandbox-launch:"), "{output}");
+            let report = launch_reports_for_test(Some(&self.scratch));
+            assert!(
+                report.contains("profile=standard backend=bwrap"),
+                "{report}"
+            );
         }
     }
 }

@@ -56,7 +56,7 @@ describe("coerceAftStatus", () => {
     expect(features.file_access.outside_project).toBe("ask");
     expect(features).not.toHaveProperty("restrict_to_project_root");
   });
-  test("preserves known checkpoint counts and keeps null or missing counts unknown", () => {
+  test("preserves known history counts and keeps null or missing counts unknown", () => {
     for (const [input, expected] of [
       [7, 7],
       [0, 0],
@@ -66,23 +66,28 @@ describe("coerceAftStatus", () => {
       const status = coerceAftStatus({
         ...baseResponse,
         checkpoints_total: input,
-        session: { checkpoints: input },
+        session: { checkpoints: input, tracked_files: input },
       });
       expect(status.checkpoints_total).toBe(expected);
       expect(status.session.checkpoints).toBe(expected);
+      expect(status.session.tracked_files).toBe(expected);
     }
     const missing = coerceAftStatus(baseResponse);
     expect(missing.checkpoints_total).toBeNull();
     expect(missing.session.checkpoints).toBeNull();
+    expect(missing.session.tracked_files).toBeNull();
   });
 
-  test("renders unknown checkpoint counts in the text dialog", () => {
+  test("renders unknown history and LSP counts in the text dialog", () => {
     const status = coerceAftStatus({
       ...baseResponse,
+      lsp_servers: null,
       checkpoints_total: null,
       session: { checkpoints: null },
     });
     const dialog = formatStatusDialogMessage(status);
+    expect(dialog).toContain("- LSP servers: —");
+    expect(dialog).toContain("- tracked files: —");
     expect(dialog).toContain("- checkpoints: —");
     expect(dialog).toContain("- project checkpoints (all sessions): —");
   });
@@ -147,6 +152,9 @@ describe("coerceAftStatus", () => {
 
     expect(status.compression?.project.events).toBe(3);
     expect(status.compression?.session.savings_tokens).toBe(30);
+    expect(
+      coerceAftStatus({ compression: { project: null, session: null, stale: true } }).compression,
+    ).toBeUndefined();
   });
 
   test("parses status_bar when present", () => {
@@ -230,6 +238,50 @@ describe("coerceAftStatus", () => {
       errors: 0,
       todos: 1,
     });
+  });
+
+  test("a busy LSP manager preserves only the previous diagnostic counts", () => {
+    const previous = coerceAftStatus({
+      ...baseResponse,
+      status_bar: { errors: 0, warnings: 4, todos: 6 },
+    });
+    const busy = {
+      diagnostics: "pending",
+      diagnostics_reason: "lsp_manager_busy",
+      errors: null,
+      warnings: null,
+      todos: 7,
+    };
+    const response = { status_bar: null, status_bar_values: busy, lsp_servers: null };
+    const next = coerceAftStatus(response, previous);
+    const standalone = coerceAftStatus(response);
+    expect(standalone.status_bar_values).toEqual({ todos: 7 });
+    expect(next).toEqual({
+      ...standalone,
+      status_bar_values: { errors: 0, warnings: 4, todos: 7 },
+    });
+
+    // A second busy sample can have no counts at all. Don't carry the old TODOs.
+    const again = coerceAftStatus({ status_bar_values: { ...busy, todos: null } }, next);
+    expect(again.status_bar_values).toEqual({ errors: 0, warnings: 4 });
+  });
+
+  test("disabled diagnostics and other unknown states break the chain of known counts", () => {
+    const previous = coerceAftStatus({ status_bar_values: { errors: 1, warnings: 0 } });
+    const busy = { diagnostics: "pending", diagnostics_reason: "lsp_manager_busy", todos: 7 };
+    for (const values of [
+      { ...busy, disabled_categories: ["diagnostics"] },
+      { ...busy, diagnostics_reason: "applicability_unknown" },
+      { diagnostics: "no_language_server" },
+      { diagnostics: "producer_missing" },
+    ]) {
+      const next = coerceAftStatus({ status_bar_values: values }, previous);
+      expect(next.status_bar_values?.errors).toBeUndefined();
+      expect(next.status_bar_values?.warnings).toBeUndefined();
+      expect(coerceAftStatus({ status_bar_values: busy }, next).status_bar_values).toEqual({
+        todos: 7,
+      });
+    }
   });
 
   test("omits unproven health categories instead of coercing them to zero", () => {
@@ -321,6 +373,19 @@ describe("semantic index status as this harness imports it", () => {
 
   test("a backend outage reads as words rather than a wire token", () => {
     expect(formatSemanticIndexStatus("backend_unavailable", null)).toBe("backend unavailable");
+  });
+
+  test("a computer without a usable model shows off with the reason", () => {
+    const reason =
+      "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).";
+    const status = coerceAftStatus({
+      ...baseResponse,
+      semantic_index: { status: "off", reason },
+    } as unknown as Record<string, unknown>);
+
+    expect(formatStatusDialogMessage(status)).toContain(`- status: off. ${reason}`);
+    // The reason marks its command as code, so the row adds no code of its own.
+    expect(formatStatusMarkdown(status)).toContain(`- **Status:** off. ${reason}`);
   });
 
   test("an unreachable backend names its URL and reason instead of loading", () => {

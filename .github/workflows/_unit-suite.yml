@@ -452,6 +452,7 @@ jobs:
         run: |
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
@@ -2371,8 +2372,9 @@ jobs:
     # On x64 the gate itself takes about 18 minutes, and a main run then saves
     # the Rust cache in a post step, which ran past a 20-minute limit.
     # On arm64, main runs took 26 to 29 minutes with that save, and one passed
-    # its tests and was then cancelled at 30 minutes while finishing.
-    timeout-minutes: ${{ inputs.windows_arm64_only && 40 || 25 }}
+    # its tests and was then cancelled at 30 minutes while finishing. On x64 the
+    # same happened at 25 minutes when no build results were stored.
+    timeout-minutes: 40
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}

@@ -4106,6 +4106,9 @@ pub fn build_health_diagnostic_rollup_from_actors(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .observe(&root_snapshots, cache.now_ms());
+    let meaning_off = candidates
+        .iter()
+        .find_map(|candidate| index_planes::meaning_off(&candidate.health));
     let disk_full_detail = candidates
         .iter()
         .map(|candidate| &candidate.health)
@@ -4415,6 +4418,9 @@ pub fn build_health_diagnostic_rollup_from_actors(
     });
     insert_lifecycle_metrics(&mut metrics, lifecycle);
     data_store_failures.insert_into(&mut metrics);
+    if let Some(off) = meaning_off {
+        metrics[MEANING_OFF_METRIC] = json!(format!("off. {}", off.reason()));
+    }
     let findings_metrics = json!({
         "roots": diagnostics_roots,
         "embedding_backend": metrics["embedding_backend"],
@@ -4454,6 +4460,11 @@ pub fn build_health_diagnostic_rollup_from_actors(
         memory_census_answers,
     }
 }
+
+/// The metric that says search by meaning is off on this computer, and why.
+/// Absent while it is not. It is one plain value because the status page shows
+/// a module's top-level values and leaves out nested ones.
+const MEANING_OFF_METRIC: &str = "search_by_meaning";
 
 /// How many roots with a failed index store the health summary names, in
 /// path order; the rest are only counted.
@@ -4832,6 +4843,13 @@ pub fn assemble_health_report(
     let gap_health = dispatch_path_metrics.watch_delivery.health();
     let (detail, watch_gap_unresolved) =
         contention::report_detail(indexing_detail, &rollup, &gap_health, scheduler_busy);
+    let meaning = rollup.metrics[MEANING_OFF_METRIC]
+        .as_str()
+        .map(|state| format!("Search by meaning: {state}"));
+    let detail = match (detail, meaning) {
+        (Some(detail), Some(meaning)) => Some(format!("{detail}; {meaning}")),
+        (detail, meaning) => detail.or(meaning),
+    };
     let mut report = HealthReport::ok();
     report.status = if scheduler_degraded || watch_gap_unresolved {
         HealthStatus::Degraded

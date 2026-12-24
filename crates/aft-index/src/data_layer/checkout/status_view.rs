@@ -27,13 +27,52 @@ impl Checkout {
             && self.family.has_sibling_publication(self.checkout)
     }
 
+    pub fn readiness_generation(&self) -> u64 {
+        *self
+            .readiness
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Capture the generation before checking readiness, then wait with no
+    /// checkout or writer lock held. A publication between the check and this
+    /// wait changes the generation, so its wake cannot be lost.
+    pub fn wait_for_readiness_change(&self, generation: &mut u64, wait: std::time::Duration) {
+        let guard = self
+            .readiness
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = self
+            .readiness
+            .1
+            .wait_timeout_while(guard, wait, |current| *current == *generation)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = *guard;
+    }
+
+    pub(crate) fn notify_readiness_change(&self) {
+        let mut generation = self
+            .readiness
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.readiness.1.notify_all();
+    }
+
     /// The checkout's data as queries see it now: the last publication with
     /// the changes made since laid over it. `None` until the first build
     /// publishes.
     #[must_use]
     pub fn view(&self) -> Option<CheckoutView> {
-        let live = self.live.read().expect("no panics while holding it");
-        self.view_from_live(&live)
+        let view = {
+            let live = self.live.read().expect("no panics while holding it");
+            self.view_from_live(&live)?
+        };
+        self.note_used();
+        Some(view)
     }
 
     /// An already-published call graph for callers that can do without it.

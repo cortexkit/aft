@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 
 use crate::commands::semantic_search::{self, regex_route, split_query, ChildPatternPage};
 use crate::context::AppContext;
+use crate::data_layer::status::MeaningOff;
 use crate::protocol::{RawRequest, Response};
 use crate::search_index::{GrepMatch, GrepResult, IndexStatus};
 
@@ -38,6 +39,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     // Keep the child jobs off the pool so a Rayon worker waiting for a file
     // job cannot steal a child search that blocks on the same engine mutex.
     let close_data = crate::project_content::closes_cortexkit_data();
+    let read_deny = &crate::context::confinement::read_deny::current();
     let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
     std::thread::scope(|scope| {
         let run = &run;
@@ -47,6 +49,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
             .map(|(child, checkout)| {
                 scope.spawn(move || {
                     let _names = reply_names.enter();
+                    let _denied = crate::context::confinement::carry_read_deny(read_deny.clone());
                     crate::context::confinement::with_closed_cortexkit_data(close_data, || {
                         run(child, checkout)
                     })
@@ -368,7 +371,13 @@ fn render_text(query: &str, page: &[Value], more_available: bool) -> String {
 }
 
 pub(super) fn search(req: &RawRequest, ctx: &AppContext, session: &ParentSession) -> Response {
-    crate::bounded_io::with_skip_disclosure(|| search_with_disclosure(req, ctx, session))
+    crate::bounded_io::with_skip_disclosure(|| {
+        let mut response = search_with_disclosure(req, ctx, session);
+        if response.success {
+            crate::context::confinement::disclose_denied(&mut response.data);
+        }
+        response
+    })
 }
 
 fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSession) -> Response {
@@ -463,7 +472,9 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
             *lock(&semantic.model) = model.take();
         }
     }
-    if let Some(reason) = query_for_embedding.and_then(|_| semantic.gap_reason("semantic")) {
+    let semantic_gap = query_for_embedding.and_then(|_| semantic.gap_reason("semantic"));
+    let meaning_off = semantic_gap.as_deref().and_then(MeaningOff::from_text);
+    if let Some(reason) = semantic_gap.filter(|_| meaning_off.is_none()) {
         // A normal answer without semantic search is incomplete too; the
         // parent says why once instead of once per child.
         gaps.push("parent_semantic_unavailable", ".".into(), reason);
@@ -472,7 +483,10 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(&scope) || scope.starts_with(&child.root))
-        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
+        .filter(|child| {
+            !crate::project_content::is_in_closed_cortexkit_data(&child.root)
+                && !crate::context::confinement::read_deny::leaves_out(&child.root)
+        })
         .collect::<Vec<_>>();
     // With the data layer, each child's engine answers from the checkout the
     // session holds for that child, as grep does: its text plane, and its
@@ -772,5 +786,8 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         &mut body,
         gaps.into_values().into_iter().chain(scope_gaps).collect(),
     );
+    if let Some(off) = meaning_off {
+        semantic_search::end_with_meaning_off(&mut body, req.session(), off);
+    }
     Response::success(&req.id, body)
 }

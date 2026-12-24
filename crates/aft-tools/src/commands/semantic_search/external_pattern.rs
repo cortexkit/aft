@@ -74,6 +74,7 @@ impl Corpus<'_> {
             not_ready: None,
             checkout_gaps: None,
             data_meaning: None,
+            off: None,
         }
     }
 

@@ -31,6 +31,11 @@ pub const APPROVAL_REQUIRED: &str = "Sandbox escape needs approval on an approvi
 
 pub const EXPIRES_IN_MS: u64 = 600_000;
 
+/// Set beside the plan of an escape whose card also stands for a question
+/// about a folder outside the project. Such an escape always gets its card,
+/// even when the settings let escapes run without one.
+pub const CARD_COVERS_OUTSIDE: &str = "card_covers_outside";
+
 #[cfg(unix)]
 mod grant;
 #[cfg(unix)]
@@ -184,6 +189,9 @@ pub(super) struct OfferBasis {
 pub(super) struct EscapeCardApproval {
     worker_minted: bool,
     approved_escape_card: bool,
+    /// Targets outside the project that the scan found when the card was
+    /// filed. The approved launch may touch only these without a question.
+    outside: Vec<aft_db::access_policy::AccessGrant>,
     #[cfg(unix)]
     pub(super) programs: Option<OfferBasis>,
     #[cfg(unix)]
@@ -198,6 +206,7 @@ impl EscapeCardApproval {
         Self {
             worker_minted: super::worker_jail_active(),
             approved_escape_card: false,
+            outside: Vec::new(),
             #[cfg(unix)]
             programs: None,
             #[cfg(unix)]
@@ -324,6 +333,59 @@ pub fn retain_host_escalation_for_escape(
         .ok_or_else(|| "sandbox escape grant is unavailable".to_string())?;
     grant.expires_at = Instant::now() + Duration::from_millis(EXPIRES_IN_MS + 10_000);
     Ok(())
+}
+
+/// Record the targets outside the project that this grant's card stands for.
+#[cfg(any(unix, windows))]
+pub fn cover_outside_targets(
+    ctx: &dyn super::SandboxHost,
+    grant_id: &str,
+    targets: Vec<aft_db::access_policy::AccessGrant>,
+) {
+    let mut store = ctx.escalation_grants().inner_lock();
+    if let Some(grant) = store.grants.get_mut(grant_id) {
+        grant.escape_card.outside = targets;
+    }
+}
+
+/// Whether the grant's card stood for every one of `targets`. A folder link
+/// changed while the card waited leads to a target the card never covered.
+#[cfg(any(unix, windows))]
+pub fn outside_targets_covered(
+    ctx: &dyn super::SandboxHost,
+    grant_id: &str,
+    targets: &[aft_db::access_policy::AccessGrant],
+) -> bool {
+    let store = ctx.escalation_grants().inner_lock();
+    store.grants.get(grant_id).is_some_and(|grant| {
+        targets.iter().all(|target| {
+            grant
+                .escape_card
+                .outside
+                .iter()
+                .any(|covered| covered.covers_kind(target.operation, &target.path, target.kind))
+        })
+    })
+}
+
+/// Whether the grant `fresh` of a call that was sent again needs approval for
+/// exactly the outside targets that the card of its grant `saved` stood for.
+/// Grants live in memory only: after a restart nothing tells what `saved`
+/// covered, so only a call without outside targets matches it.
+#[cfg(any(unix, windows))]
+pub fn same_outside_targets(ctx: &dyn super::SandboxHost, saved: &str, fresh: &str) -> bool {
+    let store = ctx.escalation_grants().inner_lock();
+    let outside = |id: &str| {
+        store
+            .grants
+            .get(id)
+            .map(|grant| grant.escape_card.outside.as_slice())
+    };
+    let fresh = outside(fresh).unwrap_or_default();
+    let saved = outside(saved).unwrap_or_default();
+    saved == fresh
+        || (saved.iter().all(|target| fresh.contains(target))
+            && fresh.iter().all(|target| saved.contains(target)))
 }
 
 /// Allow the worker to spend its one-shot grant after the person answers

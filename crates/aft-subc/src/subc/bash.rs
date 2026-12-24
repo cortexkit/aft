@@ -1458,6 +1458,7 @@ pub(super) fn prepare_bash_elicitation_plan(
             always: Vec::new(),
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: Vec::new(),
         }]
@@ -2117,13 +2118,21 @@ fn refuse_run_permission_ask(response: Response, unavailable: bool) -> Response 
     {
         return response;
     }
+    let mut asks = response.data.get("asks").cloned().unwrap_or(Value::Null);
+    // Only a plugin that compares rules with the text of a line uses these fields.
+    for ask in asks.as_array_mut().into_iter().flatten() {
+        if let Some(ask) = ask.as_object_mut() {
+            ask.remove("directories");
+            ask.remove("savable_directories");
+        }
+    }
     Response::error_with_data(
         &response.id,
         crate::access_policy::PERMISSION_ASK_UNAVAILABLE,
         "this shell command needs permission, and a codemode program can't ask for it",
         json!({
             "permission": "bash",
-            "resource": response.data.get("asks").cloned().unwrap_or(Value::Null),
+            "resource": asks,
         }),
     )
 }
@@ -2137,7 +2146,12 @@ mod run_permission_tests {
             "run-shell",
             crate::protocol::ERROR_PERMISSION_REQUIRED,
             "bash command requires permission",
-            json!({"asks": [{"kind": "bash", "patterns": ["make"]}]}),
+            json!({"asks": [{
+                "kind": "bash",
+                "patterns": ["make"],
+                "directories": ["/srv/a"],
+                "savable_directories": ["/srv/a"],
+            }]}),
         )
     }
 
@@ -12044,7 +12058,7 @@ mod grant_path_tests {
         });
         ctx.backup()
             .lock()
-            .set_storage_dir_for_harness(storage.clone(), Harness::Runner, 0);
+            .set_storage_dir_for_harness(storage.clone(), Harness::Runner);
         ctx.set_db(Arc::new(crate::db::DbMutex::new(
             crate::db::open(&storage.join("aft.db")).unwrap(),
         )));

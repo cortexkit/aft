@@ -1,5 +1,12 @@
 use super::{observation_key, HashMap, Mutex, Path, PathBuf, TEST_LAUNCHERS};
 
+/// What the sandbox launcher reported about the launches with this temporary
+/// folder, or about all launches of this process. See `launch_report`.
+#[doc(hidden)]
+pub fn launch_reports_for_test(temp_dir: Option<&Path>) -> String {
+    super::launch_report::reported(temp_dir)
+}
+
 /// Use the real aft executable for an in-process integration fixture. The test
 /// harness cannot re-exec itself as `aft sandbox-launch`; it only accepts libtest
 /// arguments. Only executable selection changes, not the native sandbox policy.

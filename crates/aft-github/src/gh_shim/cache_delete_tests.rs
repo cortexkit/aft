@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
 
 const DELETE: &[&str] = &["cache", "delete", "123"];
 
@@ -94,7 +94,7 @@ impl Fixture {
         let paths = StatePaths::from_process();
         let manifest = manifest(version, tier);
         manifest.validate().unwrap();
-        write_signed_manifest(&paths, manifest, unix_seconds());
+        write_signed_manifest(&paths, on_this_system(manifest), unix_seconds());
         Self {
             paths,
             _env: env,
@@ -136,7 +136,6 @@ fn cache_delete_refuses_until_declared_even_with_operator_bypass() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_requires_operator_and_audits_before_delegating() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     fixture.refuses(
@@ -194,7 +193,6 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_audits_one_repository_and_refuses_two_in_any_position() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -243,7 +241,6 @@ fn cache_delete_audits_one_repository_and_refuses_two_in_any_position() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_refuses_unreviewed_flags_and_shapes() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -264,7 +261,6 @@ fn cache_delete_refuses_unreviewed_flags_and_shapes() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_refuses_an_explicit_repository_on_another_host() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
@@ -281,7 +277,6 @@ fn cache_delete_refuses_an_explicit_repository_on_another_host() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cache_delete_refuses_worker_native_access_even_with_operator_bypass() {
     let fixture = Fixture::new(32, Some(Tier::Admin));
     let _worker = Env::set("AFT_GH_SHIM_WORKER", Some("1"));

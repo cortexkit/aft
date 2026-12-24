@@ -79,6 +79,10 @@ fn reranker_id(entry: &Value) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+/// The reason there is no reranker when Synapse marks no default for it, as
+/// on a computer without any model.
+pub const MODEL_REQUIRED: &str = "synapse rerank model is required";
+
 fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, RerankError> {
     let envelope = response.get("result").unwrap_or(response);
     let entries = envelope
@@ -91,7 +95,7 @@ fn discover_pin(response: &Value, model: &str) -> Result<RerankFingerprint, Rera
         });
         let entry = defaults
             .next()
-            .ok_or_else(|| RerankError::Unavailable("synapse rerank model is required".into()))?;
+            .ok_or_else(|| RerankError::Unavailable(MODEL_REQUIRED.into()))?;
         if defaults.next().is_some() {
             return Err(RerankError::Failed(
                 "models.list marked multiple default reranking models".into(),
@@ -163,6 +167,11 @@ impl RerankBackend for SynapseReranker {
             docs,
             deadline,
             |params| {
+                if !aft_base::read_deny::may_send() {
+                    return Err(RerankError::Unavailable(
+                        aft_base::read_deny::NOT_SENT.into(),
+                    ));
+                }
                 transport
                     .call("rerank.score", params, deadline)
                     .map_err(transport_error)

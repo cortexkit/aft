@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use aft_base::provider_vault::ReadError;
+use aft_base::semantic_status::MeaningOff;
 
 use super::{
     read, write, Child, ParentSemantic, ParentSession, Plane, DEFAULT_MAX_CHILD_REPOS,
@@ -17,6 +18,9 @@ use super::{
 /// Longest the worker sleeps between two checks of its stop flag and
 /// holders when no watcher event wakes it.
 const TICK: Duration = Duration::from_millis(250);
+/// How often a session looks for a model on a computer that has none it can
+/// use, so a downloaded model is found within five minutes.
+const MODEL_RECHECK: Duration = Duration::from_secs(300);
 const MAX_SEMANTIC_RETRY: Duration = Duration::from_secs(5);
 
 /// The shortest pause between two walks for repositories, however often files
@@ -54,12 +58,21 @@ impl SemanticLoad {
     }
 
     fn due(&self) -> bool {
-        matches!(self.plane, Plane::Loading)
+        (matches!(self.plane, Plane::Loading) || self.meaning_off())
             && self.retry.is_none_or(|(at, _)| Instant::now() >= at)
+    }
+
+    /// Whether the last attempt found that this computer has no usable model.
+    fn meaning_off(&self) -> bool {
+        matches!(&self.plane, Plane::Gap(reason) if MeaningOff::from_text(reason).is_some())
     }
 
     fn finish_attempt(&mut self, plane: Plane<ParentSemantic>) {
         self.plane = plane;
+        if self.meaning_off() {
+            self.retry = Some((Instant::now() + MODEL_RECHECK, MODEL_RECHECK));
+            return;
+        }
         self.retry = matches!(self.plane, Plane::Loading).then(|| {
             let delay = self
                 .retry
@@ -301,4 +314,24 @@ pub(super) fn open_semantic(
             Plane::Gap(format!("embedding model unavailable: {error}"))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_session_looks_for_a_model_again_every_five_minutes_while_there_is_none() {
+    let mut load = SemanticLoad::new(Plane::Loading);
+    assert!(load.due());
+    load.finish_attempt(Plane::Gap(format!(
+        "embedding model unavailable: {}",
+        MeaningOff::NoModel.reason()
+    )));
+    assert!(!load.due(), "not before its time");
+    let (at, delay) = load.retry.unwrap();
+    assert_eq!(delay, Duration::from_secs(300));
+    assert!(at > Instant::now() + Duration::from_secs(290));
+    load.retry = Some((Instant::now(), delay));
+    assert!(load.due());
+
+    load.finish_attempt(Plane::Gap("embedding model unavailable: refused".into()));
+    assert!(!load.due(), "a fault stays a gap, as before");
 }

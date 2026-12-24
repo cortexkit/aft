@@ -59,7 +59,7 @@ mod tests {
         let env_log = root.path().join("environment");
         let launcher = root.path().join("launcher");
         crate::executable_cache::write_executable(&launcher, format!(
-            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nshift 4\nexec \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = --warm-up ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nshift 6\nexec \"$@\"\n",
             argv_log.display(), env_log.display()
         ).as_bytes()).unwrap();
         assert!(Command::new(&launcher)
@@ -111,9 +111,10 @@ mod tests {
         let launched: crate::sandbox_profile::SandboxProfile =
             serde_json::from_str(args[2]).unwrap();
         assert_eq!(launched, profile);
-        assert_eq!(args[3], "--");
-        assert_eq!(args[4], find_bash().unwrap().unwrap().to_str().unwrap());
-        assert_eq!(&args[5..], &["--norc", "--noprofile", "-n"]);
+        assert_eq!(args[3], "--report-file");
+        assert_eq!(args[5], "--");
+        assert_eq!(args[6], find_bash().unwrap().unwrap().to_str().unwrap());
+        assert_eq!(&args[7..], &["--norc", "--noprofile", "-n"]);
         let environment = std::fs::read_to_string(env_log).unwrap();
         assert!(
             environment

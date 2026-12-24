@@ -334,7 +334,7 @@ export const StatusDialog = (props: StatusDialogProps) => {
                 <b>Runtime</b>
               </text>
             </box>
-            <R theme={t()} label="LSP servers" value={String(status()!.lsp_servers)} />
+            <R theme={t()} label="LSP servers" value={status()!.lsp_servers?.toString() ?? "—"} />
             <R
               theme={t()}
               label="Symbol cache (local)"
@@ -426,7 +426,11 @@ export const StatusDialog = (props: StatusDialogProps) => {
                 <b>Current session</b>
               </text>
             </box>
-            <R theme={t()} label="Tracked files" value={String(status()!.session.tracked_files)} />
+            <R
+              theme={t()}
+              label="Tracked files"
+              value={status()!.session.tracked_files?.toString() ?? "—"}
+            />
             <R
               theme={t()}
               label="Checkpoints"

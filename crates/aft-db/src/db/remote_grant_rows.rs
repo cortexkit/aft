@@ -105,7 +105,11 @@ pub fn find(
         )
         .optional()?;
     Ok(row.and_then(|(id, saved_folder, saved_mode)| {
-        (saved_folder == folder && saved_mode.covers(needed)).then_some(id)
+        let same = crate::policy_path::same_permission_path(
+            std::path::Path::new(&saved_folder),
+            std::path::Path::new(folder),
+        );
+        (same && saved_mode.covers(needed)).then_some(id)
     }))
 }
 

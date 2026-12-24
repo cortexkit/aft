@@ -5,7 +5,6 @@ compile_error!("the rest test suite requires --features test-hooks");
 #[path = "../helpers/context_storage.rs"]
 mod context_storage;
 #[path = "../helpers/subc_fake.rs"]
-#[cfg(unix)]
 mod subc_fake;
 
 // Import `test_helpers` from `callgraph_store_test` rather than compiling a
@@ -61,7 +60,6 @@ mod standing_roots_acceptance_test;
 mod status_counts_inspect_seams;
 #[path = "../synapse_live_test.rs"]
 mod synapse_live_test;
-#[cfg(unix)]
 use test_helpers as test_support;
 #[path = "../subc_release_compat.rs"]
 mod subc_release_compat;

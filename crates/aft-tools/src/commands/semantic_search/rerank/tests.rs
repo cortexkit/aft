@@ -2650,3 +2650,84 @@ fn cache_root_rerank_model_download_refuses_a_replaced_cache_root() {
     );
     assert!(!storage.join("semantic").exists());
 }
+
+/// Records the candidate texts it is asked to score, and refuses to score
+/// once file text may not be sent, as the backends that send it do.
+struct RecordingBackend {
+    texts: Mutex<Vec<String>>,
+    /// Run after the candidates are chosen and before they are scored.
+    before_score: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RerankBackend for RecordingBackend {
+    fn fingerprint(&self) -> RerankFingerprint {
+        RerankFingerprint {
+            backend: "recording",
+            model: "recording".to_string(),
+            revision: "1".to_string(),
+        }
+    }
+
+    fn max_batch(&self) -> usize {
+        if let Some(run) = self.before_score.lock().unwrap().take() {
+            run();
+        }
+        usize::MAX
+    }
+
+    fn score(
+        &self,
+        _query: &str,
+        docs: &[RerankDoc<'_>],
+        _deadline: Instant,
+    ) -> Result<Vec<f32>, RerankError> {
+        if !read_deny::may_send() {
+            return Err(RerankError::Unavailable(read_deny::NOT_SENT.into()));
+        }
+        let mut texts = self.texts.lock().unwrap();
+        texts.extend(docs.iter().map(|doc| doc.text.to_string()));
+        Ok(docs.iter().map(|doc| file_number(doc.text)).collect())
+    }
+}
+
+#[test]
+fn a_denied_file_is_never_sent_to_be_reranked() {
+    let (project, ctx) = probe_project(12);
+    let ctx = Arc::new(ctx);
+    let backend = Arc::new(RecordingBackend {
+        texts: Mutex::default(),
+        before_score: Mutex::default(),
+    });
+    let sent = |needle: &str| {
+        let texts = backend.texts.lock().unwrap();
+        texts.iter().filter(|text| text.contains(needle)).count()
+    };
+    let denied = project.path().join("src/file_07.rs");
+    with_backend(backend.clone(), false, || {
+        let (files, _) = page(&ctx, 20, 0);
+        assert!(files.contains(&"file_07.rs".to_string()), "{files:?}");
+        assert_eq!(sent("file_07.rs"), 1, "the control sends the file");
+
+        ctx.update_config(|config| config.sandbox.read_deny = vec![denied]);
+        let (files, _) = page(&ctx, 20, 0);
+        assert_eq!(files.len(), 11, "{files:?}");
+        assert_eq!(sent("file_06.rs"), 2, "the allowed files are reranked");
+        assert_eq!(sent("file_07.rs"), 1);
+
+        // The setting changes after this search chose its candidates.
+        let (other, changing) = (project.path().join("src/file_03.rs"), Arc::clone(&ctx));
+        *backend.before_score.lock().unwrap() = Some(Box::new(move || {
+            changing.update_config(|config| config.sandbox.read_deny = vec![other]);
+        }));
+        let (_, text) = page_for(&ctx, "where is each rerank probe token handled", 20, 0);
+        assert!(
+            text.contains("rerank skipped: candidate source incomplete"),
+            "{text}"
+        );
+        assert_eq!(sent("file_03.rs"), 2, "nothing was sent after the change");
+        // The skip isn't kept: the next search reranks what is allowed now.
+        page_for(&ctx, "where is each rerank probe token handled", 20, 0);
+        assert_eq!(sent("file_03.rs"), 2);
+        assert_eq!(sent("file_07.rs"), 2);
+    });
+}

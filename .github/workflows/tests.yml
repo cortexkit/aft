@@ -105,6 +105,8 @@ jobs:
         run: |
           python3 scripts/check-file-sizes.py --self-test
           python3 scripts/check-file-sizes.py
+      - name: Documentation page lists the current settings
+        run: python3 scripts/generate-module-page.py --check
       - name: Capture exact queue context for removal diagnostics
         if: ${{ always() && github.event_name == 'merge_group' }}
         run: |
@@ -238,6 +240,8 @@ jobs:
           python3 scripts/test-ci-rust-quality.py
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
+          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v

@@ -38,6 +38,7 @@ import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js"
 import { flushLog, sessionLog } from "../logger.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
+import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import type { PluginContext } from "../types.js";
 import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
@@ -261,6 +262,17 @@ async function withPermissionLoop(
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
         const runon = params.runon !== undefined;
+        // The texts are Bash texts. Without `directories`, the module did not read
+        // the line as Bash.
+        const texts =
+          unreadable &&
+          ask.directories &&
+          !runon &&
+          runtime.hostVersion === 2 &&
+          resolveBashConfig(ctx.config).match_unreadable_text
+            ? unreadableShellPatterns(params.command)
+            : [];
+        const matchText = texts.length > 0;
         if (
           unreadable &&
           !runon &&
@@ -269,6 +281,18 @@ async function withPermissionLoop(
         ) {
           throw new Error(permissionRuleDenial(permission));
         }
+        // The question for `*` covered these folders. Rules that match the text of
+        // the command do not, so the folders need their own request.
+        if (matchText && ask.directories?.length) {
+          await runAsk(
+            runtime.ask({
+              permission: "external_directory",
+              patterns: ask.directories,
+              always: ask.savable_directories ?? [],
+              metadata: {},
+            }),
+          );
+        }
         // OpenCode 2.4.4 treats metadata.reason as a sign its shell scanner
         // could not analyze the command. AFT's shell scanner still checks
         // deny rules when the working directory is unknown.
@@ -276,10 +300,16 @@ async function withPermissionLoop(
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
         const request = {
           permission,
-          patterns: ask.patterns ?? [],
-          always: ask.always ?? [],
+          // Only a rule for all commands allows `*`. Without `*`, a rule such as
+          // `rm *` or `*true` can match each text and skip the prompt.
+          patterns: matchText ? [...texts, "*"] : (ask.patterns ?? []),
+          always: matchText ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
+            // From OpenCode 2.4.4, a managed policy that denies some shell commands
+            // asks about each shell request that has a string here. Earlier
+            // versions ignore it.
+            ...(matchText && !ask.reason ? { reason: "" } : {}),
             ...(unreadable && runtime.hostVersion === 2
               ? { input: { command: params.command } }
               : {}),

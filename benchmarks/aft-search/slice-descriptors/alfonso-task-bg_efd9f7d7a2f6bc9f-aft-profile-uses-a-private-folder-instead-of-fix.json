@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Local temporary folders for aft profile and developer measurement gates move to fresh random mode-0700 directories with exclusive file creation and drop cleanup. No search code."
+}

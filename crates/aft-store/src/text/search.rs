@@ -377,7 +377,7 @@ pub fn paths_with_trigram_among(
     let mut found = holders
         .published
         .iter()
-        .map(|&index| state.paths()[index].path.clone())
+        .map(|&index| state.paths()[index].path.to_vec())
         .chain(holders.changed)
         .collect::<Vec<_>>();
     found.sort_unstable();
@@ -643,7 +643,7 @@ pub fn candidates_among(
     let mut found = members
         .unchecked
         .iter()
-        .map(|&index| paths[index].path.clone())
+        .map(|&index| paths[index].path.to_vec())
         .collect::<Vec<_>>();
     for (segment, members) in members.segments.iter().enumerate() {
         if members.members.is_empty() {
@@ -659,7 +659,7 @@ pub fn candidates_among(
             found.extend(
                 members
                     .paths(ordinal)
-                    .map(|index| paths[index].path.clone()),
+                    .map(|index| paths[index].path.to_vec()),
             );
         }
     }
@@ -718,7 +718,7 @@ fn search(
         }
         match membership.places[index] {
             Place::Indexed { segment, ordinal } => members[segment as usize].push((ordinal, index)),
-            Place::Unchecked => found.push(path.clone()),
+            Place::Unchecked => found.push(path.to_vec()),
             Place::Excluded => {}
         }
     }
@@ -739,7 +739,7 @@ fn search(
                 hits.next();
             }
             if hits.peek() == Some(&ordinal) {
-                found.push(state.paths()[index].path.clone());
+                found.push(state.paths()[index].path.to_vec());
             }
         }
     }
@@ -967,13 +967,13 @@ mod tests {
                 };
                 expect.insert(path.clone(), entry);
                 PathRecord {
-                    path,
+                    path: path.into(),
                     mode: 0,
                     kind: PathKind::Text,
                     content: ContentKey::of(text.as_bytes()),
-                    link: Vec::new(),
-                    stat: StatEvidence::default(),
-                    language: String::new(),
+                    link: Vec::new().into(),
+                    stat: StatEvidence::default().into(),
+                    language: String::new().into(),
                 }
             })
             .collect();

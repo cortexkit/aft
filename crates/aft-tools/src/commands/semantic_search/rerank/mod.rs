@@ -47,6 +47,7 @@ use super::evidence_descriptor::EvidenceTier;
 #[cfg(test)]
 use crate::config::RerankBackendKind;
 use crate::config::SearchConfig;
+use crate::context::confinement::read_deny;
 
 /// Byte budget for one candidate text (path, symbol line and snippet lines).
 /// About 300 tokens for code, which leaves room for the query inside a
@@ -143,6 +144,21 @@ fn rerank_prose<'a>(request: &RerankRequest<'a>) -> Option<&'a str> {
         .map(str::trim)
         .filter(|prose| !prose.is_empty())
         .filter(|_| is_prose_query(request.public_query))
+}
+
+/// [`rerank_canonical_head`], sending no candidate text once
+/// `sandbox.read_deny` lists other paths than when the search started.
+pub(crate) fn rerank_page(
+    ctx: &crate::context::AppContext,
+    reply: &mut BlockReply,
+    offset: usize,
+    top_k: usize,
+    request: RerankRequest<'_>,
+) -> Result<Option<String>, String> {
+    let started = ctx.config();
+    let setting = ctx.read_deny_source();
+    let _only_while = read_deny::send_only_while(move || setting().0 == started.sandbox.read_deny);
+    rerank_canonical_head(reply, offset, top_k, request)
 }
 
 /// Rerank the head of the canonical list in `reply`, then re-cut the page
@@ -259,6 +275,14 @@ pub(crate) fn rerank_block_zero(
         Some(committed) => committed,
         None => {
             let candidate_wait = super::waits::time(super::waits::SearchWait::RerankCandidates);
+            // The lanes leave denied files out. This is the last check before
+            // a candidate's text can go to a service.
+            if members
+                .iter()
+                .any(|entry| read_deny::holds(&entry.result.path))
+            {
+                return Ok(HeadOutcome::Skipped("candidate source incomplete".into()));
+            }
             let texts = members
                 .iter()
                 .map(|entry| candidate_text_checked(request.project_root, &entry.result, prose))
@@ -287,6 +311,10 @@ pub(crate) fn rerank_block_zero(
             });
             if crate::executor::current_job_cancelled() {
                 return Ok(HeadOutcome::Skipped("request cancelled".into()));
+            }
+            // Not committed: the next search ranks the files allowed by then.
+            if !read_deny::may_send() {
+                return Ok(HeadOutcome::Skipped("candidate source incomplete".into()));
             }
             let computed = match scores {
                 Ok(scores) => match validate_scores(&scores, depth) {

@@ -143,7 +143,7 @@ impl Consent for Cards {
                 .map_err(|_| Refusal::SecretNotDelivered)?;
             let mut requests = self.requests.lock().unwrap();
             let id = format!("el_{}", requests.len() + 1);
-            let mut answer = json!({"kind":"consent", "state":"answered", "elicitation_id":id,"round":0,"answer":{"choice_id":self.choice.lock().unwrap().clone()}});
+            let mut answer = json!({"kind":"consent", "state":"answered", "elicitation_id":id,"round":0,"answered_choice_id":self.choice.lock().unwrap().clone()});
             if let Some(input) = params.get("inputs").and_then(|v| v.get(0)) {
                 use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
                 use hpke::{Deserializable, Serializable};
@@ -162,7 +162,7 @@ impl Consent for Cards {
                     )
                     .unwrap();
                 let ciphertext = sender.seal(&self.passphrase.lock().unwrap(), &[]).unwrap();
-                answer["answer"]["choice_id"] = json!("send");
+                answer["answered_choice_id"] = json!("send");
                 answer["answer_inputs"] = json!([{"id":"passphrase", "enc":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(enc.to_bytes()),"ciphertext":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext)}]);
             }
             if params["kind"] == "secret_use" {

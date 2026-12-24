@@ -165,7 +165,7 @@ and `kill` forms that provably hit unrelated programs are refused. The native la
 enforces the sandbox with Seatbelt on macOS. On Linux it uses bubblewrap mount
 isolation, layering Landlock in `strict` mode and falling back to direct
 Landlock when bubblewrap or user namespaces are unavailable. A required
-sandbox that cannot be enforced fails closed. Head agents in subc mode can pass
+sandbox that cannot be enforced fails closed. Head agents and workers in subc mode can pass
 `escape_sandbox` to ask, through Cingulate, to run one command outside the
 sandbox (`crates/aft-subc/src/subc/sandbox_escape.rs`,
 `crates/aft-db/src/db/sandbox_escape_records.rs`). The child environment strips
@@ -361,5 +361,5 @@ The canonical field list is the `Response` doc comment in
 - [docs/design/subc-readiness-warmup.md](docs/design/subc-readiness-warmup.md): subc readiness and warmup
 - [docs/design/opencode-v2-plugin-playbook.md](docs/design/opencode-v2-plugin-playbook.md): OpenCode V2 plugin
 - [docs/investigations/watcher-backends-reference.md](docs/investigations/watcher-backends-reference.md): watcher backends
-- [docs/ops/aft-health-sentinel.md](docs/ops/aft-health-sentinel.md): health monitoring
+- [docs/health-freshness.md](docs/health-freshness.md): how fresh health data is, and what "unknown" means
 - [docs/benchmarks.md](docs/benchmarks.md): benchmarks

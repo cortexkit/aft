@@ -196,13 +196,18 @@ impl Checker<'_> {
                     // The read builtin runs no external command, so it may
                     // use a temporary IFS.
                     let is_read_builtin = head == "read" && !self.functions.contains("read");
-                    self.assignment(
+                    let assignment = self.assignment(
                         child,
                         Assignment::Inline {
                             builtin_read: is_read_builtin,
                         },
                         local,
-                    )?;
+                    );
+                    // An unknown variable makes the line unreadable. It does
+                    // not change the words of the command after it.
+                    if matches!(mode, CommandCheck::Full) {
+                        assignment?;
+                    }
                 }
                 "file_redirect" | "heredoc_redirect" | "herestring_redirect" => {
                     redirected = true;
@@ -288,7 +293,7 @@ impl Checker<'_> {
                     {
                         return None;
                     }
-                    self.launcher(node, &head, &args, false)?;
+                    self.launcher(node, &head, &args, false, &mode)?;
                 }
             }
             "source" | "." => {
@@ -340,6 +345,7 @@ impl Checker<'_> {
                         quoted_argv_time: false,
                         runs_file: false,
                         folder: None,
+                        changes_directory_vars: false,
                     }],
                 );
                 // A trap runs in this shell and may source a file between commands.
@@ -360,7 +366,7 @@ impl Checker<'_> {
                 if target.as_deref().is_none_or(|target| target == "trap") {
                     self.signal_trap();
                 }
-                self.launcher(node, &head, &args, false)?;
+                self.launcher(node, &head, &args, false, &mode)?;
             }
             "test" | "[" => self.test_words(&args, head == "[")?,
             "unset" => self.unset(args.iter().copied())?,
@@ -407,7 +413,7 @@ impl Checker<'_> {
                     "wait" => wait_names(&args, self.source, |_| false)?,
                     _ => {}
                 }
-                self.launcher(node, &head, &args, time_keyword)?
+                self.launcher(node, &head, &args, time_keyword, &mode)?
             }
         }
 
@@ -478,6 +484,7 @@ impl Checker<'_> {
         head: &str,
         args: &[Node<'_>],
         time_keyword: bool,
+        mode: &CommandCheck,
     ) -> Option<()> {
         let head = indirect::quote(head);
         let raw: Vec<_> = std::iter::once(head)
@@ -500,6 +507,7 @@ impl Checker<'_> {
             self.names,
             time_keyword,
             self.check_escape_argv,
+            matches!(mode, CommandCheck::RecoverPaths),
         );
         if result.unreadable {
             return None;

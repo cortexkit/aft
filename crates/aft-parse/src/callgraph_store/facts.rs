@@ -1,10 +1,15 @@
 //! Membership, configuration and identity inputs for the existing resolver.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Immutable parse payloads are identified by their full content keys.
 pub type BlobKey = String;
+
+/// The packages of one JavaScript workspace: each name with the folder it
+/// resolves to.
+pub type JsPackages = HashMap<String, PathBuf>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryKind {
@@ -54,6 +59,13 @@ pub trait ProjectFacts {
         None
     }
     fn remember_workspace_members(&self, _root: &Path, _value: Arc<Vec<PathBuf>>) {}
+    /// The packages of the workspace at `_root`, when the checkout finds them
+    /// once for all its readers. `None` when a reader has to find the member
+    /// itself. Records nothing: a reader records the key of the name it
+    /// looked up.
+    fn js_packages(&self, _root: &Path) -> Option<Arc<JsPackages>> {
+        None
+    }
     fn is_file(&self, rel: &[u8]) -> bool;
     fn is_dir(&self, rel: &[u8]) -> bool;
     fn config_bytes(&self, rel: &[u8]) -> Option<Arc<[u8]>>;

@@ -16,6 +16,7 @@ use crate::parent_search::Plane;
 use crate::protocol::{RawRequest, Response};
 
 mod coverage;
+mod meaning_off;
 
 const DEADLINE: Duration = Duration::from_secs(180);
 /// A line each committed crate holds twice.
@@ -237,6 +238,44 @@ fn parent_inspect_reports_child_coverage_without_masking_it_with_a_complete_peer
             assert!(gaps.lines().any(|line| line == expected), "{text}");
         }
         assert_eq!(reply.data["complete"], false, "{text}");
+    });
+}
+
+/// The stored results of a repository cover every file, whatever a caller's
+/// `sandbox.read_deny` lists.
+#[test]
+fn parent_inspect_leaves_out_denied_files_of_a_stored_result() {
+    with_parent_inspect(|parent, session| {
+        let exports = json!({"unused_exports": {
+            "count": 2,
+            "complete": true,
+            "items": [
+                {"file": "src/open.rs", "symbol": "open", "line": 1},
+                {"file": "vault/secret.rs", "symbol": "hidden", "line": 1},
+            ],
+        }});
+        let none = json!({"unused_exports": {"count": 0, "complete": true, "items": []}});
+        set_parent_inspect_results(session, exports, none);
+        let reply = parent_inspect(parent, &["unused_exports"]);
+        let count = |reply: &Response| reply.data["summary"]["unused_exports"]["count"].clone();
+        assert_eq!(count(&reply), 2, "{reply:?}");
+
+        let alpha = session
+            .children()
+            .into_iter()
+            .find(|child| child.relative == Path::new("alpha"))
+            .unwrap();
+        parent.update_config(|config| {
+            config.sandbox.read_deny = vec![alpha.root.join("vault")];
+        });
+        let _read_deny = parent.read_deny_guard();
+        let reply = parent_inspect(parent, &["unused_exports"]);
+        assert_eq!(count(&reply), 1, "{reply:?}");
+        let data = reply.data.to_string();
+        assert!(
+            !data.contains("vault") && !data.contains("hidden"),
+            "{data}"
+        );
     });
 }
 
@@ -1396,8 +1435,13 @@ fn a_parent_folders_search_reads_its_childrens_stored_vectors_and_fills_none() {
     // A session of its own filled alpha's vectors; nothing filled beta's.
     let alpha_fill = {
         let _git = crate::test_env::hermetic_git_env_guard();
-        crate::data_layer::surfaces::fill_root(&root.join("alpha"), &storage, &semantic)
-            .expect("alpha's fill")
+        crate::data_layer::surfaces::fill_root(
+            &root.join("alpha"),
+            &storage,
+            &semantic,
+            Arc::new(Default::default),
+        )
+        .expect("alpha's fill")
     };
     assert!(alpha_fill.chunks > 0, "{alpha_fill:?}");
 

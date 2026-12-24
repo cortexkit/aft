@@ -1,6 +1,8 @@
 //! The standalone doctor/v1 entry point. It does not initialize AFT.
 
 mod config;
+#[cfg(any(target_os = "linux", test))]
+mod sandbox;
 mod store;
 
 use std::cell::RefCell;
@@ -63,6 +65,8 @@ fn run_module(args: &[OsString]) -> ExitCode {
                 Ok(None) => {}
             }
         }
+        #[cfg(target_os = "linux")]
+        findings.extend(sandbox::check(home_path("XDG_CONFIG_HOME").as_deref()));
         Ok::<_, CheckError>(findings)
     };
     let preflight = |_: &Finding| {

@@ -699,6 +699,22 @@ fn client_child() {
                         .output().map_err(|_| ())?;
                     return Ok(json!({"ok":output.status.success(), "wire":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr)}));
                 }
+                if value["op"] == "git" {
+                    let mut ca = tempfile::NamedTempFile::new().map_err(|_| ())?;
+                    ca.write_all(std::env::var("AFT_PROXY_CA").unwrap().as_bytes()).map_err(|_| ())?;
+                    let output = Command::new("git")
+                        .args(["-c", &format!("http.extraHeader=Authorization: Bearer {MARKER}"), "ls-remote"])
+                        .arg(format!("https://{}{}", std::env::var("AFT_UPSTREAM").unwrap(), value["path"].as_str().ok_or(())?))
+                        .env("HTTPS_PROXY", std::env::var("AFT_PROXY").unwrap())
+                        .env("GIT_SSL_CAINFO", ca.path())
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_TERMINAL_PROMPT", "0")
+                        .env_remove("https_proxy").env_remove("NO_PROXY").env_remove("no_proxy")
+                        .env_remove("GIT_HTTP_PROXY_AUTHMETHOD")
+                        .output().map_err(|_| ())?;
+                    return Ok(json!({"stderr":String::from_utf8_lossy(&output.stderr)}));
+                }
                 if value["op"] == "raw" {
                     let socket: &mut tokio_rustls::client::TlsStream<TcpStream> = raw_sockets.last_mut().ok_or(())?;
                     socket.write_all(value["wire"].as_str().ok_or(())?.as_bytes()).await.map_err(|_| ())?;
@@ -719,6 +735,16 @@ fn client_child() {
                     }
                     return Ok(json!({"wire":String::from_utf8_lossy(&response)}));
                 }
+                if value["op"] == "plain" {
+                    let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
+                    let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(|_| ())?;
+                    let login = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password().unwrap()));
+                    let wire = value["wire"].as_str().ok_or(())?.replace("<login>", &login);
+                    socket.write_all(wire.as_bytes()).await.map_err(|_| ())?;
+                    let mut response = Vec::new();
+                    socket.read_to_end(&mut response).await.map_err(|_| ())?;
+                    return Ok(json!({"wire":String::from_utf8_lossy(&response)}));
+                }
                 if value["op"] == "idle" {
                     let socket = raw_sockets.last_mut().ok_or(())?;
                     let closed = matches!(tokio::time::timeout(Duration::from_secs(30), socket.read_u8()).await, Ok(Err(_)));
@@ -727,7 +753,7 @@ fn client_child() {
                 if value["op"] == "cap_connections" {
                     let proxy = url::Url::parse(&std::env::var("AFT_PROXY").unwrap()).unwrap();
                     let authority = std::env::var("AFT_UPSTREAM").unwrap();
-                    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{}:",proxy.username()));
+                    let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", proxy.username(), proxy.password().unwrap()));
                     let mut held = Vec::new();
                     for _ in 0..18 {
                         let mut socket = TcpStream::connect((proxy.host_str().unwrap(),proxy.port().unwrap())).await.map_err(|_| ())?;
@@ -756,7 +782,7 @@ fn client_child() {
                         let mut socket = TcpStream::connect((proxy.host_str().unwrap(), proxy.port().unwrap())).await.map_err(child_connect_error("TCP connect"))?;
                         let token = if value["wrong_token"] == true { "wrong-token" } else { proxy.username() };
                         let host = value["connect_host"].as_str().unwrap_or(&authority);
-                        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+                        let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:{}", proxy.password().unwrap()));
                         socket.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {host}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n").as_bytes()).await.map_err(child_connect_error("write CONNECT"))?;
                         let mut header = Vec::new();
                         while !header.ends_with(b"\r\n\r\n") { header.push(socket.read_u8().await.map_err(child_connect_error("read CONNECT response"))?); }
@@ -892,6 +918,10 @@ pub mod vault_tests;
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 
+#[cfg(test)]
+#[path = "unfilled_tests.rs"]
+mod unfilled_tests;
+
 fn child_reply(line: &str) -> Option<Value> {
     // With a single test thread, libtest prefixes uncaptured output with the
     // test name on the same line. Only the following JSON is our IPC reply.
@@ -953,16 +983,15 @@ async fn proxy_h1_h2_locations_keepalive_authority_and_scanned_set() {
             .to_string()
             .contains(std::str::from_utf8(K1).unwrap()));
         // Reuse the connection: approval belongs to each request, not a socket.
+        // A name in a header would refuse this target, one in the body goes out.
+        let body = format!(r#"{{"note":"{MARKER}"}}"#);
         let response = client.request(
             "/outside",
-            json!({"authorization":format!("Bearer {MARKER}")}),
-            "",
+            json!({"content-type":"application/json"}),
+            &body,
         );
         assert_eq!(response["status"], 200, "{response}");
-        assert_eq!(
-            server.seen.lock().last().unwrap()["headers"]["authorization"],
-            format!("Bearer {MARKER}")
-        );
+        assert_eq!(server.seen.lock().last().unwrap()["body"], body);
         assert!(
             !proxy.state.headers_sensitive.load(Ordering::Acquire),
             "an empty edit list must not report a sensitive-header substitution"
@@ -1634,7 +1663,7 @@ async fn proxy_peer_identity_rejects_outside_process_other_session_and_setsid_de
     // An outside process has the right second factor but not the command SID.
     let mut socket = TcpStream::connect(proxy.address()).await.unwrap();
     let credentials = base64::engine::general_purpose::STANDARD
-        .encode(format!("{}:", proxy.state.token.as_str()));
+        .encode(format!("{}:{LOGIN_PASSWORD}", proxy.state.token.as_str()));
     socket.write_all(format!("CONNECT localhost:{} HTTP/1.1\r\nHost: localhost:{}\r\nProxy-Authorization: Basic {credentials}\r\n\r\n",server.address.port(),server.address.port()).as_bytes()).await.unwrap_or(());
     assert!(
         tokio::time::timeout(Duration::from_secs(30), socket.read_u8())
@@ -1789,7 +1818,7 @@ async fn proxy_unavailable_release_refuses_and_tunnel_closes_on_stop() {
         client.command(json!({"op":"connect","authority":server.address.to_string()}))["ok"],
         true
     );
-    assert_eq!(client.command(json!({"op":"request", "authority":server.address.to_string(), "path":"/approved", "headers":{"authorization":format!("Bearer {MARKER}")}}))["status"], 200);
+    assert_eq!(client.command(json!({"op":"request", "authority":server.address.to_string(), "path":"/approved", "headers":{}}))["status"], 200);
     proxy.process_tree_ended();
     assert_post_stop_connect_is_not_served(&proxy, server.address).await;
     assert_eq!(client.request("/approved", json!({}), "")["error"], true);
@@ -1929,12 +1958,12 @@ async fn assert_post_stop_connect_is_not_served(
 ) {
     if let Ok(mut stray) = TcpStream::connect(proxy.address()).await {
         let url = proxy.proxy_url();
-        let token = url
+        let login = url
             .strip_prefix("http://")
-            .and_then(|rest| rest.split_once(":@"))
-            .map(|(token, _)| token.to_owned());
-        if let Some(token) = token {
-            let credentials = base64::engine::general_purpose::STANDARD.encode(format!("{token}:"));
+            .and_then(|rest| rest.split_once('@'))
+            .map(|(login, _)| login.to_owned());
+        if let Some(login) = login {
+            let credentials = base64::engine::general_purpose::STANDARD.encode(login);
             let _ = stray
                 .write_all(
                     format!(
@@ -1953,4 +1982,31 @@ async fn assert_post_stop_connect_is_not_served(
             String::from_utf8_lossy(&reply)
         );
     }
+}
+
+/// Node's fetch and Python's urllib leave the login out when one half is empty.
+#[tokio::test]
+async fn the_proxy_url_carries_both_halves_of_its_login() {
+    let server = Server::new("plain").await;
+    let proxy = SecretProxy::start_with_tls(
+        config(
+            Vault::new(),
+            server.address.port(),
+            &[("test", Location::Bearer)],
+        ),
+        server.client_tls.clone(),
+    )
+    .unwrap();
+    let url = url::Url::parse(&proxy.proxy_url()).unwrap();
+    let password = url.password().expect("a password");
+    assert!(!url.username().is_empty() && !password.is_empty());
+    let login = format!("{}:{password}", url.username());
+    assert_eq!(
+        proxy.state.expected_auth.as_slice(),
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(login)
+        )
+        .as_bytes()
+    );
 }

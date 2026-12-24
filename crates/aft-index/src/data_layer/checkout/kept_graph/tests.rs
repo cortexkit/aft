@@ -83,7 +83,7 @@ impl Fixture {
             .map(|(index, record)| {
                 let file = std::str::from_utf8(&record.path).unwrap();
                 (
-                    record.path.clone(),
+                    record.path.to_vec(),
                     published.state.fragment(index),
                     published.graph.fragment_digest(file).unwrap(),
                 )
@@ -123,6 +123,35 @@ fn kept_graph_exact_restore_swaps_roles_without_resolution_after_restart() {
         0
     );
     assert_eq!(fixture.graph(&checkout), branch_b);
+}
+
+/// A publication leaves no copy behind on a checkout only workers use, not
+/// even one kept while another session used it. A worker still goes back to
+/// such a copy when it can.
+#[test]
+fn a_checkout_only_workers_use_keeps_no_earlier_graph() {
+    let fixture = Fixture::new();
+    let checkout = fixture.cold_switch();
+    let kept = fixture.kept_dir(&checkout);
+    checkout.set_only_workers(true);
+    fixture.a();
+    fixture.advance_a();
+    checkout.build().unwrap();
+    assert!(!kept.exists());
+    fixture.b();
+    checkout.build().unwrap();
+    assert!(!kept.exists());
+
+    checkout.set_only_workers(false);
+    fixture.a();
+    checkout.build().unwrap();
+    assert!(kept.join(GRAPH).is_file());
+    checkout.set_only_workers(true);
+    fixture.b();
+    checkout.rescan().unwrap();
+    let restored = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!((restored.changed_paths, restored.cold_build), (0, false));
+    assert!(!kept.exists());
 }
 
 #[test]

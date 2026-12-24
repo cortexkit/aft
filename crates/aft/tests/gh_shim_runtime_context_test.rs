@@ -537,6 +537,8 @@ fn shim_command(
 #[path = "gh_shim/rename_guard.rs"]
 mod rename_guard;
 
+#[path = "gh_shim/automatic.rs"]
+mod automatic;
 #[path = "gh_shim/manifest_unavailable.rs"]
 mod manifest_unavailable;
 

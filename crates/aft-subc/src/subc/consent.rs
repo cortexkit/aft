@@ -46,6 +46,7 @@ use crate::access_policy::{
 };
 use crate::db::access_asks::{self as asks, AskKey, Permission};
 use aft_base::config::CardCheck;
+use aft_base::windows_path::consent_path_text;
 use std::future::Future;
 use std::pin::Pin;
 use subc_protocol::scope::ScopeSelector;
@@ -1874,12 +1875,25 @@ where
     }
 }
 
-fn consent_path_representable(path: &Path) -> bool {
-    // The consent service's pinned decoder (Cingulate 6bb5f4d) requires paths
-    // to start with '/'. Drive and UNC paths have no agreed representation:
-    // do not send them and do not invent a conversion.
-    path.to_str()
-        .is_some_and(|path| path.starts_with('/') && !path.contains('\0'))
+/// Whether a question for `permission` can name all its paths in the form
+/// Approvals accepts. If it can't, nothing is asked.
+fn consent_paths_representable(permission: &Permission) -> bool {
+    let shell = match permission {
+        Permission::SandboxEscape { shell, .. } => Some(shell.as_path()),
+        Permission::File(_) | Permission::Shell { .. } => None,
+    };
+    std::iter::once(permission.path())
+        .chain(shell)
+        .all(|path| consent_path_text(path).is_some())
+}
+
+/// A path field of a consent request or of the record kept for it. The
+/// callers check `consent_paths_representable` first; a path that got past
+/// them is sent as it is, and Approvals refuses it.
+pub(super) fn path_field(path: &Path) -> String {
+    consent_path_text(path)
+        .unwrap_or_else(|| path.to_string_lossy())
+        .into_owned()
 }
 
 pub async fn with_db<T: Send + 'static>(
@@ -1924,6 +1938,8 @@ pub struct Prepared {
     pub selector: ScopeSelector,
     pub grant: Permission,
     head_request: Option<sandbox_escape::head_route::RequestOrigin>,
+    /// The open card of an earlier try of this call that this ask replaces.
+    replaces: Option<sandbox_escape::ReplacedCard>,
 }
 
 pub enum Prep {
@@ -2122,6 +2138,7 @@ fn prepare_locked(
                 selector,
                 grant: pending,
                 head_request: None,
+                replaces: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2153,12 +2170,11 @@ fn prepare_locked(
         }
         _ => None,
     };
-    let path = grant.path.to_string_lossy();
     let mut request = request_params(
         &call_key,
         tool,
         operation_name(grant.operation),
-        &path,
+        &path_field(&grant.path),
         &scope_reason(&scope_grant),
         &key.args_hash,
         &pattern(&scope_grant),
@@ -2182,6 +2198,7 @@ fn prepare_locked(
         selector,
         grant: Permission::File(grant.clone()),
         head_request: None,
+        replaces: None,
     }))
 }
 
@@ -2220,6 +2237,7 @@ fn prepare_shell(
                 selector,
                 grant,
                 head_request: None,
+                replaces: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -2237,7 +2255,7 @@ fn prepare_shell(
         &call_key,
         tool,
         "exec",
-        &cwd.to_string_lossy(),
+        &path_field(cwd),
         "bash command requires permission",
         &key.args_hash,
         command,
@@ -2262,6 +2280,7 @@ fn prepare_shell(
         selector,
         grant: permission.clone(),
         head_request: None,
+        replaces: None,
     }))
 }
 
@@ -2305,18 +2324,24 @@ pub fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> Strin
             repository.chars().skip(end).collect::<String>()
         );
     }
-    let first = if displayed.starts_with(separator) {
+    // A network folder starts at its share, `\\server\share`; the server alone
+    // names no folder.
+    let share = cfg!(windows) && displayed.starts_with(r"\\") && parts.len() > 1;
+    let first = if share {
+        format!(r"\\{}\{}", parts[0], parts[1])
+    } else if displayed.starts_with(separator) {
         format!("{separator}{}", parts[0])
     } else {
         parts[0].to_owned()
     };
-    let keep_first = parts.len() > 1
+    let head_parts = if share { 2 } else { 1 };
+    let keep_first = parts.len() > head_parts
         && format!("{first}{separator}…{separator}{repository}")
             .chars()
             .count()
             <= budget;
     let mut result = repository.to_owned();
-    for start in (1..parts.len()).rev() {
+    for start in (head_parts..parts.len()).rev() {
         let suffix = parts[start..].join(&separator.to_string());
         let candidate = if keep_first {
             format!("{first}{separator}…{separator}{suffix}")
@@ -2376,7 +2401,7 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
             kind: GrantKind::Subtree,
             operation: grant.operation,
         };
-        if advertised == pattern(&directory) {
+        if advertised == pattern(&directory) || names_tree_with_a_slash(advertised, &directory) {
             return Some(directory);
         }
         if grant.operation != AccessOperation::Read {
@@ -2387,13 +2412,29 @@ pub fn advertised_scope(prep: &Prepared) -> Option<AccessGrant> {
 }
 
 /// The display pattern Cingulate shows for the capability an answer grants:
-/// the path itself, or `<path>/**` for a whole directory tree.
+/// the path itself, or `<path>/**` for a whole directory tree (`<path>\**` on
+/// Windows).
 pub fn pattern(grant: &AccessGrant) -> String {
-    let path = grant.path.to_string_lossy();
+    let path = path_field(&grant.path);
     match grant.kind {
-        GrantKind::File => path.into_owned(),
-        GrantKind::Subtree => format!("{}/**", path.trim_end_matches('/')),
+        GrantKind::File => path,
+        GrantKind::Subtree => tree_pattern(&path),
     }
+}
+
+/// Whether a card saved on Windows before the pattern ended in `\**` offers
+/// the folder `directory`. Such a card ends in `/**`, like on other systems.
+fn names_tree_with_a_slash(pattern: &str, directory: &AccessGrant) -> bool {
+    cfg!(windows)
+        && pattern
+            .strip_suffix("/**")
+            .is_some_and(|folder| tree_pattern(folder) == self::pattern(directory))
+}
+
+/// The display pattern for everything below the folder `path`.
+pub(super) fn tree_pattern(path: &str) -> String {
+    let separator = std::path::MAIN_SEPARATOR;
+    format!("{}{separator}**", path.trim_end_matches(separator))
 }
 
 pub enum ConsentEvent<'a> {
@@ -2784,7 +2825,7 @@ pub async fn hold(
     own_holder: Option<String>,
     flight: &Arc<SettlementFlight>,
 ) -> Hold {
-    if !consent_path_representable(grant.path()) {
+    if !consent_paths_representable(&grant) {
         let mut response = refused_answer(call, &grant, "access_not_placed", None);
         response.data["reason"] = json!("consent_path_unrepresentable");
         return Hold::Answer(response);
@@ -2891,6 +2932,9 @@ pub async fn hold(
     };
     if let Some(waiting) = waiting.as_mut() {
         waiting.remember(call, &prep);
+    }
+    if let Some(replaced) = &prep.replaces {
+        sandbox_escape::withdraw_replaced(call, &prep, replaced).await;
     }
     sandbox_escape::track(call, &prep);
     // A worker's escape may go to its head before the person's card.
@@ -3649,6 +3693,7 @@ pub fn open_prepared(record: asks::AskRecord) -> Option<(Prepared, Option<String
             selector: serde_json::from_value(record.selector).ok()?,
             grant: record.pending?,
             head_request: None,
+            replaces: None,
         },
         record.elicitation_id,
     ))

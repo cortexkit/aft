@@ -538,13 +538,10 @@ fn from_health_with_budget(
                             "Read LSP status and startup logs; the count is failed server/root entries, not crash attempts."));
                     }
                 }
-            } else {
-                findings.push(unknown(
-                    "lsp_start_failures",
-                    &format!("{key}/manager_busy"),
-                    now,
-                ));
             }
+            // Without a count, the root's language servers were in use at this
+            // moment. That says nothing about their starts, and the next check
+            // a few minutes later counts them.
         }
         // If every root was unmeasured but still inside the grace period, no
         // per-root warning or scan deadline reported the gap.
@@ -830,16 +827,23 @@ mod tests {
         let mut metrics = metrics;
         metrics["roots"][0]["diagnostics_evidence"]["build_breaker_error"] =
             json!("breaker_read_failed");
-        metrics["roots"][0]["diagnostics_evidence"]["lsp_start_failures"] = Value::Null;
         metrics["root_details_omitted"] = json!(9);
         let mut findings = snapshot(&metrics);
         collect_cold_waits(Err("limiter_busy_or_poisoned"), 1_000_000, &mut findings);
         collect_floor_refusals(None, 1_000_000, &mut findings);
         collect_executor(&json!({"scheduler_busy": true}), 1_000_000, &mut findings);
-        assert_eq!(findings.len(), 6);
+        assert_eq!(findings.len(), 5);
         assert!(findings
             .iter()
             .all(|f| f.severity == Severity::Error && f.key.contains("unavailable")));
+    }
+
+    #[test]
+    fn diagnostics_findings_language_servers_in_use_are_no_finding() {
+        let mut metrics = healthy_metrics();
+        metrics["roots"][0]["diagnostics_evidence"]["lsp_start_failures"] = Value::Null;
+        let findings = snapshot(&metrics);
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
     }
 
     #[test]

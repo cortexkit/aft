@@ -384,12 +384,13 @@ impl AccessGrant {
         self.covers(operation, path) && (self.kind == GrantKind::Subtree || kind == GrantKind::File)
     }
     /// Whether this capability lets `operation` touch `path`. Write implies
-    /// read, and a subtree matches by whole path component.
+    /// read, and a subtree matches by whole path component, on Windows
+    /// without regard to letter case.
     pub fn covers(&self, operation: AccessOperation, path: &Path) -> bool {
         (self.operation == AccessOperation::Write || operation == AccessOperation::Read)
             && match self.kind {
-                GrantKind::File => path == self.path,
-                GrantKind::Subtree => path.starts_with(&self.path),
+                GrantKind::File => same_permission_path(path, &self.path),
+                GrantKind::Subtree => permission_reaches(path, &self.path),
             }
     }
 }
@@ -678,7 +679,10 @@ impl AccessPolicy {
         let mut floor_rules = Vec::new();
         let roots = roots
             .into_iter()
-            .map(|root| crate::path_identity::normalize_path(&root))
+            .map(|root| {
+                // The paths compared with these are folded the same way.
+                aft_base::path_aliases::fold(crate::path_identity::normalize_path(&root))
+            })
             .collect::<Vec<_>>();
         let shell_write_floor = [
             (".ssh", FloorRule::CredentialPath),
@@ -1745,19 +1749,9 @@ pub(crate) use aft_base::policy_path::contains_resolved as floor_contains_resolv
 #[cfg(target_os = "macos")]
 pub(crate) use aft_base::policy_path::contains_resolved as floor_contains;
 
-pub fn expand_home(path: &Path, home: &Path) -> PathBuf {
-    let mut components = path.components();
-    if components
-        .next()
-        .is_some_and(|part| part.as_os_str() == "~")
-    {
-        components.fold(home.to_path_buf(), |path, part| path.join(part))
-    } else {
-        path.to_path_buf()
-    }
-}
+pub use aft_base::read_deny::expand_home;
 
-use crate::policy_path::policy_path;
+use crate::policy_path::{permission_reaches, policy_path, same_permission_path};
 
 pub struct StoragePaths;
 

@@ -16,6 +16,8 @@ pub mod family;
 pub mod graph;
 pub mod heap;
 pub mod ids;
+pub mod language;
+pub mod names;
 pub mod postings;
 pub mod scan;
 pub mod segment;

@@ -96,7 +96,10 @@ pub(super) fn dispatch(
             }
             return Some(refuse(
                 RefusalCode::Unclassified,
-                "this deployment environment operation is not declared in the signed manifest",
+                &command_list::texts::undeclared_operation(
+                    "this deployment environment operation",
+                    &manifest,
+                ),
             ));
         }
         return Some(refuse(RefusalCode::UnsupportedFlag, API_ARGS));

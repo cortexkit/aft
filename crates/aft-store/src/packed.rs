@@ -24,6 +24,11 @@ const MAX_UNPACKED: u32 = 256 << 20;
 /// Bytes are stored compressed only when that saves at least this share.
 const MIN_SAVING_PERCENT: usize = 10;
 
+/// Measured with zlib-rs on source files of this repository: level 1 leaves
+/// up to a fifth more bytes than the older miniz_oxide did, level 2 leaves
+/// fewer, and both unpack at about the same speed.
+const LEVEL: Compression = Compression::new(2);
+
 const RAW: u8 = 0;
 const ZLIB: u8 = 1;
 
@@ -156,7 +161,7 @@ fn pack(bytes: &[u8]) -> (u8, Vec<u8>) {
     if bytes.is_empty() {
         return (RAW, Vec::new());
     }
-    let mut encoder = ZlibEncoder::new(Vec::with_capacity(bytes.len() / 3), Compression::fast());
+    let mut encoder = ZlibEncoder::new(Vec::with_capacity(bytes.len() / 3), LEVEL);
     encoder
         .write_all(bytes)
         .expect("writing into a Vec cannot fail");

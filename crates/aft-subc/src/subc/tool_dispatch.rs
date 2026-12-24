@@ -1362,6 +1362,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
         if let Some(meta) = live_roots.get_mut(&identity.root) {
             route_census::note_tool_call(meta, route_id, Instant::now());
         }
+        if let Some(ctx) = executor.actor_context(&identity.root) {
+            ctx.note_tool_call();
+        }
     }
 
     if matches!(bare_name.as_str(), "bash" | "powershell") {
@@ -1763,6 +1766,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             // Admission for this deferred tool call: pin the config so the
             // preflight and the deferred worker share one snapshot.
             let _config_pin = ctx.pin_config();
+            let _read_deny = ctx.read_deny_guard();
             let response = log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 let run = || match prepare_tool_call(
                     &bare_name_for_run,

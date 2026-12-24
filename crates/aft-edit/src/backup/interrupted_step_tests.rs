@@ -22,7 +22,7 @@ impl Fixture {
     /// A store as a newly started AFT process sees it.
     fn start(&self) -> BackupStore {
         let mut store = BackupStore::new();
-        store.set_storage_dir(self.storage.path().to_path_buf(), 72);
+        store.set_storage_dir(self.storage.path().to_path_buf());
         store
     }
 
@@ -423,7 +423,6 @@ fn finishing_another_namespace_leaves_the_step_for_its_route() {
     store.set_storage_dir_for_harness(
         fixture.storage.path().join("routed"),
         crate::harness::Harness::Runner,
-        72,
     );
     with_request_harness("opencode", || store.snapshot(SESSION, &path, "edit")).unwrap();
     store.record_post_mutation_states();

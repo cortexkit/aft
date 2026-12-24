@@ -49,9 +49,8 @@ Filesystem calls on oh-my-pi (OMP) use AFT's argument forms; unsupported native-
 | `aft_safety`        | Per-file undo, named checkpoints, restore                                         |
 | `ast_grep_search`   | AST-aware pattern search across the filesystem                                    |
 | `ast_grep_replace`  | AST-aware pattern rewrite                                                         |
-| `lsp_diagnostics`   | On-demand LSP diagnostics (edit/write already inline diagnostics automatically)   |
-| `aft_delete`        | Delete a file with backup (surface: `all`)                                        |
-| `aft_move`          | Move/rename a file (surface: `all`)                                               |
+| `aft_delete`        | Delete a file with backup (off by default: see `disabled_tools`)                  |
+| `aft_move`          | Move/rename a file (off by default: see `disabled_tools`)                         |
 
 ### Slash command
 
@@ -61,7 +60,7 @@ Filesystem calls on oh-my-pi (OMP) use AFT's argument forms; unsupported native-
 
 AFT reads config from two levels, project overrides user:
 
-- **User:** `~/.config/cortexkit/aft.jsonc`
+- **User:** `~/.config/cortexkit/aft.jsonc` (on Windows `%APPDATA%\cortexkit\aft.jsonc`)
 - **Project:** `<project>/.cortexkit/aft.jsonc`
 
 All keys are optional. Example:
@@ -121,7 +120,7 @@ All keys are optional. Example:
 }
 ```
 
-Sensitive semantic backend fields (`backend`, `base_url`, `api_key_env`) are only read from **user-level** config. Project configs that try to set them are ignored with a warning to prevent credential-exfiltration via malicious repos.
+Sensitive semantic backend fields (`backend`, `base_url`, `api_key`) are only read from **user-level** config. Project configs that try to set them are ignored with a warning to prevent credential-exfiltration via malicious repos.
 
 ### Registered tools
 

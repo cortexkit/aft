@@ -1828,7 +1828,7 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBa
     backlog
 }
 
-fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {
+pub(super) fn heavy_retention_due(db: &SharedDb, now_ms: i64) -> bool {
     #[cfg(feature = "test-hooks")]
     wait_at_retention_due_probe_for_test();
     let Ok(conn) = db.try_lock() else {

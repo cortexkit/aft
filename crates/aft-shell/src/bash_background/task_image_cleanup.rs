@@ -220,7 +220,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("../launcher", image.join("shims/gh")).unwrap();
         #[cfg(windows)]
-        fs::write(image.join("shims/gh.cmd"), b"@launcher").unwrap();
+        fs::write(image.join("shims/gh.exe"), b"launcher").unwrap();
         fs::write(&task.paths.stdout, b"result\n").unwrap();
         (task, metadata)
     }

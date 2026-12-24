@@ -19,7 +19,7 @@ fn store_with_files(count: usize) -> (BackupStore, tempfile::TempDir, Vec<PathBu
         })
         .collect();
     let mut store = BackupStore::new();
-    store.set_storage_dir(temp.path().join("storage"), 72);
+    store.set_storage_dir(temp.path().join("storage"));
     (store, temp, paths)
 }
 
@@ -145,7 +145,7 @@ fn status_inventory_count_matches_tracked_files_after_import() {
     create_private_dir_all(&storage).unwrap();
     assert!(crate::reader_floor::prepare(&storage).is_empty());
     let mut store = BackupStore::new();
-    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi, 0);
+    store.set_storage_dir_for_harness(storage, crate::harness::Harness::Pi);
     store.snapshot(SESSION, &paths[0], "native").unwrap();
     let key = crate::agent_data::registry::PortablePath {
         project_id: "fixture-project".into(),

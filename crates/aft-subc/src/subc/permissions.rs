@@ -274,12 +274,18 @@ impl Request {
 
 /// The folder as the person reads it: their home folder shown as `~`.
 pub(super) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
+    // Grants keep plain Windows paths, but a remote folder can carry the
+    // `\\?\` prefix.
+    #[cfg(windows)]
+    let path = &aft_base::windows_path::normalize_windows_path(path);
     for home in homes.iter().filter(|home| !home.as_os_str().is_empty()) {
-        if path == home {
-            return "~".to_owned();
-        }
-        if let Ok(rest) = path.strip_prefix(home) {
-            return Path::new("~").join(rest).display().to_string();
+        if crate::policy_path::permission_reaches(path, home) {
+            let rest = path.components().skip(home.components().count());
+            return std::iter::once(std::ffi::OsStr::new("~"))
+                .chain(rest.map(|part| part.as_os_str()))
+                .collect::<PathBuf>()
+                .display()
+                .to_string();
         }
     }
     path.display().to_string()
@@ -289,10 +295,13 @@ pub(super) fn display_path(path: &Path, homes: &[PathBuf]) -> String {
 /// the canonical path, so on macOS a home under /var or a symlinked home
 /// appears in its resolved form).
 pub fn home_folders() -> Vec<PathBuf> {
-    let Some(home) = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    // On Windows, `HOME` can hold a Git Bash path such as `/c/Users/me`, which
+    // names no folder there.
+    let Some(home) = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
         .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
+        .find(|home| home.is_absolute())
     else {
         return Vec::new();
     };

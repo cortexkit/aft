@@ -31,6 +31,8 @@ pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe
 mod hook_resolver_tests;
 #[cfg(unix)]
 mod host_path;
+#[cfg(any(windows, test))]
+mod windows_gh_entry;
 #[cfg(unix)]
 pub(crate) mod worker_shell;
 #[cfg(unix)]
@@ -887,7 +889,7 @@ pub(crate) fn managed_sandbox_paths(
     worker: bool,
 ) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
-    let use_shim = config.github.shim || worker;
+    let use_shim = crate::gh_shim::automatic::interposed(&config.github) || worker;
     if use_shim {
         paths.push(crate::pinned_executable::shims_dir(storage_root));
     }
@@ -906,7 +908,9 @@ fn maintain_with_probe(
     probe: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let shims_dir = crate::pinned_executable::shims_dir(storage_root);
-    if config.github.shim || crate::sandbox_spawn::worker_jail_active() {
+    if crate::gh_shim::automatic::interposed(&config.github)
+        || crate::sandbox_spawn::worker_jail_active()
+    {
         let binary = shim_binary(config)?;
         match reject_self_referential_pin(&binary, &shims_dir).and_then(|()| probe(&binary)) {
             Ok(()) => ensure_gh_entry(&shims_dir, &binary)?,
@@ -964,6 +968,9 @@ pub fn scrub_inherited_process_markers() {
     std::env::remove_var(GH_SHIM_BINARY_ENV);
     std::env::remove_var(crate::gh_shim::trust_root::ANCHOR_ENV);
     std::env::remove_var(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::AUTOMATIC_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
+    std::env::remove_var(crate::gh_shim::automatic::STATE_DIR_ENV);
     let original: HashMap<String, OsString> = std::env::vars_os()
         .filter_map(|(key, value)| {
             key.into_string()
@@ -1109,6 +1116,9 @@ pub fn inject(
     // daemon connection. Remove them only from the child snapshot so the module
     // process retains the credentials it needs.
     environment.retain(|key, _| !is_subc_credential_env_key(key));
+    if cfg!(windows) {
+        use_one_path_name(environment);
+    }
     remove_dead_pin_paths(environment);
     // This control belongs to the pinned config, never a caller or outer daemon.
     environment.remove(crate::privacy_spawn::CONTROL_ENV);
@@ -1118,7 +1128,9 @@ pub fn inject(
 
     let gh_enabled = config.github.shim;
     let worker = crate::sandbox_spawn::worker_jail_active();
-    let use_shim = gh_enabled || worker;
+    // Without a setting, a main agent's shell gets the shim once a bot is known.
+    let automatic = !worker && crate::gh_shim::automatic::in_the_way(&config.github);
+    let use_shim = gh_enabled || automatic || worker;
     scrub_shim_launch_environment(environment, cfg!(windows));
     if gh_enabled {
         crate::gh_shim::manifest_sync::activate_for_launch();
@@ -1134,7 +1146,7 @@ pub fn inject(
         );
     }
     environment.remove(crate::gh_shim_paths::GH_SHIM_TICKET_ENV);
-    if gh_enabled && !worker {
+    if (gh_enabled || automatic) && !worker {
         if let Some(ticket) = gh_shim_ticket {
             environment.insert(
                 crate::gh_shim_paths::GH_SHIM_TICKET_ENV.to_string(),
@@ -1154,6 +1166,9 @@ pub fn inject(
     // The enable marker must describe this daemon's resolved config, never an
     // outer daemon's. Workers use their own marker and jail canary instead.
     environment.remove(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
+    environment.remove(crate::gh_shim::automatic::AUTOMATIC_ENV);
+    environment.remove(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
+    environment.remove(crate::gh_shim::automatic::STATE_DIR_ENV);
     if !use_shim {
         if let Some(stale_shims) = environment.remove(GH_SHIMS_DIR_ENV) {
             if let Some(inherited) = environment.get("PATH").map(OsString::from) {
@@ -1225,6 +1240,11 @@ pub fn inject(
                 "1".to_string(),
             );
         }
+        if automatic {
+            for (name, value) in crate::gh_shim::automatic::shell_environment() {
+                environment.insert(name.to_string(), value);
+            }
+        }
     }
 
     if co_author_enabled {
@@ -1238,6 +1258,21 @@ pub fn inject(
     }
 
     Ok(())
+}
+
+/// Windows ignores case in variable names, and its own spelling is `Path`. With
+/// both spellings in the map, chance would decide whether a child gets the shim
+/// or the `PATH` without it.
+fn use_one_path_name(environment: &mut HashMap<String, String>) {
+    let others: Vec<_> = environment
+        .keys()
+        .filter(|name| name.eq_ignore_ascii_case("PATH") && *name != "PATH")
+        .cloned()
+        .collect();
+    for name in others {
+        let value = environment.remove(&name).unwrap_or_default();
+        environment.entry("PATH".to_string()).or_insert(value);
+    }
 }
 
 fn remove_dead_pin_paths(environment: &mut HashMap<String, String>) {
@@ -1352,8 +1387,6 @@ fn probe_gh_shim_binary(binary: &Path) -> Result<(), String> {
 }
 
 fn probe_gh_shim_binary_uncached(binary: &Path) -> Result<(), String> {
-    // Invoke the image directly, including on Windows where the managed entry is
-    // a gh.cmd wrapper. This keeps validation independent of the wrapper's shell.
     probe_gh_shim_binary_with_recovery(binary, probe_gh_shim_binary_with_budget)
 }
 
@@ -1399,6 +1432,15 @@ fn probe_gh_shim_binary_with_recovery(
     }
 }
 
+/// Under the name `gh` the program is the shim and takes only `gh` arguments.
+fn shim_version_arguments(binary: &Path) -> &'static [&'static str] {
+    if crate::gh_shim_paths::is_gh_entry(binary.as_os_str()) {
+        &["--shim-version"]
+    } else {
+        &["gh-shim", "--shim-version"]
+    }
+}
+
 fn probe_gh_shim_binary_with_budget(
     binary: &Path,
     budget: Duration,
@@ -1431,7 +1473,7 @@ fn probe_gh_shim_binary_with_budget(
     let mut command = Command::new(binary);
     command
         .env_clear()
-        .args(["gh-shim", "--shim-version"])
+        .args(shim_version_arguments(binary))
         .stdin(Stdio::null())
         .stdout(stdout.try_clone().map_err(|error| error.to_string())?)
         .stderr(Stdio::null());
@@ -1511,18 +1553,8 @@ fn existing_gh_entry_is_valid(shims_dir: &Path) -> bool {
 
 #[cfg(windows)]
 fn existing_gh_entry_is_valid(shims_dir: &Path) -> bool {
-    let entry = shims_dir.join("gh.cmd");
-    let Ok(wrapper) = fs::read_to_string(entry) else {
-        return false;
-    };
-    let Some(binary) = wrapper
-        .strip_prefix(crate::gh_shim_paths::WINDOWS_GH_CMD_PREFIX)
-        .and_then(|line| line.strip_suffix("\" gh-shim %*\r\n"))
-        .map(|path| PathBuf::from(path.replace("%%", "%")))
-    else {
-        return false;
-    };
-    probe_gh_shim_binary(&binary).is_ok()
+    windows_gh_entry::verified_program(shims_dir)
+        .is_some_and(|program| probe_gh_shim_binary(&program).is_ok())
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2196,21 +2228,7 @@ fn ensure_gh_entry(shims_dir: &Path, binary: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn ensure_gh_entry(shims_dir: &Path, binary: &Path) -> Result<(), String> {
-    ensure_windows_gh_entries(shims_dir, binary)
-}
-
-#[cfg(any(windows, test))]
-fn ensure_windows_gh_entries(shims_dir: &Path, binary: &Path) -> Result<(), String> {
-    crate::private_storage::create_dir_all(shims_dir).map_err(|error| {
-        format!(
-            "failed to create gh shim directory {}: {error}",
-            shims_dir.display()
-        )
-    })?;
-    write_if_changed(&shims_dir.join("gh.cmd"), &windows_gh_cmd(binary))?;
-    // Git Bash finds the extensionless entry before gh.cmd. Replace its
-    // refusal too, so a repaired candidate restores both shell families.
-    write_hook_if_changed(&shims_dir.join("gh"), &windows_gh_posix(binary))
+    windows_gh_entry::install(shims_dir, binary)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -2218,22 +2236,11 @@ fn ensure_gh_entry(_shims_dir: &Path, _binary: &Path) -> Result<(), String> {
     Err("gh child PATH injection is unsupported on this platform".to_string())
 }
 
-const GH_SHIM_VERIFICATION_REFUSAL: &str = "gh: AFT could not verify its GitHub shim for this shell, so this command was not run. Run it again; if it keeps failing, AFT's log names the reason.";
-
+#[cfg(not(windows))]
 fn refusing_gh_script() -> Vec<u8> {
+    use crate::gh_shim_paths::GH_SHIM_VERIFICATION_REFUSAL;
     format!("#!/bin/sh\nprintf '%s\\n' \"{GH_SHIM_VERIFICATION_REFUSAL}\" >&2\nexit 86\n")
         .into_bytes()
-}
-
-#[cfg(any(windows, test))]
-fn refusing_gh_cmd() -> Vec<u8> {
-    format!("@echo off\r\n>&2 echo {GH_SHIM_VERIFICATION_REFUSAL}\r\nexit /b 86\r\n").into_bytes()
-}
-
-#[cfg(any(windows, test))]
-fn ensure_refusing_windows_gh_entries(shims_dir: &Path) -> Result<(), String> {
-    install_managed_file(&shims_dir.join("gh"), &refusing_gh_script(), true)?;
-    install_managed_file(&shims_dir.join("gh.cmd"), &refusing_gh_cmd(), false)
 }
 
 fn ensure_refusing_gh_entry(shims_dir: &Path) -> Result<(), String> {
@@ -2242,7 +2249,11 @@ fn ensure_refusing_gh_entry(shims_dir: &Path) -> Result<(), String> {
     #[cfg(not(windows))]
     return install_managed_file(&shims_dir.join("gh"), &refusing_gh_script(), true);
     #[cfg(windows)]
-    ensure_refusing_windows_gh_entries(shims_dir)
+    {
+        let own = crate::pinned_executable::path()
+            .map_err(|error| format!("failed to resolve the running AFT binary: {error}"))?;
+        windows_gh_entry::refuse(shims_dir, &own)
+    }
 }
 
 /// Repair one dispatcher in an existing hook set. An intact hook is left
@@ -2263,16 +2274,6 @@ fn write_hook_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     install_managed_file(path, bytes, true)
-}
-
-// The Windows command wrapper needs no executable bit; executable scripts use
-// `write_hook_if_changed` or `install_managed_file` with executable=true.
-#[cfg(any(windows, test))]
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if fs::read(path).is_ok_and(|existing| existing == bytes) {
-        return Ok(());
-    }
-    install_managed_file(path, bytes, false)
 }
 
 /// Replace one managed file through a temporary sibling and a rename, so a
@@ -2363,18 +2364,8 @@ fn set_executable(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("failed to make hook executable {}: {error}", path.display()))
 }
 
-pub use crate::gh_shim_paths::{windows_gh_cmd, SHIMS_DIR_NAME};
+pub use crate::gh_shim_paths::SHIMS_DIR_NAME;
 pub(crate) use crate::gh_shim_paths::{GH_SHIMS_DIR_ENV, GH_SHIM_BINARY_ENV};
-
-#[cfg(any(windows, test))]
-fn windows_gh_posix(binary: &Path) -> Vec<u8> {
-    let rendered = binary
-        .to_string_lossy()
-        .replace('\\', "/")
-        .replace('\'', "'\\''");
-    let enabled = crate::gh_shim_paths::GH_SHIM_ENABLED_ENV;
-    format!("#!/bin/sh\nexport {enabled}=1\nexec '{rendered}' gh-shim \"$@\"\n").into_bytes()
-}
 
 #[cfg(test)]
 mod tests {
@@ -2399,6 +2390,33 @@ mod tests {
 
     use super::*;
     use crate::config::{Config, GitConfig};
+
+    #[test]
+    fn windows_path_has_one_name_before_the_shim_is_added() {
+        let environment = |names: &[(&str, &str)]| -> HashMap<String, String> {
+            names
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        for (names, path) in [
+            (
+                &[("Path", "inherited"), ("PATHEXT", ".EXE")][..],
+                "inherited",
+            ),
+            (
+                &[("Path", "inherited"), ("PATH", "own"), ("PATHEXT", ".EXE")],
+                "own",
+            ),
+        ] {
+            let mut environment_map = environment(names);
+            use_one_path_name(&mut environment_map);
+            assert_eq!(
+                environment_map,
+                environment(&[("PATH", path), ("PATHEXT", ".EXE")])
+            );
+        }
+    }
 
     #[test]
     fn child_path_drops_dead_daemon_pins_without_reordering_other_entries() {
@@ -2454,6 +2472,63 @@ mod tests {
         config.github.shim = false;
         inject(&config, storage.path(), &mut environment, None).unwrap();
         assert!(!environment.contains_key(marker));
+    }
+
+    /// Without a setting, a shell gets the shim only while a bot is known, and
+    /// otherwise the very environment it had before.
+    #[cfg(unix)]
+    #[test]
+    fn an_unset_shim_follows_the_connected_bots() {
+        use crate::gh_shim::{automatic, live_owners::decide_for_test};
+        let _lock = crate::test_env::process_env_lock();
+        let storage = tempfile::tempdir().unwrap();
+        let state = storage.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        struct StateDir(Option<OsString>);
+        impl Drop for StateDir {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => std::env::set_var(GH_SHIM_STATE_DIR_ENV, value),
+                    None => std::env::remove_var(GH_SHIM_STATE_DIR_ENV),
+                }
+            }
+        }
+        let _state = StateDir(std::env::var_os(GH_SHIM_STATE_DIR_ENV));
+        std::env::set_var(GH_SHIM_STATE_DIR_ENV, &state);
+        let binary = storage.path().join("aft");
+        write_self_reporting_shim(&binary);
+        let mut config = Config::default();
+        config.gh_shim.binary_path = Some(binary);
+        config.git.co_author = "off".to_owned();
+        let shell = |config: &Config| {
+            let mut environment = HashMap::from([("PATH".to_owned(), "/usr/bin".to_owned())]);
+            inject(config, storage.path(), &mut environment, Some("ticket")).unwrap();
+            environment
+        };
+        let off = shell(&config);
+        assert_eq!(off["PATH"], "/usr/bin");
+
+        config.github.shim_automatic = true;
+        let bots = |rows: serde_json::Value| serde_json::json!({"format_version":1,"generation":1,"repositories":rows});
+        assert_eq!(shell(&config), off, "nothing is known");
+        decide_for_test(&state, Some(&bots(serde_json::json!({}))));
+        assert_eq!(shell(&config), off, "no bot is connected");
+        assert!(!storage.path().join("shims").exists());
+
+        decide_for_test(&state, Some(&bots(serde_json::json!({"o/r":"agent"}))));
+        let on = shell(&config);
+        let shims = storage.path().join("shims");
+        assert_eq!(on["PATH"], format!("{}:/usr/bin", shims.display()));
+        assert_eq!(on[automatic::AUTOMATIC_ENV], "1");
+        assert_eq!(on[crate::gh_shim_paths::GH_SHIM_TICKET_ENV], "ticket");
+        assert!(!on.contains_key(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV));
+
+        config.github.shim_automatic = false;
+        assert_eq!(shell(&config), off, "an explicit off");
+        config.github.shim = true;
+        let explicit = shell(&config);
+        assert_eq!(explicit[crate::gh_shim_paths::GH_SHIM_ENABLED_ENV], "1");
+        assert!(!explicit.contains_key(automatic::AUTOMATIC_ENV));
     }
 
     #[cfg(unix)]
@@ -3039,46 +3114,6 @@ mod tests {
         config.gh_shim.binary_path = Some(verified.clone());
         maintain(&config, temp.path()).unwrap();
         assert_eq!(fs::read_link(&entry).unwrap(), verified);
-    }
-
-    #[test]
-    fn windows_wrapper_uses_the_explicit_gh_shim_dispatch_form() {
-        assert_eq!(
-            String::from_utf8(windows_gh_cmd(Path::new(r"C:\AFT Dev\aft.exe"))).unwrap(),
-            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT Dev\\aft.exe\" gh-shim %*\r\n"
-        );
-    }
-
-    #[test]
-    fn windows_refusing_entries_cover_cmd_and_git_bash() {
-        assert_eq!(
-            String::from_utf8(refusing_gh_cmd()).unwrap(),
-            format!("@echo off\r\n>&2 echo {GH_SHIM_VERIFICATION_REFUSAL}\r\nexit /b 86\r\n")
-        );
-        assert_eq!(
-            String::from_utf8(refusing_gh_script()).unwrap(),
-            format!("#!/bin/sh\nprintf '%s\\n' \"{GH_SHIM_VERIFICATION_REFUSAL}\" >&2\nexit 86\n")
-        );
-        let temp = tempfile::tempdir().unwrap();
-        ensure_refusing_windows_gh_entries(temp.path()).unwrap();
-        assert_eq!(
-            fs::read(temp.path().join("gh")).unwrap(),
-            refusing_gh_script()
-        );
-        assert_eq!(
-            fs::read(temp.path().join("gh.cmd")).unwrap(),
-            refusing_gh_cmd()
-        );
-        let binary = Path::new(r"C:\AFT's 100% Dev\aft.exe");
-        ensure_windows_gh_entries(temp.path(), binary).unwrap();
-        assert_eq!(
-            fs::read_to_string(temp.path().join("gh.cmd")).unwrap(),
-            "@echo off\r\nsetlocal\r\nset \"AFT_GH_SHIM_ENABLED=1\"\r\n\"C:\\AFT's 100%% Dev\\aft.exe\" gh-shim %*\r\n"
-        );
-        assert_eq!(
-            fs::read_to_string(temp.path().join("gh")).unwrap(),
-            "#!/bin/sh\nexport AFT_GH_SHIM_ENABLED=1\nexec 'C:/AFT'\\''s 100% Dev/aft.exe' gh-shim \"$@\"\n"
-        );
     }
 
     #[cfg(unix)]
