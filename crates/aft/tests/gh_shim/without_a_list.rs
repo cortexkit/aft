@@ -223,7 +223,7 @@ fn gh_shim_final_policy_check_runs_after_the_native_ticket_lookup() {
         "the fake daemon did not receive the lookup: {output:?}"
     );
     assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert_eq!(output.stderr, b"gh-shim: gh_shim_manifest_unavailable: GitHub routing policy changed before the command could run. Start the command again.\n");
+    assert_eq!(output.stderr, b"gh-shim: gh_shim_manifest_unavailable: The list of GitHub bots changed before the command could run. Nothing was sent. Start the command again.\n");
     assert!(!fixture.record.exists());
 }
 

@@ -129,7 +129,7 @@ fn approved_background_policy_text_is_preserved() {
     assert_approved_background_refusal(
         crate::gh_shim_speech::Refusal::new(crate::gh_shim_speech::Code::PolicyDenied, "manifest_rollback"),
         "task_gh_policy_denied",
-        "this GitHub write is not allowed by the routing policy the command started under, or by the current one (manifest_rollback); use a permitted operation, or ask the operator to update the policy and start the command again.",
+        "this GitHub write is not allowed for bots, or wasn't when the shell started (manifest_rollback). Nothing was sent. Start the command again in a new shell.",
     );
 }
 

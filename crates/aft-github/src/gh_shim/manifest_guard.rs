@@ -8,7 +8,7 @@ use super::{
 };
 
 pub(super) const POLICY_CHANGED: &str =
-    "GitHub routing policy changed before the command could run. Start the command again.";
+    "The list of GitHub bots changed before the command could run. Nothing was sent. Start the command again.";
 
 /// How a refusal names a command that no list declares.
 pub(super) fn undeclared_subject(args: &[OsString]) -> String {

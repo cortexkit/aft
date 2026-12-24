@@ -391,7 +391,7 @@ impl RunWithFixture {
 }
 
 fn exact_policy_refusal(reason: &str) -> String {
-    let mut text = format!("gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed by the routing policy the command started under, or by the current one ({reason}); use a permitted operation, or ask the operator to update the policy and start the command again.");
+    let mut text = format!("gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started ({reason}). Nothing was sent. Start the command again in a new shell.");
     if reason == "not_governed" {
         text.push_str(" This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.");
     }
@@ -760,7 +760,7 @@ fn operator_write_after_the_owners_are_gone() -> (bool, Vec<String>) {
 fn audited_operator_write_rechecks_the_owners_before_native_delegation() {
     let (audited, lines) = operator_write_after_the_owners_are_gone();
     assert!(audited);
-    assert_eq!(lines, ["gh-shim: gh_shim_manifest_unavailable: GitHub routing policy changed before the command could run. Start the command again."]);
+    assert_eq!(lines, ["gh-shim: gh_shim_manifest_unavailable: The list of GitHub bots changed before the command could run. Nothing was sent. Start the command again."]);
 }
 
 #[test]
