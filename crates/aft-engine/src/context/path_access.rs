@@ -662,8 +662,13 @@ pub(super) fn decide(
     preserve_final: bool,
     owned_artifact: bool,
 ) -> AccessDecision {
-    // A link can lead to a place that the spelling didn't show.
-    if unknown_windows_place(ctx, identity) {
+    // A link can lead to a place that the spelling didn't show. So can the
+    // drive letter a project was opened under, which must not close it.
+    let in_project = policy
+        .roots
+        .iter()
+        .any(|root| crate::policy_path::permission_reaches(identity, root));
+    if !in_project && unknown_windows_place(ctx, identity) {
         return AccessDecision::Deny(AccessDenial::Floor);
     }
     if operation == AccessOperation::Read && !preserve_final {
@@ -974,6 +979,109 @@ fn outside_project_keeps_restriction_readers_and_standalone_exemptions() {
             .unwrap()
             .standalone_temp_roots
             .is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_place_tests {
+    use super::*;
+
+    fn context(root: &Path) -> super::super::AppContext {
+        super::super::AppContext::new(
+            Box::new(crate::language::StubProvider),
+            crate::config::Config {
+                project_root: Some(root.to_path_buf()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn only_own_shares_and_devices_outside_the_project_are_refused_by_name() {
+        let ctx = context(Path::new(r"C:\Work"));
+        for path in [
+            r"\\localhost\C$\Users\zoe\a.txt",
+            r"\\?\UNC\LOCALHOST\C$\Users\zoe\a.txt",
+            "//127.0.0.1/C$/Users/zoe/a.txt",
+            r"\\.\UNC\server\share\a.txt",
+            r"\\.\C:\Users\zoe\a.txt",
+            r"\\?\GLOBALROOT\Device\Mup\server\share\a.txt",
+        ] {
+            let refused = refuse_by_name(&ctx, "read", Path::new(path)).unwrap_err();
+            assert_eq!(refused.data["code"], "path_access_denied", "{path}");
+        }
+        for path in [
+            r"\\wsl.localhost\Ubuntu\home\zoe\a.txt",
+            r"\\WSL$\Ubuntu\home\zoe\a.txt",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\zoe\a.txt",
+            r"\\server\share\a.txt",
+            r"\\?\C:\Users\zoe\a.txt",
+            r"C:\Users\zoe\a.txt",
+            "src/a.txt",
+        ] {
+            assert!(
+                refuse_by_name(&ctx, "read", Path::new(path)).is_ok(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_on_a_share_stays_open_by_name() {
+        for root in [
+            r"\\localhost\share\project",
+            r"\\wsl.localhost\Ubuntu\home\zoe\project",
+            r"\\server\share\project",
+        ] {
+            let ctx = context(Path::new(root));
+            for path in [
+                PathBuf::from("src/a.txt"),
+                Path::new(root).join("src").join("a.txt"),
+                PathBuf::from(root.to_ascii_uppercase().replace('\\', "/")).join("a.txt"),
+                PathBuf::from(format!(r"\\?\UNC\{}\a.txt", &root[2..])),
+            ] {
+                assert!(
+                    refuse_by_name(&ctx, "read", &path).is_ok(),
+                    "{root}: {}",
+                    path.display()
+                );
+            }
+        }
+        let ctx = context(Path::new(r"\\localhost\share\project"));
+        for path in [r"\\localhost\share\project2\a.txt", r"\\localhost\C$\a.txt"] {
+            assert!(
+                refuse_by_name(&ctx, "read", Path::new(path)).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    /// The same through the file tools' own way in, with real files, where
+    /// this computer opens its drives as shares.
+    #[test]
+    fn files_of_a_project_on_an_own_share_can_be_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = crate::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
+        let text = plain.to_str().unwrap();
+        let share = PathBuf::from(format!(r"\\localhost\{}${}", &text[..1], &text[2..]));
+        if !share.is_dir() {
+            eprintln!("skipped: {} can't be opened here", share.display());
+            return;
+        }
+        let root = share.join("project");
+        std::fs::create_dir(&root).unwrap();
+        for file in [root.join("a.txt"), share.join("beside.txt")] {
+            std::fs::write(file, "fixture").unwrap();
+        }
+        let ctx = context(&root);
+        for path in [root.join("a.txt"), PathBuf::from("a.txt")] {
+            let read = ctx.validate_read_path("read", "session", &path);
+            assert!(read.is_ok(), "{}: {read:?}", path.display());
+            let write = ctx.validate_path("write", &path);
+            assert!(write.is_ok(), "{}: {write:?}", path.display());
+        }
+        let beside = share.join("beside.txt");
+        assert!(ctx.validate_read_path("read", "session", &beside).is_err());
     }
 }
 
