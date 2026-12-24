@@ -339,6 +339,7 @@ export {
   type MigrationNoticeOptions,
   migrationNoticeStorePath,
 } from "./migration-notices.js";
+export { type NetworkShare, networkShareInText, reachesNetworkShare } from "./network-share.js";
 // --- npm resolution (PATH-stripped GUI launch fallback) ---
 export type { NpmInvocation, ResolvedNpm } from "./npm-resolver.js";
 export {

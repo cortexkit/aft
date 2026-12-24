@@ -3,6 +3,7 @@ import {
   coerceTargetParam,
   formatZoomText,
   REVISION_REF_TOOL_NOTE,
+  reachesNetworkShare,
   revisionReadsOffered,
   revisionRefArg,
 } from "@cortexkit/aft-bridge";
@@ -16,6 +17,7 @@ import {
   coerceOptionalInt,
   isEmptyParam,
   optionalInt,
+  projectRootFor,
   resolvePathArg,
   type ToolRuntime,
 } from "./_shared.js";
@@ -199,7 +201,7 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
           const allowedTargets: string[] = [];
           for (const entry of target) {
             const resolvedTarget = await resolvePathArg(ctx, context, entry);
-            const kind = await permissionKindForPath(resolvedTarget);
+            const kind = await permissionKindForPath(context, resolvedTarget);
             directoryOutline ||= kind === "directory";
             const denial = await assertPathReadPermissions(
               ctx,
@@ -229,7 +231,7 @@ export function readingTools(ctx: PluginContext): Record<string, ToolDefinition>
               target.startsWith("pr://"));
           if (!hasUrl) {
             const resolvedTarget = await resolvePathArg(ctx, context, target);
-            const kind = await permissionKindForPath(resolvedTarget);
+            const kind = await permissionKindForPath(context, resolvedTarget);
             directoryOutline ||= ref === undefined && kind === "directory";
             const permissionDenied = await assertPathReadPermissions(
               ctx,
@@ -547,7 +549,13 @@ async function checkReadPaths(
   return new Map(files.map((file, index) => [file, results[index]]));
 }
 
-async function permissionKindForPath(resolvedPath: string): Promise<"file" | "directory"> {
+async function permissionKindForPath(
+  context: ToolContext,
+  resolvedPath: string,
+): Promise<"file" | "directory"> {
+  // The engine asks for a network folder before anything looks at it. Until
+  // then it counts as a missing path does below.
+  if (reachesNetworkShare(resolvedPath, projectRootFor(context))) return "file";
   try {
     const { stat } = await import("node:fs/promises");
     const st = await stat(resolvedPath);
@@ -584,7 +592,7 @@ async function assertPathReadPermissions(
     // A revision file need not be a file in the working tree anymore.
     if (
       kind === "revision" ||
-      (kind === "file" && (await permissionKindForPath(resolvedPath)) === "file")
+      (kind === "file" && (await permissionKindForPath(context, resolvedPath)) === "file")
     ) {
       if (!checkedReads.has(resolvedPath))
         checkedReads.set(resolvedPath, await assertReadPermission(context, resolvedPath));
