@@ -8474,57 +8474,44 @@ async fn runon_monitor_polls_without_a_change_write_nothing_and_list_no_catalog(
 
 /// A running job that streams output steadily saves its output cursor at
 /// most once per checkpoint interval and never lists the catalog.
+///
+/// The test asks for each output record only after the one before it was
+/// written. A runner that sends at its own pace can fill the subscription's
+/// buffer while a slow disk holds up a save. AFT then loses that stream and
+/// follows the job again, and those saves would be counted here
+/// (see the `output_pace` tests).
 #[tokio::test]
 async fn runon_monitor_steady_output_writes_only_checkpoints_and_lists_no_catalog() {
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
-        Script::Continuous,
-        &[
-            "exec-remote/v1",
-            exec::types::SUBMISSION_KEY_CAPABILITY,
-            exec::types::PROGRESS_CAPABILITY,
-        ],
-        1,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let registry = registry();
-    let task_id = start_with_launch(
-        &registry,
-        dir.path(),
-        crate::bash_background::RemoteLaunch {
-            explicit_runon: true,
-            ..launch(daemon.connection.clone())
-        },
-        crate::bash_background::HardKill::After(Duration::from_secs(30)),
-    );
+    let (daemon, _dir, registry, task_id) = output_pace::gated_output_job().await;
     let task = registry.task(&task_id).unwrap();
-    wait_for("the job must start streaming output", || {
-        registry
-            .remote_progress(&task_id, "session")
-            .filter(|progress| progress.phase == RemotePhase::Running)
-    })
-    .await;
     let started = monitor_counts(&daemon, &task_id);
-    let bytes = fs::metadata(&task.paths.stdout).unwrap().len();
-    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    let streaming_since = std::time::Instant::now();
+    let mut records = 1;
+    while records < 150 || streaming_since.elapsed() < Duration::from_secs(3) {
+        daemon.output_gate.notify_one();
+        records += 1;
+        wait_for("the output record must be written", || {
+            (fs::metadata(&task.paths.stdout).unwrap().len() == records).then_some(())
+        })
+        .await;
+    }
     let streamed = monitor_counts(&daemon, &task_id);
-    let streamed_bytes = fs::metadata(&task.paths.stdout).unwrap().len() - bytes;
+    let intervals = streaming_since
+        .elapsed()
+        .as_secs()
+        .div_ceil(PROGRESS_CHECKPOINT_INTERVAL.as_secs()) as usize;
     assert!(registry.record_remote_cancel(&task).unwrap());
     assert_eq!(
         terminal(&registry, &task_id).await.info.status,
         BgTaskStatus::Killed
     );
     eprintln!(
-        "steady output counts (record writes, catalog lists): started {started:?}, after 3 s {streamed:?}, {streamed_bytes} output bytes"
-    );
-    assert!(
-        streamed_bytes > 100,
-        "the runner kept streaming: {streamed_bytes}"
+        "steady output counts (record writes, catalog lists): started {started:?}, after {records} records {streamed:?}, {intervals} checkpoint intervals"
     );
     assert_eq!(streamed.1, started.1, "streaming output lists no catalog");
     assert!(
-        streamed.0 - started.0 <= 1,
-        "at most one output checkpoint in 3 s: {started:?} -> {streamed:?}"
+        streamed.0 - started.0 <= intervals,
+        "at most one output checkpoint in each of {intervals} intervals: {started:?} -> {streamed:?}"
     );
 }
 
@@ -8592,3 +8579,6 @@ mod scope_tests;
 
 #[path = "remote_tests/copy_warning.rs"]
 mod copy_warning;
+
+#[path = "remote_tests/output_pace.rs"]
+mod output_pace;

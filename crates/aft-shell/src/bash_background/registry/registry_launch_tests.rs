@@ -696,6 +696,98 @@ fn assert_written_failure(
     assert!(!registry.has_completions_for_session(Some(session)));
 }
 
+/// The call that answers with a launch failure also hands its task to the
+/// background, on another thread, so either can come first. In both orders a
+/// written reply is the only word of the failure, and a lost reply leads to one
+/// notice.
+#[test]
+fn launch_failure_is_delivered_once_whichever_of_reply_and_promotion_comes_first() {
+    use super::launch_reply::{LaunchKind, LaunchReply};
+
+    const ERROR: &str = "the command was not started";
+    for (background, written, promoted_first) in [
+        (true, true, true),
+        (true, true, false),
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let case = format!("{background} {written} {promoted_first}");
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, db, frames) = registry_with_db_and_frames(storage.path());
+        // Released notices are published below, not by the watchdog's thread.
+        registry
+            .inner
+            .watchdog_started
+            .store(true, Ordering::SeqCst);
+        let task = lifecycle_running_fixture(&registry, &storage);
+        let slot = LaunchReply::default();
+        slot.hold(&registry, Arc::clone(&task), LaunchKind::LocalFailure);
+        {
+            let mut db = DeferredDbWrites::new(&registry, &task);
+            let mut state = task.lock_state().unwrap();
+            state.metadata.notify_on_completion = background;
+            state
+                .metadata
+                .mark_terminal(BgTaskStatus::Failed, None, Some(ERROR.into()));
+            registry
+                .persist_task_locked(&task, &state.metadata, &mut db)
+                .unwrap();
+        }
+        registry.post_terminal_transition(&task, true).unwrap();
+        let mut reply = crate::protocol::Response::error("launch", "execution_failed", ERROR);
+        slot.select(Some(&mut reply));
+        let receipt = reply.notices.launch_failure.take().unwrap();
+
+        let answer = || {
+            if written {
+                receipt.commit_written_text(ERROR);
+            }
+            drop(receipt);
+            drop(reply);
+            registry.flush_released_watch_notices();
+        };
+        if promoted_first {
+            registry.promote(&task.task_id, "session").unwrap();
+            answer();
+        } else {
+            answer();
+            registry.promote(&task.task_id, "session").unwrap();
+        }
+
+        let notices = usize::from(!written);
+        assert_eq!(registry.drain_completions().len(), notices, "{case}");
+        assert_eq!(
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| matches!(frame, PushFrame::BashCompleted(_)))
+                .count(),
+            notices,
+            "{case}"
+        );
+        // A restarted AFT decides from these two whether to send the notice.
+        assert_eq!(
+            read_task(&task.paths.json).unwrap().completion_delivered,
+            written,
+            "{case}"
+        );
+        let row = crate::db::bash_tasks::get_bash_task(
+            &db.lock().unwrap(),
+            "opencode",
+            "session",
+            &task.task_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.completion_delivered, written, "{case}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn rehydrating_sandboxed_task_never_respawns_persisted_command() {
