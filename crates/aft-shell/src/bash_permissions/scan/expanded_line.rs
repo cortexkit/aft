@@ -969,9 +969,10 @@ impl Place {
     }
 }
 
+/// `time` is no program to the shell: `time cd sub` changes its folder.
 fn changes_folder(line: &Line<'_, '_>, command: Node<'_>) -> bool {
     line.head(command)
-        .is_none_or(|head| matches!(head.as_str(), "cd" | "pushd" | "popd"))
+        .is_none_or(|head| matches!(head.as_str(), "cd" | "pushd" | "popd" | "time"))
 }
 
 /// Whether opening `redirect` can't fail.

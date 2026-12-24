@@ -269,3 +269,9 @@ fn find_also_comes_to_what_its_own_command_adds() {
         ),
     ]);
 }
+
+#[test]
+fn time_may_change_the_folder() {
+    let project = Project::new(&["a", "sub/a"]);
+    project.stay(&["time cd sub; cat \"$PWD\"/a", "time cd sub; cat a*"]);
+}
