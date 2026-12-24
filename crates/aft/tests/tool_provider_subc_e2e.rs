@@ -1489,7 +1489,9 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
         )
         .await
         .unwrap();
-    // No head AFT route is opened for head/other, even though the scope is live.
+    // No AFT route is opened for head/other, though its scope is live. A read
+    // that carries that scope itself still works, and one for a flow below it
+    // doesn't.
     std::fs::write(home.join("basal-flow-read.start"), b"ready").unwrap();
 
     let result = home.join("basal-flow-read.result");
@@ -1502,6 +1504,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     for (name, bytes) in [
         ("head-script", script.as_slice()),
         ("head-manifest", manifest.as_slice()),
+        ("other-head", script.as_slice()),
         ("flow-read", script.as_slice()),
     ] {
         assert_eq!(results[name]["stage"], "file.read_exact", "{results}");
@@ -1515,7 +1518,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
             })
         );
     }
-    let refused = &results["other-head"];
+    let refused = &results["orphan"];
     assert_eq!(refused["stage"], "file.read_exact", "{results}");
     assert_eq!(refused["success"], false, "{results}");
     assert_eq!(
