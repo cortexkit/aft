@@ -276,11 +276,11 @@ pub struct StatusBarCountValues {
     pub todos: Option<usize>,
     pub diagnostics: Option<&'static str>,
     /// Why `diagnostics` is `"pending"`: `applicability_walk_running` while
-    /// the background walk that decides which language servers apply to the
-    /// project has not finished, `applicability_unknown` when no such walk has
-    /// recorded a result (it failed or never ran), and
-    /// `producer_reports_pending` when an applicable server has not provided a
-    /// current report needed for the counts. `None` otherwise.
+    /// the project walk checks which language servers apply, `applicability_unknown`
+    /// when the walk failed or never ran, `producer_reports_pending` when an
+    /// applicable server has not provided a current report, or `lsp_manager_busy`
+    /// when a passive read skipped diagnostics because the manager was busy.
+    /// `None` otherwise.
     pub diagnostics_reason: Option<&'static str>,
     pub diagnostics_gaps: Vec<serde_json::Value>,
 }

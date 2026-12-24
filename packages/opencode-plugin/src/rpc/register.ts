@@ -18,6 +18,7 @@ import type { PluginContext } from "../types";
 import {
   type AftBackgroundTask,
   type AftBackgroundTaskSession,
+  type AftGetStatusInput,
   type AftHostToolOverlapNotice,
   type AftIndexProgress,
   AftRpc,
@@ -43,7 +44,7 @@ export type AftRpcContext = {
     register(
       definition: typeof AftRpc,
       handlers: {
-        getStatus(input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown>;
+        getStatus(input: AftGetStatusInput): Effect.Effect<Record<string, unknown>, unknown>;
         getBackgroundTasks(
           input: AftBackgroundTaskSession,
         ): Effect.Effect<AftBackgroundTask[], unknown>;
@@ -89,6 +90,15 @@ function nonEmptyString(value: unknown): string | undefined {
 
 function sessionFromSnapshot(snapshot: Record<string, unknown>): string | undefined {
   return nonEmptyString(asRecord(snapshot.session)?.id);
+}
+
+function passiveStatusNeedsRefresh(snapshot: Record<string, unknown>): boolean {
+  if (asRecord(snapshot.compression)?.stale === true) return true;
+  const bar = asRecord(snapshot.status_bar_values);
+  const disabled = bar?.disabled_categories;
+  if (Array.isArray(disabled) && disabled.includes("diagnostics")) return false;
+  // The manager can become available between sampling diagnostics and counting servers.
+  return bar?.diagnostics_reason === "lsp_manager_busy" || snapshot.lsp_servers === null;
 }
 
 export function indexProgressFromStatus(snapshot: Record<string, unknown>): AftIndexProgress[] {
@@ -230,7 +240,7 @@ export function registerAftRpc(
     };
     const initialBridge = pool.getActiveBridgeForRoot(root);
     let rootState: "not_started" | "starting" | "ready" = resolveRootState(initialBridge);
-    // Track whether any ready-state status read failed while the connection
+    // Track whether any ready-state status read failed or was incomplete while the connection
     // stayed up. A subsequent successful `getStatus` from another reader
     // (e.g. sidebar or another session) must NOT clear this flag: the failed
     // reader itself still has no fresh counts until a Location-wide
@@ -348,12 +358,15 @@ export function registerAftRpc(
       return wrapped;
     };
 
-    const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> => {
+    const getStatus = (
+      input: AftGetStatusInput,
+    ): Effect.Effect<Record<string, unknown>, unknown> => {
+      const passive = input.passive === true;
+      const sessionID = input.sessionID || "rpc";
       const readStatus = (
         allowRetryOnReplacement: boolean,
       ): Effect.Effect<Record<string, unknown>, unknown> =>
         Effect.suspend(() => {
-          const sessionID = input.sessionID || "rpc";
           const bridge = pool.getActiveBridgeForRoot(root);
           const state = resolveRootState(bridge);
           if (!bridge || state === "not_started") {
@@ -365,18 +378,20 @@ export function registerAftRpc(
             return Effect.succeed(placeholderStatus("starting"));
           }
 
-          const cached = bridge.getCachedStatus();
-          const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
-          if (cached && cachedSessionID === sessionID) {
+          // An invalidation can arrive without a push replacing the full
+          // cache (notably on Subc). Passive readers share state in the TUI,
+          // never through the cache used by the explicit status dialog.
+          const cached = passive ? null : bridge.getCachedStatus();
+          if (cached && sessionFromSnapshot(cached) === sessionID) {
             return Effect.succeed({ success: true, ...cached });
           }
           const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
+          const params = passive ? { session_id: sessionID, passive } : { session_id: sessionID };
           return Effect.tryPromise({
-            try: (signal) =>
-              bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
+            try: (signal) => bridge.send("status", params, { abortSignal: signal }),
             catch: (error) => {
-              // If a status request failed (without being aborted by a newer
-              // refresh) while this exact transport generation is still active
+              // If a status request failed (without being cancelled by the
+              // reader) while this exact transport generation is still active
               // and ready, mark a pending refresh for the next successful tool
               // call. Do NOT clear this on another reader's successful status
               // read (e.g. sidebar or another session), because the failed
@@ -403,6 +418,9 @@ export function registerAftRpc(
             },
           }).pipe(
             Effect.flatMap((response) => {
+              // The TUI can outlive this registration across a server reload,
+              // even if the replacement leases the very same warm bridge.
+              if (passive && disposed) return Effect.fail(new Error("AFT Location disposed"));
               const currentBridge = pool.getActiveBridgeForRoot(root);
               const currentToken = currentBridge
                 ? currentBridge.getStatusCacheToken
@@ -427,10 +445,11 @@ export function registerAftRpc(
                   placeholderStatus(currentState === "starting" ? "starting" : "not_started"),
                 );
               }
-              if (response.success !== false) {
-                currentBridge.cacheStatusSnapshot(response, requestToken);
-              } else {
+              // Subc has no status push. Retry on the next successful tool call, not a timer.
+              if (response.success === false || (passive && passiveStatusNeedsRefresh(response))) {
                 statusReadNeedsRefresh = true;
+              } else if (!passive) {
+                currentBridge.cacheStatusSnapshot(response, requestToken);
               }
               return Effect.succeed(response);
             }),
