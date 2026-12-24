@@ -1496,6 +1496,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
 #[doc(hidden)]
@@ -1551,25 +1552,6 @@ fn path_error_response(
             resolved_root.display()
         ),
     )
-}
-
-/// Whether `location` (absolute, with at least its parent resolved) is an
-/// entry inside scratch that a task of `session` still owns.
-/// A final symlink is never owned: the registry's check resolves the whole
-/// path, which would judge the link's target rather than the link entry a
-/// delete, move or replace acts on. A missing target is judged by its nearest
-/// existing ancestor, which is already resolved because the parent is.
-fn session_owned_scratch_location(
-    registry: &BgTaskRegistry,
-    session: &str,
-    location: &Path,
-) -> bool {
-    let candidate = match std::fs::symlink_metadata(location) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return false,
-        Ok(_) => Some(location),
-        Err(_) => location.ancestors().skip(1).find(|parent| parent.exists()),
-    };
-    candidate.is_some_and(|candidate| registry.is_session_owned_scratch_path(session, candidate))
 }
 
 /// A GitHub address (`issue://…`, `pr://…`) is never a filesystem path. The
@@ -8409,7 +8391,6 @@ impl AppContext {
         read_resolution: Option<crate::policy_path::ReadPathResolution>,
     ) -> Result<PathBuf, crate::protocol::Response> {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
-        use crate::policy_path::policy_path;
         let search_tool = match purpose {
             ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
@@ -8528,57 +8509,16 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
-        // The session whose own scratch the temp guards let this call use.
-        let scratch_session = match crate::access_policy::current_ask_route() {
-            crate::access_policy::AskRoute::Plugin { scope, .. } => {
-                Some(scope.session().to_owned())
-            }
-            _ if matches!(decision, AccessDecision::Deny(AccessDenial::UnsafeTemp(_))) => {
-                linked_worktree::head_session().map(|session| session.to_string())
-            }
-            _ => None,
-        };
-        if let Some(session) = scratch_session {
-            if !matches!(
-                decision,
-                AccessDecision::Allow | AccessDecision::Deny(AccessDenial::Floor)
-            ) {
-                let registry = self.bash_background.clone();
-                // Ownership is judged on the entry the tool names. A read opens
-                // the fully resolved target, so `identity` is that entry. A write
-                // is judged on the requested spelling with its parent resolved
-                // and its final component kept as spelled, the same identity the
-                // write-location check uses. An outside entry that is a symlink
-                // into the session's scratch is therefore a different entry and
-                // never owned: deleting, replacing or writing through it still
-                // asks, because those act on (or through) the outside link.
-                let spelled = (artifact_session.is_none() && !preserve_final)
-                    .then(|| self.resolve_relative_path(original));
-                let location_identity = identity.clone();
-                let owned_scratch = crate::bounded_io::run(&identity, None, move |_| {
-                    let location = match spelled {
-                        Some(spelled) => match (spelled.parent(), spelled.file_name()) {
-                            (Some(parent), Some(name)) => policy_path(parent).join(name),
-                            _ => policy_path(&spelled),
-                        },
-                        None => location_identity,
-                    };
-                    Ok(session_owned_scratch_location(
-                        &registry, &session, &location,
-                    ))
-                })
-                .map_err(|error| {
-                    crate::protocol::Response::error(
-                        req_id,
-                        crate::bounded_io::timeout_code(&error),
-                        error.to_string(),
-                    )
-                })?;
-                if owned_scratch {
-                    Arc::make_mut(&mut policy).standalone_owned_scratch = true;
-                    decision = decide(&policy);
-                }
-            }
+        if self.acts_on_own_scratch(
+            req_id,
+            original,
+            &identity,
+            &decision,
+            artifact_session,
+            preserve_final,
+        )? {
+            Arc::make_mut(&mut policy).standalone_owned_scratch = true;
+            decision = decide(&policy);
         }
         if route_missing && !matches!(decision, AccessDecision::Deny(_)) {
             return Err(crate::protocol::Response::error(
@@ -8603,32 +8543,12 @@ impl AppContext {
                 return Err(response);
             }
         }
-        // A read of the session's own scratch that no longer exists (cleanup
-        // removes it when the command exits) has nothing to grant. Answer
-        // not-found rather than raising a permission ask, or calling it
-        // another session's.
-        let judged_as_scratch = match &decision {
-            AccessDecision::Ask => allow_approval,
-            AccessDecision::Deny(AccessDenial::UnsafeTemp(_)) => {
-                linked_worktree::head_session().is_some()
-            }
-            _ => false,
-        };
-        if judged_as_scratch && operation == AccessOperation::Read && !preserve_final {
-            if let Some(session) = artifact_session {
-                if self
-                    .bash_background
-                    .is_session_missing_scratch_path(session, &identity)
-                {
-                    return Err(crate::protocol::Response::error(
-                        req_id,
-                        "not_found",
-                        format!(
-                            "file not found: {}; task scratch is removed when its command exits",
-                            original.display()
-                        ),
-                    ));
-                }
+        if let Some(session) = artifact_session.filter(|_| !preserve_final) {
+            let asks = decision == AccessDecision::Ask && allow_approval;
+            if let Some(response) =
+                self.removed_scratch_response(req_id, original, &identity, session, asks, &decision)
+            {
+                return Err(response);
             }
         }
         match decision {
