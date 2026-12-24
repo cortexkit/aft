@@ -285,9 +285,9 @@ mod tests {
         ];
         let render = |runon: bool, tools: &[&str]| {
             let reply = catalog_for_session(
-                json!({"params": {"tools": tools}}),
+                json!({"preset": "worker", "params": {"tools": tools}}),
                 &[],
-                false,
+                true,
                 runon,
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
             )
@@ -350,7 +350,7 @@ mod tests {
 
         // Narrowed to a non-direct tool: `bash` is in `tools` but not in `direct`.
         let narrowed = catalog_for_session(
-            json!({"params": {"tools": SHELL, "direct": ["bash_status"]}}),
+            json!({"preset": "worker", "params": {"tools": ["bash", "bash_status"], "direct": ["bash_status"]}}),
             &[],
             false,
             true,
