@@ -90,7 +90,11 @@ fn session_nice(pid: u32) -> Option<String> {
 #[test]
 fn commands_and_their_children_give_way_only_at_low_priority() {
     use crate::config::CommandPriority::{Low, Normal};
-    assert!(!gives_way(std::process::id()), "the test starts normal");
+    // A macOS build server can run everything at the utility class already. A
+    // command at normal priority then looks lowered too, so only the lowered
+    // ones are checked there.
+    let already_lowered = gives_way(std::process::id());
+    assert!(!already_lowered || cfg!(target_os = "macos"));
     let registry = BgTaskRegistry::default();
     let mut config = crate::config::Config::default();
     assert_eq!(config.bash.priority, Low, "commands give way by default");
@@ -103,10 +107,11 @@ fn commands_and_their_children_give_way_only_at_low_priority() {
             let id = spawn(&registry, dir.path(), env, pty);
             let own = wait_for_pid(&dir.path().join("own"));
             let child = wait_for_pid(&dir.path().join("child"));
-            assert_eq!(gives_way(own), enabled, "pty={pty} give_way={enabled}");
+            let expected = enabled || already_lowered;
+            assert_eq!(gives_way(own), expected, "pty={pty} give_way={enabled}");
             assert_eq!(
                 gives_way(child),
-                enabled,
+                expected,
                 "child, pty={pty} give_way={enabled}"
             );
             #[cfg(target_os = "linux")]
@@ -133,7 +138,8 @@ fn commands_and_their_children_give_way_only_at_low_priority() {
             }
         }
     }
-    assert!(!gives_way(std::process::id()), "AFT keeps its own priority");
+    let own = gives_way(std::process::id());
+    assert_eq!(own, already_lowered, "AFT keeps its own priority");
 }
 
 #[test]
