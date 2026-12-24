@@ -1401,9 +1401,7 @@ pub fn spawn_with_secrets(
     };
     #[cfg(unix)]
     let zsh_startup = match pty
-        .then(|| {
-            crate::agent_child_env::terminal_history::ZshStartup::install(&child_storage_root)
-        })
+        .then(|| crate::agent_child_env::terminal_history::ZshStartup::install(&child_storage_root))
         .transpose()
     {
         Ok(startup) => startup,

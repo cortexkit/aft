@@ -31,9 +31,9 @@ pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe
 mod hook_resolver_tests;
 #[cfg(unix)]
 mod host_path;
+pub(crate) mod terminal_history;
 #[cfg(any(windows, test))]
 mod windows_gh_entry;
-pub(crate) mod terminal_history;
 #[cfg(unix)]
 pub(crate) mod worker_shell;
 #[cfg(unix)]

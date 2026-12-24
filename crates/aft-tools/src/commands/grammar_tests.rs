@@ -108,6 +108,11 @@ fn meaning_query(ctx: &AppContext) -> Response {
 
 /// A reply names what meaning search left out of a language only when the
 /// question or a hit concerns that language, so this question names Luau.
+#[cfg(all(
+    feature = "wasm-grammars",
+    feature = "test-hooks",
+    not(all(target_os = "windows", target_arch = "aarch64"))
+))]
 fn luau_meaning_query(ctx: &AppContext) -> Response {
     meaning_query_for(ctx, "searchable Luau source input")
 }
