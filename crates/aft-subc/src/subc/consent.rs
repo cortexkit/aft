@@ -374,6 +374,10 @@ pub(super) fn install_subc_transport(connection_file: &Path, app: &aft_engine::c
 #[path = "consent/provider_vault.rs"]
 mod provider_vault;
 
+#[cfg(test)]
+#[path = "consent/runtime_tests.rs"]
+mod runtime_tests;
+
 /// Replace the test transport while holding `CONSENT_TEST_LOCK`. The module
 /// loop's production install never overrides it.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -435,8 +439,11 @@ pub fn declared_hold_budget(declared_reply: Option<Duration>) -> Duration {
 
 /// Production transport over the daemon's own authenticated subc connection,
 /// as `reserved:aft`. The connection opens lazily and reopens after a failure.
+/// All callers share it, so it is opened and used on `runtime` only, never on
+/// the caller's: see [`Self::on_own_runtime`].
 pub struct SubcConsentTransport {
     connection_file: PathBuf,
+    runtime: tokio::runtime::Handle,
     pub consumer: tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>,
     pub routes: StdMutex<HashMap<ConsentRouteKey, ConsentRouteEntry>>,
 }
@@ -538,15 +545,47 @@ impl Drop for ConsentRoute {
 }
 
 impl SubcConsentTransport {
+    /// Call this on a runtime that lives as long as the transport. The
+    /// connection and everything that keeps it alive run there.
     pub fn new(connection_file: PathBuf) -> Self {
         Self {
             connection_file,
+            runtime: tokio::runtime::Handle::current(),
             consumer: tokio::sync::Mutex::new(None),
             routes: StdMutex::new(HashMap::new()),
         }
     }
 
+    /// Run `exchange` with the daemon on the transport's own runtime.
+    ///
+    /// The client library starts a connection's reader and writer on the
+    /// runtime that opens it, and a later call can open it again when it was
+    /// lost. A caller may be on a runtime that ends with one command, such as
+    /// an ssh login's, and a connection opened there would stop answering
+    /// everyone else.
+    ///
+    /// Dropping the returned future cancels the exchange: that frees the
+    /// connection lock and closes a connection that was still being opened.
+    async fn on_own_runtime<T: Send + 'static>(
+        &self,
+        exchange: impl Future<Output = Result<T, ConsentError>> + Send + 'static,
+    ) -> Result<T, ConsentError> {
+        let mut running = tokio::task::JoinSet::new();
+        running.spawn_on(exchange, &self.runtime);
+        match running.join_next().await {
+            Some(Ok(result)) => result,
+            Some(Err(error)) => Err(ConsentError::Unavailable(error.to_string())),
+            None => unreachable!("the exchange was just started"),
+        }
+    }
+
+    /// The shared connection, opened if there is none.
     async fn consumer(&self) -> Result<Arc<subc_client_rs::SubcConsumer>, ConsentError> {
+        debug_assert_eq!(
+            tokio::runtime::Handle::current().id(),
+            self.runtime.id(),
+            "the daemon connection must not depend on its caller's runtime"
+        );
         let mut slot = self.consumer.lock().await;
         if let Some(consumer) = slot.as_ref() {
             return Ok(Arc::clone(consumer));
@@ -566,6 +605,19 @@ impl SubcConsentTransport {
         let consumer = Arc::new(consumer);
         *slot = Some(Arc::clone(&consumer));
         Ok(consumer)
+    }
+
+    async fn catalog(self: &Arc<Self>) -> Option<subc_client_rs::CatalogList> {
+        let transport = Arc::clone(self);
+        self.on_own_runtime(async move {
+            let consumer = transport.consumer().await?;
+            consumer
+                .catalog_list()
+                .await
+                .map_err(|error| ConsentError::Unavailable(error.to_string()))
+        })
+        .await
+        .ok()
     }
 
     async fn forget(&self, failed: &Arc<subc_client_rs::SubcConsumer>) {
@@ -645,6 +697,25 @@ impl SubcConsentTransport {
         call: ConsentCall,
         receipt: Option<ConsentReceipt>,
     ) -> Result<Value, ConsentError> {
+        let (result, mut lease) = self
+            .on_own_runtime(Arc::clone(&self).exchange(call))
+            .await?;
+        // A settled scope answer must be durable before closing the route:
+        // close_handle can wait while another tool is already checking access.
+        let result = match (result, receipt) {
+            (Ok(record), Some(receipt)) => receipt(record).await,
+            (result, _) => result,
+        };
+        lease.close().await;
+        result
+    }
+
+    /// Open the call's route and send its request. The outer error means that no
+    /// route was opened; otherwise the answer comes with the route it came on.
+    async fn exchange(
+        self: Arc<Self>,
+        call: ConsentCall,
+    ) -> Result<(Result<Value, ConsentError>, ConsentRoute), ConsentError> {
         use subc_client_rs::{CallError, CallOptions};
         let body = encode(call.method, &call.params)?;
         let consumer = self.consumer().await?;
@@ -706,10 +777,10 @@ impl SubcConsentTransport {
             .entry(route)
             .or_default() += 1;
         drop(gate);
-        let mut lease = ConsentRoute {
+        let lease = ConsentRoute {
             consumer: Arc::clone(&consumer),
             route: Some((route, route_identity)),
-            runtime: tokio::runtime::Handle::current(),
+            runtime: self.runtime.clone(),
         };
         let options = CallOptions {
             timeout: call.timeout,
@@ -727,14 +798,7 @@ impl SubcConsentTransport {
                 Err(ConsentError::Unavailable(error.to_string()))
             }
         };
-        // A settled scope answer must be durable before closing the route:
-        // close_handle can wait while another tool is already checking access.
-        let result = match (result, receipt) {
-            (Ok(record), Some(receipt)) => receipt(record).await,
-            (result, _) => result,
-        };
-        lease.close().await;
-        result
+        Ok((result, lease))
     }
 }
 
@@ -799,23 +863,21 @@ impl ConsentTransport for SharedSubcConsent {
     fn supports_card_presence(&self, timeout: Duration) -> presence::CapabilityFuture {
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
-            tokio::time::timeout(timeout, async {
-                let consumer = transport.consumer().await.ok()?;
-                let catalog = consumer.catalog_list().await.ok()?;
-                Some(catalog.modules.iter().any(|module| {
-                    module.module_id == CINGULATE_MODULE_ID
-                        && module.capabilities.as_ref().is_some_and(|capabilities| {
-                            capabilities
-                                .provides
-                                .iter()
-                                .any(|name| name == presence::CAPABILITY)
-                        })
-                }))
-            })
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+            tokio::time::timeout(timeout, transport.catalog())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|catalog| {
+                    catalog.modules.iter().any(|module| {
+                        module.module_id == CINGULATE_MODULE_ID
+                            && module.capabilities.as_ref().is_some_and(|capabilities| {
+                                capabilities
+                                    .provides
+                                    .iter()
+                                    .any(|name| name == presence::CAPABILITY)
+                            })
+                    })
+                })
         })
     }
 
@@ -827,10 +889,7 @@ impl ConsentTransport for SharedSubcConsent {
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         let transport = Arc::clone(&self.0);
         Box::pin(async move {
-            let Ok(consumer) = transport.consumer().await else {
-                return false;
-            };
-            consumer.catalog_list().await.is_ok_and(|catalog| {
+            transport.catalog().await.is_some_and(|catalog| {
                 catalog.modules.iter().any(|module| {
                     module.is_running()
                         && module.module_id == CINGULATE_MODULE_ID
@@ -845,11 +904,16 @@ impl ConsentTransport for SharedSubcConsent {
     }
 
     fn withdraw_idle(&self, id: String, timeout: Duration) -> ConsentFuture {
-        Box::pin(expiry::withdraw_on_own_route(
-            Arc::clone(&self.0),
-            id,
-            timeout,
-        ))
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            transport
+                .on_own_runtime(expiry::withdraw_on_own_route(
+                    Arc::clone(&transport),
+                    id,
+                    timeout,
+                ))
+                .await
+        })
     }
 }
 

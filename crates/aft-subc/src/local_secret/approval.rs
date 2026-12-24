@@ -53,15 +53,29 @@ impl Drop for PendingCleanup {
         let db = self.db.clone();
         // Cancellation must retract an approved but undelivered operation too.
         // If the runtime has ended, startup recovery still owns the durable row.
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                if consent.withdraw(&card).await == Withdrawal::Replied {
+        spawn_detached(&*self.consent, async move {
+            if consent.withdraw(&card).await == Withdrawal::Replied {
+                let _ = tokio::task::spawn_blocking(move || {
                     let _ = db
                         .lock()
                         .map(|conn| cards::settle(&conn, &card.elicitation_id));
-                }
-            });
-        }
+                })
+                .await;
+            }
+        });
+    }
+}
+
+/// Start work that a caller's cancellation must not stop. An ssh or git
+/// command's runtime ends with the command and would take the work with it, so
+/// it goes to the daemon's own runtime. That one also carries every frame to
+/// and from the daemon: database work inside belongs on a blocking thread.
+fn spawn_detached(consent: &dyn Consent, work: impl Future<Output = ()> + Send + 'static) {
+    let runtime = consent
+        .runtime()
+        .or_else(|| tokio::runtime::Handle::try_current().ok());
+    if let Some(runtime) = runtime {
+        runtime.spawn(work);
     }
 }
 
@@ -567,7 +581,7 @@ impl Broker {
         // card remains visible until its filed expiry (600000 ms for ordinary
         // cards). Without an owner, its answer cannot create an AFT rule or
         // deliver material; a typed card also loses its private opening key.
-        tokio::spawn(async move {
+        spawn_detached(&*self.consent, async move {
             let result = async {
                 let id = consent
                     .request(params, key.as_ref())
@@ -583,8 +597,12 @@ impl Broker {
                     consent,
                     db: db.clone(),
                 };
-                let open = OpenCard::record(&**db.lock().map_err(|_| unavailable())?, pending, key)
-                    .map_err(|_| unavailable())?;
+                let open = tokio::task::spawn_blocking(move || {
+                    OpenCard::record(&**db.lock().map_err(|_| unavailable())?, pending, key)
+                        .map_err(|_| unavailable())
+                })
+                .await
+                .map_err(|_| unavailable())??;
                 Ok(FiledCard { open, cleanup })
             }
             .await;
@@ -940,6 +958,7 @@ fn vault_card(context: &Context, approval: &ApprovalRequest) -> Value {
 
 struct Runtime {
     transport: Arc<dyn crate::subc::ConsentTransport>,
+    handle: tokio::runtime::Handle,
     lost: tokio::sync::watch::Sender<bool>,
     ready: tokio::sync::watch::Sender<bool>,
 }
@@ -958,6 +977,7 @@ pub(crate) fn install_shell_provider() {
     });
 }
 
+/// Call this on the daemon's own runtime, which outlives every command.
 pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport>) {
     install_shell_provider();
     let mut runtime = RUNTIME
@@ -968,6 +988,7 @@ pub(crate) fn install_transport(transport: Arc<dyn crate::subc::ConsentTransport
     }
     *runtime = Some(Runtime {
         transport,
+        handle: tokio::runtime::Handle::current(),
         lost: tokio::sync::watch::channel(false).0,
         ready: tokio::sync::watch::channel(false).0,
     });
@@ -1082,6 +1103,7 @@ pub fn production_consent(
         Arc::new(ProductionConsent {
             typed,
             transport: runtime.transport.clone(),
+            runtime: runtime.handle.clone(),
             context: context.clone(),
             ready: runtime.ready.subscribe(),
             lost: runtime.lost.clone(),
@@ -1093,6 +1115,7 @@ pub fn production_consent(
 struct ProductionConsent {
     typed: crate::subc::SealedTextConsent,
     transport: Arc<dyn crate::subc::ConsentTransport>,
+    runtime: tokio::runtime::Handle,
     context: Context,
     ready: tokio::sync::watch::Receiver<bool>,
     lost: tokio::sync::watch::Sender<bool>,
@@ -2284,9 +2307,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(f.cards.withdrawals.lock().unwrap().len(), 1);
-        assert!(cards::pending(&f.broker.db.lock().unwrap())
-            .unwrap()
-            .is_empty());
+        // The filing task removes the saved card on a blocking thread, right
+        // after it has the withdrawal's reply.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while cards::has_pending(&f.broker.db.lock().unwrap()).unwrap() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the withdrawn card stayed saved");
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         assert!(dropped.load(Ordering::SeqCst));
     }
@@ -2547,6 +2576,7 @@ mod tests {
         });
         let (lost, receiver) = tokio::sync::watch::channel(false);
         let adapter = ProductionConsent {
+            runtime: tokio::runtime::Handle::current(),
             typed: crate::subc::SealedTextConsent::with_test_transport(
                 crate::subc::SealedTextConsentContext {
                     scope: SecretScope::from_stamp(&context.stamp),
@@ -2944,6 +2974,10 @@ fn typed_error(error: crate::subc::SealedTextConsentError) -> Refusal<'static> {
 }
 
 impl Consent for ProductionConsent {
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        Some(self.runtime.clone())
+    }
+
     fn request<'a>(
         &'a self,
         mut params: Value,
