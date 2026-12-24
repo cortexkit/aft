@@ -97,7 +97,7 @@ fn records_read(root: &Path) -> usize {
 fn restart(root: &Path) {
     let scan = SavedTaskScan::for_storage(root);
     // The scan's thread saves by itself after the first pass.
-    while scan.state().running {
+    while scan.state().resting || scan.state().hurrying {
         std::thread::sleep(Duration::from_millis(1));
     }
     scan.save();
@@ -638,6 +638,7 @@ fn saved_task_scan_after_a_restart_trusts_only_a_folder_time_that_settled() {
         path: folder.clone(),
         modified,
         looked_at: now,
+        begun: false,
     };
     let listed = |at| SessionFolder {
         listed: Some(at),
@@ -752,4 +753,98 @@ fn saved_task_scan_saves_an_ended_task_only_if_its_record_ended() {
     assert_eq!(known.len(), 1);
     assert_eq!(known[0].finished, [1]);
     assert_eq!(known[0].open, [task_id(2)]);
+}
+
+/// The priority (Linux nice value) of the calling thread.
+#[cfg(target_os = "linux")]
+pub(super) fn nice() -> i32 {
+    // SAFETY: Reads a value of the calling thread.
+    unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) }
+}
+
+/// On a busy machine a thread with low priority hardly runs, so a waiting call
+/// must not depend on it, not even for the rest of a pass it began.
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_task_scan_continues_at_normal_priority_while_a_call_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    settled_storage(dir.path(), &scope("worker"));
+    let (normal, low) = (nice(), (nice() + 5).min(19));
+    // The running task's session comes first, then two with ten tasks each.
+    let (held, release) = test_gate::hold(dir.path(), 3);
+    BgTaskRegistry::start_saved_task_scan(dir.path());
+    held.recv_timeout(PATIENT).unwrap();
+    let scan = SavedTaskScan::for_storage(dir.path());
+    let before = records_read(dir.path());
+    std::thread::scope(|threads| {
+        let call = threads.spawn(|| stop(dir.path(), &scope("nobody"), &[]));
+        while scan.state().waiting_calls == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.send(()).unwrap();
+        assert_eq!(call.join().unwrap(), (vec![], vec![]));
+    });
+    let read_at = scan.read_at.lock().unwrap().clone();
+    assert_eq!(read_at.len(), 101, "each record is read once");
+    assert_eq!(read_at[..before], vec![low; before]);
+    assert_eq!(read_at[before..], vec![normal; 101 - before]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_task_scan_rests_again_when_no_call_waits_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    settled_storage(dir.path(), &scope("worker"));
+    let low = (nice() + 5).min(19);
+    let (held, release) = test_gate::hold(dir.path(), 3);
+    BgTaskRegistry::start_saved_task_scan(dir.path());
+    held.recv_timeout(PATIENT).unwrap();
+    let (_, errors) = stop_within(dir.path(), &scope("nobody"), &[], Duration::from_millis(20));
+    assert_eq!(errors, [UNFINISHED_CHECK]);
+    release.send(()).unwrap();
+    let scan = SavedTaskScan::for_storage(dir.path());
+    // The first pass, and the one that the call asked for.
+    while scan.state().finished < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let read_at = scan.read_at.lock().unwrap().clone();
+    assert_eq!(read_at, vec![low; 101]);
+}
+
+/// A session can hold thousands of tasks, so a thread also leaves in the
+/// middle of a folder, and the next one goes on where it stopped.
+#[test]
+fn saved_task_scan_hands_over_the_rest_of_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    for number in 0..10 {
+        save(
+            dir.path(),
+            &record("session", number, None, BgTaskStatus::Completed),
+        );
+    }
+    let scan = SavedTaskScan::for_storage(dir.path());
+    let pass = Pass {
+        number: 2,
+        began: Instant::now(),
+        live: Vec::new(),
+        work: Mutex::default(),
+    };
+    scan.state().waiting_calls = 1;
+    let mut pace = Pace::new(&scan, false);
+    assert!(scan.prepare(&pass, &mut pace).unwrap());
+    let mut visit = pass.work().waiting.pop().unwrap();
+    let mut folder = SessionFolder::default();
+    let mut found = Work::default();
+    // As if the call stopped waiting after the folder was listed.
+    let ids = discover_task_ids(&visit.path).unwrap().0;
+    scan.list(&visit.path, &mut folder, ids);
+    visit.begun = true;
+    folder.open.truncate(4);
+    scan.state().waiting_calls = 0;
+    assert!(!scan.examine_folder(&pass, &mut visit, &mut folder, &mut found, &mut pace));
+    assert_eq!((folder.open.len(), folder.settled.len()), (4, 0));
+    scan.state().waiting_calls = 1;
+    assert!(scan.examine_folder(&pass, &mut visit, &mut folder, &mut found, &mut pace));
+    assert_eq!((folder.open.len(), folder.settled.len()), (0, 4));
+    assert_eq!(found.read, 4, "the folder isn't listed again");
 }
