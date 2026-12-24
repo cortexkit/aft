@@ -273,7 +273,7 @@ fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
     }
     ctx.backup()
         .lock()
-        .set_storage_dir_for_harness(storage, harness, 0);
+        .set_storage_dir_for_harness(storage, harness);
     let examined = || ctx.backup().lock().status_discovery_entries_for_test();
     let before = examined();
 
