@@ -528,6 +528,11 @@ fn local_proxy_masks_basic_payload_for_the_largest_token_and_rejects_one_more_by
 }
 
 #[test]
+fn only_windows_guards_the_other_ports_of_gits_proxy() {
+    assert_eq!(LocalDelivery::new(None).guards_other_ports, cfg!(windows));
+}
+
+#[test]
 fn local_proxy_mode_does_not_relax_placeholder_rules() {
     let mut cfg = config();
     assert!(matches!(

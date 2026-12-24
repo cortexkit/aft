@@ -939,6 +939,21 @@ async fn connect(
         let peer = local.git_peer(caller.as_ref()?)?;
         local.recheck(&peer).then_some(peer)
     });
+    if state
+        .local
+        .as_ref()
+        .is_some_and(|local| local.guards_other_ports)
+        && !state.is_https_port(authority.port)
+        && git_peer.is_none()
+    {
+        // The caller belongs to this command and may be a Git that AFT doesn't
+        // trust. It gets an answer, so that Git can say that the proxy refused.
+        let reason = Reason::ConnectCaller;
+        log(reason);
+        return Ok(refusal(Bytes::from(diagnostics::refusal_line(
+            reason, "", "",
+        ))));
+    }
     if state.local.is_some() {
         if !matches!(
             tokio::time::timeout(state.idle_timeout(), state.resolve_upstream(&authority)).await,

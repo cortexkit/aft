@@ -293,3 +293,79 @@ async fn a_failed_answer_about_ports_is_asked_again_soon() {
         assert_eq!(logged, usize::from(answer.is_err()), "one line, not two");
     }
 }
+
+/// The rule for Windows, tested here with its switch. The client is the one
+/// program that counts as Git's helper when `verified` is set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gits_guarded_proxy_opens_other_ports_only_for_the_verified_helper() {
+    use std::io::{Read as _, Write as _};
+    let server = Server::new("plain").await;
+    for (guarded, verified, opens) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let service = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        service.set_nonblocking(true).unwrap();
+        let mut cfg = config(Vault::new(), server.address.port(), &[]);
+        cfg.scanned_labels.clear();
+        let helper =
+            verified.then(crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image);
+        let delivery = LocalDelivery::new(helper).guard_other_ports(guarded);
+        let proxy =
+            SecretProxy::start_mode(cfg, server.client_tls.clone(), Some(delivery)).unwrap();
+        proxy.test_upstream(NAS, service.local_addr().unwrap());
+        proxy.test_upstream("localhost", server.address);
+        let mut client = Client::spawn(&proxy, &server);
+        proxy.arm_command(client.process.id()).unwrap();
+
+        // Every program of the command may use port 443, here the server's port.
+        client.connect(false);
+
+        let served = opens.then(|| {
+            service.set_nonblocking(false).unwrap();
+            let service = service.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = service.accept().unwrap();
+                socket.read_exact(&mut [0; 5]).unwrap();
+                socket.write_all(b"from the service").unwrap();
+            })
+        });
+        let reply = tunnel(&mut client, &format!("{NAS}:8443"));
+        if let Some(served) = served {
+            assert!(reply.ends_with("from the service"), "{reply}");
+            served.join().unwrap();
+            continue;
+        }
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        assert!(
+            reply.ends_with("The command's proxy request is not supported."),
+            "{reply}"
+        );
+        assert_eq!(
+            service.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the service was never contacted"
+        );
+        assert!(proxy.state.test_refusals.lock()[0].contains("reason=connect_caller_unverified"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_git_that_may_not_use_another_port_ends_with_the_proxys_answer() {
+    let server = Server::new("plain").await;
+    let mut cfg = config(Vault::new(), 0, &[]);
+    cfg.test_https_port = None;
+    let delivery = LocalDelivery::new(None).guard_other_ports(true);
+    let proxy = SecretProxy::start_mode(cfg, server.client_tls.clone(), Some(delivery)).unwrap();
+    let mut client = Client::spawn(&proxy, &server);
+    proxy.arm_command(client.process.id()).unwrap();
+    // The client gives Git ten seconds, so a Git that hangs has no output here.
+    let reply = client.command(json!({"op":"git","path":"/org/repo.git"}));
+    let text = reply["stderr"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert!(text.contains("unable to access"), "{text}");
+    assert!(text.contains("403"), "{text}");
+    assert!(server.seen.lock().is_empty());
+}
