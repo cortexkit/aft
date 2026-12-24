@@ -248,7 +248,8 @@ fn bodies() -> Vec<(&'static str, String)> {
         ),
         ("backslash", r"C:\dir\ and one at the end \".into()),
         ("backslashes", r#"\\server\share\\ "C:\dir\" \\"#.into()),
-        ("lines", "one\ntwo\r\n\n  four \"quoted\"\t\n".into()),
+        ("lines", "one\ntwo\n\n  four \"quoted\"\t\n".into()),
+        ("windows lines", "one\r\ntwo\r\n".into()),
         ("emoji", "🎉 ünï 漢字".into()),
         ("plain", "plain".into()),
     ];
@@ -334,6 +335,7 @@ fn a_comment_arrives_at_the_bot_as_the_shell_gave_it() {
                 "plain",
             ],
             Shell::WindowsPowerShell => &["percent", "operators", "exclamation", "emoji", "plain"],
+            // Some versions of Git Bash drop the `\r` of a script's lines.
             Shell::PowerShell | Shell::GitBash => &[
                 "quotes",
                 "percent",
