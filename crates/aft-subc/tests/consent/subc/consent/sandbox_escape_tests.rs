@@ -1,14 +1,12 @@
 use super::*;
+use aft_base::config::CardCheck;
+#[cfg(unix)]
+use aft_base::config::SandboxEscape;
 #[cfg(any(unix, windows))]
 use aft_base::config::SandboxMode;
-#[cfg(unix)]
-use aft_base::config::{CardCheck, SandboxEscape};
-#[cfg(unix)]
 use aft_engine::db::sandbox_escape_records as records;
-#[cfg(unix)]
 use aft_engine::sandbox_spawn::sandbox_escape::EscapePlan;
 use aft_subc::testing::consent::sandbox_escape as escape;
-#[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 
 #[cfg(unix)]
@@ -60,7 +58,13 @@ impl FakeState {
     }
 }
 
-#[cfg(unix)]
+/// A shell path in the card's spelling. On Windows no test starts it.
+const TEST_SHELL: &str = if cfg!(windows) {
+    r"C:\Windows\System32\cmd.exe"
+} else {
+    "/bin/sh"
+};
+
 static CORR: AtomicU64 = AtomicU64::new(20_000);
 
 #[cfg(any(unix, windows))]
@@ -346,7 +350,6 @@ fn broca_head(f: &Fixture) -> RouteIdentity {
     identity
 }
 
-#[cfg(unix)]
 fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value) {
     let arguments = json!({
         "command": command,
@@ -360,7 +363,7 @@ fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value
             grant_id: "esc_test".into(),
             command: command.into(),
             cwd: cwd.into(),
-            shell: "/bin/sh".into(),
+            shell: TEST_SHELL.into(),
             escapes_level: SandboxMode::Strict,
             background: false,
             reason: "Read this file with the person's login.".into(),
@@ -369,7 +372,6 @@ fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value
     (response, arguments)
 }
 
-#[cfg(unix)]
 fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCall {
     let corr = CORR.fetch_add(1, Ordering::SeqCst);
     HeldCall {
@@ -392,12 +394,10 @@ fn held_call(f: &Fixture, identity: &RouteIdentity, arguments: Value) -> HeldCal
     }
 }
 
-#[cfg(unix)]
 async fn wait_for_request(fake: &FakeCingulate) -> Value {
     wait_for_request_at(fake, 0).await
 }
 
-#[cfg(unix)]
 async fn wait_for_request_at(fake: &FakeCingulate, index: usize) -> Value {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -411,7 +411,6 @@ async fn wait_for_request_at(fake: &FakeCingulate, index: usize) -> Value {
     .expect("consent request was filed")
 }
 
-#[cfg(unix)]
 fn answer(request: &Value, state: &str, choice: Option<&str>) -> Value {
     let mut answer = json!({
         "kind": "sandbox_escape",
@@ -425,7 +424,6 @@ fn answer(request: &Value, state: &str, choice: Option<&str>) -> Value {
     answer
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum Behavior {
     Run,
@@ -433,7 +431,6 @@ enum Behavior {
     Unknown,
 }
 
-#[cfg(unix)]
 struct FlowOptions<'a> {
     state: &'a str,
     choice: Option<&'a str>,
@@ -443,7 +440,6 @@ struct FlowOptions<'a> {
     refuse_report: bool,
 }
 
-#[cfg(unix)]
 impl Default for FlowOptions<'_> {
     fn default() -> Self {
         Self {
@@ -457,7 +453,6 @@ impl Default for FlowOptions<'_> {
     }
 }
 
-#[cfg(unix)]
 async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>, Fixture) {
     let f = fixture(FakeCingulate::up());
     if options.refuse_report {
@@ -472,6 +467,12 @@ async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>
     let marker = f.dir.path().join(format!("marker-{}", options.state));
     let command = format!("printf x >> {}", marker.display());
     let (first, arguments) = request_plan("escape-outcome", &command, &cwd);
+    // The programs of a run have fixtures on Unix only.
+    #[cfg(windows)]
+    assert!(!options.end_program);
+    #[cfg(windows)]
+    let identity = head(&f);
+    #[cfg(unix)]
     let identity = if options.end_program {
         let identity = program_approvals::program(&f, false, "run:escape");
         f.executor
@@ -484,18 +485,35 @@ async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>
     let request_id = call.request_id.clone();
     let fake = f.fake.clone();
     let behavior = options.behavior;
+    #[cfg(windows)]
+    let target = marker.clone();
     let mut running = tokio::spawn(async move {
         run_with_consent(call, (first, String::new()), move |_route, grants| {
             assert_eq!(grants, ["esc_test"]);
             let result = match behavior {
                 Behavior::Run => {
-                    let output = std::process::Command::new("/bin/sh")
-                        .arg("-c")
-                        .arg(&command)
-                        .current_dir(&root)
-                        .status()
-                        .unwrap();
-                    assert!(output.success());
+                    #[cfg(unix)]
+                    {
+                        let output = std::process::Command::new(TEST_SHELL)
+                            .arg("-c")
+                            .arg(&command)
+                            .current_dir(&root)
+                            .status()
+                            .unwrap();
+                        assert!(output.success());
+                    }
+                    #[cfg(windows)]
+                    {
+                        use std::io::Write as _;
+                        assert!(command.ends_with(target.to_str().unwrap()));
+                        assert!(root.is_dir());
+                        std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&target)
+                            .and_then(|mut file| file.write_all(b"x"))
+                            .unwrap();
+                    }
                     Some((
                         Response::success(
                             &request_id,
@@ -522,6 +540,7 @@ async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>
         request = wait_for_request(&fake) => request,
         done = &mut running => panic!("sandbox escape ended before filing: {done:?}"),
     };
+    #[cfg(unix)]
     if options.end_program {
         identity.run_scope.get().unwrap().end_for_test();
     }
@@ -542,7 +561,6 @@ async fn flow(options: FlowOptions<'_>) -> (Option<Response>, Arc<FakeCingulate>
     (response, fake, f)
 }
 
-#[cfg(unix)]
 async fn outcome_case(
     state: &str,
     choice: Option<&str>,
@@ -2732,7 +2750,6 @@ async fn sandbox_escape_allow_audits_a_finished_background_task_and_consumes_the
 /// saved card, the command must run exactly once with the fresh grant, without
 /// a second card. Neither the dead process's grant nor the used fresh grant may
 /// run the command again afterwards.
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2742,7 +2759,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     let identity = head(&f);
     let marker = identity.project_root.join("restart-escape-marker");
     let mut arguments = json!({
-        "command": format!("printf x >> {}", marker.display()),
+        "command": format!("printf x >> '{}'", marker.display()),
         "escape_sandbox": "Write the marker with the person's login.",
         "permissions_requested": true,
     });
@@ -2752,8 +2769,8 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
         &identity,
         &f.ctx,
     );
-    if first.data["code"] == crate::protocol::ERROR_PERMISSION_REQUIRED {
-        let asks: Vec<crate::bash_permissions::PermissionAsk> =
+    if first.data["code"] == aft_base::protocol::ERROR_PERMISSION_REQUIRED {
+        let asks: Vec<aft_engine::bash_permissions::PermissionAsk> =
             serde_json::from_value(first.data["asks"].clone()).unwrap();
         arguments["permissions_granted"] = json!(bash::permission_grants_for_retry(&asks));
         first = actual_bash(
@@ -2847,6 +2864,18 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     // Calling the bash handler directly only starts the task. Wait for the
     // shell to exit before reading the marker.
     let terminal = wait_task(&f, &identity, &response).await;
+    // On Windows AFT starts its own program, which starts the shell. Here that
+    // program is this test's, so the launch is proven but not the command.
+    #[cfg(windows)]
+    {
+        assert!(
+            terminal.output_preview.contains("host-stdin"),
+            "{terminal:?}"
+        );
+        assert!(!marker.exists());
+        std::fs::write(&marker, "x").unwrap();
+    }
+    #[cfg(unix)]
     assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
     assert_eq!(
         std::fs::read_to_string(&marker)
@@ -2881,7 +2910,6 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2897,6 +2925,11 @@ async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
     let fields = &requests[0]["sandbox_escape"];
     assert_eq!(fields["expires_in_ms"], 600_000);
     assert_eq!(fields["escapes_level"], "strict");
+    assert_eq!(fields["shell"], TEST_SHELL);
+    assert_eq!(
+        fields["cwd"],
+        json!(f.ctx.config().project_root.as_ref().unwrap())
+    );
     let reports = fake.calls("consent.report_execution");
     assert_eq!(
         reports,
@@ -2920,7 +2953,6 @@ async fn sandbox_escape_run_once_executes_once_and_reports_without_output() {
     assert!(!columns.iter().any(|name| name.contains("output")));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_approved_dispatch_outcomes_use_execution_report_contract() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2951,22 +2983,24 @@ async fn sandbox_escape_approved_dispatch_outcomes_use_execution_report_contract
         [json!({"elicitation_id":"el_1", "execution":"outcome_unknown"})]
     );
 
-    let (response, fake, _f) = flow(FlowOptions {
-        behavior: Behavior::Refuse,
-        end_program: true,
-        ..Default::default()
-    })
-    .await;
-    assert!(!response.unwrap().success);
-    assert_eq!(
-        fake.calls("consent.report_execution"),
-        [
-            json!({"elicitation_id":"el_1", "execution":"approved_not_executed", "reason":"session_ended"})
-        ]
-    );
+    #[cfg(unix)]
+    {
+        let (response, fake, _f) = flow(FlowOptions {
+            behavior: Behavior::Refuse,
+            end_program: true,
+            ..Default::default()
+        })
+        .await;
+        assert!(!response.unwrap().success);
+        assert_eq!(
+            fake.calls("consent.report_execution"),
+            [
+                json!({"elicitation_id":"el_1", "execution":"approved_not_executed", "reason":"session_ended"})
+            ]
+        );
+    }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_pruned_execution_report_is_not_retried() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2979,7 +3013,6 @@ async fn sandbox_escape_pruned_execution_report_is_not_retried() {
     assert_eq!(fake.calls("consent.report_execution").len(), 1);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_without_a_channel_runs_nothing() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -3014,7 +3047,6 @@ async fn sandbox_escape_without_a_channel_runs_nothing() {
     assert_eq!(decision, "unavailable");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_decline_and_expiry_run_nothing_and_send_no_report() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -3249,14 +3281,23 @@ fn card_check_sandbox_escape_serializes_presence_in_the_outer_object_only() {
 
 #[cfg(any(unix, windows))]
 fn actual_bash(request: RawRequest, identity: &RouteIdentity, ctx: &AppContext) -> Response {
-    aft_engine::sandbox_spawn::with_authenticated_principal(
-        identity.spawn_principal.clone(),
-        || {
-            aft_engine::sandbox_spawn::with_worker_jail(false, || {
-                aft_tools::commands::bash::handle(&request, ctx)
-            })
-        },
-    )
+    let run = || {
+        aft_engine::sandbox_spawn::with_authenticated_principal(
+            identity.spawn_principal.clone(),
+            || {
+                aft_engine::sandbox_spawn::with_worker_jail(false, || {
+                    aft_tools::commands::bash::handle(&request, ctx)
+                })
+            },
+        )
+    };
+    // The approval is under test, not whether this computer has the launcher.
+    #[cfg(windows)]
+    let run = || {
+        use aft_engine::sandbox_spawn::windows_mxc::{with_test_support, Support};
+        with_test_support(Support::Available, run)
+    };
+    run()
 }
 
 #[cfg(any(unix, windows))]
@@ -3270,7 +3311,6 @@ fn bash_request(identity: &RouteIdentity, id: &str, params: Value) -> RawRequest
     }
 }
 
-#[cfg(unix)]
 async fn wait_task(
     f: &Fixture,
     identity: &RouteIdentity,
@@ -3408,11 +3448,133 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
         expires_in_ms: 10_000,
     };
     assert_eq!(fields.validate(), Ok(()));
-    fields.shell = r"C:pwsh.exe".into();
+    for shell in [
+        r"C:pwsh.exe",
+        r"c:\Windows\pwsh.exe",
+        "C:/Windows/pwsh.exe",
+        r"\\?\C:\Windows\pwsh.exe",
+        r"C:\Windows\..\pwsh.exe",
+        "/usr/bin/bash",
+    ] {
+        fields.shell = shell.into();
+        assert_eq!(
+            fields.validate(),
+            Err("shell must be an absolute path without NUL"),
+            "{shell}"
+        );
+    }
+}
+
+/// The folder and the shell reach the card in the agreed spelling however AFT
+/// resolved them, and a folder or shell without one files no card.
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_escape_windows_card_names_folder_and_shell_in_the_agreed_spelling() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let (_, arguments) = request_plan("spelling", "pwd", &identity.project_root);
+    let with = |cwd: &str, shell: &str| {
+        let (mut first, _) = request_plan("spelling", "pwd", &identity.project_root);
+        first.data["sandbox_escape"]["cwd"] = json!(cwd);
+        first.data["sandbox_escape"]["shell"] = json!(shell);
+        first
+    };
+    let bash = r"C:\Program Files\Git\bin\bash.exe";
+    for (cwd, shell) in [
+        // After this prefix a `.` is a literal name, which has no plain form.
+        (r"\\?\c:\Work\.\", bash),
+        (r"\\.\C:\Work", bash),
+        ("Work", bash),
+        (r"C:\Work", "bash.exe"),
+        (r"C:\Work", r"C:\Program Files\Git\bin\bash.exe:stream"),
+    ] {
+        let call = held_call(&f, &identity, arguments.clone());
+        let response = run_with_consent(call, (with(cwd, shell), String::new()), |_, _| async {
+            panic!("a card without an agreed spelling must not run")
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            response.data["code"],
+            aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE,
+            "{cwd} {shell}: {response:?}"
+        );
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+
+    let spelled = with(r"\\?\c:\Work", r"c:/Program Files/Git\bin\bash.exe");
+    let permission = escape::requested_permission(&spelled).unwrap();
+    let request = escape::request_params("spelling", &permission, CardCheck::Tap);
+    assert_eq!(request["sandbox_escape"]["cwd"], r"C:\Work");
+    assert_eq!(request["sandbox_escape"]["shell"], bash);
+}
+
+/// The sample's card without `always_programs`, which AFT offers on Unix only.
+#[cfg(windows)]
+#[test]
+fn sandbox_escape_windows_request_matches_the_sample_of_approvals() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../../../../src/subc/fixtures/windows-paths-v1/sandbox-escape.json"
+    ))
+    .unwrap();
+    for app in ["phone", "local_desktop"] {
+        let mut wanted = samples[app]["file"]["params"].clone();
+        let card = wanted["sandbox_escape"].as_object_mut().unwrap();
+        assert!(card.remove("always_programs").is_some());
+        let permission = Permission::SandboxEscape {
+            command: "make report".into(),
+            cwd: r"\\?\c:\Users\zoe\garden".into(),
+            permissions: vec!["esc_sample".into()],
+            shell: r"c:\Program Files\Git\bin\bash.exe".into(),
+            escapes_level: "standard".into(),
+            background: false,
+            reason: "Build the garden report.".into(),
+        };
+        let sent = escape::request_params("windows-sandbox", &permission, CardCheck::Tap);
+        assert_eq!(sent, wanted);
+    }
+    let mut answered = samples["local_desktop"]["requester_get"]["reply"]["result"].clone();
+    // Approvals repeats the card as AFT filed it.
+    let card = answered["sandbox_escape"].as_object_mut().unwrap();
+    assert!(card.remove("always_programs").is_some());
     assert_eq!(
-        fields.validate(),
-        Err("shell must be an absolute path without NUL")
+        escape::decode_record(&answered).unwrap(),
+        Settlement::Allow {
+            scope: false,
+            by_user: true
+        }
     );
+}
+
+/// An Approvals version that knows no Windows paths refuses the card at once.
+#[cfg(windows)]
+#[tokio::test]
+async fn sandbox_escape_windows_card_refused_by_an_older_approvals_ends_the_call() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    f.fake.state.lock().unwrap().unix_paths_only = true;
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let (first, arguments) = request_plan("older", "pwd", &root);
+    let call = held_call(&f, &head(&f), arguments);
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        run_with_consent(call, (first, String::new()), |_, _| async {
+            panic!("a refused card must not run")
+        }),
+    )
+    .await
+    .expect("the refusal ends the held call")
+    .unwrap()
+    .0;
+    assert_eq!(
+        response.data["code"],
+        aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE,
+        "{response:?}"
+    );
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
+    assert!(f.fake.calls("consent.await").is_empty());
 }
 
 #[cfg(windows)]

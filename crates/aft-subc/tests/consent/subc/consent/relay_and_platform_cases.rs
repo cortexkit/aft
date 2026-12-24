@@ -779,7 +779,6 @@ async fn standalone_untrusted_reverse_denial_keeps_path_error() {
     assert!(f.fake.calls("consent.request").is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_cingulate_down_returns_access_unavailable_never_a_host_prompt() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -790,7 +789,6 @@ async fn consent_cingulate_down_returns_access_unavailable_never_a_host_prompt()
     assert!(!text(&reply).contains("head-owned contents"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_head_answer_is_rechecked_against_the_current_head_policy() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -851,7 +849,6 @@ async fn consent_head_answer_is_rechecked_against_the_current_head_policy() {
     assert!(f.asks().is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_user_answer_is_not_rechecked_against_the_head() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -870,7 +867,6 @@ async fn consent_user_answer_is_not_rechecked_against_the_head() {
     assert!(text(&allowed).contains("unheld contents"), "{allowed}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_stamped_head_with_explicit_ask_requests_user_and_full_access_opts_out() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -900,7 +896,6 @@ async fn consent_stamped_head_with_explicit_ask_requests_user_and_full_access_op
     assert_eq!(f.fake.calls("consent.request").len(), count);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_cancel_and_route_close_withdraw_but_a_transport_drop_keeps_the_ask() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -937,7 +932,6 @@ async fn consent_cancel_and_route_close_withdraw_but_a_transport_drop_keeps_the_
     assert_eq!(f.asks()[0].call_key.as_deref(), call_key.as_str());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_same_key_retry_replays_the_recorded_access_pending() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2266,7 +2260,6 @@ async fn macos_blocked_or_refused_card_does_not_block_or_replace_tool_denial() {
     assert_eq!(code(&reply), "macos_permission_denied");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_pending_messages_pin_worker_and_head_recipients() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2357,6 +2350,7 @@ async fn assert_unrepresentable_paths_send_nothing(paths: Vec<PathBuf>) {
     assert!(f.worker_grants().is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn consent_unrepresentable_drive_and_unc_paths_fail_closed_without_traffic() {
     assert_unrepresentable_paths_send_nothing(vec![
@@ -2366,29 +2360,28 @@ async fn consent_unrepresentable_drive_and_unc_paths_fail_closed_without_traffic
     .await;
 }
 
+/// Drive and network paths can be asked for; these forms can't.
 #[cfg(windows)]
 #[tokio::test]
-async fn consent_native_windows_drive_path_is_denied_without_sending_a_request() {
-    {
-        let _lock = CONSENT_TEST_LOCK.lock().await;
-        let f = fixture(FakeCingulate::up());
-        let drive = f.head_root.join("shared.txt");
-        assert!(drive.is_absolute());
-        assert!(!drive.to_string_lossy().starts_with('/'));
-        let reply = f.read(&f.worker, &drive, 81).await;
-        assert_eq!(code(&reply), "access_not_placed", "{reply}");
-        assert_eq!(
-            reply["structuredContent"]["reason"],
-            "consent_path_unrepresentable"
-        );
-        assert!(f.fake.calls("consent.request").is_empty());
-        assert!(f.fake.calls("consent.await").is_empty());
-        assert!(f.asks().is_empty());
-        assert!(f.worker_grants().is_empty());
-    }
-    // UNC coverage enters the same guard without touching a network share.
-    assert_unrepresentable_paths_send_nothing(vec![PathBuf::from(r"\\server\share\file.txt")])
-        .await;
+async fn consent_unrepresentable_windows_paths_fail_closed_without_traffic() {
+    assert_unrepresentable_paths_send_nothing(
+        [
+            r"outside\file.txt",
+            r"\outside\file.txt",
+            "/outside/file.txt",
+            "C:",
+            "C:file.txt",
+            r"\\server",
+            r"\\.\C:\file.txt",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\file.txt",
+            r"\\?\Volume{1234}\file.txt",
+            r"C:\outside\file.txt:stream",
+            "C:\\outside\\file\0.txt",
+        ]
+        .map(PathBuf::from)
+        .to_vec(),
+    )
+    .await;
 }
 
 include!("consent_settlement_lock_test.rs");
@@ -2900,26 +2893,8 @@ fn worker_filesystem_root(f: &Fixture) -> &Path {
 }
 
 fn assert_worker_outside_read_denied(f: &Fixture, reply: &Value) {
-    #[cfg(not(windows))]
-    {
-        assert_eq!(code(reply), "access_pending", "{reply}");
-        assert_eq!(f.fake.calls("consent.request").len(), 1);
-    }
-    #[cfg(windows)]
-    {
-        // The consent wire contract accepts slash-rooted paths, not drive paths.
-        // Native Windows requests must fail closed before any ask is placed.
-        assert_eq!(code(reply), "access_not_placed", "{reply}");
-        assert_eq!(
-            reply["structuredContent"]["reason"],
-            "consent_path_unrepresentable"
-        );
-        for method in ["consent.request", "consent.await", "consent.withdraw"] {
-            assert!(f.fake.calls(method).is_empty(), "{method}");
-        }
-        assert!(f.asks().is_empty());
-        assert!(f.worker_grants().is_empty());
-    }
+    assert_eq!(code(reply), "access_pending", "{reply}");
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
 }
 
 #[tokio::test]

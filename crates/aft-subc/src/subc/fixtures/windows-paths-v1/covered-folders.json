@@ -1,0 +1,293 @@
+{
+  "folder": {
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "folder",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "C:\\Users\\zoe\\garden\\plan.txt"
+        ],
+        "pattern": "C:\\Users\\zoe\\garden\\**",
+        "reason": "Bring the garden report up to date.",
+        "tool": "write"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_1"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "folder",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_1",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Changes files"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\garden\\plan.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "C:\\Users\\zoe\\garden and everything in it"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\garden\\plan.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\garden\\**",
+          "prompt": "ALF wants to write 1 path: C:\\Users\\zoe\\garden\\plan.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "write"
+        }
+      },
+      "route": "phone"
+    }
+  },
+  "mixed_form": {
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "mixed_form",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "C:\\Users\\zoe\\garden\\plan.txt"
+        ],
+        "pattern": "C:\\Users\\zoe\\garden/**",
+        "reason": "Bring the garden report up to date.",
+        "tool": "write"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_3"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_3"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "mixed_form",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_3",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Changes files"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\garden\\plan.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "C:\\Users\\zoe\\garden/**"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\garden\\plan.txt"
+          ],
+          "pattern": "C:\\Users\\zoe\\garden/**",
+          "prompt": "ALF wants to write 1 path: C:\\Users\\zoe\\garden\\plan.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "write"
+        }
+      },
+      "route": "phone"
+    }
+  },
+  "whole_drive": {
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "args_hash": "example-hash",
+        "call_key": "whole_drive",
+        "kind": "tool_permission",
+        "operation": "write",
+        "paths": [
+          "C:\\Users\\zoe\\garden\\plan.txt"
+        ],
+        "pattern": "C:\\**",
+        "reason": "Bring the garden report up to date.",
+        "tool": "write"
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "acc_2"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "elicitationId": "acc_2"
+      },
+      "reply": {
+        "result": {
+          "argsHash": "example-hash",
+          "asker": {
+            "agent_id": "agent-alf",
+            "scope_epoch": 7,
+            "scope_ref": "sc_head_alf"
+          },
+          "callKey": "whole_drive",
+          "createdAtMs": 10000,
+          "default": "deny",
+          "elicitationId": "acc_2",
+          "facts": [
+            {
+              "label": "Action",
+              "value": "Changes files"
+            },
+            {
+              "label": "Paths",
+              "value": "C:\\Users\\zoe\\garden\\plan.txt"
+            },
+            {
+              "label": "Reason",
+              "value": "Bring the garden report up to date."
+            },
+            {
+              "label": "Covers",
+              "value": "C:\\ and everything in it"
+            }
+          ],
+          "kind": "tool_permission",
+          "operation": "write",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_once",
+              "label": "Allow once"
+            },
+            {
+              "effect": "grant",
+              "id": "allow_scope",
+              "label": "Allow for this task"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Don't allow"
+            }
+          ],
+          "paths": [
+            "C:\\Users\\zoe\\garden\\plan.txt"
+          ],
+          "pattern": "C:\\**",
+          "prompt": "ALF wants to write 1 path: C:\\Users\\zoe\\garden\\plan.txt",
+          "reason": "Bring the garden report up to date.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "title": "Fonso permission",
+          "tool": "write"
+        }
+      },
+      "route": "phone"
+    }
+  }
+}

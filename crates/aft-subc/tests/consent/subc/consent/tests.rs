@@ -604,9 +604,9 @@ mod program_approvals {
 
 #[path = "sandbox_escape_tests.rs"]
 mod sandbox_escape_tests;
-
-// Cingulate's decoder at 6bb5f4d accepts '/'-rooted paths. Windows drive and
-// UNC paths have no agreed representation; fail-closed tests check zero traffic.
+#[cfg(windows)]
+#[path = "consent_windows_path_tests.rs"]
+mod windows_paths;
 
 /// Consent tests share a fake transport and time limits for approval answers and directory checks.
 static CONSENT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -643,6 +643,8 @@ struct FakeState {
     #[cfg(unix)]
     sandbox_escape_always: bool,
     report_refusal: Option<String>,
+    /// An Approvals version that knows no Windows paths.
+    unix_paths_only: bool,
     macos: bool,
     cards: HashMap<(String, String), String>,
     next_id: usize,
@@ -686,6 +688,53 @@ enum FakeAccessRequest {
     },
 }
 
+/// The path spellings Approvals accepts, written out here on purpose: a check
+/// that called AFT's own function would accept whatever AFT sends.
+fn approvals_accepts_path(path: &str) -> bool {
+    if path.contains('\0') {
+        return false;
+    }
+    if path.starts_with('/') {
+        return true;
+    }
+    let names = if let Some(share) = path.strip_prefix(r"\\") {
+        if !share.contains('\\') {
+            return false;
+        }
+        share
+    } else {
+        match path.as_bytes() {
+            [b'A'..=b'Z', b':', b'\\'] => return true,
+            [b'A'..=b'Z', b':', b'\\', ..] => &path[3..],
+            _ => return false,
+        }
+    };
+    names
+        .split('\\')
+        .all(|name| !matches!(name, "" | "." | ".." | "?") && !name.contains([':', '/']))
+}
+
+/// The display pattern of a card that offers a whole folder.
+fn folder_pattern(folder: &Path) -> String {
+    format!("{}{}**", folder.display(), std::path::MAIN_SEPARATOR)
+}
+
+/// A link to a folder. On Windows it is a junction, which needs no special
+/// right to make.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
 fn fake_refusal(code: &str, message: &str) -> ConsentError {
     ConsentError::Refused {
         code: code.into(),
@@ -703,6 +752,11 @@ impl FakeAccessRequest {
                 sandbox_escape
                     .validate()
                     .map_err(|message| invalid(message))?;
+                for path in [&sandbox_escape.cwd, &sandbox_escape.shell] {
+                    if !approvals_accepts_path(path) {
+                        return Err(invalid("invalid sandbox_escape path"));
+                    }
+                }
             }
             Self::MacosPermission {
                 folder,
@@ -744,11 +798,7 @@ impl FakeAccessRequest {
                 if !matches!(operation.as_str(), "read" | "write" | "exec") {
                     return Err(invalid("operation must be read, write or exec"));
                 }
-                if paths.len() > 16
-                    || paths
-                        .iter()
-                        .any(|p| !p.starts_with('/') || p.contains('\0'))
-                {
+                if paths.len() > 16 || paths.iter().any(|path| !approvals_accepts_path(path)) {
                     return Err(invalid("paths must contain at most 16 absolute paths"));
                 }
                 if (operation == "exec") != command.is_some()
@@ -810,7 +860,6 @@ impl FakeCingulate {
             .collect()
     }
 
-    #[cfg(unix)]
     fn answer(&self, call_key: &str, reply: Value) {
         let mut state = self.state.lock().unwrap();
         let id = state.asks[call_key].clone();
@@ -825,6 +874,15 @@ impl FakeCingulate {
         state.calls.push((method.to_string(), params.clone()));
         match method {
             "consent.request" => {
+                let filed_path = params["paths"][0]
+                    .as_str()
+                    .or_else(|| params["sandbox_escape"]["cwd"].as_str());
+                if state.unix_paths_only && filed_path.is_some_and(|path| !path.starts_with('/')) {
+                    return Err(fake_refusal(
+                        "elicitation_invalid_request",
+                        "paths must contain at most 16 absolute paths",
+                    ));
+                }
                 let key = match FakeAccessRequest::decode(params)? {
                     FakeAccessRequest::SandboxEscape { sandbox_escape } => {
                         return Ok(Some(
@@ -1158,7 +1216,6 @@ fn read_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     aft_tools::commands::read::handle_read(&request, ctx)
 }
 
-#[cfg(unix)]
 fn scope_dispatch(request: RawRequest, ctx: &AppContext) -> Response {
     match request.command.as_str() {
         "read" => read_dispatch(request, ctx),
@@ -1216,7 +1273,6 @@ impl Fixture {
         receive_tool_reply(self.send_read(identity, path, corr).await).await
     }
 
-    #[cfg(unix)]
     async fn retry_answered_read(
         &self,
         identity: &RouteIdentity,
@@ -1267,7 +1323,6 @@ impl Fixture {
             .await
     }
 
-    #[cfg(unix)]
     async fn tool(&self, name: &str, arguments: Value, corr: u64) -> Value {
         self.checkout_tool(&self.worker, name, arguments, corr, scope_dispatch)
             .await
@@ -1490,7 +1545,6 @@ impl Fixture {
         aft_engine::db::access_grants::list(&conn, &access_grants::scope_key(&self.worker)).unwrap()
     }
 
-    #[cfg(unix)]
     async fn allow_read_scope(&self) {
         set_hold_budget_for_test(Some(Duration::from_millis(100)));
         let target = self.head_root.join("shared.txt");
@@ -1505,13 +1559,11 @@ impl Fixture {
         assert!(text(&allowed).contains("head-owned contents"), "{allowed}");
     }
 
-    #[cfg(unix)]
     async fn settled_read(&self, identity: &RouteIdentity, path: &Path, corr: u64) -> Value {
         self.settled_reply(self.send_read(identity, path, corr))
             .await
     }
 
-    #[cfg(unix)]
     async fn settled_reply(
         &self,
         send: impl Future<Output = mpsc::Receiver<WriterFrame>>,
@@ -1961,7 +2013,6 @@ async fn consent_parked_ask_only_scope_goodbye_ended_withdraws_and_refuses_retry
     worker.abort();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_held_call_becomes_pending_and_retry_runs_after_allow_once() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2009,7 +2060,6 @@ async fn consent_held_call_becomes_pending_and_retry_runs_after_allow_once() {
     assert_ne!(requests[2]["call_key"], json!(call_key));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_late_folder_approval_covers_a_later_file_without_another_ask() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2044,7 +2094,6 @@ async fn consent_late_folder_approval_covers_a_later_file_without_another_ask() 
     assert_eq!(f.fake.calls("consent.request").len(), 1);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_late_folder_deny_refusal_and_once_grant_no_reusable_access() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2070,7 +2119,6 @@ async fn consent_late_folder_deny_refusal_and_once_grant_no_reusable_access() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2108,7 +2156,6 @@ async fn consent_late_folder_approval_is_confined_to_its_scope_and_epoch() {
     assert_eq!(f.fake.calls("consent.request").len(), 3);
 }
 
-#[cfg(unix)]
 fn reopen_consent_database(f: &Fixture) {
     f.ctx.set_db(Arc::new(aft_engine::db::DbMutex::new(
         aft_engine::db::open(&f.dir.path().join("store").join("aft.db")).unwrap(),
@@ -2120,7 +2167,6 @@ fn reopen_consent_database(f: &Fixture) {
         .remove(&(scope.owner, scope.scope_ref, scope.epoch));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_late_folder_approval_is_applied_on_restart_without_a_retry() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2149,7 +2195,6 @@ async fn consent_late_folder_approval_is_applied_on_restart_without_a_retry() {
     assert_eq!(f.fake.calls("consent.request").len(), 2);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_late_folder_approval_never_grants_an_ended_scope_on_restart() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2179,7 +2224,6 @@ async fn consent_late_folder_approval_never_grants_an_ended_scope_on_restart() {
     assert!(f.worker_grants().is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_answer_within_the_budget_runs_the_held_call() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
@@ -2237,7 +2281,6 @@ fn consent_covering_withdraw_log_names_grant_without_raw_path() {
     assert!(!line.contains("/tmp/scope"), "{line}");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_folder_grant_settles_and_withdraws_covered_sibling() {
     folder_grant_settles_and_withdraws_covered_sibling(false).await;
@@ -2345,13 +2388,11 @@ async fn consent_folder_grant_resumes_all_three_parallel_covered_reads_once() {
     assert!(f.asks().is_empty(), "all four approvals were consumed");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn consent_folder_grant_recovery_resends_the_unreceipted_sibling_key() {
     folder_grant_settles_and_withdraws_covered_sibling(true).await;
 }
 
-#[cfg(unix)]
 fn assert_two_sibling_consent_asks(f: &Fixture, a: &Path, b: &Path) -> Vec<Value> {
     let requests = f.fake.calls("consent.request");
     let mut distinct = HashMap::new();
@@ -2380,7 +2421,6 @@ fn assert_two_sibling_consent_asks(f: &Fixture, a: &Path, b: &Path) -> Vec<Value
     requests
 }
 
-#[cfg(unix)]
 async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted: bool) {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
@@ -2599,7 +2639,6 @@ async fn consent_folder_grant_withdraws_sibling_after_delayed_request_reply() {
 
 /// The call key of the consent request for `file_name`. Parallel calls file
 /// their requests in either order, so a test must not take the first one.
-#[cfg(unix)]
 fn call_key_for_file(requests: &[Value], file_name: &str) -> String {
     requests
         .iter()
@@ -3207,14 +3246,12 @@ async fn assert_claim_cleared_then_retry(f: &mut Fixture, target: &Path, corr: u
 
 /// Models route cleanup after a consent reply has arrived but before the
 /// transport returns it to the held tool call.
-#[cfg(unix)]
 struct ReceiptGate {
     fake: Arc<FakeCingulate>,
     received: Arc<Notify>,
     release: Arc<Notify>,
 }
 
-#[cfg(unix)]
 impl ConsentTransport for ReceiptGate {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         self.call_with_receipt(call, Box::new(|record| Box::pin(async { Ok(record) })))

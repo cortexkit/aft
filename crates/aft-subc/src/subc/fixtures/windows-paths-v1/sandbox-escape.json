@@ -1,0 +1,549 @@
+{
+  "local_desktop": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "run_once",
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredChoiceId": "run_once",
+            "answeredSurface": "operator_app",
+            "createdAtMs": 10000,
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 610000,
+            "facts": [],
+            "kind": "sandbox_escape",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              },
+              {
+                "effect": "grant",
+                "id": "always_programs",
+                "label": "Always allow these programs for this project"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "sandboxEscape": {
+              "always_programs": {
+                "programs": [
+                  "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+                ],
+                "project_root": "C:\\Users\\zoe\\garden",
+                "worktrees": [
+                  "C:\\Users\\zoe\\garden-spring",
+                  "\\\\server\\share\\garden"
+                ]
+              },
+              "background": false,
+              "call_key": "windows-sandbox",
+              "command": "make report",
+              "cwd": "C:\\Users\\zoe\\garden",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Build the garden report.",
+              "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+            },
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      },
+      "route": "local_desktop"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "kind": "sandbox_escape",
+        "sandbox_escape": {
+          "always_programs": {
+            "programs": [
+              "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+            ],
+            "project_root": "C:\\Users\\zoe\\garden",
+            "worktrees": [
+              "C:\\Users\\zoe\\garden-spring",
+              "\\\\server\\share\\garden"
+            ]
+          },
+          "background": false,
+          "call_key": "windows-sandbox",
+          "command": "make report",
+          "cwd": "C:\\Users\\zoe\\garden",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "reason": "Build the garden report.",
+          "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+        }
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_1",
+          "expiresAtMs": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "sandboxEscape": {
+            "always_programs": {
+              "programs": [
+                "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+              ],
+              "project_root": "C:\\Users\\zoe\\garden",
+              "worktrees": [
+                "C:\\Users\\zoe\\garden-spring",
+                "\\\\server\\share\\garden"
+              ]
+            },
+            "background": false,
+            "call_key": "windows-sandbox",
+            "command": "make report",
+            "cwd": "C:\\Users\\zoe\\garden",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Build the garden report.",
+            "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+          },
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        }
+      },
+      "route": "local_desktop"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_choice_id": "run_once",
+          "answered_surface": "operator_app",
+          "answered_uptime_ms": 0,
+          "created_at_ms": 10000,
+          "default": "decline",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "requester_label": "reserved:aft",
+          "sandbox_escape": {
+            "always_programs": {
+              "programs": [
+                "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+              ],
+              "project_root": "C:\\Users\\zoe\\garden",
+              "worktrees": [
+                "C:\\Users\\zoe\\garden-spring",
+                "\\\\server\\share\\garden"
+              ]
+            },
+            "background": false,
+            "call_key": "windows-sandbox",
+            "command": "make report",
+            "cwd": "C:\\Users\\zoe\\garden",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Build the garden report.",
+            "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+          },
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        }
+      },
+      "route": "requester"
+    }
+  },
+  "phone": {
+    "answer": {
+      "method": "consent.answer",
+      "params": {
+        "choiceId": "always_programs",
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always"
+        ],
+        "elicitationId": "el_1",
+        "includeWorktrees": true
+      },
+      "reply": {
+        "result": {
+          "alreadyAnswered": false,
+          "elicitation": {
+            "answeredAtMs": 11000,
+            "answeredChoiceId": "always_programs",
+            "answeredDevice": "11111111111111111111111111111111",
+            "createdAtMs": 10000,
+            "default": "decline",
+            "elicitationId": "el_1",
+            "expiresAtMs": 610000,
+            "facts": [],
+            "includeWorktrees": true,
+            "kind": "sandbox_escape",
+            "lateExecution": "notify_only",
+            "materialDamage": false,
+            "onExpiry": "deny",
+            "options": [
+              {
+                "effect": "grant",
+                "id": "run_once",
+                "label": "Run once"
+              },
+              {
+                "effect": "decline",
+                "id": "decline",
+                "label": "Don't run"
+              },
+              {
+                "effect": "grant",
+                "id": "always_programs",
+                "label": "Always allow these programs for this project"
+              }
+            ],
+            "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+            "requesterLabel": "reserved:aft",
+            "requesterName": "Agent Foundational Toolkit",
+            "sandboxEscape": {
+              "always_programs": {
+                "programs": [
+                  "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+                ],
+                "project_root": "C:\\Users\\zoe\\garden",
+                "worktrees": [
+                  "C:\\Users\\zoe\\garden-spring",
+                  "\\\\server\\share\\garden"
+                ]
+              },
+              "background": false,
+              "call_key": "windows-sandbox",
+              "command": "make report",
+              "cwd": "C:\\Users\\zoe\\garden",
+              "escapes_level": "standard",
+              "expires_in_ms": 600000,
+              "reason": "Build the garden report.",
+              "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+            },
+            "scope": {},
+            "state": "answered",
+            "subject": {
+              "agentId": "agent-alf",
+              "headAgentId": "agent-alf",
+              "label": "ALF"
+            },
+            "target": {
+              "kind": "sandbox_escape",
+              "label": "Shell command"
+            },
+            "title": "Run one command outside the sandbox?",
+            "urgency": "normal"
+          },
+          "ok": true
+        }
+      },
+      "route": "phone"
+    },
+    "file": {
+      "method": "consent.request",
+      "params": {
+        "kind": "sandbox_escape",
+        "sandbox_escape": {
+          "always_programs": {
+            "programs": [
+              "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+            ],
+            "project_root": "C:\\Users\\zoe\\garden",
+            "worktrees": [
+              "C:\\Users\\zoe\\garden-spring",
+              "\\\\server\\share\\garden"
+            ]
+          },
+          "background": false,
+          "call_key": "windows-sandbox",
+          "command": "make report",
+          "cwd": "C:\\Users\\zoe\\garden",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "reason": "Build the garden report.",
+          "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+        }
+      },
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "requester"
+    },
+    "get": {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "sandbox-escape-approval",
+          "sandbox-escape-always"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_1",
+          "expiresAtMs": 610000,
+          "facts": [],
+          "kind": "sandbox_escape",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "requesterLabel": "reserved:aft",
+          "requesterName": "Agent Foundational Toolkit",
+          "sandboxEscape": {
+            "always_programs": {
+              "programs": [
+                "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+              ],
+              "project_root": "C:\\Users\\zoe\\garden",
+              "worktrees": [
+                "C:\\Users\\zoe\\garden-spring",
+                "\\\\server\\share\\garden"
+              ]
+            },
+            "background": false,
+            "call_key": "windows-sandbox",
+            "command": "make report",
+            "cwd": "C:\\Users\\zoe\\garden",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Build the garden report.",
+            "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+          },
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "agentId": "agent-alf",
+            "headAgentId": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        }
+      },
+      "route": "phone"
+    },
+    "requester_get": {
+      "method": "consent.get",
+      "params": {
+        "elicitation_id": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answered_at_ms": 11000,
+          "answered_choice_id": "always_programs",
+          "answered_device": "11111111111111111111111111111111",
+          "answered_uptime_ms": 0,
+          "created_at_ms": 10000,
+          "default": "decline",
+          "elicitation_id": "el_1",
+          "expires_at_ms": 610000,
+          "facts": [],
+          "include_worktrees": true,
+          "kind": "sandbox_escape",
+          "late_execution": "notify_only",
+          "material_damage": false,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "run_once",
+              "label": "Run once"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Don't run"
+            },
+            {
+              "effect": "grant",
+              "id": "always_programs",
+              "label": "Always allow these programs for this project"
+            }
+          ],
+          "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+          "requester_label": "reserved:aft",
+          "sandbox_escape": {
+            "always_programs": {
+              "programs": [
+                "C:\\Program Files\\Git\\usr\\bin\\make.exe"
+              ],
+              "project_root": "C:\\Users\\zoe\\garden",
+              "worktrees": [
+                "C:\\Users\\zoe\\garden-spring",
+                "\\\\server\\share\\garden"
+              ]
+            },
+            "background": false,
+            "call_key": "windows-sandbox",
+            "command": "make report",
+            "cwd": "C:\\Users\\zoe\\garden",
+            "escapes_level": "standard",
+            "expires_in_ms": 600000,
+            "reason": "Build the garden report.",
+            "shell": "C:\\Program Files\\Git\\bin\\bash.exe"
+          },
+          "scope": {},
+          "state": "answered",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "sandbox_escape",
+            "label": "Shell command"
+          },
+          "title": "Run one command outside the sandbox?",
+          "urgency": "normal"
+        }
+      },
+      "route": "requester"
+    }
+  }
+}

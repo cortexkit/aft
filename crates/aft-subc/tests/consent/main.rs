@@ -34,7 +34,6 @@ mod prelude {
         policy_path::policy_path,
         protocol::{RawRequest, Response},
     };
-    #[cfg(unix)]
     pub(crate) use aft_engine::db::access_asks::AskKey;
     pub(crate) use aft_engine::{
         access_policy::{
@@ -50,9 +49,9 @@ mod prelude {
         sandbox_spawn::{AuthenticatedPrincipal, PrincipalTrust},
     };
     pub(crate) use aft_subc::testing::{
-        access_grants, active_tool_call_is_registered, bash, call_policy, codemode, control_flags,
-        drain, handle_tool_call, permissions, persistence, remote_policy, route_key, standalone,
-        tool_provider,
+        access_grants, active_tool_call_is_registered, bash, call_policy, cancel_active_tool_call,
+        cancel_all_active_tool_calls, codemode, control_flags, drain, handle_tool_call,
+        permissions, persistence, remote_policy, route_key, standalone, tool_provider,
         wire::{WriterFrame, WriterSender},
         ActiveToolCalls, BindTrust, DecodedFrame, DeferredResponseSender, DispatchFn,
         DispatchPathMetrics, PendingDeferredSetups, PersistentCancelSignal, ReclaimedRoutes,
@@ -62,12 +61,15 @@ mod prelude {
     pub(crate) use aft_subc::{
         subc::SubcError,
         testing::{
-            cancel_active_tool_call, cancel_all_active_tool_calls, readiness, run_module_loop,
-            run_scope, scope_describe, ModuleLoopExit, QuiescedLsp, HELLO_CORR,
+            readiness, run_module_loop, run_scope, scope_describe, ModuleLoopExit, QuiescedLsp,
+            HELLO_CORR,
         },
     };
     pub(crate) use aft_tools::run_tool_call::{finish_tool_call_response, PhaseTrace};
     pub(crate) use serde_json::{json, Value};
+    pub(crate) use std::future::Future;
+    #[cfg(unix)]
+    pub(crate) use std::sync::atomic::AtomicU64;
     pub(crate) use std::{
         collections::HashMap,
         path::{Path, PathBuf},
@@ -77,8 +79,6 @@ mod prelude {
         },
         time::{Duration, Instant},
     };
-    #[cfg(unix)]
-    pub(crate) use std::{future::Future, sync::atomic::AtomicU64};
     pub(crate) use subc_protocol::{
         scope::ScopeSelector, Frame, FrameType, Principal, PROTOCOL_VERSION,
     };

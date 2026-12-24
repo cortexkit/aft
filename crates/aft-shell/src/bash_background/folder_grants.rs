@@ -52,7 +52,10 @@ impl TaskFolderGrants {
         self.owner == scope.owner
             && self.scope_ref == scope.scope_ref
             && self.epoch == scope.epoch
-            && self.paths.iter().any(|granted| granted == path)
+            && self.paths.iter().any(|granted| {
+                // The revoke may name the folder in other letter case.
+                crate::policy_path::same_permission_path(granted, path)
+            })
     }
 }
 

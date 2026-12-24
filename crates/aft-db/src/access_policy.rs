@@ -384,12 +384,13 @@ impl AccessGrant {
         self.covers(operation, path) && (self.kind == GrantKind::Subtree || kind == GrantKind::File)
     }
     /// Whether this capability lets `operation` touch `path`. Write implies
-    /// read, and a subtree matches by whole path component.
+    /// read, and a subtree matches by whole path component, on Windows
+    /// without regard to letter case.
     pub fn covers(&self, operation: AccessOperation, path: &Path) -> bool {
         (self.operation == AccessOperation::Write || operation == AccessOperation::Read)
             && match self.kind {
-                GrantKind::File => path == self.path,
-                GrantKind::Subtree => path.starts_with(&self.path),
+                GrantKind::File => same_permission_path(path, &self.path),
+                GrantKind::Subtree => permission_reaches(path, &self.path),
             }
     }
 }
@@ -1760,7 +1761,7 @@ pub fn expand_home(path: &Path, home: &Path) -> PathBuf {
     }
 }
 
-use crate::policy_path::policy_path;
+use crate::policy_path::{permission_reaches, policy_path, same_permission_path};
 
 pub struct StoragePaths;
 
