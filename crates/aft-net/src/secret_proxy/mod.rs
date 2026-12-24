@@ -16,8 +16,9 @@
 //! If the vault has no key for a granted label, a placeholder in a header or
 //! the request target refuses the request. One that stands only in an inspected
 //! JSON body goes out as plain text. Both are named in the command's result.
-//! Requests to other ports than 443 never pass here: tunnels are passed on
-//! unread, and plain HTTP is refused.
+//! A tunnel to another port than 443 is opened only if the vault says that a
+//! key of the command may go to that host and port (see `ports`). Every other
+//! one is passed on unread. Plain HTTP is refused on every port.
 //!
 //! # Memory boundary
 //!
@@ -64,6 +65,7 @@ mod git_request;
 mod limits;
 mod local;
 mod peer;
+mod ports;
 mod request;
 mod response;
 pub(crate) mod unfilled;
@@ -211,6 +213,7 @@ pub(crate) struct State {
     // echoed keys; they never authorize or supply another upstream request.
     patterns: Mutex<Vec<(String, Zeroizing<Vec<u8>>)>>,
     unfilled: Mutex<unfilled::Unfilled>,
+    ports: ports::KnownPorts,
     #[cfg(any(test, feature = "test-support"))]
     headers_sensitive: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -542,6 +545,7 @@ impl SecretProxy {
             requests: Arc::new(tokio::sync::Semaphore::new(limits::REQUESTS)),
             patterns: Mutex::new(Vec::new()),
             unfilled: Mutex::default(),
+            ports: ports::KnownPorts::default(),
             #[cfg(any(test, feature = "test-support"))]
             headers_sensitive: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -894,7 +898,7 @@ async fn connect(
     }) {
         return refused(Reason::HostMismatch);
     }
-    let intercepted = state.is_https_port(authority.port);
+    let intercepted = state.opens(&authority).await;
     let git_peer: Option<GitPeer> = state.local.as_ref().and_then(|local| {
         let peer = local.git_peer(caller.as_ref()?)?;
         local.recheck(&peer).then_some(peer)
@@ -940,6 +944,8 @@ async fn connect(
             });
             let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
         } else if let Some(tls) = tls {
+            // A client that speaks no TLS here ends its connection. The service
+            // hasn't been contacted yet, so none of its bytes go out.
             let Ok(tls) = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
                 .accept(io)
                 .await
@@ -1032,7 +1038,7 @@ pub(crate) fn secret_bytes(bytes: Zeroizing<Vec<u8>>) -> Bytes {
 }
 
 // Brackets belong to an HTTP authority, not an IP SAN, socket lookup or TLS name.
-pub(super) fn network_host(host: &str) -> &str {
+pub(crate) fn network_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)

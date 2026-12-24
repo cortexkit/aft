@@ -9,6 +9,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use hyper::{Request, Response};
+use secret_rules::scope::DEFAULT_PORT;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::diagnostics::{scrubbed_refusal_body, Reason};
@@ -29,15 +30,28 @@ const HOST_BYTES: usize = 255;
 pub(crate) enum Cause {
     /// The vault answered `not_found`, with the reason if it gave one.
     NoKey(Option<NotFoundReason>),
-    /// The request went to another port than the HTTPS port, so AFT never asked.
+    /// No key of the command may go to this port, or the vault says so of the
+    /// one that the request names.
     Port(u16),
+    /// The request was plain HTTP to this port, so AFT never asked.
+    PlainHttp(u16),
 }
 
 impl Cause {
     pub(super) fn reason(self) -> Reason {
         match self {
             Self::NoKey(reason) => Reason::KeyNotFilled(reason),
-            Self::Port(_) => Reason::HttpsPortOnly,
+            Self::Port(_) => Reason::PortNotAllowed,
+            Self::PlainHttp(_) => Reason::HttpsOnly,
+        }
+    }
+
+    /// The vault's `not_found` for a request to `port`. On another port than 443
+    /// the key's rule has to name the port, so that is what the person can add.
+    pub(crate) fn not_found(reason: Option<NotFoundReason>, port: u16) -> Self {
+        match reason {
+            Some(NotFoundReason::OtherDestination) if port != DEFAULT_PORT => Self::Port(port),
+            reason => Self::NoKey(reason),
         }
     }
 
@@ -47,6 +61,13 @@ impl Cause {
         self == other || matches!((self, other), (Self::NoKey(_), Self::NoKey(_)))
     }
 }
+
+/// Why a request or a tunnel to this port got no key.
+pub(super) const PORT_NOT_ALLOWED: &str = "the key isn't allowed for this port.";
+/// The same for a tunnel when several keys could have been meant.
+const PORT_NOT_ALLOWED_KEYS: &str = "the keys aren't allowed for this port.";
+/// Why a plain-HTTP request got no key. Adding its port to the key wouldn't help.
+pub(super) const HTTPS_ONLY: &str = "AFT fills keys in only over HTTPS.";
 
 /// Why the vault didn't give the key. A vault that says no reason can mean any
 /// of them, so that sentence covers the name and the site.
@@ -65,10 +86,8 @@ pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
 pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String {
     let (site, why) = match cause {
         Cause::NoKey(reason) => (host.to_owned(), no_key_sentence(reason)),
-        Cause::Port(port) => (
-            format!("{host}:{port}"),
-            "AFT fills keys in only on HTTPS port 443.",
-        ),
+        Cause::Port(port) => (format!("{host}:{port}"), PORT_NOT_ALLOWED),
+        Cause::PlainHttp(port) => (format!("{host}:{port}"), HTTPS_ONLY),
     };
     let ending = match (sent, cause) {
         (true, _) => "The request went out with the key's name as plain text.",
@@ -81,14 +100,17 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
         (false, Cause::NoKey(Some(NotFoundReason::OtherDestination))) => {
             "The request wasn't sent. Ask the person to add the site to the key."
         }
-        (false, Cause::NoKey(Some(NotFoundReason::NoFonso)) | Cause::Port(_)) => {
+        (false, Cause::Port(_)) => {
+            "The request wasn't sent. Ask the person to add the port to the key."
+        }
+        (false, Cause::NoKey(Some(NotFoundReason::NoFonso)) | Cause::PlainHttp(_)) => {
             "The request wasn't sent."
         }
     };
     format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
 }
 
-/// The line about a tunnel to another port. AFT only passes its bytes on, so the
+/// The line about a tunnel that AFT didn't open. AFT only passes its bytes on, so the
 /// line can't say whether a request in it named a key.
 fn tunnel_line(labels: &[String], host: &str, port: u16) -> String {
     let named: Vec<_> = labels
@@ -96,18 +118,20 @@ fn tunnel_line(labels: &[String], host: &str, port: u16) -> String {
         .take(NAMED)
         .map(|label| format!("`{label}`"))
         .collect();
-    let (keys, one) = match (named.as_slice(), labels.len() - named.len()) {
-        ([key], _) => (format!("key {key}"), "the key"),
+    let (keys, why, one) = match (named.as_slice(), labels.len() - named.len()) {
+        ([key], _) => (format!("key {key}"), PORT_NOT_ALLOWED, "the key"),
         ([first @ .., last], 0) => (
             format!("keys {} and {last}", first.join(", ")),
+            PORT_NOT_ALLOWED_KEYS,
             "one of the keys",
         ),
         (_, more) => (
             format!("keys {} and {more} more", named.join(", ")),
+            PORT_NOT_ALLOWED_KEYS,
             "one of the keys",
         ),
     };
-    format!("The saved {keys} can't be filled in for {host}:{port}: AFT fills keys in only on HTTPS port 443. AFT can't see this connection: if the request named {one}, it went out with the key's name as plain text.")
+    format!("The saved {keys} can't be filled in for {host}:{port}: {why} AFT can't see this connection: if the request named {one}, it went out with the key's name as plain text.")
 }
 
 /// The log's line about the same event. The caller scrubs `label` and `host`;
@@ -127,7 +151,7 @@ pub(crate) fn log_line(
     let detail = match cause {
         Cause::NoKey(None) => String::new(),
         Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
-        Cause::Port(port) => format!(" port={port}"),
+        Cause::Port(port) | Cause::PlainHttp(port) => format!(" port={port}"),
     };
     let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
     format!(
@@ -365,9 +389,9 @@ pub(super) fn refuse_plain_http<B>(request: &Request<B>, state: &State) -> Optio
         .collect();
     let first = named.first()?;
     for label in &named {
-        state.key_unfilled(label, &host, Cause::Port(port), false);
+        state.key_unfilled(label, &host, Cause::PlainHttp(port), false);
     }
-    let body = scrubbed_refusal_body(state, Reason::HttpsPortOnly, first, &host).ok()?;
+    let body = scrubbed_refusal_body(state, Reason::HttpsOnly, first, &host).ok()?;
     Some(super::refusal(body))
 }
 

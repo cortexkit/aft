@@ -1,0 +1,105 @@
+[
+  {
+    "case": "every-key",
+    "exchange": {
+      "reply": {
+        "targets": [
+          {
+            "host": "2001:db8::1",
+            "port": 8443
+          },
+          {
+            "host": "nas.home.example",
+            "port": 80
+          },
+          {
+            "host": "nas.home.example",
+            "port": 8443
+          }
+        ]
+      },
+      "request": {
+        "method": "secret.targets",
+        "params": {
+          "names": [
+            "name-and-port",
+            "ipv4",
+            "ipv6-and-port",
+            "mixed"
+          ],
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "an-address-on-443",
+    "exchange": {
+      "reply": {
+        "targets": []
+      },
+      "request": {
+        "method": "secret.targets",
+        "params": {
+          "names": [
+            "ipv4"
+          ],
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          }
+        }
+      }
+    }
+  },
+  {
+    "case": "an-unknown-name",
+    "exchange": {
+      "reply": {
+        "targets": []
+      },
+      "request": {
+        "method": "secret.targets",
+        "params": {
+          "names": [
+            "absent"
+          ],
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          }
+        }
+      }
+    }
+  }
+]

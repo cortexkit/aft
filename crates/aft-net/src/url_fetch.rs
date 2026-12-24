@@ -1703,7 +1703,7 @@ aft_base::test_support_visibility! {
 ///
 /// Returns the URL to send when a rule substitutes a key into this hop, or
 /// `None` to send `current` itself. A hop whose placeholder gets no key, from
-/// the vault or because of its port, is refused. A released key whose location
+/// the vault or because it is plain HTTP, is refused. A released key whose location
 /// is elsewhere in the query leaves the placeholder as it is.
 /// Only `query` rules substitute; another location refuses before any card or
 /// releasing retry. Each scanned label gets one audit record for the hop,
@@ -1740,7 +1740,7 @@ fn secret_hop(
             let site = current.host_str().zip(current.port_or_known_default());
             return Err(match site.filter(|_| current.scheme() != "https") {
                 Some((host, port)) => {
-                    unfilled_refusal(missing.map(|label| (label, Cause::Port(port))), host, held)
+                    unfilled_refusal(missing.map(|label| (label, Cause::PlainHttp(port))), host, held)
                 }
                 None => secret_fetch_refused("malformed_host", logical),
             });
@@ -1761,22 +1761,20 @@ fn secret_hop(
     let mut rules = Vec::new();
     let mut materials = Vec::new();
     let normalized = normalize_request_target(path).map_err(|_| refused(held, "malformed_path"))?;
+    let port = authority.port;
+    #[cfg(any(test, feature = "test-support"))]
+    let port = if secrets.test_https_port == Some(port) {
+        443
+    } else {
+        port
+    };
     let addressed = crate::secret::ApiKeyTarget {
         scheme: "https".into(),
-        host: authority.host.clone(),
-        port: Some(443),
+        host: crate::secret::port_targets::vault_host(&authority.host),
+        port: Some(port),
         path: String::from_utf8(normalized.wire).map_err(|_| refused(held, "malformed_path"))?,
     };
     let eligible: Vec<String> = secrets.labels.iter().filter(named).cloned().collect();
-    let https_port = authority.port == 443;
-    #[cfg(any(test, feature = "test-support"))]
-    let https_port = https_port || secrets.test_https_port == Some(authority.port);
-    if !https_port && !eligible.is_empty() {
-        let _ = refused(held, "port");
-        let cause = Cause::Port(authority.port);
-        let missing = eligible.iter().map(|label| (label, cause));
-        return Err(unfilled_refusal(missing, &authority.host, held));
-    }
     let answers = crate::secret::fetch::use_current_secret_labels(
         secrets.vault.clone(),
         &eligible,
@@ -1790,7 +1788,7 @@ fn secret_hop(
         .filter_map(|(label, answer)| match answer {
             crate::secret::fetch::FetchDecision::Proceed(crate::secret::UseAnswer::NotFound(
                 reason,
-            )) => Some((label, Cause::NoKey(*reason))),
+            )) => Some((label, Cause::not_found(*reason, port))),
             _ => None,
         })
         .collect();
@@ -1828,7 +1826,7 @@ fn secret_hop(
                 .map_err(|_| refused(held, "replacement_discloses_key"))?;
             rules.push(LabelRule {
                 label: label.clone(),
-                host: addressed.host.clone(),
+                host: authority.host.clone(),
                 port: authority.port,
                 path_prefix: addressed.path.clone(),
                 location,

@@ -251,9 +251,6 @@ fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
     let server = serve(&fixture.tls, |_| Some(markdown(b"# Page\n")));
     let port = server.addr.port();
     let routes = [("api.secret.test", server.addr)];
-    let port_reason = |site: &str| {
-        format!("The saved key `test` wasn't filled in for {site}: AFT fills keys in only on HTTPS port 443. The request wasn't sent.")
-    };
     let other_destination = Some(crate::secret::NotFoundReason::OtherDestination);
     for (url, reason, vault_calls, expected) in [
         (
@@ -278,7 +275,7 @@ fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
             format!("http://api.secret.test/doc.md?key={PLACEHOLDER}"),
             other_destination,
             0,
-            port_reason("api.secret.test:80"),
+            "The saved key `test` wasn't filled in for api.secret.test:80: AFT fills keys in only over HTTPS. The request wasn't sent.".into(),
         ),
     ] {
         for command in ["outline", "zoom"] {
@@ -560,6 +557,47 @@ fn a_gzip_answer_to_an_identity_request_is_decoded_and_scrubbed() {
 }
 
 #[test]
+fn a_redirect_to_another_port_gets_the_key_only_if_a_rule_names_that_address() {
+    // Without this setting a fetch never reaches a private address.
+    let fixture = fixture(crate::config::Config {
+        url_fetch_allow_private: true,
+        ..Default::default()
+    });
+    let nas = serve(&fixture.tls, |_| Some(markdown(b"# Page\n")));
+    let other = serve(&fixture.tls, |_| Some(markdown(b"# Other\n")));
+    let locations =
+        [nas.addr, other.addr].map(|addr| format!("https://{addr}/v1/doc.md?key={PLACEHOLDER}"));
+    let api = serve(&fixture.tls, move |target| {
+        let index = usize::from(target.starts_with("/other"));
+        Some(http("302 Found", &[("Location", &locations[index])], b""))
+    });
+    let routes = [("api.secret.test", api.addr)];
+    let vault = granted_vault(rule("api.secret.test", 443, "/"));
+    vault.set_answer(
+        "test",
+        FakeReply::Rules(vec![
+            rule("api.secret.test", 443, "/"),
+            rule("127.0.0.1", nas.addr.port(), "/v1"),
+        ]),
+    );
+    let fetch = |path: &str| {
+        let url = format!("https://api.secret.test/{path}?key={PLACEHOLDER}");
+        let req = request("outline", &url, serde_json::json!({}));
+        run(&fixture, &vault, &routes, &req, true)
+    };
+    let filled = fetch("nas");
+    assert!(filled.response.success, "{}", filled.text());
+    assert_eq!(nas.targets(), [format!("/v1/doc.md?key={ENCODED_KEY}")]);
+    let refused = fetch("other");
+    assert!(
+        refused.text().contains(&unfilled("127.0.0.1")),
+        "{}",
+        refused.text()
+    );
+    assert!(other.targets().is_empty());
+}
+
+#[test]
 fn redirects_off_the_rule_and_bad_locations_never_carry_the_key() {
     let fixture = fixture(Default::default());
     let key = String::from_utf8_lossy(KEY).into_owned();
@@ -598,10 +636,7 @@ fn redirects_off_the_rule_and_bad_locations_never_carry_the_key() {
                 assert!(text.contains(PLACEHOLDER), "{text}");
             }
             "out" => assert!(text.contains(&unfilled("api.secret.test")), "{text}"),
-            _ => assert!(
-                text.contains(&format!("other.secret.test:{other_port}: AFT fills keys in only on HTTPS port 443. The request wasn't sent.")),
-                "{text}"
-            ),
+            _ => assert!(text.contains(&unfilled("other.secret.test")), "{text}"),
         }
     }
     // Only the first hop of each fetch, on the approved prefix, got

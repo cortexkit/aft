@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use secret_rules::audit::AuditRecordV1;
 
+use super::port_targets::{self, PortTargets};
 use super::vault_card::VaultFault;
 use super::wire::{
     self, ApiKeyTarget, ApprovalRequest, FiledCard, NotFoundReason, ReleasedApiKey,
@@ -118,6 +119,16 @@ pub trait SecretVault: Send + Sync {
         target: &ApiKeyTarget,
     ) -> UseAnswer;
 
+    /// The hosts on other ports than 443 that the named keys may go to. Without
+    /// an answer AFT opens no connection to such a port.
+    fn port_targets(
+        &self,
+        _scope: &crate::secret::SecretScope,
+        _names: &[String],
+    ) -> Result<PortTargets, VaultFault> {
+        Err(VaultFault::NoRoute)
+    }
+
     /// Hand one record to the vault's audit sink.
     fn audit(&self, record: &AuditRecordV1) -> Result<(), AuditError>;
 
@@ -187,6 +198,14 @@ pub trait SecretUseTransport: Send + Sync {
     /// Send `params` as a `secret.use` call and return the reply body: either
     /// `{"result": …}` or an error object (§15, §1a).
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String>;
+
+    /// Send `params` as a `secret.targets` call and return the reply body.
+    fn secret_targets(
+        &self,
+        _params: serde_json::Value,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        Err("secret.targets unavailable".into())
+    }
 
     /// Send one `secret.ssh_sign` request and return only that call's reply.
     /// The signed reply has no key member, so transports must preserve this
@@ -311,6 +330,22 @@ impl SecretVault for SubcSecretVault {
             }),
             Err(fault) => UseAnswer::Failed(fault),
         }
+    }
+
+    fn port_targets(
+        &self,
+        scope: &crate::secret::SecretScope,
+        names: &[String],
+    ) -> Result<PortTargets, VaultFault> {
+        let mut targets = PortTargets::default();
+        for names in names.chunks(port_targets::NAMES) {
+            let body = self
+                .transport
+                .secret_targets(port_targets::params(names, scope.stamp()))
+                .map_err(|detail| VaultFault::from_transport(&detail))?;
+            targets.extend(port_targets::parse(&body)?);
+        }
+        Ok(targets)
     }
 
     fn audit(&self, _record: &AuditRecordV1) -> Result<(), AuditError> {

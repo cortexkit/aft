@@ -236,8 +236,8 @@ async fn prepare_and_send(
     let path = normalize_request_target(path).map_err(|_| fail())?;
     let addressed = crate::secret::ApiKeyTarget {
         scheme: "https".into(),
-        host: authority.host.clone(),
-        port: Some(443),
+        host: crate::secret::port_targets::vault_host(&authority.host),
+        port: Some(state.vault_port(authority.port)),
         path: String::from_utf8(path.wire).map_err(|_| fail())?,
     };
     // In an oversized JSON body, discover labels only within the first 1 MiB.
@@ -287,59 +287,55 @@ async fn prepare_and_send(
         let refusing = &refusing;
         let (target, headers) = (&target, &parts.headers);
         pending.push(async move {
-            let answer = if state.is_https_port(authority.port) {
-                state
-                    .approvals
-                    .use_planned_with_metadata(
-                        label,
-                        addressed,
-                        |location| {
-                            // Don't ask a person about a request that is
-                            // refused anyway.
-                            if refusing.load(Ordering::Acquire) {
-                                return Err(crate::secret::requests::UseError::Cancelled);
-                            }
-                            plan_location(
-                                label,
-                                location,
-                                addressed,
-                                authority,
-                                target,
-                                headers,
-                                location_body,
-                            )
-                        },
-                        |key| {
-                            state
-                                .install(label, key)
-                                .map_err(|_| key_not_installed(label, key))
-                        },
-                        |needed| async move {
-                            let renewed = upstream
-                                .renew(needed, Upstream::is_closed, || {
-                                    connect_upstream(authority, state, ws)
-                                })
-                                .await
-                                .map_err(|_| crate::secret::requests::UseError::HostNotReached)?;
-                            if renewed {
-                                state.approvals.activity().record_activity();
-                            }
-                            Ok(())
-                        },
-                        |metadata| {
-                            let mut entries = approval_metadata
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            match metadata {
-                                Some(metadata) => entries.insert(label.clone(), metadata),
-                                None => entries.remove(label),
-                            };
-                        },
-                    )
-                    .await
-            } else {
-                Ok(crate::secret::UseAnswer::NotFound(None))
-            };
+            let answer = state
+                .approvals
+                .use_planned_with_metadata(
+                    label,
+                    addressed,
+                    |location| {
+                        // Don't ask a person about a request that is
+                        // refused anyway.
+                        if refusing.load(Ordering::Acquire) {
+                            return Err(crate::secret::requests::UseError::Cancelled);
+                        }
+                        plan_location(
+                            label,
+                            location,
+                            addressed,
+                            authority,
+                            target,
+                            headers,
+                            location_body,
+                        )
+                    },
+                    |key| {
+                        state
+                            .install(label, key)
+                            .map_err(|_| key_not_installed(label, key))
+                    },
+                    |needed| async move {
+                        let renewed = upstream
+                            .renew(needed, Upstream::is_closed, || {
+                                connect_upstream(authority, state, ws)
+                            })
+                            .await
+                            .map_err(|_| crate::secret::requests::UseError::HostNotReached)?;
+                        if renewed {
+                            state.approvals.activity().record_activity();
+                        }
+                        Ok(())
+                    },
+                    |metadata| {
+                        let mut entries = approval_metadata
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match metadata {
+                            Some(metadata) => entries.insert(label.clone(), metadata),
+                            None => entries.remove(label),
+                        };
+                    },
+                )
+                .await;
             (label, answer)
         });
     }
@@ -375,11 +371,7 @@ async fn prepare_and_send(
         };
         unsettled.retain(|name| name != label);
         if let Ok(crate::secret::UseAnswer::NotFound(reason)) = answer {
-            let cause = if state.is_https_port(authority.port) {
-                Cause::NoKey(reason)
-            } else {
-                Cause::Port(authority.port)
-            };
+            let cause = Cause::not_found(reason, state.vault_port(authority.port));
             unfilled.push((label.clone(), cause));
             if named_in_head(&target, &parts.headers, label) {
                 refusing.store(true, Ordering::Release);
@@ -463,7 +455,7 @@ async fn prepare_and_send(
                 // when releasing its key, so location-dependent refusals can follow that release.
                 let rule = secret_rules::location::LabelRule {
                     label: label.to_string(),
-                    host: addressed.host.clone(),
+                    host: authority.host.clone(),
                     port: authority.port,
                     path_prefix: addressed.path.clone(),
                     location,
@@ -761,7 +753,7 @@ fn plan_location(
     }
     let rule = secret_rules::location::LabelRule {
         label: label.into(),
-        host: addressed.host.clone(),
+        host: authority.host.clone(),
         port: authority.port,
         path_prefix: addressed.path.clone(),
         location,

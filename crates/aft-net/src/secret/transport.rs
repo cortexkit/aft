@@ -14,12 +14,14 @@ use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use super::port_targets::{METHOD, UNKNOWN_METHOD};
 use super::vault::SecretUseTransport;
 
 #[path = "transport_diagnostics.rs"]
 pub(super) mod diagnostics;
 use diagnostics::{Failure, Stage};
 
+const SECRET_USE: &str = "secret.use";
 const UNAVAILABLE: &str = "secret.use transport unavailable";
 /// The call never reached the vault: no identity, connection or route.
 pub(super) const NO_ROUTE: &str = "secret.use route unavailable";
@@ -63,6 +65,7 @@ pub struct SubcSecretUseTransport {
 }
 
 struct Work {
+    method: &'static str,
     params: Value,
     test_principal: Option<ConsumerIdentity>,
     local_use: Option<crate::local_secret::statement::Request>,
@@ -256,27 +259,15 @@ impl SubcSecretUseTransport {
     async fn send(
         config: &ConnectionConfig,
         consumer: &subc_client_rs::SubcConsumer,
+        method: &'static str,
         params: Value,
         test_principal: Option<ConsumerIdentity>,
         deadline: tokio::time::Instant,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
-        let target = &params["target"];
-        if target["scheme"] != "https"
-            || target
-                .get("port")
-                .is_some_and(|port| port.as_u64() != Some(443))
-        {
+        if method == SECRET_USE && !target_allowed(&params) {
             return Err(Failure::local(Stage::TargetRefused));
         }
-        Self::send_scoped(
-            config,
-            consumer,
-            params,
-            test_principal,
-            "secret.use",
-            deadline,
-        )
-        .await
+        Self::send_scoped(config, consumer, params, test_principal, method, deadline).await
     }
 
     async fn send_local_use(
@@ -290,7 +281,7 @@ impl SubcSecretUseTransport {
         let method = if request.is_ssh_sign() {
             "secret.ssh_sign"
         } else if params["name"] == "sudo" && params["target"]["program"] == "sudo" {
-            "secret.use"
+            SECRET_USE
         } else {
             return Err(Failure::local(Stage::TargetRefused));
         };
@@ -358,6 +349,13 @@ impl SubcSecretUseTransport {
                     Ok(Zeroizing::new(
                         br#"{"code":"invalid_params","message":""}"#.to_vec(),
                     ))
+                } else if method == METHOD && code.as_str() == UNKNOWN_METHOD {
+                    // The answer of an older vault, not a failed call.
+                    Ok(Zeroizing::new(
+                        json!({"code": UNKNOWN_METHOD, "message": ""})
+                            .to_string()
+                            .into_bytes(),
+                    ))
                 } else {
                     Err(failure)
                 }
@@ -373,20 +371,22 @@ impl SubcSecretUseTransport {
         params: Value,
         principal: ConsumerIdentity,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
-        self.dispatch_work(params, Some(principal))
+        self.dispatch_work(SECRET_USE, params, Some(principal))
             .map_err(Failure::unavailable)
     }
 
     fn dispatch_work(
         &self,
+        method: &'static str,
         params: Value,
         test_principal: Option<ConsumerIdentity>,
     ) -> Result<Zeroizing<Vec<u8>>, Failure> {
-        self.dispatch_typed(params, None, test_principal)
+        self.dispatch_typed(method, params, None, test_principal)
     }
 
     fn dispatch_typed(
         &self,
+        method: &'static str,
         params: Value,
         local_use: Option<crate::local_secret::statement::Request>,
         test_principal: Option<ConsumerIdentity>,
@@ -413,6 +413,7 @@ impl SubcSecretUseTransport {
         let deadline = tokio::time::Instant::now() + self.timeout;
         sender
             .try_send(Work {
+                method,
                 params,
                 test_principal,
                 local_use,
@@ -480,6 +481,7 @@ impl SubcSecretUseTransport {
                     Self::send(
                         &config,
                         consumer.as_ref().expect("connected consumer"),
+                        work.method,
                         work.params,
                         work.test_principal,
                         work.deadline,
@@ -532,8 +534,13 @@ impl SecretUseTransport for SubcSecretUseTransport {
         if test_principal.is_none() && !aft_identity_available() {
             return Err(Failure::local(Stage::IdentityMissing).unavailable());
         }
-        self.dispatch_typed(Value::Null, Some(request.clone()), test_principal)
-            .map_err(Failure::unavailable)
+        self.dispatch_typed(
+            SECRET_USE,
+            Value::Null,
+            Some(request.clone()),
+            test_principal,
+        )
+        .map_err(Failure::unavailable)
     }
     fn secret_use(&self, params: Value) -> Result<Zeroizing<Vec<u8>>, String> {
         #[cfg(any(test, feature = "test-support"))]
@@ -543,9 +550,33 @@ impl SecretUseTransport for SubcSecretUseTransport {
         if !aft_identity_available() {
             return Err(Failure::local(Stage::IdentityMissing).unavailable());
         }
-        self.dispatch_work(params, None)
+        self.dispatch_work(SECRET_USE, params, None)
             .map_err(Failure::unavailable)
     }
+    fn secret_targets(&self, params: Value) -> Result<Zeroizing<Vec<u8>>, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        let test_principal = self.test_principal.clone();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let test_principal = None;
+        if test_principal.is_none() && !aft_identity_available() {
+            return Err(Failure::local(Stage::IdentityMissing).unavailable());
+        }
+        self.dispatch_work(METHOD, params, test_principal)
+            .map_err(Failure::unavailable)
+    }
+}
+
+/// A request that names a key may go to any port, because the vault compares
+/// it with the key's rules. Git's request names no key and stays on 443.
+fn target_allowed(params: &Value) -> bool {
+    let target = &params["target"];
+    let port = target.get("port").map_or(Some(443), Value::as_u64);
+    target["scheme"] == "https"
+        && match port {
+            Some(443) => true,
+            Some(port) => (1..=65535).contains(&port) && params["name"].is_string(),
+            None => false,
+        }
 }
 
 #[cfg(any(test, feature = "test-support"))]
