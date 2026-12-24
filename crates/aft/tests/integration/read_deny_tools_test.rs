@@ -211,8 +211,8 @@ fn calls(at: &str) -> Vec<Call> {
         call(
             "inspect",
             json!({"sections": ["duplicates"]}),
-            "copyVault",
-            "copyOpen",
+            "vault/copy.ts",
+            "src/copy.ts",
         ),
         call(
             "inspect",
@@ -469,6 +469,10 @@ fn run_denied(caller: &mut dyn Caller, root: &Path, form: &Form, calls: &[Call])
         {
             failures.push(format!("{about} doesn't say paths were left out: {reply}"));
         }
+        // Three files outside the folder hold code, seven in the project do.
+        if form.folder && reply.contains("\"metrics\":{\"files\":7") {
+            failures.push(format!("{about} counts the files left out: {reply}"));
+        }
         for (file, text) in &DENIED_FILES {
             if fs::read_to_string(root.join(file)).unwrap() != *text {
                 failures.push(format!("{about} changed {file}"));
@@ -515,6 +519,28 @@ fn run_named(caller: &mut dyn Caller, root: &Path) {
     }
 }
 
+/// A match only denied files have reads the same as no match at all, counts
+/// included.
+fn run_counts(caller: &mut dyn Caller) {
+    let id = |reply: String| {
+        // The two replies differ in the request's own number.
+        let mut words: Vec<&str> = reply.split('"').collect();
+        words.retain(|word| !word.starts_with("call-") && !word.starts_with("subc-"));
+        words.join("\"")
+    };
+    for (tool, argument, denied, absent) in [
+        ("grep", "pattern", "HIDDEN_MARKER", "ABSENT_MARKER"),
+        ("search", "pattern", "HIDDEN_MARKER", "ABSENT_MARKER"),
+        ("glob", "pattern", "**/more.ts", "**/none.ts"),
+    ] {
+        let mut ask = |text: &str| {
+            let reply = caller.call(tool, &json!({argument: text}));
+            id(reply.replace(text, "THE TEXT"))
+        };
+        assert_eq!(ask(denied), ask(absent), "{tool}");
+    }
+}
+
 fn run_table(caller: &mut dyn Caller, root: &Path) {
     let calls = calls("");
     let forms = forms(root);
@@ -528,6 +554,7 @@ fn run_table(caller: &mut dyn Caller, root: &Path) {
     for form in &forms {
         caller.set(Some(form));
         run_denied(caller, root, form, &calls);
+        run_counts(caller);
     }
 }
 

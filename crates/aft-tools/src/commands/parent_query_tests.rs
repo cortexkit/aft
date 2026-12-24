@@ -246,20 +246,19 @@ fn parent_inspect_reports_child_coverage_without_masking_it_with_a_complete_peer
 #[test]
 fn parent_inspect_leaves_out_denied_files_of_a_stored_result() {
     with_parent_inspect(|parent, session| {
-        let todos = json!({"todos": {
+        let exports = json!({"unused_exports": {
             "count": 2,
             "complete": true,
             "items": [
-                {"file": "src/open.rs", "line": 1, "text": "TODO open"},
-                {"file": "vault/secret.rs", "line": 1, "text": "TODO hidden"},
+                {"file": "src/open.rs", "symbol": "open", "line": 1},
+                {"file": "vault/secret.rs", "symbol": "hidden", "line": 1},
             ],
         }});
-        set_parent_inspect_results(session, todos, json!({}));
-        let reply = parent_inspect(parent, &["todos"]);
-        assert!(
-            reply.data.to_string().contains("vault/secret.rs"),
-            "{reply:?}"
-        );
+        let none = json!({"unused_exports": {"count": 0, "complete": true, "items": []}});
+        set_parent_inspect_results(session, exports, none);
+        let reply = parent_inspect(parent, &["unused_exports"]);
+        let count = |reply: &Response| reply.data["summary"]["unused_exports"]["count"].clone();
+        assert_eq!(count(&reply), 2, "{reply:?}");
 
         let alpha = session
             .children()
@@ -270,14 +269,13 @@ fn parent_inspect_leaves_out_denied_files_of_a_stored_result() {
             config.sandbox.read_deny = vec![alpha.root.join("vault")];
         });
         let _read_deny = parent.read_deny_guard();
-        let reply = parent_inspect(parent, &["todos"]);
+        let reply = parent_inspect(parent, &["unused_exports"]);
+        assert_eq!(count(&reply), 1, "{reply:?}");
         let data = reply.data.to_string();
-        assert!(data.contains("src/open.rs"), "{data}");
         assert!(
             !data.contains("vault") && !data.contains("hidden"),
             "{data}"
         );
-        assert_eq!(reply.data["summary"]["todos"]["count"], 1, "{data}");
     });
 }
 
