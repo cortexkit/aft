@@ -1662,6 +1662,10 @@ fn translate_bash(args: Value, project_root: &Path) -> Result<Translated, Transl
         }
         out.insert("escape_sandbox".to_string(), reason.clone());
     }
+    // Forwarded as written; the bash handler refuses a wrong form.
+    if let Some(sudo) = map_in.get("sudo").filter(|value| !value.is_null()) {
+        out.insert("sudo".to_string(), sudo.clone());
+    }
     // `runon` is forwarded as written; the bash handler names an unknown
     // demand and decides whether this session may run remotely at all.
     // Some models fill every optional parameter, sending `runon: ""` for a
