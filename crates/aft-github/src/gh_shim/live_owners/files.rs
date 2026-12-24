@@ -1,8 +1,9 @@
 //! The daemon's two files. Several AFT processes can share a state folder, and
 //! each of them holds the list it read last. A lock file keeps them from
-//! writing between each other's look at the files and its own write. A process
-//! that doesn't get the lock never writes: it could put an older list over a
-//! newer one, and a bot that is in no file gets writes in the person's name.
+//! writing between each other's look at the files and its own write. While
+//! another process holds the lock, this one writes nothing: it could put an
+//! older list over a newer one, and a write to a repository whose bot is in no
+//! file goes out in the person's name.
 
 use super::*;
 
