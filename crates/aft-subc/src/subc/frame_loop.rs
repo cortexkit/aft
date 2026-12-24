@@ -52,6 +52,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     )
     .await?;
     let (gated, project_views) = hello.settings_modes(manage_settings);
+    let settings_approval = hello.settings_approval();
     let rich_ui_proofs = hello.rich_ui;
     let hello_at = hello.at;
 
@@ -156,6 +157,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         }
         settings::initialize_task_cleanup(ctx, storage_dir);
     }
+    let approval_watch = settings::ApprovalWatch::start(settings_approval, &shared_app, &control);
     let settings_worker = session.clone().map(|session| {
         let control = control.clone();
         let executor = executor.clone();
@@ -2056,6 +2058,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     }
     speech_runtime.stop_monitor(&mut scope_describe_task).await;
     shell_detaches.finish(&ledger_edge, &executor).await;
+    drop(approval_watch);
     if let Some(task) = settings_worker {
         task.abort();
     }

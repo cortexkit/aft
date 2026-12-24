@@ -293,7 +293,9 @@ fn handle_append_with_open(
     };
     let append_content = &*appended_with_file_endings(&before_content, append_content);
 
-    let (mut file_handle, read_access) = match open(path.as_path()) {
+    // Opening creates a missing file, so the check belongs before it.
+    let may_write = aft_base::settings_approval::before_write(path.as_path());
+    let (mut file_handle, read_access) = match may_write.and_then(|()| open(path.as_path())) {
         Ok(opened) => opened,
         Err(error) => {
             ctx.backup().lock().discard_latest_operation_entry_for_path(

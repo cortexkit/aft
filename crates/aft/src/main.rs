@@ -800,6 +800,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             Arc::clone(&ctx),
             app.lsp_child_registry(),
         );
+        // Nothing is known yet about settings approval, so leave the user's
+        // settings file as it is until the service has said that it is off.
+        aft_base::settings_approval::expect_service();
         // Pass the user file path to Subconscious in the settings declaration.
         // Only a daemon that does not advertise config.gate uses the legacy file read.
         let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();

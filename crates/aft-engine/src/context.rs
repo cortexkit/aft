@@ -1765,7 +1765,7 @@ pub struct App {
     grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
-    subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    subc_connection: runtime_handles::SubcConnection,
     provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,

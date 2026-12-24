@@ -430,7 +430,11 @@ fn read_tier(recorded: &TierSource) -> TierRead {
         .and_then(|file| crate::subc_config::read_bounded_config(file, CONFIG_READ_LIMIT));
     match read {
         Ok(text) => TierRead::Use(TierSource {
-            text: Some(text),
+            text: Some(if recorded.tier == "user" {
+                crate::config_fix::loaded_user_text(text)
+            } else {
+                text
+            }),
             from_file: true,
             ..recorded.clone()
         }),

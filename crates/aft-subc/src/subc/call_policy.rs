@@ -36,6 +36,7 @@ pub fn with_tool_call_policy<T, R>(
     if matches!(ask_route, crate::access_policy::AskRoute::Plugin { .. }) {
         ctx.mark_standalone_plugin_host();
     }
+    let _settings = settings_without_card(ctx, &ask_route, trust, tool, &arguments);
     let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
     let _read_deny = ctx.read_deny_guard();
     let _grants =
@@ -57,6 +58,33 @@ pub fn with_tool_call_policy<T, R>(
             run()
         }
     })
+}
+
+/// Let a call that could show a permission card write settings files without
+/// one while settings approval is on. Calls from other computers and from
+/// sessions that aren't trusted don't get here or have no such card.
+pub(super) fn settings_without_card(
+    ctx: &AppContext,
+    ask_route: &crate::access_policy::AskRoute,
+    trust: BindTrust,
+    tool: &str,
+    arguments: &Value,
+) -> Option<aft_base::settings_approval::ToolCall> {
+    use aft_base::settings_approval::{settings_folder, Tool, ToolCall};
+    if !matches!(trust, BindTrust::FirstParty)
+        || !matches!(ask_route, crate::access_policy::AskRoute::Consent { .. })
+        || crate::context::confinement::remote_mutation()
+    {
+        return None;
+    }
+    let tool = match tool.strip_prefix("aft_").unwrap_or(tool) {
+        "edit" | "write" | "apply_patch" | "ast_replace" => Tool::Write,
+        "undo" => Tool::Undo,
+        "safety" if arguments["op"] == "undo" => Tool::Undo,
+        _ => return None,
+    };
+    let approval = ctx.app().settings_approval()?;
+    Some(ToolCall::enter(approval, settings_folder(), tool))
 }
 
 fn is_head(identity: &RouteIdentity) -> bool {

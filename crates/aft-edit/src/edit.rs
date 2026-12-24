@@ -75,6 +75,8 @@ mod moved_access;
 #[cfg(windows)]
 mod windows_replace;
 
+use aft_base::settings_approval;
+
 /// How [`atomic_write_source`] stored the new bytes.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,6 +338,9 @@ fn atomic_write_source_to(
     if !create_only {
         remote_links::check_path(&destination)?;
     }
+    // Last, so that as little as possible happens between this check and the
+    // rename that puts the new content in place.
+    settings_approval::before_write(path)?;
     #[cfg(windows)]
     if let Some(metadata) = original.as_ref() {
         if source_replacement::replace_keeping_identity(&destination, &temporary)? {
@@ -446,6 +451,7 @@ fn write_source_in_place(
             None
         }
     };
+    settings_approval::before_write(destination)?;
     fn rewrite(
         file: &mut std::fs::File,
         destination: &Path,

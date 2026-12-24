@@ -10,11 +10,13 @@ use crate::{
 };
 use subc_client_rs::config::*;
 
+mod approval;
 mod projects;
 mod review;
 mod startup;
 #[cfg(test)]
 mod tests;
+pub(super) use approval::ApprovalWatch;
 pub(super) use projects::{BindWaits, Project, ProjectBind};
 pub(super) type BindSettings<'a> = (&'a Session, Option<ProjectBind>);
 

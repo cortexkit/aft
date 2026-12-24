@@ -114,6 +114,14 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let result = guard.with_binding_mut(|binding| -> Result<_, EditFailure> {
         let resolved = resolve_patch_sections(binding.snapshots_mut(), &patch, |requested| {
+            // Deleting a file or moving it away always needs the usual permission.
+            let _usual = patch
+                .sections
+                .iter()
+                .any(|section| {
+                    section.header.requested_path == requested && removal_action(section).is_some()
+                })
+                .then(aft_base::settings_approval::usual_permission);
             resolve_write_path(req, ctx, &root, requested)
         })?;
 
@@ -400,15 +408,7 @@ pub(super) fn effective_binding(
 /// file and leave the link dangling. Files reached through a linked folder and
 /// line edits through a link do not remove a link's target and stay allowed.
 fn refuse_symlink_removal(project_root: &Path, section: &PatchSection) -> Result<(), EditFailure> {
-    let action = section
-        .operations
-        .iter()
-        .find_map(|operation| match operation {
-            Operation::Rem(_) => Some("delete"),
-            Operation::Mv(_) => Some("move"),
-            _ => None,
-        });
-    let Some(action) = action else {
+    let Some(action) = removal_action(section) else {
         return Ok(());
     };
     let requested = section.header.requested_path.as_str();
@@ -420,6 +420,18 @@ fn refuse_symlink_removal(project_root: &Path, section: &PatchSection) -> Result
         .into());
     }
     Ok(())
+}
+
+/// How a section takes its file away, if it does.
+fn removal_action(section: &PatchSection) -> Option<&'static str> {
+    section
+        .operations
+        .iter()
+        .find_map(|operation| match operation {
+            Operation::Rem(_) => Some("delete"),
+            Operation::Mv(_) => Some("move"),
+            _ => None,
+        })
 }
 
 fn resolve_write_path(

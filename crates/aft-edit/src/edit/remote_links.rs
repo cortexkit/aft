@@ -98,6 +98,7 @@ pub fn check_at(dir: std::os::fd::RawFd, name: &std::ffi::CStr, path: &Path) -> 
 
 #[doc(hidden)]
 pub fn unlink(path: &Path) -> io::Result<()> {
+    aft_base::settings_approval::before_remove(path)?;
     #[cfg(unix)]
     if aft_db::read_fence::remote_mutation() {
         let (dir, name) = pin_parent(path)?;
@@ -135,10 +136,11 @@ pub fn pin_parent(path: &Path) -> io::Result<(crate::pinned_dir::PinnedDir, std:
 }
 
 /// Rollback is also a source write. Keep local rollback's old behavior, but
-/// never truncate an unchecked descriptor when restoring a remote edit.
+/// never truncate an unchecked descriptor when restoring a remote edit, and
+/// check a settings file written without a permission like any other write of it.
 #[doc(hidden)]
 pub fn restore(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if aft_db::read_fence::remote_mutation() {
+    if aft_db::read_fence::remote_mutation() || aft_base::settings_approval::is_admitted(path) {
         return super::atomic_write_source(path, bytes).map(|_| ());
     }
     std::fs::write(path, bytes)

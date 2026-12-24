@@ -219,6 +219,8 @@ fn resolve_path(
     )?;
     let input = resolve_patch_input(ctx, path);
     let validated = if preserve_final_component {
+        // Deleting a file or moving it away always needs the usual permission.
+        let _usual = aft_base::settings_approval::usual_permission();
         ctx.validate_write_location(&req.id, &input)?
     } else {
         ctx.validate_path(&req.id, &input)?
