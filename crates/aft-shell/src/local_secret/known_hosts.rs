@@ -193,6 +193,17 @@ fn hashed_host(host: &str) -> std::io::Result<String> {
     ))
 }
 
+/// Whether the call can write `file`, or AFT can't tell. `file` has no links in it.
+pub(super) fn is_writable_for_call(file: &Path, strict_roots: Option<&[PathBuf]>) -> bool {
+    strict_roots.unwrap_or_default().iter().any(|root| {
+        !root.is_absolute()
+            || match root.canonicalize() {
+                Ok(root) => file.starts_with(&root),
+                Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+            }
+    })
+}
+
 /// `None` means that this file vouches for no server.
 fn read_file(path: &Path, strict_roots: Option<&[PathBuf]>) -> Option<String> {
     let skipped = |error: std::io::Error| {
@@ -204,16 +215,8 @@ fn read_file(path: &Path, strict_roots: Option<&[PathBuf]>) -> Option<String> {
     if !file.is_file() {
         return None;
     }
-    for root in strict_roots.unwrap_or_default() {
-        if !root.is_absolute() {
-            return None;
-        }
-        match root.canonicalize() {
-            Ok(root) if file.starts_with(&root) => return None,
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
+    if is_writable_for_call(&file, strict_roots) {
+        return None;
     }
     std::fs::File::open(&file)
         .and_then(|file| aft_base::subc_config::read_bounded_config(file, MAX_FILE_BYTES))

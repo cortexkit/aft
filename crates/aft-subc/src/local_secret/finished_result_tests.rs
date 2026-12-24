@@ -60,7 +60,7 @@ fn bash_status(ctx: &AppContext, task: &str) -> Value {
     reply.data
 }
 
-fn preview(ctx: &AppContext, task: &str) -> String {
+pub(crate) fn preview(ctx: &AppContext, task: &str) -> String {
     bash_status(ctx, task)["output_preview"]
         .as_str()
         .unwrap()
@@ -169,9 +169,78 @@ fn ssh_command_that_outlives_aft_still_says_why_its_approval_gave_nothing() {
 /// The computer's own Git runs the production path. Only the approval service,
 /// the credential helper and the remote server are fakes.
 #[cfg(target_os = "linux")]
+pub(crate) struct GitCalls {
+    pub(crate) root: tempfile::TempDir,
+    _storage: tempfile::TempDir,
+    pub(crate) ctx: AppContext,
+    server: aft_net::secret_proxy::tests::Server,
+    _runtime: tokio::runtime::Runtime,
+}
+
+#[cfg(target_os = "linux")]
+impl GitCalls {
+    pub(crate) fn new() -> Self {
+        super::approval::install_shell_provider();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(aft_net::secret_proxy::tests::Server::new("git"));
+        let root = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(root.path(), storage.path());
+        ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
+        ctx.update_config(|config| crate::local_secret::setting::enable_for_test(config));
+        Self {
+            root,
+            _storage: storage,
+            ctx,
+            server,
+            _runtime: runtime,
+        }
+    }
+
+    /// Run `calls` as an admitted agent.
+    pub(crate) fn admitted(&self, calls: impl FnOnce()) {
+        let root = self.root.path();
+        crate::subc::with_secret_identity_for_test(root, super::bash_ssh_tests::stamp(root), calls);
+    }
+
+    /// Start one command that reads the server's repository and goes on with `rest`.
+    pub(crate) fn start(
+        &self,
+        (consent, lost): aft_engine::local_secret::approval::ConsentRoute,
+        helper: std::sync::Arc<dyn aft_engine::local_secret::approval::CredentialHelper>,
+        rest: &str,
+    ) -> String {
+        use crate::bash_background::secrets::test_sources::{with_sources, TestHttps, TestSources};
+        let sources = TestSources {
+            consent,
+            vault: std::sync::Arc::new(super::statement::fake::StrictVault::default()),
+            helper,
+            lost,
+            https: Some(TestHttps {
+                host: "localhost".into(),
+                address: self.server.address,
+                tls: self.server.client_tls.clone(),
+            }),
+        };
+        let command = format!(
+            "git ls-remote https://localhost:{}/org/repo.git{rest}",
+            self.server.address.port()
+        );
+        let request = super::bash_ssh_tests::spawn_test_request("git-result", &command, true);
+        let response = with_sources(sources, || {
+            aft_tools::commands::bash::handle(&request, &self.ctx)
+        });
+        assert!(response.success, "{:?}", response.data);
+        response.data["task_id"].as_str().unwrap().to_owned()
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn finished_git_command(ending: Ending) {
-    use super::bash_ssh_tests::spawn_test_request;
-    use crate::bash_background::secrets::test_sources::{with_sources, TestHttps, TestSources};
     use aft_engine::local_secret::approval;
     use std::sync::Arc;
 
@@ -189,54 +258,17 @@ fn finished_git_command(ending: Ending) {
         }
     }
 
-    super::approval::install_shell_provider();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let server = runtime.block_on(aft_net::secret_proxy::tests::Server::new("git"));
-    let root = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let ctx = spawn_test_context(root.path(), storage.path());
-    ctx.app().open_db(&storage.path().join("aft.db")).unwrap();
-    ctx.update_config(|config| crate::local_secret::setting::enable_for_test(config));
+    let git = GitCalls::new();
     let cards = Arc::new(Cards::default());
     cards_that_end(&cards, ending);
     let (_connected, lost) = tokio::sync::watch::channel(false);
-    let sources = TestSources {
-        consent: cards.clone(),
-        vault: Arc::new(super::statement::fake::StrictVault::default()),
-        helper: Arc::new(NoLogin),
-        lost,
-        https: Some(TestHttps {
-            host: "localhost".into(),
-            address: server.address,
-            tls: server.client_tls.clone(),
-        }),
-    };
-    let command = format!(
-        "git ls-remote https://localhost:{}/org/repo.git{}",
-        server.address.port(),
-        hold()
-    );
-    let request = spawn_test_request("git-result", &command, true);
-    let stamp = serde_json::from_value(json!({
-        "owner":{"kind":"reserved","module_id":aft_base::prefrontal::MODULE_ID},
-        "ref":root.path().to_str().unwrap(),"scope_epoch":1,"kind":"head","owner_authorized":true
-    }))
-    .unwrap();
-    crate::subc::with_secret_identity_for_test(root.path(), stamp, || {
-        let response = with_sources(sources, || {
-            aft_tools::commands::bash::handle(&request, &ctx)
-        });
-        assert!(response.success, "{:?}", response.data);
-        let task = response.data["task_id"].as_str().unwrap();
+    git.admitted(|| {
+        let task = git.start((cards.clone(), lost), Arc::new(NoLogin), &hold());
         assert_every_result(
-            &ctx,
-            root.path(),
-            &crate::bash_background::task_storage_dir(&ctx),
-            task,
+            &git.ctx,
+            git.root.path(),
+            &crate::bash_background::task_storage_dir(&git.ctx),
+            &task,
             &sentence(Program::Git, ending),
         );
     });
