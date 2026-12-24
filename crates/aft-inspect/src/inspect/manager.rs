@@ -1789,7 +1789,9 @@ impl InspectManager {
 
     /// Latest project-wide TODO count, or `None` when no project-scoped todos
     /// scan has completed yet. Todos is a Tier-1 category whose result lives in
-    /// the cache's in-memory aggregates rather than the Tier-2 table.
+    /// the cache's in-memory aggregates rather than the Tier-2 table. Files the
+    /// caller may not read are not counted; `None` when the stored result is
+    /// too short to tell theirs apart.
     pub fn latest_project_todos_count(
         &self,
         inspect_dir: PathBuf,
@@ -1799,14 +1801,17 @@ impl InspectManager {
             InspectCategory::Todos,
             &JobScope::for_project(project_root.clone()),
         );
+        let readable = JobScope::for_project(project_root.clone()).without_denied();
         let cache = self.resident_cache_for_paths(inspect_dir, project_root)?;
-        cache
-            .get_aggregated(&key)
-            .ok()
-            .flatten()?
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .map(|count| count as usize)
+        let mut stored = cache.get_aggregated(&key).ok().flatten()?;
+        if !readable.is_project_wide() {
+            let listed = stored["items"].as_array().map_or(0, Vec::len) as u64;
+            if stored["count"].as_u64()? > listed {
+                return None;
+            }
+            stored = filter_payload_for_scope(stored, &readable);
+        }
+        stored["count"].as_u64().map(|count| count as usize)
     }
 
     fn cache_identity(

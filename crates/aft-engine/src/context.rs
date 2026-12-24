@@ -2861,13 +2861,10 @@ impl AppContext {
         let ((current_errors, current_warnings), readiness) = match self.canonical_cache_root_opt()
         {
             Some(root) => {
-                // The cache root is verbatim on Windows, while diagnostic keys
-                // are normalized. Compare against a normalized copy of the root
-                // so the prefix test can find matching diagnostic keys.
-                let root = crate::path_identity::normalize_path(&root);
+                let counts = self.status_bar_files(&root);
                 let mut membership = self.tsconfig_membership.lock();
                 lsp.filtered_error_warning_counts_with_readiness(|producer, file| {
-                    file.starts_with(&root) && !membership.excludes_producer(file, producer)
+                    counts(file) && !membership.excludes_producer(file, producer)
                 })
             }
             None => lsp.warm_error_warning_counts_with_readiness(),
@@ -5124,6 +5121,9 @@ impl AppContext {
                 self.filter_registry
                     .reset(self.filter_registry_paths(&next), None);
             }
+            if guard.sandbox.read_deny != next.sandbox.read_deny {
+                self.forget_status_bar_counts();
+            }
             *guard = Arc::clone(&next);
             // This policy is process-wide and user-only. Constructors must not
             // reset it when another root starts with a default config. Before
@@ -5390,7 +5390,7 @@ impl AppContext {
             self.status_bar_todos
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_for_new_root();
+                .forget();
             self.status_bar_last_emitted.clear();
         }
     }

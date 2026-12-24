@@ -522,11 +522,28 @@ fn run_named(caller: &mut dyn Caller, root: &Path) {
 /// A match only denied files have reads the same as no match at all, counts
 /// included.
 fn run_counts(caller: &mut dyn Caller) {
-    let id = |reply: String| {
-        // The two replies differ in the request's own number.
-        let mut words: Vec<&str> = reply.split('"').collect();
-        words.retain(|word| !word.starts_with("call-") && !word.starts_with("subc-"));
-        words.join("\"")
+    // What differs between any two calls: the request's number, the time taken,
+    // and the status bar, which is shown when it changed.
+    fn without_noise(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|name, _| name != "id" && !name.ends_with("_ms"));
+                fields.values_mut().for_each(without_noise);
+            }
+            Value::Array(items) => items.iter_mut().for_each(without_noise),
+            Value::String(text) => {
+                if let Some(bar) = text.find("[AFT E") {
+                    text.truncate(bar);
+                }
+                text.truncate(text.trim_end().len());
+            }
+            _ => {}
+        }
+    }
+    let comparable = |reply: &str| {
+        let mut reply: Value = serde_json::from_str(reply).unwrap();
+        without_noise(&mut reply);
+        reply
     };
     for (tool, argument, denied, absent) in [
         ("grep", "pattern", "HIDDEN_MARKER", "ABSENT_MARKER"),
@@ -535,9 +552,12 @@ fn run_counts(caller: &mut dyn Caller) {
     ] {
         let mut ask = |text: &str| {
             let reply = caller.call(tool, &json!({argument: text}));
-            id(reply.replace(text, "THE TEXT"))
+            // One TODO is in a file outside the denied folder.
+            assert!(!reply.contains("| T2]"), "{reply}");
+            reply.replace(text, "THE TEXT")
         };
-        assert_eq!(ask(denied), ask(absent), "{tool}");
+        let (denied, absent) = (ask(denied), ask(absent));
+        assert_eq!(comparable(&denied), comparable(&absent), "{tool}");
     }
 }
 
