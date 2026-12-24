@@ -178,7 +178,9 @@ fn every_read_and_write_that_had_a_digest_before_the_fallback_keeps_it() {
     for vector in load_vectors() {
         let digest = before.write_digest(&vector.request);
         assert_eq!(write_digest(&vector.request), digest, "{}", vector.name);
-        if vector.expect == ContractExpect::Accepted {
+        let defined = write_action::from_request(&vector.request)
+            .is_some_and(|id| !super::tests::WITHOUT_DEFINITION.contains(&id));
+        if vector.expect == ContractExpect::Accepted && defined {
             assert!(digest.is_some(), "{}", vector.name);
             writes += 1;
         }

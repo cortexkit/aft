@@ -17,6 +17,16 @@ fn pinned_vocabulary_matches_all_definition_digests() {
     );
 }
 
+/// Service Connections has these requests, but the vendored vocabulary doesn't
+/// define them yet. They go out without a digest until a newer one is vendored.
+pub(super) const WITHOUT_DEFINITION: [&str; 5] = [
+    "github.actions.job.rerun",
+    "github.actions.run.cancel",
+    "github.actions.run.rerun",
+    "github.actions.run.rerun_failed",
+    "github.actions.workflow.dispatch",
+];
+
 #[test]
 fn every_shim_write_uses_a_vendored_action_with_the_expected_effect() {
     let vocabulary = loaded().unwrap();
@@ -27,6 +37,12 @@ fn every_shim_write_uses_a_vendored_action_with_the_expected_effect() {
     {
         let id = write_action::from_request(&vector.request)
             .unwrap_or_else(|| panic!("{} has no action", vector.name));
+        if WITHOUT_DEFINITION.contains(&id) {
+            assert!(!vocabulary.actions.contains_key(id), "{id}");
+            assert_eq!(write_digest(&vector.request), None, "{id}");
+            seen.insert(id);
+            continue;
+        }
         let action = &vocabulary.actions[id];
         let expected = match id {
             "pr_dequeue" | "pr_draft" | "pr_enqueue" | "resolve_thread" | "unresolve_thread"

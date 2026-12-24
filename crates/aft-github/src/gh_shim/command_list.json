@@ -21,7 +21,9 @@
       {"tuple": "graphql resolvereviewthread", "platform": ["macos", "linux", "windows"], "rationale": "Marks a review thread as resolved, which changes only that thread's public state."},
       {"tuple": "graphql unresolvereviewthread", "platform": ["macos", "linux", "windows"], "rationale": "Undoes resolving a review thread."},
       {"tuple": "pr enqueue", "platform": ["macos", "linux", "windows"], "rationale": "Puts the bot's own pull request into the merge queue, for the exact commit the caller names. The repository's own rules still decide whether it merges."},
-      {"tuple": "pr dequeue", "platform": ["macos", "linux", "windows"], "rationale": "Takes the bot's own pull request out of the merge queue."}
+      {"tuple": "pr dequeue", "platform": ["macos", "linux", "windows"], "rationale": "Takes the bot's own pull request out of the merge queue."},
+      {"tuple": "run cancel", "platform": ["macos", "linux", "windows"], "rationale": "Stops a workflow run. It changes no code, and the run can be started again."},
+      {"tuple": "workflow run", "platform": ["macos", "linux", "windows"], "rationale": "Starts a workflow that its authors made startable by hand, with the repository's secrets and at its cost."}
     ],
     "admin": [
       {"tuple": "pr merge", "platform": ["macos", "linux", "windows"], "rationale": "Merging changes the code of a repository."},
@@ -33,8 +35,6 @@
       {"tuple": "repo create", "platform": ["macos", "linux", "windows"], "rationale": "Creates a repository in the person's account, where no bot is connected yet."},
       {"tuple": "run delete", "platform": ["macos", "linux", "windows"], "rationale": "Deletes the record of a workflow run."},
       {"tuple": "run rerun", "platform": ["macos", "linux", "windows"], "rationale": "Runs a workflow again, with the repository's secrets and at its cost."},
-      {"tuple": "run cancel", "platform": ["macos", "linux", "windows"], "rationale": "Stops a workflow run."},
-      {"tuple": "workflow run", "platform": ["macos", "linux", "windows"], "rationale": "Starts a workflow, with the repository's secrets and at its cost."},
       {"tuple": "workflow disable", "platform": ["macos", "linux", "windows"], "rationale": "Switches a workflow off."},
       {"tuple": "workflow enable", "platform": ["macos", "linux", "windows"], "rationale": "Switches a workflow on again."},
       {"tuple": "cache delete", "platform": ["macos", "linux", "windows"], "rationale": "Deletes stored build data of a repository."},
@@ -69,6 +69,8 @@
     {"method": "POST", "path_glob": "/repos/*/*/stacks", "tier": "governed", "platform": ["macos", "linux", "windows"], "rationale": "Groups pull requests into a stack, which merges nothing."},
     {"method": "POST", "path_glob": "/repos/*/*/stacks/*/add", "tier": "governed", "platform": ["macos", "linux", "windows"], "rationale": "Adds pull requests to a stack, which merges nothing."},
     {"method": "POST", "path_glob": "/repos/*/*/stacks/*/unstack", "tier": "governed", "platform": ["macos", "linux", "windows"], "rationale": "Dissolves a stack. The pull requests stay as they are."},
+    {"method": "POST", "path_glob": "/repos/*/*/actions/runs/*/cancel", "tier": "governed", "platform": ["macos", "linux", "windows"], "rationale": "The same as cancelling a workflow run."},
+    {"method": "POST", "path_glob": "/repos/*/*/actions/workflows/*/dispatches", "tier": "governed", "platform": ["macos", "linux", "windows"], "rationale": "The same as starting a workflow. Only the branch or tag and the inputs are accepted."},
     {"method": "PUT", "path_glob": "/repos/*/*/pulls/*/merge-async", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Merging changes the code of a repository."},
     {"method": "PUT", "path_glob": "/repos/*/*/branches/*/protection", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Decides who may change a branch and how."},
     {"method": "DELETE", "path_glob": "/repos/*/*/branches/*/protection", "tier": "admin", "platform": ["macos", "linux", "windows"], "rationale": "Removes the rules that protect a branch."},
@@ -101,7 +103,9 @@
     "graphql resolvereviewthread": {"argv_forms": ["graphql-mutation"], "target_fields": ["thread_id"], "body_fields": []},
     "graphql unresolvereviewthread": {"argv_forms": ["graphql-mutation"], "target_fields": ["thread_id"], "body_fields": []},
     "pr enqueue": {"argv_forms": ["target-and-fields"], "target_fields": ["number"], "body_fields": ["expected_head_sha"]},
-    "pr dequeue": {"argv_forms": ["target-only"], "target_fields": ["number"], "body_fields": []}
+    "pr dequeue": {"argv_forms": ["target-only"], "target_fields": ["number"], "body_fields": []},
+    "run cancel": {"argv_forms": ["target-only"], "target_fields": ["run_id"], "body_fields": []},
+    "workflow run": {"argv_forms": ["target-and-fields"], "target_fields": ["workflow"], "body_fields": ["ref", "inputs"]}
   },
   "worker_reads": [
     {"tuple": "api", "platform": ["macos", "linux"]},

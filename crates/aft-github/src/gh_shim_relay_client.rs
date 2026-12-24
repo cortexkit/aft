@@ -10,6 +10,7 @@
 //! Every path fails closed: nothing here can reach upstream `gh`.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1477,6 +1478,12 @@ async fn exchange(
                     render_thread_state_confirmation(&result, &body["params"]["request"])
                 {
                     RouteOutcome::ResultStderr(output)
+                } else if let Some(output) = super::actions_runs::confirmation(
+                    &result,
+                    &body["params"]["request"],
+                    std::io::stdout().is_terminal(),
+                ) {
+                    RouteOutcome::Result(output)
                 } else {
                     match render_completed(&result) {
                         Ok(output) => RouteOutcome::Result(output),

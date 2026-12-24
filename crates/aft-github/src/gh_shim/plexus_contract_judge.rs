@@ -13,7 +13,7 @@
 //!
 //! 1. Every refusal rule below is evidenced by at least one vendored refused
 //!    vector, and `contract_vectors_judge_to_their_pinned_outcomes` runs all
-//!    162 vendored request vectors through `judge` and demands the exact
+//!    201 vendored request vectors through `judge` and demands the exact
 //!    pinned outcome. A rule that drifts from Plexus fails that test.
 //! 2. Where the files determine a rule's data, the test recomputes it from the
 //!    files: the closed-shape field lists must equal the key sets of the
@@ -85,7 +85,7 @@ pub const REVIEW_EVENTS: [&str; 3] = ["COMMENT", "APPROVE", "REQUEST_CHANGES"];
 /// contract test below demands an accepted vector for each one, mirroring
 /// Plexus's own missing-kind check, so a new Plexus kind fails here until the
 /// judge learns its shape.
-pub const REQUEST_KINDS: [&str; 21] = [
+pub const REQUEST_KINDS: [&str; 26] = [
     "comment",
     "comment_edit_last",
     "comment_edit",
@@ -107,7 +107,15 @@ pub const REQUEST_KINDS: [&str; 21] = [
     "stack_create",
     "stack_add",
     "stack_unstack",
+    "github.actions.run.cancel",
+    "github.actions.run.rerun",
+    "github.actions.run.rerun_failed",
+    "github.actions.job.rerun",
+    "github.actions.workflow.dispatch",
 ];
+
+/// What the kinds of requests on workflow runs start with.
+const RUN_KINDS: &str = "github.actions.";
 
 fn forbidden(field: &str) -> String {
     format!("request_field_forbidden{{field: {field}}}")
@@ -244,6 +252,89 @@ fn check_nested(object: &Map<String, Value>, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The requests on workflow runs. They are closed like the shapes above, but a
+/// missing body counts as an empty one, and a rerun names a run or a job. The
+/// limits come from the vectors and the README of the samples.
+fn check_run(object: &Map<String, Value>, kind: &str) -> Result<(), String> {
+    for field in object.keys() {
+        if !matches!(field.as_str(), "action" | "repository" | "target" | "body")
+            && !SHIM_ENVELOPE_FIELDS.contains(&field.as_str())
+        {
+            return Err(forbidden(field));
+        }
+    }
+    let target = object
+        .get("target")
+        .and_then(Value::as_object)
+        .ok_or_else(|| forbidden("target"))?;
+    let empty = Map::new();
+    let body = match object.get("body") {
+        Some(body) => body.as_object().ok_or_else(|| forbidden("body"))?,
+        None => &empty,
+    };
+    let (targets, fields) = nested_shape(kind);
+    for (object, allowed) in [(target, targets), (body, fields)] {
+        if let Some(field) = object
+            .keys()
+            .find(|field| !allowed.contains(&field.as_str()))
+        {
+            return Err(forbidden(field));
+        }
+    }
+    if kind == "github.actions.workflow.dispatch" {
+        return check_workflow_run(target, body);
+    }
+    let job = target.contains_key("job_id");
+    if job && target.contains_key("run_id") {
+        return Err(forbidden("run_id"));
+    }
+    let id = if job { "job_id" } else { "run_id" };
+    positive_id(target.get(id), id)?;
+    for field in fields {
+        if body.get(*field).is_some_and(|value| !value.is_boolean()) {
+            return Err(forbidden(field));
+        }
+    }
+    if job && body.contains_key("failed") {
+        return Err(forbidden("failed"));
+    }
+    Ok(())
+}
+
+fn check_workflow_run(
+    target: &Map<String, Value>,
+    body: &Map<String, Value>,
+) -> Result<(), String> {
+    let name = |value: Option<&Value>, refused: &[char]| {
+        value.and_then(Value::as_str).is_some_and(|name| {
+            !name.is_empty()
+                && name.len() <= 255
+                && !name.contains(|c: char| c.is_control() || refused.contains(&c))
+        })
+    };
+    let workflow = target.get("workflow");
+    let is_file = name(workflow, &['/', '\\'])
+        && !workflow.is_some_and(|value| value.as_str().unwrap().contains(".."));
+    if !is_file && !workflow.and_then(Value::as_u64).is_some_and(|id| id > 0) {
+        return Err(forbidden("workflow"));
+    }
+    if !name(body.get("ref"), &[':']) {
+        return Err(forbidden("ref"));
+    }
+    let Some(inputs) = body.get("inputs") else {
+        return Ok(());
+    };
+    let size = inputs.as_object().filter(|map| map.len() <= 25).map(|map| {
+        map.iter()
+            .map(|(name, value)| Some(name.len() + value.as_str()?.len()))
+            .sum::<Option<usize>>()
+    });
+    match size.flatten() {
+        Some(size) if size <= 65_535 => Ok(()),
+        _ => Err(forbidden("inputs")),
+    }
+}
+
 /// The per-kind target and body field lists of the closed nested shapes
 /// (`map` lines 104-114). Changing a PR's base retargets what it merges into,
 /// which is not speech, so `pr edit` admits only title and body.
@@ -257,6 +348,11 @@ fn nested_shape(kind: &str) -> (&'static [&'static str], &'static [&'static str]
         "stack_create" => (&[], &["pull_requests"]),
         "stack_add" => (&["stack_number"], &["pull_requests"]),
         "stack_unstack" => (&["stack_number"], &[]),
+        "github.actions.run.cancel" => (&["run_id"], &[]),
+        "github.actions.run.rerun"
+        | "github.actions.run.rerun_failed"
+        | "github.actions.job.rerun" => (&["run_id", "job_id"], &["failed", "debug"]),
+        "github.actions.workflow.dispatch" => (&["workflow"], &["ref", "inputs"]),
         _ => unreachable!("closed nested request kinds"),
     }
 }
@@ -270,6 +366,7 @@ fn nested_top_extra(kind: &str) -> &'static [&'static str] {
         "pr_edit" => &["author_scope"],
         "review_reply" | "resolve_thread" | "unresolve_thread" | "stack_create" | "stack_add"
         | "stack_unstack" | "pr_enqueue" | "pr_dequeue" => &[],
+        _ if kind.starts_with(RUN_KINDS) => &[],
         _ => unreachable!("closed nested request kinds"),
     }
 }
@@ -352,6 +449,9 @@ pub fn judge(request: &Value) -> Result<&'static str, String> {
             | "stack_unstack"
     ) {
         check_nested(object, kind)?;
+    }
+    if kind.starts_with(RUN_KINDS) {
+        check_run(object, kind)?;
     }
     // `map` lines 276-278: a present body must be an object; unknown fields
     // on the open-shape kinds are dropped later, not refused here.
@@ -816,7 +916,7 @@ fn discriminant(request: &Value) -> (Option<String>, Option<String>, bool) {
 }
 
 /// Every vendored request vector through the stand-in judge, demanding the
-/// exact pinned outcome for all 162: every accepted request accepted, every
+/// exact pinned outcome for all 201: every accepted request accepted, every
 /// refused request refused with its exact code (the field name is part of the code).
 /// This pins the stand-in to Plexus's exact decisions: when the shim's
 /// pre-signing round trip ran against a stand-in that accepted the
@@ -829,8 +929,8 @@ fn contract_vectors_judge_to_their_pinned_outcomes() {
     let vectors = load_vectors();
     assert_eq!(
         vectors.len(),
-        162,
-        "the vendored contract holds 162 request vectors"
+        201,
+        "the vendored contract holds 201 request vectors"
     );
     let mut accepted_kinds = BTreeSet::new();
     for vector in &vectors {
@@ -943,6 +1043,18 @@ fn closed_shape_allowances_come_from_the_accepted_vectors() {
                 None,
                 false,
             ),
+        ),
+        (
+            "github.actions.run.cancel",
+            (Some("run cancel".into()), None, false),
+        ),
+        (
+            "github.actions.run.rerun",
+            (Some("run rerun".into()), None, false),
+        ),
+        (
+            "github.actions.workflow.dispatch",
+            (Some("workflow run".into()), None, false),
         ),
     ];
     for (kind, key) in &nested {

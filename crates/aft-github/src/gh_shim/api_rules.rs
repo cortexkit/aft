@@ -150,6 +150,8 @@ pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
             | STACK_ADD_PATH_GLOB
             | STACK_UNSTACK_PATH_GLOB
             | MERGE_ASYNC_PATH_GLOB
+            | super::actions_runs::CANCEL_GLOB
+            | super::actions_runs::DISPATCH_GLOB
             | super::workflow_approval::PATH_GLOB
             | super::environment_admin::PUT_GLOB
             | super::environment_admin::POLICY_GLOB

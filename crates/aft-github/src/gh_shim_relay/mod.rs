@@ -724,6 +724,8 @@ fn log_action<'a>(operation: &str, request: Option<&'a Value>) -> &'a str {
             | "pr edit"
             | "pr enqueue"
             | "pr dequeue"
+            | "run cancel"
+            | "workflow run"
             | "api:POST:/repos/*/*/pulls/*/comments/*/replies"
             | "graphql resolvereviewthread"
             | "graphql unresolvereviewthread"

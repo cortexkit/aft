@@ -2250,6 +2250,154 @@ fn unknown_result_status_is_outcome_undetermined_and_never_resent() {
     );
 }
 
+/// Send one command through the relay to a daemon that gives this reply, and
+/// return the outcome and every request that arrived.
+fn route_run_command(raw: &[&str], reply: &Value) -> (RouteOutcome, Vec<Value>) {
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-runs", "call-runs", "/p");
+    let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": reply});
+    let harness = harness(ticket_gated(vec![answer; 3]));
+    let list = super::super::command_list::snapshot();
+    let manifest = super::super::command_list::from_snapshot(&list).unwrap();
+    let args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+    let Classification::Governed { tuple, canonical } = classify(&args, &manifest, "linux") else {
+        panic!("{raw:?} is not the bot's");
+    };
+    let request =
+        super::super::canonicalize_governed(&args, &tuple, &canonical, manifest.manifest_version)
+            .unwrap();
+    let outcome = route(
+        &harness.paths,
+        &super::super::v22_tests::rung(),
+        &AgentBinding {
+            repo: "org/repo".into(),
+            agent_id: "alfonso-aft".into(),
+        },
+        request,
+        TEST_NOW,
+        &manifest,
+        &RelayContext {
+            worker_broker: None,
+            connection_file: Some(harness.connection_file.clone()),
+            ticket: live.value().map(str::to_string),
+            transient_delays: [Duration::from_millis(1); 2],
+            relay_budget: Duration::from_secs(5),
+        },
+    );
+    (outcome, harness.daemon.bot_requests())
+}
+
+/// The command line of a recorded request on a workflow run.
+fn run_command_line(request: &Value) -> Vec<String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)
+    };
+    let action = request["action"].as_str().unwrap();
+    let mut raw: Vec<String> = action.split(' ').map(str::to_string).collect();
+    match action {
+        "run cancel" => raw.push(text(&request["target"]["run_id"])),
+        "workflow run" => {
+            raw.push(text(&request["target"]["workflow"]));
+            raw.extend(["--ref".into(), text(&request["body"]["ref"])]);
+            for (name, value) in request["body"]["inputs"].as_object().into_iter().flatten() {
+                raw.extend(["-f".into(), format!("{name}={}", text(value))]);
+            }
+        }
+        other => panic!("no command line for {other}"),
+    }
+    raw.extend(["-R".into(), "org/repo".into()]);
+    raw
+}
+
+/// Every recorded answer to a request that the shim sends, from the command
+/// line to the output. Nothing is sent twice.
+#[test]
+fn recorded_answers_on_workflow_runs_become_the_output() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
+    ))
+    .unwrap();
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for sample in samples["samples"].as_array().unwrap() {
+        let name = sample["name"].as_str().unwrap();
+        let request = &sample["request"];
+        let result = &sample["reply"]["result"];
+        let code = result["refusal_code"].as_str().unwrap_or_default();
+        // The shim refuses malformed requests itself (see `actions_runs`), and
+        // `gh run rerun` is still the person's command.
+        if code.starts_with("request_field_forbidden") || request["action"] == "run rerun" {
+            continue;
+        }
+        let raw = run_command_line(request);
+        let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
+        let (outcome, sent) = route_run_command(&raw, &sample["reply"]);
+        assert_eq!(sent.len(), 1, "{name}: sent again");
+        for field in ["action", "repository", "target", "body"] {
+            assert_eq!(
+                sent[0]["params"]["request"].get(field),
+                request.get(field),
+                "{name}: {field}"
+            );
+        }
+        let kind = match outcome {
+            RouteOutcome::Result(text) => {
+                match request["action"].as_str().unwrap() {
+                    "run cancel" => {
+                        assert_eq!(text, "✓ Request to cancel workflow 123 submitted.\n")
+                    }
+                    _ => {
+                        let url = result["result"]["html_url"].as_str().unwrap_or_default();
+                        assert!(text.contains(url), "{name}: {text}");
+                    }
+                }
+                "done"
+            }
+            RouteOutcome::RelayRefusal { code: shown, text } => {
+                assert_eq!(shown, code, "{name}");
+                let expected = if code == "action_digest_unsupported" {
+                    "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.".to_string()
+                } else {
+                    format!("Plexus refused the bot write: {code}. GitHub rejected the request. GitHub received a request. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent.")
+                };
+                assert_eq!(text, expected, "{name}");
+                "refused"
+            }
+            RouteOutcome::OutcomeUndetermined(_) => {
+                assert_eq!(result["status"], "outcome_unknown", "{name}");
+                "unknown"
+            }
+            other => panic!("{name}: {other:?}"),
+        };
+        *kinds.entry(kind).or_default() += 1;
+    }
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        [("done", 3), ("refused", 8), ("unknown", 1)]
+    );
+}
+
+/// A later Service Connections may name a reason this shim has never seen. It
+/// is shown like the known ones.
+#[test]
+fn an_unknown_reason_of_github_is_shown_as_it_came() {
+    for status in [403, 409, 422] {
+        let code = format!(
+            "vendor_rejected{{status: {status}, errors: [{{\"code\":\"custom\",\"reason\":\"moon_not_full\",\"resource\":\"WorkflowRun\"}}]}}"
+        );
+        let reply = json!({"repo_binding_generation": 1, "result": {
+            "status": "refused", "refusal_code": code, "retry_same_nonce": false,
+        }});
+        let (outcome, sent) =
+            route_run_command(&["run", "cancel", "123", "-R", "org/repo"], &reply);
+        assert_eq!(sent.len(), 1);
+        let RouteOutcome::RelayRefusal { text, .. } = outcome else {
+            panic!("not a refusal: {outcome:?}");
+        };
+        assert_eq!(text, format!("Plexus refused the bot write: {code}. GitHub rejected the request. GitHub received a request. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent."));
+    }
+}
+
 #[test]
 fn completed_reply_with_inner_result_content_decodes_as_completed() {
     let mut reply = completed(None);

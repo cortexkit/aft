@@ -15,6 +15,17 @@ pub(super) fn from_request(request: &Value) -> Option<&'static str> {
         (Some("pr edit"), _, _) => "pr_edit",
         (Some("pr enqueue"), _, _) => "pr_enqueue",
         (Some("pr dequeue"), _, _) => "pr_dequeue",
+        (Some("run cancel"), _, _) => "github.actions.run.cancel",
+        (Some("run rerun"), _, _) if request.pointer("/target/job_id").is_some() => {
+            "github.actions.job.rerun"
+        }
+        (Some("run rerun"), _, _)
+            if request.pointer("/body/failed") == Some(&Value::Bool(true)) =>
+        {
+            "github.actions.run.rerun_failed"
+        }
+        (Some("run rerun"), _, _) => "github.actions.run.rerun",
+        (Some("workflow run"), _, _) => "github.actions.workflow.dispatch",
         (Some("api:POST:/repos/*/*/pulls/*/comments/*/replies"), _, _) => "review_reply",
         (Some("graphql resolvereviewthread"), _, _) => "resolve_thread",
         (Some("graphql unresolvereviewthread"), _, _) => "unresolve_thread",

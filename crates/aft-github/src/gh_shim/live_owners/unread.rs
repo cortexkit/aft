@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 
 use super::super::{
-    api_request_shape, api_rules, command_head, is_reviewed_operator_label_tuple,
+    actions_runs, api_request_shape, api_rules, command_head, is_reviewed_operator_label_tuple,
     parse_operator_label_edit, Classification, LabelTarget, Manifest, WriteTarget,
 };
 use super::OwnerSource;
@@ -47,11 +47,13 @@ pub(in crate::gh_shim) fn owner_required(
 }
 
 /// Declared commands that the bypass runs under the operator's login, with an
-/// audit line, on every repository: queueing a merge, and an edit that changes
-/// only labels.
+/// audit line, on every repository: queueing a merge, a command on workflow runs,
+/// and an edit that changes only labels.
 fn runs_as_operator_anywhere(args: &[OsString], manifest: &Manifest, tuple: &str) -> bool {
+    if actions_runs::operator_twin(tuple).is_some() {
+        return true;
+    }
     let label_target = match tuple {
-        "pr enqueue" => return true,
         "pr edit" => LabelTarget::PullRequest,
         _ => LabelTarget::Issue,
     };

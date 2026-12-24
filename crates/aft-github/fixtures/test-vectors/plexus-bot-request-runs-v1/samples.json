@@ -1,0 +1,1548 @@
+{
+  "samples": [
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/cancel HTTP/1.1",
+          "response": {},
+          "status": 202
+        }
+      ],
+      "name": "run-cancel",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "enable_debug_logging": true
+          },
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun-debug",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "debug": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun-failed-jobs HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun-failed",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "failed": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "enable_debug_logging": true
+          },
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun-failed-jobs HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun-failed-debug",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "debug": true,
+          "failed": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/jobs/456/rerun HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun-job",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "enable_debug_logging": true
+          },
+          "request_line": "POST /repos/org/repo/actions/jobs/456/rerun HTTP/1.1",
+          "response": {},
+          "status": 201
+        }
+      ],
+      "name": "run-rerun-job-debug",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "debug": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": {
+            "html_url": "https://github.com/org/repo/actions/runs/789",
+            "run_url": "https://api.github.com/repos/org/repo/actions/runs/789",
+            "workflow_run_id": 789
+          },
+          "status": 200
+        }
+      ],
+      "name": "workflow-run",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true,
+            "html_url": "https://github.com/org/repo/actions/runs/789",
+            "run_id": 789
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "ref": "refs/tags/v1.2.3"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/42/dispatches HTTP/1.1",
+          "response": null,
+          "status": 204
+        }
+      ],
+      "name": "workflow-run-without-run-named",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "result": {
+            "accepted": true
+          },
+          "status": "completed"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "refs/tags/v1.2.3"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": 42
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/cancel HTTP/1.1",
+          "response": {
+            "message": "Cannot cancel a workflow run that is completed.",
+            "status": "409"
+          },
+          "status": 409
+        }
+      ],
+      "name": "github-run-already-completed",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 409, errors: [{\"code\":\"custom\",\"reason\":\"run_already_completed\",\"resource\":\"WorkflowRun\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/cancel HTTP/1.1",
+          "response": {
+            "message": "Cannot cancel a workflow run that has not been queued yet.",
+            "status": "409"
+          },
+          "status": 409
+        }
+      ],
+      "name": "github-run-not-queued-yet",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 409, errors: [{\"code\":\"custom\",\"reason\":\"run_not_queued_yet\",\"resource\":\"WorkflowRun\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun HTTP/1.1",
+          "response": {
+            "message": "This workflow is already running",
+            "status": "403"
+          },
+          "status": 403
+        }
+      ],
+      "name": "github-run-already-running",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 403, errors: [{\"code\":\"custom\",\"reason\":\"run_already_running\",\"resource\":\"WorkflowRun\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/rerun-failed-jobs HTTP/1.1",
+          "response": {
+            "message": "Unable to retry this workflow run because it was created over a month ago",
+            "status": "403"
+          },
+          "status": 403
+        }
+      ],
+      "name": "github-run-too-old",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 403, errors: [{\"code\":\"custom\",\"reason\":\"run_too_old_to_rerun\",\"resource\":\"WorkflowRun\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "failed": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": {
+            "message": "Workflow does not have 'workflow_dispatch' trigger",
+            "status": "422"
+          },
+          "status": 422
+        }
+      ],
+      "name": "github-no-dispatch-trigger",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 422, errors: [{\"code\":\"custom\",\"reason\":\"workflow_dispatch_trigger_missing\",\"resource\":\"Workflow\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": {
+            "message": "Unexpected inputs provided: [\"os\"]",
+            "status": "422"
+          },
+          "status": 422
+        }
+      ],
+      "name": "github-unexpected-inputs",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 422, errors: [{\"code\":\"custom\",\"reason\":\"unexpected_inputs\",\"resource\":\"Workflow\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": {
+            "message": "Required input 'version' not provided",
+            "status": "422"
+          },
+          "status": 422
+        }
+      ],
+      "name": "github-required-input-missing",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 422, errors: [{\"code\":\"custom\",\"reason\":\"required_input_missing\",\"resource\":\"Workflow\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": {
+            "message": "No ref found for: main",
+            "status": "422"
+          },
+          "status": 422
+        }
+      ],
+      "name": "github-ref-not-found",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 422, errors: [{\"code\":\"custom\",\"reason\":\"ref_not_found\",\"resource\":\"Workflow\"}]}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {},
+          "request_line": "POST /repos/org/repo/actions/runs/123/cancel HTTP/1.1",
+          "response": {
+            "message": "Resource not accessible by integration",
+            "status": "403"
+          },
+          "status": 403
+        }
+      ],
+      "name": "github-permission-missing",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "vendor_rejected{status: 403}",
+          "retry_same_nonce": false,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "unknown-top-level-field",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: force}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "force": true,
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-cancel-with-body",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: failed}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "body": {
+          "failed": false
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-cancel-job",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: job_id}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-cancel-zero",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: run_id}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 0
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-without-id",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: run_id}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {}
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-with-both-ids",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: run_id}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456,
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-job-failed",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: failed}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "failed": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "job_id": 456
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-failed-not-boolean",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: failed}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "failed": "true"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-debug-not-boolean",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: debug}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "debug": 1
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "run-rerun-unknown-field",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: attempt}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "run rerun",
+        "body": {
+          "attempt": 2
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-with-slash",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "dir/ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-with-backslash",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "dir\\ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-with-dot-dot",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "..ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-with-control-character",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci\n.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-empty",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": ""
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-zero",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": 0
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-too-long",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: workflow}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "ref-missing",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: ref}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {},
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "ref-with-colon",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: ref}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "other:main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "ref-with-control-character",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: ref}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "ma\tin"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "ref-too-long",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: ref}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "inputs-too-many",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: inputs}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "input-00": "x",
+            "input-01": "x",
+            "input-02": "x",
+            "input-03": "x",
+            "input-04": "x",
+            "input-05": "x",
+            "input-06": "x",
+            "input-07": "x",
+            "input-08": "x",
+            "input-09": "x",
+            "input-10": "x",
+            "input-11": "x",
+            "input-12": "x",
+            "input-13": "x",
+            "input-14": "x",
+            "input-15": "x",
+            "input-16": "x",
+            "input-17": "x",
+            "input-18": "x",
+            "input-19": "x",
+            "input-20": "x",
+            "input-21": "x",
+            "input-22": "x",
+            "input-23": "x",
+            "input-24": "x",
+            "input-25": "x"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "inputs-value-not-a-string",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: inputs}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "debug": true
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "workflow-run-unknown-field",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "refusal_code": "request_field_forbidden{field: return_run_details}",
+          "retry_same_nonce": true,
+          "status": "refused"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "ref": "main",
+          "return_run_details": true
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    },
+    {
+      "github": [],
+      "name": "not-supported-yet",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "code": "action_digest_unsupported",
+          "refusal_code": "action_digest_unsupported",
+          "retry_same_nonce": false,
+          "retryable": false,
+          "status": "refused",
+          "transmission": "not_sent"
+        }
+      },
+      "request": {
+        "action": "run cancel",
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "run_id": 123
+        }
+      }
+    },
+    {
+      "github": [
+        {
+          "request_body": {
+            "inputs": {
+              "os": "linux"
+            },
+            "ref": "main"
+          },
+          "request_line": "POST /repos/org/repo/actions/workflows/ci.yml/dispatches HTTP/1.1",
+          "response": null,
+          "status": 500
+        }
+      ],
+      "name": "workflow-run-outcome-unknown",
+      "reply": {
+        "repo_binding_generation": 1,
+        "result": {
+          "status": "outcome_unknown"
+        }
+      },
+      "request": {
+        "action": "workflow run",
+        "body": {
+          "inputs": {
+            "os": "linux"
+          },
+          "ref": "main"
+        },
+        "gh_route_schema": 1,
+        "manifest_version": 23,
+        "metadata": {
+          "agent_id": "alfonso-aft",
+          "pid": 4242
+        },
+        "operation": "gh.route",
+        "repository": "org/repo",
+        "rung_as_of_unix_secs": 1793066213,
+        "target": {
+          "workflow": "ci.yml"
+        }
+      }
+    }
+  ]
+}
