@@ -844,15 +844,13 @@ fn prepare_tool_call_inner(
     let (command, translated_args) = if translated_tool {
         // An edit target spelled with glob characters may still be an
         // existing file (`app/[id]/page.tsx`). Classify it with the same
-        // validation and request id the dispatched command will use; a target
-        // that validation refuses stays a glob, so the translator refuses it
-        // as before instead of dispatching it for a permission request.
+        // validation and request id the dispatched command will use.
         let request_id = ctx.request_id.as_str();
         let edit_target_is_glob = |resolved: &str| {
             #[cfg(test)]
             record_edit_target_probe(resolved);
             crate::commands::edit_match::classify_edit_target(resolved, app_ctx, request_id)
-                != crate::commands::edit_match::EditTargetKind::Literal
+                .is_refused_as_pattern(resolved)
         };
         match crate::subc_translate::translate_normalized_arguments(
             translated_bare_name,
