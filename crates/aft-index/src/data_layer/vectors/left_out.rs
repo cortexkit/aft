@@ -16,7 +16,12 @@ pub(super) struct LeftOut {
     met: Vec<usize>,
 }
 
-aft_store::heap_bytes_of_fields!(LeftOut { met });
+impl aft_store::heap::HeapBytes for LeftOut {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        // The denied paths are a handful of short strings.
+        self.met.heap_bytes(seen)
+    }
+}
 
 impl LeftOut {
     pub(super) fn new(denied: Option<&ReadDeny>, root: &Path) -> Self {
