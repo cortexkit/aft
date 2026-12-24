@@ -334,10 +334,7 @@ impl BgTaskRegistry {
     pub(crate) fn stop_secret_proxy(&self, task_id: &str) {
         // Save the lines before the proxy leaves the registry, so a reader that
         // already sees the ended command never misses them.
-        let lines = self.live_saved_key_lines(task_id);
-        if !lines.is_empty() {
-            self.save_saved_key_lines(task_id, lines);
-        }
+        self.save_live_secret_lines(task_id);
         let runtime = self
             .inner
             .secret_proxies
@@ -357,18 +354,38 @@ impl BgTaskRegistry {
         task_id: &str,
         runtime: &crate::bash_background::secrets::SharedRuntime,
     ) {
-        let (before, lines) = {
+        let lines = {
             let mut runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
-            let before = runtime.saved_key_lines();
             runtime.stop();
-            (before, runtime.saved_key_lines())
+            SecretLines::of(&runtime)
         };
-        if !(before.is_empty() && lines.is_empty()) {
-            self.save_saved_key_lines(task_id, lines);
+        self.save_secret_lines(task_id, lines);
+    }
+
+    /// Commands keep running when AFT stops, but their proxies don't. Save what
+    /// these had to say for the AFT that finds the commands again.
+    pub(super) fn save_all_live_secret_lines(&self) {
+        let tasks = self
+            .inner
+            .secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for task_id in tasks {
+            self.save_live_secret_lines(&task_id);
         }
     }
 
-    fn live_saved_key_lines(&self, task_id: &str) -> Vec<String> {
+    /// A task whose proxy is already gone keeps the lines it has.
+    fn save_live_secret_lines(&self, task_id: &str) {
+        if let Some(lines) = self.live_secret_lines(task_id) {
+            self.save_secret_lines(task_id, lines);
+        }
+    }
+
+    pub(super) fn live_secret_lines(&self, task_id: &str) -> Option<SecretLines> {
         let runtime = self
             .inner
             .secret_proxies
@@ -376,15 +393,12 @@ impl BgTaskRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .get(task_id)
             .cloned();
-        runtime.map_or_else(Vec::new, |runtime| {
-            runtime
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .saved_key_lines()
-        })
+        let runtime = runtime?;
+        let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
+        Some(SecretLines::of(&runtime))
     }
 
-    fn save_saved_key_lines(&self, task_id: &str, lines: Vec<String>) {
+    fn save_secret_lines(&self, task_id: &str, lines: SecretLines) {
         let Some(task) = self.task(task_id) else {
             return;
         };
@@ -392,26 +406,14 @@ impl BgTaskRegistry {
         let Ok(mut state) = task.lock_state() else {
             return;
         };
-        if state.metadata.saved_key_lines == lines {
+        if SecretLines::saved(&state.metadata) == lines {
             return;
         }
-        state.metadata.saved_key_lines = lines;
+        state.metadata.approval_lines = lines.approvals;
+        state.metadata.saved_key_lines = lines.saved_keys;
         if let Err(error) = self.persist_task_locked(&task, &state.metadata, &mut db) {
-            crate::slog_warn!("failed to save the saved-key lines of {task_id}: {error}");
+            crate::slog_warn!("failed to save the secret lines of {task_id}: {error}");
         }
-    }
-
-    /// Add AFT's lines about saved keys that weren't filled in below a command's
-    /// output and above its list trailer. A running command's lines come from
-    /// its proxy, an ended one's from its task.
-    pub(super) fn append_saved_key_lines(&self, snapshot: &mut BgTaskSnapshot, saved: &[String]) {
-        let live = self.live_saved_key_lines(&snapshot.info.task_id);
-        let lines = if live.is_empty() { saved } else { &live };
-        append_lines(
-            &mut snapshot.output_preview,
-            lines,
-            snapshot.bash_output_list_envelope.as_ref(),
-        );
     }
 
     /// The live call's proxy, helper pipe and trust bundle, for tests that
@@ -443,6 +445,58 @@ impl BgTaskRegistry {
             .unwrap()
             .get(task_id)
             .map(|runtime| runtime.lock().unwrap().address())
+    }
+}
+
+/// AFT's own lines about the secrets of a command, for the end of its result. A
+/// running command's lines come from its proxy, an ended one's from its task.
+#[derive(Default, PartialEq)]
+pub(super) struct SecretLines {
+    /// Why an approval gave ssh or Git nothing.
+    approvals: Vec<String>,
+    /// Saved keys that weren't filled in.
+    saved_keys: Vec<String>,
+}
+
+impl SecretLines {
+    fn of(runtime: &crate::bash_background::secrets::Runtime) -> Self {
+        Self {
+            approvals: if runtime.is_local() {
+                runtime.approval_status()
+            } else {
+                Vec::new()
+            },
+            saved_keys: runtime.saved_key_lines(),
+        }
+    }
+
+    pub(super) fn saved(metadata: &PersistedTask) -> Self {
+        Self {
+            approvals: metadata.approval_lines.clone(),
+            saved_keys: metadata.saved_key_lines.clone(),
+        }
+    }
+
+    /// Take the task's saved lines where its proxy has none.
+    pub(super) fn add_saved(&mut self, metadata: &PersistedTask) {
+        let saved = Self::saved(metadata);
+        if self.approvals.is_empty() {
+            self.approvals = saved.approvals;
+        }
+        if self.saved_keys.is_empty() {
+            self.saved_keys = saved.saved_keys;
+        }
+    }
+
+    /// Add the lines below the command's output and above its list trailer.
+    pub(super) fn append(&self, snapshot: &mut BgTaskSnapshot) {
+        for lines in [&self.approvals, &self.saved_keys] {
+            append_lines(
+                &mut snapshot.output_preview,
+                lines,
+                snapshot.bash_output_list_envelope.as_ref(),
+            );
+        }
     }
 }
 

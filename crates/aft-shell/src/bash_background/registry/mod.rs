@@ -171,9 +171,9 @@ mod terminal_preview;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
-use secret_custody::SecretLaunchGuard;
 #[cfg(test)]
 use secret_custody::AFTER_PROXY_REGISTRATION;
+use secret_custody::{SecretLaunchGuard, SecretLines};
 use terminal_preview::append_bash_output_envelope;
 mod census;
 #[cfg(all(test, unix))]
@@ -2391,6 +2391,8 @@ impl BgTaskRegistry {
     }
 
     pub fn detach(&self) {
+        // The registry accepts no more task writes once it is detached.
+        self.save_all_live_secret_lines();
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
         {

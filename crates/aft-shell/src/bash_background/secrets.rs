@@ -26,6 +26,10 @@ pub(crate) mod windows_ssh;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use ssh::{with_test_setup as with_ssh_test_setup, TestSetup as SshTestSetup};
+#[cfg(any(test, feature = "test-support"))]
+#[path = "secrets_test_sources.rs"]
+#[doc(hidden)]
+pub mod test_sources;
 #[cfg(all(windows, any(test, feature = "test-support")))]
 #[path = "secrets_windows_test_support.rs"]
 #[doc(hidden)]
@@ -106,12 +110,12 @@ pub(crate) fn prepare_local(
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
         installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
-    #[cfg(all(windows, any(test, feature = "test-support")))]
-    let test_sources = windows_test_support::current();
-    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
+    let test_sources = test_sources::current();
+    #[cfg(any(test, feature = "test-support"))]
     let test_git_sources = test_sources.as_ref().and_then(|setup| {
         let (context, db) = GIT_CONTEXT.with(|slot| slot.borrow().clone())?;
-        crate::secret_proxy::GitSources::for_windows_test(
+        crate::secret_proxy::GitSources::with_test_sources(
             context,
             db,
             call.scopes.lifetime.stamp(),
@@ -131,15 +135,14 @@ pub(crate) fn prepare_local(
                 git_trust_plan(plan),
             )
         });
-    #[cfg(all(unix, any(test, feature = "test-support")))]
-    let test_https_port = TEST_HTTPS_PORT.with(std::cell::Cell::get);
-    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     let sources = test_git_sources.or(sources);
-    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     let test_https_port = test_sources
         .as_ref()
         .and_then(|setup| setup.https.as_ref())
-        .map(|upstream| upstream.address.port());
+        .map(|upstream| upstream.address.port())
+        .or_else(|| TEST_HTTPS_PORT.with(std::cell::Cell::get));
     #[cfg(not(any(test, feature = "test-support")))]
     let test_https_port = None;
     let config = ProxyConfig::new(
@@ -158,7 +161,7 @@ pub(crate) fn prepare_local(
     let delivery = crate::secret_proxy::LocalDelivery::new(remote_https).with_sources(
         sources.map(|sources| Arc::new(sources) as Arc<dyn crate::secret_proxy::GitApproval>),
     );
-    #[cfg(all(windows, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     let proxy = match test_sources.and_then(|setup| setup.https) {
         Some(upstream) => {
             SecretProxy::start_local_for_test(config, upstream.tls, delivery).map(|proxy| {
@@ -168,7 +171,7 @@ pub(crate) fn prepare_local(
         }
         None => SecretProxy::start_local(config, delivery),
     };
-    #[cfg(not(all(windows, any(test, feature = "test-support"))))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let proxy = SecretProxy::start_local(config, delivery);
     let proxy = proxy.map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     let bundle = task.paths.control_dir.join("git-trust.pem");
@@ -183,6 +186,7 @@ pub(crate) fn prepare_local(
     std::fs::set_permissions(&bundle, permissions).map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     let runtime = Arc::new(Mutex::new(Runtime {
         ssh: None,
+        ended_ssh_lines: Vec::new(),
         proxy,
         schannel_git,
         bundle: bundle.clone(),
@@ -436,6 +440,7 @@ impl Runtime {
     ) -> SharedRuntime {
         Arc::new(Mutex::new(Self {
             ssh: None,
+            ended_ssh_lines: Vec::new(),
             proxy,
             schannel_git: false,
             bundle,
@@ -456,10 +461,12 @@ impl Runtime {
         self.arm(pid)
     }
 
+    /// These lines stay available after `stop`.
     pub(crate) fn approval_status(&self) -> Vec<String> {
         let mut status = self.proxy.approval_status();
-        if let Some(ssh) = &self.ssh {
-            status.extend(ssh.status());
+        match &self.ssh {
+            Some(ssh) => status.extend(ssh.status()),
+            None => status.extend_from_slice(&self.ended_ssh_lines),
         }
         status
     }
@@ -559,6 +566,7 @@ impl Runtime {
     pub(crate) fn stop(&mut self) {
         if let Some(ssh) = self.ssh.take() {
             ssh.stop();
+            self.ended_ssh_lines = ssh.status();
         }
         self.proxy.stop();
         #[cfg(windows)]
@@ -717,6 +725,7 @@ pub fn authorize(
         adopted: false,
         runtime: Arc::new(Mutex::new(Runtime {
             ssh: None,
+            ended_ssh_lines: Vec::new(),
             proxy,
             schannel_git: false,
             bundle,
@@ -936,6 +945,7 @@ pub(crate) mod test_support {
             local: false,
             schannel_git: false,
             ssh: None,
+            ended_ssh_lines: Vec::new(),
         }))
     }
 

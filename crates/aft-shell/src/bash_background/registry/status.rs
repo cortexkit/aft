@@ -639,7 +639,7 @@ impl BgTaskRegistry {
         }
         let note = cache.read_only_note.as_deref();
         push_read_only_note(&mut snapshot.output_preview, note);
-        self.append_saved_key_lines(&mut snapshot, &metadata.saved_key_lines);
+        SecretLines::saved(&metadata).append(&mut snapshot);
         Some((snapshot, resolved.paths))
     }
 

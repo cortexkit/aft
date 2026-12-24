@@ -166,8 +166,8 @@ impl Drop for Upstream {
 #[derive(Default)]
 pub(super) struct Cards(
     pub(super) Mutex<Vec<serde_json::Value>>,
-    /// Whether the person says no.
-    std::sync::atomic::AtomicBool,
+    /// Members that replace those of the approving answer.
+    pub(super) Mutex<serde_json::Map<String, serde_json::Value>>,
 );
 
 impl approval::Consent for Cards {
@@ -190,14 +190,12 @@ impl approval::Consent for Cards {
         _: &'a crate::local_secret::card_log::CardLog,
     ) -> approval::ApprovalFuture<'a, serde_json::Value> {
         Box::pin(async move {
-            let choice = if self.1.load(Ordering::SeqCst) {
-                "decline"
-            } else {
-                "once"
-            };
-            Ok(
-                json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":choice}),
-            )
+            let mut record = json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":"once"});
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(self.1.lock().unwrap().clone());
+            Ok(record)
         })
     }
     fn withdraw<'a>(
@@ -309,7 +307,7 @@ fn wait_for_file(path: &Path, ctx: &AppContext, task: &str, root: &Path) {
     }
 }
 
-fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
+pub(super) fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
     let storage = crate::bash_background::task_storage_dir(ctx);
     let start = std::time::Instant::now();
     loop {
@@ -329,18 +327,18 @@ fn await_terminal(ctx: &AppContext, root: &Path, task: &str) {
 }
 
 /// Real bash calls whose test client plays ssh and logs in to one synthetic host.
-struct Wiring {
-    root: tempfile::TempDir,
-    _storage: tempfile::TempDir,
+pub(super) struct Wiring {
+    pub(super) root: tempfile::TempDir,
+    pub(super) storage: tempfile::TempDir,
     home: PathBuf,
     host: ssh_key::PrivateKey,
     upstream: Upstream,
-    ctx: AppContext,
-    cards: Arc<Cards>,
+    pub(super) ctx: AppContext,
+    pub(super) cards: Arc<Cards>,
 }
 
 impl Wiring {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         super::approval::install_shell_provider();
         let root = tempfile::tempdir().unwrap();
         let storage = tempfile::tempdir().unwrap();
@@ -358,7 +356,7 @@ impl Wiring {
         });
         Self {
             root,
-            _storage: storage,
+            storage,
             home,
             host: key(),
             upstream,
@@ -367,18 +365,22 @@ impl Wiring {
         }
     }
 
-    fn known_hosts(&self) -> PathBuf {
+    pub(super) fn known_hosts(&self) -> PathBuf {
         self.home.join(".ssh/known_hosts")
     }
 
-    fn known_hosts_line(&self) -> String {
+    pub(super) fn known_hosts_line(&self) -> String {
         let key = self.host.public_key().to_openssh().unwrap();
         format!("example.com {key}\n")
     }
 
     /// Run `calls` as an admitted agent. `plan` decides which known-hosts files
     /// count; without one, the call's own unsandboxed plan does.
-    fn admitted(&self, plan: Option<crate::sandbox_spawn::SpawnPlan>, calls: impl FnOnce()) {
+    pub(super) fn admitted(
+        &self,
+        plan: Option<crate::sandbox_spawn::SpawnPlan>,
+        calls: impl FnOnce(),
+    ) {
         let (_lost, lost) = tokio::sync::watch::channel(false);
         let setup = crate::bash_background::secrets::SshTestSetup {
             consent: self.cards.clone(),
@@ -412,6 +414,16 @@ impl Wiring {
 
     /// Start one call and return its task and where its client writes the outcome.
     fn start(&self, name: &str, env: &[(&str, &Path)]) -> (String, PathBuf) {
+        self.start_then(name, env, "")
+    }
+
+    /// Like `start`, but the command goes on with `rest` after its client.
+    pub(super) fn start_then(
+        &self,
+        name: &str,
+        env: &[(&str, &Path)],
+        rest: &str,
+    ) -> (String, PathBuf) {
         let result = self.root.path().join(name);
         std::fs::write(
             result.with_extension("host"),
@@ -423,7 +435,7 @@ impl Wiring {
         .unwrap();
         let image = crate::local_secret::trusted_binary::TrustedBinary::test_fixture_image();
         let command = format!(
-            "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture",
+            "'{}' --exact local_secret::bash_ssh_tests::local_ssh_client --nocapture{rest}",
             image.path().display().to_string().replace('\'', "'\\''")
         );
         let mut request = spawn_test_request("ssh-wiring", &command, true);
@@ -488,7 +500,12 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
 fn local_ssh_card_log_names_the_bash_task_that_got_nothing() {
     let wiring = Wiring::new();
     std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
-    wiring.cards.1.store(true, Ordering::SeqCst);
+    wiring
+        .cards
+        .1
+        .lock()
+        .unwrap()
+        .insert("answered_choice_id".into(), json!("decline"));
     let mut task = String::new();
     let (_, lines) = crate::logging::capture_log_lines(|| {
         wiring.admitted(None, || {
