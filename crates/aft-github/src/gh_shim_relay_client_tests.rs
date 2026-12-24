@@ -2378,9 +2378,7 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
             }
             RouteOutcome::RelayRefusal { code: shown, text } => {
                 assert_eq!(shown, code, "{name}");
-                let expected = if code == "action_digest_unsupported" {
-                    UNSUPPORTED_REQUEST.to_string()
-                } else if code == "run_from_a_fork" {
+                let expected = if code == "run_from_a_fork" {
                     "Plexus refused the bot write: run_from_a_fork. This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub. Nothing reached GitHub.".to_string()
                 } else if name == "run-rerun-read-failed" {
                     format!("Plexus refused the bot write: {code}. The GitHub read did not finish. Nothing reached GitHub. Rerunning the command is safe.")
@@ -2400,13 +2398,13 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
     }
     assert_eq!(
         kinds.into_iter().collect::<Vec<_>>(),
-        [("done", 10), ("refused", 16), ("unknown", 1)]
+        [("done", 10), ("refused", 15), ("unknown", 1)]
     );
 }
 
-/// Until Service Connections and the vault have rules for these requests, each
-/// command ends in one refusal. It is not sent again and never runs under the
-/// person's login.
+/// A Service Connections from before 24 December 2026 has no rules for these
+/// requests. Each command then ends in one refusal. It is not sent again and
+/// never runs under the person's login.
 #[test]
 fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
     let samples: Value = serde_json::from_str(include_str!(
@@ -2414,10 +2412,17 @@ fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
     ))
     .unwrap();
     let samples = samples["samples"].as_array().unwrap();
-    let unknown = samples
-        .iter()
-        .find(|sample| sample["name"] == "not-supported-yet")
-        .unwrap();
+    let unknown = json!({
+        "repo_binding_generation": 1,
+        "result": {
+            "code": "action_digest_unsupported",
+            "refusal_code": "action_digest_unsupported",
+            "retry_same_nonce": false,
+            "retryable": false,
+            "status": "refused",
+            "transmission": "not_sent"
+        }
+    });
     let accepted = samples
         .iter()
         .filter(|sample| sample["reply"]["result"]["status"] == "completed");
@@ -2425,7 +2430,7 @@ fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
     for sample in accepted {
         commands += 1;
         let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-unknown", "call-unknown", "/p");
-        let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": unknown["reply"]});
+        let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": unknown});
         let harness = harness(ticket_gated(vec![answer; 3]));
         let list = super::super::command_list::snapshot();
         let manifest = super::super::command_list::from_snapshot(&list).unwrap();
