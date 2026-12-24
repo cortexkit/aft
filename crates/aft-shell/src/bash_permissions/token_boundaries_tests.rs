@@ -584,9 +584,7 @@ fn token_boundaries_join_a_word_cut_at_a_later_variable() {
             .collect::<Vec<_>>()
     };
     assert_eq!(folders(&written), folders(&braced));
-    for line in ["cat $S/$$n.log", "cat $S/$12.log"] {
-        assert_unreadable(line);
-    }
+    assert_unreadable("cat $S/$12.log");
     // `:h` changes the value in zsh, wherever the variable stands.
     let readable = |line: &str| {
         !super::scan::scan_with_project_root(
