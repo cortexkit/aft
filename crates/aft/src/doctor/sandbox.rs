@@ -121,7 +121,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         ),
         Problem::TooOld => (
             "The program `bubblewrap` here is too old.",
-            Some("A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`."),
+            Some("A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is."),
             "bubblewrap_too_old",
         ),
     };
@@ -292,8 +292,8 @@ mod tests {
             (Problem::Missing, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing.", true),
             (Problem::Blocked, false, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", false),
             (Problem::Blocked, true, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", true),
-            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`.", false),
-            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`.", false),
+            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.", false),
+            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.", false),
         ] {
             assert_eq!(
                 found(problem, ubuntu(restricted)),
