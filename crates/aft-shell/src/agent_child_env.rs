@@ -1129,7 +1129,10 @@ pub fn inject(
     }
     remove_dead_pin_paths(environment);
     // These controls belong to the pinned config, never a caller or outer daemon.
-    crate::give_way::set_requested(environment, config.bash.give_way);
+    crate::give_way::set_requested(
+        environment,
+        config.bash.priority == crate::config::CommandPriority::Low,
+    );
     environment.remove(crate::privacy_spawn::CONTROL_ENV);
     if config.bash.disclaim_privacy {
         environment.insert(crate::privacy_spawn::CONTROL_ENV.to_owned(), "1".to_owned());
@@ -2811,7 +2814,7 @@ mod tests {
         let mut environment = HashMap::from([(key.to_owned(), "1".to_owned())]);
         inject(&config, root.path(), &mut environment, None).unwrap();
         assert!(crate::give_way::requested(&environment));
-        config.bash.give_way = false;
+        config.bash.priority = crate::config::CommandPriority::Normal;
         inject(&config, root.path(), &mut environment, None).unwrap();
         assert!(!crate::give_way::requested(&environment));
         let mut command = Command::new("sh");

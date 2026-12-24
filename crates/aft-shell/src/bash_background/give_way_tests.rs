@@ -1,4 +1,4 @@
-//! Commands run at a lower priority than AFT while `bash.give_way` is on.
+//! Commands run at a lower priority than AFT unless `bash.priority` is `normal`.
 use super::*;
 use crate::give_way;
 
@@ -75,16 +75,17 @@ fn session_nice(pid: u32) -> Option<String> {
 }
 
 #[test]
-fn commands_and_their_children_give_way_only_while_the_setting_is_on() {
+fn commands_and_their_children_give_way_only_at_low_priority() {
+    use crate::config::CommandPriority::{Low, Normal};
     let normal = nice_of(0);
     let lowered = normal.max(give_way::NICE);
     let registry = BgTaskRegistry::default();
     let mut config = crate::config::Config::default();
-    assert!(config.bash.give_way, "commands give way by default");
+    assert_eq!(config.bash.priority, Low, "commands give way by default");
     for pty in [false, true] {
         for enabled in [true, false, true] {
             let dir = tempfile::tempdir().unwrap();
-            config.bash.give_way = enabled;
+            config.bash.priority = if enabled { Low } else { Normal };
             let mut env = HashMap::new();
             crate::agent_child_env::inject(&config, dir.path(), &mut env, None).unwrap();
             let id = spawn(&registry, dir.path(), env, pty);

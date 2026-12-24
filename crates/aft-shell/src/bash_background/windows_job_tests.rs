@@ -131,7 +131,7 @@ fn wait_pid(path: &Path) -> u32 {
 }
 
 #[test]
-fn windows_commands_and_their_children_give_way_only_while_the_setting_is_on() {
+fn windows_commands_and_their_children_give_way_only_at_low_priority() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
     };
@@ -146,7 +146,11 @@ fn windows_commands_and_their_children_give_way_only_while_the_setting_is_on() {
     for pty in [false, true] {
         for give_way in [true, false, true] {
             let dir = tempfile::tempdir().unwrap();
-            config.bash.give_way = give_way;
+            config.bash.priority = if give_way {
+                crate::config::CommandPriority::Low
+            } else {
+                crate::config::CommandPriority::Normal
+            };
             let mut env = HashMap::new();
             crate::agent_child_env::inject(&config, dir.path(), &mut env, None).unwrap();
             let id = spawn_with_memory(&registry, dir.path(), command, pty, None, env).unwrap();

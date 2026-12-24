@@ -230,6 +230,7 @@ fn annotate_nested_choices(fields: &mut Value) {
         "approvals.card_check",
         "bash.changed_files",
         "bash.project_filters",
+        "bash.priority",
         "shell.env_provider.kind",
         "lsp.python",
     ] {

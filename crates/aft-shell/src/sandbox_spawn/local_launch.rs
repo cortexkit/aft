@@ -69,7 +69,7 @@ fn default_scope_max_runtime_secs() -> u64 {
 
 #[cfg(unix)]
 fn default_give_way() -> bool {
-    crate::config::BashConfig::default().give_way
+    true
 }
 
 #[cfg(unix)]

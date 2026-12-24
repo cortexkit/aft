@@ -596,8 +596,9 @@ Omit an optional setting instead of using `null`.
 
     // Builds, tests and other local commands run at a lower priority, so your own
     // apps stay quick. They're as fast as before while the computer is free.
-    // Default true. User config only; applies to every command started afterwards.
-    "give_way": true,
+    // Choose "normal" on a computer that only builds. Default "low". User config
+    // only; applies to every command started afterwards.
+    "priority": "low",
 
     // Linux daemon scopes are on by default. User config can disable them.
     // Standalone mode, PTY tasks, and native-sandbox launches do not use them.

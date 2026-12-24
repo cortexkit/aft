@@ -18,7 +18,6 @@
 /bash/env: all
 /bash/env/*: all
 /bash/foreground_wait_window_ms: all
-/bash/give_way: user
 /bash/host_fallback: all
 /bash/linux_scope: user
 /bash/linux_scope_max_runtime_secs: user
@@ -27,6 +26,7 @@
 /bash/match_unreadable_text: user
 /bash/memory_limit_mib: lower_only null
 /bash/powershell_tool: all
+/bash/priority: user
 /bash/project_filters: user raise_only ["always","trusted_only"]
 /bash/rewrite: all
 /bash/runon_env: user

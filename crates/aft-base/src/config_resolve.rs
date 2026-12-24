@@ -709,9 +709,9 @@ pub struct RawBashFeatures {
     )]
     pub worker_wait_max_ms: Option<u64>,
     #[schemars(
-        description = "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Turn it off on a computer that only builds."
+        description = "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds."
     )]
-    pub give_way: Option<bool>,
+    pub priority: Option<crate::config::CommandPriority>,
     #[schemars(
         description = "On Linux, group each shell command's processes so AFT can limit and stop them together."
     )]
@@ -3064,7 +3064,7 @@ fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
         features.match_unreadable_text = None;
-        features.give_way = None;
+        features.priority = None;
         features.linux_scope = None;
         features.linux_scope_max_runtime_secs = None;
         // Project environment entries retain their own tier through resolution.
@@ -3276,7 +3276,7 @@ fn merge_bash_config(
                 worker_wait_max_ms: override_features
                     .worker_wait_max_ms
                     .or(base.worker_wait_max_ms),
-                give_way: override_features.give_way.or(base.give_way),
+                priority: override_features.priority.or(base.priority),
                 linux_scope: override_features.linux_scope.or(base.linux_scope),
                 linux_scope_max_runtime_secs: override_features
                     .linux_scope_max_runtime_secs
@@ -3683,9 +3683,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
     if raw
         .bash
         .as_ref()
-        .is_some_and(|bash| bash.give_way.is_some())
+        .is_some_and(|bash| bash.priority.is_some())
     {
-        push_drop(dropped, "bash.give_way", tier, USER_ONLY_REASON);
+        push_drop(dropped, "bash.priority", tier, USER_ONLY_REASON);
     }
     if raw
         .bash
@@ -4434,7 +4434,7 @@ struct ResolvedBashConfig {
     foreground_wait_window_ms: u64,
     watch_sync_max_ms: u64,
     worker_wait_max_ms: u64,
-    give_way: bool,
+    priority: crate::config::CommandPriority,
     linux_scope: bool,
     linux_scope_max_runtime_secs: u64,
     memory_limit_mib: Option<u64>,
@@ -4462,7 +4462,7 @@ fn resolve_bash_fields(raw: &RawAftConfig, config: &mut Config, warnings: &mut V
     config.bash.db_schema_hints = bash.db_schema_hints;
     config.bash.watch_sync_max_ms = bash.watch_sync_max_ms;
     config.bash.worker_wait_max_ms = bash.worker_wait_max_ms;
-    config.bash.give_way = bash.give_way;
+    config.bash.priority = bash.priority;
     config.bash.linux_scope = bash.linux_scope;
     config.bash.linux_scope_max_runtime_secs = bash.linux_scope_max_runtime_secs;
     config.bash.memory_limit_mib = bash.memory_limit_mib;
@@ -4539,9 +4539,9 @@ fn resolve_bash_config(
         foreground_wait_window_ms,
         watch_sync_max_ms,
         worker_wait_max_ms,
-        give_way: top_features
-            .and_then(|features| features.give_way)
-            .unwrap_or(crate::config::BashConfig::default().give_way),
+        priority: top_features
+            .and_then(|features| features.priority)
+            .unwrap_or_default(),
         linux_scope: top_linux_scope,
         linux_scope_max_runtime_secs: top_features
             .and_then(|features| features.linux_scope_max_runtime_secs)
@@ -8279,21 +8279,22 @@ mod tests {
     }
 
     #[test]
-    fn bash_give_way_is_user_only_and_defaults_on() {
-        assert!(resolve_config(&[]).config.bash.give_way);
-        for user in [true, false] {
-            let mine = format!(r#"{{"bash":{{"give_way":{user}}}}}"#);
-            let theirs = format!(r#"{{"bash":{{"give_way":{}}}}}"#, !user);
+    fn bash_priority_is_user_only_and_defaults_to_low() {
+        use crate::config::CommandPriority::{Low, Normal};
+        assert_eq!(resolve_config(&[]).config.bash.priority, Low);
+        for (user, own, other) in [(Low, "low", "normal"), (Normal, "normal", "low")] {
+            let mine = format!(r#"{{"bash":{{"priority":"{own}"}}}}"#);
+            let theirs = format!(r#"{{"bash":{{"priority":"{other}"}}}}"#);
             let alone = resolve_config(&[tier("user", &mine)]);
-            assert_eq!(alone.config.bash.give_way, user);
+            assert_eq!(alone.config.bash.priority, user);
             assert!(drop_keys(&alone).is_empty());
             let result = resolve_config(&[tier("user", &mine), tier("project", &theirs)]);
-            assert_eq!(result.config.bash.give_way, user);
-            assert_eq!(drop_keys(&result), ["bash.give_way"]);
+            assert_eq!(result.config.bash.priority, user);
+            assert_eq!(drop_keys(&result), ["bash.priority"]);
             assert_eq!(result.dropped[0].reason, USER_ONLY_REASON);
         }
-        let project = resolve_config(&[tier("project", r#"{"bash":{"give_way":false}}"#)]);
-        assert!(project.config.bash.give_way);
+        let project = tier("project", r#"{"bash":{"priority":"normal"}}"#);
+        assert_eq!(resolve_config(&[project]).config.bash.priority, Low);
     }
 
     #[test]
