@@ -590,13 +590,15 @@ fn assert_written_spawn_failure(pty: bool) {
         let workdir = project.path().join("missing-workdir");
         let limit = crate::bash_background::HardKill::After(Duration::from_secs(30));
         if pty {
+            // The terminal backend can replace a missing working directory.
+            // A NUL in the command argument forces process creation to fail.
             return registry.spawn_pty_with_shell(
                 plan,
-                "printf should-not-run",
+                "printf should-not-run\0",
                 shell,
                 shell_path,
                 session.into(),
-                workdir,
+                project.path().into(),
                 HashMap::new(),
                 limit,
                 None,
