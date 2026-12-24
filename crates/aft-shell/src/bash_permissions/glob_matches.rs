@@ -11,7 +11,8 @@
 //!
 //! The check before a sandbox escape compares paths with protected files,
 //! which may lie in the pattern's own folder: `~/.s*` matches `~/.ssh`. So
-//! while it collects its targets, every match is returned.
+//! while it collects its targets, every match is returned. Of more plain
+//! matches than the listing keeps, their whole folder is returned instead.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -185,6 +186,8 @@ fn list(
     // Each path with whether a symlink or an unchecked name led to it.
     let mut paths = vec![(folder.to_owned(), false)];
     let mut globbed = false;
+    // The folders whose plain matches were too many to return.
+    let mut whole = Vec::new();
     let components: Vec<Component<'_>> = Path::new(pattern).components().collect();
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
@@ -208,6 +211,7 @@ fn list(
         }
         globbed = true;
         let mut next = Vec::new();
+        let mut searched = Vec::new();
         for (folder, linked) in paths {
             // Opening a folder counts against the scan's budget.
             if !spend(1, false) {
@@ -235,6 +239,9 @@ fn list(
                 continue;
             }
             let listing = std::fs::read_dir(&folder).ok()?;
+            if last && all {
+                searched.push(folder.clone());
+            }
             for entry in listing {
                 if !spend(1, true) {
                     return None;
@@ -251,21 +258,36 @@ fn list(
                 }
                 let symlink = entry.file_type().ok()?.is_symlink();
                 // A last name that isn't a symlink stays in its folder.
-                if last && !(linked || symlink || all) {
+                if last && !(linked || symlink || (all && whole.is_empty())) {
                     continue;
                 }
                 next.push((folder.join(&name), linked || symlink));
+                if next.len() > MAX_PATHS && last && all && whole.is_empty() {
+                    next.retain(|(_, linked)| *linked);
+                    whole.push(folder.clone());
+                }
                 if next.len() > MAX_PATHS {
                     return None;
                 }
             }
         }
+        if !whole.is_empty() {
+            whole = searched;
+        }
         paths = next;
+    }
+    for folder in &whole {
+        use crate::access_policy::{AccessOperation::*, GrantKind::Subtree};
+        // The caller may count each match as one file, and here the matches
+        // stand for everything in the folder.
+        super::scan::record_omitted_target(folder, Read, Subtree);
+        super::scan::record_omitted_target(folder, Write, Subtree);
     }
     let linked: Vec<PathBuf> = paths
         .into_iter()
         .filter(|(_, linked)| *linked || all)
         .map(|(path, _)| path)
+        .chain(whole)
         .collect();
     // The caller resolves every match it gets, which counts too.
     spend(linked.len(), false).then_some(linked)

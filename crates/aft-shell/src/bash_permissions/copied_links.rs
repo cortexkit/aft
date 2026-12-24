@@ -117,6 +117,10 @@ pub(super) fn link_targets(
                                 GrantKind::Subtree,
                             );
                             if follows {
+                                // Links the line makes aren't on disk yet.
+                                if super::created_links::holds_links(lookup, base) {
+                                    merge(&mut result, Err(Unknown::Tree));
+                                }
                                 merge(
                                     &mut result,
                                     follow_links(&resolved, AccessOperation::Read, budget),
@@ -248,6 +252,18 @@ pub(super) fn follow_links(
         Ok(Some(target))
     };
     walk_with(root, budget, at_link, read_children)
+}
+
+/// The files that links below `root` lead to, as far as the entry limit goes
+/// and leaving out links that can't be followed.
+pub(super) fn linked_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let at_link = |entry: &Path| {
+        files.extend(super::path_resolution::resolve(entry, false).filter(|path| path.is_file()));
+        Ok(None)
+    };
+    let _ = walk_with(root, &mut Budget::new(), at_link, read_children);
+    files
 }
 
 fn read_children(path: &Path) -> std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>>> {

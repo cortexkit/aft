@@ -13,26 +13,46 @@ use super::{arity, Directories, PermissionAsk, PermissionKind};
 
 type OmittedTargets = Vec<AccessGrant>;
 
+/// What the scan before a sandbox escape found beside its asks.
+#[derive(Debug, Default)]
+pub struct EscapeTargets {
+    /// Targets and trees for which the scan asks nothing.
+    pub omitted: OmittedTargets,
+    /// Trees of which a command prints only names and sizes, such as `find`.
+    pub listed: OmittedTargets,
+    /// Files and folders that a wildcard matched directly, without a link.
+    pub matched: Vec<PathBuf>,
+}
+
 thread_local! {
-    static OMITTED_TARGETS: RefCell<Option<OmittedTargets>> = const { RefCell::new(None) };
+    static OMITTED_TARGETS: RefCell<Option<EscapeTargets>> = const { RefCell::new(None) };
 }
 
 /// Capture the paths and recursive scopes that the ordinary asks omit. The
 /// escape preflight checks these against hard floors before asking for approval.
 pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTargets) {
-    struct Restore(Option<OmittedTargets>);
+    let (result, mut targets) = capture_escape_targets(scan);
+    targets.omitted.append(&mut targets.listed);
+    (result, targets.omitted)
+}
+
+/// [`capture_omitted_targets`], with the targets told apart.
+pub fn capture_escape_targets<T>(scan: impl FnOnce() -> T) -> (T, EscapeTargets) {
+    struct Restore(Option<EscapeTargets>);
     impl Drop for Restore {
         fn drop(&mut self) {
             OMITTED_TARGETS.replace(std::mem::take(&mut self.0));
         }
     }
-    let _restore = Restore(OMITTED_TARGETS.replace(Some(Vec::new())));
+    let _restore = Restore(OMITTED_TARGETS.replace(Some(EscapeTargets::default())));
     let result = scan();
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
 mod cd_fallback;
 pub(super) mod escape_arguments;
+#[cfg(unix)]
+mod expanded_line;
 #[cfg(unix)]
 mod home_words;
 #[cfg(unix)]
@@ -47,8 +67,12 @@ pub use escape_arguments::{
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
 pub use written_paths::{assigned_credential_env_name, written_path_targets};
+mod named_directories;
 pub(super) mod recursive_operands;
+mod unpacked_links;
 mod unreadable_paths;
+use named_directories::may_name_outside_path;
+pub(super) use named_directories::name_directories;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 pub(super) use process_path::ProcessPath;
 
@@ -484,150 +508,46 @@ fn scan_with_cdpath(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(project_root);
     let cwd = resolve_existing(cwd);
-    // Listing the folders that the line's patterns match has one budget for
-    // the whole scan (see `glob_matches`).
-    let asks = super::glob_matches::with_scan_budget(|| {
-        super::created_links::scan_line(
-            || {
-                scan_at_depth(
-                    command,
-                    Some(&project_root),
-                    Some(cwd.clone()),
-                    read_exemption,
-                    0,
-                    false,
-                    false,
-                    false,
-                    syntax,
-                    syntax,
-                    names,
-                    launch_names,
-                    cdpath,
-                    unreadable_paths::KnownVars::ALL,
-                )
-            },
-            || vec![parse_failed_ask(true)],
-            |mut asks, earlier| {
-                let mut seen = HashSet::new();
-                for ask in std::mem::take(&mut asks).into_iter().chain(earlier) {
-                    push_ask(&mut asks, &mut seen, ask);
-                }
-                asks
-            },
-        )
-    });
+    let scan = |command: &str| {
+        // Listing the folders that the line's patterns match has one budget for
+        // the whole scan (see `glob_matches`).
+        super::glob_matches::with_scan_budget(|| {
+            super::created_links::scan_line(
+                || {
+                    scan_at_depth(
+                        command,
+                        Some(&project_root),
+                        Some(cwd.clone()),
+                        read_exemption,
+                        0,
+                        false,
+                        false,
+                        false,
+                        syntax,
+                        syntax,
+                        names,
+                        launch_names,
+                        cdpath,
+                        unreadable_paths::KnownVars::ALL,
+                    )
+                },
+                || vec![parse_failed_ask(true)],
+                |mut asks, earlier| {
+                    let mut seen = HashSet::new();
+                    for ask in std::mem::take(&mut asks).into_iter().chain(earlier) {
+                        push_ask(&mut asks, &mut seen, ask);
+                    }
+                    asks
+                },
+            )
+        })
+    };
+    #[cfg(unix)]
+    let written_out = expanded_line::scan(command, &cwd, syntax, cdpath, &scan);
+    #[cfg(not(unix))]
+    let written_out = None;
+    let asks = written_out.unwrap_or_else(|| scan(command));
     name_directories(command, asks, &project_root, &cwd)
-}
-
-impl Directories {
-    fn add(&mut self, target: &AccessGrant) {
-        let pattern = external_pattern(target);
-        if self.directories.contains(&pattern) {
-            return;
-        }
-        if !super::path_resolution::differs_per_process(&target.path) {
-            self.savable_directories.push(pattern.clone());
-        }
-        self.directories.push(pattern);
-    }
-
-    /// One reading without a list makes the list of the other incomplete.
-    fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
-        let (mut all, more) = (first?, second?);
-        for (all, more) in [
-            (&mut all.directories, more.directories),
-            (&mut all.savable_directories, more.savable_directories),
-        ] {
-            for pattern in more {
-                if !all.contains(&pattern) {
-                    all.push(pattern);
-                }
-            }
-        }
-        Some(all)
-    }
-}
-
-/// Add the starting folder to the targets of each unreadable ask, and name the
-/// folders of these targets. A folder that has its own ask is not added again.
-/// An ask without the field stands for a text that was not read. It gets no
-/// list if the text can name an outside path, because the list would not have it.
-pub(super) fn name_directories(
-    command: &str,
-    mut asks: Vec<PermissionAsk>,
-    project_root: &Path,
-    cwd: &Path,
-) -> Vec<PermissionAsk> {
-    let external: Vec<PermissionAsk> = asks
-        .iter()
-        .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
-        .cloned()
-        .collect();
-    let start = external_target(project_root, cwd, AccessOperation::Write, None).filter(|start| {
-        !external
-            .iter()
-            .flat_map(|ask| &ask.targets)
-            .any(|target| same_external_target(target, start))
-    });
-    for ask in asks.iter_mut().filter(|ask| ask.unreadable) {
-        if let Some(start) = &start {
-            ask.targets
-                .retain(|target| !same_external_target(target, start));
-            ask.targets.insert(0, start.clone());
-        }
-        if ask.directories.is_none() && may_name_outside_path(command, project_root) {
-            continue;
-        }
-        let asked = |pattern: &String| external.iter().any(|ask| ask.patterns.contains(pattern));
-        let mut known = ask.directories.take().unwrap_or_default();
-        for target in &ask.targets {
-            known.add(target);
-        }
-        known.directories.retain(|pattern| !asked(pattern));
-        known.savable_directories.retain(|pattern| !asked(pattern));
-        ask.directories = Some(known);
-    }
-    asks
-}
-
-/// Whether a text can have an absolute path outside the project. Quotes are
-/// only removed, so each doubt counts as such a path.
-fn may_name_outside_path(command: &str, project_root: &Path) -> bool {
-    const BEFORE_PATH: &str = "=:<>(){},;&|`";
-    // An escape can hide the start of a path.
-    if command.contains("$'\\") || (cfg!(windows) && command.contains(":\\")) {
-        return true;
-    }
-    // The home folder is usually outside the project.
-    if command.contains("$HOME") || command.contains("${HOME") {
-        return true;
-    }
-    let text = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
-    let ends_word = |ch: char| ch.is_whitespace() || BEFORE_PATH.contains(ch);
-    let mut before = ' ';
-    text.char_indices().any(|(at, ch)| {
-        let starts_path = matches!(ch, '/' | '~') && ends_word(before);
-        before = ch;
-        if !starts_path {
-            return false;
-        }
-        let word = text[at..].split(ends_word).next().unwrap_or_default();
-        let Some(word) = expand_tilde_prefix(word) else {
-            return true;
-        };
-        let path = aft_base::git_root_resolution::expand_tilde(&word);
-        // A quoted blank can stand before a later `..`, so the word is not enough.
-        if text.contains("/..") {
-            return true;
-        }
-        match literal_path_target(&path.to_string_lossy(), None) {
-            PathArgTarget::None => false,
-            PathArgTarget::Path(path) => {
-                external_target(project_root, &path, AccessOperation::Write, None).is_some()
-            }
-            _ => true,
-        }
-    })
 }
 
 /// `path_syntax` is the shell whose builtin names run without a `PATH`
@@ -732,6 +652,7 @@ fn scan_at_depth(
                 &command_nodes,
                 &heredoc_args,
             );
+            placements.collect_values(root, source);
         }
         return vec![recover_permission_ask()];
     };
@@ -745,6 +666,9 @@ fn scan_at_depth(
             cdpath,
         )
     });
+    if let Some(placements) = &escape_placements {
+        placements.collect_values(root, source);
+    }
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
     let runs_code = command_nodes.iter().any(|node| {
@@ -1213,6 +1137,10 @@ fn scan_at_depth(
                 .collect();
             let parts = &path_parts;
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // `find … -exec cp -t notes {} +`: without the words that `find`
+            // adds, the command seems to copy nothing.
+            unreadable |=
+                omitted.is_some() && capturing_omitted_targets() && matches!(head, "cp" | "rsync");
             // A program the command runs from a file (`bash x.sh`,
             // `make -f f`) is read from it, as `source` reads its file.
             for file in readable.code_files(node) {
@@ -1360,10 +1288,24 @@ fn scan_at_depth(
                     let extra = recovered.map_or(&[][..], Vec::as_slice);
                     let readers =
                         super::working_directory::recursive_reads(node, source, extra, head);
+                    let names_read = pipes_names_on(node, source);
                     for cwd in tracked.bases() {
+                        let folders = unpacked_links::targets(head, &words, cwd);
+                        unreadable |= folders.is_none();
+                        for folder in folders.into_iter().flatten() {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                &folder,
+                                AccessOperation::Write,
+                                None,
+                            );
+                        }
                         match recursive_operands::collect(
                             head,
                             &words,
+                            names_read,
                             &readers,
                             cwd,
                             &settled,
@@ -3870,6 +3812,21 @@ fn runs_unseen_code(readable: &super::readability::Readable, source: &str, node:
     }
 }
 
+/// Whether a later stage of the pipeline around `node` may open the files
+/// whose names `node` prints.
+fn pipes_names_on(node: Node<'_>, source: &str) -> bool {
+    let mut outer = node.parent();
+    while let Some(parent) = outer.filter(|parent| parent.kind() != "pipeline") {
+        outer = parent.parent();
+    }
+    outer.is_some_and(|pipeline| {
+        let text = node_text(source, pipeline);
+        ["xargs", "while", "parallel", "for ", "$(", "`"]
+            .iter()
+            .any(|word| text.contains(word))
+    })
+}
+
 /// Follows the directory change of `command cd ...`, `command pushd ...` or
 /// `command popd ...` (also behind further `command` words), given the words
 /// of the `command` call. `-v` and `-V` only print, and any other program
@@ -4735,6 +4692,13 @@ fn resolve_physical_using(
     if super::msys_path::readings_differ(path) {
         return None;
     }
+    if capturing_omitted_targets() || escape_arguments::active() {
+        // The check refuses such a name. Following it here would give a
+        // place that may not be the file's.
+        if let Some(name) = aft_base::path_aliases::unknown_place_on_the_way(path) {
+            return Some(name);
+        }
+    }
     match super::created_links::resolve(path) {
         super::created_links::Resolved::Unaffected => resolve_on_disk(path),
         super::created_links::Resolved::Through(path) => Some(super::normalize_path(&path)),
@@ -4828,11 +4792,33 @@ pub(super) fn capturing_omitted_targets() -> bool {
 pub(super) fn record_omitted_target(path: &Path, operation: AccessOperation, kind: GrantKind) {
     OMITTED_TARGETS.with_borrow_mut(|targets| {
         if let Some(targets) = targets {
-            targets.push(AccessGrant {
+            targets.omitted.push(AccessGrant {
                 path: path.to_path_buf(),
                 operation,
                 kind,
             });
+        }
+    });
+}
+
+/// Record a tree of which a command prints only names and sizes.
+fn record_listed_tree(path: &Path) {
+    OMITTED_TARGETS.with_borrow_mut(|targets| {
+        if let Some(targets) = targets {
+            targets.listed.push(AccessGrant {
+                path: path.to_path_buf(),
+                operation: AccessOperation::Read,
+                kind: GrantKind::Subtree,
+            });
+        }
+    });
+}
+
+#[cfg(unix)]
+fn record_matched(matched: Vec<PathBuf>) {
+    OMITTED_TARGETS.with_borrow_mut(|targets| {
+        if let Some(targets) = targets {
+            targets.matched.extend(matched);
         }
     });
 }

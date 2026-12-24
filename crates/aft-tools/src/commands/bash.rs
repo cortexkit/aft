@@ -726,13 +726,14 @@ fn handle_with_preflight(
                 }
                 asks
             };
-            let scanned_omitted = std::cell::RefCell::new(Vec::new());
+            let scanned = std::cell::RefCell::default();
             let scan_for_escape = || {
                 if no_responder {
-                    let (asks, omitted) =
-                        crate::bash_permissions::scan::capture_omitted_targets(scan);
-                    ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
-                    scanned_omitted.replace(omitted);
+                    let (asks, targets) =
+                        crate::bash_permissions::scan::capture_escape_targets(scan);
+                    let others = [&targets.omitted[..], &targets.listed].concat();
+                    ctx.check_shell_escape_targets(&req.id, &asks, &others)?;
+                    scanned.replace(targets);
                     Ok(asks)
                 } else {
                     Ok(scan())
@@ -789,7 +790,7 @@ fn handle_with_preflight(
                     &req.id,
                     host_grant_id.map(String::as_str),
                     &mut asks,
-                    &scanned_omitted.borrow(),
+                    &scanned.borrow(),
                 ) {
                     Ok(targets) => targets,
                     Err(response) => return response,
@@ -972,9 +973,7 @@ fn handle_with_preflight(
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
-    let mut permission_asks = if list_scanner_checked {
-        Vec::new()
-    } else {
+    let scan = || {
         scanner_permission_asks(
             &params,
             ctx,
@@ -987,6 +986,18 @@ fn handle_with_preflight(
             may_use_cdpath,
             use_mxc_shell,
         )
+    };
+    let mut escape_targets = crate::bash_permissions::scan::EscapeTargets::default();
+    let mut permission_asks = if list_scanner_checked {
+        Vec::new()
+    } else if host_escalation.is_some() && crate::bash_permissions::no_shell_permission_responder()
+    {
+        // Read the line the way the escape branch above read it.
+        let (asks, targets) = crate::bash_permissions::scan::capture_escape_targets(scan);
+        escape_targets = targets;
+        asks
+    } else {
+        scan()
     };
     if let Err(response) =
         ctx.filter_bash_outside_asks(&req.id, &mut permission_asks, local_trusted_shell)
@@ -1005,8 +1016,7 @@ fn handle_with_preflight(
             &req.id,
             Some(&escalation.grant_id),
             &mut permission_asks,
-            // The escape branch above compared these targets already.
-            &[],
+            &escape_targets,
         ) {
             return response;
         }
@@ -1520,20 +1530,42 @@ fn scanner_permission_asks(
 /// Questions about folders outside the project are dropped too when the card
 /// can stand for them, and their targets returned. `grant_id` names the
 /// approval of a rerun: its card stands only for the targets found when it
-/// was filed, so a new one keeps its question. `omitted` holds the targets
-/// the scan asks nothing about.
+/// was filed, so a new one keeps its question. Only a new plain name that a
+/// wildcard matches in the same folder is no surprise. `other` holds what the
+/// scan found beside its asks.
 #[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
     req_id: &str,
     grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
-    omitted: &[crate::access_policy::AccessGrant],
+    other: &crate::bash_permissions::scan::EscapeTargets,
 ) -> Result<Vec<crate::access_policy::AccessGrant>, Response> {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
 
     let mut remaining = asks.clone();
-    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, omitted)?;
+    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, other)?;
+    // The folders of matched names, each as itself and not with its contents.
+    let matched: std::collections::HashSet<_> = other.matched.iter().collect();
+    let mut folders: Vec<AccessGrant> = Vec::new();
+    outside.retain(|target| {
+        let folder = target
+            .path
+            .parent()
+            .filter(|_| matched.contains(&target.path));
+        if let Some(folder) = folder {
+            if !folders.iter().any(|known| known.path == folder) {
+                folders.push(AccessGrant {
+                    path: folder.to_owned(),
+                    operation: AccessOperation::Read,
+                    kind: GrantKind::File,
+                });
+            }
+        }
+        folder.is_none() || grant_id.is_none()
+    });
+    outside.append(&mut folders);
     if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &outside)) {
         *asks = remaining;
     } else {

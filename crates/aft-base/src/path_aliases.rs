@@ -71,6 +71,33 @@ pub fn unknown_place(path: &Path) -> bool {
     }
 }
 
+/// The name for which [`unknown_place`] holds that `path`, as written, runs
+/// through, also after a link on the way. A later `..` leads out of the file
+/// that has the number, not out of the folder `/.vol`, so this must be asked
+/// before the path is shortened.
+pub fn unknown_place_on_the_way(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        use crate::path_resolution::{reaches_own_process, resolve_with_created, Created};
+
+        // The walk below stops at a folder of each process as well.
+        if reaches_own_process(path) {
+            return None;
+        }
+        for name in [".vol", ".resolve"] {
+            for root in ["/", "/.nofollow", "/System/Volumes/Data"] {
+                let place = Path::new(root).join(name);
+                let regions = [(place, true)];
+                if matches!(resolve_with_created(path, &[], &regions), Created::Unknown) {
+                    return Some(Path::new("/").join(name));
+                }
+            }
+        }
+    }
+    let _ = path;
+    None
+}
+
 /// `/.vol/<volume>/<file number>`, and `/.resolve/<options>/<path>`, which
 /// `realpath` can't follow.
 #[cfg(target_os = "macos")]
@@ -227,5 +254,24 @@ mod tests {
         ))));
         assert!(!unknown_place(file.path()));
         assert!(!unknown_place(Path::new("/.volume")));
+
+        let folder = tempfile::tempdir().unwrap();
+        let link = folder.path().join("link");
+        std::os::unix::fs::symlink(&numbered, &link).unwrap();
+        for path in [
+            format!("{numbered}/../../.npmrc"),
+            "/.resolve/1/Users".into(),
+            "/usr/../.RESOLVE/1/Users".into(),
+            format!("{}/../x", link.display()),
+        ] {
+            assert!(
+                unknown_place_on_the_way(Path::new(&path)).is_some_and(|name| unknown_place(&name)),
+                "{path}"
+            );
+        }
+        for path in ["/.volume/x", "/Users/.vol", "/proc/self/cwd", "/"] {
+            assert_eq!(unknown_place_on_the_way(Path::new(path)), None, "{path}");
+        }
+        assert_eq!(unknown_place_on_the_way(file.path()), None);
     }
 }
