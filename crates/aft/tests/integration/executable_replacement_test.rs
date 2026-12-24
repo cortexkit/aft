@@ -14,6 +14,9 @@ use super::subc_detach_test::{
 #[cfg(target_os = "linux")]
 #[path = "linux_executable_pin_test.rs"]
 mod linux_executable_pin_test;
+#[cfg(target_os = "macos")]
+#[path = "macos_app_pin_test.rs"]
+mod macos_app_pin_test;
 
 struct Daemon {
     module: ModuleProcess,

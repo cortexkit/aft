@@ -289,8 +289,15 @@ pub(super) fn build_relaxed_profile(
         if profile_candidate_exists(&binary) {
             stores.read_allow.push(binary.clone());
         }
+        // macOS checks a program in an app folder against the folder's other files.
+        if let Some(app) = crate::pinned_executable::app_folder(&binary) {
+            stores.read_allow.push(app.clone());
+            write_deny.push(app);
+        }
         write_deny.push(binary);
     }
+    #[cfg(target_os = "macos")]
+    write_deny.extend(crate::pinned_executable::launch_folders());
     #[cfg(target_os = "linux")]
     if let Some(pin) = crate::pinned_executable::linux_task_pin().map_err(|e| e.to_string())? {
         // The inner launcher and the task's shim use this exact image. The

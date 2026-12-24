@@ -58,8 +58,7 @@ pub(super) fn resolve_native_launch(
             SpawnPlan::Launcher {
                 profile,
                 launcher_path,
-                task_launcher: cfg!(target_os = "linux")
-                    .then(|| pinned_executable::task_executable(task_bundle_dir)),
+                task_launcher: pinned_executable::task_launcher(task_bundle_dir),
                 #[cfg(any(test, feature = "test-support"))]
                 test_trust_anchor: None,
             }
