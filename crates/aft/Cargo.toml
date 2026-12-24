@@ -205,7 +205,6 @@ rustls.workspace = true
 # tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
 # compile-time regex selection without pulling in onig's C library.
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 cortexkit-role-tool-provider = "=0.15.41"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.18"
@@ -255,6 +254,7 @@ aft-db = { path = "../aft-db", version = "0.74.0", features = ["test-support"] }
 aft-parse = { path = "../aft-parse", version = "0.74.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
+hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 cortexkit-role-tool-provider-conformance = "=0.15.46"
 cortexkit-role-tool-provider = { version = "=0.15.41", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
