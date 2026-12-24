@@ -26,6 +26,8 @@ use super::{collect_commands, home_words, node_text, parse_tree, resolve_on_disk
 use super::{PermissionAsk, PermissionKind};
 use crate::bash_parse::decode_literal_word;
 
+#[cfg(test)]
+mod line_tests;
 mod words;
 use words::{Budget, Found, Match, Pattern, Reading, Setting};
 
@@ -167,6 +169,24 @@ struct Line<'tree, 'a> {
     /// changes names.
     folders: RefCell<HashMap<usize, Option<PathBuf>>>,
     places: RefCell<HashMap<usize, Option<Rc<Vec<Place>>>>>,
+}
+
+/// The answer for `node`, from `known` or else from `find`. A question about
+/// `node` that comes up while `find` looks for the answer gets "not known".
+/// In a pipeline each command may run before the others, so finding where
+/// one runs can lead back to itself.
+fn once<T: Clone>(
+    known: &RefCell<HashMap<usize, Option<T>>>,
+    node: Node<'_>,
+    find: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(known) = known.borrow().get(&node.id()) {
+        return known.clone();
+    }
+    known.borrow_mut().insert(node.id(), None);
+    let found = find();
+    known.borrow_mut().insert(node.id(), found.clone());
+    found
 }
 
 impl<'tree> Line<'tree, '_> {
@@ -531,12 +551,7 @@ impl Writer<'_> {
 
     /// The folder that `node` runs in; `None` when the scan can't tell.
     fn folder_at(&self, line: &Line<'_, '_>, node: Node<'_>) -> Option<PathBuf> {
-        if let Some(known) = line.folders.borrow().get(&node.id()) {
-            return known.clone();
-        }
-        let folder = self.followed_folder(line, node);
-        line.folders.borrow_mut().insert(node.id(), folder.clone());
-        folder
+        once(&line.folders, node, || self.followed_folder(line, node))
     }
 
     fn followed_folder(&self, line: &Line<'_, '_>, node: Node<'_>) -> Option<PathBuf> {
@@ -631,14 +646,9 @@ impl Writer<'_> {
 
     /// Where `command` changes names; `None` for anywhere.
     fn changed_places(&self, line: &Line<'_, '_>, command: Node<'_>) -> Option<Rc<Vec<Place>>> {
-        if let Some(known) = line.places.borrow().get(&command.id()) {
-            return known.clone();
-        }
-        let places = self.read_places(line, command).map(Rc::new);
-        line.places
-            .borrow_mut()
-            .insert(command.id(), places.clone());
-        places
+        once(&line.places, command, || {
+            self.read_places(line, command).map(Rc::new)
+        })
     }
 
     fn read_places(&self, line: &Line<'_, '_>, command: Node<'_>) -> Option<Vec<Place>> {
