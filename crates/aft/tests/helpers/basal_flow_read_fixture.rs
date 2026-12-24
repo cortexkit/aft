@@ -74,7 +74,7 @@ async fn register_scopes(fixture: &Path) {
     };
     let scopes = vec![
         head("head/fixture", 37).with_carriers(vec![ScopeCarrier::new(Principal::Direct), basal()]),
-        head("head/other", 38).with_carriers(vec![basal()]),
+        head("head/other", 38).with_carriers(vec![ScopeCarrier::new(Principal::Direct), basal()]),
         flow_read("flow-read/fixture", "head/fixture", 37),
         flow_read("flow-read/orphan", "head/other", 38),
     ];

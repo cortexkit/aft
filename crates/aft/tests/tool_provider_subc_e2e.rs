@@ -1471,27 +1471,30 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
         "fixtures/basal-flow-head-read-v1/request.json"
     ))
     .unwrap();
-    let head_identity = serde_json::from_value(capture["route_open"]["identity"].clone()).unwrap();
-    let _head_route = head
-        .open_route_scoped(
+    let open_head = |scope_ref: &'static str, epoch| {
+        head.open_route_scoped(
             RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            head_identity,
+            serde_json::from_value(capture["route_open"]["identity"].clone()).unwrap(),
             subc_protocol::scope::ScopeSelector::new(
                 subc_protocol::Principal::Reserved {
                     module_id: "prefrontal".into(),
                 },
-                "head/fixture",
-                Some(37),
+                scope_ref,
+                Some(epoch),
             ),
             options(None),
         )
+    };
+    let _head_route = open_head("head/fixture", 37).await.unwrap();
+    // A runner closes a Fonso's route when it has the tool list, and AFT keeps
+    // the policy that it stored for the scope. A read that carries the scope
+    // itself still works then, and one for a flow below it doesn't.
+    let closed = open_head("head/other", 38).await.unwrap();
+    head.close_handle(&closed, subc_client_rs::CloseRouteOptions::default())
         .await
         .unwrap();
-    // No AFT route is opened for head/other, though its scope is live. A read
-    // that carries that scope itself still works, and one for a flow below it
-    // doesn't.
     std::fs::write(home.join("basal-flow-read.start"), b"ready").unwrap();
 
     let result = home.join("basal-flow-read.result");
