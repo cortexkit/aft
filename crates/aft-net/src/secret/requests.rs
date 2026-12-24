@@ -78,7 +78,6 @@ pub(crate) struct ApprovalMetadata {
     /// Absent when the vault filed the card and didn't name it.
     pub(crate) request_id: Option<String>,
     pub(crate) outcome_code: Option<&'static str>,
-    pub(crate) granted: bool,
     /// The vault filed the card, not AFT.
     pub(crate) filed_by_vault: bool,
 }
@@ -364,15 +363,14 @@ impl RequestSecrets {
         label: &str,
         target: &ApiKeyTarget,
         pending: ApprovalRequest,
-        observe: &(impl Fn(ApprovalMetadata) + Sync),
+        observe: &(impl Fn(Option<ApprovalMetadata>) + Sync),
     ) -> Result<ConsentOutcome, UseError> {
         let request_id = pending.request_id.clone();
-        observe(ApprovalMetadata {
+        observe(Some(ApprovalMetadata {
             request_id: Some(request_id.clone()),
             outcome_code: None,
-            granted: false,
             filed_by_vault: false,
-        });
+        }));
         let Some((project_root, session)) = &self.context else {
             return Err(UseError::Unavailable);
         };
@@ -390,15 +388,15 @@ impl RequestSecrets {
             self.local_approval_cancel.as_ref(),
         )
         .await;
-        observe(ApprovalMetadata {
+        let granted = matches!(
+            answer,
+            ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
+        );
+        observe((!granted).then_some(ApprovalMetadata {
             request_id: Some(request_id),
             outcome_code,
-            granted: matches!(
-                answer,
-                ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
-            ),
             filed_by_vault: false,
-        });
+        }));
         match answer {
             ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce => Ok(answer),
             ConsentOutcome::Declined => Err(UseError::Declined),
@@ -445,6 +443,8 @@ impl RequestSecrets {
             .await
     }
 
+    /// `metadata` gets the card this use waits for, or `None` once no card
+    /// matters to it: a person allowed it, or the vault lost it.
     pub(crate) async fn use_planned_with_metadata<F, Fut, P, O, M>(
         &self,
         label: &str,
@@ -459,7 +459,7 @@ impl RequestSecrets {
         Fut: Future<Output = Result<(), UseError>>,
         P: Fn(&str) -> Result<(), UseError>,
         O: Fn(&[u8]) -> Result<(), UseError>,
-        M: Fn(ApprovalMetadata) + Sync,
+        M: Fn(Option<ApprovalMetadata>) + Sync,
     {
         let mut answered = std::collections::HashSet::new();
         let mut once = false;
@@ -493,12 +493,11 @@ impl RequestSecrets {
                             .as_ref()
                             .map_or(String::new(), |id| format!(" request_id={id:?}"));
                         aft_base::slog_info!("secret consent card filed by the vault{named}");
-                        metadata(ApprovalMetadata {
+                        metadata(Some(ApprovalMetadata {
                             request_id: card_id.clone(),
                             outcome_code: None,
-                            granted: false,
                             filed_by_vault: true,
-                        });
+                        }));
                     }
                     step
                 }
@@ -508,7 +507,13 @@ impl RequestSecrets {
             };
             match step {
                 Step::AskAgain => {
-                    if vault_card.waiting() && waiting.is_none() {
+                    if !vault_card.waiting() {
+                        // The card is gone, so nobody is asked any more.
+                        if waiting.take().is_some() {
+                            card_id = None;
+                            metadata(None);
+                        }
+                    } else if waiting.is_none() {
                         waiting = Some(VaultWaiting {
                             _status: self.begin_waiting(label, target),
                             scope: VaultCardScope::watch(&self.scope),
@@ -533,12 +538,7 @@ impl RequestSecrets {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(label.into(), once);
                     if waiting.is_some() {
-                        metadata(ApprovalMetadata {
-                            request_id: card_id,
-                            outcome_code: None,
-                            granted: true,
-                            filed_by_vault: true,
-                        });
+                        metadata(None);
                     }
                 }
                 return Ok(answer);
