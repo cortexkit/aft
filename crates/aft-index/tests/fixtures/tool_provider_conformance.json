@@ -2,9 +2,9 @@
   "registry_artifacts": [
     {
       "name": "cortexkit-role-tool-provider",
-      "version": "0.15.35",
+      "version": "0.15.41",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "4cb8977a19bb5c3a57478eee59a8665cf79f4bce30c8056323b83ccaad369e8b",
+      "checksum": "b4960af0e78d5fee8827754e1aa1374b0ffe1aa15fbd5d760680b223fe0271ee",
       "dependency_kind": "normal"
     },
     {
@@ -16,9 +16,9 @@
     },
     {
       "name": "cortexkit-role-tool-provider-conformance",
-      "version": "0.15.39",
+      "version": "0.15.46",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "9c657ef4ffd2dfe2ef5b03d42f7e1d7c5022ef41f2500fd6a40753f395d1f87f",
+      "checksum": "f2debdbaf7622c50f60efcc7a4a28851b084a1a6ad0990e50b19287b3f56f898",
       "dependency_kind": "dev"
     },
     {
@@ -121,6 +121,7 @@
         "tool-catalog-confine/v1",
         "tool-catalog-model/v1",
         "tool-catalog-tools/v1",
+        "tool-catalog-tools-omit/v1",
         "tool-catalog-direct/v1",
         "tool-views/v1",
         "system-text-facts/v1",
@@ -222,6 +223,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",
@@ -341,6 +343,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",
@@ -453,6 +456,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",
@@ -572,6 +576,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",
@@ -684,6 +689,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",
@@ -800,6 +806,7 @@
             "reply_custody_pure_route_close"
           ],
           "skipped_cases": [
+            "catalog_removed",
             "user_commands_reply",
             "user_commands_repeat",
             "user_commands_codemode_refused",

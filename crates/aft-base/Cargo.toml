@@ -51,7 +51,7 @@ rayon = "1"
 reqwest.workspace = true
 rustls.workspace = true
 rustls-platform-verifier = "0.6"
-cortexkit-role-tool-provider = "=0.15.35"
+cortexkit-role-tool-provider = "=0.15.41"
 schemars = "1"
 subc-protocol = "=0.40.0"
 subc-transport = { version = "=0.20.0", optional = true }

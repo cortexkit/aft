@@ -383,6 +383,158 @@ mod tests {
         }
     }
 
+    fn catalog_tool_names(reply: &Value) -> Value {
+        Value::Array(
+            reply["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].clone())
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn catalog_tools_vectors_match_project_and_project_free_routes() {
+        use cortexkit_role_tool_provider::vectors::CATALOG_TOOLS_JSON;
+
+        let vectors: Value = serde_json::from_str(CATALOG_TOOLS_JSON).unwrap();
+        // Use three real reader tools in provider order in place of the vector's
+        // example tools. Leave unserved names and malformed values unchanged.
+        let translate = |names: &Value| {
+            if let Some(names) = names.as_array() {
+                Value::Array(
+                    names
+                        .iter()
+                        .map(|name| match name.as_str() {
+                            Some("example_read") => json!("read"),
+                            Some("example_write") => json!("grep"),
+                            Some("example_find") => json!("glob"),
+                            _ => name.clone(),
+                        })
+                        .collect(),
+                )
+            } else {
+                names.clone()
+            }
+        };
+        let (_dir, root) = test_root("catalog-tools-vectors");
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "catalog-tools-vectors");
+        let storage = tempfile::tempdir().unwrap();
+        let app = ctx.app();
+        let full = remote_policy::catalog(json!({"preset":"reader"}), &bind, &ctx).unwrap();
+        let cases = [
+            &vectors["accept"],
+            &vectors["refuse"],
+            &vectors["omit"]["accept"],
+            &vectors["omit"]["refuse"],
+        ];
+        for case in cases
+            .into_iter()
+            .flat_map(|cases| cases.as_array().unwrap())
+            .chain(std::iter::once(&vectors["unserved"]))
+        {
+            let label = &case["name"];
+            let mut params = case["params"].clone();
+            for key in ["tools", "direct"] {
+                if let Some(names) = params.get_mut(key) {
+                    *names = translate(names);
+                }
+            }
+            let request = json!({
+                "preset":"reader", "params":params, "system_text":{"preset":"reader"},
+            });
+            let project = remote_policy::catalog(request.clone(), &bind, &ctx)
+                .map_err(|error| serde_json::to_value(error).unwrap());
+            let metadata = project_free_catalog(request, &app, storage.path()).await;
+            assert_eq!(metadata, project, "{label}");
+            if let Some(expected) = case.get("error") {
+                let error = metadata.unwrap_err();
+                assert_eq!(error["code"], expected["code"], "{label}");
+                assert_eq!(
+                    error["detail"]["field"], expected["detail"]["field"],
+                    "{label}"
+                );
+            } else {
+                let reply = metadata.unwrap();
+                let expected = if params.get("tools").is_some() {
+                    translate(&case["selected"])
+                } else {
+                    let names = catalog_tool_names(&full);
+                    let vector_tools = translate(&case["selected"]);
+                    let vector_tools = vector_tools.as_array().unwrap();
+                    let actual: Vec<_> = names
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|name| vector_tools.contains(name))
+                        .collect();
+                    assert_eq!(actual, vector_tools.iter().collect::<Vec<_>>(), "{label}");
+                    names
+                };
+                assert_eq!(catalog_tool_names(&reply), expected, "{label}");
+                let mut expected = expected;
+                expected
+                    .as_array_mut()
+                    .unwrap()
+                    .sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+                assert_eq!(reply["system_text"]["tool_names"], expected, "{label}");
+                assert_eq!(reply.get("omitted"), case.get("omitted"), "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_plan_keeps_all_other_tools_and_guides() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = test_ctx().app();
+        let mut request = json!({"preset":"reader", "system_text":{"preset":"reader"}});
+        let full = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        request["params"] = json!({"tools":catalog_tool_names(&full)});
+        let clean = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(clean["tools"], full["tools"]);
+        assert!(!clean["capability_guides"].as_object().unwrap().is_empty());
+        assert!(clean.get("omitted").is_none());
+
+        request["params"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!("retired_tool"));
+        let strict = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap_err();
+        assert_eq!(strict["code"], "invalid_request");
+        assert_eq!(strict["detail"]["field"], "params.tools[1]");
+        assert_eq!(
+            strict["message"],
+            "this request does not serve the named tool"
+        );
+
+        request["params"]["tools_missing"] = json!("omit");
+        let mut reply = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.as_object_mut().unwrap().remove("omitted"),
+            Some(json!(["retired_tool"]))
+        );
+        assert_eq!(reply, clean);
+
+        request["digest_only"] = json!(true);
+        let digest = project_free_catalog(request, &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            digest,
+            json!({"generation":clean["generation"], "catalog_digest":clean["catalog_digest"]})
+        );
+    }
+
     #[tokio::test]
     async fn worker_plan_policy_params_match_unscoped_routes_by_preset() {
         let (_dir, root) = test_root("catalog-policy-parity");

@@ -2,7 +2,8 @@
 
 use cortexkit_role_tool_provider::{
     catalog::{
-        check_direct_param, check_model_param, session_capabilities, CatalogAnswer, CatalogRequest,
+        check_direct_param, check_model_param, check_tools_param, session_capabilities,
+        CatalogAnswer, CatalogRequest,
     },
     describe::{Major, RoleDescribe},
     errors, SystemTextFacts, CATALOG_TEXT_OVERRIDE,
@@ -52,6 +53,7 @@ pub(in crate::subc) fn describe_with_overrides(overrides: &text_overrides::Regis
         "tool-catalog-confine/v1".into(),
         cortexkit_role_tool_provider::CATALOG_MODEL.into(),
         cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
+        cortexkit_role_tool_provider::CATALOG_TOOLS_OMIT.into(),
         cortexkit_role_tool_provider::CATALOG_DIRECT.into(),
         "tool-views/v1".into(),
         cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.into(),
@@ -136,13 +138,18 @@ pub(in crate::subc) fn validate_catalog_request_with_default(
     if let Some(key) = request.params.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "model" | "tools" | "direct" | text_overrides::PARAM
+            "model" | "tools" | "tools_missing" | "direct" | text_overrides::PARAM
         )
     }) {
         return Err(errors::invalid_request(
             &format!("params.{key}"),
             "unsupported catalog parameter",
         ));
+    }
+    // Keep strict selection's refusal order: an unserved name may precede a
+    // malformed element. With omission, only shape errors can refuse the list.
+    if request.params.contains_key("tools_missing") {
+        check_tools_param(&request.params)?;
     }
     check_direct_param(&request.params)?;
     if let Some(value) = request.params.get(text_overrides::PARAM) {
