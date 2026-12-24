@@ -101,7 +101,10 @@ fn a_line_with_too_many_braces_in_a_word_is_unreadable() {
         "{a,".repeat(5_000) + "b" + &"}".repeat(5_000),
         format!("{{{}}}", vec!["{1..4000}"; 1_000].join(",")),
     ] {
-        for line in [format!("cat {word}"), format!("for f in {word}; do cat a; done")] {
+        for line in [
+            format!("cat {word}"),
+            format!("for f in {word}; do cat a; done"),
+        ] {
             let (asks, _) = super::super::capture_omitted_targets(|| {
                 super::super::scan_with_syntax(
                     &line,
@@ -111,11 +114,18 @@ fn a_line_with_too_many_braces_in_a_word_is_unreadable() {
                     ShellSyntax::Bash,
                 )
             });
-            assert!(asks.iter().any(|ask| ask.unreadable), "{} bytes", line.len());
+            assert!(
+                asks.iter().any(|ask| ask.unreadable),
+                "{} bytes",
+                line.len()
+            );
         }
         assert!(possible(&project, "", &format!("{word}*")).len() < 3);
     }
-    project.gives(&[(&format!("cat {}", "{}".repeat(50)), &format!("cat '{}'", "{}".repeat(50)))]);
+    project.gives(&[(
+        &format!("cat {}", "{}".repeat(50)),
+        &format!("cat '{}'", "{}".repeat(50)),
+    )]);
 }
 
 #[test]
@@ -133,9 +143,8 @@ fn a_tilde_beside_quotes_is_a_file_name() {
 /// What the words `raw` of any program may stand for in the line `before; …`.
 fn possible(project: &Project, before: &str, raw: &str) -> Vec<String> {
     let line = format!("{before}strings {raw}");
-    let values = parse_tree(&line).map_or_else(Values::default, |tree| {
-        Values::of(tree.root_node(), &line)
-    });
+    let values =
+        parse_tree(&line).map_or_else(Values::default, |tree| Values::of(tree.root_node(), &line));
     possible_paths(raw, Some(&project.root), &values)
 }
 

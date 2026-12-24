@@ -153,7 +153,9 @@ pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>, values: &Values) -> 
         return Vec::new();
     }
     let readings = values.readings(raw);
-    let paths = readings.iter().flat_map(|known| possible::paths(raw, cwd, known));
+    let paths = readings
+        .iter()
+        .flat_map(|known| possible::paths(raw, cwd, known));
     let mut paths: Vec<_> = paths.collect();
     paths.sort_unstable();
     paths.dedup();
@@ -300,17 +302,19 @@ fn is_plain(nodes: &[Node<'_>], line: &Line<'_, '_>) -> bool {
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         })
     });
-    !sets_variable && nodes.iter().all(|node| {
-        !node.is_error()
-            && !node.is_missing()
-            && node.kind() != "(("
-            && (!node.is_named()
-                || home_words::PLAIN_SYNTAX.contains(&node.kind())
-                || MORE_SYNTAX.contains(&node.kind()))
-    }) && line.commands.iter().all(|&command| {
-        line.head(command)
-            .is_some_and(|head| !home_words::MAY_CHANGE_HOME.contains(&head.as_str()))
-    })
+    !sets_variable
+        && nodes.iter().all(|node| {
+            !node.is_error()
+                && !node.is_missing()
+                && node.kind() != "(("
+                && (!node.is_named()
+                    || home_words::PLAIN_SYNTAX.contains(&node.kind())
+                    || MORE_SYNTAX.contains(&node.kind()))
+        })
+        && line.commands.iter().all(|&command| {
+            line.head(command)
+                .is_some_and(|head| !home_words::MAY_CHANGE_HOME.contains(&head.as_str()))
+        })
 }
 
 impl Writer<'_> {
@@ -502,7 +506,10 @@ impl Writer<'_> {
             }
             let in_string = ancestors(parent).any(|node| node.kind() == "string");
             // The braces of a redirect's target are not spread above.
-            if !in_string && !whole.ends_with('}') && line.source[parent.end_byte()..].starts_with(['{', '}', ',']) {
+            if !in_string
+                && !whole.ends_with('}')
+                && line.source[parent.end_byte()..].starts_with(['{', '}', ','])
+            {
                 return None;
             }
             places.push((parent.byte_range(), in_string));
@@ -721,7 +728,10 @@ impl Writer<'_> {
                 return None;
             }
             // Without its redirect the `cd` doesn't happen.
-            if !redirect_args::owned(command).iter().all(|&redirect| always_opens(line, redirect)) {
+            if !redirect_args::owned(command)
+                .iter()
+                .all(|&redirect| always_opens(line, redirect))
+            {
                 return None;
             }
             folder.push(target);

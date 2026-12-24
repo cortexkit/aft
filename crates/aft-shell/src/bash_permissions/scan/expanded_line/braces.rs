@@ -37,7 +37,11 @@ pub(super) fn spread(raw: &str, budget: &mut Budget) -> Option<Vec<String>> {
 
 /// Whether `raw` holds a brace that isn't quoted.
 pub(super) fn any(raw: &str) -> bool {
-    raw.contains('{') && parts_until(raw).0.iter().any(|part| part.kind == Kind::Open)
+    raw.contains('{')
+        && parts_until(raw)
+            .0
+            .iter()
+            .any(|part| part.kind == Kind::Open)
 }
 
 /// A word, as written, for a part that isn't known.
