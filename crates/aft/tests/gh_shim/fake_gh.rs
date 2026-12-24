@@ -13,6 +13,12 @@ fn units(text: &OsStr) -> String {
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Which name a repository has today: the same.
+    let words: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
+    if let ["api", endpoint, "--hostname", "github.com", "--jq", ".full_name"] = words[..] {
+        println!("{}", endpoint.trim_start_matches("repos/"));
+        return;
+    }
     if let Some(record) = std::env::var_os("GH_SHIM_TEST_RECORD") {
         let words: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
         let mut file = std::fs::OpenOptions::new()

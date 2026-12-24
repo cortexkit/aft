@@ -195,7 +195,7 @@ impl LiveOwners {
         result.is_ok()
     }
 
-    fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    pub(in crate::gh_shim) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if fs::read(path).is_ok_and(|current| current == bytes) {
             return Ok(());

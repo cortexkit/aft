@@ -24,7 +24,8 @@ impl Shell {
         let gh = root.path().join("bin/gh");
         fs::write(
             &gh,
-            "#!/bin/sh\nprintf '%s|' \"$@\"\npwd\ncat\necho warning >&2\nexit 73\n",
+            // The first part answers which name a repository has today: the same.
+            "#!/bin/sh\ncase \"$*\" in \"api repos/\"*\" --hostname github.com --jq .full_name\")\n  echo \"${2#repos/}\"\n  exit 0\nesac\nprintf '%s|' \"$@\"\npwd\ncat\necho warning >&2\nexit 73\n",
         )
         .unwrap();
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();

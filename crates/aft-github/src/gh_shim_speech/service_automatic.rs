@@ -5,7 +5,7 @@
 //! start finds out that a bot was connected since the last one.
 
 use super::*;
-use crate::gh_shim::live_owners;
+use crate::gh_shim::{former_names, live_owners};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How long a command waits that starts outside a repository with a bot. The
@@ -38,7 +38,9 @@ pub(super) fn prepare(context: &LaunchContext) -> PreparedLaunch {
     let owners = live_owners::for_daemon();
     let starts_at_a_bot =
         crate::gh_shim::ticket_repository_snapshot(Path::new(&context.seed.project_root))
-            .is_some_and(|repository| owners.names_bot_of(&repository));
+            .is_some_and(|repository| {
+                owners.names_bot_of(&repository) || former_names::leads_to_a_bot(&repository)
+            });
     let prepared = if starts_at_a_bot {
         context.prepare_now(true)
     } else {

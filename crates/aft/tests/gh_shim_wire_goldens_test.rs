@@ -50,6 +50,9 @@ mod plexus_bindings_contract;
 /// stand-in from ever again being more lenient than Plexus's real route.
 #[path = "../../aft-github/src/gh_shim/plexus_contract_judge.rs"]
 mod plexus_contract_judge;
+#[cfg(unix)]
+#[path = "gh_shim/renamed.rs"]
+mod renamed;
 #[cfg(windows)]
 #[path = "gh_shim/windows_shells.rs"]
 mod windows_shells;
