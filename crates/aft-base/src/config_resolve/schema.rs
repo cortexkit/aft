@@ -53,6 +53,8 @@ pub fn editor_schema() -> Value {
     let defaults = crate::config::BashConfig::default();
     for (key, default) in [
         ("project_filters", json!(defaults.project_filters)),
+        // Only the plugin acts on this setting, so `BashConfig` has no field for it.
+        ("match_unreadable_text", json!(false)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",

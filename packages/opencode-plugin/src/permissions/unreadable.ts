@@ -10,6 +10,10 @@
  * and the configured shell rules are allow-only, the plugin records its
  * tool call and turns `allow` into `ask` in `permission.evaluate`.
  *
+ * With `bash.match_unreadable_text`, the request of a local command has the
+ * texts from `unreadable-text.ts` together with `*`. The hook then does nothing,
+ * because `*` is not the only resource and rules can match the texts.
+ *
  * OpenCode checks configured deny rules before plugin hooks, so a deny that
  * matches `*` still denies. In a session with an unattended ruleset (work
  * nobody is present to answer, such as a schedule's check), OpenCode settles

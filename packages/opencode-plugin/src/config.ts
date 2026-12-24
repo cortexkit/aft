@@ -379,6 +379,11 @@ const BashFeaturesSchema = z.object({
    */
   subagent_background: z.boolean().optional(),
   /**
+   * User-only. On OpenCode 2, compare the text of a command that AFT cannot
+   * read with the permission rules instead of always asking. Default false.
+   */
+  match_unreadable_text: z.boolean().optional(),
+  /**
    * Detach a wait:true bash call when a new user message arrives. Default: true.
    * Set false to keep the wait blocking; a message containing `&detach` still
    * forces detachment; a token-only message becomes `(requested background detach)`.
@@ -1243,6 +1248,8 @@ export interface ResolvedBashConfig {
   host_fallback: boolean;
   /** See BashFeaturesSchema.subagent_background. Default true. */
   subagent_background: boolean;
+  /** See BashFeaturesSchema.match_unreadable_text. Default false. */
+  match_unreadable_text: boolean;
   /** Detach wait:true bash calls on user messages; `&detach` overrides and is stripped before delivery. */
   detach_on_user_message: boolean;
   /** Read-only database CLI schema hints after missing-table/column errors. */
@@ -1340,6 +1347,8 @@ export function resolveBashConfig(config: AftConfig): ResolvedBashConfig {
     background: false,
     host_fallback: false,
     subagent_background: true,
+    match_unreadable_text:
+      typeof top === "object" && top !== null ? (top.match_unreadable_text ?? false) : false,
     detach_on_user_message: true,
     changed_files: typeof top === "object" && top !== null ? (top.changed_files ?? "off") : "off",
     db_schema_hints: typeof top === "object" && top !== null ? (top.db_schema_hints ?? true) : true,
@@ -2171,7 +2180,11 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
   if (typeof override.bash === "object" && override.bash.runon_env !== undefined)
     stripped.push("bash.runon_env");
   if (typeof override.bash === "object") {
-    for (const key of ["linux_scope", "linux_scope_max_runtime_secs"] as const) {
+    for (const key of [
+      "match_unreadable_text",
+      "linux_scope",
+      "linux_scope_max_runtime_secs",
+    ] as const) {
       if (override.bash[key] !== undefined) stripped.push(`bash.${key}`);
     }
   }
@@ -2264,6 +2277,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   if (typeof projectBash === "object") {
     if (projectBash.changed_files !== "off") delete projectBash.changed_files;
     delete projectBash.runon_env;
+    delete projectBash.match_unreadable_text;
     delete projectBash.linux_scope;
     delete projectBash.linux_scope_max_runtime_secs;
     delete projectBash.env;

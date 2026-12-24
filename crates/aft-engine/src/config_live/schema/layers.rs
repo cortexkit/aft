@@ -46,6 +46,7 @@ pub(crate) fn user_only(path: &str) -> bool {
             | "search.rerank.timeout_ms"
             | "lsp.auto_install"
             | "lsp.grace_days"
+            | "bash.match_unreadable_text"
             | "bash.linux_scope"
             | "bash.linux_scope_max_runtime_secs"
             | "remote_exec.default_demand"

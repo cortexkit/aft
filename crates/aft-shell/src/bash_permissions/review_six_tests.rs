@@ -46,6 +46,8 @@ fn review_six_inherited_locale_is_checked_before_scanning() {
         let cwd = Path::new("/workspace/project");
         let asks = super::scan::scan_with_project_root("echo fixture", cwd, cwd);
         assert_eq!(asks.iter().any(|ask| ask.unreadable), expected == "refuse");
+        // The texts of a line that was not parsed must not be compared.
+        assert!(asks.iter().all(|ask| ask.directories.is_none()), "{asks:?}");
         return;
     }
     for (lang, ctype, all, expected) in [

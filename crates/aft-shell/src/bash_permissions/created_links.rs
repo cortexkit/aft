@@ -617,6 +617,36 @@ pub(super) fn link_paths(
     Some((locations, reads))
 }
 
+/// The words of `ln`, as written, whose place the folder check needs. The
+/// source of a symbolic link is only text. All words if the scan can't tell
+/// how `ln` reads them.
+pub(super) fn checked_ln_words(args: &[&str]) -> Vec<String> {
+    let all = || args.iter().map(|&raw| raw.to_owned()).collect();
+    let words: Vec<_> = args
+        .iter()
+        .map(|&raw| {
+            let option =
+                crate::bash_parse::decode_literal_word(raw).filter(|word| word.starts_with('-'));
+            Some(option.unwrap_or_else(|| raw.to_owned()))
+        })
+        .collect();
+    let Some(readings) = super::copy_options::readings("ln", &words) else {
+        return all();
+    };
+    let mut checked = Vec::new();
+    for reading in &readings {
+        if !reading.has(&["-s", "--symbolic"]) {
+            return all();
+        }
+        checked.extend(match (&reading.folder, reading.operands.as_slice()) {
+            (Some(folder), _) => folder.clone(),
+            (None, [_, .., name]) => name.clone(),
+            _ => None,
+        });
+    }
+    checked
+}
+
 /// Known writes when link placement needs a source name that isn't literal.
 /// A symbolic link's source is text; a hard link changes its source inode.
 pub(super) fn link_paths_for_refusal(head: &str, args: &[&str]) -> Vec<PathBuf> {

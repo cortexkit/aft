@@ -60,6 +60,24 @@ fn powershell_windows_variants_choose_the_reader_and_keep_cmd_unreadable() {
 }
 
 #[test]
+fn unreadable_lines_of_windows_shells_have_no_directories_field() {
+    let root = tempfile::tempdir().unwrap();
+    let source = "Get-Content -LiteralPath '/usr/aft-out'; Invoke-Expression 'Write-Output x'";
+    for shell in [
+        WindowsShell::Pwsh,
+        WindowsShell::Powershell,
+        WindowsShell::Cmd,
+    ] {
+        let asks = asks(source, root.path(), shell);
+        assert!(asks.iter().any(|ask| ask.unreadable), "{asks:?}");
+        for ask in &asks {
+            let json = serde_json::to_value(ask).unwrap();
+            assert!(json.get("directories").is_none(), "{json}");
+        }
+    }
+}
+
+#[test]
 fn powershell_git_status_names_the_command_instead_of_a_wildcard() {
     let root = tempfile::tempdir().unwrap();
     let source = "git --git-dir=missing-repository status";

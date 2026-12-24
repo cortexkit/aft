@@ -565,6 +565,11 @@ Omit an optional setting instead of using `null`.
     // through such messages; even then, a message containing `&detach` forces the
     // detach (the token is stripped before the model sees the message).
     "detach_on_user_message": true,
+
+    // OpenCode 2 only. When AFT cannot read a shell command, compare its text
+    // with your permission rules instead of always asking. Default false.
+    // User config only. See "Shell commands AFT cannot read" for what you give up.
+    "match_unreadable_text": false,
     // Read-only schema trailers after missing-table/column errors. Default true;
     // user and project tiers. SQLite on Unix; literal paths, a leading `~`,
     // or an in-command `VAR=value` assignment referenced as `$VAR` (no globs,
@@ -819,6 +824,42 @@ When OpenCode 2's rules resolve a tool call to "ask", AFT calls the host's in-pr
 **OpenCode 2.0.29 or newer is required.** A V2 context without `permission.assert` is refused at startup rather than silently losing permission-gated tools. Prompts work without HTTP discovery or a readable server password, including standalone hosts and passwordless `opencode serve` launches.
 
 The removed `opencode.server_url` and `opencode.server_password_env` settings now fail configuration loading with `removed_config_key`. Run `npx @cortexkit/aft doctor --fix` to remove them; no replacement setting is needed.
+
+### Shell commands AFT cannot read
+
+Some shell commands contain a part that AFT cannot read, for example a variable or a command substitution. If your rules restrict the shell, AFT asks you about each of these commands, also when your rules allow all other commands. It asks because a denied command can hide in the part that it cannot read.
+
+An agent that works alone can stop on many of these questions. `bash.match_unreadable_text: true` makes AFT compare the text of the command with your rules instead:
+
+- A rule is compared with each line of the command and with the text from each position where a program can start: after a separator such as `;` or `&&`, in a substitution, after a wrapper such as `env`, `timeout` or `sudo`, and in a quoted script such as the text of `bash -c`. AFT also compares forms without the folder of a program, without Git options before the subcommand, and without redirects.
+- For each text, the last rule that matches decides, as for all commands. Of these results, the strictest counts: `deny` refuses the command, and `ask` gives the question. A text that no rule matches also gives the question.
+- The request also contains `*`, which only a rule for all commands matches. An agent that has only narrow `allow` rules, such as `git status *`, thus still gets the question. If its rules deny all other commands, the command is refused.
+- For the command, AFT gives OpenCode nothing to save, so the answer is for this command only.
+- If AFT knows a folder outside the project that the command uses, it first sends an `external_directory` request for it. If your rules refuse the folder, the command does not run. You can save the answer to this question, but not for a folder of a process such as `/proc/self/cwd`, because each process finds another folder there.
+- From a line that it cannot read, AFT knows only absolute paths, paths in your home folder, the working folder, and a path such as `../other/a` until the command changes the folder. `cd sub && X=1 cat ../../other/a` and `rm -rf "$DIR"` thus give no question for a folder. If a path starts outside the project but its end is not known, such as `/srv/$name`, AFT asks you about the command.
+- AFT asks you, as without the setting, when it cannot tell what a part of the command is or which folders it uses. Examples are quotes that it cannot follow, `eval`, `trap`, a shell that reads its script from a here-document or a pipe, `bash -c` with a variable in its script, and a function that replaces a program such as `ls`.
+- A very long command, or a command with many scripts in scripts, can take too much time to compare. AFT then also asks you.
+
+**What you give up:** this is a comparison of text. **A denied command that is built from variables, or read from a file, can run without a question.** With a rule that denies `git stash *` and allows all other commands, `x=stash; git $x` and `bash "$script"` run, although they can start `git stash`. A command can also use a folder outside the project without a question. Leave the setting off if you rely on a `deny` rule to stop such commands.
+
+Some other commands can also start `git stash` without a question, for example:
+
+- a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
+- a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. The text keeps `/usr/bin/git`, so a rule for `git stash *` does not match it.
+- a script that touches its option: `git rebase --exec='git stash' $x`
+- words that another program or a variable gives: `echo stash | xargs git $x`, `$(which git) stash`, `git $options stash`
+
+AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
+
+A here-document can also write a text file, for example `cat > notes.md <<'E'`. AFT leaves out this text only when each program that the command starts is on a short list of programs that do not run a file, such as `ls`, `wc` or `git add`. With a different program in the command, AFT compares the text of the file also.
+
+A rule that starts with `*` applies to all text that AFT leaves out.
+
+The comparison can also refuse a command that only contains the text of a denied command, for example in a quoted string.
+
+The setting is off by default. Only your user config can turn it on; AFT ignores it in a project config and reports that. It applies to OpenCode 2 and to commands on this machine. Commands that use `runon` keep the question. The setting has no effect when the shell is PowerShell or CMD. AFT reads a change of the config file without a restart.
+
+A managed policy of your organization can deny some shell commands (rules that start with `shell:`). From OpenCode 2.4.4, OpenCode then still asks about a command that AFT cannot read. OpenCode before 2.4.4 does not do this. On these versions, the setting also applies when a managed policy denies some shell commands. A denied command that the text shows is still refused.
 
 ## OpenCode 2 background wakes over subc
 

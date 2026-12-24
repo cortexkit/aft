@@ -398,6 +398,8 @@ export interface BashConfig {
    * bash_watch becomes a sync wait. Default true.
    */
   subagent_background?: boolean;
+  /** User-only and used by OpenCode 2 only; Pi accepts the shared key and does not act on it. */
+  match_unreadable_text?: boolean;
   /** Detach wait:true bash calls on user messages; `&detach` overrides, is stripped before delivery, and a token-only message gets a minimal replacement. */
   detach_on_user_message?: boolean;
   changed_files?: "off" | "list" | "diff";
@@ -929,6 +931,7 @@ const BashFeaturesSchema = z.object({
   host_fallback: z.boolean().optional(),
   /** When false, subagent background requests block up to the hard cap. Default true for multi-turn workers using bash_watch. */
   subagent_background: z.boolean().optional(),
+  match_unreadable_text: z.boolean().optional(),
   detach_on_user_message: z.boolean().optional(),
   changed_files: z.enum(["off", "list", "diff"]).optional(),
   db_schema_hints: z.boolean().optional(),
@@ -2243,7 +2246,11 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
   if (typeof override.bash === "object" && override.bash.runon_env !== undefined)
     stripped.push("bash.runon_env");
   if (typeof override.bash === "object") {
-    for (const key of ["linux_scope", "linux_scope_max_runtime_secs"] as const) {
+    for (const key of [
+      "match_unreadable_text",
+      "linux_scope",
+      "linux_scope_max_runtime_secs",
+    ] as const) {
       if (override.bash[key] !== undefined) stripped.push(`bash.${key}`);
     }
   }
@@ -2334,6 +2341,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
   if (typeof projectBash === "object") {
     if (projectBash.changed_files !== "off") delete projectBash.changed_files;
     delete projectBash.runon_env;
+    delete projectBash.match_unreadable_text;
     delete projectBash.linux_scope;
     delete projectBash.linux_scope_max_runtime_secs;
     delete projectBash.env;
