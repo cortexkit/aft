@@ -45,6 +45,9 @@ mod ring;
 pub mod refresh_probe;
 
 pub use meter::{Meter, MeterGuard};
+#[cfg(test)]
+pub(crate) use report::frame_location;
+pub(crate) use report::{build_id, stack_addresses};
 pub use report::{drain_now, set_line_sink, start_logger};
 
 /// A single allocation at least this large is recorded with its backtrace.

@@ -1,14 +1,17 @@
 //! Reads the caller's return addresses and the thread's name for an event,
 //! without allocating: both run inside the allocator.
 
-use super::ring::{Event, MAX_FRAMES};
+use super::ring::Event;
 
 /// Fills the event's frames and thread name.
 #[inline(never)]
 pub(super) fn fill(event: &mut Event) {
     // This function and the allocator hook that called it are the event's
     // machinery, not its cause.
-    event.frame_count = frames(&mut event.frames, 2) as u8;
+    // Allocation events carry frames on Unix only.
+    if cfg!(unix) {
+        event.frame_count = frames(&mut event.frames, 2) as u8;
+    }
     event.thread_len = thread_name(&mut event.thread) as u8;
 }
 
@@ -37,7 +40,7 @@ mod unwind {
 
 #[cfg(unix)]
 struct Collector<'a> {
-    frames: &'a mut [usize; MAX_FRAMES],
+    frames: &'a mut [usize],
     count: usize,
     skip: usize,
 }
@@ -63,12 +66,12 @@ extern "C" fn collect(
     unwind::NO_REASON
 }
 
-/// Writes up to [`MAX_FRAMES`] return addresses of the current stack into
-/// `frames`, after skipping the innermost `skip` beyond this function.
-/// Returns how many it wrote.
+/// Fills `frames` with return addresses of the current stack, innermost
+/// first, after skipping the innermost `skip` beyond this function. Returns
+/// how many it wrote. Takes no lock of its own and doesn't allocate.
 #[cfg(unix)]
 #[inline(never)]
-fn frames(frames: &mut [usize; MAX_FRAMES], skip: usize) -> usize {
+pub(super) fn frames(frames: &mut [usize], skip: usize) -> usize {
     let mut collector = Collector {
         frames,
         count: 0,
@@ -82,8 +85,26 @@ fn frames(frames: &mut [usize; MAX_FRAMES], skip: usize) -> usize {
     collector.count
 }
 
-#[cfg(not(unix))]
-fn frames(_frames: &mut [usize; MAX_FRAMES], _skip: usize) -> usize {
+#[cfg(windows)]
+#[inline(never)]
+pub(super) fn frames(frames: &mut [usize], skip: usize) -> usize {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    // SAFETY: the buffer holds `frames.len()` pointer-sized entries, and the
+    // optional hash is not requested.
+    let written = unsafe {
+        RtlCaptureStackBackTrace(
+            // The walk starts in this function.
+            skip as u32 + 1,
+            frames.len() as u32,
+            frames.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
+        )
+    };
+    usize::from(written)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn frames(_frames: &mut [usize], _skip: usize) -> usize {
     0
 }
 
