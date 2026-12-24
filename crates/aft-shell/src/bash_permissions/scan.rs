@@ -689,6 +689,7 @@ fn scan_at_depth(
                 project_root,
                 read_exemption,
                 names,
+                start: escape_start.as_deref(),
             }
             .known_targets(
                 root,

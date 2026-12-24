@@ -52,6 +52,8 @@ pub(super) struct Recovery<'a> {
     pub(super) project_root: &'a Path,
     pub(super) read_exemption: Option<ReadExemption<'a>>,
     pub(super) names: ExecutableNames,
+    /// The folder in which the line starts.
+    pub(super) start: Option<&'a Path>,
 }
 
 impl Recovery<'_> {
@@ -90,6 +92,21 @@ impl Recovery<'_> {
             locale_quotes
                 .get(locale_quotes.partition_point(|&start| start < node.start_byte()))
                 .is_some_and(|&start| start < node.end_byte())
+        };
+        // A path such as `../a` has a known place up to the first folder change.
+        let moves = |node: &Node<'_>| {
+            let name = node.child_by_field_name("name");
+            name.is_some_and(|name| CWD_COMMANDS.contains(&node_text(source, name)))
+        };
+        let first_move = commands
+            .iter()
+            .filter(|&node| moves(node))
+            .map(Node::start_byte)
+            .min();
+        let cwd_at = |node: Node<'_>| {
+            (first_move.is_none_or(|at| node.start_byte() <= at))
+                .then_some(self.start)
+                .flatten()
         };
         let mut folders = Some(Directories::default());
         let mut targets: Vec<AccessGrant> = Vec::new();
@@ -252,7 +269,7 @@ impl Recovery<'_> {
                     words.iter().map(|&word| word.to_owned()).collect()
                 };
                 for word in &named {
-                    self.name_expanded(word, known_vars, exemption, &mut folders);
+                    self.name_expanded(word, cwd_at(command), known_vars, exemption, &mut folders);
                 }
             }
             for folder in
@@ -265,7 +282,7 @@ impl Recovery<'_> {
                     _ => &[],
                 };
                 for word in named {
-                    self.name_expanded(word, known_vars, None, &mut folders);
+                    self.name_expanded(word, cwd_at(command), known_vars, None, &mut folders);
                 }
                 let mut write = |target| report(target, AccessOperation::Write, None);
                 match folder {
@@ -326,8 +343,11 @@ impl Recovery<'_> {
                     } else {
                         known_vars
                     };
-                    let (known, script_folders) =
-                        self.delegated_targets(script, syntax, depth + 1, known_vars);
+                    let (known, script_folders) = {
+                        let start = cwd_at(command).filter(|_| script.same_directory);
+                        let inner = Recovery { start, ..*self };
+                        inner.delegated_targets(script, syntax, depth + 1, known_vars)
+                    };
                     folders = Directories::both(folders, script_folders);
                     for target in known {
                         let place = match ProcessPath::granted(&target) {
@@ -350,7 +370,7 @@ impl Recovery<'_> {
             let mut cursor = node.walk();
             for word in node.named_children(&mut cursor) {
                 let word = node_text(source, word);
-                self.name_expanded(word, known_vars, None, &mut folders);
+                self.name_expanded(word, cwd_at(node), known_vars, None, &mut folders);
             }
             collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
                 let (place, input_only, descriptor) = match target {
@@ -373,23 +393,42 @@ impl Recovery<'_> {
         (targets, folders)
     }
 
-    /// Name the folder of a word that the shell expands, with the rule of a
-    /// readable line. The folder is not a target, because the refusal of
+    /// Name the folder of a relative path, or of a word that the shell expands,
+    /// with the rule of a readable line. The folder is not a target, because the refusal of
     /// outside paths checks only literal words of a line like this.
     fn name_expanded(
         &self,
         word: &str,
+        cwd: Option<&Path>,
         known_vars: KnownVars,
         exemption: Option<ReadExemption<'_>>,
         folders: &mut Option<Directories>,
     ) {
-        if decode_literal_word(word).is_some() {
+        if let Some(literal) = decode_literal_word(word) {
+            let (Some(cwd), Some(folders)) = (cwd, folders) else {
+                return;
+            };
+            if let (false, PathArgTarget::Path(path)) = (
+                literal.starts_with('/'),
+                literal_path_target(&literal, Some(cwd)),
+            ) {
+                let target =
+                    external_target(self.project_root, &path, AccessOperation::Read, exemption);
+                // The folder in which the line starts has its own name in the list.
+                if let Some(target) = target.filter(|_| !path.starts_with(cwd)) {
+                    folders.add(&target);
+                }
+            }
             return;
         }
         let uses_home = word.starts_with('~') || word.contains("$HOME") || word.contains("${HOME");
+        let uses_pwd = word.contains("$PWD") || word.contains("${PWD");
         // The rule reads `/srv/{a,b}` as one name.
-        let known = (known_vars.home || !uses_home) && !word.replace("${HOME}", "").contains('{');
-        let paths = match path_arg_target(word, None) {
+        let plain = word.replace("${HOME}", "").replace("${PWD}", "");
+        let known = (known_vars.home || !uses_home)
+            && (known_vars.home_and_pwd || !uses_pwd)
+            && !plain.contains('{');
+        let paths = match path_arg_target(word, cwd) {
             PathArgTarget::Path(path) if known => vec![path],
             PathArgTarget::Paths(paths, process) if known && process.is_empty() => paths,
             _ => {
@@ -403,6 +442,9 @@ impl Recovery<'_> {
             return;
         };
         for path in paths {
+            if cwd.is_some_and(|cwd| path.starts_with(cwd)) {
+                continue;
+            }
             if let Some(target) =
                 external_target(self.project_root, &path, AccessOperation::Read, exemption)
             {

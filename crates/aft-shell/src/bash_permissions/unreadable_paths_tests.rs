@@ -663,3 +663,44 @@ fn a_readable_ask_has_no_directories_field() {
         assert!(json.get("directories").is_none(), "{json}");
     }
 }
+
+/// A relative path has a known place up to the first folder change.
+#[cfg(unix)]
+#[test]
+fn unreadable_ask_names_a_relative_path_that_leaves_the_project() {
+    let folder = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let project = folder.join("project");
+    std::fs::create_dir_all(project.join("sub")).unwrap();
+    // As for a readable line, the list has the folder of the path.
+    let other = format!("{}/*", folder.display());
+    for (command, named) in [
+        ("X=1 rm -rf ../other", true),
+        ("X=1 rm -rf \"$PWD/../other\"", true),
+        ("X=1 rm -rf \"${PWD}/../other\"", true),
+        ("X=1 echo a >../other", true),
+        ("X=1 cd ../other", true),
+        ("X=1 tar -C ../other -xf a.tar", true),
+        ("X=1 bash -c 'rm ../other'", true),
+        ("rm ../other; cd sub; $X", true),
+        // These paths stay in the project, or their place is not known.
+        ("X=1 rm -rf sub/../a *", false),
+        ("cd sub; X=1 rm -rf ../a", false),
+        ("cd \"$D\"; X=1 rm -rf ../other", false),
+        ("PWD=/srv; X=1 rm -rf \"$PWD/../other\"", false),
+        ("X=1 env -C sub rm ../a", false),
+    ] {
+        let expected: &[&str] = if named { &[other.as_str()] } else { &[] };
+        let found = directories(command, &project, &project);
+        assert_eq!(found, expected, "{command}");
+        // The refusal of outside paths does not change.
+        assert!(recovered(command, &project).is_empty(), "{command}");
+    }
+    // From an outside folder, the list has the path and this folder.
+    let start = folder.join("start");
+    std::fs::create_dir(&start).unwrap();
+    assert_eq!(
+        directories("X=1 rm a ../other", &project, &start),
+        [other, format!("{}/*", start.display())]
+    );
+}
