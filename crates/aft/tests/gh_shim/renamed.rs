@@ -185,7 +185,7 @@ fn only_an_answer_from_github_lets_the_person_write() {
     assert_eq!(computer.lines("ran").len(), 2);
     let (code, error) = write("example/offline");
     assert_eq!(code, Some(86), "{error}");
-    let text = "which bot belongs to example/offline, so `issue comment` is refused";
+    let text = "GitHub didn't answer whether example/offline has another name today";
     assert!(error.contains(text), "{error}");
     assert_eq!(computer.lines("ran"), [""; 0]);
     assert_eq!(
