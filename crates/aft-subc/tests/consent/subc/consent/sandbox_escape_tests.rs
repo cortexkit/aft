@@ -2860,23 +2860,36 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
         .unwrap()
         .expect("approved escape reply")
         .0;
-    assert!(response.success, "{response:?}");
     // Calling the bash handler directly only starts the task. Wait for the
     // shell to exit before reading the marker.
-    let terminal = wait_task(&f, &identity, &response).await;
+    #[cfg(unix)]
+    {
+        assert!(response.success, "{response:?}");
+        let terminal = wait_task(&f, &identity, &response).await;
+        assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
+    }
     // On Windows AFT starts its own program, which starts the shell. Here that
-    // program is this test's, so the launch is proven but not the command.
+    // program is this test's, so the launch is proven but not the command. It
+    // ends at once, because it doesn't know the argument, and that can happen
+    // before AFT has handed it the command.
     #[cfg(windows)]
     {
-        assert!(
-            terminal.output_preview.contains("host-stdin"),
-            "{terminal:?}"
-        );
+        if response.success {
+            let terminal = wait_task(&f, &identity, &response).await;
+            assert!(
+                terminal.output_preview.contains("host-stdin"),
+                "{terminal:?}"
+            );
+        } else {
+            assert_eq!(
+                response.data["message"],
+                aft_engine::sandbox_spawn::sandbox_escape::UNAVAILABLE,
+                "{response:?}"
+            );
+        }
         assert!(!marker.exists());
         std::fs::write(&marker, "x").unwrap();
     }
-    #[cfg(unix)]
-    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
     assert_eq!(
         std::fs::read_to_string(&marker)
             .as_deref()

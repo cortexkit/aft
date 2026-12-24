@@ -138,7 +138,8 @@ async fn windows_card_saved_with_a_slash_pattern_offers_the_same_folder() {
 }
 
 fn sample(name: &str) -> Value {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+    let package = std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory");
+    let file = Path::new(&package)
         .join("src/subc/fixtures/windows-paths-v1")
         .join(name);
     serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
