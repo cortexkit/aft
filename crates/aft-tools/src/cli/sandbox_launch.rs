@@ -592,9 +592,15 @@ fn print_support() -> Result<(), SandboxLaunchError> {
 fn print_support() -> Result<(), SandboxLaunchError> {
     // First, because the Landlock probe confines this process.
     let bubblewrap = bubblewrap_probe::probe();
-    let applied = linux_host::probe_landlock().map_err(|error| {
-        SandboxLaunchError::unavailable(format!("failed to probe Landlock: {error}"))
-    })?;
+    let applied = match linux_host::probe_landlock() {
+        Ok(applied) => Some(applied),
+        Err(linux_host::LandlockProbeError::Unavailable(_)) => None,
+        Err(error @ linux_host::LandlockProbeError::Failed(_)) => {
+            return Err(SandboxLaunchError::unavailable(format!(
+                "failed to probe Landlock: {error}"
+            )))
+        }
+    };
     print_json(linux_support_status(&bubblewrap, applied))
 }
 
@@ -610,28 +616,40 @@ fn signal_scope_label(enforced: bool) -> &'static str {
 #[cfg(target_os = "linux")]
 fn linux_support_status(
     bubblewrap: &bubblewrap_probe::Bubblewrap,
-    applied: cortexkit_sandbox::landlock::AppliedLandlock,
+    applied: Option<cortexkit_sandbox::landlock::AppliedLandlock>,
 ) -> serde_json::Value {
     use cortexkit_sandbox::landlock as landlock_backend;
-    let backend = bubblewrap.backend();
+    // Without Landlock no command runs in any worker backend: the shared
+    // launcher applies Landlock inside bubblewrap too.
+    let backend = applied.as_ref().and(bubblewrap.backend());
+    let signal_scope_enforced = applied
+        .as_ref()
+        .is_some_and(|applied| applied.signal_scope_enforced);
     let mut unenforced = Vec::new();
     if backend != Some("bwrap") {
         unenforced.push("sccache_server_unblockable_on_landlock");
     }
-    if !applied.signal_scope_enforced {
+    if !signal_scope_enforced {
         unenforced.push("signal_scope");
     }
+    let landlock_abi = applied.as_ref().map_or_else(
+        || landlock_backend::abi_label(landlock::ABI::Unsupported),
+        |applied| landlock_backend::abi_label(applied.effective_abi),
+    );
+    let partially_enforced = applied
+        .as_ref()
+        .is_some_and(|applied| applied.partially_enforced);
     let mut status = serde_json::json!({
         "platform": "linux",
         "supported": backend.is_some(),
         "backend": backend,
         "bubblewrap": bubblewrap.label(),
-        "landlock_abi": landlock_backend::abi_label(applied.effective_abi),
+        "landlock_abi": landlock_abi,
         "target_abi": landlock_backend::abi_label(landlock_backend::TARGET_ABI),
         "required_refer_abi": landlock_backend::abi_label(landlock_backend::REQUIRED_REFER_ABI),
         "required_write_abi": landlock_backend::abi_label(landlock_backend::REQUIRED_WRITE_ABI),
-        "partially_enforced": applied.partially_enforced,
-        "signal_scope": signal_scope_label(applied.signal_scope_enforced),
+        "partially_enforced": partially_enforced,
+        "signal_scope": signal_scope_label(signal_scope_enforced),
         "signal_scope_profile": "worker",
         "unenforced": unenforced
     });
@@ -708,13 +726,13 @@ mod tests {
         for effective_abi in [landlock::ABI::V3, landlock::ABI::V4, landlock::ABI::V5] {
             let status = linux_support_status(
                 &bubblewrap_probe::Bubblewrap::Missing,
-                cortexkit_sandbox::landlock::AppliedLandlock {
+                Some(cortexkit_sandbox::landlock::AppliedLandlock {
                     effective_abi,
                     partially_enforced: false,
                     yama_same_uid_exposed: false,
                     signal_scope_enforced: false,
                     unenforced_reads: Vec::new(),
-                },
+                }),
             );
             assert_eq!(status["backend"], "landlock");
             assert_eq!(status["bubblewrap"], "missing");
@@ -724,6 +742,22 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&serde_json::json!("signal_scope")));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_without_support_reports_no_backend() {
+        for bubblewrap in [
+            bubblewrap_probe::Bubblewrap::Usable,
+            bubblewrap_probe::Bubblewrap::Missing,
+        ] {
+            let status = linux_support_status(&bubblewrap, None);
+            assert_eq!(status["supported"], false);
+            assert_eq!(status["backend"], serde_json::Value::Null);
+            assert_eq!(status["landlock_abi"], "unsupported");
+            assert_eq!(status["bubblewrap"], bubblewrap.label());
+            assert_eq!(status["signal_scope"], "not_enforced");
         }
     }
 

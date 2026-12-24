@@ -18,6 +18,12 @@ const AFTER_EDITS: Sentence = (
     "After a batch of edits, check for errors with `inspect`.",
 );
 
+// `runon` is an argument of `bash`, not a capability tag, so the section that
+// explains it carries no `requires` tag of its own. `for_tools` attaches it only
+// to a catalog whose served `bash` offers `runon`, keeping the base guide and the
+// `bash` description unchanged for everyone else.
+const RUNON_SECTION: &str = "With `runon`, a command runs on a build server, on a copy of your checkout: your commits, your uncommitted changes, and new files that Git doesn't ignore. The files of the checkout are read-only there; new files, `target/` and `$TMPDIR` can be written. Nothing comes back by itself: name each file in `return_paths`, which also makes it writable in the job. Folders and wildcards don't work there, so pack them into one file. To change code only for a test, or to test another commit, work in a copy under `$TMPDIR` with a build folder of its own. A job waits for a free server by itself, so don't stop it and start it again. If the connection breaks, the job goes on and its result comes later; never start it again without checking.";
+
 const DEFINED: &[(&str, &[Sentence])] = &[
     (
         "code.search/v1",
@@ -151,7 +157,7 @@ pub(super) fn for_tools(
         }
         Some(guide)
     };
-    DEFINED
+    let mut guides: BTreeMap<String, CapabilityGuide> = DEFINED
         .iter()
         .filter_map(|&(tag, sentences)| Some((tag.into(), render(tag, sentences)?)))
         .chain(
@@ -164,7 +170,26 @@ pub(super) fn for_tools(
                     Some((tag.into(), guide))
                 }),
         )
-        .collect()
+        .collect();
+    if offers_runon(tools) {
+        if let Some(guide) = guides.get_mut("shell.exec/v1") {
+            guide
+                .sections
+                .push(GuideSection::new(Vec::new(), RUNON_SECTION));
+        }
+    }
+    guides
+}
+
+fn offers_runon(tools: &[CatalogTool]) -> bool {
+    tools.iter().any(|tool| {
+        canonical_tool_name(&tool.name) == Some("bash")
+            && tool
+                .input_schema
+                .get("properties")
+                .and_then(|properties| properties.get("runon"))
+                .is_some()
+    })
 }
 
 fn render_sentence(
@@ -243,6 +268,94 @@ mod tests {
                 guide.len()
             );
         }
+    }
+
+    #[test]
+    fn bash_guide_has_runon_help_only_where_bash_offers_runon() {
+        const BASE: &str = "`bash` runs a command. A long command moves to the background, and a notice brings its result. Use `bash_watch` only for a short remaining wait, `bash_status` to read output, `bash_kill` to stop a command, and `bash_write` to type into an interactive one. Don't pipe test or build output through head, tail or grep: AFT already shortens it. Don't use the shell to search or read code.";
+        const RUNON: &str = "With `runon`, a command runs on a build server, on a copy of your checkout: your commits, your uncommitted changes, and new files that Git doesn't ignore. The files of the checkout are read-only there; new files, `target/` and `$TMPDIR` can be written. Nothing comes back by itself: name each file in `return_paths`, which also makes it writable in the job. Folders and wildcards don't work there, so pack them into one file. To change code only for a test, or to test another commit, work in a copy under `$TMPDIR` with a build folder of its own. A job waits for a free server by itself, so don't stop it and start it again. If the connection breaks, the job goes on and its result comes later; never start it again without checking.";
+        const SHELL: [&str; 5] = [
+            "bash",
+            "bash_watch",
+            "bash_status",
+            "bash_kill",
+            "bash_write",
+        ];
+        let render = |runon: bool, tools: &[&str]| {
+            let reply = catalog_for_session(
+                json!({"params": {"tools": tools}}),
+                &[],
+                false,
+                runon,
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+            )
+            .unwrap();
+            assert_only_served_references(&reply);
+            check_capability_guides(&serde_json::from_value(reply.clone()).unwrap()).unwrap();
+            reply
+        };
+
+        let local = render(false, &SHELL);
+        assert_eq!(
+            local["capability_guides"],
+            json!({"shell.exec/v1": {"guide": BASE}})
+        );
+
+        let remote = render(true, &SHELL);
+        let guide: CapabilityGuide =
+            serde_json::from_value(remote["capability_guides"]["shell.exec/v1"].clone()).unwrap();
+        assert_eq!(guide.guide, BASE);
+        assert_eq!(guide.compose(|_| false), format!("{BASE}\n\n{RUNON}"));
+        assert!(
+            guide.guide.len() + guide.sections.iter().map(|s| s.text.len()).sum::<usize>()
+                <= MAX_GUIDE_BYTES
+        );
+
+        // Descriptions and the base guide text are untouched; a catalog that
+        // does not select guides by tool names still carries no guide bytes.
+        let bash_of = |reply: &Value| {
+            reply["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "bash")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            bash_of(&local)["description"],
+            bash_of(&remote)["description"]
+        );
+        let ordinary = catalog_for_session(
+            json!({"preset": "worker"}),
+            &[],
+            false,
+            true,
+            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+        )
+        .unwrap();
+        assert!(ordinary.get("capability_guides").is_none());
+        assert_eq!(
+            bash_of(&ordinary)["description"],
+            bash_of(&remote)["description"]
+        );
+
+        // `runon` offered to the session, but `bash` itself not in this catalog.
+        let powershell_only = render(true, &["powershell"]);
+        assert!(powershell_only.get("capability_guides").is_none());
+        let bash_unselected = render(true, &["bash_status"]);
+        assert!(bash_unselected.get("capability_guides").is_none());
+
+        // Narrowed to a non-direct tool: `bash` is in `tools` but not in `direct`.
+        let narrowed = catalog_for_session(
+            json!({"params": {"tools": SHELL, "direct": ["bash_status"]}}),
+            &[],
+            false,
+            true,
+            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+        )
+        .unwrap();
+        assert!(narrowed.get("capability_guides").is_none());
     }
 
     #[test]

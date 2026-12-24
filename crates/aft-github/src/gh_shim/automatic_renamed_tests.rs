@@ -153,6 +153,15 @@ fn a_write_under_a_former_name_goes_on_with_todays_name() {
 }
 
 #[test]
+fn an_unread_service_connections_keeps_its_own_refusal() {
+    let _lock = crate::test_env::process_env_lock();
+    let _computer = Automatic::new();
+    let text = refused(&comment_on(REPO));
+    assert_eq!(text, unread_text(REPO));
+    assert!(!text.contains("GitHub didn't answer"));
+}
+
+#[test]
 fn a_former_name_outside_the_arguments_becomes_gh_repo() {
     let _lock = crate::test_env::process_env_lock();
     let computer = Automatic::new();
@@ -270,6 +279,10 @@ fn a_graphql_write_carries_todays_name() {
     assert_eq!(std::env::var("GH_REPO").unwrap(), REPO);
 }
 
+fn former_name_unread_text(repository: &str) -> String {
+    format!("gh-shim: gh_shim_unbound_target: GitHub didn't answer whether {repository} has another name today, so AFT can't tell which bot belongs to it and `issue comment` is refused. Try again in a moment.")
+}
+
 #[test]
 fn without_an_answer_the_bot_is_unknown_and_without_a_repository_nothing_changes() {
     let _lock = crate::test_env::process_env_lock();
@@ -278,11 +291,26 @@ fn without_an_answer_the_bot_is_unknown_and_without_a_repository_nothing_changes
     for error in [
         "error connecting to api.github.com",
         "gh: API rate limit exceeded (HTTP 403)",
+        "gh: Bad credentials (HTTP 401)",
+        "15 s rename check deadline exceeded",
         "To get started with GitHub CLI, please run:  gh auth login",
     ] {
         let _github = GitHub::answers(&[(FORMER, Err(error))]);
-        assert_eq!(refused(&comment_on(FORMER)), unread_text(FORMER), "{error}");
+        assert_eq!(
+            refused(&comment_on(FORMER)),
+            former_name_unread_text(FORMER),
+            "{error}"
+        );
     }
+    for answer in ["", "null", "a/b/c"] {
+        let _github = GitHub::answers(&[(FORMER, Ok(answer))]);
+        assert_eq!(
+            refused(&comment_on(FORMER)),
+            former_name_unread_text(FORMER),
+            "{answer}"
+        );
+    }
+    // A Service Connections that doesn't answer keeps its own refusal.
     let _github = GitHub::answers(&[(FORMER, Err(NOT_FOUND))]);
     assert_eq!(run_command(&comment_on(FORMER)), untouched());
     // The name of today has no bot either, or AFT may not use it.
@@ -387,7 +415,10 @@ fn a_setting_finds_the_bot_of_a_former_name_too() {
     }
     {
         let _github = GitHub::answers(&[(FORMER, Err("offline"))]);
-        assert_eq!(refused(&comment_on(FORMER)), unread_text(FORMER));
+        assert_eq!(
+            refused(&comment_on(FORMER)),
+            former_name_unread_text(FORMER)
+        );
     }
     let _github = GitHub::answers(&[(FORMER, Ok(REPO))]);
     assert_eq!(enter(), Ok(comment_on(REPO)));

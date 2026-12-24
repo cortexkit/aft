@@ -42,11 +42,29 @@ pub(super) fn bubblewrap_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Why the `--support` Landlock probe failed.
+pub(super) enum LandlockProbeError {
+    /// The kernel cannot enforce Landlock at all: older than 5.13, or Landlock
+    /// switched off.
+    Unavailable(String),
+    /// Landlock exists, but this permissive probe could not apply it.
+    Failed(String),
+}
+
+impl std::fmt::Display for LandlockProbeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(detail) | Self::Failed(detail) => f.write_str(detail),
+        }
+    }
+}
+
 /// Apply a permissive ruleset with signal scoping to this process, which
 /// then only prints its result. Applying, rather than querying the version,
 /// reports what the kernel actually enforces.
-pub(super) fn probe_landlock() -> Result<AppliedLandlock, String> {
-    aft::launch_fds::close_inherited()?;
+pub(super) fn probe_landlock() -> Result<AppliedLandlock, LandlockProbeError> {
+    aft::launch_fds::close_inherited()
+        .map_err(|error| LandlockProbeError::Failed(error.to_string()))?;
     let root = PathBuf::from("/");
     let mut profile = cortexkit_sandbox::SandboxProfile::build(
         vec![root.clone()],
@@ -58,9 +76,32 @@ pub(super) fn probe_landlock() -> Result<AppliedLandlock, String> {
         Vec::new(),
         root,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| LandlockProbeError::Failed(error.to_string()))?;
     profile.scope_signals = true;
-    native_landlock::apply(&profile, &[]).map_err(|error| error.to_string())
+    native_landlock::apply(&profile, &[]).map_err(|error| {
+        if landlock_abi().is_none() {
+            LandlockProbeError::Unavailable(error.to_string())
+        } else {
+            LandlockProbeError::Failed(error.to_string())
+        }
+    })
+}
+
+/// The kernel's Landlock ABI version, or `None` when the syscall itself is
+/// missing or Landlock is switched off. Same probe as `native_abi` in
+/// `cortexkit-sandbox`, which that crate keeps private.
+fn landlock_abi() -> Option<u32> {
+    // SAFETY: LANDLOCK_CREATE_RULESET_VERSION takes a null ruleset_attr pointer
+    // and zero size and only reads the kernel's Landlock ABI.
+    let version = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            std::ptr::null::<libc::c_void>(),
+            0usize,
+            1u32,
+        )
+    };
+    (version > 0).then(|| (version as u32).min(native_landlock::TARGET_ABI as u32))
 }
 
 pub(super) fn apply_remote_sandbox(profile: &SandboxProfile) -> Result<(), SandboxLaunchError> {
