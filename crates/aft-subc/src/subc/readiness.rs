@@ -472,6 +472,30 @@ async fn flip_ready_until_accepted(control: &dyn ReadinessControl) -> u32 {
 pub struct PendingControlReplies {
     inner: Arc<StdMutex<HashMap<u64, oneshot::Sender<Frame>>>>,
     streams: Arc<StdMutex<HashMap<u64, mpsc::Sender<Frame>>>>,
+    /// Streams that stay open as long as the connection. Nobody waits for
+    /// their end, so [`Self::len`] leaves them out.
+    standing: Arc<StdMutex<HashMap<u64, mpsc::Sender<Frame>>>>,
+}
+
+type Streams = StdMutex<HashMap<u64, mpsc::Sender<Frame>>>;
+
+/// Deliver `frame` to its stream, or give it back when none has its
+/// correlation id.
+fn deliver_to_stream(streams: &Streams, frame: Frame) -> Option<Frame> {
+    let mut streams = streams
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let corr = frame.header.corr;
+    let Some(sender) = streams.get(&corr) else {
+        return Some(frame);
+    };
+    let terminal = matches!(frame.header.ty, FrameType::Error | FrameType::StreamEnd)
+        || frame.header.flags.is_last();
+    let sent = sender.try_send(frame).is_ok();
+    if terminal || !sent {
+        streams.remove(&corr);
+    }
+    None
 }
 
 impl PendingControlReplies {
@@ -498,21 +522,11 @@ impl PendingControlReplies {
     /// Deliver a channel-0 reply. Returns false when no request is waiting
     /// for its correlation id (a late reply after a timeout, for example).
     pub fn resolve(&self, frame: Frame) -> bool {
-        let mut streams = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sender) = streams.get(&frame.header.corr) {
-            let corr = frame.header.corr;
-            let terminal = matches!(frame.header.ty, FrameType::Error | FrameType::StreamEnd)
-                || frame.header.flags.is_last();
-            let sent = sender.try_send(frame).is_ok();
-            if terminal || !sent {
-                streams.remove(&corr);
-            }
+        let undelivered = deliver_to_stream(&self.streams, frame)
+            .and_then(|frame| deliver_to_stream(&self.standing, frame));
+        let Some(frame) = undelivered else {
             return true;
-        }
-        drop(streams);
+        };
         let waiter = self.lock().remove(&frame.header.corr);
         match waiter {
             Some(tx) => tx.send(frame).is_ok(),
@@ -566,6 +580,33 @@ impl Drop for ConfirmWithdrawal<'_> {
                 cancel,
                 "operator confirmation withdrawal",
             );
+        }
+    }
+}
+
+/// A stream from [`DaemonControl::standing_stream`]. Dropping it cancels it.
+pub(super) struct StandingStream {
+    /// Ends when the service ends the stream, the last frame being an error
+    /// frame or a frame marked as the last, or when the connection closes.
+    pub(super) frames: mpsc::Receiver<Frame>,
+    corr: u64,
+    standing: Arc<Streams>,
+    cancel: Option<(WriterSender, Arc<DispatchPathMetrics>, Frame)>,
+}
+
+impl Drop for StandingStream {
+    fn drop(&mut self) {
+        let open = self
+            .standing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.corr)
+            .is_some();
+        // A task that is dropped with its runtime has nobody left to send it.
+        if open && tokio::runtime::Handle::try_current().is_ok() {
+            if let Some((writer, metrics, cancel)) = self.cancel.take() {
+                spawn_reliable_writer_frame(&writer, &metrics, cancel, "stream cancel");
+            }
         }
     }
 }
@@ -629,6 +670,46 @@ impl DaemonControl {
             .map_err(|_| ControlError::ConnectionClosed)?;
         subscription.open(&selectors).await?;
         Ok(subscription)
+    }
+
+    /// Open a stream on channel 0 that stays open as long as this connection.
+    pub(super) async fn standing_stream(
+        &self,
+        body: &impl serde::Serialize,
+        label: &'static str,
+    ) -> Result<StandingStream, ControlError> {
+        let (corr, body) = self.prepare_request(body)?;
+        let frame = |ty, flags, body| {
+            Frame::build_with_version(self.negotiated_ver, ty, flags, 0, 0, corr, body)
+                .map_err(|error| ControlError::Decode(error.to_string()))
+        };
+        let open = frame(
+            FrameType::Request,
+            Flags(control_flags().0 | subc_protocol::FLAG_SUBSCRIPTION),
+            body,
+        )?;
+        let (sender, frames) = mpsc::channel(64);
+        self.pending
+            .standing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(corr, sender);
+        // Dropping the stream on any way out of here takes the entry back.
+        let mut stream = StandingStream {
+            frames,
+            corr,
+            standing: self.pending.standing.clone(),
+            cancel: None,
+        };
+        send_reliable_writer_frame(&self.writer, &self.metrics, open, label)
+            .await
+            .map_err(|_| ControlError::ConnectionClosed)?;
+        stream.cancel = Some((
+            self.writer.clone(),
+            self.metrics.clone(),
+            frame(FrameType::Cancel, control_flags(), Vec::new())?,
+        ));
+        Ok(stream)
     }
 
     pub fn new(

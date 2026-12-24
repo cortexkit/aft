@@ -196,8 +196,9 @@ fn read_tiers_from(
         let read = crate::config::open_config_file(user_path)
             .and_then(|file| crate::subc_config::read_bounded_config(file, CONFIG_READ_LIMIT));
         if !matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-            let doc =
-                read.unwrap_or_else(|error| format!("unreadable user configuration: {error}"));
+            let doc = read
+                .map(crate::config_fix::loaded_user_text)
+                .unwrap_or_else(|error| format!("unreadable user configuration: {error}"));
             tiers.push(ConfigTier {
                 tier: "user".to_string(),
                 source: user_path.to_string_lossy().into_owned(),
@@ -267,7 +268,7 @@ pub fn catalog_user_config(
             Ok(doc) => tiers.push(ConfigTier {
                 tier: "user".to_string(),
                 source: path.to_string_lossy().into_owned(),
-                doc,
+                doc: crate::config_fix::loaded_user_text(doc),
             }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),

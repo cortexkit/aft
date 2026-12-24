@@ -13,7 +13,10 @@ system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`
 
 Agents may read and edit the entire CortexKit settings folder, including any key or token files still there.
 Secrets belong in the vault, not in the settings folder. When Subconscious's settings
-protection is on, edits become proposals for the user to approve. CortexKit's state
+protection is on, an edit of a module's file that waits for approval becomes a proposal
+for the user, and an agent's file tools edit that file without asking for access first.
+They still ask for AFT's own `aft.jsonc`, which AFT also reads without Subconscious, and
+for files that count as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open
@@ -1103,7 +1106,8 @@ current equivalent:
   migration `npx @cortexkit/aft doctor --fix` performs. The previous text is
   kept beside it as `aft.jsonc.bak-<unix seconds>`, and one notice says the
   file was updated. A read-only file, or one AFT cannot write, is left alone
-  and refused.
+  and refused. While settings approval is on in CortexKit, AFT leaves the file
+  alone and reads old names as the current ones.
 - **Project file** (`<project>/.cortexkit/aft.jsonc`, including its
   `harnesses` blocks): it is shared through the repository, so AFT never
   writes it, and it is refused until you run `npx @cortexkit/aft doctor --fix`

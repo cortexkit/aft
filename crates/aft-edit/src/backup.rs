@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::db::DbGuard;
-use crate::db::DbMutex;
 use crate::db::TrackedConnection;
+use crate::db::{DbGuard, DbMutex};
+use aft_base::settings_approval::{before_link, before_remove};
 use rusqlite::Connection;
 
 use crate::db::backups::BackupRow;
@@ -5866,7 +5866,7 @@ fn restore_hard_link(path: &Path, source: &Path) -> std::io::Result<()> {
         }
     }
     remove_file_or_symlink_if_present(path)?;
-    std::fs::hard_link(source, path)
+    before_link(path).and_then(|()| std::fs::hard_link(source, path))
 }
 
 fn restore_path_state(path: &Path, state: &RestorePathState) -> bool {
@@ -5894,7 +5894,7 @@ fn restore_regular_file(
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false)
     {
-        std::fs::remove_file(path)?;
+        before_remove(path).and_then(|()| std::fs::remove_file(path))?;
     }
     let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
     for warning in write.warnings {
@@ -5915,7 +5915,7 @@ fn restore_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
         }
     }
     remove_file_or_symlink_if_present(path)?;
-    create_symlink(target, path)
+    before_link(path).and_then(|()| create_symlink(target, path))
 }
 
 #[cfg(unix)]
@@ -5935,7 +5935,7 @@ fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            std::fs::remove_file(path)
+            before_remove(path).and_then(|()| std::fs::remove_file(path))
         }
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
@@ -5949,7 +5949,7 @@ fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
 fn remove_file_or_symlink_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            std::fs::remove_file(path)
+            before_remove(path).and_then(|()| std::fs::remove_file(path))
         }
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
