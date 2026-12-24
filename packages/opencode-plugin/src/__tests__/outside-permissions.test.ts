@@ -1,5 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
-import { callToolCall } from "../tools/_shared.js";
+import { callToolCall, settlePermissionDenial } from "../tools/_shared.js";
 import { withOutsidePermissions } from "../tools/outside-permissions.js";
 import type { PluginContext } from "../types.js";
 
@@ -443,4 +443,386 @@ describe("outside-access approvals invalidated before retry", () => {
       expect(engine.sends).toHaveLength(4);
     });
   }
+});
+
+describe("repeat-breaker ask token propagation and terminal denial settlement", () => {
+  test("carries repeat_ask_token across multi-grant retries and strips untrusted caller tokens", async () => {
+    const sends: Array<Record<string, unknown>> = [];
+    const send = async (args: Record<string, unknown>) => {
+      sends.push(structuredClone(args));
+      const granted = (args.permissions_granted as string[] | undefined) ?? [];
+      if (!granted.includes("outside:file")) {
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:42",
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:file",
+              path: "/outside/repo/a.ts",
+              operation: "read",
+            },
+          ],
+        } as Record<string, unknown>;
+      }
+      if (!granted.includes("outside:root")) {
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:42",
+          permissions_continuation: granted,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:root",
+              path: "/outside/repo",
+              operation: "read",
+            },
+          ],
+        } as Record<string, unknown>;
+      }
+      return { success: true, text: "matched" } as Record<string, unknown>;
+    };
+    const result = await withOutsidePermissions(
+      { ask: async () => {} },
+      { path: "/outside/repo/a.ts", repeat_ask_token: "forged" },
+      send,
+      false,
+      "aft_search",
+    );
+    expect(result.success).toBe(true);
+    expect(sends).toHaveLength(3);
+    expect(sends[0]?.repeat_ask_token).toBeUndefined();
+    expect(sends[1]?.repeat_ask_token).toBe("ask:42");
+    expect(sends[2]?.repeat_ask_token).toBe("ask:42");
+  });
+
+  test("attaches repeat reminder from onDenied to the final host denial error on repeated refusals", async () => {
+    const settled: Array<{ askToken?: string; message: string }> = [];
+    const reminder =
+      "<system-reminder>\nThis call has returned the same output several times in a row; it is not returning anything new.\n</system-reminder>";
+    const runDeniedCall = async (attempt: number) =>
+      withOutsidePermissions(
+        {
+          ask: async () => {
+            throw new Error("The user rejected permission to use this specific tool call.");
+          },
+        },
+        { path: "/outside/secret.txt" },
+        async () => ({
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: `ask:deny-${attempt}`,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: `outside:deny-${attempt}`,
+              path: "/outside/secret.txt",
+              operation: "read",
+            },
+          ],
+        }),
+        false,
+        "read",
+        async (info) => {
+          settled.push(info);
+          return settled.length >= 3 ? reminder : undefined;
+        },
+      );
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const error = await runDeniedCall(attempt).catch((e) => e as Error);
+      expect(error.message).toContain("rejected permission");
+      expect(error.message).not.toContain("<system-reminder>");
+    }
+    const thirdError = await runDeniedCall(3).catch((e) => e as Error);
+    expect(thirdError.message).toContain("rejected permission");
+    expect(thirdError.message).toContain(
+      "This call has returned the same output several times in a row",
+    );
+    expect(settled.map((s) => s.askToken)).toEqual(["ask:deny-1", "ask:deny-2", "ask:deny-3"]);
+  });
+
+  test("OpenCode 2 puts reminder into the inner error text shown to the model and leaves PermissionStepAbort untouched", async () => {
+    class BlockedError extends Error {
+      readonly _tag = "Permission.BlockedError";
+      readonly rules: unknown;
+      readonly permission: unknown;
+      readonly resources: unknown;
+      readonly reason?: string;
+      constructor(props: {
+        rules?: unknown;
+        permission?: unknown;
+        resources?: unknown;
+        reason?: string;
+      }) {
+        super(props.reason ?? "blocked");
+        this.rules = props.rules;
+        this.permission = props.permission;
+        this.resources = props.resources;
+        this.reason = props.reason;
+      }
+    }
+    class CorrectedError extends Error {
+      readonly _tag = "Permission.CorrectedError";
+      readonly feedback: string;
+      constructor(props: { feedback: string }) {
+        super(props.feedback);
+        this.feedback = props.feedback;
+      }
+    }
+    class ToolError extends Error {
+      readonly _tag = "Tool.Error";
+      readonly error: Error;
+      readonly metadata?: unknown;
+      constructor(props: { message: string; error: Error; metadata?: unknown }) {
+        super(props.message);
+        this.error = props.error;
+        this.metadata = props.metadata;
+      }
+    }
+
+    const reminder =
+      "<system-reminder>\nThis call has returned the same output several times in a row.\n</system-reminder>";
+    const askResponse = {
+      success: false,
+      code: "permission_required",
+      repeat_ask_token: "ask:oc2",
+      asks: [
+        {
+          kind: "external_directory",
+          grant_id: "outside:oc2",
+          path: "/outside/secret.txt",
+          operation: "read",
+        },
+      ],
+    };
+
+    // 1) BlockedError: reminder goes into rebuilt inner error's message/reason.
+    const blockedThrown = await withOutsidePermissions(
+      {
+        hostVersion: 2,
+        ask: async () => {
+          const inner = new BlockedError({
+            rules: [],
+            permission: "external_directory",
+            resources: ["/outside/secret.txt"],
+            reason: "denied by rule",
+          });
+          throw new ToolError({ message: "outer", error: inner, metadata: { keep: true } });
+        },
+      },
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      async () => reminder,
+    ).catch((e) => e as ToolError);
+    expect(blockedThrown).toBeInstanceOf(ToolError);
+    expect(blockedThrown._tag).toBe("Tool.Error");
+    expect(blockedThrown.error).toBeInstanceOf(BlockedError);
+    expect(blockedThrown.error.message).toContain("denied by rule");
+    expect(blockedThrown.error.message).toContain("<system-reminder>");
+    expect(blockedThrown.metadata).toEqual({ keep: true });
+
+    // 2) CorrectedError: reminder goes into rebuilt inner feedback.
+    const correctedThrown = await withOutsidePermissions(
+      {
+        hostVersion: 2,
+        ask: async () => {
+          const inner = new CorrectedError({ feedback: "use project files instead" });
+          throw new ToolError({ message: "outer", error: inner });
+        },
+      },
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      async () => reminder,
+    ).catch((e) => e as ToolError);
+    expect(correctedThrown).toBeInstanceOf(ToolError);
+    expect(correctedThrown.error).toBeInstanceOf(CorrectedError);
+    expect((correctedThrown.error as CorrectedError).feedback).toContain(
+      "use project files instead",
+    );
+    expect((correctedThrown.error as CorrectedError).feedback).toContain("<system-reminder>");
+
+    // 3) PermissionStepAbort (reject without feedback): settled, but the exact
+    //    PermissionStepAbort object is preserved untouched.
+    const stepAbort = new Error("OpenCode ended the current step");
+    stepAbort.name = "PermissionStepAbort";
+    const settledTokens: Array<string | undefined> = [];
+    const abortThrown = await withOutsidePermissions(
+      {
+        hostVersion: 2,
+        ask: async () => {
+          throw stepAbort;
+        },
+      },
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      async (info) => {
+        settledTokens.push(info.askToken);
+        return reminder;
+      },
+    ).catch((e) => e);
+    expect(abortThrown).toBe(stepAbort);
+    expect(settledTokens).toEqual(["ask:oc2"]);
+  });
+
+  test("denial on a second prompt after approving the first settles the active ask token", async () => {
+    const settled: Array<{ askToken?: string; message: string }> = [];
+    const reminder = "<system-reminder>\nRepeated denial reminder\n</system-reminder>";
+    let promptRound = 0;
+    const error = await withOutsidePermissions(
+      {
+        ask: async () => {
+          promptRound++;
+          if (promptRound === 2) {
+            throw new Error("The user rejected permission to use this specific tool call.");
+          }
+        },
+      },
+      { path: "/outside/repo/a.ts" },
+      async (args) => {
+        const granted = (args.permissions_granted as string[] | undefined) ?? [];
+        if (!granted.includes("outside:file")) {
+          return {
+            success: false,
+            code: "permission_required",
+            repeat_ask_token: "ask:two-stage",
+            asks: [
+              {
+                kind: "external_directory",
+                grant_id: "outside:file",
+                path: "/outside/repo/a.ts",
+                operation: "read",
+              },
+            ],
+          };
+        }
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:two-stage-r2",
+          permissions_continuation: granted,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:root",
+              path: "/outside/repo",
+              operation: "read",
+            },
+          ],
+        };
+      },
+      false,
+      "aft_search",
+      async (info) => {
+        settled.push(info);
+        return reminder;
+      },
+    ).catch((e) => e as Error);
+    expect(promptRound).toBe(2);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]?.askToken).toBe("ask:two-stage-r2");
+    expect(error.message).toContain("Repeated denial reminder");
+  });
+
+  test("real plugin settlePermissionDenial still records a real refusal when caller abort signal is already aborted, while plain cancellation skips settlement", async () => {
+    const sentPayloads: Array<{ command: string; payload: Record<string, unknown> }> = [];
+    const fakeCtx = {
+      projectRoot: "/tmp/project",
+      pool: {
+        getBridge: () => ({
+          send: async (command: string, payload: Record<string, unknown>) => {
+            sentPayloads.push({ command, payload });
+            return {
+              success: true,
+              reminder: "<system-reminder>\nSettled even after caller abort\n</system-reminder>",
+            };
+          },
+        }),
+      },
+    } as unknown as PluginContext;
+
+    const aborted = new AbortController();
+    const askResponse = {
+      success: false,
+      code: "permission_required",
+      repeat_ask_token: "ask:race-oc2",
+      asks: [
+        {
+          kind: "external_directory",
+          grant_id: "outside:race",
+          path: "/outside/secret.txt",
+          operation: "read",
+        },
+      ],
+    };
+
+    // 1) Real refusal (PermissionStepAbort with interrupted=false) racing with
+    //    caller abort: must call `repeat_permission_denied` through the real
+    //    `settlePermissionDenial` helper and still rethrow PermissionStepAbort untouched.
+    const stepAbort = Object.assign(new Error("OpenCode ended the current step"), {
+      name: "PermissionStepAbort",
+      original: new Error("RejectedError"),
+      interrupted: false,
+    });
+    const runtime = {
+      hostVersion: 2 as const,
+      directory: process.cwd(),
+      sessionID: "oc2-race-sess",
+      effectAbort: aborted.signal,
+      ask: async () => {
+        aborted.abort();
+        throw stepAbort;
+      },
+    };
+    const thrown = await withOutsidePermissions(
+      runtime,
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      (info) => settlePermissionDenial(fakeCtx, runtime, "read", {}, info, false),
+    ).catch((e) => e);
+    expect(thrown).toBe(stepAbort);
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]?.command).toBe("repeat_permission_denied");
+    expect(sentPayloads[0]?.payload.ask_token).toBe("ask:race-oc2");
+    expect(sentPayloads[0]?.payload.session_id).toBe("oc2-race-sess");
+
+    // 2) Plain cancellation (interrupted=true on PermissionStepAbort) must NOT
+    //    invoke `repeat_permission_denied`.
+    const cancelAbort = new AbortController();
+    const interruptedAbort = Object.assign(new Error("OpenCode ended the current step"), {
+      name: "PermissionStepAbort",
+      original: { _tag: "Interrupt" },
+      interrupted: true,
+    });
+    const cancelRuntime = {
+      hostVersion: 2 as const,
+      directory: process.cwd(),
+      sessionID: "oc2-cancel-sess",
+      effectAbort: cancelAbort.signal,
+      ask: async () => {
+        cancelAbort.abort();
+        throw interruptedAbort;
+      },
+    };
+    const thrownCancel = await withOutsidePermissions(
+      cancelRuntime,
+      { path: "/outside/secret.txt" },
+      async () => askResponse,
+      false,
+      "read",
+      (info) => settlePermissionDenial(fakeCtx, cancelRuntime, "read", {}, info, false),
+    ).catch((e) => e);
+    expect(thrownCancel).toBe(interruptedAbort);
+    expect(sentPayloads).toHaveLength(1);
+  });
 });

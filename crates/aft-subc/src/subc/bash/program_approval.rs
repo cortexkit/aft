@@ -184,12 +184,21 @@ pub(super) fn submit(
         // Consent handles the reply body and may replace it with a refusal.
         // Keep the worker's display capture for the matching task reply only.
         let display_handoff = StdMutex::new(None);
+        // Track the live engine ask token across all approval rounds so every
+        // rerun carries it (replacing the same pending slot instead of minting
+        // a second one) and any terminal refusal—even after a second prompt—
+        // settles the current pending slot.
+        let latest_ask_token: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
         let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
             let approved_budget = if permissions.is_empty() {
                 reply_budget
             } else {
                 crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
             };
+            let current_token = latest_ask_token.lock().unwrap().clone();
+            let repeat_for_launch = repeat
+                .clone()
+                .map(|obs| obs.with_retry_ask_token(current_token));
             let rx = approval.launch(|| {
                 let (tx, rx) = mpsc::channel(2);
                 let _scope = crate::access_policy::scope_guard(Some(
@@ -227,7 +236,7 @@ pub(super) fn submit(
                         call_key.clone(),
                         schema_pin.clone(),
                         Some(permissions),
-                        repeat.clone(),
+                        repeat_for_launch,
                         worker_session,
                         worker_preset,
                         worker_jail,
@@ -247,12 +256,21 @@ pub(super) fn submit(
             let completion_tx = completion_tx.clone();
             let handed_off = handed_off.clone();
             let display_handoff = &display_handoff;
+            let latest_ask_token = Arc::clone(&latest_ask_token);
             async move {
                 let mut rx = rx?;
                 match rx.recv().await {
                     Some(done) => {
                         decrement_counted_channel(&metrics.bash_deferred_queued);
                         if let Some(result) = done.result {
+                            if let Some(token) = result
+                                .response
+                                .data
+                                .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+                                .and_then(Value::as_str)
+                            {
+                                *latest_ask_token.lock().unwrap() = Some(token.to_owned());
+                            }
                             *display_handoff.lock().unwrap() = done.display_handoff;
                             Some((result.response, result.text))
                         } else {
@@ -401,17 +419,55 @@ pub(super) fn submit(
             )
             .await;
         }
+        if let Some(token) = first
+            .0
+            .data
+            .get(crate::run_tool_call::REPEAT_ASK_TOKEN_FIELD)
+            .and_then(Value::as_str)
+        {
+            *latest_ask_token.lock().unwrap() = Some(token.to_owned());
+        }
         let result =
             consent::run_with_consent(held, first, launch)
                 .await
-                .map(|(response, text)| {
-                    let text = text.unwrap_or_else(|| {
+                .map(|(mut response, text)| {
+                    let daemon_synthesized_refusal = text.is_none();
+                    let mut text = text.unwrap_or_else(|| {
                         crate::subc_format::format_response_with_context(
                             "bash",
                             &response,
                             &format_context,
                         )
                     });
+                    if daemon_synthesized_refusal
+                        && !crate::run_tool_call::is_intermediate_permission_ask(&response)
+                        && response.data.get("code").and_then(Value::as_str)
+                            != Some("access_pending")
+                    {
+                        if let Some(ctx) = executor.actor_context(&root) {
+                            let active_token = latest_ask_token.lock().unwrap().clone();
+                            if let Some(token) = active_token.as_deref() {
+                                crate::run_tool_call::settle_daemon_permission_denial(
+                                    &ctx,
+                                    &identity.session,
+                                    token,
+                                    format_context.worker_session,
+                                    format_context
+                                        .bash_watch_available
+                                        .unwrap_or(format_context.worker_session),
+                                    &mut response,
+                                    &mut text,
+                                );
+                            } else if let Some(obs) = repeat.clone() {
+                                // Synthetic first-round ask (e.g. untrusted bind
+                                // or resumed live escape) never ran through
+                                // `observe` before consent refused it: record
+                                // the terminal refusal directly once so the
+                                // model sees repeat steering.
+                                obs.observe(&ctx, &mut response, &mut text);
+                            }
+                        }
+                    }
                     ToolCallResult { response, text }
                 });
         let fatal = result

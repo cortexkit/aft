@@ -1,3 +1,4 @@
+use std::hash::BuildHasher as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -795,6 +796,13 @@ fn prepare_tool_call_inner(
         "aft_inspect" => "inspect",
         _ => public_name,
     };
+    // Strip whitespace-padded spellings of `repeat_ask_token` before key
+    // normalization so an untrusted caller cannot smuggle a forged token
+    // past `trim_argument_keys`; legitimate retries always send the exact
+    // canonical field name.
+    if let Some(map) = sanitized_args.as_object_mut() {
+        map.retain(|key, _| key == REPEAT_ASK_TOKEN_FIELD || key.trim() != REPEAT_ASK_TOKEN_FIELD);
+    }
     let translated_tool = crate::subc_translate::supports_tool(translated_bare_name);
     let was_plumbing = crate::host_tool_names::is_native_plumbing_call(bare_name, &sanitized_args);
     if translated_tool {
@@ -946,6 +954,37 @@ pub fn finish_tool_call_response(
     ToolCallResult { text, response }
 }
 
+/// Protocol field on a `permission_required` response and its retry request
+/// that binds a permission retry (or terminal refusal settlement) to the exact
+/// provisional repeat-breaker entry for that logical call.
+pub const REPEAT_ASK_TOKEN_FIELD: &str = "repeat_ask_token";
+
+static NEXT_REPEAT_ASK_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn repeat_ask_instance_nonce() -> &'static str {
+    static NONCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NONCE.get_or_init(|| {
+        // Scope ask tokens to this engine instance so a stale retry or late
+        // denial from before an engine restart can never collide with `ask:1`
+        // minted after the restart.
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        std::hash::Hash::hash(&(pid, nanos), &mut hasher);
+        let rand_bits = std::hash::Hasher::finish(&hasher);
+        format!("{pid:x}-{nanos:x}-{rand_bits:016x}")
+    })
+}
+
+fn next_repeat_ask_token() -> String {
+    let id = NEXT_REPEAT_ASK_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nonce = repeat_ask_instance_nonce();
+    format!("ask:{nonce}:{id}")
+}
+
 /// One agent tool call as the repeat breaker sees it, captured from the call's
 /// arguments before execution consumes them.
 ///
@@ -960,6 +999,10 @@ pub fn finish_tool_call_response(
 pub struct RepeatObservation {
     session_id: String,
     call: crate::response_finalize::repeat_breaker::RepeatCall,
+    /// Identifies the specific pending ask that this retry answers, carried
+    /// back from the previous ask response via `repeat_ask_token` (or derived
+    /// from an internal subc consent/elicitation rerun scope).
+    retry_ask_token: Option<String>,
     /// Picks the reminder's wording: a delegated worker is never told to end
     /// its turn.
     worker_session: bool,
@@ -999,6 +1042,7 @@ impl RepeatObservation {
         Some(Self {
             session_id: session_id.to_string(),
             call: crate::response_finalize::repeat_breaker::RepeatCall::new(tool, args),
+            retry_ask_token: extract_retry_ask_token(args),
             worker_session,
             bash_watch_available,
         })
@@ -1007,10 +1051,30 @@ impl RepeatObservation {
     /// Records the call and delivers a reminder when the call is a repeat
     /// worth steering. Only standalone callers append it to the result text.
     ///
+    /// Permission/approval asks (`permission_required`, `access_ask_required`,
+    /// `sandbox_escape_required`) are recorded provisionally rather than
+    /// skipped outright:
+    /// - If the host stops the logical call after an ask (user denied, no
+    ///   permission UI, negotiation gave up), the provisional entry remains as
+    ///   the single observation for that refused call so repeating it still
+    ///   trips the breaker.
+    /// - If the host retries the same logical call with grants (detected via
+    ///   `permissions_granted` or non-empty `once` grants on the active
+    ///   `AskRoute`), the retry replaces the provisional ask entry in place,
+    ///   so multi-grant negotiations count once and ask prompt text never
+    ///   pollutes the output fingerprint history.
+    /// - An unexecuted mutation ask does not reset prior read history, unless
+    ///   a batch delete already mutated earlier targets (`deleted` non-empty).
+    ///
     /// `text` must be the rendered tool text before the status bar, alerts, and
     /// trailers are attached. Those decorations carry moving counts, so hashing
     /// afterward would make identical results appear different forever and
     /// silently prevent the breaker from firing.
+    pub fn with_retry_ask_token(mut self, token: Option<String>) -> Self {
+        self.retry_ask_token = token;
+        self
+    }
+
     pub fn observe(self, app_ctx: &AppContext, response: &mut Response, text: &mut String) {
         self.observe_at(app_ctx, response, text, Instant::now());
     }
@@ -1022,53 +1086,169 @@ impl RepeatObservation {
         text: &mut String,
         now: Instant,
     ) {
-        if self.call.reports_file_changes(&response.data) {
-            app_ctx.repeat_breaker().clear_session(&self.session_id);
+        let permission_ask = is_intermediate_permission_ask(response);
+        if !permission_ask && self.call.reports_file_changes(&response.data) {
+            app_ctx
+                .repeat_breaker()
+                .clear_completed_history_and_retire_ask(
+                    &self.session_id,
+                    Some(&self.call),
+                    self.retry_ask_token.as_deref(),
+                );
             return;
         }
-        let output = if self.call.is_reset_only() {
+        if permission_ask
+            && self.call.is_reset_only()
+            && response_reports_partial_mutation(response)
+        {
+            // A batch mutation (e.g. `delete`) can mutate earlier targets before
+            // a later target asks for permission; if anything was already
+            // deleted, reset prior completed read history while keeping
+            // in-flight permission asks intact.
+            app_ctx
+                .repeat_breaker()
+                .clear_completed_history(&self.session_id);
+            return;
+        }
+        let output = if permission_ask || self.call.is_reset_only() {
             Default::default()
         } else {
             crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data)
         };
-        if let Some(intervention) =
-            app_ctx
-                .repeat_breaker()
-                .observe_output_at(&self.session_id, &self.call, output, now)
-        {
-            let mut standalone = String::new();
-            crate::response_finalize::append_repeat_breaker_reminder(
-                &mut standalone,
+        let (intervention, assigned_token) =
+            app_ctx.repeat_breaker().observe_output_with_permission_at(
+                &self.session_id,
+                &self.call,
+                output,
+                permission_ask,
+                self.retry_ask_token.as_deref(),
+                next_repeat_ask_token,
+                now,
+            );
+        if let Some(token) = assigned_token {
+            if let Some(obj) = response.data.as_object_mut() {
+                obj.insert(REPEAT_ASK_TOKEN_FIELD.to_string(), Value::String(token));
+            }
+        }
+        if let Some(intervention) = intervention {
+            deliver_repeat_intervention(
                 &self.session_id,
                 &intervention,
                 self.worker_session,
                 self.bash_watch_available,
+                response,
+                text,
             );
-            let instruction = crate::response_finalize::repeat_instruction(
-                self.worker_session,
-                self.bash_watch_available,
-                crate::response_finalize::repeat_breaker::escalation_starts_at(intervention.count),
-            );
-            let (template, slots) = if intervention.outputs_identical {
-                (
-                    crate::response_finalize::IDENTICAL,
-                    serde_json::json!({"instruction": instruction}),
-                )
-            } else {
-                (
-                    crate::response_finalize::DRIFTING,
-                    serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
-                )
-            };
-            response.notices.items.push(Notice::template(
-                template,
-                slots,
-                standalone,
-                Target::Text,
-            ));
-            notices::deliver(response, Some(text));
         }
     }
+}
+
+/// Attach a repeat-breaker reminder onto `response` and `text` using the
+/// shared notice delivery channel.
+pub fn deliver_repeat_intervention(
+    session_id: &str,
+    intervention: &aft_engine::repeat_state::RepeatIntervention,
+    worker_session: bool,
+    bash_watch_available: bool,
+    response: &mut Response,
+    text: &mut String,
+) {
+    let mut standalone = String::new();
+    crate::response_finalize::append_repeat_breaker_reminder(
+        &mut standalone,
+        session_id,
+        intervention,
+        worker_session,
+        bash_watch_available,
+    );
+    let instruction = crate::response_finalize::repeat_instruction(
+        worker_session,
+        bash_watch_available,
+        crate::response_finalize::repeat_breaker::escalation_starts_at(intervention.count),
+    );
+    let (template, slots) = if intervention.outputs_identical {
+        (
+            crate::response_finalize::IDENTICAL,
+            serde_json::json!({"instruction": instruction}),
+        )
+    } else {
+        (
+            crate::response_finalize::DRIFTING,
+            serde_json::json!({"count": intervention.count, "span": intervention.span.as_secs(), "instruction": instruction}),
+        )
+    };
+    response
+        .notices
+        .items
+        .push(Notice::template(template, slots, standalone, Target::Text));
+    notices::deliver(response, Some(text));
+}
+
+/// Settle a permission ask that the daemon itself terminated with a refusal
+/// (Cingulate consent denial/timeout/unavailability or standalone reverse
+/// elicitation refusal) and deliver any repeat-breaker intervention onto the
+/// rendered response via the shared notice channel.
+pub fn settle_daemon_permission_denial(
+    app_ctx: &AppContext,
+    session_id: &str,
+    ask_token: &str,
+    worker_session: bool,
+    bash_watch_available: bool,
+    response: &mut Response,
+    text: &mut String,
+) {
+    let output = crate::response_finalize::repeat_breaker::output_fingerprint(text, &response.data);
+    if let Some(intervention) = app_ctx.repeat_breaker().settle_permission_denial_at(
+        session_id,
+        ask_token,
+        output,
+        Instant::now(),
+    ) {
+        deliver_repeat_intervention(
+            session_id,
+            &intervention,
+            worker_session,
+            bash_watch_available,
+            response,
+            text,
+        );
+    }
+}
+
+/// Strip every whitespace-padded spelling of `repeat_ask_token` from agent
+/// arguments so untrusted callers cannot sneak a forged token past key
+/// trimming (`subc_translate::trim_argument_keys`).
+pub fn strip_untrusted_repeat_ask_token(args: &mut Value) {
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|key, _| key.trim() != REPEAT_ASK_TOKEN_FIELD);
+    }
+}
+
+fn extract_retry_ask_token(args: &Value) -> Option<String> {
+    args.get(REPEAT_ASK_TOKEN_FIELD)
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+pub fn is_intermediate_permission_ask(response: &Response) -> bool {
+    !response.success
+        && matches!(
+            response.data.get("code").and_then(Value::as_str),
+            Some(
+                crate::protocol::ERROR_PERMISSION_REQUIRED
+                    | crate::access_policy::ACCESS_ASK_REQUIRED
+                    | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
+            )
+        )
+}
+
+fn response_reports_partial_mutation(response: &Response) -> bool {
+    response
+        .data
+        .get("deleted")
+        .and_then(Value::as_array)
+        .is_some_and(|items| !items.is_empty())
 }
 
 pub fn run_tool_call(

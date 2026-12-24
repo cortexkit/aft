@@ -414,6 +414,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
             &routes,
             &mut live_roots,
             &mut route_bash_cancels,
+            &executor,
             &shutdown,
             &dispatch_path_metrics,
         )

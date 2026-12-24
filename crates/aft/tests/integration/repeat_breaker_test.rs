@@ -1268,3 +1268,517 @@ fn repeat_breaker_escalates_from_sixth_call() {
     assert!(sixth.contains(IDENTICAL_DIAGNOSIS));
     assert!(sixth.contains("The turn must end now with no further tool call"));
 }
+
+#[test]
+fn repeat_breaker_real_two_grant_outside_search_and_terminal_denial_and_interleaved_calls() {
+    // End-to-end against the real `aft` process with `file_access.outside_project: "ask"`:
+    // 1) Real `aft_search` on a file inside an external git repo triggers TWO
+    //    distinct outside permission asks (first the file, then its containing
+    //    search root) before succeeding. Carrying `repeat_ask_token` across
+    //    the host retry loop counts the whole 3-round negotiation as 1 logical
+    //    call and never fires the repeat breaker even past the 30s span.
+    // 2) Repeated host-denied calls settle via `repeat_permission_denied`; the
+    //    intermediate asks never emit reminders, and the 3rd terminal refusal
+    //    returns an IDENTICAL steering reminder for the host to attach to the
+    //    model-facing error.
+    // 3) Interleaved identical calls get distinct ask tokens so approving call
+    //    A never consumes call B's provisional slot, and settling/abandoning
+    //    call B never corrupts output comparison for a later call C.
+    // Place the workspace under CARGO_MANIFEST_DIR (not the system temp dir),
+    // because the standalone temp exemption allows paths under $TMPDIR without
+    // prompting.
+    let workspace = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .expect("repeat permission workspace outside system tmpdir");
+    let project = workspace.path().join("project");
+    let outside_repo = workspace.path().join("outside-repo");
+    let outside_subdir = outside_repo.join("src");
+    std::fs::create_dir_all(&project).expect("create project");
+    std::fs::create_dir_all(&outside_repo).expect("create outside repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&project)
+            .status()
+            .expect("git init project")
+            .success(),
+        "git init project failed"
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&outside_repo)
+            .status()
+            .expect("git init outside_repo")
+            .success(),
+        "git init outside_repo failed"
+    );
+    std::fs::create_dir_all(&outside_subdir).expect("create outside subdir");
+    let target_file = outside_subdir.join("needle.rs");
+    std::fs::write(&target_file, "pub fn unique_permission_needle() {}\n")
+        .expect("write outside search target");
+    let denied_file = outside_repo.join("denied.txt");
+    std::fs::write(&denied_file, "secret\n").expect("write outside denied target");
+
+    let mut aft = AftProcess::spawn();
+    let configured = aft.send(
+        &json!({
+            "id": "cfg-perm-repeat",
+            "command": "configure",
+            "harness": "opencode",
+            "project_root": project,
+            "config": crate::test_helpers::user_config(json!({
+                "file_access": { "outside_project": "ask" },
+                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
+            })),
+        })
+        .to_string(),
+    );
+    assert_eq!(configured["success"], true, "configure: {configured:?}");
+
+    // --- 1) Real two-grant `search` retry loop over > 30s ---
+    // Pass the concrete external subfolder (`outside_subdir`) so search asks
+    // first for that subfolder and then for its containing search root
+    // (`outside_repo`), then returns the real match after both grants succeed.
+    let search_session = "perm-search-session";
+    let mut granted: Vec<String> = Vec::new();
+    let mut ask_token: Option<String> = None;
+    let mut ask_rounds = 0_usize;
+    let mut asked_paths: Vec<String> = Vec::new();
+    let mut final_search_text = String::new();
+    for round in 0..5 {
+        let mut arguments = json!({
+            "pattern": "unique_permission_needle",
+            "path": outside_subdir,
+        });
+        if !granted.is_empty() {
+            arguments["permissions_granted"] = json!(granted);
+        }
+        if let Some(token) = &ask_token {
+            arguments["repeat_ask_token"] = json!(token);
+        }
+        let response = aft.send_with_timeout(
+            &json!({
+                "id": format!("two-grant-search-{round}"),
+                "command": "tool_call",
+                "session_id": search_session,
+                "name": "search",
+                "arguments": arguments,
+            })
+            .to_string(),
+            Duration::from_secs(30),
+        );
+        let continuation: Vec<String> = response["permissions_continuation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if response["success"] == false && response["code"] == "permission_required" {
+            ask_rounds += 1;
+            let text = response["text"].as_str().unwrap_or_default();
+            assert!(
+                !text.contains("<system-reminder>"),
+                "intermediate ask round {round} must not emit a reminder: {text:?}"
+            );
+            let token = response["repeat_ask_token"]
+                .as_str()
+                .expect("permission_required must include repeat_ask_token")
+                .to_string();
+            if let Some(prev) = &ask_token {
+                assert_ne!(
+                    prev, &token,
+                    "each follow-up ask round must rotate repeat_ask_token so stale replies cannot settle it"
+                );
+            }
+            ask_token = Some(token);
+            granted = continuation;
+            for ask in response["asks"].as_array().into_iter().flatten() {
+                if let Some(path) = ask["path"].as_str() {
+                    asked_paths.push(path.to_string());
+                }
+                if let Some(id) = ask["grant_id"].as_str() {
+                    if !granted.iter().any(|g| g == id) {
+                        granted.push(id.to_string());
+                    }
+                }
+            }
+            // Spread the two approvals across > 30s so a broken implementation
+            // counting permission retries as separate calls would fire here.
+            std::thread::sleep(Duration::from_secs(16));
+            continue;
+        }
+        assert_eq!(
+            response["success"], true,
+            "two-grant search must succeed after approving subdir + root: {response:?}"
+        );
+        final_search_text = response["text"].as_str().unwrap_or_default().to_string();
+        break;
+    }
+    assert!(
+        ask_rounds >= 2,
+        "outside subfolder search must require at least 2 permission grants (subdir + root), got {ask_rounds}"
+    );
+    let canon_subdir =
+        std::fs::canonicalize(&outside_subdir).unwrap_or_else(|_| outside_subdir.clone());
+    let canon_root = std::fs::canonicalize(&outside_repo).unwrap_or_else(|_| outside_repo.clone());
+    assert!(
+        asked_paths.iter().any(|p| {
+            p == &canon_subdir.to_string_lossy() || p == &outside_subdir.to_string_lossy()
+        }),
+        "search must explicitly ask for the target folder grant, got asks: {asked_paths:?}"
+    );
+    assert!(
+        asked_paths.iter().any(|p| {
+            p == &canon_root.to_string_lossy() || p == &outside_repo.to_string_lossy()
+        }),
+        "search must explicitly ask for the containing search root grant, got asks: {asked_paths:?}"
+    );
+    assert!(
+        final_search_text.contains("unique_permission_needle"),
+        "search must find the target file: {final_search_text:?}"
+    );
+    assert!(
+        !final_search_text.contains("<system-reminder>"),
+        "single logical two-grant search spanning > 30s must not trigger repeat breaker: {final_search_text:?}"
+    );
+
+    // Also prove the exact external-file two-grant sequence (`target_file` ->
+    // `outside_repo` root) does not trigger a repeat reminder even when the
+    // final response is `file_scope_unavailable` after two separate grants.
+    let file_search_session = "perm-file-search-session";
+    let mut file_granted: Vec<String> = Vec::new();
+    let mut file_ask_token: Option<String> = None;
+    let mut file_asked_paths: Vec<String> = Vec::new();
+    let mut file_final_code = String::new();
+    let mut file_final_text = String::new();
+    for round in 0..5 {
+        let mut arguments = json!({
+            "pattern": "unique_permission_needle",
+            "path": target_file,
+        });
+        if !file_granted.is_empty() {
+            arguments["permissions_granted"] = json!(file_granted);
+        }
+        if let Some(token) = &file_ask_token {
+            arguments["repeat_ask_token"] = json!(token);
+        }
+        let response = aft.send_with_timeout(
+            &json!({
+                "id": format!("two-grant-file-search-{round}"),
+                "command": "tool_call",
+                "session_id": file_search_session,
+                "name": "search",
+                "arguments": arguments,
+            })
+            .to_string(),
+            Duration::from_secs(30),
+        );
+        let continuation: Vec<String> = response["permissions_continuation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        if response["success"] == false && response["code"] == "permission_required" {
+            let token = response["repeat_ask_token"]
+                .as_str()
+                .expect("permission_required must include repeat_ask_token")
+                .to_string();
+            if let Some(prev) = &file_ask_token {
+                assert_ne!(
+                    prev, &token,
+                    "file search follow-up ask must rotate repeat_ask_token"
+                );
+            }
+            file_ask_token = Some(token);
+            file_granted = continuation;
+            for ask in response["asks"].as_array().into_iter().flatten() {
+                if let Some(path) = ask["path"].as_str() {
+                    file_asked_paths.push(path.to_string());
+                }
+                if let Some(id) = ask["grant_id"].as_str() {
+                    if !file_granted.iter().any(|g| g == id) {
+                        file_granted.push(id.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        file_final_code = response["code"].as_str().unwrap_or_default().to_string();
+        file_final_text = response["text"].as_str().unwrap_or_default().to_string();
+        break;
+    }
+    let canon_target = std::fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
+    assert!(
+        file_asked_paths.iter().any(|p| {
+            p == &canon_target.to_string_lossy() || p == &target_file.to_string_lossy()
+        }),
+        "file search must explicitly ask for the target file grant, got asks: {file_asked_paths:?}"
+    );
+    assert!(
+        file_asked_paths.iter().any(|p| {
+            p == &canon_root.to_string_lossy() || p == &outside_repo.to_string_lossy()
+        }),
+        "file search must explicitly ask for the containing root grant, got asks: {file_asked_paths:?}"
+    );
+    assert_eq!(file_final_code, "file_scope_unavailable");
+    assert!(!file_final_text.contains("<system-reminder>"));
+
+    // --- 2) Host-denied loop fires IDENTICAL on the 3rd terminal refusal ---
+    let deny_session = "perm-deny-session";
+    let deny_args = json!({ "path": denied_file });
+    let mut reminders = Vec::new();
+    for idx in 0..3 {
+        let ask = aft.send_with_timeout(
+            &json!({
+                "id": format!("deny-ask-{idx}"),
+                "command": "tool_call",
+                "session_id": deny_session,
+                "name": "read",
+                "arguments": deny_args,
+            })
+            .to_string(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(ask["code"], "permission_required", "expected ask: {ask:?}");
+        assert!(
+            !ask["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("<system-reminder>"),
+            "ask #{idx} must not emit a reminder before host refusal: {ask:?}"
+        );
+        let token = ask["repeat_ask_token"]
+            .as_str()
+            .expect("denied ask must carry repeat_ask_token");
+        let settled = aft.send_with_timeout(
+            &json!({
+                "id": format!("deny-settle-{idx}"),
+                "command": "repeat_permission_denied",
+                "session_id": deny_session,
+                "params": {
+                    "ask_token": token,
+                    "tool": "read",
+                    "arguments": deny_args,
+                    "message": "Permission denied: external_directory is denied by host rules.",
+                },
+            })
+            .to_string(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(settled["success"], true, "settle failed: {settled:?}");
+        reminders.push(settled["reminder"].as_str().map(str::to_owned));
+        if idx < 2 {
+            std::thread::sleep(Duration::from_secs(16));
+        }
+    }
+    assert!(reminders[0].is_none(), "1st refusal must not steer");
+    assert!(reminders[1].is_none(), "2nd refusal must not steer");
+    let third_reminder = reminders[2]
+        .as_deref()
+        .expect("3rd terminal refusal after > 30s must return a repeat reminder");
+    assert!(
+        third_reminder.contains(IDENTICAL_DIAGNOSIS),
+        "3rd identical terminal refusal must use IDENTICAL diagnosis: {third_reminder:?}"
+    );
+
+    // --- 3) Interleaved identical calls keep separate ask tokens ---
+    let interleave_session = "perm-interleave-session";
+    let read_args = json!({ "path": target_file });
+    let ask_a = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-ask-a",
+            "command": "tool_call",
+            "session_id": interleave_session,
+            "name": "read",
+            "arguments": read_args,
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(ask_a["code"], "permission_required", "ask A: {ask_a:?}");
+    let tok_a = ask_a["repeat_ask_token"]
+        .as_str()
+        .expect("tok A")
+        .to_string();
+    let grant_a = ask_a["asks"][0]["grant_id"]
+        .as_str()
+        .expect("grant A")
+        .to_string();
+
+    let ask_b = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-ask-b",
+            "command": "tool_call",
+            "session_id": interleave_session,
+            "name": "read",
+            "arguments": read_args,
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(ask_b["code"], "permission_required", "ask B: {ask_b:?}");
+    let tok_b = ask_b["repeat_ask_token"]
+        .as_str()
+        .expect("tok B")
+        .to_string();
+    assert_ne!(
+        tok_a, tok_b,
+        "concurrent identical calls must receive distinct ask tokens"
+    );
+
+    // Approve call A while call B remains pending, then explicitly settle call B
+    // as denied using tok_b. If call A had consumed call B's pending slot,
+    // settling tok_b would be a no-op and call C would only see 2 completed calls
+    // instead of firing on the 3rd completed call.
+    let ok_a = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-ok-a",
+            "command": "tool_call",
+            "session_id": interleave_session,
+            "name": "read",
+            "arguments": {
+                "path": target_file,
+                "permissions_granted": [grant_a],
+                "repeat_ask_token": tok_a,
+            },
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(ok_a["success"], true, "call A retry: {ok_a:?}");
+    assert!(
+        !ok_a["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("<system-reminder>"),
+        "call A must not steer"
+    );
+
+    let settle_b = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-deny-b",
+            "command": "repeat_permission_denied",
+            "session_id": interleave_session,
+            "params": {
+                "ask_token": tok_b,
+                "message": "Permission denied: user rejected call B.",
+            },
+        })
+        .to_string(),
+        Duration::from_secs(10),
+    );
+    assert_eq!(settle_b["success"], true, "settle B failed: {settle_b:?}");
+    assert!(
+        settle_b["reminder"].is_null(),
+        "2nd completed observation must not steer yet: {settle_b:?}"
+    );
+
+    // Wait > 30s, then run a fresh call C (ask -> approve). Total completed
+    // observations = 3 (A + explicitly settled denied B + C), proving A left
+    // B's token intact for settlement.
+    std::thread::sleep(Duration::from_secs(31));
+    let ask_c = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-ask-c",
+            "command": "tool_call",
+            "session_id": interleave_session,
+            "name": "read",
+            "arguments": read_args,
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(ask_c["code"], "permission_required", "ask C: {ask_c:?}");
+    let tok_c = ask_c["repeat_ask_token"]
+        .as_str()
+        .expect("tok C")
+        .to_string();
+    let grant_c = ask_c["asks"][0]["grant_id"]
+        .as_str()
+        .expect("grant C")
+        .to_string();
+    let ok_c = aft.send_with_timeout(
+        &json!({
+            "id": "interleave-ok-c",
+            "command": "tool_call",
+            "session_id": interleave_session,
+            "name": "read",
+            "arguments": {
+                "path": target_file,
+                "permissions_granted": [grant_c],
+                "repeat_ask_token": tok_c,
+            },
+        })
+        .to_string(),
+        Duration::from_secs(15),
+    );
+    assert_eq!(ok_c["success"], true, "call C retry: {ok_c:?}");
+    let text_c = ok_c["text"].as_str().unwrap_or_default();
+    assert!(
+        text_c.contains("<system-reminder>"),
+        "call C must steer after A succeeded and B's own token settled: {text_c:?}"
+    );
+
+    // --- 4) Real shell (`bash`) permission ask -> host denial loop ---
+    let bash_session = "perm-bash-deny-session";
+    let bash_args = json!({
+        "command": "echo hi",
+        "permissions_requested": true,
+    });
+    let mut bash_reminders = Vec::new();
+    for idx in 0..3 {
+        let ask = aft.send_with_timeout(
+            &json!({
+                "id": format!("bash-deny-ask-{idx}"),
+                "command": "bash",
+                "session_id": bash_session,
+                "params": bash_args,
+            })
+            .to_string(),
+            Duration::from_secs(15),
+        );
+        assert_eq!(
+            ask["code"], "permission_required",
+            "expected bash ask: {ask:?}"
+        );
+        let token = ask["repeat_ask_token"]
+            .as_str()
+            .expect("bash permission_required must include repeat_ask_token");
+        let settled = aft.send_with_timeout(
+            &json!({
+                "id": format!("bash-deny-settle-{idx}"),
+                "command": "repeat_permission_denied",
+                "session_id": bash_session,
+                "params": {
+                    "ask_token": token,
+                    "message": "Permission denied for this shell command: `echo hi`.",
+                },
+            })
+            .to_string(),
+            Duration::from_secs(10),
+        );
+        assert_eq!(settled["success"], true, "bash settle failed: {settled:?}");
+        bash_reminders.push(settled["reminder"].as_str().map(str::to_owned));
+        if idx < 2 {
+            std::thread::sleep(Duration::from_secs(16));
+        }
+    }
+    assert!(
+        bash_reminders[0].is_none(),
+        "1st bash refusal must not steer"
+    );
+    assert!(
+        bash_reminders[1].is_none(),
+        "2nd bash refusal must not steer"
+    );
+    let third_bash = bash_reminders[2]
+        .as_deref()
+        .expect("3rd bash terminal refusal after > 30s must return a repeat reminder");
+    assert!(
+        third_bash.contains(IDENTICAL_DIAGNOSIS),
+        "3rd identical bash terminal refusal must use IDENTICAL diagnosis: {third_bash:?}"
+    );
+
+    assert!(aft.shutdown().success());
+}

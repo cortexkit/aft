@@ -77,12 +77,13 @@ import type { PluginContext } from "../types.js";
 import {
   BridgeError,
   bridgeFor,
-  callBridge,
+  callBridgeForSession,
   coerceOptionalInt,
   currentOutsideAccessPolicy,
   optionalInt,
   outsideAccessPolicyFor,
   resolveSessionId,
+  settlePermissionDenial,
   textResult,
   withHostPermissionGrants,
   withOutsidePermissionOperation,
@@ -624,8 +625,9 @@ async function callBashBridge(
   params: Record<string, unknown> = {},
   extCtx?: ExtensionContext,
   options?: BridgeRequestOptions,
+  sessionId?: string,
 ): Promise<Record<string, unknown>> {
-  return await callBridge(bridge, command, params, extCtx, {
+  return await callBridgeForSession(bridge, command, params, sessionId, extCtx, {
     transportTimeoutMs: BASH_TRANSPORT_TIMEOUT_MS,
     ...options,
     keepBridgeOnTimeout: true,
@@ -685,16 +687,20 @@ async function callBashWithPermissionLoop(
   bridgeCommand = "bash",
 ): Promise<Record<string, unknown>> {
   try {
+    const sessionId = resolveSessionId(extCtx);
+    const workerSession = isPiWorkerSession(extCtx);
     return await withBashPermissionLoop({
       operation: bridgeCommand,
-      request: async (granted) => {
+      abortSignals: [extCtx.signal],
+      request: async (granted, askToken) => {
         try {
           return await callBashBridge(
             bridge,
             bridgeCommand,
-            withHostPermissionGrants(params, granted),
+            withHostPermissionGrants(params, granted, askToken),
             extCtx,
             options,
+            sessionId,
           );
         } catch (error) {
           if (!(error instanceof BridgeError)) {
@@ -707,6 +713,16 @@ async function callBashWithPermissionLoop(
           return error.response ?? { success: false, code: "permission_required" };
         }
       },
+      onDenied: (info) =>
+        settlePermissionDenial(
+          bridge,
+          bridgeCommand,
+          params,
+          info,
+          sessionId,
+          extCtx,
+          workerSession,
+        ),
       approve: async (asks) => {
         if (!extCtx.hasUI || typeof extCtx.ui?.confirm !== "function") {
           throw new BridgeError(
@@ -723,6 +739,10 @@ async function callBashWithPermissionLoop(
             piPowerShellAskText(String(params.command ?? "")),
             { signal: extCtx.signal },
           );
+          // Pi's `ui.confirm` returns `false` for both an explicit "no" and an
+          // abort signal, so the plugin cannot distinguish them after `confirm`
+          // resolves; keep `throwIfAborted()` first so aborts stay uncounted.
+          extCtx.signal?.throwIfAborted();
           if (!approved) {
             throw new BridgeError(
               "Permission denied: PowerShell command was denied.",

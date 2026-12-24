@@ -18,6 +18,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_regex_match"
         | "bash_artifact_owned"
         | "outside_grant_covers"
+        | "repeat_permission_denied"
         | "bash_owned_tasks"
         | "bash_wake_sessions"
         | "bash_wait_detach"

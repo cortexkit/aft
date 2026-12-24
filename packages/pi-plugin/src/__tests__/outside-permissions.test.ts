@@ -420,6 +420,123 @@ describe("outside-access approvals invalidated before retry", () => {
     expect(confirm).toHaveBeenCalledTimes(3);
     expect(engine.sends).toHaveLength(4);
   });
+
+  test("attaches repeat reminder on repeated Pi outside-access denials and propagates repeat_ask_token", async () => {
+    const sends: Array<Record<string, unknown>> = [];
+    const settled: Array<{ askToken?: string; message: string }> = [];
+    const reminder =
+      "<system-reminder>\nThis call has returned the same output several times in a row; it is not returning anything new.\n</system-reminder>";
+    const runDenied = (attempt: number) =>
+      withOutsidePermissions(
+        { path: "/outside/secret.txt", repeat_ask_token: "forged" },
+        context(async () => false),
+        async (args) => {
+          sends.push(structuredClone(args));
+          return {
+            success: false,
+            code: "permission_required",
+            repeat_ask_token: `ask:pi-${attempt}`,
+            asks: [
+              {
+                kind: "external_directory",
+                grant_id: `outside:pi-${attempt}`,
+                path: "/outside/secret.txt",
+                operation: "read",
+              },
+            ],
+          };
+        },
+        false,
+        "read",
+        "pi-sess",
+        async (info) => {
+          settled.push(info);
+          return settled.length >= 3 ? reminder : undefined;
+        },
+      );
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const err = await runDenied(attempt).catch((e) => e as Error);
+      expect(err.message).toContain("Permission denied: outside access was denied.");
+      expect(err.message).not.toContain("<system-reminder>");
+    }
+    const thirdErr = await runDenied(3).catch((e) => e as Error);
+    expect(thirdErr.message).toContain("Permission denied: outside access was denied.");
+    expect(thirdErr.message).toContain(
+      "This call has returned the same output several times in a row",
+    );
+    expect(sends.every((s) => s.repeat_ask_token === undefined)).toBe(true);
+    expect(settled.map((s) => s.askToken)).toEqual(["ask:pi-1", "ask:pi-2", "ask:pi-3"]);
+  });
+
+  test("Pi outside-access passes round 1 and denies round 2, settling round 2's rotated token via real settlePermissionDenial", async () => {
+    const { settlePermissionDenial } = await import("../tools/_shared.js");
+    const sent: Array<{ command: string; payload: Record<string, unknown> }> = [];
+    const bridge = {
+      send: async (command: string, payload: Record<string, unknown>) => {
+        sent.push({ command, payload });
+        return {
+          success: true,
+          reminder: "<system-reminder>\nPi round-2 denial reminder\n</system-reminder>",
+        };
+      },
+    } as unknown as AftProjectTransport;
+
+    let promptRound = 0;
+    const confirm = mock(async () => ++promptRound === 1);
+    const extCtx = context(confirm);
+    const seenTokens: Array<unknown> = [];
+
+    const err = await withOutsidePermissions(
+      { path: "/outside/repo/file.ts" },
+      extCtx,
+      async (args) => {
+        seenTokens.push(args.repeat_ask_token);
+        const granted = (args.permissions_granted as string[] | undefined) ?? [];
+        if (!granted.includes("outside:r1")) {
+          return {
+            success: false,
+            code: "permission_required",
+            repeat_ask_token: "ask:pi-r1",
+            asks: [
+              {
+                kind: "external_directory",
+                grant_id: "outside:r1",
+                path: "/outside/repo/file.ts",
+                operation: "read",
+              },
+            ],
+          };
+        }
+        return {
+          success: false,
+          code: "permission_required",
+          repeat_ask_token: "ask:pi-r2",
+          permissions_continuation: granted,
+          asks: [
+            {
+              kind: "external_directory",
+              grant_id: "outside:r2",
+              path: "/outside/repo",
+              operation: "read",
+            },
+          ],
+        };
+      },
+      false,
+      "aft_search",
+      "pi-r2-sess",
+      (info) => settlePermissionDenial(bridge, "aft_search", {}, info, "pi-r2-sess", extCtx, false),
+    ).catch((e) => e as Error);
+
+    expect(promptRound).toBe(2);
+    expect(seenTokens).toEqual([undefined, "ask:pi-r1"]);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]?.command).toBe("repeat_permission_denied");
+    expect(sent[0]?.payload.ask_token).toBe("ask:pi-r2");
+    expect(sent[0]?.payload.session_id).toBe("pi-r2-sess");
+    expect(err.message).toContain("Pi round-2 denial reminder");
+  });
 });
 
 /**

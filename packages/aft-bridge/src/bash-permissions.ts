@@ -137,21 +137,103 @@ function hostDeniedParts(
   return denied;
 }
 
-/** Hosts provide approval UI; this helper passes approved grants to retries and limits rounds. */
-export async function withBashPermissionLoop(options: {
-  request: (granted: readonly string[]) => Promise<Record<string, unknown>>;
+/**
+ * Whether an error thrown by a host approval prompt represents a plain caller
+ * cancellation rather than a real permission refusal.
+ *
+ * OpenCode 2's `PermissionStepAbort` wraps a host Effect failure when the user
+ * rejects a prompt without feedback — that is a real refusal (and must still be
+ * counted). When the caller's own abort signal interrupts `requestPermission`
+ * instead, `PermissionStepAbort.original` carries an interruption / abort
+ * error (e.g. `AbortError`, `Cause.InterruptedException`, or the abort
+ * signal's reason), which is a plain cancellation and must not be counted.
+ */
+export function isPermissionCancellationError(
+  error: unknown,
+  signals: readonly AbortSignal[] = [],
+): boolean {
+  if (error instanceof Error && error.name === "PermissionStepAbort") {
+    const abortErr = error as { original?: unknown; interrupted?: boolean };
+    if (abortErr.interrupted === true) return true;
+    return isCancellationValue(abortErr.original, signals);
+  }
+  return isCancellationValue(error, signals);
+}
+
+function isCancellationValue(value: unknown, signals: readonly AbortSignal[]): boolean {
+  if (value === undefined || value === null) return false;
+  for (const signal of signals) {
+    if (signal.aborted && signal.reason !== undefined && value === signal.reason) {
+      return true;
+    }
+  }
+  if (value instanceof Error) {
+    if (value.name === "AbortError" || value.name === "InterruptedException") return true;
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (record.name === "AbortError" || record.name === "InterruptedException") return true;
+    if (record._tag === "Interrupt" || record._tag === "InterruptedException") return true;
+  }
+  return false;
+}
+
+/** Protocol field tying a permission retry or terminal denial to its exact ask. */
+export const REPEAT_ASK_TOKEN_FIELD = "repeat_ask_token";
+
+/** Append a repeat-breaker reminder to a host-rendered refusal message. */
+export function appendRepeatReminder(message: string, reminder: unknown): string {
+  if (typeof reminder !== "string" || !reminder.trim()) return message;
+  const trimmed = reminder.trim();
+  if (!message) return trimmed;
+  return `${message}\n\n${trimmed}`;
+}
+
+export interface BashPermissionLoopOptions {
+  request: (granted: readonly string[], askToken?: string) => Promise<Record<string, unknown>>;
   approve: (asks: readonly BashPermissionAsk[]) => Promise<void>;
+  /**
+   * Optional callback invoked when the host stops the permission loop with a
+   * refusal (denied, no UI, or stalled). Returns a repeat-breaker reminder
+   * string when the breaker fires so it can be appended to the final error.
+   */
+  onDenied?: (info: { askToken?: string; message: string }) => Promise<string | undefined>;
+  /**
+   * Optional cancellation signals for the calling tool execution. Used to
+   * distinguish a plain cancellation (interrupted while waiting on a prompt)
+   * from a real permission refusal (which still settles even if the caller's
+   * signal also aborted as the denial arrived).
+   */
+  abortSignals?: readonly (AbortSignal | undefined)[];
   operation?: string;
   platform?: NodeJS.Platform;
-}): Promise<Record<string, unknown>> {
+}
+
+/** Hosts provide approval UI; this helper passes approved grants to retries and limits rounds. */
+export async function withBashPermissionLoop(
+  options: BashPermissionLoopOptions,
+): Promise<Record<string, unknown>> {
   const granted = new Set<string>();
   const alreadyGranted = (ask: BashPermissionAsk) => {
     const grants = bashPermissionRetryGrants(ask);
     return grants.length > 0 && grants.every((grant) => granted.has(grant));
   };
+  let askToken: string | undefined;
+  const settleDenied = async (message: string): Promise<string> => {
+    if (!options.onDenied) return message;
+    try {
+      const reminder = await options.onDenied({ askToken, message });
+      return appendRepeatReminder(message, reminder);
+    } catch {
+      return message;
+    }
+  };
   for (let round = 0; ; round++) {
-    const response = await options.request([...granted]);
+    const response = await options.request([...granted], askToken);
     if (response.success !== false || response.code !== "permission_required") return response;
+    if (typeof response[REPEAT_ASK_TOKEN_FIELD] === "string" && response[REPEAT_ASK_TOKEN_FIELD]) {
+      askToken = response[REPEAT_ASK_TOKEN_FIELD];
+    }
     const asks = Array.isArray(response.asks) ? (response.asks as BashPermissionAsk[]) : [];
     log("bash permission round", {
       round,
@@ -163,8 +245,8 @@ export async function withBashPermissionLoop(options: {
         already_granted: alreadyGranted(ask),
       })),
     });
-    const unsettled = () => {
-      const message = (asks.length ? asks : [{}])
+    const unsettled = async () => {
+      const base = (asks.length ? asks : [{}])
         .map((ask) => {
           return BASH_PERMISSION_NOT_SETTLED.replace("{rounds}", String(round))
             .replace("{kind}", ask.kind ?? "unknown")
@@ -173,13 +255,28 @@ export async function withBashPermissionLoop(options: {
             .replace("{path}", () => permissionAskPath(ask));
         })
         .join("; ");
-      return new BashPermissionLoopError(message);
+      return new BashPermissionLoopError(await settleDenied(base));
     };
-    if (asks.length === 0 || asks.every(alreadyGranted) || round >= 8) throw unsettled();
+    if (asks.length === 0 || asks.every(alreadyGranted) || round >= 8) throw await unsettled();
     const pendingAsks = asks.filter((ask) => !alreadyGranted(ask));
     try {
       await options.approve(pendingAsks);
     } catch (error) {
+      const activeSignals = (options.abortSignals ?? []).filter(
+        (signal): signal is AbortSignal => signal !== undefined,
+      );
+      // A plain cancellation (e.g. user stopped the turn while the prompt was
+      // open) must NOT be counted as a permission refusal.
+      if (isPermissionCancellationError(error, activeSignals)) {
+        throw error;
+      }
+      // Rejecting a prompt without feedback ends the current step; preserve
+      // PermissionStepAbort rather than replacing it with a loop error, while
+      // still recording the refusal with the engine.
+      if (error instanceof Error && error.name === "PermissionStepAbort") {
+        await settleDenied(error.message || "Permission denied.");
+        throw error;
+      }
       const parts = pendingAsks.flatMap(permissionAskParts);
       const denied = hostDeniedParts(error, parts, options.platform ?? process.platform);
       const quotedParts = (parts: readonly string[]) =>
@@ -203,7 +300,7 @@ export async function withBashPermissionLoop(options: {
         /\{parts\}|\{not denied parts\}|\{host reason\}/g,
         (placeholder) => replacements[placeholder] ?? placeholder,
       );
-      throw new BashPermissionLoopError(message, { cause: error });
+      throw new BashPermissionLoopError(await settleDenied(message), { cause: error });
     }
     for (const ask of asks) {
       for (const grant of bashPermissionRetryGrants(ask)) granted.add(grant);

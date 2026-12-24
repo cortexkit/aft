@@ -46,6 +46,7 @@ import {
   coerceOptionalInt,
   optionalInt,
   projectRootFor,
+  settlePermissionDenial,
   type ToolRuntime,
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
@@ -252,10 +253,19 @@ async function withPermissionLoop(
   params: Record<string, unknown> & { command: string },
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
+  workerSession?: boolean,
 ): ReturnType<BridgeCaller> {
   return withBashPermissionLoop({
-    request: (granted) =>
-      bridgeCall(ctx, runtime, "bash", withHostPermissionGrants(params, granted), options),
+    abortSignals: [(runtime as { effectAbort?: AbortSignal }).effectAbort, runtime.abort],
+    request: (granted, askToken) =>
+      bridgeCall(
+        ctx,
+        runtime,
+        "bash",
+        withHostPermissionGrants(params, granted, askToken),
+        options,
+      ),
+    onDenied: (info) => settlePermissionDenial(ctx, runtime, "bash", params, info, workerSession),
     approve: async (asks: readonly BashPermissionAsk[]) => {
       for (const ask of groupBashPermissionAsks(asks)) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
@@ -620,6 +630,7 @@ export function createBashTool(
               void metadata({ output: accumulatedOutput, description });
             },
           },
+          isSubagent,
         );
       } catch (error) {
         // This Location was disposed before dispatch, not disconnected from a

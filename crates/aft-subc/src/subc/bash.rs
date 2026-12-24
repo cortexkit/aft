@@ -101,6 +101,10 @@ impl BashDeferredCompletion {
     pub(super) fn request(&self) -> (RouteChannel, u64) {
         (self.route, self.corr)
     }
+
+    pub(super) fn result_mut(&mut self) -> Option<&mut ToolCallResult> {
+        self.result.as_mut()
+    }
 }
 
 #[cfg(any(test, all(unix, feature = "test-hooks")))]

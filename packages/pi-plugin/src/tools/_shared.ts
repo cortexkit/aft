@@ -13,11 +13,13 @@ import type {
 } from "@cortexkit/aft-bridge";
 import {
   adaptToolError,
+  appendRepeatReminder,
   BASH_HOST_FALLBACK_REFUSAL,
   formatBridgeErrorMessage,
   isBashTransportDeadError,
   prepareCanonicalEditArguments,
   prepareCanonicalPathArguments,
+  REPEAT_ASK_TOKEN_FIELD,
   refuseAftModuleOptionWithoutFallback,
   timeoutForCommand,
   WORKER_SESSION_FIELD,
@@ -314,9 +316,26 @@ function permissionOperation(tool: string, args: Record<string, unknown>): strin
   );
 }
 
-export function withHostPermissionGrants(args: Record<string, unknown>, grants: readonly string[]) {
-  const { permissions_granted: _untrusted, ...clean } = args;
+const hostAskTokens = new WeakMap<object, string>();
+
+function stripUntrustedPermissionFields(args: Record<string, unknown>): Record<string, unknown> {
+  const clean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    const trimmed = key.trim();
+    if (trimmed === "permissions_granted" || trimmed === REPEAT_ASK_TOKEN_FIELD) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+export function withHostPermissionGrants(
+  args: Record<string, unknown>,
+  grants: readonly string[],
+  askToken?: string,
+) {
+  const clean = stripUntrustedPermissionFields(args);
   hostPermissionGrants.set(clean, [...grants]);
+  if (askToken) hostAskTokens.set(clean, askToken);
   return clean;
 }
 
@@ -399,8 +418,9 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
   preview = false,
   operation = "",
   sessionId = "",
+  onDenied?: (info: { askToken?: string; message: string }) => Promise<string | undefined>,
 ): Promise<T> {
-  const { permissions_granted: _untrusted, ...clean } = args;
+  const clean = stripUntrustedPermissionFields(args);
   const inherited = hostPermissionGrants.get(args) ?? [];
   const operationState = permissionOperations.getStore();
   const continuations = operationState?.continuations;
@@ -422,19 +442,33 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
   // A reconnect can replace the route while its prompt is open. Offer one
   // fresh approval, but do not loop through repeated reconnects in one call.
   const replacedRouteReasks = new Set<string>();
+  let askToken: string | undefined = hostAskTokens.get(args);
+  const settleDenied = async (message: string): Promise<string> => {
+    if (!onDenied) return message;
+    try {
+      const reminder = await onDenied({ askToken, message });
+      return appendRepeatReminder(message, reminder);
+    } catch {
+      return message;
+    }
+  };
   for (let round = 0; ; round++) {
     // Before every send, including an approved retry: a call cancelled
     // while it waited for an answer must not run.
     throwIfCancelled(signals);
     if (round >= MAX_OUTSIDE_PERMISSION_ROUNDS)
       throw new BridgeError(
-        `outside-access permission retry stopped after ${MAX_OUTSIDE_PERMISSION_ROUNDS} rounds`,
+        await settleDenied(
+          `outside-access permission retry stopped after ${MAX_OUTSIDE_PERMISSION_ROUNDS} rounds`,
+        ),
         "outside_permission_stalled",
       );
     const approvals = [...inherited, ...granted];
-    const response = await send(
-      approvals.length ? { ...clean, permissions_granted: approvals } : clean,
-    );
+    const requestArgs: Record<string, unknown> = approvals.length
+      ? { ...clean, permissions_granted: approvals }
+      : { ...clean };
+    if (askToken) requestArgs[REPEAT_ASK_TOKEN_FIELD] = askToken;
+    const response = await send(requestArgs);
     granted = Array.isArray(response.permissions_continuation)
       ? response.permissions_continuation.filter(
           (id): id is string => typeof id === "string" && id.startsWith("outside:"),
@@ -444,6 +478,10 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
     if (response.success !== false || response.code !== "permission_required") {
       if (preview && response.success !== false && granted.length) continuations?.set(key, granted);
       return response;
+    }
+    const responseAskToken = response[REPEAT_ASK_TOKEN_FIELD];
+    if (typeof responseAskToken === "string" && responseAskToken) {
+      askToken = responseAskToken;
     }
     const asks = response.asks as
       | Array<{
@@ -480,7 +518,7 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
         (replacedRoute && replacedRouteReasks.has(key))
       )
         throw new BridgeError(
-          `outside access to ${where} was refused again after it was approved`,
+          await settleDenied(`outside access to ${where} was refused again after it was approved`),
           "outside_permission_stalled",
         );
       if (replacedRoute) {
@@ -490,7 +528,7 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
       const reasked = expiredReasks.get(key) ?? 0;
       if (reasked >= MAX_EXPIRED_REASKS_PER_PATH)
         throw new BridgeError(
-          `outside access to ${where} kept expiring before it was approved`,
+          await settleDenied(`outside access to ${where} kept expiring before it was approved`),
           "outside_permission_stalled",
         );
       expiredReasks.set(key, reasked + 1);
@@ -507,7 +545,7 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
         throwIfCancelled(signals);
         if (!approved)
           throw new BridgeError(
-            "Permission denied: outside access was denied.",
+            await settleDenied("Permission denied: outside access was denied."),
             "permission_denied",
           );
       }
@@ -515,6 +553,56 @@ export async function withOutsidePermissions<T extends Record<string, unknown>>(
       const id = ask.grant_id;
       if (id && !granted.includes(id)) granted.push(id);
     }
+  }
+}
+
+const SETTLE_PERMISSION_DENIAL_TIMEOUT_MS = 1_500;
+
+/**
+ * Settle a terminal permission refusal with the engine so the repeat breaker
+ * observes the refusal once and returns any steering reminder to append to the
+ * final error shown to the model. Best-effort and bounded to a short budget so
+ * a slow or wedged daemon never stalls returning the refusal.
+ */
+export async function settlePermissionDenial(
+  bridge: AftProjectTransport,
+  _tool: string,
+  _args: Record<string, unknown>,
+  info: { askToken?: string; message: string },
+  sessionId?: string,
+  extCtx?: ExtensionContext,
+  workerSession?: boolean,
+): Promise<string | undefined> {
+  if (!info.askToken) return undefined;
+  try {
+    if (typeof bridge?.send !== "function") return undefined;
+    const isWorker = workerSession ?? isPiWorkerSession(extCtx);
+    const payload: Record<string, unknown> = {
+      ask_token: info.askToken,
+      message: info.message,
+      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(isWorker ? { [WORKER_SESSION_FIELD]: true } : {}),
+    };
+    // Do NOT gate or cancel settlement on the caller's abort signal: by the
+    // time `settlePermissionDenial` runs, the caller already distinguished a
+    // real refusal from plain cancellation, and an already-aborted caller
+    // signal must still let the refusal record land within the bounded budget.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SETTLE_PERMISSION_DENIAL_TIMEOUT_MS);
+    try {
+      const response = await bridge.send("repeat_permission_denied", payload, {
+        transportTimeoutMs: SETTLE_PERMISSION_DENIAL_TIMEOUT_MS,
+        keepBridgeOnTimeout: true,
+        abortSignal: controller.signal,
+      });
+      return typeof response?.reminder === "string" && response.reminder.length > 0
+        ? response.reminder
+        : undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    return undefined;
   }
 }
 
@@ -533,17 +621,38 @@ export async function callBridge(
   extCtx?: ExtensionContext,
   options?: BridgeRequestOptions,
 ): Promise<Record<string, unknown>> {
+  const sessionId = extCtx ? resolveSessionId(extCtx) : undefined;
+  return callBridgeForSession(bridge, command, params, sessionId, extCtx, options);
+}
+
+/**
+ * Same as `callBridge` but pinned to a session ID captured at the start of a
+ * multi-round logical operation (e.g. bash permission retries + denial
+ * settlement) so session switches across `await` boundaries cannot split
+ * retries and denial settlement across different sessions.
+ */
+export async function callBridgeForSession(
+  bridge: AftProjectTransport,
+  command: string,
+  params: Record<string, unknown> = {},
+  sessionId?: string,
+  extCtx?: ExtensionContext,
+  options?: BridgeRequestOptions,
+): Promise<Record<string, unknown>> {
   const timeoutMs = timeoutForCommand(command);
   const merged: Record<string, unknown> = { ...params };
   const trustedGrants = hostPermissionGrants.get(params);
   if (trustedGrants) hostPermissionGrants.set(merged, trustedGrants);
-  const sessionId = extCtx ? resolveSessionId(extCtx) : undefined;
-  if (sessionId) {
-    merged.session_id = sessionId;
+  const trustedAskToken = hostAskTokens.get(params);
+  if (trustedAskToken) hostAskTokens.set(merged, trustedAskToken);
+  const resolvedSessionId = sessionId ?? (extCtx ? resolveSessionId(extCtx) : undefined);
+  if (resolvedSessionId) {
+    merged.session_id = resolvedSessionId;
   }
+  const workerSession = isPiWorkerSession(extCtx);
   // The caller's role travels with every request, beside the session; AFT
   // words its replies by it (see WORKER_SESSION_FIELD).
-  if (isPiWorkerSession(extCtx)) {
+  if (workerSession) {
     merged[WORKER_SESSION_FIELD] = true;
   }
   const sendOptions = {
@@ -554,7 +663,9 @@ export async function callBridge(
   let response: Record<string, unknown>;
   try {
     const pool = bridgePools.get(bridge);
-    if (pool) await forwardPendingBashWaitDetach(pool, bridge, sessionId, command === "bash");
+    if (pool)
+      await forwardPendingBashWaitDetach(pool, bridge, resolvedSessionId, command === "bash");
+    const isPreview = ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(command);
     response = await withOutsidePermissions(
       merged,
       extCtx,
@@ -564,9 +675,21 @@ export async function callBridge(
           approved,
           Object.keys(sendOptions).length > 0 ? sendOptions : undefined,
         ),
-      ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(command),
+      isPreview,
       command,
-      sessionId,
+      resolvedSessionId,
+      isPreview
+        ? undefined
+        : (info) =>
+            settlePermissionDenial(
+              bridge,
+              command,
+              merged,
+              info,
+              resolvedSessionId,
+              extCtx,
+              workerSession,
+            ),
     );
   } catch (error) {
     // Host fallback and gate-off propagation both require the untouched bridge
@@ -588,7 +711,7 @@ export async function callBridge(
       response,
     );
   }
-  ingestBgCompletions(sessionId, response.bg_completions);
+  ingestBgCompletions(resolvedSessionId, response.bg_completions);
   return response;
 }
 
@@ -629,17 +752,21 @@ export async function callToolCallForSession(
   options?: ToolCallOptions,
 ): Promise<ToolCallResult> {
   const timeoutMs = timeoutForCommand(name);
+  const workerSession = isPiWorkerSession(extCtx);
   const sendOptions = {
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     configureWarningClient: extCtx,
     // The caller's role travels in the tool_call envelope, beside the session.
-    ...(isPiWorkerSession(extCtx) ? { workerSession: true } : {}),
+    ...(workerSession ? { workerSession: true } : {}),
     ...options,
   };
   let response: ToolCallResult;
   try {
     const pool = bridgePools.get(bridge);
     if (pool) await forwardPendingBashWaitDetach(pool, bridge, sessionId, name === "bash");
+    const isPreview =
+      options?.preview === true ||
+      ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(name);
     response = await withOutsidePermissions(
       rawArgs,
       extCtx,
@@ -650,10 +777,13 @@ export async function callToolCallForSession(
           approved,
           Object.keys(sendOptions).length > 0 ? sendOptions : undefined,
         ),
-      options?.preview === true ||
-        ["undo_preview", "checkpoint_paths", "hashline_preflight"].includes(name),
+      isPreview,
       name,
       sessionId,
+      isPreview
+        ? undefined
+        : (info) =>
+            settlePermissionDenial(bridge, name, rawArgs, info, sessionId, extCtx, workerSession),
     );
   } catch (error) {
     const noFallbackOption =
