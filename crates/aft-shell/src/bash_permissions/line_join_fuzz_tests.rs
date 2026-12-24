@@ -324,12 +324,17 @@ fn commands(line: &str) -> Option<Vec<String>> {
 }
 
 /// `line` with `;` in place of the newlines at `ends`, except where a comment
-/// would swallow it.
+/// would swallow it and after a word that opens a block, where bash refuses it.
 fn separated(line: &str, ends: &[usize]) -> String {
     let mut text = line.as_bytes().to_vec();
     for &end in ends {
         let start = line[..end].rfind('\n').map_or(0, |at| at + 1);
-        if !line[start..end].contains('#') {
+        let before = &line[start..end];
+        let opens = before == "a)"
+            || ["{", "(", "; do", "; then"]
+                .iter()
+                .any(|opener| before.ends_with(opener));
+        if !before.contains('#') && !opens {
             text[end] = b';';
         }
     }
