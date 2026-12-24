@@ -1111,6 +1111,10 @@ impl Program {
     /// Whether the names of the word at `index` may come in any order.
     fn takes_any_order(&self, words: &[Option<Found>], index: usize) -> bool {
         let known = |index: usize| words[index].as_ref();
+        // An option among the names may take the name after it as its value.
+        if known(index).is_none_or(|word| word.words.iter().any(|name| name.starts_with('-'))) {
+            return false;
+        }
         let (values, first) = match self {
             Self::Alike { values } | Self::Last { values } => (*values, 0),
             Self::First { values } => (*values, 1),

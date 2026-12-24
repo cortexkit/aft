@@ -275,3 +275,12 @@ fn time_may_change_the_folder() {
     let project = Project::new(&["a", "sub/a"]);
     project.stay(&["time cd sub; cat \"$PWD\"/a", "time cd sub; cat a*"]);
 }
+
+/// In `a -t z` the shell writes to `z`, in `-t a z` to `a`. The language
+/// settings decide which of them it makes of `*`.
+#[test]
+fn an_option_among_the_names_of_a_wildcard_keeps_the_word() {
+    let project = Project::new(&["a", "-t", "z/"]);
+    project.stay(&["cp * out", "head *"]);
+    project.gives(&[("cp ./* out", "cp ./-t ./a ./z out")]);
+}
