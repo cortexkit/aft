@@ -253,6 +253,7 @@ fn dispatch(
         .map_err(|_| ProxyRefusal::new(Reason::InvalidRequest))?;
     value.set_sensitive(true);
     super::request_headers::drop_parts(request.headers_mut());
+    super::request_headers::drop_other_paths(request.headers_mut());
     request.headers_mut().insert("authorization", value);
     Ok(upstream.send(request))
 }

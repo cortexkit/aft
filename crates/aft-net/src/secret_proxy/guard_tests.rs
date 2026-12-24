@@ -1,7 +1,7 @@
 //! What a command must not get out of the proxy: a key in a form that isn't
 //! masked, a path or a service that nobody allowed, or a stalled connection.
 
-use super::ports_tests::{bearer, open, rule, start, start_with, vault_with, NAS};
+use super::ports_tests::{bearer, open, rule, send, start, start_with, vault_with, NAS};
 use super::*;
 use crate::secret::{PortTargets, VaultFault};
 
@@ -120,6 +120,34 @@ async fn a_command_with_a_key_gets_only_whole_pages_in_a_form_that_is_masked() {
         body,
         format!("AFT's secret proxy refused the request: test ({NAS}). The host's reply could not be checked for the secret.")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_a_key_names_only_the_path_that_was_allowed() {
+    let server = Server::new("echo-request").await;
+    let (authority, _proxy, mut client) = start_nas(&server);
+    let others = ["x-original-url", "x-rewrite-url", "x_original_url"];
+    for h2 in [false, true] {
+        open(&mut client, &authority, h2, false);
+        for with_key in [true, false] {
+            let mut headers = json!({"x-http-method-override":"DELETE"});
+            if with_key {
+                headers["authorization"] = bearer()["authorization"].clone();
+            }
+            for name in others {
+                headers[name] = json!("/admin/users");
+            }
+            let reply = send(&mut client, &authority, headers);
+            assert_eq!(reply["status"], 200, "{reply}");
+            let seen = server.seen.lock().pop().unwrap();
+            for name in others {
+                let arrived = seen["headers"].get(name).is_some();
+                assert_eq!(arrived, !with_key, "h2={h2} {name}: {seen}");
+            }
+            // A rule names no method, so this header may stay.
+            assert_eq!(seen["headers"]["x-http-method-override"], "DELETE");
+        }
+    }
 }
 
 /// Ask for a tunnel, then send a few bytes through it. The reply ends when the

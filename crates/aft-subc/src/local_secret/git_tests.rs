@@ -318,10 +318,11 @@ async fn git_challenge_once_spans_retries_posts_connections_but_not_another_proc
 
 /// Git sends such headers for `http.extraHeader`, which the command can set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn git_requests_with_a_credential_ask_for_no_part_and_no_other_character_set() {
+async fn git_requests_with_a_credential_ask_for_no_part_other_character_set_or_other_path() {
     let mut f = Fixture::new("git", true, false, true, 1, "once").await;
     f.client.connect(true);
-    let headers = json!({"range":"bytes=0-9","if-range":"v1","accept-charset":"utf-16"});
+    let headers = json!({"range":"bytes=0-9","if-range":"v1","accept-charset":"utf-16",
+        "x-original-url":"/org/other.git"});
     for path in [PUSH, "/org/repo"] {
         f.client
             .command(json!({"op":"request","method":"GET","path":path,"headers":headers}));
@@ -337,6 +338,7 @@ async fn git_requests_with_a_credential_ask_for_no_part_and_no_other_character_s
     assert_eq!(sent("range"), [true, false, false]);
     assert_eq!(sent("if-range"), [true, false, false]);
     assert_eq!(sent("accept-charset"), [false; 3]);
+    assert_eq!(sent("x-original-url"), [true, false, true]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

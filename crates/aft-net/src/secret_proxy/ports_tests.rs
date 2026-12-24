@@ -62,7 +62,7 @@ pub(super) fn open(client: &mut Client, authority: &str, h2: bool, unread: bool)
     assert_eq!(reply["ok"], true, "{authority}: {reply}");
 }
 
-fn send(client: &mut Client, authority: &str, headers: Value) -> Value {
+pub(super) fn send(client: &mut Client, authority: &str, headers: Value) -> Value {
     client
         .command(json!({"op":"request","authority":authority,"path":"/approved","headers":headers}))
 }

@@ -570,6 +570,13 @@ async fn prepare_and_send(
         if state.holds_a_key() {
             super::request_headers::drop_parts(&mut parts.headers);
         }
+        if plan
+            .labels
+            .iter()
+            .any(|outcome| matches!(outcome, LabelOutcome::Substituted { .. }))
+        {
+            super::request_headers::drop_other_paths(&mut parts.headers);
+        }
         for (name, bytes) in header_edits {
             let name =
                 hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| fail())?;
