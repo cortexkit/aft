@@ -1389,6 +1389,64 @@ fn edit_tool_batches_and_line_ranges_on_existing_bracketed_path() {
     assert!(aft.shutdown().success());
 }
 
+// The same edits on a bracketed file outside the project ask for the folder, as
+// for any other file there. Without the approval, the existence of the file is
+// not known, so the target must not be refused as a glob.
+#[test]
+fn edit_tool_asks_for_a_bracketed_path_outside_the_project() {
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let route = outside.path().join("app/[id]");
+    fs::create_dir_all(&route).unwrap();
+    let page = route.join("page.tsx");
+    let original = "const first = 1;\nconst second = 2;\n";
+    fs::write(&page, original).unwrap();
+
+    let mut aft = AftProcess::spawn();
+    let configured = aft.configure(project.path());
+    assert_eq!(configured["success"], true, "{configured:?}");
+
+    let mut arguments = serde_json::json!({
+        "path": page,
+        "edits": [
+            { "oldString": "first = 1", "newString": "first = 10" },
+            { "oldString": "second = 2", "newString": "second = 20" },
+        ],
+    });
+    let ask = edit_tool_call(&mut aft, "outside-ask", arguments.clone());
+    assert_eq!(ask["code"], "permission_required", "{ask:?}");
+    assert_eq!(fs::read_to_string(&page).unwrap(), original);
+
+    arguments["permissions_granted"] = ask["asks"]
+        .as_array()
+        .expect("asks")
+        .iter()
+        .map(|ask| ask["grant_id"].clone())
+        .collect();
+    let edited = edit_tool_call(&mut aft, "outside-approved", arguments);
+    assert_eq!(edited["success"], true, "{edited:?}");
+    assert_eq!(
+        fs::read_to_string(&page).unwrap(),
+        "const first = 10;\nconst second = 20;\n"
+    );
+
+    // A spelling that is almost never a file name does not ask first.
+    let glob = edit_tool_call(
+        &mut aft,
+        "outside-glob",
+        serde_json::json!({
+            "path": route.join("*.tsx"),
+            "edits": [
+                { "oldString": "first", "newString": "a" },
+                { "oldString": "second", "newString": "b" },
+            ],
+        }),
+    );
+    assert_eq!(glob["code"], "invalid_request", "{glob:?}");
+
+    assert!(aft.shutdown().success());
+}
+
 // The other side of the #486 fix above: when nothing exists at the literal
 // bracketed path, the spelling is a glob and keeps today's behaviour. A single
 // find/replace edits every match; batches and line ranges are refused before
