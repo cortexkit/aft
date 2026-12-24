@@ -43,6 +43,46 @@ mod tests {
     }
 
     #[cfg(unix)]
+    const PIN_TASK_CHILD: &str = "AFT_TEST_PIN_TASK_CHILD";
+
+    /// PINNED is process-global; exercise the normal task-launch path without
+    /// changing executable discovery for other tests in this process.
+    #[cfg(unix)]
+    fn run_pin_task_child(program: &Path) {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(program);
+        child.args([
+            "--exact",
+            "pinned_executable::tests::pinned_executable_unsandboxed_background_shim_outlives_daemon_pin",
+            "--nocapture",
+        ]);
+        for key in [
+            "HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "AFT_STORAGE_DIR",
+        ] {
+            let directory = fixture.path().join(key);
+            std::fs::create_dir(&directory).unwrap();
+            child.env(key, directory);
+        }
+        let output = child.env(PIN_TASK_CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    /// The same launches, from a daemon whose program lies in an app folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pinned_executable_app_background_shim_outlives_daemon_pin() {
+        use aft_base::pinned_executable::app_fixture::{build_app_fixture, APP_FIXTURE_PROGRAM};
+        let deploy = tempfile::tempdir().unwrap();
+        let app = build_app_fixture(&std::env::current_exe().unwrap(), deploy.path(), "1");
+        run_pin_task_child(&app.join(APP_FIXTURE_PROGRAM));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn pinned_executable_unsandboxed_background_shim_outlives_daemon_pin() {
         use crate::bash_background::{
@@ -55,30 +95,8 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
 
-        const CHILD: &str = "AFT_TEST_PIN_TASK_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            // PINNED is process-global; exercise the normal task-launch path without
-            // changing executable discovery for other tests in this process.
-            let fixture = tempfile::tempdir().unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args([
-                "--exact",
-                "pinned_executable::tests::pinned_executable_unsandboxed_background_shim_outlives_daemon_pin",
-                "--nocapture",
-            ]);
-            for key in [
-                "HOME",
-                "XDG_DATA_HOME",
-                "XDG_CACHE_HOME",
-                "XDG_CONFIG_HOME",
-                "AFT_STORAGE_DIR",
-            ] {
-                let directory = fixture.path().join(key);
-                std::fs::create_dir(&directory).unwrap();
-                child.env(key, directory);
-            }
-            let output = child.env(CHILD, "1").output().unwrap();
-            assert!(output.status.success(), "{output:?}");
+        if std::env::var_os(PIN_TASK_CHILD).is_none() {
+            run_pin_task_child(&std::env::current_exe().unwrap());
             return;
         }
 
@@ -260,7 +278,9 @@ mod tests {
             assert!(task_io.join(TASK_IMAGE_DIR).is_dir(), "{mode}");
         }
         pin.cleanup_at_exit();
-        assert!(!pin.directory.exists());
+        // The tasks use a pinned app where it is, so it stays as long as they do.
+        let pinned_app = app_folder(&std::env::current_exe().unwrap()).is_some();
+        assert_eq!(pin.directory.exists(), pinned_app);
         std::fs::write(storage.join("release"), b"go").unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -316,5 +336,7 @@ mod tests {
             assert!(!image.exists(), "{mode} retained its startup image");
             assert!(task_io.is_dir(), "{mode} lost its task output directory");
         }
+        pin.cleanup_at_exit();
+        assert!(!pin.directory.exists());
     }
 }

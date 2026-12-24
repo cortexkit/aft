@@ -65,7 +65,7 @@ fn standard_home_write_denies(home: &Path) -> impl Iterator<Item = PathBuf> + '_
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn deny_macos_strict_writes(
+pub(super) fn finish_macos_strict(
     profile: &mut SandboxProfile,
     home: &Path,
     configured_read_denies: Vec<PathBuf>,
@@ -74,6 +74,12 @@ pub(super) fn deny_macos_strict_writes(
     profile
         .write_deny
         .extend(HOME_SESSION_STARTUP_CONTROLS.map(|path| home.join(path)));
+    // The `gh` of a task is a link to this daemon's copy of its own program.
+    // A copied app folder lies in the private storage, which the shell can't
+    // read otherwise. A copy without an app folder lies in the task's folder.
+    let program = crate::pinned_executable::path().ok();
+    let app = program.and_then(|path| crate::pinned_executable::app_folder(&path));
+    profile.data_policy.read_allow.extend(app);
 }
 
 #[cfg(target_os = "linux")]
@@ -289,8 +295,15 @@ pub(super) fn build_relaxed_profile(
         if profile_candidate_exists(&binary) {
             stores.read_allow.push(binary.clone());
         }
+        // macOS checks a program in an app folder against the folder's other files.
+        if let Some(app) = crate::pinned_executable::app_folder(&binary) {
+            stores.read_allow.push(app.clone());
+            write_deny.push(app);
+        }
         write_deny.push(binary);
     }
+    #[cfg(target_os = "macos")]
+    write_deny.extend(crate::pinned_executable::launch_folders());
     #[cfg(target_os = "linux")]
     if let Some(pin) = crate::pinned_executable::linux_task_pin().map_err(|e| e.to_string())? {
         // The inner launcher and the task's shim use this exact image. The

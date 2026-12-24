@@ -738,6 +738,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             aft::logging::init();
         }
         aft::effective_path::log_startup_probe_result();
+        aft::pinned_executable::log_startup_notes();
     }
     startup_phase("logging_done");
 

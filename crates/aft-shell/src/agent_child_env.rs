@@ -898,8 +898,14 @@ pub(crate) fn managed_sandbox_paths(
         paths.push(managed_git_hooks_dir(storage_root));
     }
     if use_shim || config.git.co_author == "auto" {
-        paths.push(shim_binary(config)?);
+        let binary = shim_binary(config)?;
+        // macOS checks a program in an app folder against the folder's other
+        // files, so they need the same protection as the program.
+        paths.extend(crate::pinned_executable::app_folder(&binary));
+        paths.push(binary);
     }
+    #[cfg(target_os = "macos")]
+    paths.extend(crate::pinned_executable::launch_folders());
     Ok(paths)
 }
 
