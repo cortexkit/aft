@@ -24,7 +24,8 @@ pub(crate) trait ApprovalClock: Send + Sync {
 }
 }
 /// How long a wait looks for the target again before it gives up. It stays
-/// below the pause in asking after which the vault would end an open card.
+/// below the 30 seconds without an ask after which the vault has the person's
+/// answer reported to the chat, although this command still waits for it.
 const RECONNECT_LIMIT: Duration = Duration::from_secs(15);
 
 /// Which connection to the target the next ask needs.

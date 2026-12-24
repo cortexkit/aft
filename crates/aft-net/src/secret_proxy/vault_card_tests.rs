@@ -157,6 +157,31 @@ async fn stopping_the_command_ends_a_wait_for_the_vaults_card() {
     assert!(wait.server.seen.lock().is_empty());
 }
 
+/// The person's yes belongs to the chat and the key, not to one command. AFT
+/// has no call that ends the vault's card, so the card outlives the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_after_the_command_stopped_counts_for_the_chats_next_command() {
+    let mut wait = waiting(false).await;
+    wait.proxy.stop();
+    let asked = wait.daemon.state.lock().unwrap().calls;
+    wait.daemon.state.lock().unwrap().allow_filed("test");
+
+    let mut cfg = live_config(&wait.daemon, wait.server.address.port(), Clock::new());
+    cfg.authorization_scope = wait.proxy.state.config.authorization_scope.clone();
+    let proxy = SecretProxy::start_with_tls(cfg, wait.server.client_tls.clone()).unwrap();
+    let mut client = Client::spawn(&proxy, &wait.server);
+    proxy.arm_command(client.process.id()).unwrap();
+    client.connect(false);
+    let reply = client.request("/approved", ports_tests::bearer(), "");
+    assert_eq!(reply["status"], 200, "{reply}");
+    assert_eq!(wait.server.seen.lock().len(), 1);
+    assert_eq!(
+        wait.daemon.state.lock().unwrap().calls,
+        asked + 1,
+        "the next command gets the key without a new wait"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_log_says_why_the_vault_released_nothing() {
     const PRIVATE: &str = "sk-Private-Text";
