@@ -336,8 +336,7 @@ impl BgTaskRegistry {
                     metadata.notify_on_completion = true;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
                     let _ = self.persist_task(&paths, &metadata);
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
+                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }

@@ -616,14 +616,7 @@ impl BgTaskRegistry {
                     metadata.notify_on_completion = true;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
                     let _ = self.persist_task(&paths, &metadata);
-                    let _ = self.insert_rehydrated_task_with_root(
-                        metadata.clone(),
-                        paths.clone(),
-                        true,
-                        canonical_project_root,
-                    );
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
+                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }
@@ -1231,14 +1224,7 @@ impl BgTaskRegistry {
                     metadata.pgid = spawned_pgid;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
                     let _ = self.persist_task(&paths, &metadata);
-                    let _ = self.insert_rehydrated_task_with_root(
-                        metadata.clone(),
-                        paths.clone(),
-                        true,
-                        canonical_project_root,
-                    );
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
+                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }
@@ -1480,9 +1466,13 @@ impl BgTaskRegistry {
         let _ = self.persist_task(paths, metadata);
         crate::gh_shim_ticket::revoke_task(&metadata.task_id);
         if super::super::spawn_receipt_committed() {
-            let _ = self.insert_rehydrated_task(metadata.clone(), paths.clone(), true);
-            self.record_live_delivery_session(&metadata.session_id);
-            self.enqueue_completion_if_needed(metadata, Some(paths), true);
+            let root = canonicalized_path(
+                metadata
+                    .project_root
+                    .as_deref()
+                    .unwrap_or(&metadata.workdir),
+            );
+            self.register_failed_local_launch(metadata, paths, root);
         } else {
             let _ = delete_task_bundle(paths);
         }

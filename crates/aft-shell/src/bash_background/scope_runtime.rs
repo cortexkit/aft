@@ -356,14 +356,7 @@ impl BgTaskRegistry {
     ) {
         metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.into()));
         let _ = self.persist_task(paths, metadata);
-        let _ = self.insert_rehydrated_task_with_root(
-            metadata.clone(),
-            paths.clone(),
-            true,
-            canonical_project_root,
-        );
-        self.record_live_delivery_session(&metadata.session_id);
-        self.enqueue_completion_if_needed(metadata, Some(paths), true);
+        self.register_failed_local_launch(metadata, paths, canonical_project_root);
     }
 
     #[cfg(target_os = "linux")]

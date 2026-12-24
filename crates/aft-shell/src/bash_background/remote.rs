@@ -2371,6 +2371,9 @@ impl BgTaskRegistry {
             false,
             crate::bash_changed_files::current(),
             canonical_project_root,
+            launch
+                .explicit_runon
+                .then_some(super::launch_reply::LaunchKind::ExplicitRunon),
         )?;
         let task = self.task(&task_id).unwrap();
         *task
