@@ -292,7 +292,7 @@ fn a_full_report_says_so() {
         reasons(&report)
     );
     let endless = world.report(&format!("rm /{}", "a/".repeat(30_000)));
-    assert_eq!(reasons(&endless), [Reason::TooComplex]);
+    assert_eq!(reasons(&endless), [Reason::Limit]);
     let kept: usize = report.commands.iter().map(String::len).sum();
     assert!(kept <= super::MAX_TEXT);
 }

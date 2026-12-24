@@ -518,6 +518,10 @@ fn token_boundaries_join_a_word_the_grammar_cuts_in_two() {
         format!(r"cat x > out '{folder}/aft-fixture-ke'\y"),
         format!(r"'ca'\t {folder}/aft-fixture-key"),
     ] {
+        // Only single quotes keep the backslashes of a Windows folder.
+        if cfg!(windows) && !line.contains(&format!("'{folder}")) {
+            continue;
+        }
         let (_, targets) = super::scan::capture_escape_argument_targets(|| {
             super::scan::scan_with_project_root(&line, &project, &project)
         });

@@ -295,9 +295,10 @@ pub(super) fn note(reason: Reason, text: Option<&str>) {
 }
 
 /// Pass on `parsed`, and note that the scanner doesn't read the line when it
-/// is `None`.
+/// is `None`. A scan that its limit stopped says nothing about the line's
+/// syntax, and [`limit_reached`] names that reason.
 pub(super) fn parsed<T>(parsed: Option<T>) -> Option<T> {
-    if parsed.is_none() {
+    if parsed.is_none() && !super::scan_limit::expired() {
         with(|report| {
             let too_deep = report
                 .unreadable
