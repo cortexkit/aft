@@ -197,12 +197,26 @@ fn a_repeated_request_leaves_out_a_file_denied_since_the_first_try() {
     f.gate.open();
     let ctx = Arc::clone(&f.ctx);
     let path = f.root.join(DENIED);
-    f.gate.fail_next(move || deny(&ctx, path));
+    // The first try is sent while the file is still allowed.
+    let (counted, first_try) = std::sync::mpsc::channel();
+    let gate = Arc::clone(&f.gate);
+    f.gate.fail_next(move || {
+        deny(&ctx, path);
+        counted.send(gate.texts_sent()).unwrap();
+    });
     f.filled();
-    assert_eq!(f.times_sent(SECRET), 1, "only the first try, still allowed");
+    let first_try = first_try.recv().unwrap();
+    let in_first = |needle: &str| {
+        first_try
+            .iter()
+            .filter(|text| text.contains(needle))
+            .count()
+    };
+    assert!(in_first(SECRET) > 0 && in_first("widget_count_0") > 0);
+    assert_eq!(f.times_sent(SECRET), in_first(SECRET), "sent again");
     assert!(
-        f.times_sent("widget_count_0") >= 2,
-        "the others are sent again"
+        f.times_sent("widget_count_0") > in_first("widget_count_0"),
+        "the other files are sent again"
     );
 }
 
