@@ -72,7 +72,38 @@ pub(super) mod opener;
 /// no syntax errors, the checked token boundaries match the shell's, and
 /// every byte outside a token is a blank or a safe line continuation.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
+    let mut copy = command.to_owned();
+    loop {
+        let tree = parse_uncut(command, &copy)?;
+        let cuts: Vec<_> = preorder(tree.root_node())
+            .into_iter()
+            .filter(|node| cuts_word(*node))
+            .map(|node| node.start_byte())
+            .collect();
+        if cuts.is_empty() {
+            return Some(tree);
+        }
+        for at in cuts {
+            // Each repair takes a `\` out of the copy, so the loop ends.
+            let escaped = copy[at..].strip_prefix('\\')?.chars().next()?;
+            let length = 1 + escaped.len_utf8();
+            if escaped == '\n' {
+                return None;
+            }
+            copy.replace_range(at..at + length, &"_".repeat(length));
+        }
+    }
+}
+
+/// [`parse_checked`] for a `copy` of `command` with some bytes replaced, which
+/// may still have words cut in two.
+fn parse_uncut(command: &str, copy: &str) -> Option<Tree> {
     use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
+    if copy != command {
+        let tree = parse_heredocs_checked(copy, &[])?;
+        return (every_byte_parsed(copy, &tree) && token_boundaries_match(copy, &tree))
+            .then_some(tree);
+    }
     let mut tree = parse_heredocs_checked(command, &[])?;
     if !every_byte_parsed(command, &tree) {
         // A lone `-` argument before a redirect is the one dropped word the
@@ -271,6 +302,49 @@ fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
             _ => true,
         }
     })
+}
+
+/// Whether `node` is the rest of a word that the grammar already ended. It
+/// reads `'a.m'\d` as the two words `'a.m'` and `\d`, where the shell
+/// passes the one word `a.md`. With two plain letters in place of the `\d`
+/// it reads one word too.
+fn cuts_word(node: Node<'_>) -> bool {
+    let word = |node: Node<'_>| {
+        matches!(
+            node.kind(),
+            "ansi_c_string"
+                | "brace_expression"
+                | "command_name"
+                | "command_substitution"
+                | "concatenation"
+                | "expansion"
+                | "number"
+                | "process_substitution"
+                | "raw_string"
+                | "simple_expansion"
+                | "string"
+                | "translated_string"
+                | "variable_assignment"
+                | "word"
+        )
+    };
+    word(node)
+        && node.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "array"
+                    | "command"
+                    | "declaration_command"
+                    | "file_redirect"
+                    | "for_statement"
+                    | "redirected_statement"
+                    | "unset_command"
+                    | "variable_assignments"
+            )
+        })
+        && node
+            .prev_sibling()
+            .is_some_and(|before| word(before) && before.end_byte() == node.start_byte())
 }
 
 /// Whether a node inside a `$(…)`, `<(…)` or `>(…)` leaves the end of that
