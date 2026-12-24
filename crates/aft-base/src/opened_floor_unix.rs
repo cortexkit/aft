@@ -497,12 +497,17 @@ impl Walk {
     }
 
     fn tree(&mut self, root: &Path, protected_root: &Path) {
-        if !self.admit() {
+        if !self.time_remaining() {
             return;
         }
         let Some((root, metadata)) = self.resolve_root(root) else {
             return;
         };
+        // Most listed login files don't exist, so a missing root doesn't use
+        // up the entry limit.
+        if !self.admit() {
+            return;
+        }
         if !metadata.is_dir() {
             self.note(&root, &metadata, &root, protected_root);
             return;

@@ -454,7 +454,7 @@ Omit an optional setting instead of using `null`.
   // Choose whether AFT allows access outside the project ("allow"), asks you
   // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
   // An existing grant can still permit access, and other safety checks still
-  // apply. Default: "ask". Set this in user config only.
+  // apply: file tools never open your login files. Default: "ask". Set this in user config only.
   "file_access": { "outside_project": "ask" },
 
   "pi": {
@@ -959,6 +959,8 @@ On Linux, `standard` with bubblewrap uses a per-user anchor under `/tmp` instead
 The canary governs dispatch through the shim only. Running the upstream `gh` binary directly bypasses the shim. Credential files, environment tokens, keychain services, and requests to launch commands through host services (for example, launchd or systemd) require independent sandbox policies.
 
 On macOS, `credentials`, `standard` and `strict` protect the credential files listed below and `sandbox.read_deny` paths from reads, writes and enclosing-directory renames. On Linux, enforcement depends on the backend, as described below. The credential floor covers both the daemon's `HOME` and the password-database account home. GitHub config denies cover each home's `.config/gh` and configured `GH_CONFIG_DIR` and `XDG_CONFIG_HOME/gh` paths; defaults remain protected when overrides are set. SSH, cloud CLI, GnuPG, netrc, Git credential-store, Docker, npm, PyPI, Kubernetes and Cargo credential paths follow the same home handling. Relative overrides resolve from the checkout, and both symlink aliases and targets are protected. Failure to resolve the password-database home or a credential path, or to inspect an existing Cargo credential directory, refuses the launch rather than silently dropping part of the floor.
+
+**File tools and the same logins:** AFT's file tools refuse every login file and folder in the list below, for reading and for writing, and search tools leave them out. This also counts at the level `off`, with `file_access.outside_project: allow`, with a saved permission, and through links and hard links. File tools follow the same settings as the sandbox: `GNUPGHOME`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `DOCKER_CONFIG`, `KUBECONFIG`, `CARGO_HOME` and `XDG_CONFIG_HOME`. On macOS and Linux, they also refuse the socket in `SSH_AUTH_SOCK`. Only your own files count: a project's own `.npmrc`, `.netrc` or `.docker` folder stays open. So do the other files in `~/.docker`, `~/.kube` and `~/.cargo`, but file tools don't delete or move a folder that is the place of a login. Edit such a file yourself. A command that you approve to run outside the sandbox can still open the ones that it could before.
 
 **macOS keychain and SSH agent:** `credentials`, `standard` and `strict` deny Mach lookups to `com.apple.SecurityServer` (file-based keychains), `com.apple.securityd.xpc` (data-protection keychain), and `com.apple.securityd.systemkeychain` (system keychain in recovery). Certificate trust (`trustd`) remains available for HTTPS. These profiles also deny connections to the operator's `SSH_AUTH_SOCK` pathname and its resolved target. They do not block other sockets in that directory or a separate per-call agent socket.
 

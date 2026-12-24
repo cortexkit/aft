@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::access_policy::{AccessOperation, GrantKind};
+use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
 use crate::edit::{self, check_edited_file_syntax};
@@ -981,9 +981,8 @@ fn handle_glob_edit_match_inner(
         // Floors protect content reads too. Root and write authorization belong
         // after matching, so unrelated glob candidates do not require permission.
         if policy
-            .capability_floor(
+            .file_floor(
                 AccessOperation::Write,
-                GrantKind::File,
                 &crate::policy_path::policy_path(path),
             )
             .is_some()
