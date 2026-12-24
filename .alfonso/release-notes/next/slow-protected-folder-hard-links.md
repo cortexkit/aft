@@ -1,0 +1,1 @@
+- Linux and macOS: ordinary files with several hard links, such as dependencies that pnpm links into `node_modules`, no longer stay unreadable when a protected folder is slow to scan (for example a Windows disk under WSL2 or a network folder). AFT now gives the background scan more time after each one that was cut short, up to a minute (#2310).
