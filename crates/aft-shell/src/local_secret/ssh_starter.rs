@@ -7,15 +7,21 @@
 //! This is a convenience, not a check. AFT's agent compares every login with its own
 //! list, so the command gains no signature by changing or avoiding these files.
 
+use super::caller::ProcessIdentity;
 use super::known_hosts::KnownHosts;
 use super::trusted_binary::TrustedBinary;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The folder with the starters, inside the call's control folder.
 pub(crate) const FOLDER: &str = "bin";
+
+/// In the call's temporary folder: one byte for each program that a starter gave the
+/// copy. The command can change this file, so it decides only what AFT's reply says.
+const STARTS: &str = ".aft-ssh-starts";
 
 /// The files of one call. They are removed when the call ends.
 pub struct Starter {
@@ -26,15 +32,20 @@ pub struct Starter {
     ssh: String,
     /// The text that the starter passes after `-o`.
     option: String,
+    starts: PathBuf,
+    /// The ssh processes with the copy that got as far as AFT's agent.
+    at_agent: Mutex<Vec<ProcessIdentity>>,
 }
 
 impl Starter {
-    /// Call this before the command starts. `copying` holds the programs that start
-    /// `ssh` by its full path but pass `-o` on to it, such as scp.
+    /// Call this before the command starts. `temp` is a folder that the command can
+    /// write. `copying` holds the programs that start `ssh` by its full path but pass
+    /// `-o` on to it, such as scp.
     ///
     /// Without a starter, ssh behaves as if it didn't exist.
     pub(crate) fn write(
         control: &Path,
+        temp: &Path,
         known_hosts: &KnownHosts,
         ssh: &TrustedBinary,
         copying: &[(&str, TrustedBinary)],
@@ -51,9 +62,12 @@ impl Starter {
             option: known_hosts_option(&copy)?,
             programs: programs.iter().map(|(path, _)| path.clone()).collect(),
             ssh: ssh.path().to_str()?.to_owned(),
+            starts: temp.join(STARTS),
+            at_agent: Mutex::default(),
             folder,
             copy,
         };
+        let starts = starter.starts.to_str()?;
         let install = || -> io::Result<()> {
             let (copy, left_out) = known_hosts.scrambled_copy()?;
             if left_out > 0 {
@@ -63,7 +77,7 @@ impl Starter {
             set_mode(&starter.copy, 0o400)?;
             crate::private_storage::create_dir(&starter.folder)?;
             for (path, program) in &programs {
-                let script = script(program, &starter.option);
+                let script = script(program, &starter.option, starts);
                 crate::private_storage::write_executable(path, script.as_bytes())?;
                 set_mode(path, 0o500)?;
             }
@@ -102,6 +116,25 @@ impl Starter {
         argv
     }
 
+    /// AFT's agent calls this when an ssh asks it for something.
+    pub(crate) fn reached_agent(&self, process: ProcessIdentity, argv: &[String]) {
+        let mut at_agent = self.at_agent.lock().unwrap_or_else(|p| p.into_inner());
+        if argv.contains(&self.option) && !at_agent.contains(&process) {
+            at_agent.push(process);
+        }
+    }
+
+    /// Whether a program with the copy didn't get as far as AFT's agent. ssh checks the
+    /// server before it asks the agent, so a refused server is one of the reasons.
+    pub(crate) fn one_missed_agent(&self) -> bool {
+        let started = std::fs::symlink_metadata(&self.starts)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |metadata| metadata.len());
+        let at_agent = self.at_agent.lock().unwrap_or_else(|p| p.into_inner());
+        started > at_agent.len() as u64
+    }
+
     pub(crate) fn remove(&self) {
         for file in self.files() {
             let _ = std::fs::remove_file(file);
@@ -134,23 +167,33 @@ fn known_hosts_option(copy: &Path) -> Option<String> {
 /// option on the command line would win over that configuration file. The patterns
 /// may match too much: then the program runs as it would without a starter.
 ///
+/// For a jump host, ssh starts a second ssh without the copy, so a failure there says
+/// nothing about the person's list. Such a start isn't counted in `starts`.
+///
 /// `exec` keeps the process id and makes the process the real program, which is what
 /// AFT's agent checks.
-fn script(program: &str, option: &str) -> String {
+fn script(program: &str, option: &str, starts: &str) -> String {
     let program = quote(program);
-    let any_case = "UserKnownHostsFile"
-        .chars()
-        .map(|c| format!("[{}{}]", c.to_ascii_uppercase(), c.to_ascii_lowercase()))
-        .collect::<String>();
+    let any_case = |name: &str| {
+        name.chars()
+            .map(|c| format!("[{}{}]", c.to_ascii_uppercase(), c.to_ascii_lowercase()))
+            .collect::<String>()
+    };
     format!(
         "#!/bin/sh\n\
+         _aft_jump=\n\
          for _aft_argument do\n\
          case $_aft_argument in\n\
-         -F*|-[!o-]*F*|*{any_case}*) exec {program} \"$@\" ;;\n\
+         -F*|-[!o-]*F*|*{own_list}*) exec {program} \"$@\" ;;\n\
+         -J*|-[!o-]*J*|*{jump}*) _aft_jump=1 ;;\n\
          esac\n\
          done\n\
-         exec {program} -o {} \"$@\"\n",
-        quote(option)
+         [ \"$_aft_jump\" ] || printf . 2>/dev/null >>{starts}\n\
+         exec {program} -o {option} \"$@\"\n",
+        own_list = any_case("UserKnownHostsFile"),
+        jump = any_case("ProxyJump"),
+        starts = quote(starts),
+        option = quote(option),
     )
 }
 
@@ -190,16 +233,23 @@ mod tests {
 
     fn starter(root: &Path, control: &Path) -> Option<Starter> {
         std::fs::create_dir_all(control).unwrap();
-        Starter::write(control, &known_hosts(root, ""), &ssh(), &[("scp", ssh())])
+        let known_hosts = known_hosts(root, "");
+        Starter::write(control, root, &known_hosts, &ssh(), &[("scp", ssh())])
     }
 
-    /// Runs the starter script for a program that prints its name and arguments.
+    /// Runs the starter script for a program that prints its name and arguments. The
+    /// script counts its starts in the file `starts` below `root`.
     fn run_script(root: &Path, args: &[&str]) -> Vec<String> {
         let program = root.join("real program's");
         std::fs::write(&program, "#!/bin/sh\nprintf '%s\\n' \"$$\" \"$@\"\n").unwrap();
         set_mode(&program, 0o700).unwrap();
         let path = root.join("starter");
-        let script = script(program.to_str().unwrap(), "OPTION=\"a b\"");
+        let starts = root.join("starts of 'this' call");
+        let script = script(
+            program.to_str().unwrap(),
+            "OPTION=\"a b\"",
+            starts.to_str().unwrap(),
+        );
         std::fs::write(&path, script).unwrap();
         let child = Command::new("/bin/sh")
             .arg(&path)
@@ -233,6 +283,16 @@ mod tests {
             let expected = [&["-o", "OPTION=\"a b\""][..], args].concat();
             assert_eq!(run_script(root.path(), args), expected, "{args:?}");
         }
+        let starts = || std::fs::read(root.path().join("starts of 'this' call")).unwrap();
+        assert_eq!(starts(), b"......");
+        for args in [
+            &["-J", "jump", "host"][..],
+            &["-4Jjump", "host"],
+            &["-oproxyjump=jump", "host"],
+        ] {
+            let expected = [&["-o", "OPTION=\"a b\""][..], args].concat();
+            assert_eq!(run_script(root.path(), args), expected, "{args:?}");
+        }
         for args in [
             &["-F", "config", "host"][..],
             &["-Fconfig", "host"],
@@ -243,6 +303,29 @@ mod tests {
         ] {
             assert_eq!(run_script(root.path(), args), args, "{args:?}");
         }
+        assert_eq!(starts(), b"......", "only a start with the copy counts");
+    }
+
+    #[test]
+    fn a_program_that_missed_the_agent_is_noticed() {
+        let root = scratch();
+        let starter = starter(root.path(), &root.path().join("control")).unwrap();
+        let process = |pid| ProcessIdentity { pid, start_time: 1 };
+        let with_copy = ["ssh".to_owned(), "-o".into(), starter.option.clone()];
+        let start = |bytes| std::fs::write(root.path().join(STARTS), bytes).unwrap();
+        assert!(!starter.one_missed_agent());
+        start(".");
+        assert!(starter.one_missed_agent());
+        starter.reached_agent(process(1), &["ssh".to_owned()]);
+        assert!(starter.one_missed_agent(), "that ssh has no copy");
+        for _ in 0..2 {
+            starter.reached_agent(process(2), &with_copy);
+        }
+        assert!(!starter.one_missed_agent());
+        start("..");
+        assert!(starter.one_missed_agent());
+        starter.reached_agent(process(3), &with_copy);
+        assert!(!starter.one_missed_agent());
     }
 
     #[test]
@@ -362,7 +445,7 @@ mod tests {
         let known = known_hosts(root, &line(public.trim_end()));
         let control = root.join(control);
         std::fs::create_dir_all(&control).unwrap();
-        let starter = Starter::write(&control, &known, &ssh(), &[]).unwrap();
+        let starter = Starter::write(&control, root, &known, &ssh(), &[]).unwrap();
         let output = Command::new("/usr/bin/ssh")
             .args(["-F", "/dev/null", "-o", &starter.option])
             .args([

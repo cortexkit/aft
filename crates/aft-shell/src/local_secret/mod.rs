@@ -6,6 +6,8 @@ pub mod helper;
 pub mod known_hosts;
 pub mod scrub;
 pub mod ssh_agent;
+#[cfg(unix)]
+pub(crate) mod ssh_host_failure;
 pub mod ssh_sources;
 #[cfg(unix)]
 pub mod ssh_starter;

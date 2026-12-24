@@ -148,8 +148,9 @@ pub enum Refusal<'a> {
     },
     SshForwardedRefused,
     SshAgentRequestRefused,
+    /// `host` is `None` when AFT knows only that ssh gave up on some server.
     SshHostUnknown {
-        host: &'a str,
+        host: Option<&'a str>,
     },
     SudoNotAvailableHere {
         reason: SudoUnavailableReason,
@@ -295,7 +296,7 @@ impl Refusal<'_> {
             Self::SshKeyTypeUnsupported { .. } => ("ssh_key_type_unsupported", SSH_KEY_TYPE_UNSUPPORTED),
             Self::SshForwardedRefused => ("ssh_forwarded_refused", "A signature request came through a forwarded agent connection, so AFT refused it."),
             Self::SshAgentRequestRefused => ("ssh_agent_request_refused", "The command asked AFT's ssh agent to add, remove or lock keys; it only lists keys and signs logins."),
-            Self::SshHostUnknown { .. } => ("ssh_host_unknown", "ssh is logging in to a server this computer does not know ({host}), so AFT sent no signature."),
+            Self::SshHostUnknown { .. } => ("ssh_host_unknown", "ssh is logging in to a server this computer does not know ({host}), so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too."),
             Self::SudoNotAvailableHere { .. } => ("sudo_not_available_here", "sudo with an approved password is not available for {reason}; the command did not run."),
             Self::SudoUnsupportedOs => ("sudo_unsupported_os", "sudo with an approved password is not supported on Windows; the command did not run."),
             Self::SudoFieldsUnexpected => ("sudo_fields_unexpected", "The `sudo` parameter is only for commands that run sudo; the command did not run."),
@@ -329,7 +330,8 @@ impl Refusal<'_> {
                 .replace("{program}", program.as_str())
                 .replace("{minutes}", &minutes.to_string()),
             Self::SecretRequestInvalid { reason } => template.replace("{reason}", reason.as_str()),
-            Self::SshHostUnknown { host } => template.replace("{host}", host),
+            Self::SshHostUnknown { host: Some(host) } => template.replace("{host}", host),
+            Self::SshHostUnknown { host: None } => template.replace(" ({host})", ""),
             Self::SshKeyTypeUnsupported { algorithm } => {
                 template.replace("{algorithm}", &escape_env_name(algorithm))
             }
@@ -410,6 +412,7 @@ fn escape_env_name(name: &str) -> String {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RefusalLines {
     lines: Vec<String>,
+    unknown_server: bool,
 }
 
 impl RefusalLines {
@@ -418,6 +421,7 @@ impl RefusalLines {
     }
 
     pub fn push(&mut self, refusal: Refusal<'_>) {
+        self.unknown_server |= matches!(refusal, Refusal::SshHostUnknown { .. });
         let line = refusal.render();
         if !self.lines.contains(&line) {
             self.lines.push(line);
@@ -426,6 +430,11 @@ impl RefusalLines {
 
     pub fn lines(&self) -> &[String] {
         &self.lines
+    }
+
+    /// Whether a line already says that ssh was logging in to an unknown server.
+    pub fn say_unknown_server(&self) -> bool {
+        self.unknown_server
     }
 
     pub fn into_lines(self) -> Vec<String> {
@@ -550,9 +559,15 @@ mod tests {
     );
     golden!(
         ssh_host_unknown,
-        Refusal::SshHostUnknown { host: "deploy.example" },
+        Refusal::SshHostUnknown { host: Some("deploy.example") },
         "ssh_host_unknown",
-        "ssh is logging in to a server this computer does not know (deploy.example), so AFT sent no signature."
+        "ssh is logging in to a server this computer does not know (deploy.example), so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too."
+    );
+    golden!(
+        ssh_host_unknown_without_a_name,
+        Refusal::SshHostUnknown { host: None },
+        "ssh_host_unknown",
+        "ssh is logging in to a server this computer does not know, so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too."
     );
     golden!(
         sudo_not_available_remote,
@@ -805,8 +820,11 @@ mod tests {
     #[test]
     fn substituted_metadata_is_not_another_template() {
         assert_eq!(
-            Refusal::SshHostUnknown { host: "{program}" }.render(),
-            "ssh is logging in to a server this computer does not know ({program}), so AFT sent no signature."
+            Refusal::SshHostUnknown {
+                host: Some("{program}")
+            }
+            .render(),
+            "ssh is logging in to a server this computer does not know ({program}), so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too."
         );
         assert_eq!(
             Refusal::SudoBinaryUntrusted { path: "/{path}/sudo" }.render(),
@@ -818,24 +836,24 @@ mod tests {
     fn multiple_operations_deduplicate_lines_not_codes_in_first_occurrence_order() {
         let mut notices = RefusalLines::new();
         notices.push(Refusal::SshHostUnknown {
-            host: "first.example",
+            host: Some("first.example"),
         });
         notices.push(Refusal::SecretNotApproved {
             program: Program::Ssh,
         });
         notices.push(Refusal::SshHostUnknown {
-            host: "first.example",
+            host: Some("first.example"),
         });
         notices.push(Refusal::SshHostUnknown {
-            host: "second.example",
+            host: Some("second.example"),
         });
         notices.push(Refusal::SecretNotApproved {
             program: Program::Ssh,
         });
         let expected = [
-            "ssh is logging in to a server this computer does not know (first.example), so AFT sent no signature.",
+            "ssh is logging in to a server this computer does not know (first.example), so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too.",
             "The user declined the ssh request; nothing was sent.",
-            "ssh is logging in to a server this computer does not know (second.example), so AFT sent no signature.",
+            "ssh is logging in to a server this computer does not know (second.example), so AFT sent no signature. Ask the person to log in to it once in a terminal; after that it works here too.",
         ];
         assert_eq!(notices.lines(), expected);
         assert_eq!(notices.into_lines(), expected);

@@ -205,7 +205,7 @@ impl Agent {
                     match state.bind(host_key, session, signature, forwarding, trusted) {
                         Err(BindError::Host) => {
                             self.backend.refused(Refusal::SshHostUnknown {
-                                host: &login.target.host,
+                                host: Some(&login.target.host),
                             });
                             return Ok(());
                         }
@@ -281,6 +281,10 @@ impl Agent {
         }
         caller.recheck(&self.policy.session, Program::Ssh)?;
         let (argv, cwd) = process_arguments(caller.identity().pid).ok_or_else(unverified)?;
+        #[cfg(unix)]
+        if let Some(starter) = &self.policy.starter {
+            starter.reached_agent(caller.identity(), &argv);
+        }
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
         let mut environment = self.policy.environment.clone();

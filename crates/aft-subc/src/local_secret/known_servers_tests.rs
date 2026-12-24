@@ -333,6 +333,8 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
                 "{mode}: {output}"
             );
             assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+            // The person knows this server, so AFT must not say otherwise.
+            assert_eq!(unknown_server_lines(&output), [""; 0], "{mode}");
 
             let output = fixture.admitted(
                 mode,
@@ -360,6 +362,80 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
             assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
         }
     });
+}
+
+fn unknown_server_lines(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| line.contains("a server this computer does not know"))
+        .collect()
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn a_login_to_an_unknown_server_says_why_it_got_no_signature() {
+    use super::refusal::Refusal;
+    with_home(
+        "a_login_to_an_unknown_server_says_why_it_got_no_signature",
+        |root| {
+            let fixture = Fixture::new(root);
+            fixture.know("");
+            let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+            let asks_agent = format!("ssh -o StrictHostKeyChecking=accept-new {login} true");
+            let stops_before = format!("ssh {login} true");
+            let git = format!("git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'");
+            let named = Refusal::SshHostUnknown {
+                host: Some("127.0.0.1"),
+            }
+            .render();
+            let unnamed = Refusal::SshHostUnknown { host: None }.render();
+            for mode in LEVELS {
+                for (command, ssh_says, line, exit) in [
+                    (&asks_agent, "Permission denied (publickey)", &named, 255),
+                    (
+                        &stops_before,
+                        "Host key verification failed.",
+                        &unnamed,
+                        255,
+                    ),
+                    (&git, "Host key verification failed.", &unnamed, 128),
+                    (
+                        &format!("{stops_before}; {stops_before} 2>&1"),
+                        "Host key verification failed.",
+                        &unnamed,
+                        255,
+                    ),
+                    (
+                        &format!("{asks_agent}; {stops_before}"),
+                        "Host key verification failed.",
+                        &named,
+                        255,
+                    ),
+                ] {
+                    // How often AFT says it doesn't depend on the level.
+                    if mode != SandboxMode::Strict && command.contains("; ") {
+                        continue;
+                    }
+                    let output = fixture.admitted(mode, &format!("{command}; echo \"EXIT=$?\""));
+                    assert!(output.contains(ssh_says), "{mode}: {output}");
+                    assert!(output.contains(&format!("EXIT={exit}")), "{mode}: {output}");
+                    assert_eq!(unknown_server_lines(&output), [line], "{mode}: {output}");
+                }
+            }
+            // A command that prints the same words says nothing about a login.
+            fixture.know(&fixture.known_line());
+            let output = fixture.admitted(
+                SandboxMode::Strict,
+                &format!("{stops_before}; echo 'Host key verification failed.'"),
+            );
+            assert_eq!(unknown_server_lines(&output), [""; 0], "{output}");
+            assert_eq!(fixture.server.logins(), 1);
+            assert_eq!(fixture.cards.0.lock().unwrap().len(), 1);
+        },
+    );
 }
 
 #[cfg_attr(
