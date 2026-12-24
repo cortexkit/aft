@@ -1072,6 +1072,7 @@ fn sandbox_worker_escape_route_declaration_names_both_choices() {
 
 #[test]
 fn card_check_stays_declared_but_hidden_for_files_that_have_it() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let section = &schema.normalized()["properties"]["approvals"];
     let check = &section["properties"]["card_check"];
@@ -1114,10 +1115,10 @@ fn card_check_stays_declared_but_hidden_for_files_that_have_it() {
             resolved.config.sandbox.escape,
             crate::config::SandboxEscape::Allow
         );
-        assert!(!resolved.config.format_on_edit);
+        assert!(resolved.config.format_on_edit);
         json!(resolved.config)
     };
-    let mut file = json!({"sandbox":{"escape":"allow"}, "format_on_edit":false});
+    let mut file = json!({"sandbox":{"escape":"allow"}, "format_on_edit":true});
     let without = resolved(file.clone());
     file["approvals"] = json!({"card_check":"tap_and_check"});
     assert_eq!(resolved(file), without);

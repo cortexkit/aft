@@ -7957,7 +7957,7 @@ mod tests {
                 "harnesses": {"opencode": {"bash": {"compress": false}}},
             });
             let project = serde_json::json!({
-                "format_on_edit": false,
+                "format_on_edit": true,
                 "harnesses": {"opencode": {"bash": {"background": false}}},
             });
             let result = resolve_config_for_harness(
@@ -7975,7 +7975,7 @@ mod tests {
         let config = resolve(true);
         assert_eq!(config.sandbox.escape, crate::config::SandboxEscape::Allow);
         assert!(!config.experimental_bash_compress);
-        assert!(!config.format_on_edit);
+        assert!(config.format_on_edit);
         assert_eq!(
             serde_json::to_value(config).unwrap(),
             serde_json::to_value(resolve(false)).unwrap()

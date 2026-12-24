@@ -33,8 +33,7 @@ BEGIN = "[//]: # (settings:begin)"
 END = "[//]: # (settings:end)"
 
 # "only" replaces everything under a heading, for settings nobody should use.
-# "omit" leaves out a key that AFT accepts in old files and ignores.
-NOTE_KEYS = {"applies", "default", "description", "note", "omit", "only", "set_in", "title", "values"}
+NOTE_KEYS = {"applies", "default", "description", "note", "only", "set_in", "title", "values"}
 # The schema marks settings that wait for a new session only with this sentence.
 NEXT_SESSION = " Applies to sessions that start after the change."
 APPLIES = {
@@ -194,8 +193,6 @@ class Generator:
 
     def setting(self, path: str, node: dict, inherited: str, plugins_only: bool) -> None:
         note = self.note(path)
-        if note.get("omit"):
-            return
         if "only" in note:
             self.blocks.append(f"### {code(path)}\n\n{prose(note['only'])}")
             for child_path, child in children(path, node):

@@ -1586,6 +1586,14 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** when the coding app next starts, at the latest
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
+### `/approvals`
+
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
+
+### `/approvals/card_check`
+
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
+
 ### `/auto_update`
 
 **Automatic updates.** In OpenCode, update the AFT plugin automatically when a newer version is published. It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.

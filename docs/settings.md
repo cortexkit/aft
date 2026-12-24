@@ -218,6 +218,14 @@ Additional absolute paths sandboxed commands may not read. AFT's file tools refu
 
 Values: `allow`, `ask`. This setting must be at the top level of the user settings file. Changes apply without restarting.
 
+## approvals
+
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
+
+## approvals.card_check
+
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
+
 ## bash
 
 **Shell commands.** Control how agents run shell commands and how AFT handles their output.
