@@ -464,6 +464,27 @@ pub(super) fn spawn(
         .spawn(move || run(registry, task, initial, timings))
 }
 
+/// Lets another worker take the task once this one stops. It runs on drop
+/// because a worker that panics must free the task too: otherwise no worker
+/// could follow or cancel its job until AFT restarts.
+struct ReleaseWorker<'a> {
+    registry: &'a BgTaskRegistry,
+    task: &'a Arc<BgTask>,
+}
+
+impl Drop for ReleaseWorker<'_> {
+    fn drop(&mut self) {
+        release_worker_owed_cancel_claim(&self.task.task_id);
+        if self.registry.inner.remote_detached.is_cancelled() {
+            self.registry.release_detached_remote_worker(self.task);
+        } else {
+            self.task
+                .remote_worker_running
+                .store(false, Ordering::Release);
+        }
+    }
+}
+
 fn run(
     registry: BgTaskRegistry,
     task: Arc<BgTask>,
@@ -474,7 +495,13 @@ fn run(
     // outlive its task's reported end while it waits for the
     // runner to confirm a cancel, and it holds its connection.
     let _live_worker = aft_base::registration::count_live("remote_worker_thread");
+    let release = ReleaseWorker {
+        registry: &registry,
+        task: &task,
+    };
     let run = || {
+        #[cfg(test)]
+        seams::panic_remote_worker(&task.task_id);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build();
@@ -583,12 +610,7 @@ fn run(
     seams::capture_remote_launch_logs(&task, run);
     #[cfg(not(any(test, feature = "test-support")))]
     run();
-    release_worker_owed_cancel_claim(&task.task_id);
-    if registry.inner.remote_detached.is_cancelled() {
-        registry.release_detached_remote_worker(&task);
-    } else {
-        task.remote_worker_running.store(false, Ordering::Release);
-    }
+    drop(release);
     #[cfg(any(test, feature = "test-support"))]
     seams::note_remote_worker_exit(&task.task_id);
     #[cfg(test)]
@@ -641,5 +663,41 @@ fn finish_runner_error(registry: &BgTaskRegistry, task: &Arc<BgTask>, mut error:
         .unwrap_or(Verdict::OutcomeUnknown);
     if !registry.finish_caller_cancel(task) {
         registry.remote_terminal(task, verdict, Some(error));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixture::*;
+    use super::super::seams::{panicking_remote_workers, wait_for};
+    use super::*;
+    use crate::bash_background::persistence::read_task;
+    use crate::exec_remote::wire_fixture::{outage_daemon_with_replay, OutageReplay};
+
+    #[tokio::test]
+    async fn a_worker_that_panics_frees_its_task_for_the_next_worker() {
+        let daemon = outage_daemon_with_replay(OutageReplay::NotFoundOnce).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, paths) =
+            persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), "printf unused");
+        let task = registry.task(&task_id).unwrap();
+        panicking_remote_workers()
+            .lock()
+            .unwrap()
+            .insert(task_id.clone());
+
+        registry.resume_remote_task(&task_id).unwrap();
+        wait_for("the panicked worker must free its task", || {
+            (!task.remote_worker_running.load(Ordering::Acquire)).then_some(())
+        })
+        .await;
+        assert!(panicking_remote_workers().lock().unwrap().is_empty());
+        assert!(!owed_cancels().lock().unwrap().claims.contains_key(&task_id));
+        assert!(!task.is_terminal());
+
+        registry.resume_remote_task(&task_id).unwrap();
+        terminal(&registry, &task_id).await;
+        assert!(!daemon.methods("exec.attach").is_empty());
+        assert!(read_task(&paths.json).unwrap().is_terminal());
     }
 }
