@@ -241,6 +241,46 @@ fn parent_inspect_reports_child_coverage_without_masking_it_with_a_complete_peer
     });
 }
 
+/// The stored results of a repository cover every file, whatever a caller's
+/// `sandbox.read_deny` lists.
+#[test]
+fn parent_inspect_leaves_out_denied_files_of_a_stored_result() {
+    with_parent_inspect(|parent, session| {
+        let todos = json!({"todos": {
+            "count": 2,
+            "complete": true,
+            "items": [
+                {"file": "src/open.rs", "line": 1, "text": "TODO open"},
+                {"file": "vault/secret.rs", "line": 1, "text": "TODO hidden"},
+            ],
+        }});
+        set_parent_inspect_results(session, todos, json!({}));
+        let reply = parent_inspect(parent, &["todos"]);
+        assert!(
+            reply.data.to_string().contains("vault/secret.rs"),
+            "{reply:?}"
+        );
+
+        let alpha = session
+            .children()
+            .into_iter()
+            .find(|child| child.relative == Path::new("alpha"))
+            .unwrap();
+        parent.update_config(|config| {
+            config.sandbox.read_deny = vec![alpha.root.join("vault")];
+        });
+        let _read_deny = parent.read_deny_guard();
+        let reply = parent_inspect(parent, &["todos"]);
+        let data = reply.data.to_string();
+        assert!(data.contains("src/open.rs"), "{data}");
+        assert!(
+            !data.contains("vault") && !data.contains("hidden"),
+            "{data}"
+        );
+        assert_eq!(reply.data["summary"]["todos"]["count"], 1, "{data}");
+    });
+}
+
 #[test]
 fn parent_inspect_keeps_the_import_cycle_count_without_detail_rows() {
     with_parent_inspect(|parent, session| {

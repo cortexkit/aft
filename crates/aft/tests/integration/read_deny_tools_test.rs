@@ -80,7 +80,7 @@ const NOT_READERS: [(&str, &str); 10] = [
 struct Call {
     tool: &'static str,
     arguments: Value,
-    /// In the reply when nothing is denied, and only then.
+    /// In the reply when nothing is denied.
     shows: &'static str,
     /// In the reply in both cases, so an empty reply can't pass.
     keeps: &'static str,
@@ -191,12 +191,17 @@ fn calls(at: &str) -> Vec<Call> {
                 "not found",
             )
         },
-        call(
-            "zoom",
-            json!({"batch": [{"target": open, "symbols": "openThing"}], "callgraph": true}),
-            "hiddenVaultCaller",
-            "openThing",
-        ),
+        // Lists only calls inside the file it reads, so there is nothing to
+        // leave out and the reply is the same with the setting.
+        Call {
+            counts: false,
+            ..call(
+                "zoom",
+                json!({"batch": [{"target": open, "symbols": "openThing"}], "callgraph": true}),
+                "called_by (this file)",
+                "openCaller",
+            )
+        },
         call(
             "inspect",
             json!({"sections": ["todos"]}),
