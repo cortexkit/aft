@@ -142,7 +142,7 @@ pub(super) fn build_credentials_profile(
         .map(|root| super::resolve_git_policy(root))
         .collect::<Result<Vec<_>, _>>()?;
     let mut writable = roots.to_vec();
-    writable.push(task_io.to_path_buf());
+    writable.extend([task_io.to_path_buf(), temp.to_path_buf()]);
     writable.extend(super::linked_git_grants(&git));
     writable.extend(policy.shell_grants(crate::access_policy::AccessOperation::Write));
     writable.extend(folders.write_allow_outside(&[&profile.read_deny]));

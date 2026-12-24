@@ -41,6 +41,8 @@ fn bwrap_protected_folders_are_read_only_around_their_writable_folders() {
             ..Default::default()
         },
     );
+    // The folder that holds the commands' temporary folders, once one is known.
+    let mut scratch = Vec::new();
     for (number, level) in [SandboxMode::Credentials, SandboxMode::Standard]
         .into_iter()
         .enumerate()
@@ -62,6 +64,9 @@ fn bwrap_protected_folders_are_read_only_around_their_writable_folders() {
                         root.join("missing"),
                         storage.clone(),
                     ]
+                    .into_iter()
+                    .chain(scratch.iter().cloned())
+                    .collect()
                 } else {
                     vec![]
                 };
@@ -92,6 +97,7 @@ fn bwrap_protected_folders_are_read_only_around_their_writable_folders() {
                 panic!("{level}: {plan:?}")
             };
             let temp = profile.temp_dir.clone();
+            scratch = vec![temp.parent().unwrap().to_path_buf()];
             let snapshot = Snapshot::take(&profile, &executable);
             cleanup_task_temp_dir(&temp).unwrap();
             let snapshot = snapshot.unwrap();
