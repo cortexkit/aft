@@ -2063,7 +2063,43 @@ fn run_v22_row_with_timing(
     )
 }
 
+/// Run the row, and again when a busy computer let the shim's two seconds for
+/// its first question pass. Such a run ends before it sends any request, so
+/// it says nothing about the row.
 fn run_row_with_options(
+    row: &V22Row,
+    manifest_bytes: &[u8],
+    agent_id: &str,
+    reply: Vec<u8>,
+    input: &str,
+    worker: bool,
+    provisioned: bool,
+    timeout_ms: u64,
+    expected_max_requests: usize,
+) -> V22Run {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let run = run_row_once(
+            row,
+            manifest_bytes,
+            agent_id,
+            reply.clone(),
+            input,
+            worker,
+            provisioned,
+            timeout_ms,
+            expected_max_requests,
+        );
+        let too_slow = run.stderr.contains("governance probe timed out after")
+            && run.routed_request.is_none();
+        if tries == 5 || !too_slow {
+            return run;
+        }
+    }
+}
+
+fn run_row_once(
     row: &V22Row,
     manifest_bytes: &[u8],
     agent_id: &str,
