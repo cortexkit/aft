@@ -117,3 +117,15 @@ fn a_line_with_too_many_braces_in_a_word_is_unreadable() {
     }
     project.gives(&[(&format!("cat {}", "{}".repeat(50)), &format!("cat '{}'", "{}".repeat(50)))]);
 }
+
+#[test]
+fn a_tilde_beside_quotes_is_a_file_name() {
+    let project = Project::new(&["~/key"]);
+    project.gives(&[
+        ("cp \"\"~/key a", "cp '~/key' a"),
+        ("cp ''~/* a", "cp '~/key' a"),
+        ("cp ~\"\"/key a", "cp '~/key' a"),
+        ("cp ~'' a", "cp '~' a"),
+        ("cp {\"\",a}~/key b", "cp '~/key' 'a~/key' b"),
+    ]);
+}

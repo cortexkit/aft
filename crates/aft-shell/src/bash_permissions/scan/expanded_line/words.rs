@@ -111,7 +111,7 @@ pub(super) fn expand(raw: &str, setting: &Setting<'_>, budget: &mut Budget) -> O
     };
     let mut found = Found::default();
     for raw in raws {
-        let word = tilde(unquote(&raw, setting)?, setting)?;
+        let word = tilde(&raw, unquote(&raw, setting)?, setting)?;
         if word.iter().any(|ch| ch.wild()) {
             matches(&word, setting, budget, &mut found)?;
         } else {
@@ -208,7 +208,7 @@ fn variable<'a>(
 /// Replace a leading `~` or `~/`. `None` for another user's folder, for the
 /// folders of the directory stack, and for a `~` after `=` or `:`, which
 /// shells treat differently.
-fn tilde(word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
+fn tilde(raw: &str, word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
     if word
         .windows(2)
         .any(|pair| matches!(pair[0].c, '=' | ':') && pair[1].is('~'))
@@ -216,6 +216,11 @@ fn tilde(word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
         return None;
     }
     if !word.first().is_some_and(|ch| ch.is('~')) {
+        return Some(word);
+    }
+    // Any quote beside the `~` keeps it, also one around nothing.
+    let after = raw.trim_start_matches("\\\n").strip_prefix('~');
+    if after.is_none_or(|after| after.starts_with(['"', '\''])) {
         return Some(word);
     }
     if !word.get(1).is_none_or(|ch| ch.is('/')) {
