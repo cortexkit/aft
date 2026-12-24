@@ -93,7 +93,7 @@ const WORKER_RUST_ROOTS: [(&str, &str, &str); 3] = [
 ];
 
 /// The built-in read grants for Rust library sources that every live worker
-/// scope gets without asking. The daemon instance finds these roots in the
+/// and main agent gets without asking. The daemon instance finds these roots in the
 /// daemon's own environment, never a caller's. A root is pinned to its real directory the
 /// first time it resolves, so later symlink changes cannot widen a grant. A
 /// root that does not exist yet (no crate downloaded on a fresh machine) is
@@ -636,8 +636,8 @@ pub struct AccessPolicy {
     pub shell_write_floor: Vec<PathBuf>,
     pub private_stores: SandboxDataPolicy,
     pub grants: Vec<AccessGrant>,
-    /// Built-in worker library reads are ordinary policy, not saved approvals.
-    worker_read_grants: Vec<AccessGrant>,
+    /// Built-in library reads are ordinary policy, not saved approvals.
+    library_read_grants: Vec<AccessGrant>,
     worker: bool,
     worker_project_controls: bool,
     pub scope_grants_denial: Option<ScopeGrantsDenial>,
@@ -654,6 +654,10 @@ pub struct AccessPolicy {
     pub standalone_temp_guard_roots: Vec<PathBuf>,
     pub standalone_managed_temp_roots: Vec<PathBuf>,
     pub standalone_owned_scratch: bool,
+    /// The temp fields above hold a main agent's allowance. Its guards then
+    /// judge only what no other rule opens: the agent's project, or a file it
+    /// has a permission for, can be in the temporary folder too.
+    head_temp: bool,
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
@@ -842,6 +846,7 @@ impl AccessPolicy {
             standalone_temp_guard_roots: Vec::new(),
             standalone_managed_temp_roots: Vec::new(),
             standalone_owned_scratch: false,
+            head_temp: false,
             standalone_main_roots: Vec::new(),
             linked_worktrees: None,
             mode: ApprovalMode::Ask,
@@ -861,7 +866,7 @@ impl AccessPolicy {
             close_cortexkit_data: config.sandbox.close_cortexkit_data,
             shell_write_floor,
             grants: Vec::new(),
-            worker_read_grants: Vec::new(),
+            library_read_grants: Vec::new(),
             worker: false,
             worker_project_controls: false,
             scope_grants_denial: scope_grants_denial(),
@@ -879,35 +884,80 @@ impl AccessPolicy {
     }
 
     /// Installs saved scope grants and, separately, the built-in Rust library
-    /// read policy when the scope is a live worker. Every scoped policy comes
-    /// through here, so the
-    /// in-process tool checks and the subc consent and launch checks cannot
-    /// disagree about what a worker may read.
-    pub fn install_scope_grants(&mut self, stored: Vec<AccessGrant>, worker: bool) {
-        self.install_scope_grants_from(stored, worker, WorkerRustSources::daemon());
+    /// read policy when the scope is a live worker or a main agent. Every
+    /// scoped policy comes through here, so the in-process tool checks and the
+    /// subc consent and launch checks cannot disagree about what an agent may
+    /// read.
+    pub fn install_scope_grants(
+        &mut self,
+        stored: Vec<AccessGrant>,
+        role: crate::db::access_grants::ScopeRole,
+    ) {
+        self.install_scope_grants_from(stored, role, WorkerRustSources::daemon());
     }
 
     fn install_scope_grants_from(
         &mut self,
         stored: Vec<AccessGrant>,
-        worker: bool,
+        role: crate::db::access_grants::ScopeRole,
         rust_sources: &WorkerRustSources,
     ) {
-        // Policies captured by a handler's off-thread work must also carry no
-        // agent grants; a thread-local decision check alone would not do that.
-        self.worker = worker;
-        self.worker_read_grants = if worker {
-            self.outside = worker_outside(self.outside.clone());
+        use crate::db::access_grants::ScopeRole;
+        self.worker = role == ScopeRole::Worker;
+        self.scope_grants_denial = self.scope_grants_denial.or(scope_grants_denial());
+        let reads_libraries = match role {
+            ScopeRole::Worker => true,
+            // `refuse` keeps a main agent inside its project, and a flow gets
+            // nothing from its head but the project.
+            ScopeRole::Head => {
+                !matches!(self.outside, AccessDecision::Deny(_))
+                    && self.scope_grants_denial.is_none()
+            }
+            ScopeRole::Other => false,
+        };
+        self.library_read_grants = if reads_libraries {
             rust_sources.grants()
         } else {
             Vec::new()
         };
-        self.scope_grants_denial = self.scope_grants_denial.or(scope_grants_denial());
+        if self.worker {
+            self.outside = worker_outside(self.outside.clone());
+        }
+        // Policies captured by a handler's off-thread work must also carry no
+        // agent grants; a thread-local decision check alone would not do that.
         if self.scope_grants_denial.is_some() {
             self.grants.clear();
             return;
         }
         self.grants = stored;
+    }
+
+    /// Let a main agent's file tools use the temporary folder without a
+    /// question, under the guards of the plugins' temp allowance: no database,
+    /// no hard link or special file, and no scratch folder of another session.
+    pub fn allow_head_temp(&mut self, overridden: Option<&[PathBuf]>) {
+        self.head_temp = true;
+        self.standalone_temp_roots = temp::allowed_roots(overridden);
+        // On macOS the shared folders beside the account's own one stay
+        // ordinary outside paths, which ask.
+        self.standalone_temp_guard_roots = self.standalone_temp_roots.clone();
+        self.standalone_managed_temp_roots = temp::managed_roots();
+    }
+
+    /// Whether only the temp allowance opens a read of `path` to this main
+    /// agent, so that the reader must open the very file the guards checked.
+    pub fn reads_through_head_temp(&self, path: &Path) -> bool {
+        self.head_temp
+            && self
+                .standalone_temp_roots
+                .iter()
+                .any(|root| path.starts_with(root))
+            && !self.admitted_without_temp(
+                AccessOperation::Read,
+                path,
+                false,
+                self.linked_worktrees.as_ref(),
+            )
     }
 
     /// Return the worker's configured checkout and the checkout entry named by
@@ -1043,11 +1093,10 @@ impl AccessPolicy {
         if floor.is_some() {
             return AccessDecision::Deny(AccessDenial::Floor);
         }
-        let exceptions = match operation {
-            AccessOperation::Read => &self.private_stores.read_allow,
-            AccessOperation::Write => &self.private_stores.write_allow,
-        };
-        if !self.standalone_temp_guard_roots.is_empty() {
+        // A plugin's guards come first, whatever else opens the path.
+        let admitted =
+            self.admitted_without_temp(operation, path, owned_artifact, linked_worktrees);
+        if !self.standalone_temp_guard_roots.is_empty() && !(self.head_temp && admitted) {
             let managed = self
                 .standalone_managed_temp_roots
                 .iter()
@@ -1082,39 +1131,13 @@ impl AccessPolicy {
         if self.mode == ApprovalMode::ReadOnly && operation == AccessOperation::Write && !inside {
             return AccessDecision::Deny(AccessDenial::ReadOnly);
         }
-        // A linked worktree's verified main checkout is readable without an
-        // ask, but it is not one of the route's roots: writes there ask like
-        // any other write outside every root.
-        let main_checkout_read = operation == AccessOperation::Read
-            && self
-                .standalone_main_roots
-                .iter()
-                .any(|root| path.starts_with(root));
         let scope_denial = self.scope_grants_denial.or_else(scope_grants_denial);
-        let outside_may_ask = matches!(self.outside, AccessDecision::Ask | AccessDecision::Allow);
-        if inside
-            || main_checkout_read
+        if admitted
             || self.standalone_owned_scratch
-            || (outside_may_ask
-                && self
-                    .standalone_temp_roots
-                    .iter()
-                    .any(|root| path.starts_with(root)))
-            || exceptions.iter().any(|root| path.starts_with(root))
-            || (operation == AccessOperation::Read && owned_artifact)
-            || self
-                .worker_read_grants
-                .iter()
-                .any(|grant| grant.covers(operation, path))
-            || (scope_denial.is_none()
-                && self
-                    .grants
-                    .iter()
-                    .any(|grant| grant.covers(operation, path)))
-            || (operation == AccessOperation::Read
-                && outside_may_ask
-                && self.mode != ApprovalMode::FullAccess
-                && linked_worktrees.is_some_and(|project| project.admits(path)))
+            || (self.outside_may_ask()
+                // A main agent can't hand the temporary folder to a worker.
+                && !(self.head_temp && matches!(check, PathCheck::DelegatedCapability))
+                && self.temp_admits(path))
         {
             AccessDecision::Allow
         } else {
@@ -1141,6 +1164,57 @@ impl AccessPolicy {
                 (_, outside, _) => outside,
             }
         }
+    }
+
+    fn outside_may_ask(&self) -> bool {
+        matches!(self.outside, AccessDecision::Ask | AccessDecision::Allow)
+    }
+
+    fn temp_admits(&self, path: &Path) -> bool {
+        self.standalone_temp_roots
+            .iter()
+            .any(|root| path.starts_with(root))
+            && (!self.head_temp || temp::entry_is_own(path, &self.standalone_temp_roots))
+    }
+
+    /// Whether a rule other than the temporary folder's opens `path` without a
+    /// question.
+    fn admitted_without_temp(
+        &self,
+        operation: AccessOperation,
+        path: &Path,
+        owned_artifact: bool,
+        linked_worktrees: Option<&linked_worktree::Project>,
+    ) -> bool {
+        let exceptions = match operation {
+            AccessOperation::Read => &self.private_stores.read_allow,
+            AccessOperation::Write => &self.private_stores.write_allow,
+        };
+        let scope_denial = self.scope_grants_denial.or_else(scope_grants_denial);
+        self.roots.iter().any(|root| path.starts_with(root))
+            // A linked worktree's verified main checkout is readable without an
+            // ask, but it is not one of the route's roots: writes there ask like
+            // any other write outside every root.
+            || (operation == AccessOperation::Read
+                && self
+                    .standalone_main_roots
+                    .iter()
+                    .any(|root| path.starts_with(root)))
+            || exceptions.iter().any(|root| path.starts_with(root))
+            || (operation == AccessOperation::Read && owned_artifact)
+            || self
+                .library_read_grants
+                .iter()
+                .any(|grant| grant.covers(operation, path))
+            || (scope_denial.is_none()
+                && self
+                    .grants
+                    .iter()
+                    .any(|grant| grant.covers(operation, path)))
+            || (operation == AccessOperation::Read
+                && self.outside_may_ask()
+                && self.mode != ApprovalMode::FullAccess
+                && linked_worktrees.is_some_and(|project| project.admits(path)))
     }
 
     fn describe_floor(&self, path: &Path) -> PolicyFloor {
@@ -1513,7 +1587,15 @@ impl AccessPolicy {
         {
             return AccessDecision::Deny(AccessDenial::Floor);
         }
-        if !self.standalone_temp_guard_roots.is_empty() {
+        if !self.standalone_temp_guard_roots.is_empty()
+            && !(self.head_temp
+                && self.admitted_without_temp(
+                    AccessOperation::Write,
+                    path,
+                    false,
+                    self.linked_worktrees.as_ref(),
+                ))
+        {
             if self
                 .standalone_temp_guard_roots
                 .iter()
@@ -1643,7 +1725,7 @@ impl AccessPolicy {
     pub fn shell_grants(&self, operation: AccessOperation) -> Vec<PathBuf> {
         self.grants
             .iter()
-            .chain(&self.worker_read_grants)
+            .chain(&self.library_read_grants)
             .filter(|grant| {
                 grant.covers(operation, &grant.path)
                     && match operation {
@@ -2047,7 +2129,7 @@ mod tests {
         );
         assert_eq!(policy.outside_worker_checkout(&path), None);
 
-        policy.install_scope_grants(Vec::new(), true);
+        policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
         for path in [&path, &other] {
             assert_eq!(
                 policy.outside_worker_checkout(path),
@@ -2360,7 +2442,7 @@ mod tests {
         };
         let mut existing = policy(root.path(), &root.path().join("store"));
         existing.outside = AccessDecision::Deny(AccessDenial::OutsideRoots);
-        existing.install_scope_grants(vec![grant.clone()], false);
+        existing.install_scope_grants(vec![grant.clone()], Default::default());
         assert_eq!(
             existing.decide(AccessOperation::Read, &outside_path, false),
             AccessDecision::Allow
@@ -2373,7 +2455,7 @@ mod tests {
                 AccessDecision::Deny(AccessDenial::ScopeGrants(ScopeGrantsDenial::NotSessionHost))
             );
             let mut policy = existing.clone();
-            policy.install_scope_grants(vec![grant], false);
+            policy.install_scope_grants(vec![grant], Default::default());
             captured = policy;
         }
         assert_eq!(

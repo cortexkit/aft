@@ -8528,15 +8528,22 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
-        if let crate::access_policy::AskRoute::Plugin { scope, .. } =
-            crate::access_policy::current_ask_route()
-        {
+        // The session whose own scratch the temp guards let this call use.
+        let scratch_session = match crate::access_policy::current_ask_route() {
+            crate::access_policy::AskRoute::Plugin { scope, .. } => {
+                Some(scope.session().to_owned())
+            }
+            _ if matches!(decision, AccessDecision::Deny(AccessDenial::UnsafeTemp(_))) => {
+                linked_worktree::head_session().map(|session| session.to_string())
+            }
+            _ => None,
+        };
+        if let Some(session) = scratch_session {
             if !matches!(
                 decision,
                 AccessDecision::Allow | AccessDecision::Deny(AccessDenial::Floor)
             ) {
                 let registry = self.bash_background.clone();
-                let session = scope.session().to_owned();
                 // Ownership is judged on the entry the tool names. A read opens
                 // the fully resolved target, so `identity` is that entry. A write
                 // is judged on the requested spelling with its parent resolved
@@ -8596,6 +8603,34 @@ impl AppContext {
                 return Err(response);
             }
         }
+        // A read of the session's own scratch that no longer exists (cleanup
+        // removes it when the command exits) has nothing to grant. Answer
+        // not-found rather than raising a permission ask, or calling it
+        // another session's.
+        let judged_as_scratch = match &decision {
+            AccessDecision::Ask => allow_approval,
+            AccessDecision::Deny(AccessDenial::UnsafeTemp(_)) => {
+                linked_worktree::head_session().is_some()
+            }
+            _ => false,
+        };
+        if judged_as_scratch && operation == AccessOperation::Read && !preserve_final {
+            if let Some(session) = artifact_session {
+                if self
+                    .bash_background
+                    .is_session_missing_scratch_path(session, &identity)
+                {
+                    return Err(crate::protocol::Response::error(
+                        req_id,
+                        "not_found",
+                        format!(
+                            "file not found: {}; task scratch is removed when its command exits",
+                            original.display()
+                        ),
+                    ));
+                }
+            }
+        }
         match decision {
             AccessDecision::Allow => {
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
@@ -8609,26 +8644,6 @@ impl AppContext {
                 } else {
                     operation
                 };
-                // A read of the session's own scratch that no longer exists
-                // (cleanup removes it when the command exits) has nothing to
-                // grant. Answer not-found rather than raising a permission ask.
-                if operation == AccessOperation::Read {
-                    if let Some(session) = artifact_session {
-                        if self
-                            .bash_background
-                            .is_session_missing_scratch_path(session, &identity)
-                        {
-                            return Err(crate::protocol::Response::error(
-                                req_id,
-                                "not_found",
-                                format!(
-                                    "file not found: {}; task scratch is removed when its command exits",
-                                    original.display()
-                                ),
-                            ));
-                        }
-                    }
-                }
                 let read = (operation == AccessOperation::Read
                     && !matches!(purpose, ReadPathPurpose::Revision))
                 .then_some(ReadAsk {

@@ -4,13 +4,25 @@ use super::*;
 use aft_engine::access_policy::{ApprovalMode, ACCESS_ASK_REQUIRED, PERMISSION_ASK_UNAVAILABLE};
 
 /// The refusal code of a file tool's path check on `route`, or `None` when
-/// the tool may go ahead.
+/// the tool may go ahead. The test's own folders lie in the temporary folder,
+/// which a main agent may use; here they are ordinary folders.
 fn file_check(
     ctx: &AppContext,
     route: &RouteIdentity,
     path: &Path,
     operation: AccessOperation,
 ) -> Option<String> {
+    file_check_with_temp(ctx, route, path, operation, Vec::new())
+}
+
+fn file_check_with_temp(
+    ctx: &AppContext,
+    route: &RouteIdentity,
+    path: &Path,
+    operation: AccessOperation,
+    temp: Vec<PathBuf>,
+) -> Option<String> {
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(temp);
     let _io = crate::fixture_io::enter();
     let read = operation == AccessOperation::Read;
     let result = call_policy::with_tool_call_policy(
@@ -335,4 +347,113 @@ fn refused_hand_over_tells_the_head_how_to_get_the_folder() {
     )
     .unwrap();
     assert_eq!(refusal("write"), "allow_paths[0]: head_not_held. You don't have write access to this folder yourself, so you can't give it to a worker.");
+}
+
+#[test]
+fn head_uses_the_temporary_folder_under_ask_with_the_plugins_guards() {
+    let (dir, ctx, head, worker) = default_fixture();
+    let base = policy_path(dir.path());
+    let temp = base.join("temp");
+    std::fs::create_dir(&temp).unwrap();
+    let outside = base.join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    let file = temp.join("notes.txt");
+    std::fs::write(&file, "fixture").unwrap();
+    let database = temp.join("state.sqlite");
+    std::fs::write(&database, "fixture").unwrap();
+    let linked = temp.join("linked.txt");
+    std::fs::hard_link(&outside, &linked).unwrap();
+    let check = |route: &RouteIdentity, path: &Path, operation| {
+        file_check_with_temp(&ctx, route, path, operation, vec![temp.clone()])
+    };
+    let run = basal_session_run(&head, false);
+    let mut flow = copied_identity(&head);
+    flow.scope.as_mut().unwrap().attributes.flow_id = Some("flow".into());
+    let flow = RouteIdentity::new(Arc::new(flow));
+    let untrusted = {
+        let mut data = copied_identity(&head);
+        data.trust = BindTrust::Untrusted;
+        RouteIdentity::new(Arc::new(data))
+    };
+    set_outside(&ctx, OutsideProject::Ask);
+    for operation in BOTH {
+        for route in [&head, &run] {
+            assert_eq!(check(route, &file, operation), None);
+            assert_eq!(check(route, &temp.join("new.txt"), operation), None);
+        }
+        for guarded in [&database, &linked] {
+            assert_eq!(
+                check(&head, guarded, operation).as_deref(),
+                Some("unsafe_temp_path"),
+                "{guarded:?}"
+            );
+        }
+        for route in [&worker, &flow] {
+            assert_eq!(
+                check(route, &file, operation).as_deref(),
+                Some(ACCESS_ASK_REQUIRED)
+            );
+        }
+        assert_eq!(
+            check(&untrusted, &file, operation).as_deref(),
+            Some("path_outside_root")
+        );
+        assert_eq!(
+            check(&head, &outside, operation).as_deref(),
+            Some(ACCESS_ASK_REQUIRED)
+        );
+    }
+    #[cfg(unix)]
+    {
+        let link = temp.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        for operation in BOTH {
+            assert_eq!(
+                check(&head, &link, operation).as_deref(),
+                Some(ACCESS_ASK_REQUIRED),
+                "the place a link leads to counts"
+            );
+        }
+    }
+    // The allowance is for the head's own file tools, not for its workers.
+    let raw = json!([{"path":temp,"mode":"read"}]);
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(vec![temp.clone()]);
+    let refused = remote_policy::catalog(catalog_request(raw), &worker, &ctx).unwrap_err();
+    assert_head_not_held(&refused, &temp);
+    set_outside(&ctx, OutsideProject::Refuse);
+    for operation in BOTH {
+        assert_eq!(
+            check(&head, &file, operation).as_deref(),
+            Some("path_outside_root")
+        );
+    }
+}
+
+/// A project and a permission stay as they were for a head whose folders lie
+/// in the temporary folder: the temp guards judge only what they alone open.
+#[test]
+fn temp_guards_leave_a_heads_project_and_permissions_alone() {
+    let (dir, ctx, head, _) = default_fixture();
+    let base = policy_path(dir.path());
+    let approved = base.join("approved");
+    std::fs::create_dir(&approved).unwrap();
+    store::insert(
+        &ctx.db().unwrap().lock().unwrap(),
+        &scope_key(&head),
+        &subtree(&approved, AccessOperation::Write),
+    )
+    .unwrap();
+    set_outside(&ctx, OutsideProject::Ask);
+    for folder in [&head.project_root, &approved] {
+        let file = folder.join("source.txt");
+        std::fs::write(&file, "fixture").unwrap();
+        std::fs::hard_link(&file, folder.join("second.txt")).unwrap();
+        for operation in BOTH {
+            assert_eq!(
+                file_check_with_temp(&ctx, &head, &file, operation, vec![base.clone()]),
+                None,
+                "{folder:?} {operation:?}"
+            );
+        }
+    }
 }

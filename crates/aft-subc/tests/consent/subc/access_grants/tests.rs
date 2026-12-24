@@ -811,6 +811,8 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
         config.semantic.subc_connection_file = Some(connection.clone());
     });
 
+    // These checkouts lie in the temporary folder, which a head may use.
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
     let check = |route: &RouteIdentity, trust, path: &Path, operation, expected: Option<&str>| {
         let _io = crate::fixture_io::enter();
         let req = "linked-worktree-read";
@@ -1088,6 +1090,7 @@ fn outside_project_root_matrix_and_untrusted_bind_decisions() {
     use aft_base::config::OutsideProject;
 
     let (dir, ctx, head, _) = fixture();
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
     let outside = policy_path(&dir.path().join("undecided.txt"));
     std::fs::write(&outside, "no saved grants").unwrap();
     for has_root in [true, false] {

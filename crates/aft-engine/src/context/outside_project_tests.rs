@@ -93,7 +93,8 @@ fn outside_project_read_and_write_matrix() {
             access_grants::set_mode(&conn, &key, ApprovalMode::Ask).unwrap();
         }
         let _scope = access_policy::scope_guard(Some(key.clone()));
-        let _head = access_policy::linked_worktree::head_scope_guard(role == "head");
+        let _head =
+            access_policy::linked_worktree::head_scope_guard((role == "head").then_some("session"));
         let _route = if role == "plugin" {
             plugin_route(&owner)
         } else {

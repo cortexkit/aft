@@ -636,7 +636,7 @@ pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
-    worker: bool,
+    role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
 
@@ -647,7 +647,7 @@ pub struct PolicySnapshot {
 impl PartialEq for PolicySnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.mode == other.mode
-            && self.worker == other.worker
+            && self.role == other.role
             && self.grants == other.grants
             && self.person_could_cover == other.person_could_cover
             && match (
@@ -686,7 +686,7 @@ pub fn policy_snapshot(
         config,
         mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
-        worker: store::is_worker(conn, key)?,
+        role: store::scope_role(conn, key)?,
         person_could_cover: rows.person_could_cover,
     }))
 }
@@ -708,9 +708,9 @@ impl PolicySnapshot {
             .unwrap_or_default();
         let mut policy = AccessPolicy::from_config(&self.config, storage, roots, &home);
         policy.mode = self.mode;
-        // Worker standing reads resolve daemon-owned roots on disk, so they
+        // Built-in library reads resolve daemon-owned roots on disk, so they
         // are installed here rather than while the database lock is held.
-        policy.install_scope_grants(self.grants, self.worker);
+        policy.install_scope_grants(self.grants, self.role);
         policy
     }
 }

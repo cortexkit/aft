@@ -1010,6 +1010,48 @@ fn own_scratch_skips_permission_ask(kind: &str) {
     }
 }
 
+/// The daemon serves many sessions from one process. The temp allowance of a
+/// main agent opens the scratch folders of its own commands only.
+#[test]
+fn head_temp_allowance_keeps_two_sessions_scratch_apart() {
+    use crate::access_policy::{linked_worktree::head_scope_guard, temp};
+
+    let (directory, ctx, scratch, _scope) = scratch_read_context_as("head");
+    let _temp = temp::override_roots_for_test(vec![directory.path().to_path_buf()]);
+    let file = scratch.join("scratch.rs");
+    let free = directory.path().canonicalize().unwrap().join("free.txt");
+    std::fs::write(&free, "shared\n").unwrap();
+    for (session, own) in [("policy-session", true), ("other-session", false)] {
+        let _head = head_scope_guard(Some(session));
+        assert!(ctx.validate_path("temp", &free).is_ok(), "{session}");
+        let mut read = request("read", json!({"file": file}));
+        read.session_id = Some(session.into());
+        let read = crate::commands::read::handle_read(&read, &ctx);
+        let writes = [
+            ctx.validate_path("temp", &file),
+            ctx.validate_write_location("temp", &file),
+            ctx.validate_write_location("temp", &scratch),
+        ];
+        assert_eq!(read.success, own, "{session}: {:?}", read.data);
+        assert_eq!(
+            writes.iter().all(Result::is_ok),
+            own,
+            "{session}: {writes:?}"
+        );
+        if !own {
+            assert_eq!(read.data["code"], "unsafe_temp_path");
+            for write in writes {
+                let refused = write.unwrap_err();
+                assert_eq!(refused.data["code"], "unsafe_temp_path");
+                assert!(refused.data["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("another session's scratch folder"));
+            }
+        }
+    }
+}
+
 #[test]
 fn scratch_read_foreign_and_unregistered_paths_still_ask() {
     let (directory, ctx, scratch, _scope) = scratch_read_context();

@@ -55,31 +55,34 @@ pub fn with_tool_call_policy<T, R>(
     })
 }
 
-/// Let the call read what a head may read without a question. Install it after
+/// Let the call use what a head may use without a question. Install it after
 /// the call's grant denial, which also ends this right.
 pub(super) fn head_scope_guard(
     identity: &RouteIdentity,
     trust: BindTrust,
 ) -> crate::access_policy::linked_worktree::HeadScopeGuard {
-    crate::access_policy::linked_worktree::head_scope_guard(
+    let session = head_session(identity).filter(|_| {
         matches!(trust, BindTrust::FirstParty)
             && crate::access_policy::scope_grants_denial().is_none()
-            && is_head(identity),
-    )
+    });
+    crate::access_policy::linked_worktree::head_scope_guard(session)
 }
 
-fn is_head(identity: &RouteIdentity) -> bool {
+/// The session of the head that `identity`'s calls run for: its own, or that
+/// of the agent whose codemode program it is.
+fn head_session(identity: &RouteIdentity) -> Option<&str> {
     use subc_protocol::scope::ScopeKind;
     let session = match &identity.run_owner {
-        Some(owner) if owner.is_worker_run() => return false,
+        Some(owner) if owner.is_worker_run() => return None,
         Some(owner) => &owner.owner_route,
         None => identity,
     };
-    matches!(session.trust, BindTrust::FirstParty)
+    (matches!(session.trust, BindTrust::FirstParty)
         && !carrier_read_only::restricted(session)
         && session
             .scope
             .as_ref()
             .is_some_and(|stamp| stamp.kind == ScopeKind::Head)
-        && access_grants::scope_grants_denial(session).is_none()
+        && access_grants::scope_grants_denial(session).is_none())
+    .then_some(session.session.as_str())
 }

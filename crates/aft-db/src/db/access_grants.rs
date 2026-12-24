@@ -86,6 +86,31 @@ fn register_agent_kind(
     Ok(())
 }
 
+/// Whom the calls of a live scope run for, as the daemon attested it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeRole {
+    /// A main agent, or a run of its own that names no parent.
+    Head,
+    Worker,
+    /// A session without an attested role, or a run of another scope. It gets
+    /// no built-in capability.
+    #[default]
+    Other,
+}
+
+pub fn scope_role(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<ScopeRole> {
+    let kind: Option<String> = conn.query_row(
+        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
+        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
+    ).optional()?;
+    Ok(match kind.as_deref() {
+        Some("head") => ScopeRole::Head,
+        Some("run") if parent(conn, key)?.is_none() => ScopeRole::Head,
+        Some("worker") => ScopeRole::Worker,
+        _ => ScopeRole::Other,
+    })
+}
+
 /// Only a live daemon-attested worker receives built-in worker capabilities.
 pub fn is_worker(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3 AND a.kind='worker' AND s.ended=0)", params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
@@ -128,16 +153,9 @@ pub fn mode(
     outside: OutsideProject,
 ) -> rusqlite::Result<crate::access_policy::ApprovalMode> {
     use crate::access_policy::ApprovalMode;
-    let kind: Option<String> = conn.query_row(
-        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
-        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
-    ).optional()?;
-    let fallback = if kind.as_deref() == Some("head")
-        || (kind.as_deref() == Some("run") && parent(conn, key)?.is_none())
-    {
-        unstored_head_mode(outside)
-    } else {
-        ApprovalMode::Ask
+    let fallback = match scope_role(conn, key)? {
+        ScopeRole::Head => unstored_head_mode(outside),
+        ScopeRole::Worker | ScopeRole::Other => ApprovalMode::Ask,
     };
     let mut scope = key.clone();
     for _ in 0..16 {

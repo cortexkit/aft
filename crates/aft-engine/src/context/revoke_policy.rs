@@ -20,7 +20,7 @@ impl App {
 pub(super) struct StoredPolicy {
     pub(super) grants: Vec<AccessGrant>,
     pub(super) mode: ApprovalMode,
-    pub(super) worker: bool,
+    pub(super) role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
 
@@ -63,7 +63,7 @@ impl AppContext {
             Ok(StoredPolicy {
                 grants: rows.grants,
                 mode: store::mode(&conn, &scope, outside)?,
-                worker: store::is_worker(&conn, &scope)?,
+                role: store::scope_role(&conn, &scope)?,
                 person_could_cover: rows.person_could_cover
                     && access_policy::scope_grants_denial().is_none(),
             })
