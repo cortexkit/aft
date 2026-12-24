@@ -133,6 +133,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
     let scope = match within_deadline(deadline, || {
         collect_ast_files(
             &req.id,
+            req.session(),
             Some(req.session()),
             "ast_search",
             ctx,

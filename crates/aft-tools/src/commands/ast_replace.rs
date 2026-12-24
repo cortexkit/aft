@@ -265,6 +265,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     let scope = match within_deadline(deadline, || {
         collect_ast_files(
             &req.id,
+            req.session(),
             None,
             "ast_replace",
             ctx,

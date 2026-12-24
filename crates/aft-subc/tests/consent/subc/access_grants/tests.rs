@@ -24,6 +24,9 @@ fn operation(
 #[path = "access_grants_restore_tests.rs"]
 mod slow_restore;
 
+#[cfg(unix)]
+#[path = "found_file_tests.rs"]
+mod found_file;
 #[path = "outside_setting_tests.rs"]
 mod outside_setting;
 
