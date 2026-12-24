@@ -1022,7 +1022,10 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.", json.dumps(self.rehearsal))
 
     def test_reusable_macos_builds_keep_the_release_environment_and_permissions(self):
-        self.assertEqual(self.macos["env"], self.workflow["env"])
+        # The switch for the macOS app concerns only jobs that package a built program.
+        env = {name: value for name, value in self.workflow["env"].items() if name != "AFT_MACOS_APP"}
+        self.assertEqual(self.macos["env"], env)
+        self.assertNotIn("AFT_MACOS_APP", (ROOT / ".github/workflows/_release-macos.yml").read_text())
         self.assertEqual(self.macos["env"]["AFT_BUILD_GIT_SHA"], "${{ github.sha }}")
         self.assertEqual(self.macos["permissions"], self.workflow["permissions"])
         self.assertEqual(self.jobs["build-macos"]["permissions"], self.workflow["permissions"] | {"actions": "read"})
