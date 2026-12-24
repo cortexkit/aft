@@ -662,7 +662,8 @@ impl Caller for Standalone {
 
     fn call(&mut self, tool: &str, arguments: &Value) -> String {
         self.sent += 1;
-        self.aft
+        let reply = self
+            .aft
             .send_with_timeout(
                 &json!({
                     "id": format!("call-{}", self.sent),
@@ -674,7 +675,13 @@ impl Caller for Standalone {
                 .to_string(),
                 PATIENCE,
             )
-            .to_string()
+            .to_string();
+        // The table names files with `/`; JSON doubles Windows's separator.
+        if cfg!(windows) {
+            reply.replace("\\\\", "/")
+        } else {
+            reply
+        }
     }
 }
 
