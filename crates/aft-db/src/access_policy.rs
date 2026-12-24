@@ -524,6 +524,8 @@ pub enum FloorRule {
     CortexkitDatabase,
     CortexkitCredential,
     CortexkitModuleState,
+    /// The runners' folder of saved tool outputs.
+    SavedOutputs,
     AftStorage,
     #[cfg(unix)]
     SessionStore,
@@ -542,6 +544,7 @@ impl FloorRule {
             Self::CortexkitDatabase => "cortexkit_database",
             Self::CortexkitCredential => "cortexkit_credential",
             Self::CortexkitModuleState => "cortexkit_module_state",
+            Self::SavedOutputs => "saved_outputs",
             Self::AftStorage => "aft_storage",
             #[cfg(unix)]
             Self::SessionStore => "session_store",
@@ -564,6 +567,7 @@ impl FloorRule {
             Self::CortexkitModuleState => {
                 "module state store under ~/.local/state/cortexkit/<module>"
             }
+            Self::SavedOutputs => "saved tool outputs of the CortexKit runners",
             Self::AftStorage => "AFT storage directory",
             #[cfg(unix)]
             Self::SessionStore => "session storage directory",
@@ -658,6 +662,10 @@ pub struct AccessPolicy {
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
+    /// The folders where the runners save the whole text of cut tool results.
+    /// Every session's outputs lie there, so only a read of one file that was
+    /// found to belong to the calling session gets past this floor.
+    saved_outputs: Vec<PathBuf>,
 }
 
 fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
@@ -864,6 +872,10 @@ impl AccessPolicy {
                 .collect(),
             private_store_carveouts,
             own_workspace,
+            saved_outputs: cortexkit_data::saved_output_roots(home)
+                .iter()
+                .map(|root| policy_path(root))
+                .collect(),
         }
     }
 
@@ -1239,6 +1251,12 @@ impl AccessPolicy {
                 return Some(login_floor(login));
             }
         }
+        // Not even a project or a grant above the folder opens it.
+        if !(operation == AccessOperation::Read && owned_artifact) {
+            if let Some(floor) = self.saved_outputs_floor(path, contains) {
+                return Some(floor);
+            }
+        }
         // Project roots and capability grants cannot admit AFT's SQLite files:
         // closing a second descriptor releases the process's SQLite locks.
         // Ownership-checked task output keeps its separate, non-SQLite read path.
@@ -1331,9 +1349,29 @@ impl AccessPolicy {
             return None;
         }
         let floor = self
-            .closed_cortexkit_data_floor(path, floor_contains_resolved)
+            .saved_outputs_floor(path, floor_contains_resolved)
+            .or_else(|| self.closed_cortexkit_data_floor(path, floor_contains_resolved))
             .or_else(|| self.cortexkit_file_floor(AccessOperation::Write, path))?;
         self.cortexkit_file_denial_message(&floor, path, path)
+    }
+
+    /// The folders of saved tool outputs that this policy closes.
+    pub fn saved_outputs(&self) -> &[PathBuf] {
+        &self.saved_outputs
+    }
+
+    fn saved_outputs_floor(
+        &self,
+        path: &Path,
+        contains: fn(&Path, &Path) -> bool,
+    ) -> Option<PolicyFloor> {
+        self.saved_outputs
+            .iter()
+            .find(|root| contains(path, root))
+            .map(|root| PolicyFloor {
+                path: root.clone(),
+                rule: FloorRule::SavedOutputs,
+            })
     }
 
     fn closed_cortexkit_data_floor(
@@ -1422,7 +1460,12 @@ impl AccessPolicy {
                     return Some(login_floor(login));
                 }
             }
-            for floor in self.absolute_floor.iter().chain(&self.private_stores.deny) {
+            for floor in self
+                .absolute_floor
+                .iter()
+                .chain(&self.private_stores.deny)
+                .chain(&self.saved_outputs)
+            {
                 if floor_contains(floor, path) {
                     if let Some(matched) =
                         self.floor_for_path_using(operation, floor, false, false, view)
@@ -1716,6 +1759,7 @@ fn cortexkit_data_denial_message(rule: FloorRule, path: &Path) -> Option<String>
         FloorRule::CortexkitModuleData => format!("AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '{path}'."),
         FloorRule::CortexkitBusDataWrite => format!("path '{path}' is in a CortexKit message-bus data folder. AFT's file tools never write there, because the module rewrites these files while it runs."),
         FloorRule::CortexkitDatabase => format!("path '{path}' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+        FloorRule::SavedOutputs => format!("path '{path}' is in the folder for saved tool outputs. Only `read`, `grep` and shell commands open a file there, and only for the session it was saved for. Nothing can change it."),
         FloorRule::CortexkitCredential => format!("path '{path}' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
         _ => return None,
     })

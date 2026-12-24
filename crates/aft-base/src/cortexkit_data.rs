@@ -18,6 +18,51 @@ pub fn data_roots(home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folder in a CortexKit data folder that holds the whole text of tool
+/// results which a runner had to cut for its model. The runners write these
+/// files; AFT opens one only for the session it was saved for.
+pub const SAVED_OUTPUTS: &str = "tool-outputs";
+
+/// The [`SAVED_OUTPUTS`] folder of every place that can be this user's CortexKit
+/// data folder. The runners use the folder that all CortexKit programs share,
+/// which on Windows is not among [`data_roots`].
+pub fn saved_output_roots(home: &Path) -> Vec<PathBuf> {
+    use cortexkit_paths::dirs::{with_env, SystemEnv};
+
+    let mut roots = data_roots(home);
+    if let Ok(shared) = with_env(&SystemEnv).cortexkit_data_dir() {
+        if !roots.contains(&shared) {
+            roots.push(shared);
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    roots.extend(test_data_folders::current());
+    roots
+        .into_iter()
+        .map(|root| root.join(SAVED_OUTPUTS))
+        .collect()
+}
+
+/// More CortexKit data folders for tests that run inside one process, where
+/// the environment that names the real one is shared.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_data_folders {
+    use std::path::PathBuf;
+    use std::sync::RwLock;
+
+    static FOLDERS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+    /// Add a temporary folder, as a resolved path, for the rest of the process.
+    pub fn add(folder: PathBuf) {
+        FOLDERS.write().unwrap().push(folder);
+    }
+
+    pub(crate) fn current() -> Vec<PathBuf> {
+        FOLDERS.read().unwrap().clone()
+    }
+}
+
 /// The working folder that `path` is or lies in, when it is one of an agent
 /// whose project has no folder of its own:
 /// `prefrontal/agents/<agent id>/workspace` under `data_root`. Both paths must
