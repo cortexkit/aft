@@ -613,6 +613,8 @@ fn run(
                     seams::DrainingGate::PlatformCancelBeforeDrain,
                 ));
                 if seams::stop_draining_worker(&root) {
+                    // Stands for a process that ends, so nothing goes on here.
+                    cancel.abort();
                     return;
                 }
             }
