@@ -639,6 +639,15 @@
           "format": "uint64",
           "minimum": 0
         },
+        "priority": {
+          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "type": "string",
+          "enum": [
+            "low",
+            "normal"
+          ],
+          "default": "low"
+        },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
           "type": "boolean",
@@ -1626,6 +1635,15 @@
                 "type": "integer",
                 "format": "uint64",
                 "minimum": 0
+              },
+              "priority": {
+                "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                "type": "string",
+                "enum": [
+                  "low",
+                  "normal"
+                ],
+                "default": "low"
               },
               "linux_scope": {
                 "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",

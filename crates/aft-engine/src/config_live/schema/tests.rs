@@ -449,7 +449,7 @@ fn config_settings_visible_stack_settings_have_levels() {
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
     // The page excludes secrets, secrets.local, and secrets.local.enabled.
-    assert_eq!(counts, [15, 78, 30]);
+    assert_eq!(counts, [15, 79, 30]);
 
     for (path, expected) in [
         ("indexes", "simple"),
