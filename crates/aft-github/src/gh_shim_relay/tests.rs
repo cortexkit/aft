@@ -2192,6 +2192,45 @@ fn read_relay_uses_github_read_and_the_ticket_scope_without_identity_fields() {
     }
 }
 
+/// An older Service Connections gets reads without a digest and doesn't know
+/// which reads AFT's vocabulary denies, so AFT refuses them itself.
+#[test]
+fn read_relay_sends_nothing_for_a_read_that_the_vocabulary_denies() {
+    let session = "ses-read-denied";
+    let ticket = crate::gh_shim_ticket::ScopedTicket::issue(session, "read-call", "/p");
+    let read = |path: &str| {
+        let transport = FakeTransport::scoped();
+        let mut params = read_params(ticket.value().unwrap());
+        params["request"]["args"]["path"] = json!(path);
+        params["request"]["args"]["query"] = json!({"per_page": "100"});
+        let scopes = scopes_for(session, Some(read_worker_stamp()));
+        let (reply, _) = run_with_scopes(&transport, READ_REQUEST_OPERATION, params, &scopes);
+        assert!(reply.ok, "{path}: {:?}", reply.data);
+        (reply.data, transport.calls().len())
+    };
+    for path in [
+        "actions/secrets",
+        "code-scanning/alerts",
+        "collaborators",
+        "hooks",
+        "actions/runners",
+        "traffic/views",
+    ] {
+        let (reply, calls) = read(path);
+        assert_eq!(calls, 0, "{path}");
+        assert_eq!(
+            reply["error"],
+            json!({
+                "code": ACTION_DIGEST_UNSUPPORTED,
+                "transmission": "not_sent",
+                "reason": REASON_NO_MATCHING_READ,
+            }),
+            "{path}"
+        );
+    }
+    assert_eq!(read("collaborators/octocat/permission").1, 1);
+}
+
 #[test]
 fn read_relay_logs_only_the_admitted_get_path_template() {
     let session = "ses-read-path-log";

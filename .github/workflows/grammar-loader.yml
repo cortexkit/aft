@@ -50,7 +50,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
       - name: Default build needs neither Wasmtime nor CMake
         run: |
           absent="$RUNNER_TEMP/aft-no-cmake"
@@ -107,7 +109,7 @@ jobs:
         if: runner.os == 'Windows'
 
       - name: Toolchain
-        run: rustup update stable && rustup default stable
+        run: rustup toolchain install 1.100.1 && rustup default 1.100.1
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh

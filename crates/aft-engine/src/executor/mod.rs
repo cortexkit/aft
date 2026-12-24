@@ -85,3 +85,6 @@ mod tests;
 
 #[cfg(test)]
 mod url_fetch_tests;
+
+#[cfg(test)]
+mod bind_passing_tests;

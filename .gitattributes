@@ -81,6 +81,7 @@ crates/aft/tests/fixtures/secret_basic_auth_vectors_v1/** -text
 crates/aft/tests/fixtures/cingulate_consent_v1_1/** -text
 crates/aft/tests/fixtures/ssh-version/** -text
 crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
+crates/aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/** -text
 # Store-diet parity compares raw golden bytes and hashes source-derived facts.
 # Preserve fixture/oracle blobs verbatim even with Windows core.autocrlf=true;
 # gzip captures must remain binary, and source byte offsets must not drift.
@@ -101,6 +102,7 @@ crates/aft-index/tests/fixtures/imports_ts.ts -text
 # checked against sha256 digests of their LF bytes, so they must stay LF on
 # Windows too.
 crates/secret-rules/src/scope/public_suffix_list.dat text eol=lf
+crates/secret-rules/src/scope/public_suffix_rules.txt text eol=lf
 crates/secret-rules/tests/vectors/** text eol=lf
 # Shared contract vectors under test-vectors/ are published with SHA256SUMS
 # of their exact bytes and compared byte-for-byte against our serializers,

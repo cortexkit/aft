@@ -209,7 +209,8 @@ if [ "$(uname -s)" = "Darwin" ]; then
   KEEP_UUIDS=" "
   for f in "$(dirname "$DEPLOY")"/ck-aft* $(ls -t "$STAGING" | grep -E '^ck-aft\.[0-9a-f]{16}$' | head -3 | sed "s|^|$STAGING/|"); do
     [ -f "$f" ] || continue
-    uuid="$(dwarfdump --uuid "$f" 2>/dev/null | awk '/arm64/ { gsub("-", "", $2); print $2; exit }')"
+    # Files beside the program, such as its format versions, have no UUID.
+    uuid="$(dwarfdump --uuid "$f" 2>/dev/null | awk '/arm64/ { gsub("-", "", $2); print $2; exit }' || true)"
     [ -n "$uuid" ] && KEEP_UUIDS="$KEEP_UUIDS$uuid "
   done
   pruned=0
@@ -237,6 +238,11 @@ if [ "$SKIP_BUILD" -eq 0 ] && [ "$CARD_REVISION" != "$AFT_BUILD_GIT_SHA" ]; then
 fi
 HASH="$(shasum -a 256 "$TMP" | awk '{print $1}')"
 CARD="ck-aft.${HASH:0:16}"
+# Asked of $TMP, like the storage floor, so the staged card itself never runs.
+if ! ck_aft_write_format_versions "$STAGING" "$CARD" "$TMP"; then
+  rm -f "$TMP"
+  exit 2
+fi
 mv "$TMP" "$STAGING/$CARD"
 # The sidecar is written from the final name so `shasum -c` matches as-is.
 # The placer verifies `$CARD.sha256`; the `.postsign` copy keeps the name
@@ -248,7 +254,6 @@ mv "$TMP" "$STAGING/$CARD"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   git rev-parse HEAD > "$STAGING/$CARD.source"
 fi
-ck_aft_write_format_versions "$STAGING" "$CARD" "${CARD_REVISION:-HEAD}" || exit 2
 # Owner declaration of the current card, so the placement gate reads it as
 # declared rather than inferring the newest card from mtimes. One shasum-shaped
 # line plus a UTC stamp; the gate treats it as inert if absent.

@@ -1,0 +1,67 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "sudo env a=1 nice -n 5 rm -r /home/ada/archive",
+        "argv": [
+          "sudo",
+          "env",
+          "a=1",
+          "nice",
+          "-n",
+          "5",
+          "rm",
+          "-r",
+          "/home/ada/archive"
+        ]
+      },
+      {
+        "text": "env a=1 nice -n 5 rm -r /home/ada/archive",
+        "argv": [
+          "env",
+          "a=1",
+          "nice",
+          "-n",
+          "5",
+          "rm",
+          "-r",
+          "/home/ada/archive"
+        ]
+      },
+      {
+        "text": "nice -n 5 rm -r /home/ada/archive",
+        "argv": [
+          "nice",
+          "-n",
+          "5",
+          "rm",
+          "-r",
+          "/home/ada/archive"
+        ]
+      },
+      {
+        "text": "rm -r /home/ada/archive",
+        "argv": [
+          "rm",
+          "-r",
+          "/home/ada/archive"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive",
+        "access": "write",
+        "of": "folder"
+      }
+    ],
+    "unreadable": []
+  }
+}

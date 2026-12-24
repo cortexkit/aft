@@ -10,7 +10,7 @@ mod commands;
 mod lines;
 mod numbers;
 mod words;
-use super::{executable_case::ExecutableNames, indirect::ShellSyntax};
+use super::{executable_case::ExecutableNames, indirect::ShellSyntax, scan_report};
 use commands::{Assignment, CommandCheck};
 pub(super) use numbers::integer;
 pub(super) use words::{bare_comparison_word, locale_quote};
@@ -88,8 +88,13 @@ struct Checker<'a> {
 pub(super) fn trusted_boundaries(root: Node<'_>, source: &str, syntax: ShellSyntax) -> bool {
     // The Bash grammar does not model zsh, whether it runs the line or a payload.
     if syntax == ShellSyntax::Zsh {
+        scan_report::note(scan_report::Reason::StartsOtherShell, None);
         return false;
     }
+    scan_report::parsed(boundaries_match(root, source, syntax).then_some(())).is_some()
+}
+
+fn boundaries_match(root: Node<'_>, source: &str, syntax: ShellSyntax) -> bool {
     if source.bytes().any(|b| matches!(b, b'\0' | b'\r' | 11 | 12)) {
         return false;
     }
@@ -126,6 +131,7 @@ pub(super) fn check(
     check_local_paths: bool,
 ) -> Option<Readable> {
     let classify = |launch_names: Option<&HashSet<String>>| {
+        scan_report::begin_check();
         let mut checker = Checker {
             source,
             syntax,
@@ -238,6 +244,12 @@ impl<'a> Checker<'a> {
     }
 
     fn statement(&mut self, node: Node<'_>, local: bool) -> Option<()> {
+        scan_report::checkpoint();
+        self.check_statement(node, local)
+            .or_else(|| scan_report::cannot_read(node, self.source))
+    }
+
+    fn check_statement(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if node.is_error() || node.is_missing() {
             return None;
         }

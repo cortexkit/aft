@@ -397,10 +397,25 @@ impl LspManager {
         }
         let generations = client.registered_document_provider_generations(file);
         if !generations
-            .into_iter()
-            .eq(pulls.pulls.iter().map(|(generation, _)| *generation))
+            .iter()
+            .eq(pulls.pulls.iter().map(|(generation, _)| generation))
         {
-            self.diagnostics.mark_stale_for_server_file(key, file);
+            // Another pull may already have stored a report from the providers
+            // registered now. This reply from replaced providers must not
+            // withdraw it: no later event would ask for the report again.
+            let current_report_stored = self
+                .diagnostics
+                .report_for_server_file(key, file)
+                .and_then(|entry| entry.provider_results.as_ref())
+                .is_some_and(|results| {
+                    results.instance == pulls.instance
+                        && generations
+                            .iter()
+                            .eq(results.stamps.iter().map(|stamp| &stamp.generation))
+                });
+            if !current_report_stored {
+                self.diagnostics.mark_stale_for_server_file(key, file);
+            }
             return failed("document_diagnostics_not_registered");
         }
         let previous = previous

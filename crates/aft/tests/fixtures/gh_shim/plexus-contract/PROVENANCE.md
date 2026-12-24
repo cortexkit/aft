@@ -3,7 +3,9 @@
 Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
 `crates/plexus-core/tests/fixtures/gh_shim_wire/`:
 
-- `README.md` and 27 `replies-contract/` vectors: commit
+- `README.md`: Service Connections' handover of 2026-12-24, which adds the
+  requests on workflow runs. It came without a commit id.
+- 27 `replies-contract/` vectors: commit
   `92aeb8771f5ecfb7c86a5048cbd2c68f6e3c3eb8` (2026-11-08), which carries
   `092b2776` ("github catalog: dequeue sends GitHub's id input field"). Only
   `pr-dequeue-own.json` and `pr-dequeue-graphql-errors.json` changed since
@@ -16,12 +18,17 @@ Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
 - `bot-request-replies-v1/` (2 vectors): commit `e288d0edcf8a` (2026-12-14,
   tag `bot-request-replies-v1`), Service Connections' replies for a bot write
   held for approval and for an expired approval.
-- `requests-contract/` (162 vectors): base import of 159 vectors from commit
+- `bot-request-runs-v1/` (`README.md`, `SHA256SUMS` and `samples.json`):
+  the same handover of 2026-12-24. Requests on workflow runs with GitHub's
+  answers and Service Connections' replies.
+- `requests-contract/` (203 vectors): base import of 159 vectors from commit
   `3a702b4dc39eca2013407c8bed82b2adc5bc968b` (2026-10-29,
   "mason: add owned bot pull request merge queue operations"), with four
-  numeric-refusal vectors replaced and three added from commit `d99c317f`.
+  numeric-refusal vectors replaced and three added from commit `d99c317f`,
+  and 41 vectors for `run cancel`, `run rerun` and `workflow run` added from
+  the handover of 2026-12-24.
 
-The README and reply vectors replace the earlier contract import from Plexus
+The reply vectors replace the earlier contract import from Plexus
 commit `0025bdf6cdca8c2d9c6aa10409df9424260d7b5e`
 ("mason: refuse foreign-PR review-thread resolves").
 As in the previous vendoring, Plexus's AFT-derived `requests/` captures and
@@ -43,7 +50,7 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 
 | Path | SHA-256 |
 | --- | --- |
-| `README.md` | `cda24bab7c08fb2caf7b5b7542ece62629a22d2f6645f47ff69731ff61cc03c4` |
+| `README.md` | `4d04b43ea992754f9a3a01d9a232468262bb3d2a9fdd9497ad3eb45f3a0f9823` |
 | `replies-contract/comment-edit-pre-read-unknown.json` | `f46647cf863fdeb0919f38df2e530df1ac1860a5b88462defbc19aad038a8331` |
 | `bot-request-replies-v1/issue-create-approval-expired.json` | `8d066f5cc8e9bd821710a27cd6b2f6ea5fe7a5251afd807169eb7c0e568cc17e` |
 | `bot-request-replies-v1/issue-create-pending-approval.json` | `29c79b3b7757491d268d7390a4b099b5a80e951da24d65818b45c832ddc42b68` |
@@ -75,6 +82,9 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `replies-contract/stack-unstack-pr-not-own.json` | `3ac6c70c153772efeeec861640ad85689e84176b08a037806b8595fc5ff502d5` |
 | `replies-contract/stack-unstack-stack-read-incomplete.json` | `bf81bb341d8fa14d83140bccb98e1877635a787da8f51d6665fc255f52c88bee` |
 | `replies-contract/unresolve-thread-repository-mismatch.json` | `fa00db99df7a386d17e23ffabe5cc7f563137c51b3adcdd0b02fc77028578e46` |
+| `bot-request-runs-v1/README.md` | `25a241083fc4524c5ca1dd082fa5f67f4bd67df15589a4e618537efabfde27e0` |
+| `bot-request-runs-v1/SHA256SUMS` | `17cdacf778cefdd9bf242996e2acdd8c7648d6a394094699114c45cb7e110688` |
+| `bot-request-runs-v1/samples.json` | `e0825b902d491fc81652bf9e0b9c80def69195c9370c63b49506f8c2eb5d2ea9` |
 | `requests-contract/accepted-close-issue.json` | `84724715a3bcbad824af0fb9efd60216cedef4986b6b89f8020b5e51c14fba62` |
 | `requests-contract/accepted-close-pr.json` | `b21a42f6b45f435ef533f39b23634dbb80791c53224a4d6050762ddc7b3ea95a` |
 | `requests-contract/accepted-comment-edit-last-issue.json` | `e21be35c07cfe8410aff80ccd68e68701c09e58ae4360821dff76c302190fc43` |
@@ -98,17 +108,30 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/accepted-reopen-pr.json` | `385b528139a80ac0e3e0c80a004e80bcfda6948343b7efcf61ef94bd4d44f742` |
 | `requests-contract/accepted-resolve-thread.json` | `6914e9e5ade17d7f606e7ab75c4db3a0a795e2fe83671b1d017cda7a35bb8217` |
 | `requests-contract/accepted-review-reply.json` | `e5e3c74ad65de918ec6d5397ef8334c8831e006ee52845330ac3876d0cc80008` |
+| `requests-contract/accepted-run-cancel-force.json` | `a900acebb351a1951ddb4871b8024baea261b79977f04816733a9e1c0a8db889` |
+| `requests-contract/accepted-run-cancel.json` | `3c13ea33623a49d1d69d36a731b7425e96a66b1ed2d4b80219b8e40d12e74e43` |
+| `requests-contract/accepted-run-rerun-debug.json` | `3aadf989a3c5c9f3c39cdac931f6a3c1d5206e5db9ee4d5277bb2f5e28464861` |
+| `requests-contract/accepted-run-rerun-failed.json` | `a41f9ee6948379999b35654000c42a9523b149abdd90d7b3986157a00db5073e` |
+| `requests-contract/accepted-run-rerun-job.json` | `b38742b3c072e9c1157e5001720d72f15f4cea93513ad8c02e83b511f79ba124` |
+| `requests-contract/accepted-run-rerun.json` | `b8c17c7f744753845553ee1197b1a651a4dc3bcdb63ef34019c5c19b468df248` |
 | `requests-contract/accepted-stack-add.json` | `3b9145935df4ee38af8d3745fe18a36b602d62bba9a512be6e31866b9d8690d8` |
 | `requests-contract/accepted-stack-create.json` | `c777ceca419fc5911a5586c455b6e7b4706327c410f1a54f25da99557fb34e0d` |
 | `requests-contract/accepted-stack-unstack.json` | `6ca11bed24ad893ddf0cbfa92bbdbbae9ddba27b65bc0cd3b0c8d31eb0e6b43b` |
 | `requests-contract/accepted-unresolve-thread.json` | `0daffc3b1bcd55c11ebefbccfc677ad2ccc1a5172c46f2411149f583a248db3e` |
+| `requests-contract/accepted-workflow-run-number.json` | `fd8964d6764f7e50b4e6b06a02ead87c2b4e9009f1e7ab6bb2ab14d1f6e61ad1` |
+| `requests-contract/accepted-workflow-run.json` | `c226c3255cfbb347cc8729f42d145833e85dc79a8202e9bac862b088c0355bbe` |
 | `requests-contract/refused-any-kind-full-name.json` | `e4b114d38184364872f917cdd020510f93c4f2aefa89efc447d8bca9a3318bfc` |
 | `requests-contract/refused-any-kind-owner.json` | `088aaf0eb5e0bf8fcce390168b17fcd4810868fd2d4a1a30db13ac94c55b5a71` |
 | `requests-contract/refused-any-kind-path-repository.json` | `969f3b6fa4e6e173eef43dac570fc37fe2e6945e1fd35f74c9c648fd9786350e` |
 | `requests-contract/refused-any-kind-repo.json` | `8e39578f5c2100ce570a3c5d01528e96c023022c0b5eceae7251b66534cbab59` |
 | `requests-contract/refused-any-kind-repositories.json` | `16dfcfd9322adc38e7bebf82fb74c9807db1eadb8ef61ba1fc279e16ff25be2b` |
 | `requests-contract/refused-any-kind-target-repository.json` | `51187f4f89e86f4c5c2ef893688a2bf66243e3c1611174f3a2567bec96be802d` |
+| `requests-contract/refused-body-field-run-cancel.json` | `2e6ce2b7d3bdecd5e22e2d86241d814f29df1e087fb244fdd214572e072a5caa` |
+| `requests-contract/refused-body-field-run-rerun.json` | `105d040e20a6447b3e03b1e8989da122532abbb5192794d7485309a07ebc9d55` |
+| `requests-contract/refused-body-field-workflow-run.json` | `08cd59c1fd7e3b29a049dae25f2d7961e8c87cbb8c180e1458d2309752554049` |
 | `requests-contract/refused-body-pr-dequeue.json` | `68816b8f60c8cb5d8aab2d729c68578ab8809dcd8432528e96da734752e077eb` |
+| `requests-contract/refused-body-type-run-rerun.json` | `531d17ea41030099ce09b4cffd597ce8abba2c5021dc55159ad2bed47ec95c94` |
+| `requests-contract/refused-both-ids-run-rerun.json` | `ba12a8cf2ecb86c6210f7a7a9352831702e588be37475cf48b8dd81188602b63` |
 | `requests-contract/refused-close-body-field.json` | `fd1d9bb0d3a46376f9363d07e4299806859f835479a6fa587336a60152714fd7` |
 | `requests-contract/refused-close-comment-wrong-type.json` | `5cd228075ac718cf3ad81a0a9545cdf837454870264929300c336f970cbd5000` |
 | `requests-contract/refused-close-title-field.json` | `a703f191f33c8a7e2806af4aa42ebda1695e5b49a91fe7e9e8194e5f46ca50bd` |
@@ -117,17 +140,31 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-comment-edit-comment-id-not-numeric.json` | `298644713688f8b0bad7cefeb29a6043424f80257621d0a0b7bdb82a86786836` |
 | `requests-contract/refused-comment-edit-comment-id-url.json` | `5ba3e74249dd41a3fa964800e9407ab180f9369afdbf9d4342945140b1f41f8b` |
 | `requests-contract/refused-comment-number-not-numeric.json` | `5f0f425ee1847127bb8fa3e8b2b87078fee96b3d0c22e02e1295c9eb025cdf08` |
+| `requests-contract/refused-debug-type-run-rerun.json` | `e04b78a85a207a730f1b736d7984ffeaad6f4466e295931ea70b51fd1551b6a7` |
+| `requests-contract/refused-failed-job-run-rerun.json` | `8facc8da29a973bad7a6b9a5a38b3d2e46a5184eeabbc6e0e878230063cdc059` |
+| `requests-contract/refused-failed-type-run-rerun.json` | `a1ebbb0c9526a4f8db7ba836f82bdeb5734cb1bff20627e28b3b931ccd4ee9f0` |
+| `requests-contract/refused-force-type-run-cancel.json` | `7b077e9aafc7797c964cc55b676acce2b1cc7acfaf7c33daea03addf81630134` |
+| `requests-contract/refused-inputs-count-workflow-run.json` | `440bec6bd22f181916ed1524424a9a9ba862ec33a8dc3e712e5fdf941269f1ec` |
+| `requests-contract/refused-inputs-type-workflow-run.json` | `42e402e6d363b45bed3063a80c7248fed8c571a9dd6810355ac86ad2406822de` |
+| `requests-contract/refused-inputs-value-type-workflow-run.json` | `895d563e354987a6859e134fc905da46e846d0b1d8d13726db7b9df152968b77` |
 | `requests-contract/refused-issue-comment-number-hash.json` | `d0bfa1704ab1541efb2586e7d8e1f3c172d2c0e04c071ca8ff9fdb4726947c4d` |
 | `requests-contract/refused-issue-create-body-wrong-type.json` | `8513194a53f9399dabac53db641dc52b204cc38310290a2c77dfd0d728cc701d` |
 | `requests-contract/refused-issue-edit-add-labels-not-array.json` | `568945433b7bec35417937943ac41037887996089d7e6c364c3a0cf4886247c4` |
 | `requests-contract/refused-issue-edit-labels-non-string.json` | `269cc2aac5b64eb51c42987c199007e2c7be29b46fff22293bf0e47b44a2d610` |
 | `requests-contract/refused-issue-edit-milestone.json` | `934719cfed4055df1d20798a15cac8b71b9e4e6d683f654c559e5283fc165460` |
 | `requests-contract/refused-issue-edit-state.json` | `7facb615f6af0e270641836548cb0c50d6b4f2c387443f59c2572fdc2c3e7f3d` |
+| `requests-contract/refused-job-id-run-cancel.json` | `76fef1b0ea353391c91c2c59d8e5ef0b719b9e6d2fd5d6d24c171bcc2c7a9b77` |
 | `requests-contract/refused-jump-pr-dequeue.json` | `9eb7d9fec56200a3cfafc60fc2764db8777e03e4ea4a7de86817a1e3ed86f7da` |
 | `requests-contract/refused-jump-pr-enqueue.json` | `1f4745cb860916ac492053b39fb01bac2875036531bd7eb2728077586b74b217` |
+| `requests-contract/refused-missing-body-workflow-run.json` | `8532e1671c09e025dc5a37b34e4538605c211ab85143e2ebbcf8a36c49363523` |
+| `requests-contract/refused-missing-id-run-rerun.json` | `c01c22b053283bcae4ad6896cbdfd4c9628d0a81c7eee13c5885c9b11ed3d12e` |
 | `requests-contract/refused-missing-number-pr-dequeue.json` | `ac6abb11ef3330d78bde9e97c460b1e9cee4c78b8871c6acf40cf265badfdc7b` |
 | `requests-contract/refused-missing-number-pr-enqueue.json` | `a0d4fae2955e3c56cdcbab17a4adba9bcaa9a99d9bbc0a375ca692068fd5c959` |
+| `requests-contract/refused-missing-ref-workflow-run.json` | `2832f46ac98e8b888132e2d5ba250006dac6b32d5d59a14dea3531fd0b613dd4` |
+| `requests-contract/refused-missing-run-id-run-cancel.json` | `ef5f75a297957753692dccc4305ac123ec9d93a17a94a4ca80f5740f5a5d0427` |
 | `requests-contract/refused-missing-sha-pr-enqueue.json` | `f0f07b4698403b1885ce64021166391956c0df27fd6d2bd4d7e6d5ab2e1ae036` |
+| `requests-contract/refused-missing-target-run-cancel.json` | `f09ed91fc981e44e9d3db65845f8bdbc411b44d6d3bce13c50d1af8c18b5ef6a` |
+| `requests-contract/refused-missing-workflow-workflow-run.json` | `5212a2c90d8ad4946c81e5ddf1632e03eaf6f4362fbf0e9826e62e38e3ef0561` |
 | `requests-contract/refused-nonhex-sha-pr-enqueue.json` | `76f55df61a7496407957e8923199b5dcb7e6a73d1e6d5125990b3b9382a8bc52` |
 | `requests-contract/refused-pr-close-number-url.json` | `fffb00f3fa555625dd437b1a26a0e80700441910321c7348e3d35ceacaa751b8` |
 | `requests-contract/refused-pr-create-body-wrong-type.json` | `ac6e5c150a41f30edf7702ccc27911cb47b5a1f6c6bc6b4995b52070e36d62e4` |
@@ -178,6 +215,10 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-pr-review-missing-event.json` | `14d791481ed65f661ba3e624f67841102c52f01342f1f0c827e93b195d04aea5` |
 | `requests-contract/refused-reaction-missing.json` | `822cd245b177f6e9757e1591bba978a3b1cec5e35f9e3fbb1daeb4d4421b98d8` |
 | `requests-contract/refused-reaction-not-in-vocabulary.json` | `f00a640b468ce7bd3007aa121c3a6fe0f210f226e914516364e899ef03bbdf24` |
+| `requests-contract/refused-ref-colon-workflow-run.json` | `d48f804373d77dfc17a866a2bebcdadf1d216bdc5253db32966d19a27e8e9812` |
+| `requests-contract/refused-ref-control-workflow-run.json` | `c919bf97cb83a129ca8f50a0c77fa3c2f03708fda016fc8fa2ab50c346f29e52` |
+| `requests-contract/refused-ref-empty-workflow-run.json` | `45e39907e15b396b74cb26393215084624b4867734a62d0ba1e0d083b1b0185a` |
+| `requests-contract/refused-ref-long-workflow-run.json` | `f00f431509aef79121ba6b8082d88ad0bc4ed95bd490df9209cf13971ad0ffb4` |
 | `requests-contract/refused-reopen-body-field.json` | `a59b730625a0e5b85d9549c3abe6697d944d0e77f37d6172208a74fb46a3441c` |
 | `requests-contract/refused-reopen-comment-wrong-type.json` | `14eff41f464c96977acfec9b178fef81c9e288484eb0d1c71fc53c1202b4a621` |
 | `requests-contract/refused-reopen-title-field.json` | `57b032a7912ea0a75af4a5d8cba3945d78224cc40cd76673eceb8bfdb0250cc7` |
@@ -226,8 +267,10 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-stack-unstack-unknown-top-level-field.json` | `af4ba313f81baea349049788bbdb46252cfa562937f7a19581e98f616198be15` |
 | `requests-contract/refused-target-field-pr-dequeue.json` | `d315e23ec3dd1e3432d09d01f906d01ce9b9a2fd98eff54d6b0caf6ac21a3e36` |
 | `requests-contract/refused-target-field-pr-enqueue.json` | `f040558a60d074bd0d44b8d03e3bd85c45767a8c1f5fb31146364cc3034abbac` |
+| `requests-contract/refused-target-field-workflow-run.json` | `2f581b2024377d6c30f622b58fd3835d2ee49f0455fd51e184d268c32e6b7756` |
 | `requests-contract/refused-top-level-field-pr-dequeue.json` | `97ca91547e2f2b56939fa508bc0517bf998637d496ced91d17f0e09331b77db4` |
 | `requests-contract/refused-top-level-field-pr-enqueue.json` | `1365b090fdfda42b2575da9dbdbeaaaa15fed23698d11d6e8d9f742a138b8eb1` |
+| `requests-contract/refused-top-level-field-run-cancel.json` | `39839c1b34945e2b10e1b05885d8a1d7d3f39c211a8c9d089db85a1d5ac2f0b9` |
 | `requests-contract/refused-unmapped-pr-merge.json` | `9afc6359c61df912cd38933f9ff18b7c8571b8bd35370b0f9ba88f0626589bd9` |
 | `requests-contract/refused-unmapped-verb-pr-merge.json` | `a95f6aec1f164fc4994f4292b7a50f202023c206bf9296319eb3ba32697ec540` |
 | `requests-contract/refused-unresolve-thread-missing-body.json` | `a2ea46fc56074d7cf14412ee689b4d18f6c0e686795d959aee32af7eb15cdaef` |
@@ -237,3 +280,11 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `requests-contract/refused-unresolve-thread-unknown-body-field.json` | `0604de48edf785588cdbb7e2fe7fa0280b466caa57a254b57aa63c806e3b79f2` |
 | `requests-contract/refused-unresolve-thread-unknown-target-field.json` | `0a6e167c576f5bb4434e075bd3592d34ffdb606efa72fdbc2f3bb50377aec6c3` |
 | `requests-contract/refused-unresolve-thread-unknown-top-level-field.json` | `617894091d0242f14af90988373dc58b96c142481677e241bad41d8af01e931b` |
+| `requests-contract/refused-workflow-backslash-workflow-run.json` | `7fb0cf4f66247ac73e1614bfbb0e40065ae001f6f92e9e2b024c9cc716eee127` |
+| `requests-contract/refused-workflow-control-workflow-run.json` | `48b13698c61477b5112977187f51ad6bd1130d82ba6b197daa2b50a05032fa43` |
+| `requests-contract/refused-workflow-dot-dot-workflow-run.json` | `39535f189f9dcb44b2bc6ffc4476a7dfe3e9d5a7c63b6330d8cc7d42e2d3446f` |
+| `requests-contract/refused-workflow-empty-workflow-run.json` | `7d1b6bf5cf8630863ba96d25a332ae9ec5f10558ce114b82bb2f212b8beed0fb` |
+| `requests-contract/refused-workflow-long-workflow-run.json` | `2131ec9ff91356d16dbdcc8de03415946882313b732cef26512903f33214b8e7` |
+| `requests-contract/refused-workflow-slash-workflow-run.json` | `fa458d92e5ea516d9a908911c8e982534302413be22b25764bec035abf1ac860` |
+| `requests-contract/refused-workflow-zero-workflow-run.json` | `4609b75b39aa5b2f70be0c2db00cfc495ff2684688d57d7228c5bd39179ba3de` |
+| `requests-contract/refused-zero-run-id-run-cancel.json` | `72dce61e5c2ac2c6c65f3ab908c77ba4121df935334f9c7a728c7e526c75f91a` |

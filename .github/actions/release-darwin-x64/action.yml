@@ -21,7 +21,7 @@ runs:
         bun-version-file: .bun-version
         token: ${{ github.token }}
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.100.1
       with:
         targets: x86_64-apple-darwin
     # Before the caches, whose keys depend on these compiler flags.

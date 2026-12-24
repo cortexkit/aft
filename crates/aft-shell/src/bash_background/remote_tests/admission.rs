@@ -67,6 +67,47 @@ fn remote_connection_refusal_log_includes_masked_agent_reason() {
     );
 }
 
+#[test]
+fn a_remote_run_without_a_file_handle_gets_the_line_and_the_code() {
+    for (error, code) in [
+        (
+            "remote execution connection: Too many open files (os error 24)",
+            "spawn_no_file_handles",
+        ),
+        (
+            "remote execution connection: Connection refused (os error 111)",
+            "remote_unavailable",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, _) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+        let task = registry.task(&task_id).unwrap();
+        {
+            let mut state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_mut().unwrap();
+            remote.explicit_runon = true;
+            remote.accepted = false;
+            remote.job_id = None;
+        }
+        registry
+            .refuse_remote_before_dispatch(&task, error)
+            .unwrap();
+        // A restarted AFT reads the same refusal from the saved record.
+        let saved = serde_json::to_string(&task.state.lock().unwrap().metadata).unwrap();
+        let metadata: PersistedTask = serde_json::from_str(&saved).unwrap();
+        assert_eq!(metadata.status, BgTaskStatus::Failed);
+        let refusal = remote_refusal(&metadata).unwrap();
+        assert_eq!(refusal.code, code, "{error}");
+        assert!(super::super::super::RemoteRefusal::is_code(refusal.code));
+        if code == "spawn_no_file_handles" {
+            let line = crate::process_spawn::NO_FILE_HANDLES;
+            assert_eq!(refusal.message, line);
+            assert_eq!(metadata.status_reason.as_deref(), Some(line));
+        }
+    }
+}
+
 #[tokio::test]
 async fn runon_queued_draining_refusal_uses_fresh_admission() {
     for keyed in [false, true] {
@@ -187,12 +228,12 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         (None, None, 1800, 14_400),
         (Some(Platform::Linux), None, 1800, 14_400),
         (Some(Platform::Macos), None, 1800, 14_400),
-        (Some(Platform::Macos), Some(30_001), 31, 3_600),
+        (Some(Platform::Macos), Some(30_001), 31, 14_400),
         (Some(Platform::Windows), None, 1800, 14_400),
-        (Some(Platform::Windows), Some(30_001), 31, 3_600),
-        (None, Some(30_001), 31, 3_600),
-        (None, Some(3_600_001), 3601, 3_601),
-        (None, Some(4_000_001), 4001, 4001),
+        (Some(Platform::Windows), Some(30_001), 31, 14_400),
+        (None, Some(30_001), 31, 14_400),
+        (None, Some(14_400_001), 14401, 14_401),
+        (None, Some(4_000_001), 4001, 14_400),
         (None, Some(21_600_001), 21601, 21_600),
     ] {
         let script = if platform == Some(Platform::Windows) {
@@ -372,17 +413,17 @@ async fn large_queued_runon_recovery_ends_after_queue_runtime_and_grace() {
         crate::bash_background::HardKill::After(DEFAULT_BG_TIMEOUT),
     );
     daemon.after_refused_connects(3).await;
-    clock.advance(Duration::from_secs((60 + 30 + 5) * 60));
+    clock.advance(Duration::from_secs((240 + 30 + 5) * 60));
     let done = terminal(&registry, &task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
     assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 60m and its run timeout of 30m have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
+        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 240m and its run timeout of 30m have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
     )), "{}", done.output_preview);
     assert_eq!(daemon.methods("exec.run").len(), 1);
 }
 
 #[tokio::test]
-async fn short_queued_runon_can_be_recovered_until_its_hour_in_the_queue_has_passed() {
+async fn short_queued_runon_can_be_recovered_until_its_queue_wait_has_passed() {
     let daemon = crate::exec_remote::wire_fixture::queued_outage_daemon().await;
     let dir = tempfile::tempdir().unwrap();
     let clock = PausedReattachClock::new(dir.path());
@@ -406,9 +447,9 @@ async fn short_queued_runon_can_be_recovered_until_its_hour_in_the_queue_has_pas
         .metadata
         .clone();
     let (remaining, _, _) = ReattachBudget::until_job_end(&metadata);
-    assert_eq!(remaining, Duration::from_secs(60 * 60 + 30));
+    assert_eq!(remaining, Duration::from_secs(240 * 60 + 30));
     // One second before the queue wait, run timeout and grace have all passed.
-    clock.advance(Duration::from_secs(65 * 60 + 29));
+    clock.advance(Duration::from_secs(245 * 60 + 29));
     let refused = *daemon.refused_connects.borrow();
     daemon.after_refused_connects(refused + 3).await;
     assert!(!registry.is_task_terminal(&task_id));
@@ -416,7 +457,7 @@ async fn short_queued_runon_can_be_recovered_until_its_hour_in_the_queue_has_pas
     let done = terminal(&registry, &task_id).await;
     assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
     assert!(done.output_preview.contains(&format!(
-        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 60m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
+        "job {} could not be re-attached before its own time limit passed (a queue wait allowance of 240m and its run timeout of 30s have passed since AFT submitted it, plus 5m of grace); command not rerun", id()
     )), "{}", done.output_preview);
     assert_eq!(daemon.methods("exec.run").len(), 1);
 }

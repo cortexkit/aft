@@ -431,7 +431,13 @@ impl BgTaskRegistry {
         let local_proxy = if host_sudo {
             None
         } else {
-            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?
+            super::super::secrets::prepare_local(
+                &mut spawn_plan,
+                &task_layout,
+                command,
+                &env,
+                &workdir,
+            )?
         };
         let mut secret_launch = SecretLaunchGuard::new(
             self,
@@ -454,7 +460,7 @@ impl BgTaskRegistry {
         let paths = task_layout.paths.clone();
         let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
 
-        if self.task(&task_id).is_some() {
+        if self.holds_registered_task(&task_id) {
             let _ = delete_resolved_task(&task_layout);
             return Err(RegistryError::Operation(
                 "background task id collided with a live task".into(),
@@ -605,6 +611,8 @@ impl BgTaskRegistry {
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None);
                 }
+                #[cfg(target_os = "linux")]
+                self.weigh_task_scopes(&task_id, &env);
             }
             Ok(child)
         });
@@ -612,18 +620,12 @@ impl BgTaskRegistry {
             Ok(child) => child,
             Err(error) => {
                 crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
+                let error = super::super::start_error::text(error, !slot.holds_slot());
                 if super::super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
                     let _ = self.persist_task(&paths, &metadata);
-                    let _ = self.insert_rehydrated_task_with_root(
-                        metadata.clone(),
-                        paths.clone(),
-                        true,
-                        canonical_project_root,
-                    );
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
+                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }
@@ -792,6 +794,8 @@ impl BgTaskRegistry {
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
+            #[cfg(unix)]
+            earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             #[cfg(unix)]
@@ -1226,23 +1230,21 @@ impl BgTaskRegistry {
                     let _ = job.terminate();
                 }
                 crate::slog_warn!("failed to spawn PTY background bash task {task_id}: {error}");
+                let error = if spawned_pgid.is_none() {
+                    RegistryError::Operation(super::super::start_error::text(error, false))
+                } else {
+                    RegistryError::AfterStart(error)
+                };
                 if super::super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
                     metadata.pgid = spawned_pgid;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
+                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.to_string()));
                     let _ = self.persist_task(&paths, &metadata);
-                    let _ = self.insert_rehydrated_task_with_root(
-                        metadata.clone(),
-                        paths.clone(),
-                        true,
-                        canonical_project_root,
-                    );
-                    self.record_live_delivery_session(&metadata.session_id);
-                    self.enqueue_completion_if_needed(&metadata, Some(&paths), true);
+                    self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
 
@@ -1366,6 +1368,8 @@ impl BgTaskRegistry {
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
+            #[cfg(unix)]
+            earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             #[cfg(unix)]
@@ -1480,9 +1484,13 @@ impl BgTaskRegistry {
         let _ = self.persist_task(paths, metadata);
         crate::gh_shim_ticket::revoke_task(&metadata.task_id);
         if super::super::spawn_receipt_committed() {
-            let _ = self.insert_rehydrated_task(metadata.clone(), paths.clone(), true);
-            self.record_live_delivery_session(&metadata.session_id);
-            self.enqueue_completion_if_needed(metadata, Some(paths), true);
+            let root = canonicalized_path(
+                metadata
+                    .project_root
+                    .as_deref()
+                    .unwrap_or(&metadata.workdir),
+            );
+            self.register_failed_local_launch(metadata, paths, root);
         } else {
             let _ = delete_task_bundle(paths);
         }

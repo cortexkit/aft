@@ -876,6 +876,34 @@ fn pty_spawn_honors_requested_terminal_dimensions() {
 
 #[cfg(unix)]
 #[test]
+fn only_terminal_tasks_start_with_an_empty_shell_history() {
+    let mut aft = AftProcess::spawn();
+    let _dir = configure_background(&mut aft);
+    let print = r#"printf '<%s|%s>' "${HISTFILE-unset}" "${fish_history-unset}""#;
+    for (id, pty, env, expected) in [
+        ("history-pty", true, json!({}), "</dev/null|>"),
+        ("history-env", true, json!({"HISTFILE": "mine"}), "<mine|>"),
+        (
+            "history-pipe",
+            false,
+            json!({"HISTFILE": "mine"}),
+            "<mine|unset>",
+        ),
+    ] {
+        let task_id = spawn_bg_params(
+            &mut aft,
+            id,
+            json!({ "command": print, "background": true, "pty": pty, "env": env }),
+        );
+        let completed = wait_for_status(&mut aft, &task_id, "completed");
+        let output = std::fs::read_to_string(completed["output_path"].as_str().unwrap()).unwrap();
+        assert!(output.contains(expected), "{id}: {output:?}");
+    }
+    assert!(aft.shutdown().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn duplicate_running_bash_warns_only_for_same_project_root_and_workdir() {
     let mut aft = AftProcess::spawn();
     let project = configure_background(&mut aft);

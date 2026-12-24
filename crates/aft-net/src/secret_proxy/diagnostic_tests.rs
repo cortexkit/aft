@@ -1,4 +1,5 @@
 use super::*;
+use crate::secret::NotFoundReason;
 use crate::secret_proxy::diagnostics::{log_refusal, refusal_line, Reason};
 
 const PRIVATE_HEADER: &str = "private-header-value-do-not-log";
@@ -22,6 +23,7 @@ fn refusal_lines_match_the_exact_user_facing_copy() {
         (Reason::VaultUnavailable, "The vault did not release the secret."),
         (Reason::LocationMismatch, "The placeholder is not in a place where this secret may go."),
         (Reason::MaterialInvalid, "The saved secret cannot be used in this place."),
+        (Reason::MaterialTooShort, "The saved key `models-import` is shorter than 16 characters. AFT can't hide so short a key in a command's output, so it doesn't use it."),
         (Reason::MaterialInstall, "AFT's proxy had an internal error. Nothing was sent."),
         (Reason::AuditFailed, "AFT's proxy had an internal error. Nothing was sent."),
         (Reason::ScrubFailed, "AFT's proxy had an internal error. Nothing was sent."),
@@ -34,7 +36,10 @@ fn refusal_lines_match_the_exact_user_facing_copy() {
         (Reason::ApprovalWithdrawn, "The approval request was withdrawn."),
         (Reason::ApprovalNotGranted, "The approval was not granted."),
         (Reason::ApprovalPendingAtDeadline, "No answer to the approval arrived in time."),
-        (Reason::KeyNotFilled, "The vault has no key with this name that you may use there."),
+        (Reason::KeyNotFilled(None), "The vault has no key with this name that you may use there."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::UnknownName)), "The vault has no key with this name for you."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::OtherDestination)), "The key isn't allowed for this site."),
+        (Reason::KeyNotFilled(Some(NotFoundReason::NoFonso)), "This command belongs to no Fonso, so nobody can be asked."),
         (Reason::HttpsPortOnly, "AFT fills keys in only on HTTPS port 443."),
     ];
     for (reason, explanation) in cases {
@@ -108,6 +113,11 @@ reason_test!(
     "location_mismatch"
 );
 reason_test!(logs_material_invalid, MaterialInvalid, "material_invalid");
+reason_test!(
+    logs_material_too_short,
+    MaterialTooShort,
+    "material_too_short"
+);
 reason_test!(logs_material_install, MaterialInstall, "material_install");
 reason_test!(logs_audit_failed, AuditFailed, "audit_failed");
 reason_test!(logs_upstream_send, UpstreamSend, "upstream_send");

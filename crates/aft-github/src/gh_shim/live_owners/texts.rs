@@ -77,6 +77,14 @@ pub(in crate::gh_shim) fn owner_unread(command: &str, repository: Option<&str>) 
     )
 }
 
+/// The refusal of a write to a repository named by a former name when GitHub,
+/// and not Service Connections, didn't answer whether it has another name today.
+pub(in crate::gh_shim) fn former_name_unread(command: &str, repository: &str) -> String {
+    format!(
+        "GitHub didn't answer whether {repository} has another name today, so AFT can't tell which bot belongs to it and `{command}` is refused. Try again in a moment."
+    )
+}
+
 /// Why something that is not a repository can never have a bot.
 pub(in crate::gh_shim) fn no_possible_bot(source: OwnerSource) -> &'static str {
     match source {

@@ -2,53 +2,18 @@
 //! can run the production launch path inside the real Windows sandbox.
 
 use super::SharedRuntime;
-use crate::local_secret::approval::{Consent, CredentialHelper};
 use crate::local_secret::windows_job::WindowsJob;
-use crate::secret::vault::SecretUseTransport;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Replaces the approval route, vault, credential helper and remote HTTPS host.
-/// Executable trust, Job membership, listeners and sandbox policy stay real.
-#[derive(Clone)]
-pub struct TestSources {
-    pub consent: Arc<dyn Consent>,
-    pub vault: Arc<dyn SecretUseTransport>,
-    pub helper: Arc<dyn CredentialHelper>,
-    pub lost: tokio::sync::watch::Receiver<bool>,
-    pub https: Option<TestHttps>,
-}
-
-/// A test server the proxy reaches under `host`, trusted only through `tls`.
-#[derive(Clone)]
-pub struct TestHttps {
-    pub host: String,
-    pub address: SocketAddr,
-    pub tls: rustls::ClientConfig,
-}
+pub use super::test_sources::{with_sources, TestHttps, TestSources};
 
 type LaunchCheck = Box<dyn FnOnce(u32, &Arc<WindowsJob>)>;
 
 thread_local! {
-    static SOURCES: RefCell<Option<TestSources>> = const { RefCell::new(None) };
     static BEFORE_RELEASE: RefCell<Option<LaunchCheck>> = const { RefCell::new(None) };
-}
-
-pub(super) fn current() -> Option<TestSources> {
-    SOURCES.with(|slot| slot.borrow().clone())
-}
-
-pub fn with_sources<R>(sources: TestSources, run: impl FnOnce() -> R) -> R {
-    struct Restore(Option<TestSources>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            SOURCES.with(|slot| slot.replace(self.0.take()));
-        }
-    }
-    let _restore = Restore(SOURCES.with(|slot| slot.replace(Some(sources))));
-    run()
 }
 
 /// Run `check` once, on the launching thread, when this thread's next

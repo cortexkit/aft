@@ -212,11 +212,16 @@ async fn cargo_read_asks(relative: &str) {
 }
 
 #[tokio::test]
-async fn worker_cargo_credentials_still_ask() {
-    if !in_rust_home("worker_cargo_credentials_still_ask", false) {
+async fn worker_cargo_credentials_are_refused_without_asking() {
+    if !in_rust_home("worker_cargo_credentials_are_refused_without_asking", false) {
         return;
     }
-    cargo_read_asks("credentials.toml").await;
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = rust_fixture();
+    let path = cargo_root().join("credentials.toml");
+    let response = f.read(&f.worker, &path, 1).await;
+    assert_eq!(code(&response), "denied_floor", "{response}");
+    assert!(f.fake.calls("consent.request").is_empty());
 }
 
 #[tokio::test]
@@ -316,7 +321,7 @@ async fn worker_registry_created_after_first_policy_is_granted() {
     let registry = cargo_root().join("registry/src");
     let parked = cargo_root().join("registry/src-parked");
     std::fs::rename(&registry, &parked).unwrap();
-    let other = cargo_root().join("credentials.toml");
+    let other = cargo_root().join("config.toml");
     let before = f.read(&f.worker, &other, 1).await;
     assert_eq!(code(&before), "access_pending", "{before}");
     std::fs::rename(&parked, &registry).unwrap();

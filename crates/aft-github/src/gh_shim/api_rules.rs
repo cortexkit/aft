@@ -153,7 +153,8 @@ pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
             | super::workflow_approval::PATH_GLOB
             | super::environment_admin::PUT_GLOB
             | super::environment_admin::POLICY_GLOB
-    ) {
+    ) || super::actions_runs::GLOBS.contains(&rule.path_glob.as_str())
+    {
         // glob's `*` can span slashes. These reviewed endpoints need each `*`
         // to match one path segment, not a subtree.
         return matches_segment_glob(&rule.path_glob, path);

@@ -39,16 +39,6 @@
       "locked": { "value": "refuse", "line": "File tools stay inside the project" }
     }
   },
-  "/properties/approvals/properties/card_check": {
-    "x-ck-bound": "raise_only",
-    "x-ck-ordering": ["tap", "tap_and_check"],
-    "x-ck-safety": {
-      "open": { "value": "tap", "line": "AFT's approval cards need a tap" },
-      "balanced": { "value": "tap", "line": "AFT's approval cards need a tap" },
-      "careful": { "value": "tap_and_check", "line": "Cards need you to verify it's you" },
-      "locked": { "value": "tap_and_check", "line": "Cards need you to verify it's you" }
-    }
-  },
   "/properties/bash/properties/project_filters": {
     "x-ck-bound": "raise_only",
     "x-ck-ordering": ["always", "trusted_only"],

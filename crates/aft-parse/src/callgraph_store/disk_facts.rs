@@ -18,6 +18,13 @@ impl DiskFacts {
             symlinks: OnceLock::new(),
         }
     }
+
+    /// The absolute path of `rel`, or `None` when a confined call may not
+    /// read it: such a place then looks absent to module resolution.
+    fn readable(&self, rel: &[u8]) -> Option<PathBuf> {
+        let path = self.project_root.join(byte_path(rel));
+        (!aft_base::confined_read::refuses(&path)).then_some(path)
+    }
 }
 
 impl ProjectFacts for DiskFacts {
@@ -26,17 +33,16 @@ impl ProjectFacts for DiskFacts {
     }
 
     fn is_file(&self, rel: &[u8]) -> bool {
-        self.project_root.join(byte_path(rel)).is_file()
+        self.readable(rel).is_some_and(|path| path.is_file())
     }
     fn is_dir(&self, rel: &[u8]) -> bool {
-        self.project_root.join(byte_path(rel)).is_dir()
+        self.readable(rel).is_some_and(|path| path.is_dir())
     }
     fn config_bytes(&self, rel: &[u8]) -> Option<Arc<[u8]>> {
+        let path = self.readable(rel)?;
         #[cfg(any(test, feature = "test-support"))]
-        super::work_counts::note_config_read(&self.project_root.join(byte_path(rel)));
-        std::fs::read(self.project_root.join(byte_path(rel)))
-            .ok()
-            .map(Into::into)
+        super::work_counts::note_config_read(&path);
+        std::fs::read(path).ok().map(Into::into)
     }
     fn symlink_target(&self, rel: &[u8]) -> Option<&[u8]> {
         // Targets are retained only if requested; normal disk identity uses the
@@ -78,7 +84,9 @@ impl ProjectFacts for DiskFacts {
         Some(super::canonicalize_path(&path))
     }
     fn list_dir(&self, rel: &[u8]) -> Vec<DirEntry> {
-        let dir = self.project_root.join(byte_path(rel));
+        let Some(dir) = self.readable(rel) else {
+            return Vec::new();
+        };
         #[cfg(any(test, feature = "test-support"))]
         super::work_counts::note_directory_read(&dir);
         let Ok(boundary) = crate::walk_boundary::DeviceBoundary::for_root(&self.project_root)

@@ -4,6 +4,7 @@ use super::super::unfilled::{line, Cause, SHOWN};
 use super::vault_tests::{condition, live_config, record, Clock, PhoneGuard};
 use super::*;
 use crate::secret::transport::fake::FakeClaustrum;
+use crate::secret::NotFoundReason;
 
 const REFUSED: &str = "The saved key `test` wasn't filled in for localhost: the vault has no key with this name that you may use there. The request wasn't sent. Ask the person to check the name and the sites the key is allowed for.";
 const SENT: &str = "The saved key `test` wasn't filled in for localhost: the vault has no key with this name that you may use there. The request went out with the key's name as plain text.";
@@ -45,8 +46,11 @@ fn json_body() -> Value {
 
 #[test]
 fn the_lines_are_the_approved_texts() {
-    assert_eq!(line("test", "localhost", Cause::NoKey, false), REFUSED);
-    assert_eq!(line("test", "localhost", Cause::NoKey, true), SENT);
+    assert_eq!(
+        line("test", "localhost", Cause::NoKey(None), false),
+        REFUSED
+    );
+    assert_eq!(line("test", "localhost", Cause::NoKey(None), true), SENT);
     assert_eq!(
         line("test", "example.com", Cause::Port(8443), false),
         "The saved key `test` wasn't filled in for example.com:8443: AFT fills keys in only on HTTPS port 443. The request wasn't sent."
@@ -103,6 +107,87 @@ async fn a_name_in_a_header_or_the_target_refuses_the_request() {
             assert_eq!(decisions, [secret_rules::audit::Decision::Refused; 2]);
         }
     }
+}
+
+/// The vault's reason, the sentence for it, and the ending of a refused request.
+const REASONS: [(NotFoundReason, &str, &str); 3] = [
+    (
+        NotFoundReason::UnknownName,
+        "the vault has no key with this name for you.",
+        "The request wasn't sent. Ask the person to check the name.",
+    ),
+    (
+        NotFoundReason::OtherDestination,
+        "the key isn't allowed for this site.",
+        "The request wasn't sent. Ask the person to add the site to the key.",
+    ),
+    (
+        NotFoundReason::NoFonso,
+        "this command belongs to no Fonso, so nobody can be asked.",
+        "The request wasn't sent.",
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vaults_reason_reaches_the_line_the_answer_and_the_log() {
+    let start_of_line = "The saved key `test` wasn't filled in for localhost:";
+    for (reason, why, ending) in REASONS {
+        let server = Server::new("echo-request").await;
+        let vault = Vault::new();
+        *vault.not_found.lock() = Some(reason);
+        let (proxy, mut client) = start(&server, vault, &["test"]);
+        client.connect(false);
+        let code = reason.code();
+        assert_eq!(client.request("/outside", json_body(), NOTE)["status"], 200);
+        assert_eq!(
+            proxy.saved_key_lines(),
+            [format!(
+                "{start_of_line} {why} The request went out with the key's name as plain text."
+            )]
+        );
+        let reply = client.request("/outside", bearer(), "");
+        assert_eq!(reply["status"], 403);
+        let body = reply["body"].as_str().unwrap();
+        assert!(
+            body.to_lowercase().ends_with(&why.to_lowercase()),
+            "{code}: {body}"
+        );
+        assert_eq!(
+            proxy.saved_key_lines(),
+            [format!("{start_of_line} {why} {ending}")]
+        );
+        assert_eq!(
+            log(&proxy),
+            [
+                format!(
+                    r#"secret proxy passed on reason=key_not_filled label="test" host="localhost" vault_reason={code} sent=true"#
+                ),
+                format!(
+                    r#"secret proxy refused reason=key_not_filled label="test" host="localhost" vault_reason={code} sent=false"#
+                ),
+            ]
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reason_that_changes_between_two_tries_keeps_one_line() {
+    let server = Server::new("echo-request").await;
+    let vault = Vault::new();
+    let (proxy, mut client) = start(&server, vault.clone(), &["test"]);
+    client.connect(false);
+    for reason in [
+        NotFoundReason::UnknownName,
+        NotFoundReason::OtherDestination,
+    ] {
+        *vault.not_found.lock() = Some(reason);
+        assert_eq!(client.request("/outside", bearer(), "")["status"], 403);
+        assert_eq!(
+            proxy.saved_key_lines(),
+            [line("test", "localhost", Cause::NoKey(Some(reason)), false)]
+        );
+    }
+    assert_eq!(log(&proxy).len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -422,16 +507,16 @@ fn thousands_of_sites_keep_the_result_and_the_memory_small() {
     for index in 0..SHOWN + 5 {
         proxy
             .state
-            .key_unfilled("test", &site(index), Cause::NoKey, false);
+            .key_unfilled("test", &site(index), Cause::NoKey(None), false);
     }
     let lines = proxy.saved_key_lines();
     assert_eq!(lines.len(), SHOWN + 1);
-    assert_eq!(lines[0], line("test", &site(0), Cause::NoKey, false));
+    assert_eq!(lines[0], line("test", &site(0), Cause::NoKey(None), false));
     assert_eq!(lines[SHOWN], "AFT left out 5 more lines like these.");
     for index in 0..5000 {
         proxy
             .state
-            .key_unfilled("test", &site(index), Cause::NoKey, false);
+            .key_unfilled("test", &site(index), Cause::NoKey(None), false);
         proxy.state.tunnel_used(&site(index), 8443);
     }
     let lines = proxy.saved_key_lines();
@@ -451,12 +536,16 @@ fn a_name_or_site_that_spells_a_key_is_scrubbed_in_the_lines_and_the_log() {
     let host = format!("{key}.example");
     proxy.state.install("test", K1).unwrap();
     let (_, logged) = aft_base::logging::capture_log_lines(|| {
-        proxy.state.key_unfilled(key, &host, Cause::NoKey, false);
+        proxy
+            .state
+            .key_unfilled(key, &host, Cause::NoKey(None), false);
         proxy.state.tunnel_used(&host, 8443);
     });
     // The host in the next line is recorded first and installed as a key later.
     let later = std::str::from_utf8(K2).unwrap();
-    proxy.state.key_unfilled("test", later, Cause::NoKey, true);
+    proxy
+        .state
+        .key_unfilled("test", later, Cause::NoKey(None), true);
     proxy.state.install("test", K2).unwrap();
     assert_eq!(logged.len(), 2, "{logged:?}");
     assert!(logged.iter().all(|line| !line.contains(key)), "{logged:?}");

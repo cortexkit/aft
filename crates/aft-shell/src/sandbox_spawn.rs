@@ -110,15 +110,17 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-pub mod credential_floor;
+mod credential_floor;
+#[cfg(unix)]
+use aft_db::login_files::operator_ssh_agent;
+#[cfg(all(test, unix))]
+use aft_db::login_files::{credential_floor_paths, relaxed_credential_paths};
 #[cfg(any(unix, windows))]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
 use credential_floor::add_credential_floor_with_account_home;
 #[cfg(all(test, unix))]
-use credential_floor::{
-    add_relaxed_cargo_credential_denies, credential_floor_paths, relaxed_credential_paths,
-};
+use credential_floor::add_relaxed_cargo_credential_denies;
 mod launcher_image;
 mod level_policy;
 #[cfg(any(test, feature = "test-support"))]
@@ -1984,13 +1986,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn operator_ssh_agent() -> Option<PathBuf> {
-    std::env::var_os("SSH_AUTH_SOCK")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 #[cfg(target_os = "macos")]
 fn deny_macos_operator_ssh_agent(profile: &mut SandboxProfile) {
     // Take only the daemon's inherited socket, not sockets set up for a call.
@@ -3035,7 +3030,7 @@ fn git_policy_environment(_project_root: &Path) -> Vec<(OsString, OsString)> {
     {
         return environment;
     }
-    let mut environment = std::env::vars_os()
+    let mut environment = crate::effective_path::environment()
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
             key.starts_with("GIT_") || matches!(key.as_ref(), "HOME" | "XDG_CONFIG_HOME" | "PATH")
@@ -4908,13 +4903,10 @@ pub(crate) fn spawn_detached_for_plan(
     environment: &HashMap<String, String>,
     io: &crate::posix_spawn::PipeIo<'_>,
 ) -> std::io::Result<crate::posix_spawn::Child> {
-    command.env_remove(crate::privacy_spawn::CONTROL_ENV);
-    if let Some(result) = crate::posix_spawn::try_spawn(
-        command,
-        isolated_environment_for_plan(plan, environment).is_some(),
-        crate::privacy_spawn::requested(environment),
-        io,
-    ) {
+    let isolated = isolated_environment_for_plan(plan, environment).is_some();
+    let disclaim = crate::privacy_spawn::requested(environment);
+    let give_way = crate::give_way::requested(environment);
+    if let Some(result) = crate::posix_spawn::try_spawn(command, isolated, disclaim, give_way, io) {
         return result;
     }
     // Old libcs cannot express the session/fd contract through file actions.
@@ -4929,7 +4921,8 @@ pub(crate) fn spawn_detached_for_plan(
         })
         .stdout(io.stdout.try_clone()?)
         .stderr(io.stderr.try_clone()?);
-    disclaim_command_for_plan(plan, command, environment).map_err(std::io::Error::other)?;
+    crate::privacy_spawn::install_for_command(command, disclaim, give_way, isolated)
+        .map_err(std::io::Error::other)?;
     command.spawn_locked().map(Into::into)
 }
 
@@ -5096,7 +5089,7 @@ pub(crate) fn completion_secrets(
     environment.retain(|key, _| {
         !key.to_str().is_some_and(|key| {
             crate::agent_child_env::is_subc_credential_env_key(key)
-                || key == crate::privacy_spawn::CONTROL_ENV
+                || crate::agent_child_env::is_launch_control(key)
         })
     });
     let has_non_ticket_secrets = !crate::log_redact::SecretValues::from_environment(
@@ -5156,7 +5149,7 @@ pub(crate) fn sandboxed_child_environment(
         // itself; the Landlock fallback can't and reports that.
         if crate::bash_env::is_preexec_hijack_env_key(key.as_str())
             || key == crate::bash_background::registry::LINUX_SCOPE_ENV
-            || key == crate::privacy_spawn::CONTROL_ENV
+            || crate::agent_child_env::is_launch_control(key)
             || crate::agent_child_env::is_subc_credential_env_key(key)
             || key == crate::gh_shim_paths::GH_SHIM_TICKET_ENV
             || key == crate::gh_shim_worker_broker::SOCKET_ENV
@@ -5235,7 +5228,6 @@ pub(crate) fn apply_sandbox_environment(
 }
 
 /// Install after all environment/session/fd adapters and before spawning.
-
 #[cfg(unix)]
 pub(crate) fn disclaim_command_for_plan(
     plan: &SpawnPlan,

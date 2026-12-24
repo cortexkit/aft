@@ -67,6 +67,7 @@ use refusal_text::remote_refusal_message;
 pub(crate) use refusal_text::rendered_refusal_reason;
 #[cfg(unix)]
 use refusal_text::return_paths_unsupported;
+pub(crate) use refusal_text::RemotePreStartRefusal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) use refusal_text::RETURN_PATHS_UNSUPPORTED_MESSAGE;
 use serde::{Deserialize, Serialize};
@@ -805,30 +806,6 @@ impl RemoteOutputIncomplete {
         format!(
             "Output incomplete ({reason}): {streams}; missing bytes cannot be mapped to replay sequences."
         )
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "code")]
-pub(crate) enum RemotePreStartRefusal {
-    #[serde(rename = "runon_cd_outside_checkout")]
-    CdOutsideCheckout { message: String, ran: Ran },
-    #[serde(rename = "runon_edits_checkout")]
-    EditsCheckout { message: String, ran: Ran },
-}
-
-impl RemotePreStartRefusal {
-    fn as_response(&self) -> super::RemoteRefusal {
-        match self {
-            Self::CdOutsideCheckout { message, .. } => super::RemoteRefusal {
-                code: "runon_cd_outside_checkout",
-                message: message.clone(),
-            },
-            Self::EditsCheckout { message, .. } => super::RemoteRefusal {
-                code: "runon_edits_checkout",
-                message: message.clone(),
-            },
-        }
     }
 }
 
@@ -2349,6 +2326,7 @@ impl BgTaskRegistry {
             linux_scope,
             memory_limit_mib,
             linux_scope_max_runtime_secs,
+            crate::give_way::requested(&env),
         )?;
         metadata.remote.as_mut().unwrap().fallback_digest = Some(digest);
         timings.enter("task_registration");
@@ -2371,8 +2349,15 @@ impl BgTaskRegistry {
             false,
             crate::bash_changed_files::current(),
             canonical_project_root,
+            launch
+                .explicit_runon
+                .then_some(super::launch_reply::LaunchKind::ExplicitRunon),
         )?;
         let task = self.task(&task_id).unwrap();
+        // The worker that submits the job starts below and reads this.
+        let _ = task
+            .earlier_step_calls
+            .set(super::super::earlier_step_call::for_spawn());
         *task
             .completion_secrets
             .lock()
@@ -2403,6 +2388,8 @@ impl BgTaskRegistry {
                             .is_some_and(|name| configured_env_names.iter().any(|n| n == name))
                     })
                     .chain(env.clone().into_iter().map(|(k, v)| (k.into(), v.into())))
+                    // Kept in `env` for a local fallback; it is no variable of the command.
+                    .filter(|(key, _)| key != crate::give_way::CONTROL_ENV)
                     .collect()
             } else {
                 crate::sandbox_spawn::approved_environment_for_plan(&plan, &env)
@@ -2832,7 +2819,7 @@ impl BgTaskRegistry {
             }
             let connect = on_heap(|| async {
                 match &connection {
-                    Ok(path) => ExecRemoteClient::connect(
+                    Ok(path) => ExecRemoteClient::connect_shared(
                         path,
                         subc_protocol::BindIdentity::new(
                             remote.harness.clone(),
@@ -3074,7 +3061,10 @@ impl BgTaskRegistry {
                 let point = stream
                     .resume_point()
                     .or_else(|| task.state.lock().ok()?.metadata.remote.as_ref()?.point());
-                if let Some(point) = point {
+                if recovery.stream_follows_cancel(stream, point.as_ref()) {
+                    cancelled = true;
+                    pending_cancel_deadline = None;
+                } else if let Some(point) = point {
                     // Stands in for the daemon stopping before it sent the
                     // cancellation to the runner.
                     #[cfg(any(test, feature = "test-support"))]
@@ -3760,9 +3750,18 @@ impl BgTaskRegistry {
         let detail = refusal_detail.map(str::to_owned);
         // A failed local launch can wait out process-group termination. Keep
         // that cleanup off the async runtime thread handling the remote task.
-        tokio::task::spawn_blocking(move || match local {
-            Some(local) => registry.remote_fallback(&task, local, &reason, detail.as_deref()),
-            None => registry.restored_remote_fallback(&task, &remote, &reason, detail.as_deref()),
+        tokio::task::spawn_blocking(move || {
+            let started = match local {
+                Some(local) => registry.remote_fallback(&task, local, &reason, detail.as_deref()),
+                None => {
+                    registry.restored_remote_fallback(&task, &remote, &reason, detail.as_deref())
+                }
+            };
+            // Both return an error only for a command that didn't start.
+            started.map_err(|error| {
+                let foreground = !task.holds_background_slot.load(Ordering::Acquire);
+                super::super::start_error::text(error, foreground)
+            })
         })
         .await
         .map_err(|error| error.to_string())?
@@ -3814,20 +3813,30 @@ impl BgTaskRegistry {
                 .flatten()
         };
         let own_workspace = workspace(&task.state.lock().ok()?.metadata)?;
-        let tasks: Vec<_> = self.inner.tasks.lock().ok()?.values().cloned().collect();
-        tasks.into_iter().find_map(|other| {
-            if other.task_id == task.task_id || other.session_id != task.session_id {
-                return None;
-            }
-            let state = other.state.lock().ok()?;
-            let job_id = state.metadata.remote.as_ref()?.job_id?;
-            (holders.contains(&job_id) && workspace(&state.metadata)? == own_workspace).then(|| {
-                WorkspaceHolder {
-                    job_id,
-                    task_id: other.task_id.clone(),
+        let finished = self.compact_tasks_where(|entry| {
+            entry.origin.session_id == task.session_id
+                && entry.remote_job_id.is_some_and(|id| holders.contains(&id))
+        });
+        let finished = finished
+            .iter()
+            .filter_map(|entry| self.load_compact_task(entry))
+            .collect::<Vec<_>>();
+        self.task_arcs()
+            .into_iter()
+            .chain(finished)
+            .find_map(|other| {
+                if other.task_id == task.task_id || other.session_id != task.session_id {
+                    return None;
                 }
+                let state = other.state.lock().ok()?;
+                let job_id = state.metadata.remote.as_ref()?.job_id?;
+                (holders.contains(&job_id) && workspace(&state.metadata)? == own_workspace).then(
+                    || WorkspaceHolder {
+                        job_id,
+                        task_id: other.task_id.clone(),
+                    },
+                )
             })
-        })
     }
 
     /// The path check runs before runner connection or submission. Record that
@@ -3877,6 +3886,21 @@ impl BgTaskRegistry {
         // Missing discovery providers and other proven pre-dispatch failures
         // cannot satisfy an explicit remote demand. Do not turn them into a
         // local run.
+        if crate::process_spawn::names_no_file_handles(error) {
+            crate::slog_info!(
+                "runon: remote task refusal task_id={} code={}",
+                task.task_id,
+                crate::process_spawn::NO_FILE_HANDLES_CODE,
+            );
+            self.refuse_before_start(
+                task,
+                RemotePreStartRefusal::NoFileHandles {
+                    message: crate::process_spawn::NO_FILE_HANDLES.to_owned(),
+                    ran: Ran::None,
+                },
+            );
+            return Ok(());
+        }
         self.remote_terminal(
             task,
             Verdict::RunLocally {

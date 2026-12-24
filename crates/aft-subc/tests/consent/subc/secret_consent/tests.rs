@@ -361,6 +361,36 @@ fn a_worker_grant_covers_neither_its_head_nor_a_sibling() {
     assert_ne!(a_scopes.authorization, b_scopes.authorization);
 }
 
+/// A quick session is a head scope that belongs to no agent. Two of them in one
+/// project differ only by their scope, and the vault must see that scope.
+#[test]
+fn quick_sessions_without_an_agent_ask_for_a_saved_key_each_for_itself() {
+    let transport = Arc::new(RecordingTransport {
+        answer: ConsentOutcome::Pending,
+        filed: StdMutex::new(Vec::new()),
+    });
+    let _guard = TransportGuard::install(Some(transport.clone()));
+    let vault = FakeVault::new();
+    vault.set_answer("repo", approval("req-quick"));
+    for name in ["quick:a", "quick:b"] {
+        let mut stamp = stamp(name, "head");
+        stamp.project_id = Some("project-quick".into());
+        assert!(stamp.attributes.is_empty());
+        let session = classic(Some(stamp.clone()));
+        let (scopes, form) = call_scopes(&session).expect("a quick session is eligible");
+        assert_eq!(form, EligibilityForm::DirectHead);
+        assert_eq!(scopes.authorization.stamp(), &stamp);
+        let decision = use_label_for_fetch(&session, &vault, "repo", &target());
+        assert!(
+            matches!(decision, LaunchDecision::Pending(_)),
+            "{decision:?}"
+        );
+    }
+    let filed = transport.filed.lock().unwrap();
+    let scopes: Vec<_> = filed.iter().map(|card| card.scope.reference()).collect();
+    assert_eq!(scopes, ["quick:a", "quick:b"]);
+}
+
 #[test]
 fn form_three_is_a_bound_codemode_call_with_the_heads_authorization_and_the_runs_lifetime() {
     let head = head();
@@ -970,6 +1000,15 @@ struct SecretCards {
 }
 
 impl aft_subc::testing::consent::ConsentTransport for SecretCards {
+    // Every secret card in these tests is filed while Approvals decides about
+    // the check on everyday cards.
+    fn owns_card_check_setting(
+        &self,
+        _: Duration,
+    ) -> aft_subc::testing::consent::presence::CapabilityFuture {
+        Box::pin(async { true })
+    }
+
     fn call(
         &self,
         call: aft_subc::testing::consent::ConsentCall,
@@ -1090,6 +1129,7 @@ fn a_refiled_secret_launch_recovers_the_same_card_and_exact_statement() {
     );
     for call in calls.iter().filter(|call| call.method == "consent.request") {
         assert_eq!(call.params, filer_vector("request")["params"]);
+        assert!(call.params.get("everyday").is_none());
         assert_eq!(
             aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
             expected.as_bytes()

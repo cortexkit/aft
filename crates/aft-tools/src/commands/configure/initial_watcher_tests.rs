@@ -1,0 +1,282 @@
+use super::*;
+use crate::data_layer::host::{IndexHost, TextView};
+
+fn standalone(root: &Path, storage: &Path) -> AppContext {
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(root.to_path_buf()),
+            storage_dir: Some(storage.to_path_buf()),
+            ..Config::default()
+        },
+    );
+    ctx.set_canonical_cache_root(root.to_path_buf());
+    let checkout = ctx.data_checkout().unwrap();
+    checkout.wait_for_memory_profile_idle_for_test();
+    assert!(checkout.view().is_some());
+    assert!(!ctx.watcher_runtime_active());
+    crate::runtime_drain::standalone_root_configured(&ctx);
+    ctx
+}
+
+/// The watch attaches after the session walked its folder, and again after
+/// a restart. A repository added before either one has no event of its own.
+#[test]
+fn attaching_a_parent_folders_watcher_looks_for_repositories_added_before() {
+    use crate::parent_search as parent;
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("first/.git")).unwrap();
+    let ctx = crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(storage.path().to_path_buf()),
+            ..Config::default()
+        },
+    );
+    ctx.set_canonical_cache_root(root.clone());
+    let planes = parent::RequestedPlanes {
+        trigram: true,
+        semantic: false,
+        callgraph: false,
+    };
+    assert!(parent::prepare_with_budget(
+        &root,
+        planes,
+        Duration::from_secs(30)
+    ));
+    assert!(parent::activate(
+        &ctx,
+        &root,
+        storage.path(),
+        &ctx.config().semantic
+    ));
+    let session = parent::session_for_root(&root).unwrap();
+    assert!(session.wait_rounds(1, Duration::from_secs(30)));
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} never happened");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    for (added, children) in [("second", 2), ("third", 3)] {
+        // Held here, a walk cannot find the new repository first, and
+        // what the attachment told the session stays visible.
+        let hold = parent::hold_discovery_for_test(&root);
+        fs::create_dir_all(root.join(added).join(".git")).unwrap();
+        assert!(session.coverage().unchecked.is_empty(), "before {added}");
+        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |wait| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                &root,
+                Vec::new(),
+                |_, _, tx| Ok::<_, &'static str>(tx),
+                |builder, job| builder.spawn(job),
+                wait,
+            )
+        });
+        assert_eq!(result, Some(true));
+        wait_for("the attachment's request to look again", &|| {
+            session.coverage().unchecked == [root.clone()]
+        });
+        drop(hold);
+        wait_for("the added repository", &|| {
+            session.children().len() == children
+        });
+        wait_for("the end of the gap", &|| {
+            session.coverage().unchecked.is_empty()
+        });
+    }
+    ctx.stop_watcher_runtime();
+    parent::deactivate(&root);
+}
+
+#[test]
+fn initial_standalone_watcher_spawn_refusal_leaves_text_ready() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
+    let ctx = standalone(&root, storage.path());
+    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+        prepare_project_watcher_runtime(
+            &ctx,
+            &root,
+            Vec::new(),
+            |_, _, tx| Ok::<_, &'static str>(tx),
+            |_, _| Err(std::io::Error::other("thread spawn refused")),
+            await_backend,
+        )
+    });
+    assert_eq!(result, Some(false));
+    assert!(!ctx.watcher_runtime_active());
+    assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+}
+
+#[test]
+fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
+    let ctx = standalone(&root, storage.path());
+    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+        prepare_project_watcher_runtime(
+            &ctx,
+            &root,
+            Vec::new(),
+            |_, _, _| Err::<(), _>("native attach refused"),
+            |builder, job| builder.spawn(job),
+            await_backend,
+        )
+    });
+    assert_eq!(result, Some(true));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ctx
+        .degraded_reasons()
+        .iter()
+        .any(|reason| reason == "watcher_unavailable")
+    {
+        crate::runtime_drain::drain_watcher_events(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "native attach failure was not drained"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!ctx.watcher_runtime_active());
+    assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+}
+
+#[test]
+fn initial_standalone_watcher_reconciles_delete_before_attach() {
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    let deleted = root.join("deleted.ts");
+    fs::write(&deleted, "export const deletionMarker = true;\n").unwrap();
+    let ctx = standalone(&root, storage.path());
+    let checkout = ctx.data_checkout().unwrap();
+    let contains_deleted = || {
+        checkout
+            .view()
+            .unwrap()
+            .current_state()
+            .get(b"deleted.ts")
+            .is_some()
+    };
+    assert!(contains_deleted());
+    let (entered, attaching) = mpsc::channel();
+    let (release, arm) = mpsc::channel();
+    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+        prepare_project_watcher_runtime(
+            &ctx,
+            &root,
+            Vec::new(),
+            move |_, _, tx| {
+                entered.send(()).unwrap();
+                arm.recv().map_err(|_| "attachment cancelled")?;
+                Ok::<_, &'static str>(tx)
+            },
+            |builder, job| builder.spawn(job),
+            await_backend,
+        )
+    });
+    assert_eq!(result, Some(true));
+    attaching.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Attachment is held through configure and a maintenance pass. A
+    // synchronous startup would time out waiting for the release below.
+    // The text view already saw this file, but the delete emits no event.
+    fs::remove_file(&deleted).unwrap();
+    crate::runtime_drain::drain_watcher_events(&ctx);
+    assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
+    assert!(
+        contains_deleted(),
+        "the attachment reconcile must not start before the watcher arms"
+    );
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while contains_deleted() {
+        crate::runtime_drain::drain_watcher_events(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "delete before native attach stayed in the text view"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The daemon's configure tail starts the watcher on a thread of its own,
+/// so the checkout is often scanned before the watcher attaches. No event
+/// tells of a caller added between the two.
+#[test]
+fn a_daemon_finds_a_caller_added_between_its_scan_and_the_watchers_attachment() {
+    use crate::data_layer::runtime::Fresh;
+    // Other tests count the watchers this process starts.
+    let _watchers = super::tests::watcher_test_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    fs::write(root.join("sink.ts"), "export function sink() {}\n").unwrap();
+    let ctx = Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(storage.path().to_path_buf()),
+            ..Config::default()
+        },
+    ));
+    ctx.set_canonical_cache_root(root.clone());
+    let executor = crate::context::Executor::new();
+    let root_id = crate::path_identity::ProjectRootId::from_path(&root).unwrap();
+    assert!(executor.register_actor(root_id, Arc::clone(&ctx)));
+    ctx.mark_subc_bound();
+    crate::data_layer::runtime::root_bound(ctx.as_ref());
+    let checkout = ctx.data_checkout().unwrap();
+    checkout.wait_for_memory_profile_idle_for_test();
+
+    let (release, arm) = mpsc::channel();
+    let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+        prepare_project_watcher_runtime(
+            &ctx,
+            &root,
+            Vec::new(),
+            move |_, _, tx| {
+                arm.recv().map_err(|_| "attachment cancelled")?;
+                Ok::<_, &'static str>(tx)
+            },
+            |builder, job| builder.spawn(job),
+            await_backend,
+        )
+    });
+    assert_eq!(result, Some(true));
+    fs::write(
+        root.join("caller.ts"),
+        "import { sink } from './sink';\nexport function late() { sink(); }\n",
+    )
+    .unwrap();
+    release.send(()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // The daemon's maintenance drains a root only when it has work.
+        if ctx.watcher_drain_has_work() {
+            crate::runtime_drain::drain_watcher_events_bounded(&ctx, 0);
+        }
+        if let Fresh::Ready(view) = checkout.fresh_callgraph_view() {
+            if view.callgraph_has_file("caller.ts") {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "the added caller stays unknown");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!ctx.watcher_drain_has_work(), "one comparison per watcher");
+}

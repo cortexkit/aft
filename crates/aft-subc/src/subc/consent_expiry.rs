@@ -546,7 +546,7 @@ pub(super) async fn withdraw_on_own_route(
     let _lease = super::ConsentRoute {
         consumer: Arc::clone(&consumer),
         route: Some((route, route_identity)),
-        runtime: tokio::runtime::Handle::current(),
+        runtime: transport.runtime.clone(),
     };
     let reply = consumer.request(&route, body, options()).await;
     match reply.map_err(aft_base::protocol::preserve_module_call_error) {

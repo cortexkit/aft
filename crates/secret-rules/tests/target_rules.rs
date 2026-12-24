@@ -2,7 +2,8 @@
 
 use secret_rules::{
     authority_matches_connect, canonical_host, normalize_request_target, path_covers,
-    redirect::resolve_location, ConnectAuthority, RequestTarget, RuleTarget, TargetRefusal,
+    redirect::resolve_location, split_absolute, ConnectAuthority, RequestTarget, RuleTarget,
+    TargetRefusal,
 };
 
 fn rules<'a>(host: &'a str, port: u16, prefix: &'a str) -> RuleTarget<'a> {
@@ -221,6 +222,25 @@ fn redirects_are_resolved_against_the_current_request() {
         resolve_location("/v1/next", &non_default).unwrap(),
         "https://api.example.com:8443/v1/next"
     );
+    for (connect, expected) in [
+        ("192.0.2.10:8443", "https://192.0.2.10:8443/v1/next"),
+        ("[2001:db8::1]:8443", "https://[2001:db8::1]:8443/v1/next"),
+        ("[2001:db8::1]:443", "https://[2001:db8::1]/v1/next"),
+    ] {
+        let connect = ConnectAuthority::parse(connect).unwrap();
+        let current = request(&connect.host, connect.port, "https", "/v1/start");
+        let next = resolve_location("/v1/next", &current).unwrap();
+        assert_eq!(next, expected);
+        assert_eq!(
+            split_absolute(&next).unwrap(),
+            (
+                "https".into(),
+                connect.host.clone(),
+                connect.port,
+                "/v1/next".into()
+            )
+        );
+    }
 }
 
 #[test]

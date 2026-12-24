@@ -11,6 +11,8 @@ import { renameV2ToolReferences, v2HostToolName } from "../../v2-host-tool-names
 const V2_TOOL_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const V2_PATH_HEADER_TOOLS = new Set(["read", "write", "edit"]);
 const V2_BASH_TOOLS = new Set(["bash"]);
+/** Tools whose `bash` requests are about shell commands. */
+const V2_BASH_PERMISSION_TOOLS = new Set([...V2_BASH_TOOLS, "bash_write"]);
 
 /**
  * The permission action OpenCode 2 evaluates shell-command rules under.
@@ -363,11 +365,12 @@ function assertV2Contract(name: string, input: ReturnType<typeof tool.schema.obj
  * The permission request as OpenCode 2 must see it. The shared bash
  * definition asks under `bash`, which is the action OpenCode 1 evaluates;
  * on V2 that request is filed under `shell`, the action the host's rules for
- * shell commands use. Every other request, including bash's
+ * shell commands use. `bash_write` asks the same way about text for a
+ * terminal. Every other request, including bash's
  * `external_directory` asks, passes through unchanged.
  */
 function v2PermissionRequest(name: string, request: V2PermissionRequest): V2PermissionRequest {
-  if (!V2_BASH_TOOLS.has(name) || request.permission !== "bash") return request;
+  if (!V2_BASH_PERMISSION_TOOLS.has(name) || request.permission !== "bash") return request;
   return { ...request, permission: V2_SHELL_PERMISSION };
 }
 

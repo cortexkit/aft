@@ -130,14 +130,23 @@ pub(crate) mod test_host {
         HOST.with_borrow(|host| host.as_ref().map(|host| host.mxc.clone()))
     }
 
-    pub(crate) fn with_old_git_and_pwsh() -> impl Drop {
-        struct Restore(Option<Host>, std::marker::PhantomData<std::rc::Rc<()>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                HOST.replace(self.0.take());
-            }
+    struct Restore(Option<Host>, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HOST.replace(self.0.take());
         }
+    }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_cmd_only() -> impl Drop {
+        let host = Host {
+            preferred: WindowsShell::Cmd,
+            mxc: WindowsShell::Cmd,
+        };
+        Restore(HOST.replace(Some(host)), std::marker::PhantomData)
+    }
+
+    pub(crate) fn with_old_git_and_pwsh() -> impl Drop {
         let bash = PathBuf::from("C:/Git/bin/bash.exe");
         let preferred = WindowsShell::Posix(bash.clone());
         let git_bash = supported_git("git version 2.97.0.windows.1").then_some(bash);

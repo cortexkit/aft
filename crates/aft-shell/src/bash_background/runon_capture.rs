@@ -1,7 +1,7 @@
 //! Coordinate local foreground shells with remote checkout capture.
 
 use super::{remote::RemoteTask, BgTask, BgTaskStatus};
-use crate::bash_background::BashShell;
+use crate::bash_background::{BashShell, EarlierStepCall};
 use crate::bash_changed_files::Capture;
 use crate::bash_permissions::writes::complete_write_paths;
 use crate::exec_remote::{self, types::Ran, Verdict};
@@ -53,10 +53,11 @@ pub(super) fn render_warning(
         return note;
     }
     let commands = &warning.commands;
-    let detail = match commands.first_key_value() {
+    // An entry without text is a call that has no local command to name.
+    let detail = match commands.values().find(|command| !command.is_empty()) {
         None => String::new(),
-        Some((_, command)) if commands.len() == 1 => format!(" (`{command}`)"),
-        Some((_, command)) => format!(" (`{command}` and {} more)", commands.len() - 1),
+        Some(command) if commands.len() == 1 => format!(" (`{command}`)"),
+        Some(command) => format!(" (`{command}` and {} more)", commands.len() - 1),
     };
     let warning = format!("Copied while another command in this checkout was still running{detail}; its changes may be missing from the job.");
     Some(match note {
@@ -139,6 +140,10 @@ struct CopyWindow {
     checkout: PathBuf,
     progress_seen: bool,
     overlaps: BTreeMap<String, Overlap>,
+    opened_at_ms: u64,
+    /// Earlier calls of the job's model step that were still unfinished when
+    /// the window opened and had not started a shell command on this machine.
+    step_calls: Vec<Arc<EarlierStepCall>>,
 }
 
 impl CopyWindow {
@@ -152,6 +157,9 @@ impl CopyWindow {
 #[derive(Default)]
 struct Activity {
     foreground: HashMap<String, Command>,
+    /// Running commands that moved to the background. Jobs neither wait for
+    /// them nor warn about them, unless they belong to the job's model step.
+    promoted: HashMap<String, Command>,
     copying: HashMap<u64, CopyWindow>,
     next_copy: u64,
 }
@@ -206,7 +214,17 @@ impl LocalCommand {
     }
 
     pub(super) fn finish(&self) {
-        if activity().foreground.remove(&self.0).is_some() {
+        let mut activity = activity();
+        activity.promoted.remove(&self.0);
+        if activity.foreground.remove(&self.0).is_some() {
+            FINISHED.notify_waiters();
+        }
+    }
+
+    pub(super) fn promote(&self) {
+        let mut activity = activity();
+        if let Some(command) = activity.foreground.remove(&self.0) {
+            activity.promoted.insert(self.0.clone(), command);
             FINISHED.notify_waiters();
         }
     }
@@ -232,6 +250,28 @@ impl Submission {
         }
     }
 
+    /// Record the earlier calls of the job's model step that still run as the
+    /// window opens. Unlike other commands of the session, they count wherever
+    /// they were started: a command can write into this checkout from another
+    /// project's folder.
+    fn note_step_calls(&self, activity: &Activity, window: &mut CopyWindow) {
+        window.opened_at_ms = super::unix_millis();
+        let calls = self.task.earlier_step_calls.get().into_iter().flatten();
+        for call in calls.filter(|call| !call.is_finished()) {
+            let Some(task_id) = call.local_task() else {
+                window.step_calls.push(Arc::clone(call));
+                continue;
+            };
+            // A command in neither map has ended, and only its reply is due.
+            let running = activity.foreground.get(task_id);
+            if let Some(command) = running.or_else(|| activity.promoted.get(task_id)) {
+                window
+                    .overlaps
+                    .insert(task_id.to_owned(), command.overlap.clone());
+            }
+        }
+    }
+
     pub(crate) async fn before_send(&self) -> Result<Copy, crate::exec_remote::Error> {
         let started = Instant::now();
         #[cfg(any(test, feature = "test-support"))]
@@ -250,6 +290,8 @@ impl Submission {
             checkout: self.checkout.clone(),
             progress_seen: false,
             overlaps: BTreeMap::new(),
+            opened_at_ms: 0,
+            step_calls: Vec::new(),
         };
         let mut waited_for = BTreeSet::new();
         let (id, cap_hit) = loop {
@@ -285,6 +327,7 @@ impl Submission {
                             .map(|(id, command)| (id.clone(), command.overlap.clone()))
                             .collect();
                     }
+                    self.note_step_calls(&activity, &mut window);
                     let id = activity.next_copy;
                     activity.next_copy += 1;
                     activity.copying.insert(id, window);
@@ -353,7 +396,7 @@ impl Drop for Copy {
             // Don't wait for commands or their watcher flush on the remote
             // stream. Clear an overlap when the command has no write targets in
             // the checkout or a completed, gap-free report shows no changes.
-            let overlaps: Overlaps = window
+            let mut overlaps: Overlaps = window
                 .overlaps
                 .into_iter()
                 .filter(|(_, overlap)| {
@@ -374,6 +417,22 @@ impl Drop for Copy {
                     (id, overlap)
                 })
                 .collect();
+            for (index, call) in window.step_calls.iter().enumerate() {
+                // A call that started its command in this checkout during the
+                // window is already listed under its task.
+                if call
+                    .local_task()
+                    .is_some_and(|id| overlaps.contains_key(id))
+                {
+                    continue;
+                }
+                let overlap = CopyOverlap {
+                    short_line: String::new(),
+                    started_at_ms: window.opened_at_ms,
+                    after_progress: false,
+                };
+                overlaps.insert(format!("step-call-{index}"), overlap);
+            }
             if overlaps.is_empty() {
                 return;
             }

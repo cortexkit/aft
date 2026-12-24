@@ -13,10 +13,10 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use crate::config::{
-    expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, CardCheck,
-    Config, GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind,
-    IndexRootConfig, IndexesConfig, InspectCategories, InspectConfig, OutsideProject,
-    ProjectFilters, RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig,
+    expand_index_root_path, normalize_git_co_author, ApiKeyReference, BackupConfig, Config,
+    GhShimConfig, GitConfig, GithubConfig, IdleConfig, IndexConfig, IndexKind, IndexRootConfig,
+    IndexesConfig, InspectCategories, InspectConfig, OutsideProject, ProjectFilters,
+    RemoteExecConfig, RerankBackendKind, RerankConfig, SandboxConfig, SearchConfig,
     SemanticBackend, SemanticBackendConfig, UserServerDef, VaultApiKey,
     DEFAULT_BASH_WATCH_SYNC_MAX_MS, DEFAULT_BASH_WORKER_WAIT_MAX_MS, DEFAULT_IDLE_ROOT_TTL_MINUTES,
     DEFAULT_INSPECT_DIAGNOSTICS_TIMEOUT_MS, MAX_BASH_WATCH_SYNC_MAX_MS, MAX_IDLE_ROOT_TTL_MINUTES,
@@ -709,6 +709,10 @@ pub struct RawBashFeatures {
     )]
     pub worker_wait_max_ms: Option<u64>,
     #[schemars(
+        description = "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds."
+    )]
+    pub priority: Option<crate::config::CommandPriority>,
+    #[schemars(
         description = "On Linux, group each shell command's processes so AFT can limit and stop them together."
     )]
     pub linux_scope: Option<bool>,
@@ -969,13 +973,25 @@ pub struct RawRemoteExec {
     pub default_demand: Option<String>,
 }
 
+// Read and ignored: Approvals decides which cards need a check. The daemon
+// refuses a whole settings file over one unknown key, and earlier versions
+// wrote this one, so files that have it must stay valid.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct RawApprovals {
     #[schemars(
         description = "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`."
     )]
-    pub card_check: Option<CardCheck>,
+    pub card_check: Option<IgnoredCardCheck>,
+}
+
+// The values an earlier version could write to `approvals.card_check`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "CardCheck")]
+pub enum IgnoredCardCheck {
+    Tap,
+    TapAndCheck,
 }
 
 /// Every entry adds rules to each command's sandbox, so the list is bounded.
@@ -1347,14 +1363,6 @@ fn resolve_parsed_config<'a>(
         sanitize_formatter_map(&mut raw, "formatter", &tier.tier, &mut warnings);
 
         if is_user {
-            if raw
-                .approvals
-                .as_ref()
-                .and_then(|approvals| approvals.card_check)
-                .is_some()
-            {
-                merged.approvals = raw.approvals.take();
-            }
             if let Some(escape) = raw.sandbox.as_ref().and_then(|sandbox| sandbox.escape) {
                 merged
                     .sandbox
@@ -2427,22 +2435,6 @@ fn apply_harness_override(
                     },
                 );
             }
-            if override_config
-                .approvals
-                .take()
-                .is_some_and(|approvals| approvals.card_check.is_some())
-            {
-                push_drop(
-                    dropped,
-                    "approvals.card_check",
-                    &tier.tier,
-                    if trusted {
-                        TOP_LEVEL_ONLY_REASON
-                    } else {
-                        USER_ONLY_REASON
-                    },
-                );
-            }
             // A project harness block, like the project base, may only turn an
             // index off; a user harness block overrides the user base.
             let override_indexes = override_config.indexes.take();
@@ -3060,6 +3052,7 @@ fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
         features.match_unreadable_text = None;
+        features.priority = None;
         features.linux_scope = None;
         features.linux_scope_max_runtime_secs = None;
         // Project environment entries retain their own tier through resolution.
@@ -3271,6 +3264,7 @@ fn merge_bash_config(
                 worker_wait_max_ms: override_features
                     .worker_wait_max_ms
                     .or(base.worker_wait_max_ms),
+                priority: override_features.priority.or(base.priority),
                 linux_scope: override_features.linux_scope.or(base.linux_scope),
                 linux_scope_max_runtime_secs: override_features
                     .linux_scope_max_runtime_secs
@@ -3487,14 +3481,6 @@ fn record_resource_loosening(
 
 fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<DroppedKey>) {
     if raw
-        .approvals
-        .as_ref()
-        .and_then(|approvals| approvals.card_check)
-        .is_some()
-    {
-        push_drop(dropped, "approvals.card_check", tier, USER_ONLY_REASON);
-    }
-    if raw
         .dev
         .as_ref()
         .is_some_and(|dev| dev.text_overrides.is_some())
@@ -3673,6 +3659,13 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
             tier,
             USER_ONLY_REASON,
         );
+    }
+    if raw
+        .bash
+        .as_ref()
+        .is_some_and(|bash| bash.priority.is_some())
+    {
+        push_drop(dropped, "bash.priority", tier, USER_ONLY_REASON);
     }
     if raw
         .bash
@@ -3891,11 +3884,6 @@ fn apply_resolved_config(
 
     config.git = resolve_git_config(raw.git.as_ref());
     config.sandbox = resolve_sandbox_config(raw.sandbox.as_ref());
-    config.approvals.card_check = raw
-        .approvals
-        .as_ref()
-        .and_then(|approvals| approvals.card_check)
-        .unwrap_or_default();
     config.remote_exec = resolve_remote_exec_config(raw);
     resolve_lsp_config(raw, config);
     resolve_bash_fields(raw, config, warnings);
@@ -4421,6 +4409,7 @@ struct ResolvedBashConfig {
     foreground_wait_window_ms: u64,
     watch_sync_max_ms: u64,
     worker_wait_max_ms: u64,
+    priority: crate::config::CommandPriority,
     linux_scope: bool,
     linux_scope_max_runtime_secs: u64,
     memory_limit_mib: Option<u64>,
@@ -4448,6 +4437,7 @@ fn resolve_bash_fields(raw: &RawAftConfig, config: &mut Config, warnings: &mut V
     config.bash.db_schema_hints = bash.db_schema_hints;
     config.bash.watch_sync_max_ms = bash.watch_sync_max_ms;
     config.bash.worker_wait_max_ms = bash.worker_wait_max_ms;
+    config.bash.priority = bash.priority;
     config.bash.linux_scope = bash.linux_scope;
     config.bash.linux_scope_max_runtime_secs = bash.linux_scope_max_runtime_secs;
     config.bash.memory_limit_mib = bash.memory_limit_mib;
@@ -4524,6 +4514,9 @@ fn resolve_bash_config(
         foreground_wait_window_ms,
         watch_sync_max_ms,
         worker_wait_max_ms,
+        priority: top_features
+            .and_then(|features| features.priority)
+            .unwrap_or_default(),
         linux_scope: top_linux_scope,
         linux_scope_max_runtime_secs: top_features
             .and_then(|features| features.linux_scope_max_runtime_secs)
@@ -7966,48 +7959,45 @@ mod tests {
     }
 
     #[test]
-    fn card_check_is_user_top_level_only() {
+    fn card_check_is_read_and_changes_nothing() {
         let harness = Some(&Harness::Opencode);
-        for (project, harness_override) in [
-            (r#"{"approvals":{"card_check":"tap_and_check"}}"#, false),
-            (
-                r#"{"harnesses":{"opencode":{"approvals":{"card_check":"tap_and_check"},"bash":{"compress":false}}}}"#,
-                true,
-            ),
-        ] {
-            let result = resolve_config_for_harness(&[tier("project", project)], harness);
+        let resolve = |old_key: bool| {
+            let with_key = |mut doc: serde_json::Value, value: &str| {
+                if old_key {
+                    let key = serde_json::json!({"card_check": value});
+                    doc["harnesses"]["opencode"]["approvals"] = key.clone();
+                    doc["approvals"] = key;
+                }
+                doc.to_string()
+            };
+            let user = serde_json::json!({
+                "sandbox": {"escape": "allow"},
+                "harnesses": {"opencode": {"bash": {"compress": false}}},
+            });
+            let project = serde_json::json!({
+                "format_on_edit": true,
+                "harnesses": {"opencode": {"bash": {"background": false}}},
+            });
+            let result = resolve_config_for_harness(
+                &[
+                    tier("user", &with_key(user, "tap_and_check")),
+                    tier("project", &with_key(project, "tap")),
+                ],
+                harness,
+            );
             assert!(result.errors.is_empty(), "{:?}", result.errors);
-            assert_eq!(result.config.approvals.card_check, CardCheck::Tap);
-            if harness_override {
-                assert!(!result.config.experimental_bash_compress);
-            }
-            assert!(result
-                .dropped
-                .iter()
-                .any(|drop| drop.key == "approvals.card_check"
-                    && drop.tier == "project"
-                    && drop.reason == USER_ONLY_REASON));
-        }
-        let user = tier(
-            "user",
-            r#"{"approvals":{"card_check":"tap_and_check"},"harnesses":{"opencode":{"approvals":{"card_check":"tap"},"bash":{"compress":false}}}}"#,
+            assert!(result.dropped.is_empty(), "{:?}", result.dropped);
+            assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+            result.config
+        };
+        let config = resolve(true);
+        assert_eq!(config.sandbox.escape, crate::config::SandboxEscape::Allow);
+        assert!(!config.experimental_bash_compress);
+        assert!(config.format_on_edit);
+        assert_eq!(
+            serde_json::to_value(config).unwrap(),
+            serde_json::to_value(resolve(false)).unwrap()
         );
-        let result = resolve_config_for_harness(
-            &[
-                user,
-                tier("project", r#"{"approvals":{"card_check":"tap"}}"#),
-            ],
-            harness,
-        );
-        assert!(result.errors.is_empty(), "{:?}", result.errors);
-        assert_eq!(result.config.approvals.card_check, CardCheck::TapAndCheck);
-        assert!(!result.config.experimental_bash_compress);
-        assert!(result
-            .dropped
-            .iter()
-            .any(|drop| drop.key == "approvals.card_check"
-                && drop.tier == "user"
-                && drop.reason == TOP_LEVEL_ONLY_REASON));
     }
 
     #[test]
@@ -8258,6 +8248,25 @@ mod tests {
         ]);
         assert!(result.config.bash.linux_scope);
         assert!(drop_keys(&result).contains(&"bash.linux_scope".to_string()));
+    }
+
+    #[test]
+    fn bash_priority_is_user_only_and_defaults_to_low() {
+        use crate::config::CommandPriority::{Low, Normal};
+        assert_eq!(resolve_config(&[]).config.bash.priority, Low);
+        for (user, own, other) in [(Low, "low", "normal"), (Normal, "normal", "low")] {
+            let mine = format!(r#"{{"bash":{{"priority":"{own}"}}}}"#);
+            let theirs = format!(r#"{{"bash":{{"priority":"{other}"}}}}"#);
+            let alone = resolve_config(&[tier("user", &mine)]);
+            assert_eq!(alone.config.bash.priority, user);
+            assert!(drop_keys(&alone).is_empty());
+            let result = resolve_config(&[tier("user", &mine), tier("project", &theirs)]);
+            assert_eq!(result.config.bash.priority, user);
+            assert_eq!(drop_keys(&result), ["bash.priority"]);
+            assert_eq!(result.dropped[0].reason, USER_ONLY_REASON);
+        }
+        let project = tier("project", r#"{"bash":{"priority":"normal"}}"#);
+        assert_eq!(resolve_config(&[project]).config.bash.priority, Low);
     }
 
     #[test]

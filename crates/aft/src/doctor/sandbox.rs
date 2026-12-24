@@ -14,6 +14,15 @@ enum Problem {
     TooOld,
 }
 
+/// What the launcher's support answer says about this computer's sandbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Probe {
+    /// Landlock itself cannot be enforced, so no worker command runs.
+    landlock_unavailable: bool,
+    /// `None` when bubblewrap works, or failed in a way AFT has no advice for.
+    bubblewrap: Option<Problem>,
+}
+
 /// The findings for this computer. Nothing is run when the sandbox is off.
 #[cfg(target_os = "linux")]
 pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
@@ -21,21 +30,51 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
         let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
-    findings(settings.as_deref(), probe, ubuntu_restricts_namespaces)
+    findings(settings.as_deref(), || probe().unwrap_or_default(), system)
 }
 
 fn findings(
     settings: Option<&str>,
-    probe: impl FnOnce() -> Option<Problem>,
-    ubuntu_restricts: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Probe,
+    system: impl FnOnce() -> System,
 ) -> Vec<Finding> {
     if sandbox_is_off(settings) {
         return Vec::new();
     }
-    match probe() {
-        Some(problem) => describe(problem, problem != Problem::TooOld && ubuntu_restricts()),
-        None => Vec::new(),
+    let probe = probe();
+    let mut found = Vec::new();
+    if probe.landlock_unavailable {
+        found.push(landlock_unavailable_finding());
     }
+    if let Some(problem) = probe.bubblewrap {
+        found.extend(describe(problem, system()));
+    }
+    found
+}
+
+/// Landlock missing stops every worker command, so its warning stands before
+/// bubblewrap's. Bubblewrap doesn't replace Landlock: the launcher applies
+/// Landlock inside bubblewrap too.
+fn landlock_unavailable_finding() -> Finding {
+    let reason = Evidence::new(
+        "reason",
+        EvidenceValue::Code("landlock_unavailable".to_owned()),
+    );
+    super::finding(
+        "sandbox.landlock_unavailable",
+        Severity::Warning,
+        "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.",
+        reason.into_iter().collect(),
+    )
+}
+
+/// What the advice depends on besides the problem itself.
+#[derive(Clone, Copy, Default)]
+struct System {
+    /// An Ubuntu whose own rule keeps bubblewrap from working.
+    restricted_ubuntu: bool,
+    /// How this Linux installs bubblewrap, if AFT knows its package manager.
+    install: Option<&'static str>,
 }
 
 fn sandbox_is_off(settings: Option<&str>) -> bool {
@@ -59,13 +98,19 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
 /// is split at its sentences, in reading order. All parts are warnings, because
 /// `ck doctor` only counts findings of a lower severity. It also ends each text
 /// with a full stop, which the backticks keep apart from a command.
-fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
+fn describe(problem: Problem, system: System) -> Vec<Finding> {
+    let command = match problem {
+        Problem::TooOld => None,
+        _ if system.restricted_ubuntu => Some(UBUNTU_COMMAND),
+        Problem::Missing => system.install,
+        Problem::Blocked => None,
+    };
     const WEAKER: &str = "Fonsos' commands are less protected on this computer.";
     let (cause, advice, code) = match problem {
         Problem::Missing => (
             "The program `bubblewrap` is missing.",
             // On such an Ubuntu the package alone doesn't help.
-            (!ubuntu_command)
+            (!system.restricted_ubuntu)
                 .then_some("Install the package `bubblewrap` and run `ck doctor` again."),
             "bubblewrap_missing",
         ),
@@ -76,7 +121,7 @@ fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
         ),
         Problem::TooOld => (
             "The program `bubblewrap` here is too old.",
-            Some("A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`."),
+            None,
             "bubblewrap_too_old",
         ),
     };
@@ -100,11 +145,24 @@ fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
             Vec::new(),
         ),
     ];
-    if ubuntu_command {
+    if problem == Problem::TooOld {
+        // Right after the cause, but on its own: a finding's text ends at 200
+        // characters, and together they are longer.
+        findings.insert(
+            1,
+            super::finding(
+                "sandbox.weaker_advice",
+                Severity::Warning,
+                "A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.",
+                Vec::new(),
+            ),
+        );
+    }
+    if let Some(command) = command {
         findings.push(super::finding(
             "sandbox.weaker_command",
             Severity::Warning,
-            format!("Run this: `{UBUNTU_COMMAND}`"),
+            format!("Run this: `{command}`"),
             Vec::new(),
         ));
     }
@@ -114,7 +172,7 @@ fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
 /// Ask the sandbox launcher itself, in a process of its own. The quick doctor
 /// check has 10 seconds for everything.
 #[cfg(target_os = "linux")]
-fn probe() -> Option<Problem> {
+fn probe() -> Option<Probe> {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
     let mut command = std::process::Command::new(std::env::current_exe().ok()?);
     command.args(["sandbox-launch", "--support"]);
@@ -130,25 +188,58 @@ fn probe() -> Option<Problem> {
     parse_support(&output.stdout)
 }
 
-/// `None` when bubblewrap works, and when it failed in a way for which AFT has
-/// no advice.
-fn parse_support(json: &str) -> Option<Problem> {
+/// `None` when the answer isn't a Linux support answer.
+fn parse_support(json: &str) -> Option<Probe> {
     let support: serde_json::Value = serde_json::from_str(json).ok()?;
-    match support["bubblewrap"].as_str()? {
+    let bubblewrap = match support["bubblewrap"].as_str()? {
         "missing" => Some(Problem::Missing),
         "blocked" => Some(Problem::Blocked),
         "too_old" => Some(Problem::TooOld),
         _ => None,
-    }
+    };
+    let landlock_unavailable = support["landlock_abi"].as_str() == Some("unsupported");
+    Some(Probe {
+        landlock_unavailable,
+        bubblewrap,
+    })
 }
 
 #[cfg(target_os = "linux")]
-fn ubuntu_restricts_namespaces() -> bool {
+fn system() -> System {
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    restricted_ubuntu(
-        &read("/etc/os-release"),
-        &read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
-    )
+    let os_release = read("/etc/os-release");
+    System {
+        restricted_ubuntu: restricted_ubuntu(
+            &os_release,
+            &read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        ),
+        install: install_command(&os_release),
+    }
+}
+
+/// The command for this Linux or, for one that isn't in the list, for the first
+/// one that it names as its base.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn install_command(os_release: &str) -> Option<&'static str> {
+    let value = |key: &str| {
+        os_release
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.trim_matches(['"', '\'']))
+            .unwrap_or_default()
+    };
+    value("ID")
+        .split_whitespace()
+        .chain(value("ID_LIKE").split_whitespace())
+        .find_map(|id| match id {
+            "debian" | "ubuntu" => Some("sudo apt install bubblewrap"),
+            "fedora" | "rhel" | "centos" => Some("sudo dnf install bubblewrap"),
+            "suse" | "opensuse" => Some("sudo zypper install bubblewrap"),
+            "arch" => Some("sudo pacman -S bubblewrap"),
+            "alpine" => Some("sudo apk add bubblewrap"),
+            _ => None,
+        })
 }
 
 /// Whether this is an Ubuntu whose own rule keeps bubblewrap from working. Older
@@ -166,8 +257,22 @@ mod tests {
 
     const EFFECT: &str = "Keys and passwords in files stay closed, but a command can use your SSH or GPG agent, and a worker's command can change CortexKit's own files.";
 
-    fn found(problem: Problem, ubuntu: bool) -> Vec<(String, String)> {
-        findings(None, || Some(problem), || ubuntu)
+    fn ubuntu(restricted_ubuntu: bool) -> System {
+        System {
+            restricted_ubuntu,
+            install: None,
+        }
+    }
+
+    fn probe_of(landlock_unavailable: bool, bubblewrap: Option<Problem>) -> Probe {
+        Probe {
+            landlock_unavailable,
+            bubblewrap,
+        }
+    }
+
+    fn found(problem: Problem, system: System) -> Vec<(String, String)> {
+        findings(None, || probe_of(false, Some(problem)), || system)
             .iter()
             .map(|finding| {
                 assert_eq!(finding.severity(), Severity::Warning);
@@ -195,21 +300,67 @@ mod tests {
 
     #[test]
     fn each_case_has_its_approved_text() {
-        for (problem, ubuntu, warning, commands) in [
+        for (problem, restricted, warning, commands) in [
             (Problem::Missing, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing. Install the package `bubblewrap` and run `ck doctor` again.", false),
             (Problem::Missing, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing.", true),
             (Problem::Blocked, false, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", false),
             (Problem::Blocked, true, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", true),
-            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`.", false),
-            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`.", false),
+            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old.", false),
+            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old.", false),
         ] {
+            let mut expected = expected(warning, commands);
+            if problem == Problem::TooOld {
+                let advice = "A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.";
+                expected.insert(1, ("sandbox.weaker_advice".to_owned(), advice.to_owned()));
+            }
             assert_eq!(
-                found(problem, ubuntu),
-                expected(warning, commands),
-                "{problem:?} ubuntu={ubuntu}"
+                found(problem, ubuntu(restricted)),
+                expected,
+                "{problem:?} ubuntu={restricted}"
             );
         }
-        assert!(findings(None, || None, || true).is_empty());
+        assert!(findings(None, || probe_of(false, None), || ubuntu(true)).is_empty());
+    }
+
+    #[test]
+    fn landlock_unavailable_warns_first_and_alongside_bubblewrap() {
+        const TEXT: &str = "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.";
+        let pairs = |probe: Probe| {
+            findings(None, || probe, || ubuntu(false))
+                .into_iter()
+                .map(|finding| {
+                    assert_eq!(finding.severity(), Severity::Warning);
+                    (finding.id().to_string(), finding.summary().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pairs(probe_of(true, None)),
+            vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())]
+        );
+        let alone = findings(None, || probe_of(true, None), System::default);
+        assert_eq!(alone[0].evidence()[0].name(), "reason");
+        assert_eq!(
+            alone[0].evidence()[0].value(),
+            &EvidenceValue::Code("landlock_unavailable".to_owned())
+        );
+
+        // Absent when Landlock is available, whether or not bubblewrap is.
+        for bubblewrap in [None, Some(Problem::Missing)] {
+            let without = findings(None, || probe_of(false, bubblewrap), || ubuntu(false));
+            assert!(without.iter().all(|finding| finding.id().as_str()
+                != "sandbox.landlock_unavailable"
+                && finding.summary() != TEXT));
+        }
+
+        // Both warnings stand, Landlock's first.
+        let mut both = vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())];
+        both.extend(expected(
+            "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing. Install the package `bubblewrap` and run `ck doctor` again.",
+            false,
+        ));
+        assert_eq!(pairs(probe_of(true, Some(Problem::Missing))), both);
     }
 
     #[test]
@@ -219,7 +370,7 @@ mod tests {
             (Problem::Blocked, "user_namespaces_blocked"),
             (Problem::TooOld, "bubblewrap_too_old"),
         ] {
-            let findings = describe(problem, false);
+            let findings = describe(problem, System::default());
             assert_eq!(findings[0].evidence()[0].name(), "reason");
             assert_eq!(
                 findings[0].evidence()[0].value(),
@@ -245,7 +396,12 @@ mod tests {
             Some(r#"{"sandbox":{"profile":{"worker":"off","head":"credentials"}}}"#),
         ] {
             assert_eq!(
-                findings(on, || Some(Problem::Missing), || false).len(),
+                findings(
+                    on,
+                    || probe_of(false, Some(Problem::Missing)),
+                    System::default
+                )
+                .len(),
                 2,
                 "{on:?}"
             );
@@ -261,11 +417,63 @@ mod tests {
             ("usable", None),
             ("failed", None),
         ] {
-            let json = serde_json::json!({ "bubblewrap": state }).to_string();
-            assert_eq!(parse_support(&json), problem);
+            for (abi, landlock_unavailable) in [("V7", false), ("V6", false), ("unsupported", true)]
+            {
+                let json =
+                    serde_json::json!({ "bubblewrap": state, "landlock_abi": abi }).to_string();
+                assert_eq!(
+                    parse_support(&json),
+                    Some(probe_of(landlock_unavailable, problem))
+                );
+            }
         }
         assert_eq!(parse_support("not json"), None);
         assert_eq!(parse_support("{}"), None);
+    }
+
+    #[test]
+    fn a_missing_program_comes_with_the_command_of_this_linux() {
+        for (os_release, command) in [
+            ("ID=debian\n", Some("sudo apt install bubblewrap")),
+            (
+                "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+                Some("sudo apt install bubblewrap"),
+            ),
+            (
+                "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+                Some("sudo dnf install bubblewrap"),
+            ),
+            (
+                "ID=\"rhel\"\nID_LIKE=\"fedora\"\n",
+                Some("sudo dnf install bubblewrap"),
+            ),
+            (
+                "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n",
+                Some("sudo zypper install bubblewrap"),
+            ),
+            ("ID=arch\n", Some("sudo pacman -S bubblewrap")),
+            ("ID=nixos\n", None),
+            ("", None),
+        ] {
+            assert_eq!(install_command(os_release), command, "{os_release}");
+        }
+        let system = System {
+            restricted_ubuntu: false,
+            install: Some("sudo dnf install bubblewrap"),
+        };
+        let texts = |problem| found(problem, system);
+        assert_eq!(
+            texts(Problem::Missing).last().unwrap(),
+            &(
+                "sandbox.weaker_command".to_owned(),
+                "Run this: `sudo dnf install bubblewrap`".to_owned()
+            )
+        );
+        // It is there already in the other cases.
+        assert_eq!(texts(Problem::Blocked).len(), 2);
+        assert!(texts(Problem::TooOld)
+            .iter()
+            .all(|(id, _)| id != "sandbox.weaker_command"));
     }
 
     #[test]

@@ -153,13 +153,17 @@ fn shell_policy_path(path: &Path) -> Cow<'_, Path> {
 /// the protected files, such as by its number.
 fn refuse_unknown_place(req_id: &str, path: &Path) -> Result<(), Response> {
     if aft_base::path_aliases::unknown_place(path) {
-        return Err(Response::error(
-            req_id,
-            "path_access_denied",
-            format!("path '{}' is denied by the access policy", path.display()),
-        ));
+        return Err(denied_path(req_id, path));
     }
     Ok(())
+}
+
+fn denied_path(req_id: &str, path: &Path) -> Response {
+    Response::error(
+        req_id,
+        "path_access_denied",
+        format!("path '{}' is denied by the access policy", path.display()),
+    )
 }
 
 /// Refuse what a path's text alone tells is not a file AFT may open, before
@@ -342,11 +346,8 @@ impl super::AppContext {
                     return true;
                 }
                 ask.targets.retain(|target| {
-                    policy.decide_resolved(
-                        target.operation,
-                        &shell_policy_path(&target.path),
-                        false,
-                    ) != AccessDecision::Allow
+                    policy.decide_command_target(target.operation, &shell_policy_path(&target.path))
+                        != AccessDecision::Allow
                 });
                 !ask.targets.is_empty()
             });
@@ -363,30 +364,40 @@ impl super::AppContext {
     /// Nothing is removed on a route that cannot show the card or when
     /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
     /// a target is unknown, is denied by the access policy, or is one of the
-    /// login files that the sandbox protects or a folder holding one. The
-    /// access policy itself covers only some of those login files.
+    /// login files that the sandbox protects or a folder holding one. For a
+    /// command, the access policy itself covers only some of those files.
     ///
-    /// `omitted` holds the scan's other targets, for which it asks nothing,
-    /// such as where the links in a zipped folder lead. A login file among
-    /// them keeps the questions too. The ones outside the project join the
-    /// returned targets, so that a link added while the card waits is new.
+    /// `other` holds the scan's targets for which it asks nothing, such as
+    /// where the links in a zipped folder lead. A login file among them keeps
+    /// the questions too, and refuses the call when there are none. The ones
+    /// outside the project join the returned targets, so that a link added
+    /// while the card waits is new.
     pub fn take_outside_asks_for_escape_card(
         &self,
         req_id: &str,
         asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
-        omitted: &[access_policy::AccessGrant],
+        other: &crate::bash_permissions::scan::EscapeTargets,
     ) -> Result<Vec<access_policy::AccessGrant>, Response> {
         use crate::access_policy::AskRoute;
         use crate::bash_permissions::PermissionKind::ExternalDirectory;
-        use crate::sandbox_spawn::credential_floor::CredentialList;
+        use aft_db::login_files::CredentialList;
 
         if self.request_outside_roots(req_id) != OutsideRoots::Ask
             || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
-            || !asks.iter().any(|ask| ask.kind == ExternalDirectory)
         {
             return Ok(Vec::new());
         }
         let policy = self.access_policy(req_id)?;
+        let outside = |target: &&access_policy::AccessGrant| {
+            let path = shell_policy_path(&target.path);
+            !policy.roots.iter().any(|root| path.starts_with(root))
+                && !aft_base::system_temp::is_system_temp_path(&path)
+        };
+        let elsewhere: Vec<_> = other.omitted.iter().filter(outside).collect();
+        let questions = asks.iter().any(|ask| ask.kind == ExternalDirectory);
+        if !questions && elsewhere.is_empty() {
+            return Ok(Vec::new());
+        }
         let home = home_folder();
         let logins = match CredentialList::load(&home, &policy.roots) {
             Ok(logins) => logins,
@@ -395,18 +406,13 @@ impl super::AppContext {
                 return Ok(Vec::new());
             }
         };
-        let elsewhere: Vec<_> = omitted
+        let login = elsewhere
             .iter()
-            .filter(|target| {
-                let path = shell_policy_path(&target.path);
-                !policy.roots.iter().any(|root| path.starts_with(root))
-                    && !aft_base::system_temp::is_system_temp_path(&path)
-            })
-            .collect();
-        if elsewhere
-            .iter()
-            .any(|target| logins.touches(&shell_policy_path(&target.path)))
-        {
+            .find(|target| logins.touches(&shell_policy_path(&target.path)));
+        if let Some(login) = login.filter(|_| !questions) {
+            return Err(denied_path(req_id, &login.path));
+        }
+        if login.is_some() || !questions {
             return Ok(Vec::new());
         }
         let mut taken = Vec::new();
@@ -429,6 +435,7 @@ impl super::AppContext {
         });
         if !taken.is_empty() {
             taken.extend(elsewhere.into_iter().cloned());
+            taken.extend(other.listed.iter().filter(outside).cloned());
         }
         Ok(taken)
     }
@@ -475,7 +482,7 @@ impl super::AppContext {
             // this extra restriction. Keep ordinary working-directory
             // checks out of the recursive write check.
             if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
-                match policy.decide_file_write(path, &identity, true) {
+                match policy.decide_command_tree_write(path, &identity) {
                     AccessDecision::Deny(AccessDenial::ProjectControl) => {
                         return Err(project_control_refusal(self, req_id, path));
                     }

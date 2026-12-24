@@ -341,17 +341,71 @@ impl SharedCard {
     }
 }
 
+/// The scope of a wait for a card that the vault filed itself. AFT holds no
+/// card for it, but the scope still counts as waiting for a person, and the
+/// scope's end stops the wait.
+pub struct VaultCardScope {
+    id: u64,
+    cancel: Cancellation,
+}
+
+type VaultCardScopes =
+    std::collections::HashMap<u64, (subc_protocol::scope::ScopeStamp, Cancellation)>;
+static VAULT_CARD_SCOPES: std::sync::LazyLock<std::sync::Mutex<VaultCardScopes>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn vault_card_scopes() -> std::sync::MutexGuard<'static, VaultCardScopes> {
+    VAULT_CARD_SCOPES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl VaultCardScope {
+    pub fn watch(scope: &SecretScope) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let watched = Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            cancel: Cancellation::default(),
+        };
+        vault_card_scopes().insert(watched.id, (scope.stamp().clone(), watched.cancel.clone()));
+        scope_inventory_changed();
+        watched
+    }
+
+    /// Resolves when the scope ended while the wait was running.
+    pub async fn ended(&self) {
+        self.cancel.cancelled().await;
+    }
+}
+
+impl Drop for VaultCardScope {
+    fn drop(&mut self) {
+        vault_card_scopes().remove(&self.id);
+        scope_inventory_changed();
+    }
+}
+
 pub fn pending_scope_stamps() -> Vec<subc_protocol::scope::ScopeStamp> {
-    CARDS
+    let mut stamps: Vec<_> = CARDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .filter(|(_, card)| card.is_pending())
         .map(|(key, _)| key.0.stamp().clone())
-        .collect()
+        .collect();
+    stamps.extend(vault_card_scopes().values().map(|(stamp, _)| stamp.clone()));
+    stamps
 }
 
 pub fn revoke_scope(stamp: &subc_protocol::scope::ScopeStamp) {
+    for (held, cancel) in vault_card_scopes().values() {
+        if held.owner == stamp.owner
+            && held.scope_ref == stamp.scope_ref
+            && held.scope_epoch == stamp.scope_epoch
+        {
+            cancel.cancel();
+        }
+    }
     let cards = CARDS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

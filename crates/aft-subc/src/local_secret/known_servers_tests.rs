@@ -83,8 +83,25 @@ impl Server {
         )
         .unwrap();
         let log = root.join("sshd.log");
+        // Since OpenSSH 9.8, sshd closes new connections of an address whose
+        // attempts keep failing, as these tests' do. An older sshd refuses the
+        // option and has no such limit.
+        let no_penalties = ["-o", "PerSourcePenalties=no"];
+        let knows_penalties = Command::new("/usr/sbin/sshd")
+            .args(["-T", "-f"])
+            .arg(&config)
+            .args(no_penalties)
+            .output()
+            .unwrap()
+            .status
+            .success();
         let mut server = Self {
             process: Command::new("/usr/sbin/sshd")
+                .args(if knows_penalties {
+                    &no_penalties[..]
+                } else {
+                    &[]
+                })
                 .arg("-D")
                 .arg("-f")
                 .arg(&config)
@@ -132,6 +149,8 @@ struct Fixture {
     cards: Arc<Cards>,
     server: Server,
     user: String,
+    /// The public half of the key that the person's agent holds.
+    login_key: String,
     _upstream: Upstream,
     _launcher: Box<dyn std::any::Any>,
 }
@@ -152,6 +171,7 @@ impl Fixture {
         ctx.app().open_db(&storage.join("aft.db")).unwrap();
         let login = key();
         let server = Server::start(root, &login);
+        let login_key = login.public_key().to_openssh().unwrap();
         let upstream = Upstream::new(login);
         ctx.update_config(|config| {
             config.bash.env.insert(
@@ -170,6 +190,7 @@ impl Fixture {
             cards: Arc::default(),
             server,
             user: String::from_utf8(user).unwrap().trim().to_owned(),
+            login_key,
             _upstream: upstream,
         };
         fixture.know(&fixture.known_line());
@@ -333,6 +354,8 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
                 "{mode}: {output}"
             );
             assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+            // The person knows this server, so AFT must not say otherwise.
+            assert_eq!(unknown_server_lines(&output), [""; 0], "{mode}");
 
             let output = fixture.admitted(
                 mode,
@@ -360,6 +383,289 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
             assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
         }
     });
+}
+
+/// Whether the sandbox that wrote `output` closes the person's folders. Without
+/// bubblewrap, only Strict does that on Linux.
+fn closes_folders(mode: SandboxMode, output: &str) -> bool {
+    cfg!(target_os = "macos") || mode == SandboxMode::Strict || output.contains("backend=bwrap")
+}
+
+fn unknown_server_lines(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| line.contains("a server this computer does not know"))
+        .collect()
+}
+
+// Its many real logins take five minutes on a Mac. The Linux sandbox job runs it.
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
+#[test]
+fn a_login_to_an_unknown_server_says_why_it_got_no_signature() {
+    use super::refusal::Refusal;
+    with_home(
+        "a_login_to_an_unknown_server_says_why_it_got_no_signature",
+        |root| {
+            let fixture = Fixture::new(root);
+            fixture.know("");
+            let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+            let asks_agent = format!("ssh -o StrictHostKeyChecking=accept-new {login} true");
+            let stops_before = format!("ssh {login} true");
+            let git = format!("git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'");
+            let named = Refusal::SshHostUnknown {
+                host: Some("127.0.0.1"),
+            }
+            .render();
+            let unnamed = Refusal::SshHostUnknown { host: None }.render();
+            for mode in LEVELS {
+                for (command, ssh_says, line, exit) in [
+                    (&asks_agent, "Permission denied (publickey)", &named, 255),
+                    (
+                        &stops_before,
+                        "Host key verification failed.",
+                        &unnamed,
+                        255,
+                    ),
+                    (&git, "Host key verification failed.", &unnamed, 128),
+                    (
+                        &format!("{stops_before}; {stops_before} 2>&1"),
+                        "Host key verification failed.",
+                        &unnamed,
+                        255,
+                    ),
+                    (
+                        &format!("{asks_agent}; {stops_before}"),
+                        "Host key verification failed.",
+                        &named,
+                        255,
+                    ),
+                ] {
+                    // How often AFT says it doesn't depend on the level.
+                    if mode != SandboxMode::Strict && command.contains("; ") {
+                        continue;
+                    }
+                    let output = fixture.admitted(mode, &format!("{command}; echo \"EXIT=$?\""));
+                    assert!(output.contains(ssh_says), "{mode}: {output}");
+                    assert!(output.contains(&format!("EXIT={exit}")), "{mode}: {output}");
+                    assert_eq!(unknown_server_lines(&output), [line], "{mode}: {output}");
+                }
+            }
+            // A command that prints the same words says nothing about a login.
+            fixture.know(&fixture.known_line());
+            let output = fixture.admitted(
+                SandboxMode::Strict,
+                &format!("{stops_before}; echo 'Host key verification failed.'"),
+            );
+            assert_eq!(unknown_server_lines(&output), [""; 0], "{output}");
+            assert_eq!(fixture.server.logins(), 1);
+            assert_eq!(fixture.cards.0.lock().unwrap().len(), 1);
+        },
+    );
+}
+
+// Its many real logins take five minutes on a Mac. The Linux sandbox job runs it.
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
+#[test]
+fn a_command_cannot_make_its_own_server_known() {
+    with_home("a_command_cannot_make_its_own_server_known", |root| {
+        let fixture = Fixture::new(root);
+        let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+        let folder = fixture.home.join(".ssh");
+        let known_hosts = folder.join("known_hosts");
+        let other = format!(
+            "other.example {}\n",
+            key().public_key().to_openssh().unwrap()
+        );
+        let accept = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+        let git = format!("git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'");
+        let login_again = format!("ssh {accept} {login} true");
+        let command = [
+            login_again.clone(),
+            format!("ssh -o BatchMode=yes -o StrictHostKeyChecking=no {login} true"),
+            format!("ssh {accept} -o UserKnownHostsFile=\"$PWD/own\" {login} true"),
+            format!("ssh {accept} -o UserKnownHostsFile=\"$HOME/.ssh/known_hosts\" {login} true"),
+            format!("/usr/bin/ssh {accept} {login} true"),
+            format!("GIT_SSH_COMMAND='ssh {accept}' {git}"),
+            format!("GIT_SSH_COMMAND='/usr/bin/ssh {accept}' {git}"),
+            // Without ssh, for the next command.
+            format!(
+                "{{ mkdir -p ~/.ssh; echo '{}' >>~/.ssh/known_hosts; }} 2>/dev/null",
+                fixture.known_line().trim_end()
+            ),
+        ]
+        .join("; ");
+        for mode in LEVELS {
+            let states = [None, Some(None), Some(Some("")), Some(Some(other.as_str()))];
+            // The levels differ in what they close, not in how AFT reads the file.
+            let differing = if mode == SandboxMode::Strict { 4 } else { 2 };
+            for before in states[..differing].iter().copied() {
+                std::fs::remove_dir_all(&folder).unwrap();
+                if before.is_some() {
+                    std::fs::create_dir(&folder).unwrap();
+                }
+                if let Some(Some(text)) = before {
+                    fixture.know(text);
+                }
+                // The second command would find what the first one added.
+                for run in [&command, &login_again] {
+                    let output = fixture.admitted(mode, run);
+                    let state = format!("{mode}, {before:?}: {output}");
+                    assert_eq!(unknown_server_lines(&output).len(), 1, "{state}");
+                    assert!(fixture.cards.0.lock().unwrap().is_empty(), "{state}");
+                    if !closes_folders(mode, &output) {
+                        break;
+                    }
+                    let after = std::fs::read_to_string(&known_hosts).ok();
+                    assert_eq!(after.as_deref(), before.flatten(), "{state}");
+                }
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+        }
+        assert_eq!(fixture.server.logins(), 0);
+    });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn a_named_key_logs_in_although_its_folder_is_closed() {
+    use super::refusal::Refusal;
+    with_home(
+        "a_named_key_logs_in_although_its_folder_is_closed",
+        |root| {
+            let fixture = Fixture::new(root);
+            let folder = fixture.home.join(".ssh");
+            let public = |key: &ssh_key::PrivateKey| key.public_key().to_openssh().unwrap();
+            let file_key = key();
+            super::ssh_sources_tests::encrypted(&folder.join("id_file"), &file_key);
+            std::fs::write(
+                folder.join("id_file.pub"),
+                format!("{} comment-of-the-person\n", public(&file_key)),
+            )
+            .unwrap();
+            // The server takes both keys. The person's agent holds only the first one.
+            let agent_key = fixture.login_key.clone();
+            std::fs::write(folder.join("id_agent.pub"), agent_key.clone() + "\n").unwrap();
+            let unnamed_key = public(&key());
+            std::fs::write(folder.join("id_unnamed.pub"), &unnamed_key).unwrap();
+            std::os::unix::fs::symlink(folder.join("id_agent.pub"), folder.join("id_link.pub"))
+                .unwrap();
+            std::fs::write(
+                root.join("authorized_keys"),
+                format!("{agent_key}\n{}\n", public(&file_key)),
+            )
+            .unwrap();
+            let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+            let only = "-o BatchMode=yes -o IdentitiesOnly=yes";
+            let home = fixture.home.display();
+            let card = |number: usize| fixture.cards.0.lock().unwrap()[number].to_string();
+            let shown = |number: usize| {
+                fixture.cards.0.lock().unwrap()[number]["facts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|fact| fact["label"] == "Command")
+                    .unwrap()["value"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let own = root.join("project/own_config");
+            std::fs::write(
+                &own,
+                format!(
+                    "UserKnownHostsFile {}\nIdentityFile {}\n",
+                    root.join("project/own_known").display(),
+                    root.join("project/own.pub").display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("project/own_known"), fixture.known_line()).unwrap();
+            std::fs::write(root.join("project/own.pub"), &agent_key).unwrap();
+            for mode in LEVELS {
+                let (logins, cards) = (fixture.server.logins(), || {
+                    fixture.cards.0.lock().unwrap().len()
+                });
+                let first = cards();
+                *fixture.cards.2.lock().unwrap() = b"correct passphrase".to_vec();
+
+                let output = fixture.admitted(
+                    mode,
+                    &format!(
+                        "ssh -i ~/.ssh/id_agent {only} {login} true\n\
+                     keys=$(dirname \"$(dirname \"$(command -v ssh)\")\")/keys\n\
+                     cat \"$keys\"/id_agent.pub && echo COPY_READ; ls \"$keys\"\n\
+                     cat \"$keys\"/id_unn* ~/.ssh/id_unn* ~/.ssh/id_agent.pub"
+                    ),
+                );
+                assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+                assert_eq!(
+                    shown(first),
+                    format!("ssh -i {home}/.ssh/id_agent {only} {login} true"),
+                    "{mode}"
+                );
+                let closed = closes_folders(mode, &output);
+                assert!(output.contains("COPY_READ"), "{mode}: {output}");
+                if closed {
+                    assert!(!output.contains(&unnamed_key), "{mode}: {output}");
+                    assert_eq!(output.matches(&agent_key).count(), 1, "{mode}: {output}");
+                }
+
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
+                assert_eq!(fixture.server.logins(), logins + 2, "{mode}: {output}");
+                assert_eq!(
+                    shown(first + 1),
+                    format!("ssh -i {home}/.ssh/id_file {only} {login} true"),
+                    "{mode}"
+                );
+                let passphrase = format!("Passphrase for key {home}/.ssh/id_file");
+                assert!(card(first + 1).contains(&passphrase), "{mode}");
+
+                let output = fixture.admitted(
+                    mode,
+                    &format!(
+                        "GIT_SSH_COMMAND='ssh -i ~/.ssh/id_file {only}' \
+                     git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'"
+                    ),
+                );
+                assert_eq!(fixture.server.logins(), logins + 3, "{mode}: {output}");
+                assert!(card(first + 2).contains(&passphrase), "{mode}");
+                assert!(
+                    shown(first + 2).starts_with(&format!("ssh -i {home}/.ssh/id_file {only} ")),
+                    "{mode}: {}",
+                    shown(first + 2)
+                );
+
+                // The key of the call's own configuration still works beside a named one.
+                let output = fixture.admitted(
+                    mode,
+                    &format!("ssh -F own_config -i ~/.ssh/id_unnamed {only} {login} true"),
+                );
+                assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
+
+                // The person mistypes the passphrase, and the reply says so once.
+                *fixture.cards.2.lock().unwrap() = b"wrong passphrase".to_vec();
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
+                let line = Refusal::SecretNotDelivered.render();
+                assert_eq!(output.matches(&line).count(), 1, "{mode}: {output}");
+                assert_eq!(cards(), first + 5, "{mode}");
+
+                if !closed {
+                    continue;
+                }
+                // AFT follows no link, so this key stays out of ssh's reach.
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_link {only} {login} true"));
+                assert!(output.contains("Permission denied"), "{mode}: {output}");
+                assert_eq!(cards(), first + 5, "{mode}");
+                assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
+            }
+        },
+    );
 }
 
 #[cfg_attr(
@@ -414,10 +720,7 @@ fn the_copy_names_no_server_and_the_call_cannot_change_it() {
                 for name in ["127.0.0.1", "other.example", "comment-of-the-person"] {
                     assert!(!copy.contains(name), "{mode}: {output}");
                 }
-                // Without bubblewrap, only Strict limits writes on Linux.
-                let writes_are_limited = cfg!(target_os = "macos")
-                    || mode == SandboxMode::Strict
-                    || output.contains("backend=bwrap");
+                let writes_are_limited = closes_folders(mode, &output);
                 if writes_are_limited {
                     assert!(output.contains("UNCHANGED"), "{mode}: {output}");
                 }

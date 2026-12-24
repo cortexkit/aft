@@ -32,6 +32,10 @@
     "bash:host-fallback": {
       "tool": "bash",
       "subcase_prefix": "fallback"
+    },
+    "bash_write": {
+      "tool": "bash_write",
+      "subcase_prefix": "text"
     }
   }
 }

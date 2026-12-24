@@ -5,6 +5,8 @@ use aft_subc::testing::consent::*;
 #[cfg(unix)]
 #[path = "card_check_tests.rs"]
 mod card_check_tests;
+#[cfg(unix)]
+use card_check_tests::demand_check;
 #[path = "consent_expiry_tests.rs"]
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
@@ -1727,11 +1729,14 @@ async fn consent_nonhost_carrier_cannot_save_agent_scope_grants() {
         .unwrap();
         assert!(!refusal.success);
         assert_eq!(refusal.data["code"], "path_outside_root");
-        assert!(prepare(&db, &f.ctx, &carrier, "read", &arguments, &grant, &grant, None).is_err());
+        assert!(
+            prepare(&db, &f.ctx, &carrier, "read", &arguments, &grant, &grant, None, false)
+                .is_err()
+        );
         assert!(f.asks().is_empty());
         assert!(f.fake.calls("consent.request").is_empty());
         let Prep::Ask(prep) = prepare(
-            &db, &f.ctx, &f.worker, "read", &arguments, &grant, &grant, None,
+            &db, &f.ctx, &f.worker, "read", &arguments, &grant, &grant, None, false,
         )
         .unwrap() else {
             panic!("host must be able to prepare a consent card");
@@ -1828,6 +1833,7 @@ async fn consent_qualifying_hosts_and_codemode_runs_can_save_scope_grants() {
             &grant,
             &grant,
             None,
+            false,
         )
         .unwrap() else {
             panic!("qualifying route must prepare a card");
@@ -2445,7 +2451,7 @@ async fn folder_grant_settles_and_withdraws_covered_sibling(recover_unreceipted:
         let arguments = json!({"path": a});
         let prepared = with_db_handle(&scope_probe_call(&f, &a), move |db, ctx| {
             prepare(
-                db, ctx, &identity, "read", &arguments, &grant, &directory, None,
+                db, ctx, &identity, "read", &arguments, &grant, &directory, None, false,
             )
         })
         .await

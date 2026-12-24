@@ -142,6 +142,7 @@ fn semantic_recovers_after_the_first_vault_read_finishes() {
 
     let ctx = context();
     assert!(prepare(
+        &ctx,
         &root,
         RequestedPlanes {
             semantic: true,
@@ -282,9 +283,9 @@ fn session_stops_when_its_only_context_binds_another_root() {
     let semantic = crate::config::SemanticBackendConfig::default();
     let first = context();
     let second = context();
-    assert!(prepare(&root, PLANES));
+    assert!(prepare(&first, &root, PLANES));
     assert!(activate(&first, &root, storage.path(), &semantic));
-    assert!(prepare(&root, PLANES));
+    assert!(prepare(&second, &root, PLANES));
     assert!(activate(&second, &root, storage.path(), &semantic));
     let session = session_for_root(&root).unwrap();
     // One holder leaves: the other still holds the session.
@@ -307,7 +308,7 @@ fn session_stops_when_its_context_is_dropped() {
     let storage = tempfile::tempdir().unwrap();
     let semantic = crate::config::SemanticBackendConfig::default();
     let ctx = context();
-    assert!(prepare(&root, PLANES));
+    assert!(prepare(&ctx, &root, PLANES));
     assert!(activate(&ctx, &root, storage.path(), &semantic));
     let session = session_for_root(&root).unwrap();
     drop(ctx);

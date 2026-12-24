@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::access_policy::{AccessOperation, GrantKind};
+use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
 use crate::edit::{self, check_edited_file_syntax};
@@ -705,6 +705,21 @@ pub(crate) enum EditTargetKind {
     Refused,
 }
 
+impl EditTargetKind {
+    /// Whether an edit that needs one file must refuse `file` as a pattern. A
+    /// refused target can be a file such as `app/[id]/page.tsx`: then the edit
+    /// goes to the single-file command, whose own validation returns the refusal
+    /// or asks the person. With `*` or `?` it is almost never a file, so nobody
+    /// is asked about it first.
+    pub(crate) fn is_refused_as_pattern(self, file: &str) -> bool {
+        match self {
+            Self::Literal => false,
+            Self::Glob => true,
+            Self::Refused => file.contains(['*', '?']),
+        }
+    }
+}
+
 /// Decides whether `file` is a glob pattern or a literal path. A path that
 /// exists on disk is always literal, even if its name contains glob
 /// metacharacters such as `[`, `]`, `*`, `?`, or `{`. This defends against
@@ -981,9 +996,8 @@ fn handle_glob_edit_match_inner(
         // Floors protect content reads too. Root and write authorization belong
         // after matching, so unrelated glob candidates do not require permission.
         if policy
-            .capability_floor(
+            .file_floor(
                 AccessOperation::Write,
-                GrantKind::File,
                 &crate::policy_path::policy_path(path),
             )
             .is_some()

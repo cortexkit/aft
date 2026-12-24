@@ -168,6 +168,7 @@ pub struct WriterFrame {
     )>,
     ack_completion: Option<super::a0_egress::AckCompletion>,
     pub cancelled_calls: Option<Arc<dyn aft_base::pending_notices::NoticeAcknowledgment>>,
+    launch_failure: Option<Arc<dyn aft_base::pending_notices::NoticeAcknowledgment>>,
 }
 
 impl From<Frame> for WriterFrame {
@@ -202,6 +203,7 @@ impl WriterFrame {
             ack_receipt: None,
             ack_completion: None,
             cancelled_calls: Default::default(),
+            launch_failure: None,
         }
     }
 
@@ -234,6 +236,7 @@ impl WriterFrame {
             ack_receipt: None,
             ack_completion: None,
             cancelled_calls: Default::default(),
+            launch_failure: None,
         }
     }
 
@@ -299,6 +302,15 @@ impl WriterFrame {
             });
         }
         drop(self.finish_cancelled_call_notices(written));
+        drop(self.finish_launch_failure(written));
+    }
+
+    fn finish_launch_failure(&mut self, written: bool) -> Option<tokio::task::JoinHandle<()>> {
+        let failure = self.launch_failure.take();
+        if written && self.frame.header.ty == FrameType::Response {
+            return failure?.commit_written_frame(self.body());
+        }
+        None
     }
 
     pub(super) fn finish_cancelled_call_notices(
@@ -1684,6 +1696,7 @@ pub(super) fn build_tool_response_frame_with_limit(
     let _alloc_label = crate::alloc_trace::scope(crate::alloc_trace::Label::FRAME_ENCODE, None);
     let policy = policy.into();
     let cancelled_calls = result.response.notices.cancelled_calls.clone();
+    let launch_failure = result.response.notices.launch_failure.clone();
     let mut capped;
     let result = if aft_tools::tool_output::exceeds_limits(&result.text) {
         if let Some(scope) = &policy.output_scope {
@@ -1757,6 +1770,7 @@ pub(super) fn build_tool_response_frame_with_limit(
         outgoing.response_policy = Some(policy);
         outgoing.prepared_projection = projection.map(Arc::new);
         outgoing.cancelled_calls = cancelled_calls;
+        outgoing.launch_failure = launch_failure;
         return Ok(outgoing);
     }
     let mut source = ToolCallResult {
@@ -1808,6 +1822,7 @@ pub(super) fn build_tool_response_frame_with_limit(
     let mut outgoing = WriterFrame::plain(frame);
     outgoing.native_error_code = native_error_code;
     outgoing.cancelled_calls = cancelled_calls;
+    outgoing.launch_failure = launch_failure;
     outgoing.response_policy = Some(policy.clone());
     outgoing.result_projection = Some((policy, max_body_len, Some(source)));
     Ok(outgoing)

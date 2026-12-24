@@ -256,6 +256,160 @@ fn detach_persistence_failure_is_not_task_absence() {
     });
 }
 
+/// Every reply about a running command that hangs on a folder names the folder,
+/// and each command gets that line once.
+#[cfg(unix)]
+#[test]
+fn a_reply_about_a_command_that_waits_for_macos_names_the_folder_once() {
+    use crate::bash_background::registry::folder_wait::FolderChecks;
+    use crate::commands::bash_orchestrate::{promote_bash, WaitLimitCaller};
+
+    const LINE: &str = "The command is still waiting for macOS to allow access to /Volumes/Backup. A permission window may be open on the computer. Ask the person to look.";
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config {
+        project_root: Some(storage.path().into()),
+        storage_dir: Some(storage.path().into()),
+        ..Default::default()
+    };
+    config.sandbox.profile.head = crate::config::SandboxMode::Off;
+    let ctx = Arc::new(crate::test_context(
+        Box::new(crate::parser::TreeSitterProvider::new()),
+        config,
+    ));
+    let registry = ctx.bash_background();
+    let session = "folder-wait";
+    let call = |command: &str, params: serde_json::Value| {
+        serde_json::from_value::<crate::protocol::RawRequest>(serde_json::json!({
+            "id": "folder", "command": command, "session_id": session, "params": params
+        }))
+        .unwrap()
+    };
+    for reply_kind in ["bash_status", "bash_watch", "still running"] {
+        // The open hangs until `release` goes away, as macOS does until an answer.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (opened, open_seen) = std::sync::mpsc::channel();
+        let hang = std::sync::Mutex::new((held, opened));
+        registry.set_folder_checks_for_test(FolderChecks::for_test(
+            Path::new("/Users/ada"),
+            move |folder| {
+                let hang = hang.lock().unwrap();
+                let _ = hang.1.send(folder.to_owned());
+                let _ = hang.0.recv();
+            },
+        ));
+        let command = "sleep 60 # /Volumes/Backup/photos";
+        let launched = crate::commands::bash::handle(
+            &call("bash", serde_json::json!({ "command": command })),
+            &ctx,
+        );
+        let id = launched.data["task_id"].as_str().unwrap().to_owned();
+        let folder = open_seen.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(folder, Path::new("/Volumes/Backup"));
+        let status = || {
+            crate::commands::bash_status::handle(
+                &call("bash_status", serde_json::json!({ "task_id": id })),
+                &ctx,
+            )
+        };
+        match reply_kind {
+            "bash_status" => {
+                let reply = status();
+                assert_eq!(reply.data["folder_wait_note"], LINE);
+                let text = crate::subc_format::format_response("bash_status", &reply, false);
+                assert_eq!(text.matches(LINE).count(), 1, "{text}");
+            }
+            "bash_watch" => {
+                let request = call(
+                    "bash_watch",
+                    serde_json::json!({ "task_id": id, "timeout_ms": 1 }),
+                );
+                let watch =
+                    crate::commands::bash_watch::handle_deferred(&request, Arc::clone(&ctx));
+                let crate::response_finalize::DispatchOutcome::Deferred(mut watch) = watch else {
+                    panic!("a watch on a running command waits");
+                };
+                let limit = Instant::now() + Duration::from_secs(20);
+                let reply = loop {
+                    if let Some(reply) = (watch.poll)(&ctx) {
+                        break reply;
+                    }
+                    assert!(Instant::now() < limit, "the watch ends at its time limit");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let text = reply.data["output"].as_str().unwrap();
+                assert_eq!(text.matches(LINE).count(), 1, "{text}");
+            }
+            _ => {
+                let reply = promote_bash(
+                    &ctx,
+                    &id,
+                    session,
+                    None,
+                    1,
+                    "promote",
+                    WaitLimitCaller::Primary,
+                    true,
+                    false,
+                    crate::bash_background::BashHintNames::CATALOG,
+                );
+                let text = reply.data["output"].as_str().unwrap();
+                assert_eq!(text.matches(LINE).count(), 1, "{text}");
+            }
+        }
+        assert!(status().data.get("folder_wait_note").is_none());
+        let _ = registry.kill(&id, session);
+        drop(release);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_start_without_a_file_handle_says_so_and_other_causes_keep_their_text() {
+    use crate::bash_background::start_error::fault;
+
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config {
+        project_root: Some(storage.path().into()),
+        storage_dir: Some(storage.path().into()),
+        experimental_bash_background: true,
+        ..Default::default()
+    };
+    config.sandbox.profile.head = crate::config::SandboxMode::Off;
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let start = |errno: i32, background: bool| {
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "no-handles", "command": "bash", "session_id": "no-handles",
+            "params": { "command": "exit 0", "background": background }
+        }))
+        .unwrap();
+        fault::with_errno(errno, || crate::commands::bash::handle(&request, &ctx))
+    };
+    for background in [false, true] {
+        for errno in [libc::EBADF, libc::EMFILE, libc::ENFILE] {
+            let reply = start(errno, background);
+            assert!(!reply.success);
+            assert_eq!(reply.data["code"], "spawn_no_file_handles");
+            assert_eq!(reply.data["retryable"], true);
+            assert_eq!(
+                reply.data["message"],
+                "The command didn't start, because AFT has too many files open. The command isn't at fault. Try it again in a minute."
+            );
+        }
+        let other = std::io::Error::from_raw_os_error(libc::EAGAIN);
+        let words = if background {
+            "background bash"
+        } else {
+            "bash"
+        };
+        let reply = start(libc::EAGAIN, background);
+        assert_eq!(reply.data["code"], "execution_failed");
+        assert_eq!(
+            reply.data["message"],
+            format!("failed to spawn {words} command: {other}")
+        );
+    }
+}
+
 #[test]
 fn spawn_storage_error_text_cannot_impersonate_slot_refusal() {
     let storage = tempfile::tempdir().unwrap();

@@ -96,11 +96,17 @@ pub(super) fn metadata_heap_bytes(metadata: &PersistedTask) -> usize {
         .sum::<usize>()
 }
 
-/// Each stream of a task's output names its artifact with a copy of the
-/// task's paths.
+/// The streams of a task's output share one copy of the task's paths.
 pub(super) fn buffer_heap_bytes(buffer: &BgBuffer) -> usize {
-    let source = |source: &ArtifactSource| match source {
-        ArtifactSource::Registered { paths, .. } => path_heap_bytes(paths),
+    let mut counted = None;
+    let mut source = |source: &ArtifactSource| match source {
+        ArtifactSource::Registered { paths, .. } => {
+            if counted.replace(Arc::as_ptr(paths)) == Some(Arc::as_ptr(paths)) {
+                0
+            } else {
+                aft_store::heap::COUNTS + size_of::<TaskPaths>() + path_heap_bytes(paths)
+            }
+        }
         #[cfg(test)]
         ArtifactSource::Exact(path) => path.capacity(),
     };

@@ -123,7 +123,7 @@ fn translate(tool: &str, args: &Value, project_root: &Path, app_ctx: &crate::con
     // receives names a filesystem validation the prepare performed.
     let probe = |resolved: &str| {
         crate::commands::edit_match::classify_edit_target(resolved, app_ctx, "probe")
-            != crate::commands::edit_match::EditTargetKind::Literal
+            .is_refused_as_pattern(resolved)
     };
     let typed = args.as_object().expect("probe arguments are an object");
     if let Err(error) = crate::subc_translate::subc_translate_owned_with_edit_target_probe(

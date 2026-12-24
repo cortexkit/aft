@@ -82,11 +82,27 @@ pub(super) fn follows_approval(
         )
 }
 
+/// The refusal of a call that needs the person but can't be held for them.
+fn consent_refusal(response: Response) -> Response {
+    #[cfg(unix)]
+    let response = consent::sudo::without_plan(response);
+    response
+}
+
+/// Whether only the person's approval card may put this grant on a call.
+fn from_card(grant: &str) -> bool {
+    #[cfg(unix)]
+    if consent::sudo::is_grant(grant) {
+        return true;
+    }
+    grant.starts_with("esc_")
+}
+
 /// The grants an approved rerun carries. A first-party head without a run
 /// owner answers the shell scanner's asks itself and retries with those
 /// grants in its own arguments; they are kept beside the approved grants so
-/// the rerun still passes the scanner. An escape grant comes only from the
-/// person's approval card, so the head's own `esc_` entries are dropped.
+/// the rerun still passes the scanner. An escape or sudo grant comes only from
+/// the person's approval card, so the head's own entries of those are dropped.
 /// Every other caller reruns with the approved grants alone.
 pub(super) fn rerun_grants(
     approved: Vec<String>,
@@ -101,7 +117,7 @@ pub(super) fn rerun_grants(
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|grant| !grant.starts_with("esc_") && !grants.iter().any(|g| g == grant))
+            .filter(|grant| !from_card(grant) && !grants.iter().any(|g| g == grant))
             .map(str::to_owned)
             .collect();
         grants.extend(own);
@@ -326,6 +342,15 @@ pub(super) fn submit(
                     | aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
             )
         );
+        #[cfg(unix)]
+        let sudo_card = consent::sudo::plan(&first.0).is_some();
+        #[cfg(not(unix))]
+        let sudo_card = false;
+        let needs_permission = needs_permission || sudo_card;
+        // The held reply tells the caller that the result comes later. A
+        // caller that never announced support for it would take it for the
+        // command's result, so its request stays open while the card waits.
+        let reply_held = call_key.is_some() && (!sudo_card || identity.held_reply);
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
@@ -362,7 +387,7 @@ pub(super) fn submit(
         metrics
             .held_bash_calls
             .insert_claim(route, corr, approval.claim.clone());
-        if needs_permission && call_key.is_some() {
+        if needs_permission && reply_held {
             if consent::persist_permission_hold(&held).await.is_err() {
                 send_bash_deferred_completion(
                     &completion_tx,
@@ -374,7 +399,7 @@ pub(super) fn submit(
                     root,
                     request_id,
                     approval.claim_terminal().then_some(ToolCallResult {
-                        response: first.0,
+                        response: consent_refusal(first.0),
                         text: first.1,
                     }),
                     false,

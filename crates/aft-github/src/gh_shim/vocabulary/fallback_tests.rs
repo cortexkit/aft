@@ -5,8 +5,11 @@ const READ_OTHER: &str = "github.repo.read_other";
 const READ_OTHER_DIGEST: &str = "04419c85b09e95dc34f4cd04bfb5fdf4d0611e1139295af761cde7a47268a083";
 /// The vocabulary that shipped before the fallback kind existed.
 const V1_1: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.1.json");
-/// Repository reads with the kind they select in the embedded vocabulary, or
-/// "refused". The provider runs the same file against its own matcher.
+/// The vocabulary v1.3, from before there were kinds that name what is denied.
+const V1_3: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.3.json");
+/// Repository reads with the kind they select, or "refused". The provider runs
+/// the same file against its own matcher. It was written for v1.3; none of its
+/// reads has a path that a later vocabulary denies.
 const SELECTION: &str = include_str!("../../../fixtures/gh_shim/github-read-selection-v1.3.json");
 
 /// The embedded vocabulary, for tests that change one kind in it.
@@ -65,7 +68,7 @@ fn selection_cases() -> Vec<Value> {
     let selection: Value = serde_json::from_str(SELECTION).unwrap();
     assert_eq!(
         selection["vocabulary_sha256"],
-        format!("{:x}", Sha256::digest(BYTES))
+        format!("{:x}", Sha256::digest(V1_3))
     );
     let cases = selection["cases"].as_array().unwrap();
     cases
@@ -176,7 +179,14 @@ fn every_read_and_write_that_had_a_digest_before_the_fallback_keeps_it() {
     }
     let mut writes = 0;
     for vector in load_vectors() {
+        // Writes on test runs came later than the vocabulary before the fallback.
+        let new = write_action::from_request(&vector.request)
+            .is_some_and(|id| id.starts_with("github.actions."));
         let digest = before.write_digest(&vector.request);
+        if new {
+            assert_eq!(digest, None, "{}", vector.name);
+            continue;
+        }
         assert_eq!(write_digest(&vector.request), digest, "{}", vector.name);
         if vector.expect == ContractExpect::Accepted {
             assert!(digest.is_some(), "{}", vector.name);
@@ -339,7 +349,11 @@ fn formats_with_and_without_a_fallback_are_told_apart() {
     let mut without: Value = serde_json::from_slice(V1_1).unwrap();
     without["kind"] = json!("github-vocabulary/v1.3");
     assert!(load(without.clone()).is_ok());
-    for format in ["github-vocabulary/v1.2", "github-vocabulary/v1.30"] {
+    for format in [
+        "github-vocabulary/v1.2",
+        "github-vocabulary/v1.30",
+        "github-vocabulary/v1.6",
+    ] {
         without["kind"] = json!(format);
         assert_eq!(
             load(without.clone()).err().as_deref(),
@@ -358,6 +372,165 @@ fn formats_with_and_without_a_fallback_are_told_apart() {
             ))
         );
     }
+}
+
+/// Every path of the six denied kinds, one for each rule in the vocabulary.
+const DENIED: &[(&str, &[&str])] = &[
+    (
+        "github.denied.access",
+        &[
+            "collaborators",
+            "collaborators/octocat",
+            "invitations",
+            "keys",
+            "keys/1",
+            "teams",
+        ],
+    ),
+    ("github.denied.hooks", &["hooks", "hooks/1/deliveries"]),
+    (
+        "github.denied.runners",
+        &["actions/runners", "actions/runners/1/labels"],
+    ),
+    (
+        "github.denied.secrets",
+        &[
+            "actions/secrets",
+            "actions/secrets/TOKEN",
+            "actions/organization-secrets",
+            "actions/variables",
+            "actions/variables/NAME",
+            "actions/organization-variables",
+            "dependabot/secrets",
+            "dependabot/secrets/TOKEN",
+            "codespaces/secrets",
+            "codespaces/secrets/TOKEN",
+            "environments",
+            "environments/live/secrets/TOKEN",
+        ],
+    ),
+    (
+        "github.denied.security_findings",
+        &[
+            "secret-scanning/alerts",
+            "code-scanning/alerts/1",
+            "dependabot/alerts",
+            "dependabot/alerts/1",
+            "security-advisories",
+            "security-advisories/GHSA-1",
+            "vulnerability-alerts",
+            "private-vulnerability-reporting",
+        ],
+    ),
+    ("github.denied.traffic", &["traffic/views"]),
+];
+
+#[test]
+fn a_read_of_each_denied_kind_is_refused_whatever_its_query_is() {
+    let vocabulary = loaded().unwrap();
+    let before = Vocabulary::load(V1_3).unwrap();
+    let mut listed = BTreeMap::new();
+    for kind in vocabulary
+        .kinds
+        .iter()
+        .filter(|kind| kind["class"] == "denied")
+    {
+        let rules = kind["requests"].as_array().unwrap().len();
+        listed.insert(kind["kind"].as_str().unwrap(), rules);
+    }
+    let tested = DENIED.iter().map(|(id, paths)| (*id, paths.len()));
+    assert_eq!(listed, tested.collect::<BTreeMap<_, _>>());
+    for (id, paths) in DENIED {
+        for path in *paths {
+            let encoded = path.replacen('e', "%65", 1);
+            for path in [
+                path.to_string(),
+                format!("{path}?per_page=100"),
+                format!("{path}?anything=else"),
+                encoded,
+            ] {
+                let request = read(&path);
+                assert_eq!(
+                    before.read_request_digest(&request),
+                    Ok(Some(READ_OTHER_DIGEST)),
+                    "the fallback would take {path}"
+                );
+                assert!(denies_read(&request), "{path}");
+                assert_eq!(read_request_digest(&request), Err(()), "{path}");
+                assert_eq!(selected(vocabulary, &path), None, "{path}");
+            }
+        }
+        let named = json!({"action": id, "repository": "cortexkit/aft", "args": {}});
+        assert_eq!(read_request_digest(&named), Err(()), "{id}");
+        assert!(!vocabulary.actions.contains_key(*id), "{id}");
+    }
+}
+
+#[test]
+fn a_read_beside_a_denied_path_still_goes_through() {
+    let vocabulary = loaded().unwrap();
+    for path in [
+        "collaborators/octocat/permission",
+        "actions/artifacts/1/zip",
+        "tarball/main",
+        "installation",
+        "branches/main",
+        "rules/branches/main",
+        "contents/keys",
+    ] {
+        let request = read(path);
+        assert!(!denies_read(&request), "{path}");
+        assert_eq!(selected(vocabulary, path), Some(READ_OTHER), "{path}");
+        assert_eq!(
+            read_request_digest(&request),
+            Ok(Some(READ_OTHER_DIGEST)),
+            "{path}"
+        );
+    }
+    assert_eq!(selected(vocabulary, "issues/42"), Some("github.issue.get"));
+}
+
+/// Since the fallback, the vocabulary has only gained denied kinds and the
+/// writes on test runs. A kind without an action is no error. An action that
+/// offered a denied kind would be one.
+#[test]
+fn later_versions_only_add_denied_kinds_and_writes_on_test_runs() {
+    let runs = [
+        "github.actions.job.rerun",
+        "github.actions.run.cancel",
+        "github.actions.run.force_cancel",
+        "github.actions.run.rerun",
+        "github.actions.run.rerun_failed",
+        "github.actions.workflow.dispatch",
+    ];
+    let before: Value = serde_json::from_slice(V1_3).unwrap();
+    let now = document();
+    assert_eq!(now["kind"], "github-vocabulary/v1.5");
+    let earlier = |list: &str, id: &str| -> Value {
+        now[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["class"] != "denied")
+            .filter(|entry| !runs.contains(&entry[id].as_str().unwrap()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(earlier("actions", "id"), before["actions"]);
+    assert_eq!(earlier("kinds", "kind"), before["kinds"]);
+    for id in runs {
+        assert_eq!(loaded().unwrap().actions[id].effect, Effect::Send, "{id}");
+    }
+
+    let mut offered = document();
+    offered["actions"][0]["definition"] = json!(["github.denied.hooks"]);
+    let id = offered["actions"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        load(offered).err(),
+        Some(format!(
+            "action {id} contains the denied kind github.denied.hooks"
+        ))
+    );
 }
 
 #[test]

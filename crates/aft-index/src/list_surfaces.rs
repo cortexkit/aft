@@ -578,9 +578,9 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "checkpoint.rs",
-        enclosing_item: "status_count, STATUS_DIRECTORY_ENTRIES, STATUS_MANIFEST_BYTES, STATUS_BLOB_CHECKS",
+        enclosing_item: "count_checkpoint_manifests, STATUS_DIRECTORY_ENTRIES, STATUS_PUSH_MANIFEST_BYTES, STATUS_REQUEST_MANIFEST_BYTES",
         location_or_primitive: "bounded status observation",
-        reason: "The checkpoint status reader caps directory entries, metadata bytes and blob validations; exhaustion returns unknown, never a truncated count or result list. Authoritative list and mutations retain full recovery semantics.",
+        reason: "The checkpoint status reader caps directory entries and metadata bytes; exhaustion returns unknown, never a truncated count or result list. Authoritative list and mutations retain full recovery semantics.",
     },
     ExclusionEntry {
         file: "github_read/threads.rs",
@@ -919,10 +919,10 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "internal durable undo-stack discovery stops at its entry or deadline budget and returns an error, never a partial path list or false no-history result; operation-scoped rollback stops before advancing its path iterator when the independent cleanup allowance expires, queues the remaining paths for retry, and logs one deferred-path count; per-file undo avoids the session scan",
     },
     ExclusionEntry {
-        file: "status_inventory.rs",
-        enclosing_item: "discover_into",
+        file: "stack_discovery.rs",
+        enclosing_item: "discover_session_stacks",
         location_or_primitive: "examined >= limits.entry_limit, BackupIoBudget::check",
-        reason: "the shared durable undo-stack discovery pass (also behind status-push tracked-file counts) stops at its entry or deadline budget and returns an error, never a partial path list; the status count then falls back to resident keys exactly as tracked_files does",
+        reason: "the shared durable undo-stack discovery pass stops at its entry or deadline budget and returns an error, never a partial path list; tracked_files, which explicit status counts, then reports resident keys only",
     },
     ExclusionEntry {
         file: "runtime_drain.rs",
@@ -1265,6 +1265,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         enclosing_item: "try_scope_background_tasks",
         location_or_primitive: "remaining iterator budget",
         reason: "scope.background_tasks shares its bounded scan budget with saved records and returns complete false on exhaustion, never a complete empty done-gate snapshot",
+    },
+    ExclusionEntry {
+        file: "bash_background/registry/task_records.rs",
+        enclosing_item: "expired_compacted",
+        location_or_primitive: "take(limit)",
+        reason: "internal cleanup batch, not an agent result list; expired tasks beyond the limit stay registered for the next pass",
     },
     ExclusionEntry {
         file: "commands/bash_watch/restart.rs",

@@ -592,6 +592,11 @@ pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
                 .as_bytes()
                 .eq_ignore_ascii_case(expected.as_os_str().as_bytes());
         };
+        // Search checks each found file against every protected name. Plain
+        // letters have no other spelling than their case.
+        if left.is_ascii() && right.is_ascii() {
+            return left.eq_ignore_ascii_case(right);
+        }
         let left = left.encode_utf16().collect::<Vec<_>>();
         let right = right.encode_utf16().collect::<Vec<_>>();
         // The buffers live through string creation. Every created CF string is

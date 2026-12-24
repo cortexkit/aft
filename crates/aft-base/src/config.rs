@@ -762,22 +762,6 @@ pub struct SandboxConfig {
     pub worker_escape_route: SandboxWorkerEscapeRoute,
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum CardCheck {
-    #[default]
-    Tap,
-    TapAndCheck,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ApprovalsConfig {
-    pub card_check: CardCheck,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SandboxProfileExplicit {
     pub worker: bool,
@@ -816,6 +800,18 @@ pub enum BashChangedFiles {
     Off,
     List,
     Diff,
+}
+
+/// The CPU priority that local commands start with: below the person's own
+/// apps, or the same as any other program.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandPriority {
+    #[default]
+    Low,
+    Normal,
 }
 
 #[derive(
@@ -861,6 +857,11 @@ pub struct BashConfig {
     /// least this long after the wait.
     #[serde(default = "default_bash_worker_wait_max_ms")]
     pub worker_wait_max_ms: u64,
+    /// User-only: start local commands at a lower CPU priority, so the person's
+    /// own apps get the processor first when the computer is busy. Read for each
+    /// command as it starts; running commands keep the priority they have.
+    #[serde(default)]
+    pub priority: CommandPriority,
     /// Put Linux tool shells in transient user scopes when systemd is available.
     pub linux_scope: bool,
     /// User-only ceiling for daemon scopes, in seconds. Default: 86_400.
@@ -979,6 +980,7 @@ impl Default for BashConfig {
             db_schema_hints: true,
             watch_sync_max_ms: default_bash_watch_sync_max_ms(),
             worker_wait_max_ms: default_bash_worker_wait_max_ms(),
+            priority: CommandPriority::default(),
             linux_scope: true,
             linux_scope_max_runtime_secs: DEFAULT_LINUX_SCOPE_MAX_RUNTIME_SECS,
             memory_limit_mib: None,
@@ -1241,7 +1243,6 @@ pub struct Config {
     pub bash_permissions: bool,
     /// Native sandbox policy for first-party bash and PTY processes.
     pub sandbox: SandboxConfig,
-    pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
     /// Local-secret opt-in from the top level of the user config file.
@@ -1366,7 +1367,6 @@ impl Default for Config {
             shell: ShellConfig::default(),
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
-            approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
             secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,

@@ -3,6 +3,7 @@ use parking_lot::{Condvar, Mutex};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -11,7 +12,16 @@ const CLOCK_SLACK: Duration = Duration::from_secs(2);
 // Cap the entries inspected and leave room in the I/O budget for two walks:
 // a recent file may need a second one if the first was already in progress.
 const WALK_ENTRY_LIMIT: usize = 20_000;
+/// The time limit of the first walk. It is also the longest an open waits for
+/// a running walk once another walk of the same roots was incomplete.
 const WALK_TIME_LIMIT: Duration = Duration::from_secs(2);
+/// A walk that runs out of time doubles the limit for the next one, up to this.
+/// Opens keep their own deadline, so only the background thread runs this long.
+const MAX_WALK_TIME_LIMIT: Duration = Duration::from_secs(60);
+/// Most entries a complete index may hold after incomplete walks added theirs.
+/// Files that come and go could otherwise make it grow for as long as no walk
+/// completes.
+const MERGED_ENTRY_LIMIT: usize = 2 * WALK_ENTRY_LIMIT;
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
 
@@ -28,10 +38,9 @@ pub(super) fn register(
             if let Err(error) = std::thread::Builder::new()
                 .name("aft-protected-file-index".into())
                 .spawn(move || {
-                    while background
-                        .run_one(|roots| Index::build(roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT))
-                    {
-                    }
+                    while background.run_one(|roots, time_limit, interrupted| {
+                        Index::build(roots, WALK_ENTRY_LIMIT, time_limit, interrupted)
+                    }) {}
                 })
             {
                 worker.stop();
@@ -52,6 +61,9 @@ pub(super) fn check(path: &Path, metadata: &Metadata, at: Option<Instant>) -> io
 struct IndexWorker {
     state: Mutex<State>,
     changed: Condvar,
+    /// Tells the running walk that its result is no longer wanted. Written
+    /// only under the state lock, so a walk never starts with an old request.
+    interrupted: AtomicBool,
 }
 
 #[derive(Default)]
@@ -60,19 +72,56 @@ struct State {
     // Results from an older root set may not answer opens in the new one.
     generation: u64,
     index: Option<(u64, Index)>,
-    building: bool,
+    /// Whether the last walk recorded for `index` was incomplete. A complete
+    /// `index` outlives such a walk, so its own `stopped` does not tell.
+    last_walk_incomplete: bool,
+    /// When the running walk started.
+    building: Option<Instant>,
     next_build: Option<Instant>,
     retry_delay: Option<Duration>,
+    /// The time limit for the next walk, once a walk ran out of time. It is
+    /// never lowered: the root set only grows, so later walks need as long.
+    time_limit: Option<Duration>,
     stopped: bool,
     #[cfg(test)]
     waiting_opens: usize,
 }
 
 impl State {
-    fn schedule_retry(&mut self, now: Instant) {
+    /// Pause at least as long as the incomplete walk took, so that walks that
+    /// keep failing occupy the thread at most half the time.
+    fn schedule_retry(&mut self, now: Instant, walked: Duration) {
         let delay = self.retry_delay.unwrap_or(FIRST_RETRY_DELAY);
-        self.next_build = Some(now + delay);
+        self.next_build = Some(now + delay.max(walked));
         self.retry_delay = Some((delay * 2).min(MAX_RETRY_DELAY));
+    }
+
+    /// Store a walk's result and return the index it replaced.
+    ///
+    /// An incomplete walk leaves a complete index of the same roots in place,
+    /// because that index can still clear files unchanged since it was built.
+    /// The files the incomplete walk found are added to it: moving a folder
+    /// under a protected root leaves the change times of its files alone, so
+    /// only the walk shows that they are protected now. They stay until a
+    /// complete walk, as the next incomplete one may stop before them.
+    fn record(&mut self, generation: u64, index: Index) -> Option<(u64, Index)> {
+        self.last_walk_incomplete = index.stopped.is_some();
+        match &mut self.index {
+            Some((current, complete))
+                if *current == generation
+                    && complete.stopped.is_none()
+                    && index.stopped.is_some() =>
+            {
+                complete.entries.extend(index.entries);
+                if complete.entries.len() > MERGED_ENTRY_LIMIT {
+                    // Too large to keep adding to. As an incomplete index it
+                    // clears nothing, and the next result replaces it.
+                    complete.stopped = index.stopped;
+                }
+                None
+            }
+            _ => self.index.replace((generation, index)),
+        }
     }
 }
 
@@ -81,6 +130,7 @@ struct BuildGuard<'a> {
     generation: u64,
     root_count: usize,
     started: Instant,
+    time_limit: Duration,
     index: Option<Index>,
 }
 
@@ -93,7 +143,8 @@ impl Drop for BuildGuard<'_> {
             examined: 0,
             entries: HashMap::new(),
         });
-        self.worker.publish(self.generation, self.root_count, index);
+        self.worker
+            .publish(self.generation, self.root_count, self.time_limit, index);
     }
 }
 
@@ -108,28 +159,37 @@ impl IndexWorker {
             state.generation += 1;
             state.retry_delay = None;
             state.next_build = Some(Instant::now());
+            // Opens wait for a walk of the new roots, so don't let one that
+            // can no longer answer them hold the worker.
+            self.interrupted.store(true, Ordering::Relaxed);
             self.changed.notify_all();
         }
     }
 
     fn stop(&self) {
-        self.state.lock().stopped = true;
+        let mut state = self.state.lock();
+        state.stopped = true;
+        self.interrupted.store(true, Ordering::Relaxed);
+        drop(state);
         self.changed.notify_all();
     }
 
     /// Wait for the next scheduled walk and publish its result. Only the worker
     /// calls this; neither the walk nor its logging holds the state lock.
-    fn run_one(&self, build: impl FnOnce(&Roots) -> Index) -> bool {
+    fn run_one(&self, build: impl FnOnce(&Roots, Duration, &AtomicBool) -> Index) -> bool {
         let mut state = self.state.lock();
-        let (generation, roots) = loop {
+        let (generation, roots, time_limit, started) = loop {
             if state.stopped {
                 return false;
             }
             if let Some(at) = state.next_build {
-                if Instant::now() >= at {
+                let now = Instant::now();
+                if now >= at {
                     state.next_build = None;
-                    state.building = true;
-                    break (state.generation, state.roots.clone());
+                    state.building = Some(now);
+                    self.interrupted.store(false, Ordering::Relaxed);
+                    let time_limit = state.time_limit.unwrap_or(WALK_TIME_LIMIT);
+                    break (state.generation, state.roots.clone(), time_limit, now);
                 }
                 self.changed.wait_until(&mut state, at);
             } else {
@@ -142,47 +202,57 @@ impl IndexWorker {
             worker: self,
             generation,
             root_count: roots.trees.len() + roots.data_roots.len(),
-            started: Instant::now(),
+            started,
+            time_limit,
             index: None,
         };
         // After a panic, publish an incomplete walk and let the same worker retry.
-        guard.index = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&roots))).ok();
+        guard.index = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build(&roots, time_limit, &self.interrupted)
+        }))
+        .ok();
         true
     }
 
-    fn publish(&self, generation: u64, root_count: usize, index: Index) {
+    fn publish(&self, generation: u64, root_count: usize, time_limit: Duration, index: Index) {
         let elapsed = index.walk_started.elapsed();
         let stopped = index.stopped;
         let examined = index.examined;
         let entries = index.entries.len();
 
         let mut state = self.state.lock();
-        state.building = false;
-        if state.generation == generation {
+        state.building = None;
+        if stopped == Some(WalkStop::TimeLimit) {
+            state.time_limit = Some((time_limit * 2).min(MAX_WALK_TIME_LIMIT));
+        }
+        if state.generation == generation && stopped != Some(WalkStop::Interrupted) {
             if stopped.is_some() {
-                state.schedule_retry(Instant::now());
+                state.schedule_retry(Instant::now(), elapsed);
             } else {
                 state.retry_delay = None;
             }
-            let old = state.index.replace((generation, index));
+            let old = state.record(generation, index);
             self.changed.notify_all();
             drop(state);
             drop(old);
         } else {
-            // A root was added during the walk. Registration already scheduled
-            // a new one; do not publish a verdict or defer it with a retry.
+            // The worker is stopping, or a root was added during the walk.
+            // Registration already scheduled a new walk; do not publish a
+            // verdict or defer it with a retry.
             self.changed.notify_all();
             drop(state);
         }
 
-        if let Some(reason) = stopped {
-            log::warn!(
-                "[aft] protected-file index stopped ({reason}) after admitting {examined} entries across {root_count} roots in {elapsed:?}; unknown multi-link files are refused until a complete walk"
-            );
-        } else {
-            log::debug!(
+        match stopped {
+            Some(WalkStop::Interrupted) => log::debug!(
+                "[aft] protected-file index walk interrupted after admitting {examined} entries across {root_count} roots in {elapsed:?}"
+            ),
+            Some(reason) => log::warn!(
+                "[aft] protected-file index stopped ({reason}) after admitting {examined} entries across {root_count} roots in {elapsed:?} with a time limit of {time_limit:?}; unknown multi-link files are refused until a complete walk"
+            ),
+            None => log::debug!(
                 "[aft] protected-file index recorded {entries} file identities after admitting {examined} entries across {root_count} roots in {elapsed:?}"
-            );
+            ),
         }
     }
 
@@ -217,23 +287,31 @@ impl IndexWorker {
             if state.stopped {
                 break Some(None);
             }
+            let mut wait_until = deadline;
             if let Some((_, index)) = state.index.as_ref().filter(|(g, _)| *g == state.generation) {
                 // A walk started before the handle was statted may already
                 // have passed a newly linked protected file. A later walk
                 // covers the change even if the file is still within the slack.
-                let ready = if index.stopped.is_none() {
-                    index.predates(changed) || index.walk_started > observed
-                } else {
-                    !state.building
-                };
-                if ready {
+                if index.stopped.is_none()
+                    && (index.predates(changed) || index.walk_started > observed)
+                {
                     break index.verdict(identity);
+                }
+                if state.last_walk_incomplete {
+                    // A running walk may still clear the file, but it can take
+                    // far longer than the open may wait. Wait only while it is
+                    // as young as a walk with the first limit; otherwise each
+                    // open of such a file would use up its whole deadline.
+                    match state.building.map(|started| started + WALK_TIME_LIMIT) {
+                        Some(end) if Instant::now() < end => wait_until = deadline.min(end),
+                        _ => break Some(index.entries.get(&identity).cloned()),
+                    }
                 }
             }
             if Instant::now() >= deadline {
                 break Some(None);
             }
-            if !state.building && state.next_build.is_none() {
+            if state.building.is_none() && state.next_build.is_none() {
                 state.next_build = Some(Instant::now());
                 self.changed.notify_all();
             }
@@ -242,7 +320,7 @@ impl IndexWorker {
                 state.waiting_opens += 1;
                 self.changed.notify_all();
             }
-            self.changed.wait_until(&mut state, deadline);
+            self.changed.wait_until(&mut state, wait_until);
             #[cfg(test)]
             {
                 state.waiting_opens -= 1;
@@ -334,7 +412,13 @@ pub(super) struct Index {
 }
 
 impl Index {
-    pub(super) fn build(roots: &Roots, entry_limit: usize, time_limit: Duration) -> Self {
+    /// Walk the roots until a limit is reached or `interrupted` is set.
+    pub(super) fn build(
+        roots: &Roots,
+        entry_limit: usize,
+        time_limit: Duration,
+        interrupted: &AtomicBool,
+    ) -> Self {
         let walk_started = Instant::now();
         let built_at = SystemTime::now();
         let mut walk = Walk {
@@ -343,6 +427,7 @@ impl Index {
             stopped: None,
             entry_limit,
             deadline: walk_started + time_limit,
+            interrupted,
             // SAFETY: geteuid has no arguments and does not access caller memory.
             euid: unsafe { libc::geteuid() },
         };
@@ -353,7 +438,7 @@ impl Index {
             walk.data_root(root);
         }
         // The last filesystem call can itself run past the limit.
-        walk.time_remaining();
+        walk.may_continue();
         Self {
             built_at,
             walk_started,
@@ -388,6 +473,8 @@ impl Index {
 enum WalkStop {
     EntryCap,
     TimeLimit,
+    /// The worker is stopping or a root was added; the result is not published.
+    Interrupted,
     Panicked,
     UnreadableDirectory,
     UnresolvedRoot,
@@ -398,6 +485,7 @@ impl std::fmt::Display for WalkStop {
         formatter.write_str(match self {
             Self::EntryCap => "entry cap",
             Self::TimeLimit => "time limit",
+            Self::Interrupted => "interrupted",
             Self::Panicked => "walker panicked",
             Self::UnreadableDirectory => "unreadable owned directory",
             Self::UnresolvedRoot => "unresolved symlink root",
@@ -405,18 +493,23 @@ impl std::fmt::Display for WalkStop {
     }
 }
 
-struct Walk {
+struct Walk<'a> {
     entries: HashMap<(u64, u64), PathBuf>,
     examined: usize,
     stopped: Option<WalkStop>,
     entry_limit: usize,
     deadline: Instant,
+    interrupted: &'a AtomicBool,
     euid: u32,
 }
 
-impl Walk {
-    fn time_remaining(&mut self) -> bool {
+impl Walk<'_> {
+    fn may_continue(&mut self) -> bool {
         if self.stopped.is_some() {
+            return false;
+        }
+        if self.interrupted.load(Ordering::Relaxed) {
+            self.stopped = Some(WalkStop::Interrupted);
             return false;
         }
         if Instant::now() >= self.deadline {
@@ -428,7 +521,7 @@ impl Walk {
 
     /// Count one more entry, or stop the walk at its bound.
     fn admit(&mut self) -> bool {
-        if !self.time_remaining() {
+        if !self.may_continue() {
             return false;
         }
         if self.examined >= self.entry_limit {
@@ -460,17 +553,17 @@ impl Walk {
 
     // Only roots may follow symlinks. A missing ordinary root is common, but
     // an existing symlink whose target can't be resolved leaves a gap.
-    fn resolve_root<'a>(&mut self, root: &'a Path) -> Option<(Cow<'a, Path>, Metadata)> {
+    fn resolve_root<'r>(&mut self, root: &'r Path) -> Option<(Cow<'r, Path>, Metadata)> {
         let metadata = std::fs::symlink_metadata(root).ok()?;
         if !metadata.is_symlink() {
             return Some((Cow::Borrowed(root), metadata));
         }
         let resolved = (|| {
-            if !self.time_remaining() {
+            if !self.may_continue() {
                 return None;
             }
             let path = std::fs::canonicalize(root).ok()?;
-            if !self.time_remaining() {
+            if !self.may_continue() {
                 return None;
             }
             let metadata = std::fs::symlink_metadata(&path).ok()?;
@@ -497,12 +590,17 @@ impl Walk {
     }
 
     fn tree(&mut self, root: &Path, protected_root: &Path) {
-        if !self.admit() {
+        if !self.may_continue() {
             return;
         }
         let Some((root, metadata)) = self.resolve_root(root) else {
             return;
         };
+        // Most listed login files don't exist, so a missing root doesn't use
+        // up the entry limit.
+        if !self.admit() {
+            return;
+        }
         if !metadata.is_dir() {
             self.note(&root, &metadata, &root, protected_root);
             return;
@@ -512,7 +610,7 @@ impl Walk {
         let device = metadata.dev();
         let mut pending = vec![(root.to_path_buf(), metadata.uid())];
         while let Some((directory, owner)) = pending.pop() {
-            if !self.time_remaining() {
+            if !self.may_continue() {
                 return;
             }
             let Some(entries) = self.read_dir(&directory, owner) else {
@@ -538,7 +636,7 @@ impl Walk {
     }
 
     fn data_root(&mut self, protected_root: &Path) {
-        if !self.time_remaining() {
+        if !self.may_continue() {
             return;
         }
         let Some((root, metadata)) = self.resolve_root(protected_root) else {
@@ -559,7 +657,7 @@ impl Walk {
     fn credential_names(&mut self, root: &Path, protected_root: &Path, owner: u32) {
         let mut folders = vec![(root.to_path_buf(), owner, true)];
         while let Some((folder, owner, descend)) = folders.pop() {
-            if !self.time_remaining() {
+            if !self.may_continue() {
                 return;
             }
             let Some(entries) = self.read_dir(&folder, owner) else {

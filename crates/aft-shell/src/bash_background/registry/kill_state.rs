@@ -163,6 +163,9 @@ impl KillStateSave {
 
 impl BgTaskRegistry {
     pub(in crate::bash_background) fn stop_by_person(&self, task_id: &str) -> Option<ShellStop> {
+        if self.compact_task(task_id).is_some() {
+            return Some(ShellStop::AlreadyFinished);
+        }
         let task = self.task(task_id)?;
         if task.is_terminal() {
             return Some(ShellStop::AlreadyFinished);
@@ -223,8 +226,7 @@ impl BgTaskRegistry {
     /// found by id alone; its status reason is [`WITHDRAWN_REASON`].
     pub fn kill_withdrawn(&self, task_id: &str) -> Result<BgTaskSnapshot, String> {
         let session_id = self
-            .task(task_id)
-            .map(|task| task.session_id.clone())
+            .registered_task_session(task_id)
             .ok_or_else(|| format!("background task not found: {task_id}"))?;
         self.kill_with_status_reason(
             task_id,

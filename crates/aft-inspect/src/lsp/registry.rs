@@ -17,7 +17,7 @@ use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 /// 2. Each path in `extra_paths` joined with `<binary>` — plugin-supplied
 ///    auto-install cache locations such as
 ///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`
-/// 3. PATH via [`which::which`]
+/// 3. The search path via `effective_path::which`
 ///
 /// On Windows, candidate directories are also probed with `.cmd`, `.exe`,
 /// and `.bat` extensions because npm-installed shims often use `.cmd`.
@@ -45,7 +45,7 @@ pub fn resolve_lsp_binary(
     // 3. PATH fallback. An Apple developer-tools launcher (clangd,
     // sourcekit-lsp, ... in /usr/bin) on a Mac without the tools counts as
     // not installed: running it would open the install dialog.
-    which::which(binary)
+    crate::effective_path::which(binary)
         .ok()
         .filter(|path| !crate::developer_tools::is_unusable_launcher(path))
 }
@@ -571,7 +571,7 @@ impl ServerDef {
 
     /// Check if the server binary is available on PATH.
     pub fn is_available(&self) -> bool {
-        which::which(&self.binary)
+        crate::effective_path::which(&self.binary)
             .is_ok_and(|path| !crate::developer_tools::is_unusable_launcher(&path))
     }
 }

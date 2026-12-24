@@ -1,5 +1,4 @@
 use super::*;
-use aft_base::config::CardCheck;
 #[cfg(unix)]
 use aft_base::config::SandboxEscape;
 #[cfg(any(unix, windows))]
@@ -14,6 +13,9 @@ use std::sync::atomic::AtomicU64;
 mod always;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
+#[cfg(unix)]
+#[path = "sandbox_escape_tests/everyday.rs"]
+mod everyday;
 
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/head_route.rs"]
@@ -24,6 +26,9 @@ mod outside_folder;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/outside_targets.rs"]
 mod outside_targets;
+#[cfg(unix)]
+#[path = "sandbox_escape_tests/quick_session.rs"]
+mod quick_session;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/written_paths.rs"]
 mod written_paths;
@@ -2811,7 +2816,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             &arguments,
             &before_restart,
             None,
-            CardCheck::Tap,
+            false,
             None,
         )
         .unwrap() else {
@@ -3267,29 +3272,51 @@ fn sandbox_escape_development_vectors_roundtrip_through_answer_types() {
 }
 
 #[cfg(unix)]
-#[test]
-fn card_check_sandbox_escape_serializes_presence_in_the_outer_object_only() {
+#[tokio::test]
+async fn card_check_saved_escape_card_keeps_its_outer_require_presence() {
     let (response, _) = request_plan("test", "printf sample", Path::new("/example/project"));
     let permission = escape::requested_permission(&response).unwrap();
-    let tap = escape::request_params("example", &permission, CardCheck::Tap);
-    let checked = escape::request_params("example", &permission, CardCheck::TapAndCheck);
-    // AFT-authored comparison for consent-requester-v2's card-presence/v1 extension:
-    // require_presence belongs beside kind, not inside sandbox_escape.
+    let card = escape::request_params("example", &permission);
     let fields = r#"{"background":false,"call_key":"example","command":"printf sample","cwd":"/example/project","escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}"#;
-    let old_wire = format!(
+    let wire = format!(
         r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","sandbox_escape":{fields}}}}}"#
     );
-    let new_wire = format!(
-        r#"{{"method":"consent.request","params":{{"kind":"sandbox_escape","require_presence":true,"sandbox_escape":{fields}}}}}"#
-    );
-    assert_eq!(
-        encode("consent.request", &tap).unwrap(),
-        old_wire.as_bytes()
-    );
-    assert_eq!(
-        encode("consent.request", &checked).unwrap(),
-        new_wire.as_bytes()
-    );
+    assert_eq!(encode("consent.request", &card).unwrap(), wire.as_bytes());
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let identity = head(&f);
+    let (_, args) = request_plan("test", "printf sample", &identity.project_root);
+    let prepare = |grant: &str| {
+        let (mut response, _) = request_plan("test", "printf sample", &identity.project_root);
+        response.data["sandbox_escape"]["grant_id"] = json!(grant);
+        let Prep::Ask(prep) = escape::prepare(
+            &f.ctx.db().unwrap(),
+            &identity,
+            "bash",
+            &args,
+            &escape::requested_permission(&response).unwrap(),
+            None,
+            true,
+            None,
+        )
+        .unwrap() else {
+            panic!("card should file")
+        };
+        prep
+    };
+    let filed = prepare("esc_before");
+    assert!(filed.request.get("require_presence").is_none());
+    demand_check(&f, &filed.key);
+    // A process that starts after the update has a new token for the command.
+    let retried = prepare("esc_after");
+    let mut expected = filed.request.clone();
+    expected["require_presence"] = json!(true);
+    assert_eq!(retried.request, expected);
+    assert!(matches!(
+        &retried.grant,
+        Permission::SandboxEscape { permissions, .. } if permissions == &["esc_after"]
+    ));
 }
 
 #[cfg(any(unix, windows))]
@@ -3519,7 +3546,7 @@ async fn sandbox_escape_windows_card_names_folder_and_shell_in_the_agreed_spelli
 
     let spelled = with(r"\\?\c:\Work", r"c:/Program Files/Git\bin\bash.exe");
     let permission = escape::requested_permission(&spelled).unwrap();
-    let request = escape::request_params("spelling", &permission, CardCheck::Tap);
+    let request = escape::request_params("spelling", &permission);
     assert_eq!(request["sandbox_escape"]["cwd"], r"C:\Work");
     assert_eq!(request["sandbox_escape"]["shell"], bash);
 }
@@ -3545,7 +3572,7 @@ fn sandbox_escape_windows_request_matches_the_sample_of_approvals() {
             background: false,
             reason: "Build the garden report.".into(),
         };
-        let sent = escape::request_params("windows-sandbox", &permission, CardCheck::Tap);
+        let sent = escape::request_params("windows-sandbox", &permission);
         assert_eq!(sent, wanted);
     }
     let mut answered = samples["local_desktop"]["requester_get"]["reply"]["result"].clone();

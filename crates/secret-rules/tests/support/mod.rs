@@ -12,7 +12,7 @@ pub const MIN_KEY_HEX: &str = "30313233343536373839616263646566";
 /// Groups every vector file must carry.
 #[allow(dead_code)]
 pub const REQUIRED_GROUPS: &[&str] = &[
-    "P1", "P2", "P3", "P4", "M1", "M2", "M3", "M4", "S1", "S2", "A1",
+    "P1", "P2", "P3", "P4", "M1", "M2", "M3", "M4", "S1", "S2", "A1", "SC1", "SC2", "SC3", "SC4",
 ];
 
 /// The cases of `group` in `file`.
@@ -86,6 +86,8 @@ pub const FILE_GROUPS: &[(&str, &[&str])] = &[
     ("secret_rules_s1.json", &["S1"]),
     ("secret_rules_s2.json", &["S2"]),
     ("secret_rules_a1.json", &["A1"]),
+    ("secret_rules_scope.json", &["SC1", "SC2", "SC3", "SC4"]),
+    ("secret_rules_address.json", &["M1", "M3", "M4"]),
 ];
 
 /// Check that each file carries its groups and that every required group has a

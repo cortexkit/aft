@@ -19,9 +19,6 @@ import { isOutsideProject, translateSettingsShape } from "./settings-shape.js";
 export {
   CARD_CHECK_VALUES,
   type CacheDirChoice,
-  type CardCheck,
-  cardCheckDropReason,
-  DEFAULT_CARD_CHECK,
   DEFAULT_OUTSIDE_PROJECT,
   DEFAULT_PROJECT_FILTERS,
   DEFAULT_SANDBOX_ESCAPE,
@@ -35,7 +32,6 @@ export {
   type OutsideProject,
   PROJECT_FILTERS_VALUES,
   type ProjectFilters,
-  resolveCardCheck,
   resolveSandboxEscape,
   SANDBOX_ESCAPE_VALUES,
   type SandboxEscape,
@@ -666,6 +662,22 @@ export function dropRemovedDataLayerKeys(map: JsonRecord): void {
       if (container && leaf) takeNested(block, container, leaf);
     }
   }
+}
+
+/**
+ * Delete `approvals.card_check`, which loading accepts and ignores, as
+ * `doctor --fix` does. Returns whether the document had it.
+ */
+export function dropIgnoredCardCheck(map: JsonRecord): boolean {
+  const harnesses = isRecord(map.harnesses) ? Object.values(map.harnesses) : [];
+  let found = false;
+  for (const block of [map, ...harnesses]) {
+    if (!isRecord(block) || !isRecord(block.approvals)) continue;
+    if (!Object.hasOwn(block.approvals, "card_check")) continue;
+    takeNested(block, "approvals", "card_check");
+    found = true;
+  }
+  return found;
 }
 
 /**

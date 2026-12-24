@@ -549,6 +549,48 @@ fn session_callgraph_cold_classification_hides_a_replaced_alias() {
     assert_eq!(after.data["complete"], false, "{after:?}");
 }
 
+/// An editor saves a file under a new identity, and the file later has the
+/// text again that the graph was built from. The graph is up to date then, so
+/// no refresh follows, and its facts must be shown at once: after AFT opens
+/// the checkout again and while it runs. The files here have a second name,
+/// so that each query checks them on disk.
+#[cfg(unix)]
+#[test]
+fn session_callgraph_shows_a_file_saved_again_with_the_text_the_graph_has() {
+    let f = Fixture::new();
+    let (public, private) = read_deny_graph(&f.main);
+    let second_names = outside(&f, "second-names");
+    let save_again = |round: u32| {
+        for file in [&public, &private] {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            let saved = file.with_file_name(format!("{name}.tmp"));
+            std::fs::copy(file, &saved).unwrap();
+            std::fs::hard_link(&saved, second_names.join(format!("{round}-{name}"))).unwrap();
+            // The copy was made while `file` still existed, so the two have
+            // different identities.
+            std::fs::rename(&saved, file).unwrap();
+        }
+    };
+    let assert_complete = |ctx: &AppContext, when: &str| {
+        let reply = settled(|| callers(ctx, &public));
+        assert!(reply.success, "{when}: {reply:?}");
+        assert!(names(&reply, "private.rs"), "{when}: {reply:?}");
+        assert_ne!(reply.data["complete"], false, "{when}: {reply:?}");
+    };
+    save_again(0);
+    let first = f.context();
+    assert_complete(&first, "at first");
+    drop(first);
+
+    save_again(1);
+    let reopened = f.context();
+    assert_complete(&reopened, "after a restart");
+
+    save_again(2);
+    reopened.data_note_paths(&[public.clone(), private.clone()]);
+    assert_complete(&reopened, "while running");
+}
+
 /// A link into a denied folder is judged where it points, whether or not
 /// its target exists: `trace_to_symbol`'s `toFile` and a plain read refuse a
 /// link to a missing file the same way as a link to a present one.

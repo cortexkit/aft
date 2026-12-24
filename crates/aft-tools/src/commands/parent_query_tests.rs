@@ -322,6 +322,45 @@ fn parent_inspect_keeps_a_shared_complexity_cutoff_and_names_mismatches() {
     });
 }
 
+/// The searches of a confined parent folder's repositories run on their own
+/// threads. A file that became a link to the outside, and a closed folder,
+/// stay out of the merged answer.
+#[cfg(unix)]
+#[test]
+fn confined_parent_search_stays_inside_each_repository() {
+    use crate::context::confinement;
+    with_parent_inspect(|parent, session| {
+        let outside = session.root().parent().unwrap().join("outside.rs");
+        std::fs::write(&outside, format!("// {COMMON} outside_bytes\n")).unwrap();
+        let linked = session.root().join("alpha/src/util.rs");
+        std::fs::remove_file(&linked).unwrap();
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        parent.update_config(|config| {
+            config.sandbox.read_deny = vec![session.root().join("beta/src")];
+        });
+        for params in [
+            json!({"pattern": COMMON, "top_k": 50}),
+            json!({"query": COMMON, "top_k": 50}),
+        ] {
+            let reply = confinement::with_root(parent, "parent-search", || {
+                Ok(search(parent, params.clone()))
+            })
+            .unwrap();
+            assert!(reply.success, "{params}: {reply:?}");
+            let data = reply.data.to_string();
+            assert!(data.contains("alpha/src/lib.rs"), "{params}: {data}");
+            for forbidden in ["util.rs", "outside", "beta/src"] {
+                assert!(!data.contains(forbidden), "{params} {forbidden}: {data}");
+            }
+        }
+        let refused = confinement::with_root(parent, "parent-search", || {
+            Ok(search(parent, json!({"pattern": COMMON, "path": outside})))
+        })
+        .unwrap();
+        assert_eq!(refused.data["code"], "path_outside_confined_root");
+    });
+}
+
 fn search(ctx: &AppContext, params: Value) -> Response {
     let mut req = request(json!({"id":"parent-search", "command":"semantic_search"}));
     req.params = params;

@@ -75,7 +75,7 @@ impl BgTaskRegistry {
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
-                task.finish_local_capture_command();
+                task.promote_local_capture_command();
                 Ok::<_, String>(Some(before))
             })?
         };
@@ -152,7 +152,7 @@ impl BgTaskRegistry {
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
-                task.finish_local_capture_command();
+                task.promote_local_capture_command();
                 Ok::<_, String>(before)
             })?
         };

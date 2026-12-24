@@ -239,8 +239,8 @@ impl CompletionDelivery {
 
     fn durably_delivered(&self, root: &ProjectRootId, task: &str) -> bool {
         self.registry(root)
-            .and_then(|registry| registry.runner_completion_state(task))
-            .is_some_and(|status| status.completion_delivered)
+            .and_then(|registry| registry.completion_is_delivered(task))
+            .unwrap_or(false)
     }
 
     fn settle(&self, key: &ReplayKey, task: &str) -> bool {

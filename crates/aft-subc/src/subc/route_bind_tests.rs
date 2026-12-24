@@ -1349,13 +1349,35 @@ struct ConfiguredRoot {
 impl ConfiguredRoot {
     /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
     fn new(executor: &Executor) -> Self {
+        Self::with_first_bind(executor, |first, ctx| {
+            crate::commands::configure::handle_configure(first, ctx)
+        })
+    }
+
+    /// Like [`Self::new`], but Git answers nothing before the first bind has
+    /// to reply, as on a host that is too busy to start Git in time.
+    fn with_late_git(executor: &Executor) -> Self {
+        let configured = Self::with_first_bind(executor, |first, ctx| {
+            crate::root_identity::key::bind_git::expired_for_test(|| {
+                crate::commands::configure::handle_configure(first, ctx)
+            })
+        });
+        assert!(configured.ctx.artifact_identity_provisional());
+        assert!(configured.ctx.provisional_identity_retry().is_armed());
+        configured
+    }
+
+    fn with_first_bind(
+        executor: &Executor,
+        configure: impl FnOnce(&RawRequest, &AppContext) -> Response + Send + 'static,
+    ) -> Self {
         let configured = Self::unconfigured(executor);
         let first = configured.bind_request(0, "opencode");
         let first = executor.submit(
             configured.root.clone(),
             Lane::Mutating,
             first.id.clone(),
-            Box::new(move |ctx| crate::commands::configure::handle_configure(&first, ctx)),
+            Box::new(move |ctx| configure(&first, ctx)),
         );
         let first = first
             .recv_timeout(Duration::from_secs(30))
@@ -2105,6 +2127,16 @@ impl HeldConfigureTail {
         test_release_only: bool,
     ) -> Self {
         let configured = ConfiguredRoot::new(&executor);
+        Self::hold_tail_of(configured, executor, held_stage, test_release_only)
+    }
+
+    /// The caller holds `crate::test_env::hermetic_git_env_guard()`.
+    fn hold_tail_of(
+        configured: ConfiguredRoot,
+        executor: Arc<Executor>,
+        held_stage: &'static str,
+        test_release_only: bool,
+    ) -> Self {
         let install_gate = if test_release_only {
             crate::tools_test_support::gate_configure_tail_stage_until_released_for_test
         } else {
@@ -2234,9 +2266,39 @@ fn fresh_root_catalog_and_role_describe_do_not_wait_for_the_configure_tail() {
 /// held tail, and none of them may redo the root's configure work.
 #[test]
 fn same_root_rebind_herd_is_acked_while_the_configure_tail_is_held_in_a_slow_stage() {
+    let fixture = HeldConfigureTail::start_until_released("process_flags");
+    rebind_herd_is_acked_beside_the_held_tail(fixture);
+}
+
+/// The same herd on a computer so busy that Git did not answer the root's
+/// first bind in time. Nothing about the root changed, so the herd is
+/// answered from what that bind published, and the background retry asks Git
+/// afterwards.
+#[test]
+fn same_root_rebind_herd_is_acked_while_git_has_not_answered_the_first_bind() {
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let executor = Arc::new(Executor::new());
+    let configured = ConfiguredRoot::with_late_git(&executor);
+    let ctx = Arc::clone(&configured.ctx);
+    let root = configured.canonical_root.clone();
+    let fixture = HeldConfigureTail::hold_tail_of(configured, executor, "process_flags", true);
+    let fixture = rebind_herd_is_acked_beside_the_held_tail(fixture);
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ctx.artifact_identity_provisional() {
+        assert!(Instant::now() < deadline, "{:?}", ctx.degraded_reasons());
+        crate::commands::configure::drain_deferred_configure_maintenance(&ctx);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!ctx.provisional_identity_retry().is_armed());
+    assert!(!ctx.is_worktree_bridge());
+    assert!(ctx.cached_artifact_cache_key(&root).is_some());
+    drop(fixture);
+}
+
+fn rebind_herd_is_acked_beside_the_held_tail(mut fixture: HeldConfigureTail) -> HeldConfigureTail {
     const BINDS: usize = 16;
     const HANG_GUARD: Duration = Duration::from_secs(30);
-    let mut fixture = HeldConfigureTail::start_until_released("process_flags");
     let generation = fixture.ctx.configure_generation();
 
     let binds = (1..=BINDS)
@@ -2254,11 +2316,16 @@ fn same_root_rebind_herd_is_acked_while_the_configure_tail_is_held_in_a_slow_sta
             let response = tokio::time::timeout_at(deadline, bind)
                 .await
                 .unwrap_or_else(|_| {
-                    let blockers = fixture
+                    // The phases and the root's degraded reasons say why
+                    // the bind asked for exclusive use.
+                    let waiting = fixture
                         .executor
                         .try_bind_blocker_snapshot(&fixture.root, &format!("subc-bind-herd-{index}"))
-                        .map(|snapshot| snapshot.blockers);
-                    panic!("bind {index} was not acknowledged while process_flags was held: blockers={blockers:?}");
+                        .map(|snapshot| (snapshot.blockers, snapshot.configure_phase_timings));
+                    panic!(
+                        "bind {index} was not acknowledged while process_flags was held: blockers and phases={waiting:?}, degraded={:?}",
+                        fixture.ctx.degraded_reasons()
+                    );
                 })
                 .unwrap_or_else(|err| panic!("bind {index} dropped its ack: {err}"));
             assert!(response.success, "bind {index}: {}", response.data);
@@ -2291,6 +2358,7 @@ fn same_root_rebind_herd_is_acked_while_the_configure_tail_is_held_in_a_slow_sta
             "session {index} is bound"
         );
     }
+    fixture
 }
 
 /// Caller deadline for a bash call that must run once the database opens.
@@ -3140,6 +3208,89 @@ fn config_changing_bind_waits_for_the_held_tail_before_reconfiguring() {
     let response = bind.blocking_recv().expect("bind completion");
     assert!(response.success, "{}", response.data);
     assert!(fixture.ctx.configure_generation() > generation);
+}
+
+/// A session that opens an unchanged project while another session's change
+/// waits for the running tail is answered at once, with the settings in force.
+/// When the change lands, the new settings hold for that session as for one
+/// that had been open all along, and the replay of its background commands
+/// still runs.
+#[test]
+fn unchanged_bind_passes_a_waiting_settings_change_and_then_follows_it() {
+    use crate::config::OutsideProject;
+
+    let mut fixture = HeldConfigureTail::start("process_flags");
+    let generation = fixture.ctx.configure_generation();
+    let in_force = fixture.ctx.config();
+    let setting_seen_by = |fixture: &HeldConfigureTail, session: usize| {
+        let (seen_tx, seen_rx) = crossbeam_channel::bounded(1);
+        let read = fixture.executor.submit_async(
+            fixture.root.clone(),
+            Lane::PureRead,
+            format!("read-of-session-{session}"),
+            Box::new(move |ctx| {
+                let _ = seen_tx.send(ctx.config().file_access.outside_project);
+                Response::success("read", json!({}))
+            }),
+        );
+        assert!(read.blocking_recv().unwrap().success);
+        seen_rx.recv().unwrap()
+    };
+
+    let mut changing = fixture.bind_request(1, "opencode");
+    let changing_id = changing.id.clone();
+    changing.params["config"][0]["doc"] = json!(json!({
+        "indexes": { "semantic": false, "trigram": false },
+        "file_access": { "outside_project": "refuse" },
+    })
+    .to_string());
+    let changing = fixture.submit_bind(changing);
+    let waiting = wait_for_bind_blockers(
+        &fixture.executor,
+        &fixture.root,
+        &changing_id,
+        Duration::from_secs(30),
+        queued_for_exclusive_rerun,
+    );
+
+    let unchanged = fixture.submit_bind(fixture.bind_request(2, "opencode"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let unchanged =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), unchanged).await });
+    let still_in_force = Arc::ptr_eq(&in_force, &fixture.ctx.config())
+        && fixture.ctx.configure_generation() == generation;
+    fixture.release_tail();
+    assert!(waiting.is_some(), "the change waits behind the held tail");
+    let unchanged = unchanged
+        .expect("the unchanged bind waited behind the settings change")
+        .unwrap();
+    assert!(unchanged.success, "{}", unchanged.data);
+    assert!(
+        still_in_force,
+        "the unchanged bind saw the settings in force"
+    );
+    assert_eq!(in_force.file_access.outside_project, OutsideProject::Ask);
+
+    let changing = changing.blocking_recv().unwrap();
+    assert!(changing.success, "{}", changing.data);
+    assert!(fixture.ctx.configure_generation() > generation);
+    for session in [0, 2] {
+        assert_eq!(
+            setting_seen_by(&fixture, session),
+            OutsideProject::Refuse,
+            "session {session}"
+        );
+    }
+    crate::commands::configure::drain_deferred_configure_maintenance(&fixture.ctx);
+    assert!(
+        fixture
+            .ctx
+            .has_configure_session_binding(&fixture.canonical_root, "herd-session-2"),
+        "the change dropped the replay of the session that had passed it"
+    );
 }
 
 /// Two roots each change harness (opencode, then pi) while their tails

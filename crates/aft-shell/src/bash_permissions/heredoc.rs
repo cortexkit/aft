@@ -63,7 +63,7 @@
 //! leaves part of a word outside every token (see `super::parse_coverage`),
 //! after one reparse that repairs a dropped `-` argument before a redirect.
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 #[path = "heredoc_opener.rs"]
 pub(super) mod opener;
@@ -72,7 +72,38 @@ pub(super) mod opener;
 /// no syntax errors, the checked token boundaries match the shell's, and
 /// every byte outside a token is a blank or a safe line continuation.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
+    let mut copy = command.to_owned();
+    loop {
+        let tree = parse_uncut(command, &copy)?;
+        let cuts: Vec<_> = preorder(tree.root_node())
+            .into_iter()
+            .filter(|node| cuts_word(*node))
+            .map(|node| node.start_byte())
+            .collect();
+        if cuts.is_empty() {
+            return Some(tree);
+        }
+        for at in cuts {
+            // Each repair takes a `\` out of the copy, so the loop ends.
+            let escaped = copy[at..].strip_prefix('\\')?.chars().next()?;
+            let length = 1 + escaped.len_utf8();
+            if escaped == '\n' {
+                return None;
+            }
+            copy.replace_range(at..at + length, &"_".repeat(length));
+        }
+    }
+}
+
+/// [`parse_checked`] for a `copy` of `command` with some bytes replaced, which
+/// may still have words cut in two.
+fn parse_uncut(command: &str, copy: &str) -> Option<Tree> {
     use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
+    if copy != command {
+        let tree = parse_heredocs_checked(copy, &[])?;
+        return (every_byte_parsed(copy, &tree) && token_boundaries_match(copy, &tree))
+            .then_some(tree);
+    }
     let mut tree = parse_heredocs_checked(command, &[])?;
     if !every_byte_parsed(command, &tree) {
         // A lone `-` argument before a redirect is the one dropped word the
@@ -138,11 +169,7 @@ fn parse_patched(source: &str, dashes: &[usize]) -> Option<Tree> {
 }
 
 pub(super) fn parse(source: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = super::scan_limit::parse(source, &tree_sitter_bash::LANGUAGE.into())?;
     within_depth(&tree).then_some(tree)
 }
 
@@ -168,6 +195,7 @@ fn within_depth(tree: &Tree) -> bool {
         if cursor.goto_first_child() {
             depth += 1;
             if depth > MAX_TREE_DEPTH {
+                super::scan_report::note(super::scan_report::Reason::TooComplex, None);
                 return false;
             }
             continue;
@@ -187,6 +215,7 @@ fn within_depth(tree: &Tree) -> bool {
 /// Every node of the tree under `root`, parents before children, walked
 /// without recursion.
 pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
+    super::scan_report::checkpoint();
     let mut nodes = Vec::new();
     let mut cursor = root.walk();
     loop {
@@ -271,6 +300,49 @@ fn token_boundaries_match(source: &str, tree: &Tree) -> bool {
             _ => true,
         }
     })
+}
+
+/// Whether `node` is the rest of a word that the grammar already ended. It
+/// reads `'a.m'\d` as the two words `'a.m'` and `\d`, where the shell
+/// passes the one word `a.md`. With two plain letters in place of the `\d`
+/// it reads one word too.
+fn cuts_word(node: Node<'_>) -> bool {
+    let word = |node: Node<'_>| {
+        matches!(
+            node.kind(),
+            "ansi_c_string"
+                | "brace_expression"
+                | "command_name"
+                | "command_substitution"
+                | "concatenation"
+                | "expansion"
+                | "number"
+                | "process_substitution"
+                | "raw_string"
+                | "simple_expansion"
+                | "string"
+                | "translated_string"
+                | "variable_assignment"
+                | "word"
+        )
+    };
+    word(node)
+        && node.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "array"
+                    | "command"
+                    | "declaration_command"
+                    | "file_redirect"
+                    | "for_statement"
+                    | "redirected_statement"
+                    | "unset_command"
+                    | "variable_assignments"
+            )
+        })
+        && node
+            .prev_sibling()
+            .is_some_and(|before| word(before) && before.end_byte() == node.start_byte())
 }
 
 /// Whether a node inside a `$(…)`, `<(…)` or `>(…)` leaves the end of that
@@ -500,7 +572,7 @@ fn tree_heredoc(node: Node<'_>) -> TreeHeredoc {
 fn enclosing_substitutions(node: Node<'_>) -> (bool, bool) {
     let (mut backticks, mut other) = (false, false);
     let mut ancestor = node.parent();
-    while let Some(current) = ancestor {
+    while let Some(current) = ancestor.filter(|_| !super::scan_limit::expired()) {
         match current.kind() {
             "command_substitution" if current.child(0).is_some_and(|open| open.kind() == "`") => {
                 backticks = true;
@@ -534,6 +606,9 @@ fn pair<'a>(
 ) -> Option<Vec<(&'a TreeHeredoc, ShellHeredoc)>> {
     let mut paired: Vec<(&TreeHeredoc, ShellHeredoc)> = Vec::new();
     for heredoc in heredocs {
+        if super::scan_limit::expired() {
+            return None;
+        }
         let previous = paired.last().map(|(_, shell)| shell);
         // Paired bodies are disjoint and in source order, so the only body
         // that can contain this operator is the last one starting before it.

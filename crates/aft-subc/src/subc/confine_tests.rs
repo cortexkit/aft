@@ -1,6 +1,12 @@
 use super::*;
 use crate::context::confinement;
 
+#[path = "confine_reader_tests.rs"]
+mod reader;
+
+/// Every tool a confined session may call.
+const TOOLS: [&str; 6] = ["read", "grep", "glob", "outline", "zoom", "search"];
+
 struct Fixture {
     repo: tempfile::TempDir,
     storage: tempfile::TempDir,
@@ -93,6 +99,8 @@ fn arguments(name: &str, input: &str) -> Value {
         "outline" => json!({"target": input}),
         "grep" => json!({"pattern":"outside_secret|pinned_token", "path":input}),
         "glob" => json!({"pattern":"**/*.rs", "path":input}),
+        "zoom" => json!({"batch":[{"target":input, "symbols":"pinned_token"}]}),
+        "search" => json!({"pattern":"outside_secret|pinned_token", "path":input}),
         _ => unreachable!(),
     }
 }
@@ -100,12 +108,15 @@ fn arguments(name: &str, input: &str) -> Value {
 #[test]
 fn confined_escape_matrix() {
     let f = Fixture::new();
-    for name in ["read", "grep", "glob", "outline"] {
+    for name in TOOLS {
         for (route, input) in f.escapes().into_iter().chain([
             ("issue", "issue://1".into()),
             ("pr", "pr://1".into()),
             ("url", "https://example.invalid/private".into()),
             ("dot-symlink", "./escape/sentinel.rs".into()),
+            ("share", r"\\server\share\sentinel.rs".into()),
+            ("share-slashes", "//server/share/sentinel.rs".into()),
+            ("share-verbatim", r"\\?\UNC\server\share\sentinel.rs".into()),
         ]) {
             let response = f.call(name, arguments(name, &input));
             assert_eq!(
@@ -141,7 +152,7 @@ fn confined_never_asks() {
         let run = |setting| {
             f.ctx
                 .update_config(|config| config.file_access.outside_project = setting);
-            ["read", "grep", "glob", "outline"].map(|name| {
+            TOOLS.map(|name| {
                 let response = f.call(name, arguments(name, "../live/sentinel.rs"));
                 assert!(!response.success);
                 assert_eq!(response.data["code"], "path_outside_confined_root");
@@ -326,8 +337,6 @@ fn confined_call_time_tool_check() {
         "bash_write",
         "bash_kill",
         "powershell",
-        "search",
-        "zoom",
         "callgraph",
         "inspect",
         "write",
@@ -406,7 +415,7 @@ fn confined_catalog_validation_and_monotonic_freeze() {
             "invalid_confine"
         );
     }
-    for (preset, scoped) in [("head", true), ("reader", true), ("worker", false)] {
+    for (preset, scoped) in [("head", true), ("reader", false), ("worker", false)] {
         let route = identity(&f.pin, "unscoped", 7, scoped);
         assert_eq!(
             catalog(
@@ -679,7 +688,10 @@ fn vector(f: &Fixture, name: &str, value: Value) {
         .join(format!("{name}.json"));
     if std::env::var_os("AFT_REGENERATE_CONFINE_VECTORS").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &bytes).unwrap();
+        // Build servers hand out unchanged files read-only.
+        if std::fs::read_to_string(&path).ok().as_ref() != Some(&bytes) {
+            std::fs::write(&path, &bytes).unwrap();
+        }
     }
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -699,7 +711,7 @@ fn confined_handler_golden_vectors() {
         "catalog-reply",
         catalog(request, &f.route, &f.ctx).unwrap(),
     );
-    for name in ["read", "grep", "glob", "outline"] {
+    for name in TOOLS {
         for (route, input) in f.escapes() {
             let response = f.call(name, arguments(name, &input));
             assert_eq!(response.data["code"], "path_outside_confined_root");
@@ -779,7 +791,7 @@ fn confined_grants_and_owned_outputs_cannot_escape() {
     )
     .unwrap();
     let paths = owned_task_output(&f);
-    for name in ["read", "grep", "glob", "outline"] {
+    for name in TOOLS {
         for input in [f.live.join("sentinel.rs"), paths.stdout.clone()] {
             let response = f.call(name, arguments(name, input.to_str().unwrap()));
             assert!(
@@ -1110,10 +1122,10 @@ fn confined_read_helper_inherits_fence_and_refuses_symlink_targets() {
 fn confined_in_root_symlink_is_allowed_and_walks_skip_outside_links() {
     let f = Fixture::new();
     std::os::unix::fs::symlink("only.rs", f.pin.join("safe-file.rs")).unwrap();
-    for name in ["read", "grep", "glob", "outline"] {
+    for name in ["read", "grep", "glob", "outline", "zoom"] {
         let response = f.call(name, arguments(name, "safe-file.rs"));
         assert!(response.success, "{name}: {response:?}");
-        if name == "read" || name == "outline" {
+        if matches!(name, "read" | "outline" | "zoom") {
             assert!(
                 serde_json::to_string(&response)
                     .unwrap()

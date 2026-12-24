@@ -1,0 +1,34 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "powershell",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "Get-Content /home/ada/archive/old.log",
+        "argv": [
+          "Get-Content",
+          "/home/ada/archive/old.log"
+        ]
+      },
+      {
+        "text": "Get-Date",
+        "argv": [
+          "Get-Date"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive/old.log",
+        "access": "read",
+        "of": "path"
+      }
+    ],
+    "unreadable": []
+  }
+}

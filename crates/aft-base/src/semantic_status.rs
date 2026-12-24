@@ -60,7 +60,7 @@ impl MeaningOff {
                 "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB)."
             }
             Self::UnusableGraphics => "The Local AI Engine can't use this computer's graphics.",
-            Self::EngineNotInstalled => "The Local AI Engine isn't installed.",
+            Self::EngineNotInstalled => "The Local AI Engine isn't installed. Add it with `ck setup synapse`.",
         }
     }
 
@@ -74,7 +74,7 @@ impl MeaningOff {
                 "Search by meaning is off, because the Local AI Engine can't use this computer's graphics. These results come from text and names."
             }
             Self::EngineNotInstalled => {
-                "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names."
+                "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`."
             }
         }
     }

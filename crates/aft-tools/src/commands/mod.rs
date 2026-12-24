@@ -135,6 +135,7 @@ pub mod safety_purge;
 #[cfg(test)]
 mod search_boundary_tests;
 pub mod semantic_search;
+pub mod shell_scan;
 pub mod state;
 pub mod status;
 pub mod symbol_render;

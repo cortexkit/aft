@@ -175,7 +175,7 @@ impl BgTaskRegistry {
         // A task this registry still runs is not erased whatever its row
         // state: its output is still captured and its watches still scan, so
         // reporting it as a terminal storage failure would be false.
-        if self.task(task_id).is_some_and(|task| !task.is_terminal()) {
+        if !self.is_task_terminal(task_id) {
             return false;
         }
         self.inner
@@ -1183,7 +1183,7 @@ impl BgTaskRegistry {
     }
 
     pub fn unregister_watch(&self, task_id: &str, watch_id: &str) {
-        let session_id = self.task(task_id).map(|task| task.session_id.clone());
+        let session_id = self.registered_task_session(task_id);
         if let Ok(mut registry) = self.inner.watch_registry.lock() {
             registry.unregister(task_id, watch_id);
         }

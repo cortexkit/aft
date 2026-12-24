@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "An edit of a file with brackets in its path outside the project asks for the folder. It does not change search routing, candidates, scoring, or rendering."
+}

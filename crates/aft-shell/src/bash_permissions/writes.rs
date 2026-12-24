@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use super::{
     readability::bare_comparison_word,
@@ -514,16 +514,12 @@ fn inline_paths(code: &str, javascript: bool, cwd: Option<&Path>) -> Vec<Literal
             visit(child, code, bindings, cwd, out);
         }
     }
-    let mut parser = Parser::new();
     let language = if javascript {
         tree_sitter_javascript::LANGUAGE.into()
     } else {
         tree_sitter_python::LANGUAGE.into()
     };
-    if parser.set_language(&language).is_err() {
-        return Vec::new();
-    }
-    let Some(tree) = parser.parse(code, None) else {
+    let Some(tree) = super::scan_limit::parse(code, &language) else {
         return Vec::new();
     };
     let mut paths = Vec::new();

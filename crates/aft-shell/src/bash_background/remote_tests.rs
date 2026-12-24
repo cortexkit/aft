@@ -1430,8 +1430,8 @@ async fn large_queued_runon_recovers_after_the_small_queue_deadline() {
         run["params"]
             .get("queue_wait_limit_s")
             .and_then(serde_json::Value::as_u64),
-        Some(3600),
-        "a job with a timeout waits at least an hour in the queue"
+        Some(14_400),
+        "a job with a timeout waits as long in the queue as one without"
     );
 
     // Pass the old 5m queue + 30m run + 5m grace deadline without real waiting.

@@ -237,8 +237,14 @@ impl ViewScope {
     }
 
     fn entry(&self, path: &[u8], size: u64, modified: SystemTime) -> Option<FileEntry> {
+        let path = absolute(self.view.root(), path)?;
+        // An indexed file can have become a link that leads out of the
+        // confined root since.
+        if crate::data_layer::read_fence::refuses(&path) {
+            return None;
+        }
         Some(FileEntry {
-            path: absolute(self.view.root(), path)?,
+            path,
             size,
             modified,
             content_hash: crate::cache_freshness::zero_hash(),
@@ -278,7 +284,11 @@ impl ViewScope {
             OnDisk::Stale => Some((path.as_slice(), 0, UNIX_EPOCH)),
             OnDisk::Absent => None,
         });
-        published.chain(changed)
+        // As in `entry`, for callers that build no search snapshot.
+        let fence = crate::data_layer::read_fence::ReadCheck::current();
+        published.chain(changed).filter(move |(path, _, _)| {
+            absolute(self.view.root(), path).is_none_or(|path| !fence.refuses(&path))
+        })
     }
 }
 

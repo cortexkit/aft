@@ -502,6 +502,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
                 crate::page_collect::CAPABILITY.to_string(),
                 super::permissions::CAPABILITY.to_string(),
+                super::shell_scan::CAPABILITY.to_string(),
                 super::shells::CAPABILITY.to_string(),
                 // Ask the daemon to name, at route bind, the person's own app that opened
                 // the route (Alfonso Desktop) when it trusts that build; the desktop's
@@ -511,6 +512,7 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                 // only when this manifest list names the token; declaring it
                 // in role.describe alone leaves core sending no facts.
                 cortexkit_role_tool_provider::SYSTEM_TEXT_FACTS_V1.to_string(),
+                crate::secret::vault_card::CAPABILITY.to_string(),
             ]
             .into_iter()
             .chain(super::rich_ui::notices::WRITER_CAPABILITY.map(str::to_owned))
@@ -678,6 +680,13 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
                         kind: ManagementOperationKind::Mutate,
                         description: Some("Removes one saved permission, so an agent has to ask again the next time it needs it.".into()),
                     },
+                    // A person's own module asks what a shell line would touch
+                    // before its rules decide about the call (`shell-scan/v1`).
+                    ManagementOperation {
+                        name: super::shell_scan::OPERATION.to_string(),
+                        kind: ManagementOperationKind::Query,
+                        description: Some("Reads a shell command and names the files and folders it would touch, without running it.".into()),
+                    },
                     ManagementOperation {
                         name: "shells.list".into(),
                         kind: ManagementOperationKind::Query,
@@ -734,6 +743,11 @@ pub(super) fn build_manifest_for_host(powershell_available: bool) -> ModuleManif
             "Remove a saved permission",
         )
         .expect("valid permissions.revoke title")
+        .operation_title(
+            super::shell_scan::OPERATION,
+            "Read what a shell command would touch",
+        )
+        .expect("valid shell.scan title")
         .operation_requires("shells.output", vec!["shells.list".into()])
         .expect("shells.output depends on a declared operation")
         .operation_requires("shells.stop", vec!["shells.list".into()])
@@ -1026,9 +1040,11 @@ mod tests {
                 "scope-workdir/v1".to_string(),
                 "page-collect/v1".to_string(),
                 "permissions/v1".to_string(),
+                "shell-scan/v1".to_string(),
                 "shells/v1".to_string(),
                 "operator-app/v1".to_string(),
                 "system-text-facts/v1".to_string(),
+                "secret-use-fleet/v1".to_string(),
                 "notice-record-writer/v1".to_string(),
             ]
         );
@@ -1052,9 +1068,11 @@ mod tests {
                 "scope-workdir/v1",
                 "page-collect/v1",
                 "permissions/v1",
+                "shell-scan/v1",
                 "shells/v1",
                 "operator-app/v1",
                 "system-text-facts/v1",
+                "secret-use-fleet/v1",
                 "notice-record-writer/v1"
             ]))
         );
@@ -1077,7 +1095,12 @@ mod tests {
         );
     }
 
-    const APP_OPERATION_COPY: [(&str, &str, &str); 7] = [
+    const APP_OPERATION_COPY: [(&str, &str, &str); 8] = [
+        (
+            "shell.scan",
+            "Read what a shell command would touch",
+            "Reads a shell command and names the files and folders it would touch, without running it.",
+        ),
         (
             "shells.list",
             "List running commands",
@@ -1265,6 +1288,10 @@ mod tests {
                 (
                     super::super::permissions::REVOKE_OPERATION,
                     &ManagementOperationKind::Mutate,
+                ),
+                (
+                    super::super::shell_scan::OPERATION,
+                    &ManagementOperationKind::Query,
                 ),
                 ("shells.list", &ManagementOperationKind::Query),
                 ("shells.watch", &ManagementOperationKind::Query),
@@ -1495,7 +1522,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "secret-use-fleet/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
@@ -1558,6 +1585,7 @@ mod tests {
             json!({"name": crate::page_collect::RELEASE_OPERATION, "kind": "mutate"}),
             json!({"name": super::super::permissions::LIST_OPERATION, "kind": "query"}),
             json!({"name": super::super::permissions::REVOKE_OPERATION, "kind": "mutate"}),
+            json!({"name": "shell.scan", "kind": "query"}),
             json!({"name": "shells.list", "kind": "query"}),
             json!({"name": "shells.watch", "kind": "query"}),
             json!({"name": "shells.output", "kind": "query"}),

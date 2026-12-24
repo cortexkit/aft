@@ -544,8 +544,8 @@
             "tap",
             "tap_and_check"
           ],
-          "default": "tap",
-          "title": "Verify it's you for approvals"
+          "title": "Verify it's you for approvals",
+          "default": "tap"
         }
       },
       "additionalProperties": false,
@@ -638,6 +638,15 @@
           "type": "integer",
           "format": "uint64",
           "minimum": 0
+        },
+        "priority": {
+          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "type": "string",
+          "enum": [
+            "low",
+            "normal"
+          ],
+          "default": "low"
         },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
@@ -890,13 +899,15 @@
           "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "default": 25000
         },
         "query_timeout_ms": {
           "description": "Wait up to this many milliseconds for the embedding of a search query.",
           "type": "integer",
           "format": "uint64",
-          "minimum": 0
+          "minimum": 0,
+          "default": 3000
         },
         "query_instruction": {
           "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
@@ -906,7 +917,8 @@
           "description": "Set the most items that AFT sends to the embedding provider in one batch.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0
+          "minimum": 0,
+          "default": 64
         },
         "max_input_tokens": {
           "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index.",
@@ -918,7 +930,8 @@
           "description": "Set the most project files that meaning search indexes.",
           "type": "integer",
           "format": "uint",
-          "minimum": 0
+          "minimum": 0,
+          "default": 20000
         }
       }
     },
@@ -1623,6 +1636,15 @@
                 "format": "uint64",
                 "minimum": 0
               },
+              "priority": {
+                "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                "type": "string",
+                "enum": [
+                  "low",
+                  "normal"
+                ],
+                "default": "low"
+              },
               "linux_scope": {
                 "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
                 "type": "boolean",
@@ -1867,13 +1889,15 @@
                 "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches.",
                 "type": "integer",
                 "format": "uint64",
-                "minimum": 0
+                "minimum": 0,
+                "default": 25000
               },
               "query_timeout_ms": {
                 "description": "Wait up to this many milliseconds for the embedding of a search query.",
                 "type": "integer",
                 "format": "uint64",
-                "minimum": 0
+                "minimum": 0,
+                "default": 3000
               },
               "query_instruction": {
                 "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
@@ -1883,7 +1907,8 @@
                 "description": "Set the most items that AFT sends to the embedding provider in one batch.",
                 "type": "integer",
                 "format": "uint",
-                "minimum": 0
+                "minimum": 0,
+                "default": 64
               },
               "max_input_tokens": {
                 "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index.",
@@ -1895,7 +1920,8 @@
                 "description": "Set the most project files that meaning search indexes.",
                 "type": "integer",
                 "format": "uint",
-                "minimum": 0
+                "minimum": 0,
+                "default": 20000
               }
             }
           },

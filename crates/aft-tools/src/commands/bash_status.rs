@@ -322,7 +322,7 @@ pub fn handle_with_task_scopes(
                 if extend_timeout.is_some() {
                     return timeout_extension_error(req, &task_id, ExtendHardKillError::Remote);
                 }
-                let extra = json!(snapshot);
+                let extra = refusal.reply_data(json!(snapshot));
                 Response::error_with_data(&req.id, refusal.code, &refusal.message, extra)
             } else if snapshot.sandbox_native
                 && snapshot.sandbox_unavailable
@@ -466,6 +466,14 @@ pub fn handle_with_task_scopes(
                     data.remove("bash_output_list_envelope");
                     data.remove("output_preview");
                     data.remove("output_truncated");
+                }
+                if in_flight && !observation_only {
+                    let line = ctx
+                        .bash_background()
+                        .take_folder_wait_line(&task_id, task_session);
+                    if let Some(line) = line {
+                        data["folder_wait_note"] = json!(line);
+                    }
                 }
                 pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
