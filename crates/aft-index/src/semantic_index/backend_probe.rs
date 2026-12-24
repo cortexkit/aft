@@ -17,9 +17,8 @@ const PROXY_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// One TCP connect to the backend's host and port, name resolution included,
 /// or the same through the proxy that requests to the backend take.
-/// Runs only on the probe thread. The wording matches the build's own
-/// connect-failure message so the reader sees one vocabulary whichever side
-/// noticed first.
+/// Runs only on the probe thread. The errors are worded like those of the index
+/// build, so the reader sees one vocabulary whichever side noticed first.
 pub(super) fn probe_remote_backend(base_url: &str) -> Result<(), String> {
     let unreachable = |detail: String| {
         format!("embedding backend unreachable (connection refused or connect failure): {detail}")

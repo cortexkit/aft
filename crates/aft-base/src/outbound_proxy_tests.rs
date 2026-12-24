@@ -97,10 +97,13 @@ fn a_client_never_goes_around_a_proxy_that_fails() {
         silent.url(),
         TestProxy::start(WANTS_SIGN_IN).url(),
         TestProxy::start(REFUSES).url(),
-        // `reqwest` can't read the first one, and the crate not the second.
+        // `reqwest` can't read the first one, and the shared crate not the second.
         "http://10.0.0.999:8080".into(),
         "http://proxy.test:port".into(),
         "socks4://127.0.0.1:1080".into(),
+        // Odd signs in a name or password mustn't make the address unreadable either.
+        format!("http://:secret@{}", closed_port()),
+        format!(r#"http://na me:p"a|s\w^{{o}}`r<d>%ü@{}"#, closed_port()),
     ] {
         std::env::set_var("HTTPS_PROXY", &setting);
         let result = client.get(format!("https://server.test:{port}/")).send();
