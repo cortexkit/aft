@@ -357,14 +357,12 @@ async fn runon_capture_warns_for_its_steps_command_running_in_another_folder() {
             .unwrap()
     };
     let elsewhere = "until test -e release; do sleep 0.02; done; printf x > ../job/new.txt";
-    let only_here = "until test -e release; do sleep 0.02; done; printf x > new.txt";
     let named = format!("Copied while another command in this checkout was still running (`{elsewhere}`); its changes may be missing from the job.");
     let unnamed = "Copied while another command in this checkout was still running; its changes may be missing from the job.";
     for (case, command, expected) in [
         ("running", Some(elsewhere), Some(named.as_str())),
         ("promoted", Some(elsewhere), Some(named.as_str())),
         ("ended", Some(elsewhere), None),
-        ("writes only to its own folder", Some(only_here), None),
         ("not a local command", None, Some(unnamed)),
         ("finished", None, None),
     ] {

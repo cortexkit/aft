@@ -196,6 +196,9 @@ async fn a_long_waiting_job_can_be_stopped_withdrawn_and_cancelled() {
 async fn a_waiting_job_sends_keepalives_to_a_caller_that_asked_for_them() {
     let order = StepOrder::default();
     let mut owner = identity("runner");
+    Arc::get_mut(&mut owner.0).unwrap().call_keepalive = true;
+    // Another route of the same session, whose caller did not ask for them.
+    let quiet = identity("runner");
     let sent = |order: &StepOrder, accept: bool| {
         let mut frames = Vec::new();
         order.send_keepalives(|frame| {
@@ -205,8 +208,7 @@ async fn a_waiting_job_sends_keepalives_to_a_caller_that_asked_for_them() {
         frames
     };
     earlier(&order, &owner, "edit", json!({}));
-    wait_as(&order, &owner, 3, "bash", job());
-    Arc::get_mut(&mut owner.0).unwrap().call_keepalive = true;
+    wait_as(&order, &quiet, 3, "bash", job());
     wait_as(&order, &owner, JOB, "bash", job());
     tokio::time::advance(Duration::from_millis(29_999)).await;
     assert!(sent(&order, true).is_empty());

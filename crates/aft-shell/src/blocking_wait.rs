@@ -244,10 +244,11 @@ impl ReplyBudget {
         self.with_suspend_clock(elapsed_ms)
     }
 
-    /// Exclude time in which the call was not allowed to start (its launch
-    /// grants were being restored, or it was held for earlier calls of its
-    /// model step) from elapsed startup time, without changing the caller's
-    /// absolute reply deadline or its delivery margin.
+    /// Exclude time in which the call was not yet allowed to start from its
+    /// elapsed startup time, without changing the caller's absolute reply
+    /// deadline or its delivery margin. A call can be held while the folder
+    /// access its worker was launched with is read back from the database, or
+    /// until earlier calls of its model step finish.
     #[doc(hidden)]
     pub fn after_admission_wait(self, elapsed: Duration) -> Self {
         Self {
