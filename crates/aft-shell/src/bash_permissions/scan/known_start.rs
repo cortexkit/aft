@@ -69,11 +69,23 @@ pub(in crate::bash_permissions) fn report_folder(
     };
     for path in places {
         // Every absolute path starts at the root, so it says nothing.
-        if path.parent().is_some() {
+        if path.parent().is_some() && !is_git_bash_root(&path) {
             scan_report::place(&path, operation, GrantKind::Subtree);
             scan_report::note(Reason::Dynamic, Some(word));
         }
     }
+}
+
+/// Git Bash shows its own installation folder as `/`.
+#[cfg(windows)]
+fn is_git_bash_root(path: &Path) -> bool {
+    matches!(literal_path_target("/", None), PathArgTarget::Path(root)
+        if super::super::normalize_path(&root) == super::super::normalize_path(path))
+}
+
+#[cfg(not(windows))]
+fn is_git_bash_root(_path: &Path) -> bool {
+    false
 }
 
 /// The folders at the start of `word` that no expansion can change, with a `/`
@@ -122,6 +134,9 @@ fn start(word: &str, cwd: Option<&Path>, vars: KnownVars) -> Option<String> {
             "HOME" => home()?,
             _ => cwd.filter(|_| vars.home_and_pwd)?.to_str()?.to_owned(),
         };
+        // Git Bash spells both values with `/`.
+        #[cfg(windows)]
+        let value = value.replace('\\', "/");
         // Without quotes the shell splits the value at blanks and reads
         // wildcards in it.
         let changes = |ch: char| ch.is_whitespace() || "*?[\\".contains(ch);
