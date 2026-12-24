@@ -78,8 +78,12 @@ pub fn unknown_place(path: &Path) -> bool {
 pub fn unknown_place_on_the_way(path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        use crate::path_resolution::{resolve_with_created, Created};
+        use crate::path_resolution::{reaches_own_process, resolve_with_created, Created};
 
+        // The walk below stops at a folder of each process as well.
+        if reaches_own_process(path) {
+            return None;
+        }
         for name in [".vol", ".resolve"] {
             for root in ["/", "/.nofollow", "/System/Volumes/Data"] {
                 let place = Path::new(root).join(name);
@@ -257,7 +261,7 @@ mod tests {
         for path in [
             format!("{numbered}/../../.npmrc"),
             "/.resolve/1/Users".into(),
-            "/tmp/../.RESOLVE/1/Users".into(),
+            "/usr/../.RESOLVE/1/Users".into(),
             format!("{}/../x", link.display()),
         ] {
             assert!(
@@ -265,7 +269,7 @@ mod tests {
                 "{path}"
             );
         }
-        for path in ["/.volume/x", "/Users/.vol", "/"] {
+        for path in ["/.volume/x", "/Users/.vol", "/proc/self/cwd", "/"] {
             assert_eq!(unknown_place_on_the_way(Path::new(path)), None, "{path}");
         }
         assert_eq!(unknown_place_on_the_way(file.path()), None);

@@ -404,9 +404,11 @@ fn absolute(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Whether another process may find something else at `path`.
+/// Whether `path` leads to a folder that is another one for each process, or
+/// goes by a file's number, where names may not show up in their folder.
 pub(super) fn own_place(path: &Path) -> bool {
     aft_base::path_resolution::reaches_own_process(path)
+        || aft_base::path_aliases::unknown_place_on_the_way(path).is_some()
         || std::fs::canonicalize(path)
             .is_ok_and(|path| path.starts_with("/proc") || path.starts_with("/dev"))
 }

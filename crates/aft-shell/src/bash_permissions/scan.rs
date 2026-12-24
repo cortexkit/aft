@@ -3789,6 +3789,18 @@ fn track_cwd_change(
 /// builtins off or push directories: a sourced file, `eval`, `enable`,
 /// `alias`, or `command` running one of those. A head the scan can't read
 /// counts too.
+fn runs_unseen_code(readable: &super::readability::Readable, source: &str, node: Node<'_>) -> bool {
+    const UNSEEN: &[&str] = &[".", "source", "eval", "enable", "alias", "builtin"];
+    match readable.head(node) {
+        None => true,
+        Some("command") => command_parts(source, node).iter().skip(1).any(|part| {
+            crate::bash_parse::decode_literal_word(&part.text)
+                .is_none_or(|word| UNSEEN.contains(&word.as_str()))
+        }),
+        Some(head) => UNSEEN.contains(&head),
+    }
+}
+
 /// Whether a later stage of the pipeline around `node` may open the files
 /// whose names `node` prints.
 fn pipes_names_on(node: Node<'_>, source: &str) -> bool {
@@ -3802,18 +3814,6 @@ fn pipes_names_on(node: Node<'_>, source: &str) -> bool {
             .iter()
             .any(|word| text.contains(word))
     })
-}
-
-fn runs_unseen_code(readable: &super::readability::Readable, source: &str, node: Node<'_>) -> bool {
-    const UNSEEN: &[&str] = &[".", "source", "eval", "enable", "alias", "builtin"];
-    match readable.head(node) {
-        None => true,
-        Some("command") => command_parts(source, node).iter().skip(1).any(|part| {
-            crate::bash_parse::decode_literal_word(&part.text)
-                .is_none_or(|word| UNSEEN.contains(&word.as_str()))
-        }),
-        Some(head) => UNSEEN.contains(&head),
-    }
 }
 
 /// Follows the directory change of `command cd ...`, `command pushd ...` or
