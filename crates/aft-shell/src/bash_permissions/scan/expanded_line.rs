@@ -363,9 +363,15 @@ impl Writer<'_> {
         Some(out)
     }
 
-    /// The words of `raw`, when nothing that runs before `node` can change
+    /// The words of `word`, when nothing that runs before `node` can change
     /// them.
-    fn expand(&mut self, line: &Line<'_, '_>, node: Node<'_>, raw: &str) -> Option<Found> {
+    fn expand(&mut self, line: &Line<'_, '_>, node: Node<'_>, word: Node<'_>) -> Option<Found> {
+        // The grammar leaves the `$` of `$""a` out of the word. Quoting the
+        // rest would give `$'a'`, another kind of quote.
+        if line.source[..word.start_byte()].ends_with('$') {
+            return None;
+        }
+        let raw = node_text(line.source, word);
         if let Some(text) = decode_literal_word(raw) {
             return Some(Found {
                 words: vec![text],
@@ -418,7 +424,7 @@ impl Writer<'_> {
                     .any(|&word| node_text(line.source, word) == "-exec");
             let found: Vec<_> = arguments
                 .iter()
-                .map(|&word| self.expand(line, command, node_text(line.source, word)))
+                .map(|&word| self.expand(line, command, word))
                 .collect();
             for (index, node) in arguments.iter().enumerate() {
                 let Some(words) = &found[index] else { continue };
@@ -507,7 +513,7 @@ impl Writer<'_> {
         let mut cursor = node.walk();
         let values: Vec<_> = node.children_by_field_name("value", &mut cursor).collect();
         for value in values {
-            let found = self.expand(line, node, node_text(line.source, value))?;
+            let found = self.expand(line, node, value)?;
             unordered |= found.unordered;
             matched.extend(found.matched);
             turns.extend(found.words);

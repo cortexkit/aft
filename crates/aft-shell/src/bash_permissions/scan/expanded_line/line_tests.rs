@@ -304,3 +304,9 @@ fn two_spellings_of_a_name_are_one_on_a_mac() {
         "cat ?.md",
     ]);
 }
+
+#[test]
+fn a_word_that_the_grammar_leaves_a_dollar_out_of_stays() {
+    let project = Project::new(&["a"]);
+    project.stay(&["cp $\"\"\\\\a} b", "cat $\"\"[a]"]);
+}
