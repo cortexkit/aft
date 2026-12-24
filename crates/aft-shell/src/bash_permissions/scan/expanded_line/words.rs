@@ -3,10 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use super::braces;
+
 /// Names read from folders for one line.
 const MAX_ENTRIES: usize = 20_000;
 /// Words made for one line.
-const MAX_WORDS: usize = 4_000;
+pub(super) const MAX_WORDS: usize = 4_000;
 
 /// What to do where the scan can't tell what bash will do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,18 +98,17 @@ fn text(word: &[Ch]) -> String {
 
 /// The words bash makes of `raw`; `None` when the scan can't tell.
 pub(super) fn expand(raw: &str, setting: &Setting<'_>, budget: &mut Budget) -> Option<Found> {
-    let word = unquote(raw, setting)?;
-    let words = if setting.braces {
-        braces(&word)?
-    } else if word.iter().any(|ch| ch.is('{')) {
+    let raws = if setting.braces {
+        braces::spread(raw)?
+    } else if braces::any(raw) {
         // Shells disagree about braces here.
         return None;
     } else {
-        vec![word]
+        vec![raw.to_owned()]
     };
     let mut found = Found::default();
-    for word in words {
-        let word = tilde(word, setting)?;
+    for raw in raws {
+        let word = tilde(unquote(&raw, setting)?, setting)?;
         if word.iter().any(|ch| ch.wild()) {
             matches(&word, setting, budget, &mut found)?;
         } else {
@@ -199,104 +200,6 @@ fn variable<'a>(
         "PWD" => setting.pwd,
         _ => None,
     }
-}
-
-/// Bash's brace expansion, for lists (`{a,b}`) and simple ranges (`{1..3}`).
-fn braces(word: &[Ch]) -> Option<Vec<Vec<Ch>>> {
-    let Some(open) = word.iter().position(|ch| ch.is('{')) else {
-        return Some(vec![word.to_vec()]);
-    };
-    let mut depth = 0;
-    let mut commas = vec![open];
-    let mut close = None;
-    for (index, ch) in word.iter().enumerate().skip(open) {
-        if ch.is('{') {
-            depth += 1;
-        } else if ch.is('}') {
-            depth -= 1;
-            if depth == 0 {
-                close = Some(index);
-                break;
-            }
-        } else if ch.is(',') && depth == 1 {
-            commas.push(index);
-        }
-    }
-    let close = close?;
-    let inner = &word[open + 1..close];
-    let parts = if commas.len() > 1 {
-        commas.push(close);
-        let mut parts = Vec::new();
-        for pair in commas.windows(2) {
-            parts.extend(braces(&word[pair[0] + 1..pair[1]])?);
-        }
-        parts
-    } else if inner.is_empty() {
-        // `{}` is itself.
-        vec![quoted("{}").collect()]
-    } else {
-        sequence(inner)?
-    };
-    let tails = braces(&word[close + 1..])?;
-    if parts.len().checked_mul(tails.len())? > MAX_WORDS {
-        return None;
-    }
-    let mut out = Vec::new();
-    for part in &parts {
-        for tail in &tails {
-            let made = [&word[..open], part, tail].concat();
-            // Bash drops an unquoted word that ends up empty.
-            if made.is_empty() {
-                return None;
-            }
-            out.push(made);
-        }
-    }
-    Some(out)
-}
-
-fn sequence(inner: &[Ch]) -> Option<Vec<Vec<Ch>>> {
-    if inner.iter().any(|ch| ch.quoted) {
-        return None;
-    }
-    let inner = text(inner);
-    let (from, to) = inner.split_once("..")?;
-    let number = |text: &str| {
-        // A leading zero pads every number.
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        (digits.len() <= 6
-            && !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && (digits == "0" || !digits.starts_with('0')))
-        .then(|| text.parse::<i64>().ok())?
-    };
-    let words: Vec<String> = if let (Some(from), Some(to)) = (number(from), number(to)) {
-        if from.abs_diff(to) >= MAX_WORDS as u64 {
-            return None;
-        }
-        let range = from.min(to)..=from.max(to);
-        if from <= to {
-            range.map(|number| number.to_string()).collect()
-        } else {
-            range.rev().map(|number| number.to_string()).collect()
-        }
-    } else {
-        let (&[from], &[to]) = (from.as_bytes(), to.as_bytes()) else {
-            return None;
-        };
-        let same_case = (from.is_ascii_lowercase() && to.is_ascii_lowercase())
-            || (from.is_ascii_uppercase() && to.is_ascii_uppercase());
-        if !same_case {
-            return None;
-        }
-        let range = from.min(to)..=from.max(to);
-        let mut words: Vec<_> = range.map(|byte| char::from(byte).to_string()).collect();
-        if from > to {
-            words.reverse();
-        }
-        words
-    };
-    Some(words.iter().map(|word| quoted(word).collect()).collect())
 }
 
 /// Replace a leading `~` or `~/`. `None` for another user's folder, for the

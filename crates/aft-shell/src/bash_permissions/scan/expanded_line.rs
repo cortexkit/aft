@@ -26,6 +26,7 @@ use super::{collect_commands, home_words, node_text, parse_tree, resolve_on_disk
 use super::{PermissionAsk, PermissionKind};
 use crate::bash_parse::decode_literal_word;
 
+mod braces;
 #[cfg(test)]
 mod line_tests;
 mod words;
@@ -414,6 +415,9 @@ impl Writer<'_> {
         {
             return None;
         }
+        if let Some(spread) = self.spread(line, node, variable) {
+            return spread;
+        }
         // Each place in the body where bash puts the variable's value.
         let mut places = Vec::new();
         for name in nodes.iter().filter(|name| {
@@ -430,6 +434,10 @@ impl Writer<'_> {
                 return None;
             }
             let in_string = ancestors(parent).any(|node| node.kind() == "string");
+            // The braces of a redirect's target are not spread above.
+            if !in_string && !whole.ends_with('}') && line.source[parent.end_byte()..].starts_with(['{', '}', ',']) {
+                return None;
+            }
             places.push((parent.byte_range(), in_string));
         }
         let mut turns = Vec::new();
@@ -469,6 +477,41 @@ impl Writer<'_> {
         let line = sequence(commands, unordered)?;
         self.matched.extend(matched);
         Some(line)
+    }
+
+    /// The loop at `node` with the braces beside its variable spread, since
+    /// the shell does that first: `$f{a,b}` is `$fa $fb`. `None` when it has
+    /// none, and `Some(None)` when what they give isn't known.
+    fn spread(
+        &self,
+        line: &Line<'_, '_>,
+        node: Node<'_>,
+        variable: &str,
+    ) -> Option<Option<String>> {
+        let mut edits = Vec::new();
+        for &command in line.commands.iter().filter(|_| self.braces) {
+            if !contains(node, command) {
+                continue;
+            }
+            for word in line.arguments(command).unwrap_or_default() {
+                let raw = node_text(line.source, word);
+                if raw.contains(&format!("${variable}")) && braces::any(raw) {
+                    let Some(words) = braces::spread_beside(raw, variable) else {
+                        return Some(None);
+                    };
+                    edits.push((word.byte_range(), words));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let mut out = line.source[node.byte_range()].to_owned();
+        for (range, words) in edits.into_iter().rev() {
+            let from = node.start_byte();
+            out.replace_range(range.start - from..range.end - from, &words);
+        }
+        Some(Some(out))
     }
 
     /// `find … -exec` as the search without it and the commands it runs.

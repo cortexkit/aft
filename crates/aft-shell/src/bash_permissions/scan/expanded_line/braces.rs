@@ -1,0 +1,215 @@
+//! Brace expansion of a word as written. The shell does it first, and only
+//! then reads variables, `~` and quotes: `$HOME{a,b}` is `$HOMEa $HOMEb`.
+
+use super::words::MAX_WORDS;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Open,
+    Close,
+    Comma,
+    Text,
+}
+
+/// A piece of a word that brace expansion doesn't divide.
+#[derive(Clone, Copy)]
+struct Part<'a> {
+    text: &'a str,
+    kind: Kind,
+}
+
+/// The words, as written, that the shell makes of the braces in `raw`. `None`
+/// when that isn't certain.
+pub(super) fn spread(raw: &str) -> Option<Vec<String>> {
+    if !raw.contains('{') {
+        return Some(vec![raw.to_owned()]);
+    }
+    let parts = parts(raw)?;
+    expand(&parts)
+}
+
+/// Whether `raw` holds a brace that isn't quoted.
+pub(super) fn any(raw: &str) -> bool {
+    raw.contains('{')
+        && parts(raw).is_none_or(|parts| parts.iter().any(|part| part.kind == Kind::Open))
+}
+
+fn parts(raw: &str) -> Option<Vec<Part<'_>>> {
+    let mut parts = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let kind = match rest.as_bytes()[0] {
+            b'{' => Kind::Open,
+            b'}' => Kind::Close,
+            b',' => Kind::Comma,
+            _ => Kind::Text,
+        };
+        let (text, after) = rest.split_at(length(rest)?);
+        parts.push(Part { text, kind });
+        rest = after;
+    }
+    Some(parts)
+}
+
+/// The length of the first piece of `rest`. `None` for one that never ends,
+/// and for a command inside the word.
+fn length(rest: &str) -> Option<usize> {
+    let first = rest.chars().next()?;
+    match first {
+        '\'' => Some(rest[1..].find('\'')? + 2),
+        '"' => quoted(rest),
+        '\\' => Some(1 + rest[1..].chars().next()?.len_utf8()),
+        '$' => variable(rest),
+        '`' => None,
+        _ => Some(first.len_utf8()),
+    }
+}
+
+fn quoted(rest: &str) -> Option<usize> {
+    let mut at = 1;
+    loop {
+        let next = rest[at..].chars().next()?;
+        at += match next {
+            '"' => return Some(at + 1),
+            '\\' => 1 + rest[at + 1..].chars().next()?.len_utf8(),
+            '`' => return None,
+            '$' => variable(&rest[at..])?,
+            _ => next.len_utf8(),
+        };
+    }
+}
+
+/// The length of `$name` or `${name}`, or of a `$` that names nothing.
+fn variable(rest: &str) -> Option<usize> {
+    let name = |text: &str| {
+        text.bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count()
+    };
+    match rest.as_bytes().get(1) {
+        Some(b'{') => {
+            let end = 2 + name(&rest[2..]);
+            (rest.as_bytes().get(end) == Some(&b'}')).then_some(end + 1)
+        }
+        Some(b'(') => None,
+        _ => Some(1 + name(&rest[1..])),
+    }
+}
+
+/// Lists (`{a,b}`) and simple ranges (`{1..3}`).
+fn expand(parts: &[Part<'_>]) -> Option<Vec<String>> {
+    let join = |parts: &[Part<'_>]| parts.iter().map(|part| part.text).collect::<String>();
+    let Some(open) = parts.iter().position(|part| part.kind == Kind::Open) else {
+        return Some(vec![join(parts)]);
+    };
+    let mut depth = 0;
+    let mut commas = vec![open];
+    let mut close = None;
+    for (index, part) in parts.iter().enumerate().skip(open) {
+        match part.kind {
+            Kind::Open => depth += 1,
+            Kind::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(index);
+                    break;
+                }
+            }
+            Kind::Comma if depth == 1 => commas.push(index),
+            _ => {}
+        }
+    }
+    let close = close?;
+    let inner = join(&parts[open + 1..close]);
+    let middles = if commas.len() > 1 {
+        commas.push(close);
+        let mut middles = Vec::new();
+        for pair in commas.windows(2) {
+            middles.extend(expand(&parts[pair[0] + 1..pair[1]])?);
+            if middles.len() > MAX_WORDS {
+                return None;
+            }
+        }
+        middles
+    } else if inner.is_empty() {
+        // `{}` is itself.
+        vec!["{}".to_owned()]
+    } else {
+        range(&inner)?
+    };
+    let tails = expand(&parts[close + 1..])?;
+    if middles.len().checked_mul(tails.len())? > MAX_WORDS {
+        return None;
+    }
+    let head = join(&parts[..open]);
+    let mut out = Vec::new();
+    for middle in &middles {
+        for tail in &tails {
+            let made = format!("{head}{middle}{tail}");
+            // The shell drops a word that ends up empty.
+            if made.is_empty() {
+                return None;
+            }
+            out.push(made);
+        }
+    }
+    Some(out)
+}
+
+fn range(inner: &str) -> Option<Vec<String>> {
+    let (from, to) = inner.split_once("..")?;
+    let number = |text: &str| {
+        // A leading zero pads every number.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        (digits.len() <= 6
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && (digits == "0" || !digits.starts_with('0')))
+        .then(|| text.parse::<i64>().ok())?
+    };
+    let mut words: Vec<String> = if let (Some(from), Some(to)) = (number(from), number(to)) {
+        if from.abs_diff(to) >= MAX_WORDS as u64 {
+            return None;
+        }
+        (from.min(to)..=from.max(to))
+            .map(|number| number.to_string())
+            .collect()
+    } else {
+        let (&[from], &[to]) = (from.as_bytes(), to.as_bytes()) else {
+            return None;
+        };
+        let same_case = (from.is_ascii_lowercase() && to.is_ascii_lowercase())
+            || (from.is_ascii_uppercase() && to.is_ascii_uppercase());
+        if !same_case {
+            return None;
+        }
+        (from.min(to)..=from.max(to))
+            .map(|byte| char::from(byte).to_string())
+            .collect()
+    };
+    let falls = match (number(from), number(to)) {
+        (Some(from), Some(to)) => from > to,
+        _ => from > to,
+    };
+    if falls {
+        words.reverse();
+    }
+    Some(words)
+}
+
+/// `raw` with its braces spread, for a word in a loop over `variable`.
+/// `None` also when a part of a brace would give `$variable` another name.
+pub(super) fn spread_beside(raw: &str, variable: &str) -> Option<String> {
+    let words = spread(raw)?;
+    let longer = |word: &String| {
+        parts(word).is_none_or(|parts| {
+            parts.iter().any(|part| {
+                part.text
+                    .strip_prefix('$')
+                    .and_then(|name| name.strip_prefix(variable))
+                    .is_some_and(|more| !more.is_empty())
+            })
+        })
+    };
+    (!words.iter().any(longer)).then(|| words.join(" "))
+}
