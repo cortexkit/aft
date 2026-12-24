@@ -100,11 +100,13 @@ impl DataText {
             generation.push_str("|cortexkit-data-closed");
         }
         if let Some(denied) = &self.denied {
-            generation.push_str("|denied");
+            // Replies carry this key, so it must not name the paths.
+            let mut hasher = blake3::Hasher::new();
             for (_, member) in denied.members() {
-                generation.push('|');
-                generation.push_str(member);
+                hasher.update(member.as_bytes());
+                hasher.update(b"\0");
             }
+            generation.push_str(&format!("|denied:{}", hasher.finalize()));
         }
         generation
     }
