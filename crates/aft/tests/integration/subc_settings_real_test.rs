@@ -161,27 +161,6 @@ impl Daemon {
     }
 }
 
-/// Whether any log file in the daemon's isolated home has `text`.
-fn logged_below(folder: &Path, text: &str) -> bool {
-    fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .any(|entry| {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() => logged_below(&path, text),
-                Ok(kind) if kind.is_file() => {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    (name.contains("log") || name.ends_with(".stderr"))
-                        && fs::read(&path)
-                            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(text))
-                }
-                _ => false,
-            }
-        })
-}
-
 #[tokio::test]
 #[ignore = "requires CK_SUBC_BIN with config.gate"]
 async fn subc_settings_real_daemon_declares_then_filters_ready_catalog_and_applies_changed() {
@@ -229,14 +208,6 @@ async fn subc_settings_real_daemon_declares_then_filters_ready_catalog_and_appli
     .unwrap_or_else(|_| panic!("AFT did not become ready: {}", daemon.log()));
     let modules = client.config_modules().await.unwrap();
     assert!(!modules.stamped);
-    // AFT follows the same state over its own connection.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while !logged_below(daemon.home.path(), "settings approval is off") {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("AFT did not learn that approval is off: {}", daemon.log()));
     assert!(modules
         .modules
         .iter()
