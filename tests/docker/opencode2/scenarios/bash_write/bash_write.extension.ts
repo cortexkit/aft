@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { HarnessExtension, HarnessValidationContext } from "../../harness/types.js";
 const here = dirname(fileURLToPath(import.meta.url));
-const expectedIds = ["bash_write/T1/happy","bash_write/T2/invalid_arguments","bash_write/T2/missing_target","bash_write/T7/happy"];
+const expectedIds = ["bash_write/T1/happy","bash_write/T2/invalid_arguments","bash_write/T2/missing_target","bash_write/T3/text_ask_allow","bash_write/T3/text_ask_deny","bash_write/T3/text_config_deny","bash_write/T7/happy"];
 async function validate(context: HarnessValidationContext): Promise<void> {
   const scenarios = context.scenarios.filter((scenario) => scenario.tool === "bash_write");
   const actual = scenarios.map((scenario) => scenario.id).sort();
@@ -13,7 +13,7 @@ async function validate(context: HarnessValidationContext): Promise<void> {
     if (call.disk_effects === undefined && call.non_mutating_evidence === undefined) throw new Error(scenario.id + ":" + call.id + " lacks a disk classification");
   }
   const matrix = JSON.parse(await readFile(join(here, "matrix.json"), "utf8"));
-  if (JSON.stringify(matrix.rows?.[0]?.trajectories) !== JSON.stringify({"T1":"applicable","T2":"applicable","T3":"n/a:no-permission-operation","T4":"n/a:no-abortable-operation","T5":"n/a:no-background-capability","T6":"n/a:no-list-surface","T7":"applicable"})) throw new Error("bash_write" + " applicability mismatch");
+  if (JSON.stringify(matrix.rows?.[0]?.trajectories) !== JSON.stringify({"T1":"applicable","T2":"applicable","T3":"applicable","T4":"n/a:no-abortable-operation","T5":"n/a:no-background-capability","T6":"n/a:no-list-surface","T7":"applicable"})) throw new Error("bash_write" + " applicability mismatch");
 }
 const extension: HarnessExtension = { name: "bash_write-scenarios-v1", validate };
 export default extension;
