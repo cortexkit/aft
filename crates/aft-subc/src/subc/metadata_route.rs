@@ -70,6 +70,7 @@ pub(super) fn log_management_refusal(
         ManagementAdmission::FirstParty => "FirstParty",
         ManagementAdmission::FlowOnly => "FlowOnly",
         ManagementAdmission::PermissionsOnly => "PermissionsOnly",
+        ManagementAdmission::ShellScanOnly => "ShellScanOnly",
         ManagementAdmission::ShellsOnly => "ShellsOnly",
         ManagementAdmission::DisplayOnly => "DisplayOnly",
         ManagementAdmission::Occipital => "Occipital",

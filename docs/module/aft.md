@@ -191,6 +191,7 @@ AFT outlines these languages: TypeScript, JavaScript, Python, Rust, Go, C, C++, 
 - You can limit the memory of each command with `/bash/memory_limit_mib`.
 - AFT can load each project's own tool versions with mise, direnv or your own program.
 - AFT refuses commands that would end far more programs than meant, such as "end every program of this user". This check works on macOS and Linux.
+- A module of your own can ask AFT which files and folders a command would touch, before an agent runs it. The page for module authors is [`shell.scan`](https://github.com/cortexkit/aft/blob/main/docs/shell-scan.md).
 
 ### Code health
 

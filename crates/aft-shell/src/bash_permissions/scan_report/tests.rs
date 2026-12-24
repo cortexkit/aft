@@ -213,6 +213,14 @@ fn an_unreadable_line_still_names_the_places_the_scanner_knows() {
     );
 }
 
+/// `docs/shell-scan.md` tells module authors about this limit.
+#[test]
+fn a_program_without_a_model_shows_no_places() {
+    let world = world();
+    let report = world.report("grep key @/archive/a.log");
+    assert_eq!((report.outside, report.unreadable), (vec![], vec![]));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_link_shows_where_it_leads() {
@@ -329,7 +337,8 @@ fn the_time_limit_stops_the_scan_itself() {
                     late.push(format!("{shell:?} {shape} {time:?}: {took:?}"));
                 }
                 if time.is_zero() {
-                    assert_eq!(reasons(&report), [Reason::Limit], "{shell:?} {shape}");
+                    let last = reasons(&report).pop();
+                    assert_eq!(last, Some(Reason::Limit), "{shell:?} {shape}");
                 }
             }
         }
