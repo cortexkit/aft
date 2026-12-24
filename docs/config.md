@@ -11,8 +11,9 @@ Both files are JSONC (comments allowed). One location serves every harness:
 Where this page names `~/.config/cortexkit`, Windows uses `%APPDATA%\cortexkit`. On every
 system, a set `XDG_CONFIG_HOME` moves the folder to `$XDG_CONFIG_HOME/cortexkit`.
 
-Agents may read and edit the entire CortexKit settings folder, including any key or token files still there.
-Secrets belong in the vault, not in the settings folder. When Subconscious's settings
+Agents may read and edit files in the CortexKit settings folder after you allow it, or without a
+question if `file_access.outside_project` is `allow`. That includes any key or token files still there:
+secrets belong in the vault, never in the settings folder. When Subconscious's settings
 protection is on, edits become proposals for the user to approve. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
@@ -454,7 +455,8 @@ Omit an optional setting instead of using `null`.
   },
 
   // Choose whether AFT allows access outside the project ("allow"), asks you
-  // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
+  // ("ask"), or refuses access ("refuse"). This applies to reads and writes,
+  // of main agents under CortexKit too. A change counts at once.
   // An existing grant can still permit access, and other safety checks still
   // apply: file tools never open your login files. Default: "ask". Set this in user config only.
   "file_access": { "outside_project": "ask" },
@@ -931,7 +933,7 @@ The setting is honored only in user config; a project config can't select a prov
 
 When an agent's tool reaches a folder outside what its session may use, AFT asks you through a folder-access card in the CortexKit apps. An answer you save there is kept for that agent or worker until its session ends. Under the daemon, the apps' Permissions pages list these saved answers (one row per folder per agent or worker) and can revoke them. A revoke takes effect at once: the next tool call asks again, and shell commands still running with that folder in their sandbox are stopped and end as `killed (folder access revoked)`. Commands running on a build server (`runon`) work on a copy of the checkout outside this machine's sandbox and are not stopped. Grants saved before AFT recorded grant times show the time of the upgrade instead.
 
-Head agents can use AFT's read-only tools in the main checkout and linked worktrees of their own Git repository without a folder-access card. Protected paths and `file_access.outside_project: refuse` still take precedence; writes, shell commands, and other session roles are unchanged.
+With `file_access.outside_project: ask`, head agents can use AFT's read-only tools without a folder-access card in the main checkout and linked worktrees of their own Git repository, in the folders that you approved for their project, and in the Rust library sources (Cargo's registry and Git checkouts, and the installed toolchains). They can also read and write in the temporary folder. AFT asks there about files of other accounts and about links that lead out of it, and refuses other sessions' scratch folders, databases, and files with a second hard link. When a project folder is no longer approved, its reads ask again within about a minute. Protected paths and `file_access.outside_project: refuse` still take precedence. None of this lets shell commands use a folder, or lets a head pass it on to a worker. Workers read the Rust library sources without a card, and nothing else in this list.
 
 ## Native command sandbox
 
@@ -989,7 +991,7 @@ A command authorized by the list starts its output with `sandbox escape: ran out
 Read and write protection covers:
 
 - `~/.ssh`, `~/.gnupg`, `~/Library/Keychains`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.config/gh`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `~/.docker/config.json`, `~/.npmrc`, `~/.pypirc`, `~/.kube/config` and `~/.cargo/credentials*` (including future filename suffixes).
-- CortexKit data and state: `~/.local/share/cortexkit`, `~/.local/state/cortexkit`, their absolute XDG equivalents, AFT's resolved storage and the session store. This includes other agents' private stores. Daemon connection files selected through trusted configuration, `SUBC_CONNECTION_FILE`, `XDG_RUNTIME_DIR/subc-connection.json` and the production runtime path are protected even outside those trees. User `sandbox.read_deny` paths are protected as well. The settings folder (`~/.config/cortexkit` or `$XDG_CONFIG_HOME/cortexkit`) is open to agents for reading and editing; secrets belong in the vault, not there.
+- CortexKit data and state: `~/.local/share/cortexkit`, `~/.local/state/cortexkit`, their absolute XDG equivalents, AFT's resolved storage and the session store. This includes other agents' private stores. Daemon connection files selected through trusted configuration, `SUBC_CONNECTION_FILE`, `XDG_RUNTIME_DIR/subc-connection.json` and the production runtime path are protected even outside those trees. User `sandbox.read_deny` paths are protected as well. The settings folder (`~/.config/cortexkit` or `$XDG_CONFIG_HOME/cortexkit`) is not protected: commands can read it, and file tools follow `file_access.outside_project`. Secrets belong in the vault, not there.
 
 Private-store read exceptions are the checkout pool (so sibling checkout reads work), the current checkout and task I/O/temp, placed CortexKit binaries (`~/.local/share/cortexkit/bin` and the XDG equivalent), and the exact shim executable, `<storage>/shims`, content-keyed Git hook directory, and Git-resolved metadata/hook paths. AFT storage defaults to `<XDG_DATA_HOME>/cortexkit/aft` or `~/.local/share/cortexkit/aft`; [storage overrides](#storage-root-environment-override) can relocate it. The session store is the task directory under `<storage>/bash-tasks/<session-hash>`. These exceptions do not expose other agents' stores. Sandboxed shells can also read the file-tool-readable saved command files in their own harness/session (including local captures of remote commands), never saved launch environments or other private storage; macOS matches only those filenames, while Linux strict snapshots existing files from the 500 most recently modified task entries at launch and leaves older or later-created files unreadable until a subsequent eligible snapshot, without adding write access beyond the current task's existing I/O grant.
 
