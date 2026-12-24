@@ -111,6 +111,15 @@ pub(super) async fn forward(
         parts.extensions.clear();
         return Ok(Response::from_parts(parts, super::full(Bytes::new())));
     }
+    // Half a key matches nothing, so a client could join it from two answers. A
+    // request from before the command's first key can still ask for a part.
+    if matches!(
+        response.status(),
+        StatusCode::PARTIAL_CONTENT | StatusCode::IM_USED
+    ) && state.holds_a_key()
+    {
+        return Err(());
+    }
     let encodings = content_codings(response.headers())?;
     scrub_headers(response.headers_mut(), &state, false)?;
     response.headers_mut().remove("content-encoding");

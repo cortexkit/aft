@@ -2,7 +2,7 @@
 //! `target`, scope matching compares literal paths without percent-decoding.
 //! Input creation checks the pinned PSL; stored scopes never consult it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde_json::{json, Map, Value};
 
@@ -333,26 +333,44 @@ fn valid_address(host: &str) -> bool {
                 || v4.is_broadcast()
         }
         IpAddr::V6(v6) => {
-            v6.is_multicast()
-                || matches!(
-                    v6.segments(),
-                    // IPv4-compatible (::/96, with :: and ::1), IPv4-mapped
-                    // (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
-                    [0, 0, 0, 0, 0, 0 | 0xffff, ..]
-                    | [0, 0, 0, 0, 0xffff, 0, ..]
-                    // IPv4 behind a NAT64 translator (64:ff9b::/96, and
-                    // 64:ff9b:1::/48 for local ones).
-                    | [0x64, 0xff9b, 0, 0, 0, 0, ..]
-                    | [0x64, 0xff9b, 1, ..]
-                    // IPv4 behind a Teredo (2001::/32) or 6to4 (2002::/16)
-                    // tunnel, then link-local (fe80::/10).
-                    | [0x2001, 0, ..]
-                    | [0x2002, ..]
-                    | [0xfe80..=0xfebf, ..]
-                )
+            carried_ipv4(v6).is_some()
+                || v6.is_multicast()
+                // Link-local (fe80::/10).
+                || matches!(v6.segments(), [0xfe80..=0xfebf, ..])
         }
     };
     !refused && address.to_string() == host
+}
+
+/// The IPv4 addresses that an IPv6 address stands for, or `None` if it isn't in
+/// a range for such addresses. A translator, a tunnel or the system itself sends
+/// the connection on to them, so whoever refuses an IPv4 address must refuse the
+/// IPv6 addresses that carry it.
+///
+/// The list is empty when the range doesn't tell where the IPv4 address stands.
+/// Treat that as an address that may lead anywhere.
+pub fn carried_ipv4(address: Ipv6Addr) -> Option<Vec<Ipv4Addr>> {
+    let segments = address.segments();
+    let ipv4 = |high: u16, low: u16| Ipv4Addr::from(u32::from(high) << 16 | u32::from(low));
+    let last = ipv4(segments[6], segments[7]);
+    match segments {
+        // IPv4-compatible (::/96, with :: and ::1), IPv4-mapped (::ffff:0:0/96)
+        // and IPv4-translated (::ffff:0:0:0/96).
+        [0, 0, 0, 0, 0, 0 | 0xffff, ..] | [0, 0, 0, 0, 0xffff, 0, ..] => Some(vec![last]),
+        // IPv4 behind a NAT64 translator (64:ff9b::/96).
+        [0x64, 0xff9b, 0, 0, 0, 0, ..] => Some(vec![last]),
+        // The same for local translators (64:ff9b:1::/48). Each network chooses
+        // how long its prefix is, and the IPv4 address moves with it. Only one
+        // form is sure: with the rest of the prefix zero, the address is last.
+        [0x64, 0xff9b, 1, 0, 0, 0, ..] => Some(vec![last]),
+        [0x64, 0xff9b, 1, ..] => Some(Vec::new()),
+        // A Teredo tunnel (2001::/32): its server, and the client with every
+        // bit inverted.
+        [0x2001, 0, high, low, ..] => Some(vec![ipv4(high, low), ipv4(!segments[6], !segments[7])]),
+        // A 6to4 tunnel (2002::/16).
+        [0x2002, high, low, ..] => Some(vec![ipv4(high, low)]),
+        _ => None,
+    }
 }
 
 /// Whether every label is a decimal, octal or `0x` hexadecimal number. System
@@ -429,4 +447,36 @@ fn validate_prefix(prefix: &str) -> Result<(), ScopeRefusal> {
         return Err(LimitExceeded);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod carried_ipv4_tests {
+    use super::*;
+
+    #[test]
+    fn every_form_names_the_ipv4_address_it_leads_to() {
+        for (address, carried) in [
+            ("::127.0.0.1", Some(vec!["127.0.0.1"])),
+            ("::1", Some(vec!["0.0.0.1"])),
+            ("::ffff:10.1.2.3", Some(vec!["10.1.2.3"])),
+            ("::ffff:0:10.1.2.3", Some(vec!["10.1.2.3"])),
+            ("64:ff9b::10.1.2.3", Some(vec!["10.1.2.3"])),
+            ("64:ff9b:1::10.1.2.3", Some(vec!["10.1.2.3"])),
+            // With a /48 prefix the address stands in the middle.
+            ("64:ff9b:1:a01:2:300:808:808", Some(vec![])),
+            ("2002:a01:203::1", Some(vec!["10.1.2.3"])),
+            (
+                "2001:0:c000:20a:0:1234:f5fe:fdfc",
+                Some(vec!["192.0.2.10", "10.1.2.3"]),
+            ),
+            ("2001:db8::a01:203", None),
+            ("64:ff9b:2::a01:203", None),
+            ("fd00::a01:203", None),
+            ("fe80::a01:203", None),
+        ] {
+            let carried: Option<Vec<Ipv4Addr>> =
+                carried.map(|list| list.iter().map(|text| text.parse().unwrap()).collect());
+            assert_eq!(carried_ipv4(address.parse().unwrap()), carried, "{address}");
+        }
+    }
 }

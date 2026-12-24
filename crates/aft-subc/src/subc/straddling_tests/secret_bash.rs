@@ -201,6 +201,7 @@ async fn scope_watch_secret_proxy_arm_and_stop_notify_without_strict_execution()
                 lifetime_scope: lifetime_scope.clone(),
                 scanned_labels: vec!["test".into()],
                 consent_context: None,
+                forbidden_loopback_ports: Vec::new(),
                 test_https_port: None,
                 approval_clock: None,
                 origin: "scope-watch-unit".into(),

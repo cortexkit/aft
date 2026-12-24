@@ -626,6 +626,7 @@ impl LaunchTestExt for crate::bash_background::secrets::Launch {
 pub trait RuntimeTestExt {
     fn address(&self) -> std::net::SocketAddr;
     fn arm(&mut self, pid: u32) -> Result<(), String>;
+    fn forbidden_loopback_ports(&self) -> Vec<u16>;
 }
 
 #[cfg(unix)]
@@ -635,6 +636,9 @@ impl RuntimeTestExt for crate::bash_background::secrets::Runtime {
     }
     fn arm(&mut self, pid: u32) -> Result<(), String> {
         Self::arm(self, pid)
+    }
+    fn forbidden_loopback_ports(&self) -> Vec<u16> {
+        Self::forbidden_loopback_ports(self)
     }
 }
 

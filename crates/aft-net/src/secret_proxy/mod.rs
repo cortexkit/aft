@@ -16,8 +16,9 @@
 //! If the vault has no key for a granted label, a placeholder in a header or
 //! the request target refuses the request. One that stands only in an inspected
 //! JSON body goes out as plain text. Both are named in the command's result.
-//! Requests to other ports than 443 never pass here: tunnels are passed on
-//! unread, and plain HTTP is refused.
+//! A tunnel to another port than 443 is opened only if the vault says that a
+//! key of the command may go to that host and port (see `ports`). Every other
+//! one is passed on unread. Plain HTTP is refused on every port.
 //!
 //! # Memory boundary
 //!
@@ -55,7 +56,9 @@
 //!
 //! This is accepted: that server already holds the key, and catching these in
 //! a stream would need a holdback with no bound, since such a spelling has no
-//! length limit.
+//! length limit. The command must not get to ask for such a spelling, though:
+//! `request_headers` takes out the headers that do, and a partial response is
+//! refused once the command holds a key.
 
 mod audit;
 mod diagnostics;
@@ -64,7 +67,9 @@ mod git_request;
 mod limits;
 mod local;
 mod peer;
+mod ports;
 mod request;
+mod request_headers;
 mod response;
 pub(crate) mod unfilled;
 mod websocket;
@@ -107,6 +112,9 @@ pub struct ProxyConfig {
     pub lifetime_scope: SecretScope,
     pub scanned_labels: Vec<String>,
     pub consent_context: Option<(std::path::PathBuf, String)>,
+    /// Ports on this computer that the command's sandbox forbids. The proxy
+    /// runs outside the sandbox, so it has to refuse them itself.
+    pub forbidden_loopback_ports: Vec<u16>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_https_port: Option<u16>,
     #[cfg(any(test, feature = "test-support"))]
@@ -133,6 +141,7 @@ impl ProxyConfig {
             lifetime_scope,
             scanned_labels,
             consent_context,
+            forbidden_loopback_ports: Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
             test_https_port,
             #[cfg(any(test, feature = "test-support"))]
@@ -211,6 +220,7 @@ pub(crate) struct State {
     // echoed keys; they never authorize or supply another upstream request.
     patterns: Mutex<Vec<(String, Zeroizing<Vec<u8>>)>>,
     unfilled: Mutex<unfilled::Unfilled>,
+    ports: ports::KnownPorts,
     #[cfg(any(test, feature = "test-support"))]
     headers_sensitive: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -247,7 +257,25 @@ impl State {
         {
             return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
+        if addresses
+            .iter()
+            .any(|address| self.sandbox_forbids(*address))
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        }
         Ok(addresses)
+    }
+
+    /// Other loopback services stay open: a command's calls to its own test
+    /// server can go through the proxy too.
+    fn sandbox_forbids(&self, address: SocketAddr) -> bool {
+        // Connecting to the unspecified address reaches this computer as well.
+        let ip = address.ip().to_canonical();
+        (ip.is_loopback() || ip.is_unspecified())
+            && self
+                .config
+                .forbidden_loopback_ports
+                .contains(&address.port())
     }
 
     async fn upstream_socket(&self, authority: &ConnectAuthority) -> std::io::Result<TcpStream> {
@@ -309,6 +337,11 @@ impl State {
             MatcherSet::new(label, value)
         }
         .map_err(|_| ())
+    }
+
+    /// Whether the command has received a key, so that a server can show it one.
+    fn holds_a_key(&self) -> bool {
+        !self.patterns.lock().is_empty()
     }
 
     fn scrubber(&self) -> Result<Scrubber, ()> {
@@ -542,6 +575,7 @@ impl SecretProxy {
             requests: Arc::new(tokio::sync::Semaphore::new(limits::REQUESTS)),
             patterns: Mutex::new(Vec::new()),
             unfilled: Mutex::default(),
+            ports: ports::KnownPorts::default(),
             #[cfg(any(test, feature = "test-support"))]
             headers_sensitive: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
@@ -710,6 +744,12 @@ impl SecretProxy {
         }
         self.state.forget_keys();
         self.state.ca_key.lock().take();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn forbidden_loopback_ports(&self) -> &[u16] {
+        &self.state.config.forbidden_loopback_ports
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -894,11 +934,26 @@ async fn connect(
     }) {
         return refused(Reason::HostMismatch);
     }
-    let intercepted = state.is_https_port(authority.port);
+    let intercepted = state.opens(&authority).await;
     let git_peer: Option<GitPeer> = state.local.as_ref().and_then(|local| {
         let peer = local.git_peer(caller.as_ref()?)?;
         local.recheck(&peer).then_some(peer)
     });
+    if state
+        .local
+        .as_ref()
+        .is_some_and(|local| local.guards_other_ports)
+        && !state.is_https_port(authority.port)
+        && git_peer.is_none()
+    {
+        // The caller belongs to this command and may be a Git that AFT doesn't
+        // trust. It gets an answer, so that Git can say that the proxy refused.
+        let reason = Reason::ConnectCaller;
+        log(reason);
+        return Ok(refusal(Bytes::from(diagnostics::refusal_line(
+            reason, "", "",
+        ))));
+    }
     if state.local.is_some() {
         if !matches!(
             tokio::time::timeout(state.idle_timeout(), state.resolve_upstream(&authority)).await,
@@ -940,6 +995,8 @@ async fn connect(
             });
             let _ = tokio::io::copy_bidirectional(&mut io, &mut upstream).await;
         } else if let Some(tls) = tls {
+            // A client that speaks no TLS here ends its connection. The service
+            // hasn't been contacted yet, so none of its bytes go out.
             let Ok(tls) = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
                 .accept(io)
                 .await
@@ -1032,7 +1089,7 @@ pub(crate) fn secret_bytes(bytes: Zeroizing<Vec<u8>>) -> Bytes {
 }
 
 // Brackets belong to an HTTP authority, not an IP SAN, socket lookup or TLS name.
-pub(super) fn network_host(host: &str) -> &str {
+pub(crate) fn network_host(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host)

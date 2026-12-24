@@ -11,6 +11,10 @@ use std::sync::Arc;
 pub struct LocalDelivery {
     session: Mutex<Option<CallSession>>,
     remote_https: Option<TrustedBinary>,
+    /// Whether only the verified Git helper may open ports other than 443. The
+    /// Windows sandbox keeps commands off the local network, and this proxy runs
+    /// outside it. Git itself needs such ports for a company's own server.
+    pub(super) guards_other_ports: bool,
     refusals: Mutex<crate::local_secret::refusal::RefusalLines>,
     pub(super) sources: Option<Arc<dyn super::GitApproval>>,
     pub(super) operations: tokio::sync::Mutex<Vec<super::git::Operation>>,
@@ -57,6 +61,7 @@ impl LocalDelivery {
         Self {
             session: Mutex::new(None),
             remote_https,
+            guards_other_ports: cfg!(windows),
             refusals: Mutex::new(crate::local_secret::refusal::RefusalLines::new()),
             sources: None,
             operations: tokio::sync::Mutex::new(Vec::new()),
@@ -65,6 +70,12 @@ impl LocalDelivery {
 
     pub fn with_sources(mut self, sources: Option<Arc<dyn super::GitApproval>>) -> Self {
         self.sources = sources;
+        self
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn guard_other_ports(mut self, guard: bool) -> Self {
+        self.guards_other_ports = guard;
         self
     }
 

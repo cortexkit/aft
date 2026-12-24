@@ -24,7 +24,8 @@ pub(crate) trait ApprovalClock: Send + Sync {
 }
 }
 /// How long a wait looks for the target again before it gives up. It stays
-/// below the pause in asking after which the vault would end an open card.
+/// below the 30 seconds without an ask after which the vault has the person's
+/// answer reported to the chat, although this command still waits for it.
 const RECONNECT_LIMIT: Duration = Duration::from_secs(15);
 
 /// Which connection to the target the next ask needs.
@@ -271,6 +272,19 @@ impl RequestSecrets {
         })
         .await
         .unwrap_or(UseAnswer::Unavailable)
+    }
+
+    /// Which services on other ports the named keys may go to.
+    pub(crate) async fn port_targets(
+        &self,
+        names: &[String],
+    ) -> Result<super::PortTargets, VaultFault> {
+        let (vault, scope, names) = (self.vault.clone(), self.scope.clone(), names.to_vec());
+        let ask = tokio::task::spawn_blocking(move || vault.port_targets(&scope, &names));
+        match tokio::time::timeout(super::port_targets::TIMEOUT, ask).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => Err(VaultFault::Transport),
+        }
     }
 
     #[rustfmt::skip]
