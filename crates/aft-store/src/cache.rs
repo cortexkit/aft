@@ -35,6 +35,32 @@ pub(crate) struct BlockKey {
     pub(crate) block: u64,
 }
 
+/// One verified block. Its bytes are an allocation of their own: a full block
+/// is a size that allocators hand out exactly, while the same bytes behind an
+/// `Arc`'s two counts are just over it and take a quarter more.
+#[derive(PartialEq, Eq, Debug)]
+pub(crate) struct Block(Box<[u8]>);
+
+impl From<Vec<u8>> for Block {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes.into_boxed_slice())
+    }
+}
+
+impl std::ops::Deref for Block {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl crate::heap::HeapBytes for Block {
+    fn heap_bytes(&self, seen: &mut crate::heap::Seen) -> usize {
+        self.0.heap_bytes(seen)
+    }
+}
+
 /// Counters for the memory census and health reports.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct CacheStats {
@@ -111,7 +137,7 @@ thread_local! {
 
 #[derive(Debug)]
 struct Entry {
-    bytes: Arc<[u8]>,
+    bytes: Arc<Block>,
     /// The stamp of the entry's last use, written by hits under the read
     /// lock.
     used_at: AtomicU64,
@@ -226,8 +252,8 @@ impl BlockCache {
     pub(crate) fn get_or_load<E>(
         &self,
         key: BlockKey,
-        load: impl FnOnce() -> Result<Arc<[u8]>, E>,
-    ) -> Result<Arc<[u8]>, E> {
+        load: impl FnOnce() -> Result<Arc<Block>, E>,
+    ) -> Result<Arc<Block>, E> {
         let shard = self.shard(key);
         if let Some(bytes) = shard.read().touch(key, &shard.clock) {
             shard.hits.fetch_add(1, Ordering::Relaxed);
@@ -319,14 +345,14 @@ impl Shard {
 impl State {
     /// The cached block for `key`, stamped as used now. Needs only the read
     /// lock.
-    fn touch(&self, key: BlockKey, clock: &AtomicU64) -> Option<Arc<[u8]>> {
+    fn touch(&self, key: BlockKey, clock: &AtomicU64) -> Option<Arc<Block>> {
         let entry = self.entries.get(&key)?;
         let now = clock.fetch_add(1, Ordering::Relaxed) + 1;
         entry.used_at.fetch_max(now, Ordering::Relaxed);
         Some(Arc::clone(&entry.bytes))
     }
 
-    fn insert(&mut self, key: BlockKey, bytes: Arc<[u8]>, clock: &AtomicU64) {
+    fn insert(&mut self, key: BlockKey, bytes: Arc<Block>, clock: &AtomicU64) {
         let now = clock.fetch_add(1, Ordering::Relaxed) + 1;
         self.resident += bytes.len();
         self.by_use.insert(now, key);
@@ -409,8 +435,8 @@ mod tests {
         }
     }
 
-    fn block(fill: u8) -> Arc<[u8]> {
-        Arc::from(vec![fill; BLOCK_LEN])
+    fn block(fill: u8) -> Arc<Block> {
+        Arc::new(Block::from(vec![fill; BLOCK_LEN]))
     }
 
     #[test]
@@ -426,7 +452,7 @@ mod tests {
                 .unwrap();
         }
         let measured = cache.memory_bytes().unwrap();
-        let blocks = shards + 3 * (crate::heap::COUNTS + BLOCK_LEN);
+        let blocks = shards + 3 * (crate::heap::COUNTS + size_of::<Block>() + BLOCK_LEN);
         assert!(measured > blocks, "{measured} <= {blocks}");
         assert!(
             measured < blocks + 2048,
@@ -440,6 +466,21 @@ mod tests {
         );
     }
 
+    /// Allocators hand out 64 KiB exactly and the next size up for anything
+    /// over it, so nothing may share a full block's allocation.
+    #[test]
+    fn a_full_block_is_an_allocation_of_exactly_its_own_size() {
+        let mut bytes = Vec::with_capacity(2 * BLOCK_LEN);
+        bytes.resize(BLOCK_LEN, 1);
+        let block = Arc::new(Block::from(bytes));
+        assert_eq!(size_of_val(&*block.0), BLOCK_LEN);
+        assert!(BLOCK_LEN.is_power_of_two());
+        assert_eq!(
+            crate::heap::heap_bytes_of(&block),
+            crate::heap::COUNTS + size_of::<Block>() + BLOCK_LEN
+        );
+    }
+
     #[test]
     fn hits_skip_the_loader_and_misses_cache_the_result() {
         let cache = BlockCache::new(4 * BLOCK_LEN);
@@ -448,7 +489,7 @@ mod tests {
             .get_or_load(key(file, 0), || Ok::<_, ()>(block(7)))
             .unwrap();
         let again = cache
-            .get_or_load(key(file, 0), || -> Result<Arc<[u8]>, ()> {
+            .get_or_load(key(file, 0), || -> Result<Arc<Block>, ()> {
                 panic!("a cached block must not be loaded again")
             })
             .unwrap();
@@ -478,7 +519,7 @@ mod tests {
         }
         // Block 0 is used again, so block 1 is now the oldest.
         cache
-            .get_or_load(key(file, 0), || -> Result<Arc<[u8]>, ()> {
+            .get_or_load(key(file, 0), || -> Result<Arc<Block>, ()> {
                 panic!("block 0 is cached")
             })
             .unwrap();
@@ -584,7 +625,7 @@ mod tests {
         assert!(stats.blocks > 3 * MIN_SHARD_BLOCKS, "{stats:?}");
         // The block loaded last is still held.
         cache
-            .get_or_load(key(open, loads - 1), || -> Result<Arc<[u8]>, ()> {
+            .get_or_load(key(open, loads - 1), || -> Result<Arc<Block>, ()> {
                 panic!("the newest block is cached")
             })
             .unwrap();
@@ -725,7 +766,7 @@ mod tests {
                         for _ in 0..hits_per_thread {
                             index = (index + 2_654_435_761) % blocks;
                             let bytes = cache
-                                .get_or_load(key(file, index), || -> Result<Arc<[u8]>, ()> {
+                                .get_or_load(key(file, index), || -> Result<Arc<Block>, ()> {
                                     panic!("every block is cached")
                                 })
                                 .unwrap();
