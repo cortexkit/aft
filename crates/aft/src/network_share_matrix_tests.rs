@@ -3,15 +3,15 @@
 //! the call works afterwards.
 //!
 //! Only Windows treats a path with two leading slashes as a network share. A
-//! test switch does the same here, so `//dev/shm` stands for a share. The path runs through a symlink whose access time is old: the
+//! test switch does the same here, so `//dev/shm` stands for a share. Each call
+//! starts on a thread without an allowance, as a real call does. The path runs through a symlink whose access time is old: the
 //! kernel renews it whenever any thread follows the path, whatever call it
 //! used. Without the link, a second run checks how often the person is asked.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use aft::context::confinement::allow_network_shares;
-use aft_base::network_share::Allowance;
+use aft_base::network_share::apply_rule_on_every_system;
 use serde_json::{json, Value};
 
 use super::*;
@@ -25,6 +25,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    apply_rule_on_every_system();
     let scratch =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../../target/scratch");
     std::fs::create_dir_all(&scratch).unwrap();
@@ -60,9 +61,13 @@ struct Share {
 
 impl Share {
     fn new() -> Self {
+        Self::new_in(std::path::Path::new("/dev/shm"))
+    }
+
+    fn new_in(parent: &std::path::Path) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("aft-share-")
-            .tempdir_in("/dev/shm")
+            .tempdir_in(parent)
             .unwrap();
         let folder = dir.path().join("folder");
         std::fs::create_dir_all(folder.join("sub")).unwrap();
@@ -307,8 +312,6 @@ fn check(
     through_link: bool,
     must_succeed: bool,
 ) -> Option<String> {
-    let base = Allowance::for_test([fixture.root.clone()]);
-    let _rule = allow_network_shares(base.clone());
     let share = Share::new();
     let path = share.path(through_link);
     let arguments = arguments(&path);
@@ -316,12 +319,8 @@ fn check(
     std::fs::write(fixture.root.join("own.rs"), SOURCE).unwrap();
     let mut granted = BTreeSet::new();
     let mut response = call(fixture, name, arguments.clone(), &granted);
-    let touched = base.take_touched();
     if share.visited() {
         return Some(format!("{label}: looked at the share before the answer"));
-    }
-    if !touched.is_empty() {
-        return Some(format!("{label}: nearly looked at {touched:?}"));
     }
     if response["code"] != "permission_required" {
         return Some(format!("{label}: no question: {response}"));
@@ -373,7 +372,6 @@ fn a_file_tool_asks_for_a_network_folder_before_anything_looks_at_it() {
     }
     for (name, arguments) in WITHOUT_QUESTION {
         let fixture = fixture();
-        let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
         let share = Share::new();
         let arguments = arguments(&share.path(true));
         let response = call(&fixture, name, arguments, &BTreeSet::new());
@@ -421,8 +419,6 @@ fn check_shell(
     through_link: bool,
     line: impl Fn(&str) -> (String, Option<String>),
 ) -> Option<String> {
-    let base = Allowance::for_test([fixture.root.clone()]);
-    let _rule = allow_network_shares(base.clone());
     let share = Share::new();
     let (command, workdir) = line(&share.path(through_link));
     let extra = workdir
@@ -448,9 +444,8 @@ fn check_shell(
         data
     };
     let mut response = run(&granted);
-    let touched = base.take_touched();
-    if share.visited() || !touched.is_empty() {
-        return Some(format!("{label}: looked at the share: {touched:?}"));
+    if share.visited() {
+        return Some(format!("{label}: looked at the share"));
     }
     let asks = response["asks"].clone();
     if response["code"] != "permission_required"
@@ -509,7 +504,6 @@ fn a_saved_permission_needs_no_second_question() {
         once: Vec::new(),
         launch: None,
     }));
-    let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
     let read = |path: String| {
         call(
             &fixture,
@@ -527,10 +521,11 @@ fn a_saved_permission_needs_no_second_question() {
 /// The project's own share needs no question, and no other share is let in.
 #[test]
 fn the_share_of_the_project_needs_no_question() {
-    let share = Share::new();
+    // Another share than that of the other tests: AFT keeps using the shares of
+    // the projects it opened.
+    let share = Share::new_in(&std::env::temp_dir());
     let path = share.path(false);
     let mut fixture = fixture();
-    let _rule = allow_network_shares(Allowance::for_test([]));
     fixture.root = PathBuf::from(&path);
     let config = Config {
         project_root: Some(PathBuf::from(&path)),
@@ -562,7 +557,6 @@ fn outside_project_refuse_answers_with_the_usual_sentence() {
     fixture.ctx.update_config(|config| {
         config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
-    let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
     let share = Share::new();
     let path = share.path(true);
     let expected = |path: &str| {
@@ -609,7 +603,6 @@ fn every_kind_of_caller_decides_about_a_network_folder_by_its_name() {
     use aft::access_policy::{ask_route_guard, AccessGrant, AskRoute, GrantKind};
 
     let fixture = fixture();
-    let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
     let share = Share::new();
     let (linked, plain) = (share.path(true), share.path(false));
     let read = |path: &str| {
@@ -661,7 +654,6 @@ fn a_command_that_leaves_the_sandbox_asks_for_its_network_folder_first() {
     fixture.ctx.update_config(|config| {
         config.sandbox.profile.head = aft_base::config::SandboxMode::Credentials;
     });
-    let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
     let share = Share::new();
     let run = |path: &str, once: Vec<AccessGrant>| {
         let _route = ask_route_guard(Some(AskRoute::Consent { once, launch: None }));
@@ -707,8 +699,6 @@ fn a_powershell_command_asks_for_its_network_folder_before_anything_looks_at_it(
         config.sandbox.profile.head = aft_base::config::SandboxMode::Credentials;
     });
     let _host = aft::bash_permissions::scan::mock_windows_old_git_with_pwsh();
-    let base = Allowance::for_test([fixture.root.clone()]);
-    let _rule = allow_network_shares(base.clone());
     let share = Share::new();
     let path = share.path(true);
     let backslashes = path.replace('/', "\\");
@@ -736,7 +726,6 @@ fn a_powershell_command_asks_for_its_network_folder_before_anything_looks_at_it(
         assert_eq!(response["asks"][0]["kind"], "external_directory");
         let pattern = response["asks"][0]["patterns"][0].as_str().unwrap();
         assert!(pattern.starts_with(folder.as_str()), "{command}: {pattern}");
-        assert_eq!(base.take_touched(), Vec::<PathBuf>::new(), "{command}");
         assert!(!share.visited(), "{command}");
     }
 }
@@ -746,10 +735,9 @@ fn a_powershell_command_asks_for_its_network_folder_before_anything_looks_at_it(
 fn a_shell_scan_reports_a_network_folder_without_looking_at_it() {
     use aft::commands::shell_scan::Request;
 
+    apply_rule_on_every_system();
     let project = tempfile::tempdir().unwrap();
     let project = project.path().canonicalize().unwrap();
-    let base = Allowance::for_test([project.clone()]);
-    let _rule = allow_network_shares(base.clone());
     let share = Share::new();
     let path = share.path(true);
     let scan = |params: Value| {
@@ -781,7 +769,6 @@ fn a_shell_scan_reports_a_network_folder_without_looking_at_it() {
         );
         assert_ne!(reply["commands"], json!([]), "{command}");
         assert!(!share.visited(), "{command}");
-        assert_eq!(base.take_touched(), Vec::<PathBuf>::new(), "{command}");
     }
     let reply = scan(json!({"command": "cat a.rs", "cwd": path}));
     assert_eq!(reply["cwd"], path.as_str());
@@ -816,8 +803,6 @@ fn a_shell_scan_reports_a_network_folder_without_looking_at_it() {
 #[test]
 fn a_command_too_long_to_read_is_asked_about_before_anything_looks_at_its_folders() {
     let fixture = fixture();
-    let base = Allowance::for_test([fixture.root.clone()]);
-    let _rule = allow_network_shares(base.clone());
     let share = Share::new();
     let command = format!(
         "true{}; cat {}/a.rs",
@@ -838,5 +823,540 @@ fn a_command_too_long_to_read_is_asked_about_before_anything_looks_at_its_folder
     assert_eq!(response["code"], "permission_required", "{response}");
     assert_eq!(response["asks"][0]["patterns"], json!(["*"]));
     assert!(!share.visited());
-    assert_eq!(base.take_touched(), Vec::<PathBuf>::new());
+}
+
+/// The same folder as [`Share::path`], written so that the raw arguments hold
+/// no two separators in a row.
+fn encoded(path: &str) -> String {
+    format!("file:/%2F{}", path.trim_start_matches('/'))
+}
+
+#[test]
+fn an_encoded_network_folder_is_not_looked_at_before_the_answer() {
+    let mut problems = Vec::new();
+    let mut visited_by = |name: &str, arguments: Value| {
+        let fixture = fixture();
+        let share = Share::new();
+        let path = share.path(true);
+        let arguments = arguments
+            .to_string()
+            .replace("SHARE", &encoded(&path))
+            .replace("BARE", path.trim_start_matches('/'));
+        let arguments: Value = serde_json::from_str(&arguments).unwrap();
+        let response = call(&fixture, name, arguments.clone(), &BTreeSet::new());
+        if share.visited() {
+            problems.push(format!("{name} {arguments}: {response}"));
+        }
+    };
+    for (name, arguments) in FILE_TOOLS.iter().chain(QUESTION_ONLY) {
+        visited_by(name, arguments("SHARE"));
+    }
+    let list = r#"["\u002f\u002fBARE/gone.txt"]"#;
+    let batch = r#"[{"target":"\u002f\u002fBARE/a.rs","symbols":"alpha"}]"#;
+    for (name, arguments) in [
+        ("delete", json!({ "files": list })),
+        ("outline", json!({ "target": list })),
+        (
+            "ast_search",
+            json!({"pattern": "beta()", "lang": "rust", "paths": list}),
+        ),
+        ("inspect", json!({"scope": list, "sections": "todos"})),
+        (
+            "safety",
+            json!({"op": "checkpoint", "name": "x", "files": list}),
+        ),
+        ("zoom", json!({ "batch": batch })),
+        ("edit", json!({"patch": "[//BARE/a.rs#1A2B]\nDEL 1"})),
+        (
+            "grep",
+            json!({"pattern": "alpha", "include": "//BARE/*.rs"}),
+        ),
+        (
+            "callgraph",
+            json!({"op": "trace_to_symbol", "path": "own.rs", "symbol": "alpha",
+                "toSymbol": "beta", "toPath": "//BARE/a.rs"}),
+        ),
+    ] {
+        visited_by(name, arguments);
+    }
+    assert_none(problems);
+}
+
+#[test]
+fn a_caller_that_nobody_can_ask_is_refused_before_a_look() {
+    use aft::access_policy::{ask_route_guard, AskRoute};
+
+    let mut problems = Vec::new();
+    for spell in [str::to_owned, encoded] as [fn(&str) -> String; 2] {
+        for tool in ["read", "outline", "write"] {
+            for route in ["unavailable", "deny", "confined"] {
+                let fixture = fixture();
+                let share = Share::new();
+                let path = spell(&format!("{}/a.rs", share.path(true)));
+                let arguments = match tool {
+                    "read" => json!({ "path": path }),
+                    "outline" => json!({ "target": path }),
+                    _ => json!({"path": path, "content": "x"}),
+                };
+                let _route = match route {
+                    "unavailable" => Some(ask_route_guard(Some(AskRoute::Unavailable))),
+                    "deny" => Some(ask_route_guard(Some(AskRoute::Deny))),
+                    _ => None,
+                };
+                let id = format!("network-share-{tool}");
+                let _confined =
+                    (route == "confined").then(|| fixture.ctx.force_restrict_guard(&id));
+                let response = call(&fixture, tool, arguments, &BTreeSet::new());
+                if share.visited() || response["success"] == true {
+                    problems.push(format!("{tool} {path} on {route}: {response}"));
+                }
+            }
+        }
+    }
+    assert_none(problems);
+}
+
+/// The files of a repository that lead to the given share. A text that starts with
+/// `LINK` makes a link to the rest of the text.
+type RepositoryFiles = fn(&str) -> Vec<(&'static str, String)>;
+
+const TS: &str = "export const a = 1;\n";
+const CARGO: &str = "[package]\nname=\"x\"\nversion=\"0.1.0\"\n";
+
+const REPOSITORIES: &[(&str, RepositoryFiles)] = &[
+    ("tsconfig extends", |s| {
+        vec![
+            (
+                "tsconfig.json",
+                format!("{{\"extends\":\"{s}/base.json\"}}"),
+            ),
+            ("a.ts", TS.into()),
+        ]
+    }),
+    ("tsconfig files", |s| {
+        vec![
+            ("tsconfig.json", format!("{{\"files\":[\"{s}/a.ts\"]}}")),
+            ("a.ts", TS.into()),
+        ]
+    }),
+    ("tsconfig outDir and rootDir", |s| {
+        vec![
+            (
+                "tsconfig.json",
+                format!("{{\"compilerOptions\":{{\"outDir\":\"{s}\",\"rootDir\":\"{s}\"}}}}"),
+            ),
+            (
+                "package.json",
+                "{\"name\":\"p\",\"publishConfig\":{\"directory\":\"d\"},\"exports\":{\"./*\":\"./*\"}}".into(),
+            ),
+            ("a.ts", TS.into()),
+        ]
+    }),
+    ("tsconfig paths", |s| {
+        vec![
+            (
+                "tsconfig.json",
+                format!("{{\"compilerOptions\":{{\"baseUrl\":\".\",\"paths\":{{\"@x/*\":[\"{s}/*\"]}}}}}}"),
+            ),
+            (
+                "a.ts",
+                "import {x} from \"@x/a\";\nexport function a() { return x(); }\n".into(),
+            ),
+        ]
+    }),
+    ("tsconfig baseUrl", |s| {
+        vec![
+            (
+                "tsconfig.json",
+                format!("{{\"compilerOptions\":{{\"baseUrl\":\"{s}\",\"paths\":{{\"@x/*\":[\"./*\"]}}}}}}"),
+            ),
+            (
+                "a.ts",
+                "import {x} from \"@x/a\";\nexport function a() { return x(); }\n".into(),
+            ),
+        ]
+    }),
+    ("import", |s| {
+        vec![(
+            "a.ts",
+            format!("import {{x}} from \"{s}/a\";\nexport function a() {{ return x(); }}\n"),
+        )]
+    }),
+    ("package fields and scripts", |s| {
+        vec![
+            (
+                "package.json",
+                format!("{{\"name\":\"p\",\"main\":\"{s}/a.js\",\"exports\":\"{s}/a.js\",\"workspaces\":[\"{s}\"],\"scripts\":{{\"x\":\"node {s}/a.js\"}}}}"),
+            ),
+            (
+                "a.ts",
+                "import {x} from \"p\";\nexport function a() { return x(); }\n".into(),
+            ),
+        ]
+    }),
+    ("cargo lib path", |s| {
+        vec![
+            ("Cargo.toml", format!("{CARGO}[lib]\npath=\"{s}/a.rs\"\n")),
+            (
+                "src/m.rs",
+                "use crate::q::z; pub fn alpha() { z(); }\n".into(),
+            ),
+        ]
+    }),
+    ("cargo members behind a link", |s| {
+        vec![
+            ("Cargo.toml", "[workspace]\nmembers=[\"*\"]\n".into()),
+            ("link", format!("LINK{s}")),
+            ("m.rs", "pub fn alpha() {}\n".into()),
+        ]
+    }),
+    ("cargo bin, test and dependency paths", |s| {
+        vec![
+            (
+                "Cargo.toml",
+                format!("{CARGO}build=\"{s}/a.rs\"\n[[bin]]\nname=\"b\"\npath=\"{s}/a.rs\"\n[[test]]\nname=\"t\"\npath=\"{s}/a.rs\"\n[dependencies]\nd={{path=\"{s}\"}}\n"),
+            ),
+            ("src/m.rs", "pub fn alpha() {}\n".into()),
+        ]
+    }),
+    ("cargo members", |s| {
+        vec![
+            ("Cargo.toml", format!("[workspace]\nmembers=[\"{s}\"]\n")),
+            ("m.rs", "pub fn alpha() {}\n".into()),
+        ]
+    }),
+    ("rust path attribute", |s| {
+        vec![
+            ("Cargo.toml", CARGO.into()),
+            (
+                "src/lib.rs",
+                format!("#[path = \"{s}/a.rs\"]\nmod m;\npub fn alpha() {{ m::beta(); }}\n"),
+            ),
+        ]
+    }),
+    ("c include", |s| {
+        vec![(
+            "a.c",
+            format!("#include \"{s}/a.h\"\nint alpha(void) {{ return beta(); }}\n"),
+        )]
+    }),
+    ("go replace", |s| {
+        vec![
+            ("go.mod", format!("module x\nreplace y => {s}\n")),
+            (
+                "a.go",
+                "package x\nimport \"y\"\nfunc Alpha() { y.B() }\n".into(),
+            ),
+        ]
+    }),
+    ("pyright extends", |s| {
+        vec![
+            (
+                "pyrightconfig.json",
+                format!("{{\"extends\":\"{s}/p.json\",\"include\":[\"{s}\"]}}"),
+            ),
+            ("a.py", "import q\ndef alpha():\n    q.b()\n".into()),
+        ]
+    }),
+    ("linked folder and file", |s| {
+        vec![
+            ("link", format!("LINK{s}")),
+            ("one.ts", format!("LINK{s}/a.rs")),
+            (
+                "a.ts",
+                "import {x} from \"./link/a\";\nimport {y} from \"./one\";\nexport const a = x + y;\n".into(),
+            ),
+        ]
+    }),
+    ("linked manifests", |s| {
+        let link = |name| (name, format!("LINK{s}/a.rs"));
+        vec![
+            ("node_modules", format!("LINK{s}")),
+            link("tsconfig.json"),
+            link("package.json"),
+            link("Cargo.toml"),
+            link("go.mod"),
+            link("pyproject.toml"),
+            link("biome.json"),
+            link(".prettierrc"),
+            link(".editorconfig"),
+            link("rustfmt.toml"),
+            ("a.ts", "import q from 'q';\nexport const a = q;\n".into()),
+        ]
+    }),
+    ("linked ignore files", |s| {
+        vec![
+            (".gitignore", format!("LINK{s}/a.rs")),
+            (".aftignore", format!("LINK{s}/a.rs")),
+            ("a.ts", TS.into()),
+        ]
+    }),
+    ("linked ignore file below", |s| {
+        vec![
+            ("sub/.gitignore", format!("LINK{s}/a.rs")),
+            ("sub/b.ts", TS.into()),
+            ("a.ts", TS.into()),
+        ]
+    }),
+    ("linked manifests, rust", |s| {
+        vec![
+            ("Cargo.toml", CARGO.into()),
+            ("rustfmt.toml", format!("LINK{s}/a.rs")),
+            (".rustfmt.toml", format!("LINK{s}/a.rs")),
+            ("src/lib.rs", "mod gone;\npub fn alpha() {}\n".into()),
+            ("src/gone.rs", format!("LINK{s}/a.rs")),
+        ]
+    }),
+];
+
+/// `SRC` is the source file of the repository.
+const REPOSITORY_CALLS: &[(&str, &str)] = &[
+    ("read", r#"{"path":"."}"#),
+    ("read", r#"{"path":"SRC"}"#),
+    ("outline", r#"{"target":"."}"#),
+    ("outline", r#"{"target":".","files":true}"#),
+    ("outline", r#"{"target":"SRC"}"#),
+    ("glob", r#"{"pattern":"**/*"}"#),
+    ("grep", r#"{"pattern":"alpha"}"#),
+    ("search", r#"{"query":"alpha"}"#),
+    (
+        "zoom",
+        r#"{"batch":[{"target":"SRC","symbols":"alpha"}],"callgraph":true}"#,
+    ),
+    (
+        "callgraph",
+        r#"{"op":"call_tree","path":"SRC","symbol":"alpha"}"#,
+    ),
+    (
+        "callgraph",
+        r#"{"op":"callers","path":"SRC","symbol":"alpha"}"#,
+    ),
+    ("ast_search", r#"{"pattern":"beta()","lang":"typescript"}"#),
+    ("inspect", r#"{"sections":"all"}"#),
+    (
+        "inspect",
+        r#"{"sections":["dead_code","unused_exports","cycles"]}"#,
+    ),
+    ("inspect", r#"{"scope":"SRC","sections":"diagnostics"}"#),
+    ("edit", r#"{"path":"SRC","appendContent":"\n"}"#),
+    ("conflicts", "{}"),
+    ("safety", r#"{"op":"checkpoint","name":"one"}"#),
+];
+
+/// A person clones a repository, and no call names a share. Whoever wrote the
+/// repository must not make AFT sign in at a server of their choice.
+///
+/// This holds for what AFT looks up itself. The programs it starts for a
+/// project, cargo and the language servers, open what the project's files tell
+/// them to; they run code of the project anyway. So cargo is replaced here.
+#[test]
+fn the_content_of_a_repository_never_leads_to_a_network_folder() {
+    let mut problems = Vec::new();
+    for (label, files) in REPOSITORIES {
+        for (name, arguments) in REPOSITORY_CALLS {
+            let fixture = fixture();
+            fixture.ctx.update_config(|config| {
+                config.lsp_servers = vec![aft_base::config::UserServerDef {
+                    id: "rust".into(),
+                    extensions: Vec::new(),
+                    binary: String::new(),
+                    args: Vec::new(),
+                    root_markers: Vec::new(),
+                    env: [("CARGO".to_owned(), "/bin/false".to_owned())].into(),
+                    initialization_options: None,
+                    disabled: false,
+                }];
+            });
+            let share = Share::new();
+            let mut source = "own.rs";
+            for (file, text) in files(&share.path(true)) {
+                let path = fixture.root.join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if let Some(target) = text.strip_prefix("LINK") {
+                    std::os::unix::fs::symlink(target, &path).unwrap();
+                } else {
+                    std::fs::write(&path, text).unwrap();
+                    if [".ts", ".rs", ".c", ".go", ".py"]
+                        .iter()
+                        .any(|extension| file.ends_with(extension))
+                    {
+                        source = file;
+                    }
+                }
+            }
+            assert!(!share.visited());
+            let label = format!("[{label}] {name} {arguments}");
+            let arguments = serde_json::from_str(&arguments.replace("SRC", source)).unwrap();
+            let response = call(&fixture, name, arguments, &BTreeSet::new());
+            // An inspection can go on behind its reply.
+            for _ in 0..if *name == "inspect" { 10 } else { 0 } {
+                if share.visited() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if share.visited() {
+                problems.push(format!("{label} visited"));
+            }
+            let answers = matches!(*name, "read" | "outline" | "glob" | "grep" | "edit");
+            if answers && response["success"] != true {
+                problems.push(format!("{label} failed: {response}"));
+            }
+        }
+    }
+    assert_none(problems);
+}
+
+/// The scan that fills the shared index walks a repository without any call.
+/// The walker opens the ignore files of each folder it finds, so a linked one
+/// must keep it out.
+#[test]
+fn the_scan_for_the_index_leaves_linked_ignore_files_alone() {
+    struct Names(std::sync::Mutex<BTreeSet<String>>);
+    impl aft_store::scan::ContentSink for Names {
+        fn read(
+            &self,
+            path: &[u8],
+            _: aft_store::ids::ContentKey,
+            _: aft_store::scan::ContentKind,
+            _: &[u8],
+        ) {
+            let name = String::from_utf8_lossy(path).into_owned();
+            self.0.lock().unwrap().insert(name);
+        }
+    }
+
+    for (linked, found) in [
+        // Without ignore rules at the root, everything is read.
+        (".gitignore", vec!["a/b/deep.rs", "a/near.rs", "own.rs"]),
+        ("a/.aftignore", vec!["a/b/deep.rs", "a/near.rs", "own.rs"]),
+        // Deeper down, the folder around the linked file is left out.
+        ("a/b/.ignore", vec!["own.rs"]),
+    ] {
+        let fixture = fixture();
+        let share = Share::new();
+        std::fs::create_dir_all(fixture.root.join("a/b")).unwrap();
+        std::fs::write(fixture.root.join("a/near.rs"), SOURCE).unwrap();
+        std::fs::write(fixture.root.join("a/b/deep.rs"), SOURCE).unwrap();
+        let target = format!("{}/a.rs", share.path(true));
+        std::os::unix::fs::symlink(target, fixture.root.join(linked)).unwrap();
+        let names = Names(std::sync::Mutex::default());
+        let policy = aft::data_layer::content::scan_policy();
+        aft_store::scan::scan(&fixture.root, &policy, None, &names).unwrap();
+        assert!(!share.visited(), "{linked}");
+        let names = names.0.into_inner().unwrap();
+        assert!(names.iter().eq(&found), "{linked}: {names:?}");
+    }
+}
+
+/// A call that names a link goes on like one that names the linked folder.
+#[test]
+fn a_link_in_the_project_asks_for_the_share_it_leads_to() {
+    let fixture = fixture();
+    let share = Share::new();
+    let plain = share.path(false);
+    std::os::unix::fs::symlink(share.path(true), fixture.root.join("linked")).unwrap();
+    std::os::unix::fs::symlink(&plain, fixture.root.join("docs")).unwrap();
+    for (name, arguments) in [
+        ("read", json!({"path": "linked/a.rs"})),
+        ("outline", json!({"target": "linked"})),
+        ("grep", json!({"pattern": "alpha", "path": "linked"})),
+        (
+            "edit",
+            json!({"path": "linked/a.rs", "appendContent": "\n"}),
+        ),
+        ("delete", json!({"files": ["linked/a.rs"]})),
+    ] {
+        let response = call(&fixture, name, arguments, &BTreeSet::new());
+        assert_eq!(
+            response["code"], "permission_required",
+            "{name}: {response}"
+        );
+        let asked = response["asks"].to_string();
+        assert!(asked.contains(&share.path(true)), "{name}: {asked}");
+        assert!(!share.visited(), "{name}");
+    }
+    let mut granted = BTreeSet::new();
+    let mut response = json!({});
+    for _ in 0..4 {
+        response = call(&fixture, "read", json!({"path": "docs/a.rs"}), &granted);
+        if response["success"] == true {
+            break;
+        }
+        approve(&response, &mut granted);
+    }
+    assert_eq!(response["success"], true, "{response}");
+}
+
+/// The plugin names the files that its own read rules refused. An agent can
+/// write the same field, and then nothing may come of it.
+#[test]
+fn only_the_plugin_can_leave_files_out_of_a_reply() {
+    use aft::access_policy::{ask_route_guard, AskRoute};
+
+    let outline = |fixture: &Fixture, excluded: String| {
+        call(
+            fixture,
+            "outline",
+            json!({"target": ".", "_exclude_read_paths": [excluded]}),
+            &BTreeSet::new(),
+        )
+    };
+    let plugin = fixture();
+    let share = Share::new();
+    let connection = std::sync::Arc::new(());
+    let _plugin = ask_route_guard(Some(AskRoute::Plugin {
+        scope: aft::access_policy::plugin::Scope::new(&connection, "network-share"),
+        once: Vec::new(),
+    }));
+    outline(&plugin, format!("{}/a.rs", share.path(true)));
+    assert!(!share.visited());
+    let own = plugin.root.join("own.rs").display().to_string();
+    assert!(!outline(&plugin, own).to_string().contains("alpha"));
+
+    let agent = fixture();
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    for excluded in [
+        format!("{}/a.rs", share.path(true)),
+        agent.root.join("own.rs").display().to_string(),
+    ] {
+        let response = outline(&agent, excluded);
+        assert!(response.to_string().contains("alpha"), "{response}");
+        assert!(!share.visited());
+    }
+}
+
+/// Commands whose question must name the server, not only the command.
+#[test]
+fn a_shell_command_that_names_a_server_in_another_way_asks_for_it() {
+    for command in [
+        "git ls-remote file://server/share/r",
+        "git clone file://server/share/r x",
+        "curl file:////server/share/a",
+        r"ls '\\server'",
+        r"net view '\\server'",
+        r"cmd //c 'dir \\server'",
+        "cat '//wsl$/x/../../server/share/a'",
+    ] {
+        let fixture = fixture();
+        let response = dispatch(
+            RawRequest {
+                id: "network-share-named".into(),
+                command: "bash".into(),
+                params: shell_arguments(command, &json!({})),
+                session_id: Some("network-share".into()),
+                lsp_hints: None,
+            },
+            &fixture.ctx,
+        )
+        .data;
+        let ask = &response["asks"][0];
+        assert_eq!(ask["kind"], "external_directory", "{command}: {response}");
+        let pattern = ask["patterns"][0].as_str().unwrap_or_default();
+        let pattern = pattern.replace('\\', "/");
+        assert!(pattern.starts_with("//server"), "{command}: {pattern}");
+    }
 }
