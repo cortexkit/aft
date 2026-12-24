@@ -1395,7 +1395,7 @@ fn edit_tool_batches_and_line_ranges_on_existing_bracketed_path() {
 #[test]
 fn edit_tool_asks_for_a_bracketed_path_outside_the_project() {
     let project = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let outside = tempfile::tempdir_in(crate::helpers::cargo_manifest_dir()).unwrap();
     let route = outside.path().join("app/[id]");
     fs::create_dir_all(&route).unwrap();
     let page = route.join("page.tsx");
@@ -1478,7 +1478,7 @@ fn edit_tool_gives_the_refusal_for_a_denied_bracketed_path() {
         ("read_deny", "denied_floor"),
     ] {
         let project = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let outside = tempfile::tempdir_in(crate::helpers::cargo_manifest_dir()).unwrap();
         let original = "const first = 1;\nconst second = 2;\n";
         let pages = ["plain", "[id]"].map(|name| {
             let route = outside.path().join(name);
