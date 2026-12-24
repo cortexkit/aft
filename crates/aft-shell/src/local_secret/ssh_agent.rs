@@ -216,7 +216,7 @@ impl Agent {
                     match state.bind(host_key, session, signature, forwarding, trusted) {
                         Err(BindError::Host) => {
                             self.backend.refused(Refusal::SshHostUnknown {
-                                host: &login.target.host,
+                                host: Some(&login.target.host),
                             });
                             return Ok(());
                         }
@@ -292,6 +292,10 @@ impl Agent {
         }
         caller.recheck(&self.policy.session, Program::Ssh)?;
         let (argv, cwd) = process_arguments(caller.identity().pid).ok_or_else(unverified)?;
+        #[cfg(unix)]
+        if let Some(starter) = &self.policy.starter {
+            starter.reached_agent(caller.identity(), &argv);
+        }
         caller.recheck(&self.policy.session, Program::Ssh)?;
         caller.verify_image(ssh, Program::Ssh)?;
         let mut environment = self.policy.environment.clone();
@@ -304,8 +308,15 @@ impl Agent {
         tokio::task::spawn_blocking(move || versions.check(identity, version))
             .await
             .map_err(|_| unverified())??;
+        #[cfg(unix)]
+        let configured = match &self.policy.starter {
+            Some(starter) => starter.with_key_files(argv.clone()),
+            None => argv.clone(),
+        };
+        #[cfg(windows)]
+        let configured = argv.clone();
         let configuration = std::iter::once("-G".to_owned())
-            .chain(argv.iter().skip(1).cloned())
+            .chain(configured.into_iter().skip(1))
             .collect::<Vec<_>>();
         let output = self.probe(ssh, &configuration, &cwd, &environment, false)?;
         let output = tokio::task::spawn_blocking(output)

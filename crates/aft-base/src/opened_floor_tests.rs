@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 
 /// A protected folder holding one secret, registered as a protected tree, and
 /// a separate project folder. Each test uses its own folders, so the
@@ -122,7 +124,7 @@ fn a_walk_cut_short_refuses_an_old_alias_to_a_missed_protected_file() {
         data_roots: BTreeSet::new(),
     };
     // The budget admits the root but not the protected file inside it.
-    let incomplete = unix::Index::build(&roots, 1, Duration::from_secs(5));
+    let incomplete = unix::Index::build(&roots, 1, Duration::from_secs(5), &AtomicBool::new(false));
     assert_eq!(incomplete.summary(), (false, 1));
     assert_eq!(incomplete.verdict(identity), Some(None));
 }
@@ -142,7 +144,12 @@ fn a_complete_walk_records_protected_files_whatever_link_count_they_report() {
         trees: [f.protected.clone()].into(),
         data_roots: BTreeSet::new(),
     };
-    let index = unix::Index::build(&roots, 1_000, std::time::Duration::from_secs(5));
+    let index = unix::Index::build(
+        &roots,
+        1_000,
+        std::time::Duration::from_secs(5),
+        &AtomicBool::new(false),
+    );
     assert!(index.summary().0, "the walk must be complete");
     assert_eq!(
         index.verdict((metadata.dev(), metadata.ino())),
@@ -177,7 +184,12 @@ fn cortexkit_data_roots_cover_closed_folders_and_credential_names_only() {
         trees: BTreeSet::new(),
         data_roots: [root.clone()].into(),
     };
-    let index = unix::Index::build(&roots, 1_000, std::time::Duration::from_secs(5));
+    let index = unix::Index::build(
+        &roots,
+        1_000,
+        std::time::Duration::from_secs(5),
+        &AtomicBool::new(false),
+    );
     assert!(index.summary().0);
     for (name, protected) in files {
         use std::os::unix::fs::MetadataExt;

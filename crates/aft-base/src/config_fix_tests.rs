@@ -1668,6 +1668,19 @@ fn doctor_fix_moves_idle_checkout_hours_and_deletes_removed_data_layer_keys() {
 }
 
 #[test]
+fn only_doctor_fix_deletes_the_ignored_card_check() {
+    for tier in [FixTier::User, FixTier::Project] {
+        let text = r#"{"approvals":{"card_check":"tap_and_check"},"memory":"lean","harnesses":{"pi":{"approvals":{"card_check":"tap"},"memory":"lean"}}}"#;
+        let migration = migrate_config_text(text, tier).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&migration.text).unwrap(),
+            serde_json::json!({"memory":"lean","harnesses":{"pi":{"memory":"lean"}}})
+        );
+        assert!(!migrate_user_config_text(text).unwrap().changed);
+    }
+}
+
+#[test]
 fn doctor_fix_deletes_callgraph_chunk_size_from_base_and_harnesses() {
     for tier in [FixTier::User, FixTier::Project] {
         let migration = migrate_config_text(r#"{"callgraph_chunk_size":100,"harnesses":{"pi":{"callgraph_chunk_size":1,"memory":"lean"}}}"#, tier).unwrap();

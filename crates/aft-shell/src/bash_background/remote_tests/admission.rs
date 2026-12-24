@@ -228,12 +228,12 @@ async fn runon_queue_wait_has_a_floor_and_a_cap_independent_of_runtime() {
         (None, None, 1800, 14_400),
         (Some(Platform::Linux), None, 1800, 14_400),
         (Some(Platform::Macos), None, 1800, 14_400),
-        (Some(Platform::Macos), Some(30_001), 31, 3_600),
+        (Some(Platform::Macos), Some(30_001), 31, 14_400),
         (Some(Platform::Windows), None, 1800, 14_400),
-        (Some(Platform::Windows), Some(30_001), 31, 3_600),
-        (None, Some(30_001), 31, 3_600),
-        (None, Some(3_600_001), 3601, 3_601),
-        (None, Some(4_000_001), 4001, 4001),
+        (Some(Platform::Windows), Some(30_001), 31, 14_400),
+        (None, Some(30_001), 31, 14_400),
+        (None, Some(14_400_001), 14401, 14_401),
+        (None, Some(4_000_001), 4001, 14_400),
         (None, Some(21_600_001), 21601, 21_600),
     ] {
         let script = if platform == Some(Platform::Windows) {

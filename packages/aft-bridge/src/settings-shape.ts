@@ -8,21 +8,8 @@ export const USER_ONLY_CONFIG_REASON =
 const TOP_LEVEL_ONLY_CONFIG_REASON =
   "This setting must be at the top level of the user settings file.";
 
+/** Values of `approvals.card_check` that a file may still have. AFT ignores the setting. */
 export const CARD_CHECK_VALUES = ["tap", "tap_and_check"] as const;
-export type CardCheck = (typeof CARD_CHECK_VALUES)[number];
-export const DEFAULT_CARD_CHECK: CardCheck = "tap";
-
-export function resolveCardCheck(approvals?: { card_check?: CardCheck }): CardCheck {
-  return approvals?.card_check ?? DEFAULT_CARD_CHECK;
-}
-
-export function cardCheckDropReason(
-  approvals: { card_check?: CardCheck } | undefined,
-  tier: "project" | "user_harness",
-): string | undefined {
-  if (approvals?.card_check === undefined) return undefined;
-  return tier === "user_harness" ? TOP_LEVEL_ONLY_CONFIG_REASON : USER_ONLY_CONFIG_REASON;
-}
 
 export const SANDBOX_ESCAPE_VALUES = ["allow", "ask"] as const;
 export type SandboxEscape = (typeof SANDBOX_ESCAPE_VALUES)[number];

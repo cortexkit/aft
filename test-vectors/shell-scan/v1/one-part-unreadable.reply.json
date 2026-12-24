@@ -1,0 +1,35 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "X=\"$1\" ls",
+        "argv": [
+          "ls"
+        ]
+      },
+      {
+        "text": "git push origin main",
+        "argv": [
+          "git",
+          "push",
+          "origin",
+          "main"
+        ]
+      }
+    ],
+    "outside": [],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "X=\"$1\" ls"
+      }
+    ]
+  }
+}

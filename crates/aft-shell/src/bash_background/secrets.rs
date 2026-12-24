@@ -95,6 +95,7 @@ pub fn local_call_scope(
 pub(crate) fn prepare_local(
     plan: &mut SpawnPlan,
     task: &super::persistence::ResolvedTask,
+    command: &str,
     env: &HashMap<String, String>,
     workdir: &Path,
 ) -> Result<Option<SharedRuntime>, String> {
@@ -198,7 +199,7 @@ pub(crate) fn prepare_local(
     plan.enable_local_secret_proxy(runtime.lock().unwrap().proxy.address().port(), &bundle)
         .map_err(|_| PROXY_UNAVAILABLE.to_owned())?;
     runtime.lock().unwrap().ssh = Some(
-        ssh::Runtime::prepare(plan, &call, env, workdir, &task.paths)
+        ssh::Runtime::prepare(plan, &call, command, env, workdir, &task.paths)
             .map_err(|_| PROXY_UNAVAILABLE.to_owned())?,
     );
     #[cfg(unix)]
@@ -972,7 +973,7 @@ mod local_launch_tests {
         let mut plan = SpawnPlan::Unsandboxed;
         let before = format!("{plan:?}");
         let env = HashMap::from([("SSH_AUTH_SOCK".into(), "user-socket".into())]);
-        assert!(prepare_local(&mut plan, &task, &env, root.path())
+        assert!(prepare_local(&mut plan, &task, "", &env, root.path())
             .unwrap()
             .is_none());
         assert_eq!(format!("{plan:?}"), before);
@@ -1203,7 +1204,7 @@ mod local_launch_tests {
                 SpawnPlan::Unsandboxed
             };
             let mut plan = policy.with_prepared_task(prepared);
-            let runtime = prepare_local(&mut plan, &task, &HashMap::new(), &root)
+            let runtime = prepare_local(&mut plan, &task, "", &HashMap::new(), &root)
                 .unwrap()
                 .unwrap();
             let runtime = runtime.lock().unwrap();

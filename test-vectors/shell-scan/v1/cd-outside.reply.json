@@ -9,10 +9,17 @@
     "readable": true,
     "commands": [
       {
-        "text": "cd /home/ada/archive"
+        "text": "cd /home/ada/archive",
+        "argv": [
+          "cd",
+          "/home/ada/archive"
+        ]
       },
       {
-        "text": "ls"
+        "text": "ls",
+        "argv": [
+          "ls"
+        ]
       }
     ],
     "outside": [

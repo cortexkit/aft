@@ -105,7 +105,9 @@ pub fn outcome_for(label: &str, resolution: &UseAnswer) -> LabelOutcome {
             request_id: request.request_id.clone(),
             statement_b64url: request.statement_b64url.clone(),
         },
-        UseAnswer::Unavailable => refuse(
+        // Only the repeated request can end a wait for a card the vault filed,
+        // so an answer that still says so releases nothing here.
+        UseAnswer::Unavailable | UseAnswer::Failed(_) | UseAnswer::CardFiled(_) => refuse(
             SECRETS_UNAVAILABLE,
             label,
             "no vault is connected in this build",

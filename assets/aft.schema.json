@@ -544,8 +544,8 @@
             "tap",
             "tap_and_check"
           ],
-          "default": "tap",
-          "title": "Verify it's you for approvals"
+          "title": "Verify it's you for approvals",
+          "default": "tap"
         }
       },
       "additionalProperties": false,

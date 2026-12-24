@@ -171,6 +171,17 @@ impl Project {
     }
 }
 
+/// Moves or deletes a project's folder. Windows refuses that while a Git
+/// process that is still running, or a virus scanner, has a file in it open, so
+/// it's tried again until they are done.
+fn once_released(change: impl Fn() -> std::io::Result<()>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = change() {
+        assert!(cfg!(windows) && Instant::now() < deadline, "{error}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Drains the watcher as the daemon's maintenance does.
 struct Drain {
     stop: Arc<AtomicBool>,
@@ -368,18 +379,9 @@ fn a_bind_during_a_git_retry_is_answered_from_the_last_bind() {
                         "another repository",
                     ],
                 );
-                // Windows refuses the move while a Git process of the retry, or a
-                // virus scanner, has a file in the folder open.
-                let deadline = Instant::now() + Duration::from_secs(30);
-                let move_folder = |from: &Path, to: &Path| {
-                    while let Err(error) = fs::rename(from, to) {
-                        assert!(cfg!(windows) && Instant::now() < deadline, "{error}");
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                };
                 let git_folder = project.root.join(".git");
-                move_folder(&git_folder, &project.root.join("old-git"));
-                move_folder(&other.root.join(".git"), &git_folder);
+                once_released(|| fs::rename(&git_folder, project.root.join("old-git")));
+                once_released(|| fs::rename(other.root.join(".git"), &git_folder));
                 project.configure("third");
             }
 
@@ -402,6 +404,26 @@ fn a_bind_during_a_git_retry_is_answered_from_the_last_bind() {
             assert!(ctx.data_checkout().is_some());
         });
     }
+}
+
+/// A person can put another repository in place, or delete the project, while
+/// AFT has it bound and watches it. Windows refuses to rename a folder while a
+/// folder below it is open, so the watch must not hold one.
+#[test]
+fn the_folders_of_a_watched_project_can_be_moved_and_deleted() {
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let project = Project::watched();
+    let git_folder = project.root.join(".git");
+    let old = project.root.join("old-git");
+    once_released(|| fs::rename(&git_folder, &old));
+    once_released(|| fs::rename(&old, &git_folder));
+    once_released(|| fs::remove_dir_all(&git_folder));
+    assert!(!git_folder.exists());
+
+    let moved = project.root.with_file_name("moved");
+    once_released(|| fs::rename(&project.root, &moved));
+    once_released(|| fs::remove_dir_all(&moved));
+    assert!(!moved.exists());
 }
 
 /// A folder of repositories stays one when the disk is too slow to show a

@@ -9,7 +9,11 @@
     "readable": true,
     "commands": [
       {
-        "text": "cat private/token.txt"
+        "text": "cat private/token.txt",
+        "argv": [
+          "cat",
+          "private/token.txt"
+        ]
       }
     ],
     "outside": [],

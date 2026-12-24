@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    aliases, cmdlets,
+    aliases, argv, cmdlets,
     heads::{self, Head},
     native, paths, scan_with_effects, Command, Opaque,
 };
@@ -38,7 +38,10 @@ pub(in crate::bash_permissions) fn permission_asks(
             return vec![parse_failed_ask(true)];
         }
     };
-    scan_report::commands(scan.commands.iter().map(|command| &*command.resource));
+    scan_report::commands(scan.commands.iter().map(|command| scan_report::Command {
+        text: command.resource.clone(),
+        argv: argv::of(command),
+    }));
     if escape_arguments::active() {
         super::escape_arguments::collect(&scan, cwd, Some(project_root), legacy);
     }

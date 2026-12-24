@@ -340,7 +340,6 @@ fn answered_card_of_a_lost_call(
         arguments,
         &permission,
         None,
-        CardCheck::Tap,
         false,
         Some((&*f.ctx, false)),
     )

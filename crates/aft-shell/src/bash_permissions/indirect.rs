@@ -83,6 +83,9 @@ impl CodeFile {
 
 pub(super) struct Script {
     pub code: String,
+    /// Whether `code` is words of the launcher's own line, written out again.
+    /// The shell that runs the launcher has run their substitutions before.
+    pub argv: bool,
     pub same_directory: bool,
     pub remote: bool,
     pub input_tail: bool,
@@ -198,6 +201,7 @@ impl Delegation {
         if !code.trim_matches([' ', '\t', '\n']).is_empty() {
             self.scripts.push(Script {
                 code,
+                argv: false,
                 same_directory,
                 remote: false,
                 input_tail,
@@ -256,6 +260,7 @@ impl Delegation {
                 .join(" ");
             self.scripts.push(Script {
                 code,
+                argv: true,
                 same_directory,
                 remote: false,
                 input_tail: args.last().is_some_and(|word| word.input_placeholder),

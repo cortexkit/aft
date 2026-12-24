@@ -1189,7 +1189,6 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     live!("sandbox.close_cortexkit_data", sandbox.close_cortexkit_data);
     live!("sandbox.escape", sandbox.escape);
     live!("sandbox.worker_escape_route", sandbox.worker_escape_route);
-    live!("approvals.card_check", approvals.card_check);
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
     live!("bash.rewrite", experimental_bash_rewrite);
@@ -1324,7 +1323,6 @@ fn classification_is_exhaustive(config: &Config) {
         bash,
         shell,
         sandbox,
-        approvals,
         semantic,
         search: _,
         inspect,
@@ -1394,7 +1392,6 @@ fn classification_is_exhaustive(config: &Config) {
         escape: _,
         worker_escape_route: _,
     } = sandbox;
-    let crate::config::ApprovalsConfig { card_check: _ } = approvals;
     let crate::config::SemanticBackendConfig {
         backend: _,
         model: _,

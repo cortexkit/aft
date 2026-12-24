@@ -1,0 +1,6 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "sudo env a=1 nice -n 5 rm -r /home/ada/archive"
+  }
+}

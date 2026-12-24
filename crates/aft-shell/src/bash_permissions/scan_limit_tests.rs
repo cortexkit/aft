@@ -109,9 +109,16 @@ fn a_text_of_ordinary_length_never_meets_the_clock() {
         ("", "cp a@ b@\n"),
         ("", "cat > a@ <<'E'\n$(rm x) | y\nE\n"),
     ];
+    // Unoptimised scans of the full length take five minutes on the hosted Macs
+    // and Windows computers. What the scan reads doesn't depend on the system.
+    let length = if cfg!(target_os = "linux") {
+        7_000
+    } else {
+        1_500
+    };
     // An odd text asks because of what it says, not because of the clock.
     for (start, piece) in ordinary.iter().chain(&ODD[2..5]) {
-        let line = repeated(start, piece, 7_000);
+        let line = repeated(start, piece, length);
         let answer = || {
             let (asks, report) = scan::capture_escape_argument_report(|| asks(&line, folder));
             let written = scan::written_path_targets(&line, Some(folder));

@@ -5,9 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  cardCheckDropReason,
   DATA_LAYER_KEYS_REFUSED_FROM,
   DATA_LAYER_RETIRED_PATHS,
+  dropIgnoredCardCheck,
   dropProjectFiltersOverride,
   dropRemovedDataLayerKeys,
   dropSandboxEscapeOverride,
@@ -22,7 +22,6 @@ import {
   RETIRED_ENABLED_FALSE_INDEXES_NOTE,
   RETIRED_HANG_THRESHOLD_NOTE,
   removedConfigKeyErrors,
-  resolveCardCheck,
   resolveSandboxEscape,
   retiredIdleCheckoutHours,
   retiredIdleCheckoutHoursNote,
@@ -47,19 +46,14 @@ test("retired sandbox values get a notice identity distinct from current values"
   );
 });
 
-test("approvals.card_check reports why each override is ignored", () => {
-  for (const [tier, reason] of [
-    ["user_harness", "This setting must be at the top level of the user settings file."],
-    [
-      "project",
-      "security: this setting only honors user-level config and project values are ignored",
-    ],
-  ] as const) {
-    expect(cardCheckDropReason({ card_check: "tap_and_check" }, tier)).toBe(reason);
-    expect(cardCheckDropReason({}, tier)).toBeUndefined();
-  }
-  expect(resolveCardCheck({ card_check: "tap_and_check" })).toBe("tap_and_check");
-  expect(resolveCardCheck()).toBe("tap");
+test("doctor's preview drops the ignored approvals.card_check from every block", () => {
+  const doc = {
+    approvals: { card_check: "tap_and_check" },
+    harnesses: { pi: { approvals: { card_check: "tap" }, memory: "lean" } },
+  };
+  expect(dropIgnoredCardCheck(doc)).toBe(true);
+  expect(doc as unknown).toEqual({ harnesses: { pi: { memory: "lean" } } });
+  expect(dropIgnoredCardCheck(doc)).toBe(false);
 });
 
 test("bash.project_filters overrides drop only the filter policy and report why", () => {

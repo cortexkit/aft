@@ -113,7 +113,11 @@ impl Failure {
 
     pub(super) fn unavailable(self) -> String {
         aft_base::slog_warn!("{self}");
-        super::UNAVAILABLE.to_owned()
+        match self.stage {
+            Stage::IdentityMissing | Stage::Connect | Stage::RouteOpen => super::NO_ROUTE,
+            _ => super::UNAVAILABLE,
+        }
+        .to_owned()
     }
 }
 

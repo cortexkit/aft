@@ -17,13 +17,34 @@ import { asRecord } from "./util.js";
  * Every mutating tool routes through one `edit` ask, so a rule naming the tool
  * would never match anything; `read` asks under its own name, and AFT's bash
  * under `shell`, the action OpenCode 2 evaluates every shell-command rule
- * under. The input is the inventory operation, which is the scenario's own
- * label for the ask site under test.
+ * under. `bash_write` asks about text for a terminal under `shell` too. The
+ * input is the inventory operation, which is the scenario's own label for the
+ * ask site under test.
  */
 export function permissionAction(operation: string): string {
-  if (operation.startsWith("bash:")) return "shell";
+  if (operation.startsWith("bash:") || operation === "bash_write") return "shell";
   if (operation === "read") return "read";
   return "edit";
+}
+
+/**
+ * The resource a scenario's rule names.
+ *
+ * It is `*` for most operations because the tools do not agree on how they
+ * name one: `edit` asks about a project-relative path, `aft_delete` and
+ * `aft_move` ask about absolute paths, and `bash` asks about the command line.
+ * A rule naming the scenario's declared path would match some of them and
+ * silently miss the rest, which reads exactly like a tool that never asked.
+ *
+ * `bash_write` shares the action `shell` with `bash`, and a scenario has to
+ * open a terminal with `bash` before it can write to one. A rule for `*` would
+ * stop that command first. The plugin asks about text as
+ * `bash_write <task ID> <text>`, so this rule matches the text alone. It is
+ * also what makes the plugin ask: without an "ask" or "deny" rule for `shell`,
+ * the text needs no question.
+ */
+function permissionResource(operation: string): string {
+  return operation === "bash_write" ? "bash_write *" : "*";
 }
 
 /**
@@ -34,12 +55,6 @@ export function permissionAction(operation: string): string {
  * installed here outranks the host's default allow-everything entry. The
  * host evaluates the same rules when the plugin asks it to raise a prompt,
  * which is what makes one ruleset enough for both sides.
- *
- * The resource is `*` because the tools do not agree on how they name one:
- * `edit` asks about a project-relative path, `aft_delete` and `aft_move` ask
- * about absolute paths, and `bash` asks about the command line. A rule naming
- * the scenario's declared path would match some of them and silently miss the
- * rest, which reads exactly like a tool that never asked.
  */
 export function sessionPermissionRules(
   scenario: ScenarioDefinition,
@@ -52,7 +67,7 @@ export function sessionPermissionRules(
   const effect =
     reply === "once" || reply === "reject" ? "ask" : reply === "config_deny" ? "deny" : undefined;
   if (!effect) return undefined;
-  return [{ action: permissionAction(operation), resource: "*", effect }];
+  return [{ action: permissionAction(operation), resource: permissionResource(operation), effect }];
 }
 
 function scenarioToolName(name: string): string {

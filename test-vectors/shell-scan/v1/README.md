@@ -35,6 +35,19 @@ The caller is a module, and the project of its route is `/home/ada/shop`.
 | `protected-inside` | A protected file in the project |
 | `too-many-parts` | More than 256 parts |
 | `powershell` | A PowerShell line |
+| `launcher` | A launcher starts a command, which has an entry of its own |
+| `code-text` | A shell runs a fixed text |
+| `launcher-in-launcher` | Launchers that start each other |
+| `option-before-command` | An option stands between `git` and its command |
+| `quoted-word` | `argv` has no quotes |
+| `assignment-in-front` | `argv` has no `NAME=value` in front |
+| `unknown-word` | `null` stands for the word that nobody knows |
+| `one-part-unreadable` | One part isn't readable, both are in the list |
+| `known-start` | Only the first folders of a path are known |
+| `known-start-write` | The same for a relative path that is written |
+| `known-start-process` | The same for a file of any process |
+| `known-start-link` | A known start that is a link |
+| `known-start-protected` | A known start that is protected |
 
 ## Refusals
 

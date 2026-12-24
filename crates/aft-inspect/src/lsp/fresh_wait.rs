@@ -82,22 +82,25 @@ where
     let mut wait =
         lsp.start_post_edit_diagnostics_wait(file_path, expected_versions, pre_snapshot, remaining);
     wait.reused_content = reused_content;
-    let mut complete = lsp.poll_post_edit_diagnostics_wait(&mut wait, None);
-    drop(lsp);
-
-    while !complete && !wait.deadline_reached() {
+    let mut event = None;
+    loop {
+        // Return a report under the lock that accepted it. If the lock were
+        // released first, another drain could withdraw the report, for example
+        // because Pyright re-registered its diagnostics provider, and the
+        // server would look pending long before the deadline.
+        if lsp.poll_post_edit_diagnostics_wait(&mut wait, event) || wait.deadline_reached() {
+            return lsp.finish_post_edit_diagnostics_wait(wait);
+        }
+        drop(lsp);
         #[cfg(all(test, unix))]
         PARK_PROBE.with(|probe| {
             if let Some(probe) = probe.borrow().as_ref() {
                 probe();
             }
         });
-        let event = wait.next_event();
-        let mut lsp = lock();
-        complete = lsp.poll_post_edit_diagnostics_wait(&mut wait, event);
+        event = wait.next_event();
+        lsp = lock();
     }
-
-    lock().finish_post_edit_diagnostics_wait(wait)
 }
 
 #[cfg(all(test, unix))]

@@ -14,22 +14,8 @@ pub(super) fn unreadable(command: &Command) -> bool {
     }
 
     let args = &command.words[1..];
-    // Expansions can change argv, and legacy argument passing can remove an
-    // empty argument even on modern PowerShell when it launches a batch file.
-    // Embedded quotes also survive lexical parsing but not Windows PowerShell
-    // 5.1's native command-line reconstruction; pwsh's behavior depends on its
-    // argument-passing mode, which this reader does not model. In 5.1, whitespace
-    // makes PowerShell quote an argument, and a trailing backslash then escapes
-    // that closing quote. Check both editions because pwsh still uses legacy
-    // argument passing for batch files.
-    if args.iter().zip(&command.raw_words[1..]).any(|(arg, raw)| {
-        arg.is_empty()
-            || arg.contains('"')
-            || (arg.ends_with('\\') && arg.chars().any(char::is_whitespace))
-            || !is_static_word(raw)
-            || raw.starts_with('@')
-            || splits_parameter_token(raw)
-    }) {
+    let mut words = args.iter().zip(&command.raw_words[1..]);
+    if words.any(|(arg, raw)| !is_static_word(raw) || may_change(arg, raw)) {
         return true;
     }
     if batch_file_risk(head, args) {
@@ -43,6 +29,24 @@ pub(super) fn unreadable(command: &Command) -> bool {
         || !delegation.scripts.is_empty()
         || !delegation.code_files.is_empty()
         || !delegation.write_dirs.is_empty()
+}
+
+/// Whether a native program can get the literal argument `arg`, written as
+/// `raw`, in another form or not at all.
+pub(super) fn may_change(arg: &str, raw: &str) -> bool {
+    // Expansions can change argv, and legacy argument passing can remove an
+    // empty argument even on modern PowerShell when it launches a batch file.
+    // Embedded quotes also survive lexical parsing but not Windows PowerShell
+    // 5.1's native command-line reconstruction; pwsh's behavior depends on its
+    // argument-passing mode, which this reader does not model. In 5.1, whitespace
+    // makes PowerShell quote an argument, and a trailing backslash then escapes
+    // that closing quote. Check both editions because pwsh still uses legacy
+    // argument passing for batch files.
+    arg.is_empty()
+        || arg.contains('"')
+        || (arg.ends_with('\\') && arg.chars().any(char::is_whitespace))
+        || raw.starts_with('@')
+        || splits_parameter_token(raw)
 }
 
 /// PowerShell ends an unquoted `-name.rest`, `-name[0]` or `-name,value`
