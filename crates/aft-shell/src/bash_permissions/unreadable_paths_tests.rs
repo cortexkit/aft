@@ -703,4 +703,21 @@ fn unreadable_ask_names_a_relative_path_that_leaves_the_project() {
         directories("X=1 rm a ../other", &project, &start),
         [other, format!("{}/*", start.display())]
     );
+    // A folder below the start has its own name too: a rule can deny only that one.
+    std::fs::create_dir(start.join("private")).unwrap();
+    for path in [
+        "private",
+        "private/file",
+        "./private/file",
+        "\"$PWD/private/file\"",
+    ] {
+        let command = format!("X=1 rm -rf {path}");
+        let found = directories(&command, &project, &start);
+        let private = format!("{}/private/*", start.display());
+        assert!(found.contains(&private), "{command}: {found:?}");
+        assert!(
+            found.contains(&format!("{}/*", start.display())),
+            "{command}: {found:?}"
+        );
+    }
 }

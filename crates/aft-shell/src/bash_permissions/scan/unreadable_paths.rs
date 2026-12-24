@@ -56,6 +56,13 @@ pub(super) struct Recovery<'a> {
     pub(super) start: Option<&'a Path>,
 }
 
+/// Whether the entry for the folder in which the line starts names `path` too:
+/// the folder itself and the files directly in it. A folder below it has its
+/// own entry, because a rule can deny only that one.
+fn named_by_start(path: &Path, start: &Path) -> bool {
+    path == start || (path.parent() == Some(start) && !path.is_dir())
+}
+
 impl Recovery<'_> {
     /// The targets, and more folders for the host, or `None` when a folder of
     /// the line can be missing from both.
@@ -414,8 +421,7 @@ impl Recovery<'_> {
             ) {
                 let target =
                     external_target(self.project_root, &path, AccessOperation::Read, exemption);
-                // The folder in which the line starts has its own name in the list.
-                if let Some(target) = target.filter(|_| !path.starts_with(cwd)) {
+                if let Some(target) = target.filter(|_| !named_by_start(&path, cwd)) {
                     folders.add(&target);
                 }
             }
@@ -442,7 +448,7 @@ impl Recovery<'_> {
             return;
         };
         for path in paths {
-            if cwd.is_some_and(|cwd| path.starts_with(cwd)) {
+            if cwd.is_some_and(|cwd| named_by_start(&path, cwd)) {
                 continue;
             }
             if let Some(target) =
