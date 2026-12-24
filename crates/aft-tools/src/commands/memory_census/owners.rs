@@ -52,6 +52,10 @@ pub(super) fn process_owners() -> (Value, u64) {
             "vector_indexes",
             aft_index::data_layer::owner_memory::vector_indexes_memory(),
         ),
+        (
+            "callgraph_files",
+            aft_index::data_layer::owner_memory::callgraph_files_memory(),
+        ),
         ("applicability_root_metrics", applicability_metrics),
         ("applicability_completed_snapshots", applicability_snapshots),
         ("shell_task_records", shell_records),
@@ -152,6 +156,7 @@ mod tests {
         for name in [
             "path_names",
             "vector_indexes",
+            "callgraph_files",
             "applicability_completed_snapshots",
             "shell_task_records",
             "detached_drop_queue",

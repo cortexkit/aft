@@ -26,6 +26,8 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use aft_store::checkout::{CheckoutState, PathKind};
+use aft_store::content::RecordKey;
+use aft_store::graph::FragmentKey;
 use rayon::prelude::*;
 
 use crate::callgraph_store::facts::{
@@ -382,6 +384,7 @@ impl Parses {
     /// so a parse decoded under a key is the one `stored` holds under it.
     /// For moving an engine onto the publication of what it resolved.
     pub(crate) fn rebased(&self, stored: &Arc<StoredSlices>) -> Option<Self> {
+        let shared = super::shared_files::parses();
         let mut held = stored.parsed_files();
         let mut map = BTreeMap::new();
         for (path, slot) in &self.map {
@@ -390,8 +393,8 @@ impl Parses {
                 return None;
             }
             let value = std::sync::OnceLock::new();
-            if let Some(decoded) = slot.value.get() {
-                let _ = value.set(decoded.clone());
+            if let Some((key, parse)) = slot.value.get() {
+                let _ = value.set((key.clone(), shared.keep(held_key, Arc::clone(parse))));
             }
             map.insert(
                 path.clone(),
@@ -588,6 +591,12 @@ pub(crate) trait ResolutionLookup {
     /// keeping it ([`Resolutions::read`]).
     fn read_once(&self, path: &str) -> Option<ReadOnce<'_>> {
         self.resolution(path).map(ReadOnce::Held)
+    }
+
+    /// The record and the fragment `path`'s resolution is stored in, when it
+    /// is the stored one, unchanged.
+    fn stored_as(&self, _path: &str) -> Option<(RecordKey, FragmentKey)> {
+        None
     }
 }
 
@@ -1008,6 +1017,13 @@ impl ResolutionLookup for Resolutions {
 
     fn read_once(&self, path: &str) -> Option<ReadOnce<'_>> {
         self.read(path).map(ReadOnce::Decoded)
+    }
+
+    fn stored_as(&self, path: &str) -> Option<(RecordKey, FragmentKey)> {
+        match &self.map.get(path)?.source {
+            ResolutionSource::Stored(stored) => stored.identity_of(path),
+            ResolutionSource::Memory | ResolutionSource::Encoded(_) => None,
+        }
     }
 }
 
@@ -2786,6 +2802,8 @@ pub(crate) struct SiteFile {
     facts: FileFacts,
     parse: ParseBlob,
     ordinary: OrdinaryCalls,
+    /// Listed for every engine of the process (see [`super::shared_files`]).
+    shared: bool,
 }
 
 impl SiteFile {
@@ -2802,6 +2820,7 @@ impl SiteFile {
             facts,
             parse,
             ordinary,
+            shared: false,
         }
     }
 
@@ -3208,6 +3227,26 @@ struct ResolvedSites<'f> {
     dependencies: BTreeSet<String>,
 }
 
+/// `path`'s method-call inputs as an engine started from `stored` computes
+/// them, with `parse` in place of its stored parse when given.
+#[cfg(test)]
+pub(super) fn stored_site_file_for_test(
+    stored: &Arc<StoredSlices>,
+    state: &CheckoutState,
+    path: &str,
+    parse: Option<(BlobKey, Arc<ParseBlob>)>,
+) -> Arc<SiteFile> {
+    let mut inputs = CheckoutInputs::new(state.clone(), Parses::stored(stored), HashMap::new());
+    if let Some(parse) = parse {
+        inputs.parses.insert(path.to_string(), parse);
+    }
+    let resolved = Resolutions::stored(stored);
+    let calls = MethodCallInputs::stored(Arc::clone(stored));
+    let source = SiteSource::new(&inputs, &resolved, &calls, None);
+    let source = source.ok().expect("nothing guards the read");
+    source.compute(path).expect("a stored file")
+}
+
 /// The method-call resolver's view of a checkout's pass-4 inputs during one
 /// run: the inputs kept, and any other file's computed the first time it is
 /// read.
@@ -3292,10 +3331,34 @@ impl<'s> SiteSource<'s> {
         let _owner = crate::alloc_trace::refresh_probe::owner(
             crate::alloc_trace::refresh_probe::Owner::Declarers,
         );
+        let shared = super::shared_files::site_files();
+        // The fragment names the resolution and the parse it was made from.
+        // An edited file can have a new parse and still its stored resolution:
+        // then the inputs are this checkout's alone.
+        let stored = self
+            .resolved
+            .stored_as(path)
+            .filter(|(record, _)| {
+                self.inputs
+                    .parses
+                    .known_key(path)
+                    .is_some_and(|key| record.digest().is_spelled(&key))
+            })
+            .map(|(_, fragment)| fragment);
         let computed = || {
+            if let Some(file) = stored.and_then(|fragment| shared.get(fragment)) {
+                return Some(file);
+            }
             let (_, parse) = self.inputs.parses.read(path)?;
             let resolution = self.resolved.read_once(path)?;
-            Some(Arc::new(SiteFile::new(&parse, &resolution)))
+            let mut file = SiteFile::new(&parse, &resolution);
+            Some(match stored {
+                Some(fragment) => {
+                    file.shared = true;
+                    shared.keep(fragment, Arc::new(file))
+                }
+                None => Arc::new(file),
+            })
         };
         let file = computed();
         if file.is_none() {
@@ -3784,12 +3847,25 @@ impl aft_store::heap::HeapBytes for StagedParse {
         self.key.heap_bytes(seen) + self.records.heap_bytes(seen)
     }
 }
-aft_store::heap_bytes_of_fields!(ParseSlot {
-    value,
-    stored,
-    encoded,
-    staged
-});
+impl aft_store::heap::HeapBytes for ParseSlot {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let Self {
+            value,
+            stored,
+            encoded,
+            staged,
+        } = self;
+        // A stored parse is one the process counts once, however many engines
+        // hold it (see [`super::shared_files`]).
+        let value = match value.get() {
+            Some((key, _)) if stored.is_some() && seen.leaves_out_process_shared() => {
+                key.heap_bytes(seen)
+            }
+            _ => value.heap_bytes(seen),
+        };
+        value + stored.heap_bytes(seen) + encoded.heap_bytes(seen) + staged.heap_bytes(seen)
+    }
+}
 aft_store::heap_bytes_of_fields!(Resolutions { map, changed });
 aft_store::heap_bytes_of_fields!(ResolutionSlot { value, source });
 aft_store::heap_bytes_of_fields!(EncodedResolution { record_key, bytes });
@@ -3833,7 +3909,32 @@ aft_store::heap_bytes_of_fields!(SiteFile {
     facts,
     parse,
     ordinary,
+    shared,
 });
+
+/// The kept inputs of every file, without the ones the process counts once
+/// when the walk leaves those out.
+fn site_files_bytes(
+    files: &HashMap<String, Arc<SiteFile>>,
+    seen: &mut aft_store::heap::Seen,
+) -> usize {
+    use aft_store::heap::HeapBytes as _;
+    if !seen.leaves_out_process_shared() {
+        return files.heap_bytes(seen);
+    }
+    aft_store::heap::hash_table_bytes(files.capacity(), size_of::<(String, Arc<SiteFile>)>())
+        + files
+            .iter()
+            .map(|(path, file)| {
+                let own = if file.shared {
+                    0
+                } else {
+                    file.heap_bytes(seen)
+                };
+                path.heap_bytes(seen) + own
+            })
+            .sum::<usize>()
+}
 macro_rules! method_call_heap_bytes {
     ($($census:ident)?) => {
         impl aft_store::heap::HeapBytes for MethodCallInputs {
@@ -3853,7 +3954,7 @@ macro_rules! method_call_heap_bytes {
                 // the other resolver indexes. Cache only the name indexes,
                 // which own their strings and containers outright.
                 0 $(+ $census.heap_bytes(seen))?
-                    + files.heap_bytes(seen)
+                    + site_files_bytes(files, seen)
                     + stored.heap_bytes(seen)
                     + owned_heap.measure(|| {
                         own.heap_bytes(seen)
