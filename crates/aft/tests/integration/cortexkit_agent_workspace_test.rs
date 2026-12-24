@@ -256,4 +256,21 @@ fn agent_workspace_links_lead_to_the_rules_of_their_target() {
             "{name}: {reply}"
         );
     }
+
+    // With the data folder closed, a link opens no other part of it either.
+    let mut session = Session::start(OWN, true, false);
+    let module = session.data.join("synapse");
+    put(&module.join("plain.rs"), "fn linked_probe() {}\n");
+    let folder = session.own.join("folder");
+    symlink(&module, &folder).unwrap();
+    for request in [
+        json!({"command": "read", "file": folder.join("plain.rs")}),
+        json!({"command": "grep", "path": folder, "pattern": "linked_probe"}),
+        json!({"command": "glob", "path": folder, "pattern": "**/*.rs"}),
+        json!({"command": "semantic_search", "path": folder, "pattern": "linked_probe"}),
+        json!({"command": "outline", "directory": folder}),
+    ] {
+        let reply = session.send(request);
+        assert_eq!(reply["code"], "denied_floor", "{reply}");
+    }
 }
