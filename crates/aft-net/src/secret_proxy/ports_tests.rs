@@ -142,6 +142,95 @@ async fn other_ports_and_other_hosts_stay_unread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_spelling_never_opens_the_named_port() {
+    let server = Server::new("plain").await;
+    let vault = vault_with(&["192.0.2.10", "*.home.example"]);
+    let (proxy, _client) = start(&server, vault, &[]);
+    for (text, opened) in [
+        ("192.0.2.10:8443", Some("192.0.2.10")),
+        // These are read as the plain form, and the proxy connects to that.
+        ("192.0.2.10:08443", Some("192.0.2.10")),
+        ("1\u{ff19}2.0.2.10:8443", Some("192.0.2.10")),
+        ("[::ffff:192.0.2.10]:8443", None),
+        ("[64:ff9b::192.0.2.10]:8443", None),
+        ("3221225994:8443", None),
+        ("192.0.522:8443", None),
+        ("0300.0.2.10:8443", None),
+        ("192.0.2.10.:8443", None),
+        ("user@192.0.2.10:8443", None),
+        ("192.0.2.10:443:8443", None),
+        ("nas.home.example:8443", Some(NAS)),
+        ("NAS.Home.Example:8443", Some(NAS)),
+        ("nas.home.example:9443", None),
+        ("home.example:8443", None),
+        ("a.nas.home.example:8443", None),
+        ("x-home.example:8443", None),
+        ("nas.home.example.evil.test:8443", None),
+    ] {
+        let mut host = None;
+        if let Ok(authority) = ConnectAuthority::parse(text) {
+            if proxy.state.opens(&authority).await {
+                assert_eq!(authority.port, 8443, "{text}");
+                host = Some(authority.host);
+            }
+        }
+        assert_eq!(host.as_deref(), opened, "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_for_another_host_or_port_is_refused_in_an_opened_tunnel() {
+    let server = Server::new("echo-request").await;
+    let authority = format!("{NAS}:8443");
+    let command = || {
+        let vault = vault_with(&[NAS]);
+        let (proxy, client) = start(&server, vault.clone(), &[NAS]);
+        let rules = &vault.rules;
+        rules.lock().insert("test".into(), rule("test", NAS, 8443));
+        (proxy, client)
+    };
+    for h2 in [false, true] {
+        let (_proxy, mut client) = command();
+        for (host, sent) in [
+            ("NAS.HOME.EXAMPLE:8443", true),
+            (NAS, true),
+            ("other.test", false),
+            ("nas.home.example:443", false),
+            ("nas.home.example:9443", false),
+            ("192.0.2.10:8443", false),
+            ("nas.home.example.", false),
+            ("nas.home.example.:8443", false),
+        ] {
+            open(&mut client, &authority, h2, false);
+            let reply = client.command(json!({"op":"request","path":"/approved",
+                "authority":if h2 { host } else { &authority },
+                "host_override":host,"headers":bearer()}));
+            let expected = if sent { 200 } else { 403 };
+            assert_eq!(reply["status"], expected, "h2={h2} {host}: {reply}");
+            let seen = std::mem::take(&mut *server.seen.lock());
+            assert_eq!(seen.len(), usize::from(sent), "h2={h2} {host}");
+        }
+    }
+    // Two requests in one write, the second for another host.
+    let (_proxy, mut client) = command();
+    let connect = json!({"op":"connect","authority":authority,"raw":true});
+    assert_eq!(client.command(connect)["ok"], true);
+    let request = |host: &str| {
+        format!("GET /approved HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {MARKER}\r\n")
+    };
+    let wire = format!(
+        "{}\r\n{}Connection: close\r\n\r\n",
+        request(&authority),
+        request("other.test")
+    );
+    let reply = client.command(json!({"op":"raw","wire":wire}));
+    assert!(reply["wire"].as_str().unwrap().contains("HTTP/1.1 403"));
+    let seen = server.seen.lock();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0]["headers"]["host"], authority);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tunnel_to_port_443_never_asks_for_ports() {
     let server = Server::new("echo-request").await;
     let vault = vault_with(&[NAS]);
