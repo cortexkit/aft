@@ -219,13 +219,17 @@ impl DataText {
     fn postings(&self, trigrams: &[u32]) -> io::Result<HashMap<u32, Holders>> {
         let published = self.view.state().paths().len();
         let mut postings = HashMap::with_capacity(trigrams.len());
+        // Judge each file once, not once for every trigram it holds.
+        let admitted = (self.close_cortexkit_data || self.denied.is_some()).then(|| {
+            (0..published)
+                .map(|index| self.admits(self.view.published_path(index)))
+                .collect::<Vec<_>>()
+        });
         for &trigram in trigrams {
             if let std::collections::hash_map::Entry::Vacant(entry) = postings.entry(trigram) {
                 let mut holders = self.view.trigram_holders(trigram).map_err(store_error)?;
-                if self.close_cortexkit_data || self.denied.is_some() {
-                    holders
-                        .published
-                        .retain(|index| self.admits(self.view.published_path(*index)));
+                if let Some(admitted) = &admitted {
+                    holders.published.retain(|index| admitted[*index]);
                     holders.changed.retain(|path| self.admits(path));
                 }
                 entry.insert(Holders::new(holders, published));
