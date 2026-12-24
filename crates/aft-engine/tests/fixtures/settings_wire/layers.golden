@@ -1,7 +1,7 @@
 : all
 /$schema: all
 /approvals: user
-/approvals/card_check: user raise_only ["tap","tap_and_check"]
+/approvals/card_check: user
 /auto_update: user
 /backup: all
 /backup/enabled: user
