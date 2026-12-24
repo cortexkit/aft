@@ -135,6 +135,7 @@ pub use crate::persisted_format::BASH_TASK_SCHEMA_VERSION as SCHEMA_VERSION;
 pub(crate) const CONTROL_DIR: &str = "control";
 const IO_DIR: &str = "io";
 pub(crate) const METADATA_FILE: &str = "metadata.json";
+const FLAT_METADATA_EXTENSION: &str = "json";
 const TASK_LAYOUT_NOT_FOUND: &str = "background task layout not found";
 pub const COMMAND_FILE: &str = "command.sh";
 pub const WRAPPER_FILE: &str = "wrapper.sh";
@@ -145,7 +146,7 @@ pub const SANDBOX_PROFILE_FILE: &str = "sandbox-profile.json";
 // Directory-layout and legacy flat-layout names share one visibility list.
 // The launch environment is deliberately absent: it can contain call secrets.
 const READABLE_CONTROL_FILES: [(&str, &str); 5] = [
-    (METADATA_FILE, "json"),
+    (METADATA_FILE, FLAT_METADATA_EXTENSION),
     (COMMAND_FILE, "sh"),
     (WRAPPER_FILE, "wrapper.sh"),
     (MANIFEST_FILE, "manifest"),
@@ -164,6 +165,19 @@ pub fn readable_task_file_names(layout: TaskLayout) -> Vec<String> {
             TaskLayout::Flat => artifact.flat_extension().to_string(),
         }))
         .collect()
+}
+
+/// Whether an entry of [`readable_task_file_names`] is the task's own record.
+#[cfg(unix)]
+pub(crate) fn is_task_record_name(layout: TaskLayout, name: &str) -> bool {
+    match layout {
+        TaskLayout::Directory => {
+            name.strip_prefix(CONTROL_DIR)
+                .and_then(|name| name.strip_prefix('/'))
+                == Some(METADATA_FILE)
+        }
+        TaskLayout::Flat => name == FLAT_METADATA_EXTENSION,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4266,6 +4280,21 @@ mod tests {
                 read.unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_read_waits_for_a_writer_that_a_busy_computer_stopped_during_its_rename() {
+        let started = std::time::Instant::now();
+        let read = crate::pinned_dir::retry_artifact_read(|| {
+            if started.elapsed() < std::time::Duration::from_millis(20) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    ARTIFACT_CONCURRENTLY_REPLACED,
+                ));
+            }
+            Ok("the new record")
+        });
+        assert_eq!(read.unwrap(), "the new record");
     }
 
     #[cfg(unix)]

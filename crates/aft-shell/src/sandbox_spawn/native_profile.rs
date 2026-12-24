@@ -81,7 +81,7 @@ pub fn native_profile(
             .data_policy
             .session_task_read_dir
             .as_ref()
-            .map(|dir| session_task_reads(dir)),
+            .map(|dir| session_task_reads(dir, backend)),
     };
     let mut translated = native::SandboxProfile {
         deny_process_inspection: profile.secret_proxy,
@@ -257,14 +257,28 @@ fn check_local_secret_support(
     Ok(())
 }
 
-fn session_task_reads(dir: &Path) -> native::ReadableNames {
-    use crate::bash_background::persistence::{readable_task_file_names, TaskLayout};
+fn session_task_reads(dir: &Path, backend: NativeBackend) -> native::ReadableNames {
+    use crate::bash_background::persistence::{
+        is_task_record_name, readable_task_file_names, TaskLayout,
+    };
+    // Linux grants the file that a name stands for while the sandbox is set up.
+    // AFT replaces a task's record at every state change, also during that
+    // setup: bubblewrap then can't mount it and the command doesn't start, and
+    // a grant that did succeed would show an old state. Seatbelt checks the
+    // name at each access, so macOS keeps the record.
+    let names = |layout| {
+        let mut names = readable_task_file_names(layout);
+        if backend == NativeBackend::Linux {
+            names.retain(|name| !is_task_record_name(layout, name));
+        }
+        names
+    };
     native::ReadableNames {
         dir: dir.to_path_buf(),
         prefix: TASK_ID_PREFIX.to_string(),
         hex_digits: TASK_ID_HEX_DIGITS,
-        directory_names: readable_task_file_names(TaskLayout::Directory),
-        flat_names: readable_task_file_names(TaskLayout::Flat),
+        directory_names: names(TaskLayout::Directory),
+        flat_names: names(TaskLayout::Flat),
         max_entries: MAX_SESSION_READ_TASKS,
     }
 }
