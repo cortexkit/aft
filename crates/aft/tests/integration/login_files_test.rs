@@ -1,7 +1,7 @@
 //! File tools refuse the person's login files in the home folder, whatever
 //! the setting for places outside the project says.
 
-use super::helpers::{user_config, AftProcess};
+use super::helpers::{test_target_tmpdir, user_config, AftProcess};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -155,7 +155,9 @@ fn file_tools_refuse_a_login_through_links_and_second_names() {
 
     // Files with a second name are refused for another reason in the system's
     // temporary folder.
-    let mut f = Fixture::at(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let parent = test_target_tmpdir();
+    fs::create_dir_all(&parent).unwrap();
+    let mut f = Fixture::at(tempfile::tempdir_in(parent).unwrap());
     let link = f.project.join("link.txt");
     symlink(f.home.join(".npmrc"), &link).unwrap();
     f.assert_refused(&link);
