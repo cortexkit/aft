@@ -502,9 +502,7 @@ fn run(
     // runner to confirm a cancel, and it holds its connection.
     let _live_worker = aft_base::registration::count_live("remote_worker_thread");
     let run = || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
+        let runtime = exec::connections::runtime();
         let mut active = ActiveRemote::default();
         let replaying_cancel = task
             .state

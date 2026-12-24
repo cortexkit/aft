@@ -101,7 +101,7 @@ impl BgTaskRegistry {
                     // route stays closed. Reuse that connection when possible;
                     // reread the connection file if the daemon itself changed.
                     if client.reopen_route().await.is_err() {
-                        *client = ExecRemoteClient::connect(path, identity).await?;
+                        *client = ExecRemoteClient::connect_shared(path, identity).await?;
                     }
                     Ok::<_, exec::Error>(())
                 });

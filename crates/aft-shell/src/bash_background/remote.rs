@@ -2835,7 +2835,7 @@ impl BgTaskRegistry {
             }
             let connect = on_heap(|| async {
                 match &connection {
-                    Ok(path) => ExecRemoteClient::connect(
+                    Ok(path) => ExecRemoteClient::connect_shared(
                         path,
                         subc_protocol::BindIdentity::new(
                             remote.harness.clone(),
