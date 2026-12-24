@@ -3210,6 +3210,89 @@ fn config_changing_bind_waits_for_the_held_tail_before_reconfiguring() {
     assert!(fixture.ctx.configure_generation() > generation);
 }
 
+/// A session that opens an unchanged project while another session's change
+/// waits for the running tail is answered at once, with the settings in force.
+/// When the change lands, the new settings hold for that session as for one
+/// that had been open all along, and the replay of its background commands
+/// still runs.
+#[test]
+fn unchanged_bind_passes_a_waiting_settings_change_and_then_follows_it() {
+    use crate::config::OutsideProject;
+
+    let mut fixture = HeldConfigureTail::start("process_flags");
+    let generation = fixture.ctx.configure_generation();
+    let in_force = fixture.ctx.config();
+    let setting_seen_by = |fixture: &HeldConfigureTail, session: usize| {
+        let (seen_tx, seen_rx) = crossbeam_channel::bounded(1);
+        let read = fixture.executor.submit_async(
+            fixture.root.clone(),
+            Lane::PureRead,
+            format!("read-of-session-{session}"),
+            Box::new(move |ctx| {
+                let _ = seen_tx.send(ctx.config().file_access.outside_project);
+                Response::success("read", json!({}))
+            }),
+        );
+        assert!(read.blocking_recv().unwrap().success);
+        seen_rx.recv().unwrap()
+    };
+
+    let mut changing = fixture.bind_request(1, "opencode");
+    let changing_id = changing.id.clone();
+    changing.params["config"][0]["doc"] = json!(json!({
+        "indexes": { "semantic": false, "trigram": false },
+        "file_access": { "outside_project": "refuse" },
+    })
+    .to_string());
+    let changing = fixture.submit_bind(changing);
+    let waiting = wait_for_bind_blockers(
+        &fixture.executor,
+        &fixture.root,
+        &changing_id,
+        Duration::from_secs(30),
+        queued_for_exclusive_rerun,
+    );
+
+    let unchanged = fixture.submit_bind(fixture.bind_request(2, "opencode"));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let unchanged =
+        runtime.block_on(async { tokio::time::timeout(Duration::from_secs(30), unchanged).await });
+    let still_in_force = Arc::ptr_eq(&in_force, &fixture.ctx.config())
+        && fixture.ctx.configure_generation() == generation;
+    fixture.release_tail();
+    assert!(waiting.is_some(), "the change waits behind the held tail");
+    let unchanged = unchanged
+        .expect("the unchanged bind waited behind the settings change")
+        .unwrap();
+    assert!(unchanged.success, "{}", unchanged.data);
+    assert!(
+        still_in_force,
+        "the unchanged bind saw the settings in force"
+    );
+    assert_eq!(in_force.file_access.outside_project, OutsideProject::Ask);
+
+    let changing = changing.blocking_recv().unwrap();
+    assert!(changing.success, "{}", changing.data);
+    assert!(fixture.ctx.configure_generation() > generation);
+    for session in [0, 2] {
+        assert_eq!(
+            setting_seen_by(&fixture, session),
+            OutsideProject::Refuse,
+            "session {session}"
+        );
+    }
+    crate::commands::configure::drain_deferred_configure_maintenance(&fixture.ctx);
+    assert!(
+        fixture
+            .ctx
+            .has_configure_session_binding(&fixture.canonical_root, "herd-session-2"),
+        "the change dropped the replay of the session that had passed it"
+    );
+}
+
 /// Two roots each change harness (opencode, then pi) while their tails
 /// are held in a long stage, with the general pool busy. Those binds must
 /// hand back the reserved bind workers rather than wait on them for the
