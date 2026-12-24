@@ -131,6 +131,12 @@ pub enum UploadCancel {
     ReceiptOnly,
 }
 
+/// Records in one burst of [`Script::GatedOutput`]. A reader that has stopped
+/// can hold the 128 records of its last pass, and its subscription buffers 128
+/// more. The burst is larger than both together, so it always overflows.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub const OUTPUT_BURST: u64 = 300;
+
 // Several scenarios are constructed only by Unix remote-bash tests, but
 // the same fixture interpreter also serves portable wire tests on Windows.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -216,6 +222,12 @@ pub enum Script {
     TransientTerminalGap,
     TerminalGapOnce,
     Continuous,
+    /// Accepted, then output only when the test asks for it. Each release of
+    /// `output_gate` sends one record of one byte, and each release of
+    /// `completion_gate` sends [`OUTPUT_BURST`] of them at once. A request
+    /// Cancel only detaches, as the executor's does. Attaching sends every
+    /// record from the requested one on, and then the job's end.
+    GatedOutput,
     GappedAttach,
     GappedCancel,
     AttachDisconnected,
@@ -530,6 +542,7 @@ async fn daemon_with_options(
             let (mut reader, writer) = tokio::io::split(socket);
             let writer = Arc::new(tokio::sync::Mutex::new(writer));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let output_sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let mut producers = Vec::new();
             let mut cancelled = false;
             let mut upload_stream = None;
@@ -1138,7 +1151,7 @@ async fn daemon_with_options(
                                     Script::Windows { code: None, .. } | Script::WindowsCancelRetryAcks => Outcome::OutcomeUnknown,
                                     _ => Outcome::Exit { code: 0 },
                                 }};
-                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::PreparingHost | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
+                            if matches!(script, Script::Cancel | Script::CancelTerminal { .. } | Script::CancelRefused | Script::Continuous | Script::GatedOutput | Script::GappedCancel | Script::Staged { .. } | Script::GatedStages { .. } | Script::PreparingHost | Script::DetachSafeStages { .. } | Script::Started | Script::RestartRunning { .. } | Script::GatedAcceptance | Script::GatedAcceptanceThenExit | Script::CopiedThenGatedAcceptance | Script::GatedAcceptanceThenRefused | Script::GatedPreStartRefusal { .. } | Script::GatedAdmission { .. } | Script::DrainingGatedAcceptance) && !attaching && !draining { /* held-open run stream */ }
                             else if attaching && matches!(script, Script::GappedAttach | Script::GappedCancel) { /* output is sent below; completion waits for the test's release */ }
                             else {
                                 if matches!(script, Script::Restart) {
@@ -1146,6 +1159,11 @@ async fn daemon_with_options(
                                     let end = if attaching { 4 } else { 2 };
                                     for seq in from..end {
                                         replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Output(Output::new(seq, OutputStream::Stdout, BytePayload(vec![b'A' + seq as u8])))).unwrap()));
+                                    }
+                                }
+                                if matches!(script, Script::GatedOutput) {
+                                    for seq in body["params"]["from_seq"].as_u64().unwrap()..output_sent.load(std::sync::atomic::Ordering::SeqCst) {
+                                        replies.push(reply(FrameType::StreamData, serde_json::to_value(StreamRecord::Output(Output::new(seq, OutputStream::Stdout, BytePayload(b"x".to_vec())))).unwrap()));
                                     }
                                 }
                                 if matches!(script, Script::Utf8) {
@@ -1262,7 +1280,7 @@ async fn daemon_with_options(
                         _ => panic!("unexpected caller operation {body}"),
                     }
                 },
-                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
+                 FrameType::Cancel if matches!(script, Script::DetachSafeStages { .. } | Script::GatedOutput | Script::PlacementWait { .. } | Script::PlacementCancelStalls { .. } | Script::PlacementCancelStallsWithOutput | Script::AcceptedCancelStalls | Script::AcceptedCancelStallsWithOutput | Script::AcceptedCancelWithGatedProof | Script::GatedAdmissionBackstop { .. } | Script::AttachUntilCancelled) => {},
                 FrameType::Cancel => {cancelled = true; stop.store(true,std::sync::atomic::Ordering::SeqCst);},
                 _ => {},
             }
@@ -1562,36 +1580,50 @@ async fn daemon_with_options(
                         }
                     }));
                 }
-                if matches!(script, Script::Continuous) && body["method"] == "exec.run" {
+                if matches!(script, Script::Continuous | Script::GatedOutput)
+                    && body["method"] == "exec.run"
+                {
                     let writer = writer.clone();
                     let stop = stop.clone();
+                    let one = server_output_gate.clone();
+                    let burst = server_completion_gate.clone();
+                    let sent = output_sent.clone();
                     producers.push(tokio::spawn(async move {
-                        let mut seq = 0;
                         let mut tick = tokio::time::interval(Duration::from_millis(1));
                         while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                            tick.tick().await;
-                            let record = StreamRecord::Output(Output::new(
-                                seq,
-                                OutputStream::Stdout,
-                                BytePayload(b"x".to_vec()),
-                            ));
-                            let frame = Frame::build_with_version(
-                                header.ver,
-                                FrameType::StreamData,
-                                header.flags,
-                                header.channel,
-                                header.epoch,
-                                header.corr,
-                                serde_json::to_vec(&record).unwrap(),
-                            )
-                            .unwrap();
-                            if subc_transport::write_frame(&mut *writer.lock().await, &frame)
-                                .await
-                                .is_err()
-                            {
-                                break;
+                            let records = if matches!(script, Script::GatedOutput) {
+                                tokio::select! {
+                                    () = one.notified() => 1,
+                                    () = burst.notified() => OUTPUT_BURST,
+                                }
+                            } else {
+                                tick.tick().await;
+                                1
+                            };
+                            let first = sent.fetch_add(records, std::sync::atomic::Ordering::SeqCst);
+                            for seq in first..first + records {
+                                let record = StreamRecord::Output(Output::new(
+                                    seq,
+                                    OutputStream::Stdout,
+                                    BytePayload(b"x".to_vec()),
+                                ));
+                                let frame = Frame::build_with_version(
+                                    header.ver,
+                                    FrameType::StreamData,
+                                    header.flags,
+                                    header.channel,
+                                    header.epoch,
+                                    header.corr,
+                                    serde_json::to_vec(&record).unwrap(),
+                                )
+                                .unwrap();
+                                if subc_transport::write_frame(&mut *writer.lock().await, &frame)
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
                             }
-                            seq += 1;
                         }
                     }));
                 }

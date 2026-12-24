@@ -2,9 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-#[cfg(any(test, feature = "test-timing-hooks", feature = "test-support"))]
-use std::sync::OnceLock;
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -246,6 +244,9 @@ pub struct WatcherThreadHandle {
     attachment_reconcile: Option<Arc<AtomicBool>>,
     /// Set by the thread once its backend reports the root's events.
     attached: Option<Arc<AtomicBool>>,
+    /// Set with `attached`, when the index still has to be compared with the
+    /// files for what changed before.
+    attached_at: Option<Arc<OnceLock<Instant>>>,
 }
 
 /// Result of a bounded watcher-thread join.
@@ -262,6 +263,7 @@ impl WatcherThreadHandle {
             repair: Default::default(),
             attachment_reconcile: None,
             attached: None,
+            attached_at: None,
         }
     }
 
@@ -296,6 +298,25 @@ impl WatcherThreadHandle {
         }
         self.attachment_reconcile = None;
         true
+    }
+
+    /// Has [`Self::take_attachment_to_compare`] give the time the thread
+    /// writes to `attached_at` once its backend reports the root's events.
+    #[doc(hidden)]
+    pub fn compare_after_attachment(&mut self, attached_at: Arc<OnceLock<Instant>>) {
+        self.attached_at = Some(attached_at);
+    }
+
+    #[doc(hidden)]
+    pub fn attachment_to_compare(&self) -> Option<Instant> {
+        self.attached_at.as_ref()?.get().copied()
+    }
+
+    #[doc(hidden)]
+    pub fn take_attachment_to_compare(&mut self) -> Option<Instant> {
+        let attached_at = self.attachment_to_compare()?;
+        self.attached_at = None;
+        Some(attached_at)
     }
 
     #[doc(hidden)]

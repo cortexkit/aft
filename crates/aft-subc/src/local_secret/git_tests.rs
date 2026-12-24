@@ -48,7 +48,12 @@ impl approval::Consent for Cards {
             Ok(format!("git-card-{}", requests.len()))
         })
     }
-    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, Value> {
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        _: bool,
+        _: &'a crate::local_secret::card_log::CardLog,
+    ) -> approval::ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index = id
                 .strip_prefix("git-card-")
@@ -87,6 +92,9 @@ struct Helper {
     empty: bool,
     calls: AtomicUsize,
     cards: Arc<Cards>,
+    password: StdMutex<Vec<u8>>,
+    /// Runs after the approval, just before the credential is returned.
+    before_fill: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl approval::CredentialHelper for Helper {
     fn configured(&self) -> bool {
@@ -111,9 +119,12 @@ impl approval::CredentialHelper for Helper {
             );
             assert_eq!(path, "org/repo.git");
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(before_fill) = self.before_fill.lock().unwrap().take() {
+                before_fill();
+            }
             Ok((!self.empty).then(|| approval::Credential {
                 username: Zeroizing::new(b"alice".to_vec()),
-                password: Material::new(K1.to_vec()),
+                password: Material::new(self.password.lock().unwrap().clone()),
             }))
         })
     }
@@ -146,6 +157,7 @@ impl Fixture {
             stamp: scope.stamp().clone(),
             project_root: root.path().to_owned(),
             session: "git-test".into(),
+            task_id: Some("bash-git".into()),
             argv: Vec::new(),
             workdir: String::new(),
             purpose: String::new(),
@@ -177,6 +189,8 @@ impl Fixture {
             empty,
             calls: AtomicUsize::new(0),
             cards: cards.clone(),
+            password: StdMutex::new(K1.to_vec()),
+            before_fill: StdMutex::new(None),
         });
         let (lost, receiver) = tokio::sync::watch::channel(false);
         let sources = Arc::new(GitSourcesForTest::for_test(
@@ -447,6 +461,92 @@ async fn git_source_c_basic_header_preserves_colon_and_non_utf8_secret_bytes() {
     assert!(seen[0]["headers"].get("authorization").is_none());
     assert_eq!(seen[1]["headers"]["authorization"], "Basic YWxpY2U6Ov8=");
     assert!(!response["body"].as_str().unwrap().contains("YWxpY2U6Ov8="));
+}
+
+/// Runs one push against a server that asks for a login. Returns AFT's log lines.
+fn push_log(run: impl FnOnce(&mut Fixture)) -> Vec<String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    crate::logging::capture_log_lines(|| {
+        let mut f = runtime.block_on(Fixture::new("git", true, false, true, 0, "once"));
+        f.client.connect(true);
+        run(&mut f);
+        assert_eq!(f.card_count(), 1);
+    })
+    .1
+}
+
+fn assert_push_log(lines: &[String], reason: &str, code: &str) {
+    let expected = format!(
+        "INFO approval card gave nothing: reason={reason} code={code} kind=git request_id=git-card-1 task_id=bash-git"
+    );
+    let cards = lines
+        .iter()
+        .filter(|line| line.contains("approval card gave nothing"))
+        .collect::<Vec<_>>();
+    assert_eq!(cards, [&expected]);
+    for line in lines {
+        for secret in [
+            std::str::from_utf8(K1).unwrap(),
+            "YWxpY2U6",
+            "invented",
+            "alice",
+            "org/repo",
+        ] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+}
+
+#[test]
+fn git_card_log_is_silent_after_the_credential_was_sent() {
+    let lines = push_log(|f| assert_eq!(f.request("GET", PUSH)["status"], 200));
+    assert!(
+        !lines.iter().any(|line| line.contains("approval card")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn git_card_log_names_a_credential_that_cannot_be_hidden() {
+    let lines = push_log(|f| {
+        // Longer than any value that the proxy can hide in a reply.
+        *f.helper.password.lock().unwrap() = b"invented".repeat(64 * 1024);
+        assert_eq!(f.request("GET", PUSH)["status"], 401);
+    });
+    assert_push_log(&lines, "not_maskable", "secret_not_maskable");
+}
+
+#[test]
+fn git_card_log_names_a_server_that_went_away_after_the_approval() {
+    let lines = push_log(|f| {
+        let closed = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (approved, was_approved) = std::sync::mpsc::channel();
+        let (moved, was_moved) = std::sync::mpsc::channel();
+        *f.helper.before_fill.lock().unwrap() = Some(Box::new(move || {
+            approved.send(()).unwrap();
+            was_moved.recv().unwrap();
+        }));
+        let Fixture { client, proxy, .. } = f;
+        std::thread::scope(|scope| {
+            let push = scope.spawn(|| {
+                client.command(
+                    json!({"op":"request","method":"GET","path":PUSH,"headers":{},"body":""}),
+                )
+            });
+            was_approved.recv().unwrap();
+            proxy.test_upstream("localhost", closed);
+            moved.send(()).unwrap();
+            push.join().unwrap();
+        });
+    });
+    assert_push_log(&lines, "upstream_unreachable", "none");
 }
 
 #[cfg(target_os = "linux")]

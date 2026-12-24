@@ -1,0 +1,318 @@
+{
+  "generation": "e8a15c9a12e74730bd11b3bb9f00467694eb71beb51e8d29c05abd598550c265",
+  "catalog_digest": "e8a15c9a12e74730bd11b3bb9f00467694eb71beb51e8d29c05abd598550c265",
+  "tools": [
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "read",
+      "schema_digest": "f9ef88233ec21e9968187fd84526076c5853cb62d8397721b76ae8bd0a229f00",
+      "semantics": 1,
+      "version": "1.0.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.read/v1"
+      ],
+      "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "path": {
+            "description": "Path to file or directory (absolute or relative to project root)",
+            "type": "string"
+          },
+          "startLine": {
+            "description": "1-based line or directory entry to start reading from",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "endLine": {
+            "description": "1-based line or directory entry to stop reading at (inclusive)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "description": "Max lines (default: 2000) or directory entries (default and cap: 1000) to return",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "offset": {
+            "description": "1-based line or directory entry to start reading from (use with limit). Ignored if startLine is provided",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    },
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "grep",
+      "schema_digest": "0f7a077fe3aee4e28d4cdebb8093776db34692c342ef3b67c3b9e49fe7c31f19",
+      "semantics": 1,
+      "version": "1.1.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.search/v1"
+      ],
+      "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "include": {
+            "description": "Comma-separated file globs to include (e.g. '*.ts', '*.{ts,tsx}'). A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`).",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "offset": {
+            "description": "Rows of shown results to skip; follow the next offset the reply names.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    },
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "glob",
+      "schema_digest": "f0710f894a9c43ff7709e5f5cb63c37f7cda4e969840379f728a6d55f353a659",
+      "semantics": 1,
+      "version": "1.1.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.files/v1"
+      ],
+      "description": "Find files matching comma-separated glob patterns. A `!` entry excludes matching paths (`**/*.ts,!**/vendor/**`). Returns matching file paths sorted by modification time. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ]
+      }
+    },
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "search",
+      "schema_digest": "c01cfa3965f768c100253bb0d59285149d4883f5fa46d7b511cc98e0a7efb70e",
+      "semantics": 1,
+      "version": "1.4.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.search/v1"
+      ],
+      "description": "Search local code with one tool (the current project, or the folder given in path): concepts, identifiers, error strings, regex, literals, and filenames are auto-routed to the right engine and returned ranked. For conceptual 'how does X work' queries, phrase a full natural-language sentence — the semantic lane is NL-aware and matches intent against docstrings and comments ('how does the ORM build and execute a query', 'where is rate limiting handled'), not just keywords. Exact names, strings, and regex stay terse ('^export', 'Cargo.lock').\n\nWhen you know a name or string that must appear, put it in `pattern` (a regex, grep syntax, case-sensitive) and keep the question in `query`: both are ranked together, and the reply's first line says how many files the pattern matched and where it is defined. Example: query 'how is the config file loaded', pattern 'load_config|ConfigLoader'. `pattern` alone ranks the files it matches, definitions first.\n\nUse `offset` to continue a ranked result list from a zero-based position.\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "query": {
+            "description": "Concept, regex, literal text, filename, or capability to find. Examples: 'fuzzy match with whitespace tolerance', '^export', 'Cargo.lock'. Optional when `pattern` is given.",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "Regex (grep syntax, case-sensitive) for names or text that must appear, e.g. 'load_config|ConfigLoader'. Ranked with `query` when both are given.",
+            "type": "string"
+          },
+          "topK": {
+            "description": "Number of results (default: 10, max: 50)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "offset": {
+            "description": "Zero-based result offset (default: 0, max: 100000).",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100000
+          },
+          "includeTests": {
+            "description": "Include test files (*.test.*, *_test.rs, __tests__/, …) plus test-support, fixture, mock, snapshot, and corpus files. Defaults to false.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Folder to search (project-relative, absolute, or ~ path). A subfolder of the current project limits all results to that folder. Omit this to search the whole current project.",
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "outline",
+      "schema_digest": "264536293f3baca10d5e6b695baf9a29f71ea74b7e4241ceaed26e3b46e165cf",
+      "semantics": 1,
+      "version": "1.2.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.outline/v1"
+      ],
+      "description": "Structural outline of source code and documentation files. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. Use this to explore structure before reading specific sections with zoom. With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\nFor understanding a specific feature, prefer search + zoom on named symbols; use outline on a whole directory only for high-level structure mapping. zoom with `callgraph:true` gives one-level forward calls-out.\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "target": {
+            "description": "What to outline: a file path, directory path, or array of paths. The mode is auto-detected: directories by stat; arrays may mix files and directories.",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          "files": {
+            "description": "Directory-only mode: when true, target must be a directory or array of directories and the result is a breadth-first file tree with directory rollups plus language, symbol, and line counts.",
+            "type": "boolean"
+          },
+          "includeTests": {
+            "description": "Directory outline only: include test files. Defaults to false; tests are hidden.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      }
+    },
+    {
+      "read_only": true,
+      "remote": true,
+      "name": "zoom",
+      "schema_digest": "0c709b2d562766296a0e4601b4a16304488d2ffff6e8ac4ccfc4b68e1fe9be39",
+      "semantics": 1,
+      "version": "1.1.0",
+      "modes": [
+        "classic",
+        "codemode",
+        "flow"
+      ],
+      "result_format": "tool-result/v1",
+      "execution_mode": "pure",
+      "capabilities": [
+        "code.outline/v1"
+      ],
+      "description": "Inspect code symbols or documentation sections. Pass lookups in `batch: [{ target, symbols }]`; a single lookup is a one-entry batch. `symbols` is a string or string array. Markdown and HTML lookups return the section under the heading. Top-level `contextLines` and `callgraph` apply to every entry; callgraph adds calls-out and called-by annotations. Each failed lookup reports its own error line.",
+      "input_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "batch": {
+            "description": "One or more lookups",
+            "minItems": 1,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "target": {
+                  "description": "File path (absolute or project-relative)",
+                  "type": "string"
+                },
+                "symbols": {
+                  "description": "Symbol name for code or heading text for Markdown/HTML; a string or array of strings",
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "target",
+                "symbols"
+              ]
+            }
+          },
+          "contextLines": {
+            "description": "Lines of context before/after each symbol (default: 3)",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "callgraph": {
+            "description": "Include call-graph annotations for every entry (default: false)",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "batch"
+        ]
+      }
+    }
+  ],
+  "capabilities": {
+    "late_results": true,
+    "call_key": true,
+    "reply_custody": true
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "op": "shell.scan",
+  "status": "error",
+  "data": {
+    "code": "invalid_params",
+    "message": "shell.scan takes command, and optionally cwd (an absolute path) and shell (posix or powershell)"
+  }
+}

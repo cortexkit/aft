@@ -946,6 +946,7 @@ impl<C: ExecutorContext> Executor<C> {
                                 force_exclusive: false,
                                 not_before: None,
                                 exclusive_attempts: 0,
+                                passed_since: None,
                                 provider_generation,
                             },
                         );
@@ -986,6 +987,21 @@ impl<C: ExecutorContext> Executor<C> {
             }
         }
         root_id.as_path().is_dir()
+    }
+
+    /// Read or change when a bind waiting in `root_id`'s queue was first
+    /// passed by another one, so a test need not wait out the passing limit.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind_passed_since_for_test<T>(
+        &self,
+        root_id: &ProjectRootId,
+        request_id: &str,
+        access: impl FnOnce(&mut Option<Instant>) -> T,
+    ) -> Option<T> {
+        let mut state = self.inner.state.lock();
+        let queue = &mut state.actors.get_mut(root_id)?.interactive.mutating;
+        let job = queue.iter_mut().find(|job| job.request_id == request_id)?;
+        Some(access(&mut job.passed_since))
     }
 
     /// Workers not running a job right now, for tests that assert nothing

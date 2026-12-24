@@ -98,7 +98,7 @@ fn an_approval_required_resolution_files_a_consent_and_holds_the_call() {
 #[test]
 fn uniform_not_found_keeps_the_literal_request() {
     assert_eq!(
-        outcome_for("repo", &UseAnswer::NotFound),
+        outcome_for("repo", &UseAnswer::NotFound(None)),
         LabelOutcome::Proceed
     );
 }
@@ -109,7 +109,7 @@ fn a_phone_answer_never_grants_material_without_a_vault_release() {
         outcome_for_second_use("repo", &UseAnswer::ApprovalRequired(approval("req-1"))).code(),
         Some(SECRETS_UNAVAILABLE)
     );
-    assert!(outcome_for_second_use("repo", &UseAnswer::NotFound).proceeds());
+    assert!(outcome_for_second_use("repo", &UseAnswer::NotFound(None)).proceeds());
     assert_eq!(
         outcome_for_second_use("repo", &UseAnswer::Unavailable).code(),
         Some(SECRETS_UNAVAILABLE)
@@ -184,7 +184,7 @@ fn the_fake_counts_addressed_uses_and_rotates_material() {
     other.host = "other.example.com".into();
     assert!(matches!(
         vault.use_secret(&scope, "repo", &other),
-        UseAnswer::NotFound
+        UseAnswer::NotFound(None)
     ));
     assert_eq!(vault.material_calls(), 2);
 }

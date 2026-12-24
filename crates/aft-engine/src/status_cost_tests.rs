@@ -201,7 +201,7 @@ impl Fixture {
 }
 
 #[test]
-fn passive_status_opens_no_checkpoint_files_before_or_after_hydration() {
+fn status_reads_one_index_file_per_checkpoint_and_no_saved_file() {
     use crate::checkpoint::{status_file_opens_for_test, CheckpointStore};
 
     const FILES: usize = 64;
@@ -232,14 +232,15 @@ fn passive_status_opens_no_checkpoint_files_before_or_after_hydration() {
     status_file_opens_for_test();
     assert_passive();
 
-    // One directory costs one manifest and a separate open for every blob.
+    // The number of saved files does not matter: one checkpoint, one open.
     let push = ctx.try_build_status_push_snapshot().unwrap();
     assert_eq!(push["session"]["checkpoints"], 1);
     assert_eq!(push["checkpoints_total"], 1);
-    assert_eq!(status_file_opens_for_test(), (1, FILES));
+    assert_eq!(status_file_opens_for_test(), (1, 0));
     let explicit = ctx.build_status_snapshot();
     assert_eq!(explicit["session"]["checkpoints"], 1);
-    assert_eq!(status_file_opens_for_test(), (1, FILES));
+    assert_eq!(explicit["checkpoints_total"], 1);
+    assert_eq!(status_file_opens_for_test(), (1, 0));
     assert_passive();
 }
 
@@ -301,7 +302,10 @@ fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
         let _ = ctx.build_status_snapshot_for_session(session);
         assert!(examined() > before);
     }
-    assert_eq!(ctx.checkpoint().lock().resident_session_count(SESSION), 1);
+    // The explicit read counted the durable checkpoint without loading it.
+    let explicit = ctx.build_status_snapshot_for_session(SESSION);
+    assert_eq!(explicit["session"]["checkpoints"], 1);
+    assert_eq!(ctx.checkpoint().lock().resident_session_count(SESSION), 0);
     let passive = ctx.build_passive_status_snapshot_for_session(CONTROL);
     assert_eq!(passive["session"].get("tracked_files"), Some(&Value::Null));
     let explicit = ctx.build_status_snapshot_for_session(CONTROL);
@@ -878,15 +882,6 @@ fn status_push_backup_listing_cost_probe() {
         };
         measure("tracked_files (unchanged)", &|| {
             backup.tracked_files(DEFAULT_SESSION_ID).len()
-        });
-        // Warm the parse cache once; steady pushes find every file unchanged.
-        backup
-            .status_inventory(DEFAULT_SESSION_ID)
-            .tracked_file_count();
-        measure("status_inventory count (warm cache)", &|| {
-            backup
-                .status_inventory(DEFAULT_SESSION_ID)
-                .tracked_file_count()
         });
         measure("names only + hashed resident keys", &|| {
             names_only(&resident_now)

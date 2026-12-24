@@ -73,6 +73,7 @@ fn approved_level(path: &str) -> Level {
         | "bash.env"
         | "bash.long_running_reminder_enabled"
         | "bash.memory_limit_mib"
+        | "bash.priority"
         | "bash.project_filters"
         | "bash.rewrite"
         | "bash.runon_env"

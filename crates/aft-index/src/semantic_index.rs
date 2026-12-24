@@ -2300,7 +2300,7 @@ fn embedding_send_error_is_transient(error: &reqwest::Error) -> bool {
     false
 }
 
-fn render_error_source_chain(error: &dyn Error) -> String {
+pub(crate) fn render_error_source_chain(error: &dyn Error) -> String {
     let mut rendered = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {
@@ -10861,7 +10861,7 @@ pub(crate) mod tests {
             .expect("generate test CA certificate");
 
         let leaf_key = rcgen::KeyPair::generate().expect("generate test leaf key");
-        let mut leaf_params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+        let mut leaf_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()])
             .expect("generate leaf parameters");
         leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
@@ -10889,14 +10889,11 @@ pub(crate) mod tests {
         );
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind test TLS server");
         let address = listener.local_addr().expect("read test TLS server address");
-        let url = format!("https://localhost:{}/v1/embeddings", address.port());
+        let url = format!("https://{address}/v1/embeddings");
         let handle = thread::spawn(move || {
-            // Linux exercises both trust paths: the first handshake fails with
-            // UnknownIssuer, and the second succeeds after SSL_CERT_FILE supplies
-            // the throwaway CA. Other platforms only exercise the failure path;
-            // their platform verifiers do not consult SSL_CERT_FILE.
-            let expected_connections = if cfg!(target_os = "linux") { 2 } else { 1 };
-            for _ in 0..expected_connections {
+            // One connection of each child process: the first is refused with
+            // UnknownIssuer, the second accepted.
+            for _ in 0..2 {
                 let (stream, _) = listener.accept().expect("accept test TLS connection");
                 stream
                     .set_read_timeout(Some(Duration::from_secs(10)))
@@ -10925,19 +10922,11 @@ pub(crate) mod tests {
         crate::platform_tls::install_default_provider();
         let url = env::var("AFT_PLATFORM_VERIFIER_TLS_URL").expect("test TLS URL");
         let tls_config = crate::platform_tls::client_config().expect("build platform TLS config");
-        // This test asserts the ERROR CLASS (certificate trust failure), not
-        // latency, so the budget must be unreachable by keychain slowness: on
-        // macOS the first evaluation of an untrusted chain walks user trust
-        // settings (trustd), which a pathological keychain entry plus machine
-        // load has stretched past 120s — at which point the request surfaces a
-        // transient "operation timed out" BEFORE the certificate verdict
-        // exists and the assertion fails on the wrong error class. 120s was
-        // tried twice and breached twice (485s observed once under load ~100).
-        // Clean keychains answer in milliseconds; this budget only ever costs
-        // time on machines with hostile trust settings, where a slow correct
-        // verdict beats a fast wrong one.
+        // The test is about the certificate verdict, not about speed, so a busy
+        // machine must not turn the verdict into a timeout. The computer's own
+        // certificate service can't: waiting for its list has a limit of 3 s.
         let client = Client::builder()
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(120))
             .use_preconfigured_tls(tls_config)
             .build()
             .expect("build test embedding client");
@@ -10945,13 +10934,12 @@ pub(crate) mod tests {
             || client.post(&url).body("{}"),
             "openai compatible",
             EmbeddingRequestPolicy::Query(QueryBudget {
-                timeout_ms: 600_000,
+                timeout_ms: 120_000,
             }),
             None,
             None,
         );
 
-        #[cfg(target_os = "linux")]
         if env::var_os("SSL_CERT_FILE").is_some() {
             let body = result.expect("SSL_CERT_FILE should make the private CA trusted");
             assert!(
@@ -10982,22 +10970,14 @@ pub(crate) mod tests {
             return;
         }
 
-        // Run each trust configuration in a fresh process because the
-        // TLS/platform-verifier configuration caches CA settings; SSL_CERT_FILE
-        // must be set before that configuration is initialized for Linux CA
-        // discovery to use it. The process-env lock prevents this test from
-        // racing other tests that modify environment variables. macOS and Windows
-        // exercise only the untrusted path because their platform verifiers do
-        // not consult SSL_CERT_FILE.
+        // The file in SSL_CERT_FILE stands in for the computer's certificate
+        // list, which a process reads once, so each case runs in a process of its
+        // own. The process-env lock prevents this test from racing other tests
+        // that modify environment variables.
         let _env_lock = crate::test_env::process_env_lock();
-        let (url, _ca_file, server_handle) = start_platform_verifier_tls_server();
+        let (url, ca_file, server_handle) = start_platform_verifier_tls_server();
         let test_name = "semantic_index::tests::platform_verifier_tls_client_subprocess";
-        #[cfg(target_os = "linux")]
-        let ca_paths: &[Option<&Path>] = &[None, Some(_ca_file.path())];
-        #[cfg(not(target_os = "linux"))]
-        let ca_paths: &[Option<&Path>] = &[None];
-
-        for ca_path in ca_paths {
+        for ca_path in [None, Some(ca_file.path())] {
             let mut command = Command::new(env::current_exe().expect("test executable"));
             command
                 .args(["--exact", test_name, "--nocapture"])

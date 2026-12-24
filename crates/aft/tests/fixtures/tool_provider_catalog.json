@@ -16,8 +16,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "afd9b61670ec10235a961ea7009cae42ea0b126415c2494bcde25684a237009f",
-      "catalog_digest": "afd9b61670ec10235a961ea7009cae42ea0b126415c2494bcde25684a237009f",
+      "generation": "15bc81d68a98fb5c366e74330ae28e655417cbe61e26abcc9cb668ea6a937711",
+      "catalog_digest": "15bc81d68a98fb5c366e74330ae28e655417cbe61e26abcc9cb668ea6a937711",
       "tools": [
         {
           "remote": true,
@@ -27,10 +27,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -109,10 +105,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -1177,8 +1169,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "23f1e3907e988211a3085182f8ca881d2c83436b4fdf12fc41c1b3a3d07bf5e8",
-      "catalog_digest": "23f1e3907e988211a3085182f8ca881d2c83436b4fdf12fc41c1b3a3d07bf5e8",
+      "generation": "0752e262db2fd8ba4d24d81d189695d59768dce8538dc38fbf4f5017edd4995c",
+      "catalog_digest": "0752e262db2fd8ba4d24d81d189695d59768dce8538dc38fbf4f5017edd4995c",
       "tools": [
         {
           "remote": true,
@@ -1188,10 +1180,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -1270,10 +1258,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -2340,8 +2324,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "443746e3f37cefd655c320d8bcccba85b6de218d46c28ffabfcadc455a579abf",
-      "catalog_digest": "443746e3f37cefd655c320d8bcccba85b6de218d46c28ffabfcadc455a579abf",
+      "generation": "8ef62294d97b925d3ba7195e28fac16d0f032e1db686432a87df42a3e5984d98",
+      "catalog_digest": "8ef62294d97b925d3ba7195e28fac16d0f032e1db686432a87df42a3e5984d98",
       "tools": [
         {
           "read_only": true,
@@ -2353,10 +2337,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -3422,8 +3402,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "2814caeb88a09d5872980d98ed4d74f90d72037ba205cce1d95b938ea8516810",
-      "catalog_digest": "2814caeb88a09d5872980d98ed4d74f90d72037ba205cce1d95b938ea8516810",
+      "generation": "64fc9b0a8f0e077d03dfbb0ac5daae7b3f4d96a5cc5bda2927d08c5515176472",
+      "catalog_digest": "64fc9b0a8f0e077d03dfbb0ac5daae7b3f4d96a5cc5bda2927d08c5515176472",
       "tools": [
         {
           "remote": true,
@@ -3433,10 +3413,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -3515,10 +3491,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -4535,8 +4507,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5a0ad91b0dde1b50d79343d2a97d9b5b1c7d4d90d6ea7b624c01579311afafe3",
-      "catalog_digest": "5a0ad91b0dde1b50d79343d2a97d9b5b1c7d4d90d6ea7b624c01579311afafe3",
+      "generation": "ec0ccbd4bafd402446d102dd2c303175046a9ffc7f975cb50c0b383cfdcdfbb7",
+      "catalog_digest": "ec0ccbd4bafd402446d102dd2c303175046a9ffc7f975cb50c0b383cfdcdfbb7",
       "tools": [
         {
           "remote": true,
@@ -4546,10 +4518,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -4628,10 +4596,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -5646,8 +5610,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "c4599d00622f487fc2a5e131ddf93b64ede1b8393a01469e5e2ad2cefc9810bf",
-      "catalog_digest": "c4599d00622f487fc2a5e131ddf93b64ede1b8393a01469e5e2ad2cefc9810bf",
+      "generation": "f25de923ac3da589b807259e13072d73f552a9dd387702fadb31cfcdd424304c",
+      "catalog_digest": "f25de923ac3da589b807259e13072d73f552a9dd387702fadb31cfcdd424304c",
       "tools": [
         {
           "remote": true,
@@ -5657,10 +5621,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -5739,10 +5699,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -6698,8 +6654,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "4cde4e4fb4df7b1af3f755ed31e339e07406b42b1d97a1e7fdbb22d5a3e8d9a8",
-      "catalog_digest": "4cde4e4fb4df7b1af3f755ed31e339e07406b42b1d97a1e7fdbb22d5a3e8d9a8",
+      "generation": "bd63896055bc5cb675287b8134aa573438263f6d8d96bcf10a23ab323f795841",
+      "catalog_digest": "bd63896055bc5cb675287b8134aa573438263f6d8d96bcf10a23ab323f795841",
       "tools": [
         {
           "remote": true,
@@ -6709,10 +6665,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -6791,10 +6743,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -7747,8 +7695,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "8a429e806036eabe7d2d7318bfa313cfe400b483a984c12a11f080df145b2c1c",
-      "catalog_digest": "8a429e806036eabe7d2d7318bfa313cfe400b483a984c12a11f080df145b2c1c",
+      "generation": "023f29132ea41d5a262269b46355556baf0df8dc49e1c2cceaac8711819b01fe",
+      "catalog_digest": "023f29132ea41d5a262269b46355556baf0df8dc49e1c2cceaac8711819b01fe",
       "tools": [
         {
           "remote": true,
@@ -7758,10 +7706,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -7840,10 +7784,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -8791,8 +8731,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "15c33e2f5c997be2f4d6b24ceb01556db73e8405e690944cd34743d8db0f8736",
-      "catalog_digest": "15c33e2f5c997be2f4d6b24ceb01556db73e8405e690944cd34743d8db0f8736",
+      "generation": "04a3575a91dd64306d218f42bb85ab0cdad46068a025d7b9ace3caa1c9939c52",
+      "catalog_digest": "04a3575a91dd64306d218f42bb85ab0cdad46068a025d7b9ace3caa1c9939c52",
       "tools": [
         {
           "remote": true,
@@ -8802,10 +8742,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -8884,10 +8820,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -9829,8 +9761,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "79aa7029fab9193224412ab9178512793aeee004ecac7adeec73021f8232746f",
-      "catalog_digest": "79aa7029fab9193224412ab9178512793aeee004ecac7adeec73021f8232746f",
+      "generation": "12945ac95dcc07c66a1a050e2cd80e0b14cee912fa9b2475293fadf2f5f37146",
+      "catalog_digest": "12945ac95dcc07c66a1a050e2cd80e0b14cee912fa9b2475293fadf2f5f37146",
       "tools": [
         {
           "remote": true,
@@ -9840,10 +9772,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -9992,10 +9920,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -11061,8 +10985,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "3698bc3c092baadfa603adc7e2ab5ddd92171c954716d196f6ffef42e94d6cc9",
-      "catalog_digest": "3698bc3c092baadfa603adc7e2ab5ddd92171c954716d196f6ffef42e94d6cc9",
+      "generation": "4ede2f0a9447235e5eac151c98b0aefec5bb21b5a6a68d956cc86852a8ef5cee",
+      "catalog_digest": "4ede2f0a9447235e5eac151c98b0aefec5bb21b5a6a68d956cc86852a8ef5cee",
       "tools": [
         {
           "remote": true,
@@ -11072,10 +10996,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -11224,10 +11144,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -12295,8 +12211,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "9683c9a7944055eec01f2bdcca671896b16175c62459d9e9d6210c26d22af8bc",
-      "catalog_digest": "9683c9a7944055eec01f2bdcca671896b16175c62459d9e9d6210c26d22af8bc",
+      "generation": "08dec088df3b878efd857e1330fd1c5bea6f7883296c3af8b98cc4cad86e8fce",
+      "catalog_digest": "08dec088df3b878efd857e1330fd1c5bea6f7883296c3af8b98cc4cad86e8fce",
       "tools": [
         {
           "name": "powershell",
@@ -12378,10 +12294,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -13448,8 +13360,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "46ecd427c80864606c0eb5c68f9b295289d8d19b65f237d9a54eb548eea31c24",
-      "catalog_digest": "46ecd427c80864606c0eb5c68f9b295289d8d19b65f237d9a54eb548eea31c24",
+      "generation": "fcf697bc2489c9821376174df464075328a68ef6e89647b621c384208f2e492b",
+      "catalog_digest": "fcf697bc2489c9821376174df464075328a68ef6e89647b621c384208f2e492b",
       "tools": [
         {
           "remote": true,
@@ -13459,10 +13371,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -13611,10 +13519,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -14632,8 +14536,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "76b16a3013e4e4f2c2f1ae0eac55018e5f9191621c9e718df7d07dd788be17f8",
-      "catalog_digest": "76b16a3013e4e4f2c2f1ae0eac55018e5f9191621c9e718df7d07dd788be17f8",
+      "generation": "4a4189c3cc28b3e0790c87be257a1fd3ff942b60e4e32e35c4c8446e8424daa7",
+      "catalog_digest": "4a4189c3cc28b3e0790c87be257a1fd3ff942b60e4e32e35c4c8446e8424daa7",
       "tools": [
         {
           "remote": true,
@@ -14643,10 +14547,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -14795,10 +14695,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -15814,8 +15710,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "57f1f0a993aa96385f034fcf3467e37f198852ac9df74cff768ae92a324e3770",
-      "catalog_digest": "57f1f0a993aa96385f034fcf3467e37f198852ac9df74cff768ae92a324e3770",
+      "generation": "e1af75b4297b33d75c1d929a25dcb0e1bd5e49187f9efe980ba32773f3d58020",
+      "catalog_digest": "e1af75b4297b33d75c1d929a25dcb0e1bd5e49187f9efe980ba32773f3d58020",
       "tools": [
         {
           "remote": true,
@@ -15825,10 +15721,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -15977,10 +15869,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -16937,8 +16825,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "4ddb9ccb5c649f5fa22313e980abc92e798e3c0305dc3f23399b7c09b2684f5f",
-      "catalog_digest": "4ddb9ccb5c649f5fa22313e980abc92e798e3c0305dc3f23399b7c09b2684f5f",
+      "generation": "44f60e8aabab27459c5e24ed955112906617d392154405b921c32afe89125d0f",
+      "catalog_digest": "44f60e8aabab27459c5e24ed955112906617d392154405b921c32afe89125d0f",
       "tools": [
         {
           "remote": true,
@@ -16948,10 +16836,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -17100,10 +16984,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -18057,8 +17937,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "5c9ea7b41bc5edce51ff8c551acb487f5f896efe9281c513340aa309569a9c37",
-      "catalog_digest": "5c9ea7b41bc5edce51ff8c551acb487f5f896efe9281c513340aa309569a9c37",
+      "generation": "dd3cc311ef47f92a6ff1db046ed184b1910ee2c03d98dabe76e34031088e2b79",
+      "catalog_digest": "dd3cc311ef47f92a6ff1db046ed184b1910ee2c03d98dabe76e34031088e2b79",
       "tools": [
         {
           "remote": true,
@@ -18068,10 +17948,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -18220,10 +18096,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
@@ -19172,8 +19044,8 @@
       "version": "0.58.1"
     },
     "reply": {
-      "generation": "7ae5dabc468bc49ee568ce801d77a5415a253b1eb98709862c6ab327350f1cd2",
-      "catalog_digest": "7ae5dabc468bc49ee568ce801d77a5415a253b1eb98709862c6ab327350f1cd2",
+      "generation": "b685793444189cdd2c5d8e171af6ab35f1d8dd36e2f990fbfa3c3afc5dc5204a",
+      "catalog_digest": "b685793444189cdd2c5d8e171af6ab35f1d8dd36e2f990fbfa3c3afc5dc5204a",
       "tools": [
         {
           "remote": true,
@@ -19183,10 +19055,6 @@
           "modes": [
             "classic",
             "codemode"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "mutating",
@@ -19335,10 +19203,6 @@
             "classic",
             "codemode",
             "flow"
-          ],
-          "result_ops": [
-            "prepend",
-            "append"
           ],
           "result_format": "tool-result/v1",
           "execution_mode": "pure",

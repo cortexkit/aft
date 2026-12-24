@@ -15,6 +15,10 @@ type Words = [Option<String>];
 /// parser, never searched inside arguments, scripts, or quoted prose.
 #[doc(hidden)]
 pub fn is_synthetic_load(source: &str) -> bool {
+    super::scan_limit::within(source, || runs_synthetic_load(source)).0
+}
+
+fn runs_synthetic_load(source: &str) -> bool {
     let Some(tree) = parse_tree_best_effort(source) else {
         return false;
     };
@@ -134,6 +138,9 @@ pub(super) fn executable_words(
     let mut words = words.to_vec();
     let mut indirect = false;
     'wrappers: loop {
+        if super::scan_limit::expired() {
+            return None;
+        }
         let name = command_name(&words, fold_executable_case)?;
         let name = name.as_ref();
         let index = match name {

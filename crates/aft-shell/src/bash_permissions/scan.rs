@@ -7,34 +7,60 @@ use tree_sitter::{Node, Tree};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
-use super::{indirect::ShellSyntax, PermissionScanHost};
+use super::scan_report::{self, Reason};
+use super::{indirect::ShellSyntax, scan_limit, PermissionScanHost};
 
-use super::{arity, Directories, PermissionAsk, PermissionKind};
+use super::command_ask::{push_bash_ask, stable_always};
+use super::git_subcommand::GitCommand;
+use super::{Directories, PermissionAsk, PermissionKind};
 
 type OmittedTargets = Vec<AccessGrant>;
 
+/// What the scan before a sandbox escape found beside its asks.
+#[derive(Debug, Default)]
+pub struct EscapeTargets {
+    /// Targets and trees for which the scan asks nothing.
+    pub omitted: OmittedTargets,
+    /// Trees of which a command prints only names and sizes, such as `find`.
+    pub listed: OmittedTargets,
+    /// Files and folders that a wildcard matched directly, without a link.
+    pub matched: Vec<PathBuf>,
+}
+
 thread_local! {
-    static OMITTED_TARGETS: RefCell<Option<OmittedTargets>> = const { RefCell::new(None) };
+    static OMITTED_TARGETS: RefCell<Option<EscapeTargets>> = const { RefCell::new(None) };
 }
 
 /// Capture the paths and recursive scopes that the ordinary asks omit. The
 /// escape preflight checks these against hard floors before asking for approval.
 pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTargets) {
-    struct Restore(Option<OmittedTargets>);
+    let (result, mut targets) = capture_escape_targets(scan);
+    targets.omitted.append(&mut targets.listed);
+    (result, targets.omitted)
+}
+
+/// [`capture_omitted_targets`], with the targets told apart.
+pub fn capture_escape_targets<T>(scan: impl FnOnce() -> T) -> (T, EscapeTargets) {
+    struct Restore(Option<EscapeTargets>);
     impl Drop for Restore {
         fn drop(&mut self) {
             OMITTED_TARGETS.replace(std::mem::take(&mut self.0));
         }
     }
-    let _restore = Restore(OMITTED_TARGETS.replace(Some(Vec::new())));
+    let _restore = Restore(OMITTED_TARGETS.replace(Some(EscapeTargets::default())));
     let result = scan();
     (result, OMITTED_TARGETS.replace(None).unwrap_or_default())
 }
 
 mod cd_fallback;
+mod cd_words;
+use cd_words::*;
 pub(super) mod escape_arguments;
 #[cfg(unix)]
+mod expanded_line;
+#[cfg(unix)]
 mod home_words;
+pub(super) mod known_start;
 #[cfg(unix)]
 mod list_arguments;
 mod operands;
@@ -47,10 +73,15 @@ pub use escape_arguments::{
 #[cfg(unix)]
 pub use list_arguments::capture_list_argument_targets;
 pub use written_paths::{assigned_credential_env_name, written_path_targets};
+mod named_directories;
 pub(super) mod recursive_operands;
+mod unpacked_links;
 mod unreadable_paths;
+use named_directories::may_name_outside_path;
+pub(super) use named_directories::name_directories;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 pub(super) use process_path::ProcessPath;
+pub(super) use unreadable_paths::KnownVars;
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
@@ -192,7 +223,10 @@ pub(super) enum LaunchSyntax {
 
 /// Select the grammar, and keep path resolution in the same interpreter for
 /// the duration of the scan.
-fn with_launch_shell<T>(use_mxc_shell: bool, scan: impl FnOnce(Option<LaunchSyntax>) -> T) -> T {
+pub(super) fn with_launch_shell<T>(
+    use_mxc_shell: bool,
+    scan: impl FnOnce(Option<LaunchSyntax>) -> T,
+) -> T {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
         return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
@@ -369,7 +403,7 @@ pub fn scan_with_project_root_for_sandbox(
     })
 }
 
-fn default_shell_syntax() -> ShellSyntax {
+pub(super) fn default_shell_syntax() -> ShellSyntax {
     crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash)
         .as_deref()
         .map_or(ShellSyntax::Posix, shell_syntax)
@@ -464,7 +498,7 @@ pub(super) fn scan_with_syntax_and_names(
 
 /// Whether the launched shell may inherit a `CDPATH` from this process or
 /// from the names it is known to get.
-fn inherited_cdpath(launch_names: Option<&HashSet<String>>) -> bool {
+pub(super) fn inherited_cdpath(launch_names: Option<&HashSet<String>>) -> bool {
     std::env::var_os("CDPATH").is_some_and(|value| !value.is_empty())
         || launch_names.is_some_and(|names| names.contains("CDPATH"))
 }
@@ -484,150 +518,56 @@ fn scan_with_cdpath(
 ) -> Vec<PermissionAsk> {
     let project_root = resolve_existing(project_root);
     let cwd = resolve_existing(cwd);
-    // Listing the folders that the line's patterns match has one budget for
-    // the whole scan (see `glob_matches`).
-    let asks = super::glob_matches::with_scan_budget(|| {
-        super::created_links::scan_line(
-            || {
-                scan_at_depth(
-                    command,
-                    Some(&project_root),
-                    Some(cwd.clone()),
-                    read_exemption,
-                    0,
-                    false,
-                    false,
-                    false,
-                    syntax,
-                    syntax,
-                    names,
-                    launch_names,
-                    cdpath,
-                    unreadable_paths::KnownVars::ALL,
-                )
-            },
-            || vec![parse_failed_ask(true)],
-            |mut asks, earlier| {
-                let mut seen = HashSet::new();
-                for ask in std::mem::take(&mut asks).into_iter().chain(earlier) {
-                    push_ask(&mut asks, &mut seen, ask);
-                }
-                asks
-            },
-        )
+    let scan = |command: &str| {
+        // Listing the folders that the line's patterns match has one budget for
+        // the whole scan (see `glob_matches`).
+        super::glob_matches::with_scan_budget(|| {
+            super::created_links::scan_line(
+                || {
+                    scan_at_depth(
+                        command,
+                        Some(&project_root),
+                        Some(cwd.clone()),
+                        read_exemption,
+                        0,
+                        false,
+                        false,
+                        false,
+                        syntax,
+                        syntax,
+                        names,
+                        launch_names,
+                        cdpath,
+                        KnownVars::ALL,
+                    )
+                },
+                || vec![parse_failed_ask(true)],
+                |mut asks, earlier| {
+                    let mut seen = HashSet::new();
+                    for ask in std::mem::take(&mut asks).into_iter().chain(earlier) {
+                        push_ask(&mut asks, &mut seen, ask);
+                    }
+                    asks
+                },
+            )
+        })
+    };
+    let (asks, stopped) = scan_limit::within(command, || {
+        #[cfg(unix)]
+        let written_out = expanded_line::scan(command, &cwd, syntax, cdpath, &scan);
+        #[cfg(not(unix))]
+        let written_out = None;
+        let asks = written_out.unwrap_or_else(|| scan(command));
+        name_directories(command, asks, &project_root, &cwd)
     });
-    name_directories(command, asks, &project_root, &cwd)
-}
-
-impl Directories {
-    fn add(&mut self, target: &AccessGrant) {
-        let pattern = external_pattern(target);
-        if self.directories.contains(&pattern) {
-            return;
-        }
-        if !super::path_resolution::differs_per_process(&target.path) {
-            self.savable_directories.push(pattern.clone());
-        }
-        self.directories.push(pattern);
-    }
-
-    /// One reading without a list makes the list of the other incomplete.
-    fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
-        let (mut all, more) = (first?, second?);
-        for (all, more) in [
-            (&mut all.directories, more.directories),
-            (&mut all.savable_directories, more.savable_directories),
-        ] {
-            for pattern in more {
-                if !all.contains(&pattern) {
-                    all.push(pattern);
-                }
-            }
-        }
-        Some(all)
-    }
-}
-
-/// Add the starting folder to the targets of each unreadable ask, and name the
-/// folders of these targets. A folder that has its own ask is not added again.
-/// An ask without the field stands for a text that was not read. It gets no
-/// list if the text can name an outside path, because the list would not have it.
-pub(super) fn name_directories(
-    command: &str,
-    mut asks: Vec<PermissionAsk>,
-    project_root: &Path,
-    cwd: &Path,
-) -> Vec<PermissionAsk> {
-    let external: Vec<PermissionAsk> = asks
-        .iter()
-        .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
-        .cloned()
-        .collect();
-    let start = external_target(project_root, cwd, AccessOperation::Write, None).filter(|start| {
-        !external
-            .iter()
-            .flat_map(|ask| &ask.targets)
-            .any(|target| same_external_target(target, start))
-    });
-    for ask in asks.iter_mut().filter(|ask| ask.unreadable) {
-        if let Some(start) = &start {
-            ask.targets
-                .retain(|target| !same_external_target(target, start));
-            ask.targets.insert(0, start.clone());
-        }
-        if ask.directories.is_none() && may_name_outside_path(command, project_root) {
-            continue;
-        }
-        let asked = |pattern: &String| external.iter().any(|ask| ask.patterns.contains(pattern));
-        let mut known = ask.directories.take().unwrap_or_default();
-        for target in &ask.targets {
-            known.add(target);
-        }
-        known.directories.retain(|pattern| !asked(pattern));
-        known.savable_directories.retain(|pattern| !asked(pattern));
-        ask.directories = Some(known);
+    if stopped {
+        scan_report::limit_reached();
+        escape_arguments::mark_unplaced_relative();
+        #[cfg(unix)]
+        list_arguments::mark_unknown();
+        return vec![parse_failed_ask(true)];
     }
     asks
-}
-
-/// Whether a text can have an absolute path outside the project. Quotes are
-/// only removed, so each doubt counts as such a path.
-fn may_name_outside_path(command: &str, project_root: &Path) -> bool {
-    const BEFORE_PATH: &str = "=:<>(){},;&|`";
-    // An escape can hide the start of a path.
-    if command.contains("$'\\") || (cfg!(windows) && command.contains(":\\")) {
-        return true;
-    }
-    // The home folder is usually outside the project.
-    if command.contains("$HOME") || command.contains("${HOME") {
-        return true;
-    }
-    let text = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
-    let ends_word = |ch: char| ch.is_whitespace() || BEFORE_PATH.contains(ch);
-    let mut before = ' ';
-    text.char_indices().any(|(at, ch)| {
-        let starts_path = matches!(ch, '/' | '~') && ends_word(before);
-        before = ch;
-        if !starts_path {
-            return false;
-        }
-        let word = text[at..].split(ends_word).next().unwrap_or_default();
-        let Some(word) = expand_tilde_prefix(word) else {
-            return true;
-        };
-        let path = aft_base::git_root_resolution::expand_tilde(&word);
-        // A quoted blank can stand before a later `..`, so the word is not enough.
-        if text.contains("/..") {
-            return true;
-        }
-        match literal_path_target(&path.to_string_lossy(), None) {
-            PathArgTarget::None => false,
-            PathArgTarget::Path(path) => {
-                external_target(project_root, &path, AccessOperation::Write, None).is_some()
-            }
-            _ => true,
-        }
-    })
 }
 
 /// `path_syntax` is the shell whose builtin names run without a `PATH`
@@ -649,9 +589,13 @@ fn scan_at_depth(
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
-    known_vars: unreadable_paths::KnownVars,
+    known_vars: KnownVars,
 ) -> Vec<PermissionAsk> {
-    if depth > super::indirect::MAX_DEPTH {
+    let too_deep = depth > super::indirect::MAX_DEPTH;
+    if too_deep || scan_limit::expired() {
+        if too_deep {
+            scan_report::note(Reason::TooComplex, None);
+        }
         return vec![parse_failed_ask(true)];
     }
     // Code a launcher starts in a per-process folder has no folder the scan
@@ -684,6 +628,7 @@ fn scan_at_depth(
     if !super::readability::trusted_boundaries(root, source, syntax) {
         return vec![parse_failed_ask(true)];
     }
+    scan_report::parts(root, command, source);
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
@@ -707,6 +652,14 @@ fn scan_at_depth(
             ask.directories = folders;
         }
         ask
+    };
+    // The ask of a scan that ends before it has read each command. It names no
+    // place, but a report still tells the ones that are known.
+    let give_up = || {
+        if scan_report::active() {
+            recover_permission_ask();
+        }
+        parse_failed_ask(true)
     };
     let Some(readable) = super::readability::check(
         root,
@@ -732,6 +685,7 @@ fn scan_at_depth(
                 &command_nodes,
                 &heredoc_args,
             );
+            placements.collect_values(root, source);
         }
         return vec![recover_permission_ask()];
     };
@@ -745,6 +699,9 @@ fn scan_at_depth(
             cdpath,
         )
     });
+    if let Some(placements) = &escape_placements {
+        placements.collect_values(root, source);
+    }
     // Input redirects of a line that writes through `/dev/stdin` and its kin
     // may be written (see `descriptor_aliases`).
     let runs_code = command_nodes.iter().any(|node| {
@@ -1014,7 +971,10 @@ fn scan_at_depth(
             super::created_links::at(position);
         }
     };
-    for node in command_nodes {
+    for node in command_nodes.iter().copied() {
+        if scan_limit::expired() {
+            break;
+        }
         line_order.record(std::mem::take(&mut changed_by_previous));
         while let Some((statement, subject)) =
             compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
@@ -1031,7 +991,7 @@ fn scan_at_depth(
         // Readability already refused unclear boundaries after a redirect
         // target; check again so argv can't silently lose a word.
         if super::redirect_args::arguments(node, source).is_none() {
-            return vec![parse_failed_ask(true)];
+            return vec![give_up()];
         }
         let mut parts = command_parts(source, node);
         let recovered = heredoc_args.get(&node);
@@ -1213,6 +1173,10 @@ fn scan_at_depth(
                 .collect();
             let parts = &path_parts;
             let words: Vec<&str> = parts[1..].iter().map(|part| part.text.as_str()).collect();
+            // `find … -exec cp -t notes {} +`: without the words that `find`
+            // adds, the command seems to copy nothing.
+            unreadable |=
+                omitted.is_some() && capturing_omitted_targets() && matches!(head, "cp" | "rsync");
             // A program the command runs from a file (`bash x.sh`,
             // `make -f f`) is read from it, as `source` reads its file.
             for file in readable.code_files(node) {
@@ -1320,6 +1284,7 @@ fn scan_at_depth(
                     for (word, operation, kind) in
                         file_operands(head, &parts, &words, cwd, &settled)
                     {
+                        word.report_start(cwd, KnownVars::ALL, operation);
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
                             push_scoped_external_path(
@@ -1360,10 +1325,24 @@ fn scan_at_depth(
                     let extra = recovered.map_or(&[][..], Vec::as_slice);
                     let readers =
                         super::working_directory::recursive_reads(node, source, extra, head);
+                    let names_read = pipes_names_on(node, source);
                     for cwd in tracked.bases() {
+                        let folders = unpacked_links::targets(head, &words, cwd);
+                        unreadable |= folders.is_none();
+                        for folder in folders.into_iter().flatten() {
+                            push_external_path(
+                                &mut asks,
+                                &mut seen,
+                                project_root,
+                                &folder,
+                                AccessOperation::Write,
+                                None,
+                            );
+                        }
                         match recursive_operands::collect(
                             head,
                             &words,
+                            names_read,
                             &readers,
                             cwd,
                             &settled,
@@ -1384,6 +1363,8 @@ fn scan_at_depth(
                         continue;
                     }
                     for cwd in tracked.bases() {
+                        let vars = KnownVars::ALL;
+                        super::folder_options::report_start(&folder, cwd, vars);
                         let mut report = |path: &Path| {
                             push_external_path(
                                 &mut asks,
@@ -1571,6 +1552,12 @@ fn scan_at_depth(
             }
         }
         let canonical = super::indirect::normalized_words(&typed);
+        let git = (head == "git" && !function_call)
+            .then(|| GitCommand::bash(&typed, &canonical))
+            .flatten();
+        let always = git
+            .as_ref()
+            .map_or_else(|| stable_always(&canonical), |git| git.always(head));
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(source, name));
@@ -1589,14 +1576,17 @@ fn scan_at_depth(
             extra.retain(|pattern| *pattern != normalized);
             if !patterns.contains(&normalized) {
                 if patterns.len() == 1 {
-                    push_bash_ask(&mut asks, &mut seen, vec![normalized], &canonical);
+                    push_bash_ask(&mut asks, &mut seen, vec![normalized], always.clone());
                 } else {
                     patterns.insert(1, normalized);
                 }
             }
         }
         patterns.extend(extra);
-        push_bash_ask(&mut asks, &mut seen, patterns, &canonical);
+        if let Some(git) = &git {
+            git.add_patterns(head, &mut patterns);
+        }
+        push_bash_ask(&mut asks, &mut seen, patterns, always);
 
         // After the line changes `PATH`, a bare name may run a file in any
         // folder it added: ask for the program by each such place inside
@@ -1608,7 +1598,7 @@ fn scan_at_depth(
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}
-                super::path_lookup::Lookup::Unknown => return vec![parse_failed_ask(true)],
+                super::path_lookup::Lookup::Unknown => return vec![give_up()],
                 super::path_lookup::Lookup::Folders(folders) => {
                     for (folder, cwd) in folders.iter().flat_map(|folder| {
                         tracked.bases().into_iter().map(move |cwd| (folder, cwd))
@@ -1622,7 +1612,7 @@ fn scan_at_depth(
                             .as_deref()
                             .and_then(resolve_physical)
                         else {
-                            return vec![parse_failed_ask(true)];
+                            return vec![give_up()];
                         };
                         if !within(&place, project_root) && !super::path_lookup::writable(&place) {
                             continue;
@@ -1638,14 +1628,14 @@ fn scan_at_depth(
                             &mut asks,
                             &mut seen,
                             host_patterns(&argv, Some(0..head_len), names),
-                            &candidate,
+                            stable_always(&candidate),
                         );
                     }
                 }
             }
         }
 
-        for script in readable.delegated(node) {
+        for (number, script) in readable.delegated(node).iter().enumerate() {
             let local_project = local_project.filter(|_| !script.remote);
             // A launcher that moves to a folder (`env -C`, `sudo -D`) runs
             // the code there, so the nested scan starts in it and checks it
@@ -1687,7 +1677,7 @@ fn scan_at_depth(
                 None => path_syntax,
                 Some(own) => own,
             };
-            let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
+            let scan = || {
                 scan_at_depth(
                     &script.code,
                     local_project,
@@ -1709,6 +1699,9 @@ fn scan_at_depth(
                     *nested_vars
                         .get_or_init(|| known_vars.after(&super::heredoc::preorder(root), source)),
                 )
+            };
+            let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
+                scan_report::started(node, number, script, scan)
             });
             for ask in nested {
                 if ask.copy_budget_only {
@@ -1764,7 +1757,12 @@ fn scan_at_depth(
             let enclosed = format!("{} {suffix}", patterns[0]);
             patterns.push(enclosed);
         }
-        push_bash_ask(&mut asks, &mut seen, patterns, &[head.to_owned()]);
+        push_bash_ask(
+            &mut asks,
+            &mut seen,
+            patterns,
+            stable_always(&[head.to_owned()]),
+        );
     }
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
@@ -1790,6 +1788,7 @@ fn scan_at_depth(
 
 /// The ask for exactly `command`, with nothing to allow always.
 fn exact_command_ask(command: &str, input_tail: bool, quoted_argv_time: bool) -> PermissionAsk {
+    scan_report::note(Reason::Dynamic, None);
     // Even an exact approval must omit the word added for launcher analysis.
     let visible_command = if input_tail {
         super::indirect::without_input_word(command)
@@ -1829,7 +1828,8 @@ fn permission_tree(command: &str) -> Option<(Tree, Option<String>)> {
     if let Some(tree) = parse_tree(command) {
         Some((tree, None))
     } else {
-        super::heredoc::opener::repair(command).map(|(tree, repaired)| (tree, Some(repaired)))
+        scan_report::parsed(super::heredoc::opener::repair(command))
+            .map(|(tree, repaired)| (tree, Some(repaired)))
     }
 }
 
@@ -2755,6 +2755,9 @@ fn walk_shell_commands_with_tracking(
         targets: &mut Targets<'_>,
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> bool {
+        if scan_limit::expired() {
+            return true;
+        }
         if matches!(node.kind(), "command_substitution" | "process_substitution") {
             let _ = evaluate(node, source, incoming.clone(), targets, known_directory);
             return true;
@@ -2921,7 +2924,7 @@ fn walk_shell_commands_with_tracking(
         targets: &mut Targets<'_>,
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> Flow {
-        if incoming.is_empty() {
+        if incoming.is_empty() || scan_limit::expired() {
             return Flow::success(incoming);
         }
         if matches!(
@@ -3278,8 +3281,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
         // A bare `==` or `=~` argument and the `regex` token after it are
         // literal words to bash (see `readability`), so they stay in argv too.
         // So does every other argument, such as a process substitution.
-        if arguments.contains(&child)
-            || is_dynamic_node(child)
+        if is_dynamic_node(child)
             || matches!(
                 child.kind(),
                 "command_name"
@@ -3293,6 +3295,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
                     | "=="
                     | "=~"
             )
+            || arguments.contains(&child)
         {
             out.push(child);
         }
@@ -3434,13 +3437,41 @@ enum RedirectTarget {
         input_only: bool,
         descriptor: Option<u32>,
     },
-    RelativeToUnknown,
-    /// A target the scan can't spell out; `input_only` and `descriptor` as
-    /// for `Path`.
-    Dynamic {
+    /// A target in an unknown folder: the word as written, and `input_only` and
+    /// `descriptor` as for `Path`.
+    RelativeToUnknown {
+        word: String,
         input_only: bool,
         descriptor: Option<u32>,
     },
+    /// A target the scan can't spell out, with the same members.
+    Dynamic {
+        word: String,
+        input_only: bool,
+        descriptor: Option<u32>,
+    },
+}
+
+impl RedirectTarget {
+    /// Tell the report of the scan the certain start of a target whose rest is
+    /// unknown. `cwd` is the folder in which the shell opens it.
+    fn report_start(&self, cwd: Option<&Path>, vars: KnownVars) {
+        let (Self::RelativeToUnknown {
+            word,
+            input_only,
+            descriptor,
+        }
+        | Self::Dynamic {
+            word,
+            input_only,
+            descriptor,
+        }) = self
+        else {
+            return;
+        };
+        let reads_only = *input_only && !super::descriptor_aliases::reopens(*descriptor);
+        known_start::report(word, cwd, vars, redirect_operation(reads_only));
+    }
 }
 
 pub(super) enum PathArgTarget {
@@ -3494,7 +3525,7 @@ fn push_redirect_target(
             let operation = redirect_operation(reads_only(input_only, descriptor));
             path.push(asks, seen, operation, GrantKind::File);
         }
-        RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
+        RedirectTarget::RelativeToUnknown { .. } => *unknown_cwd = true,
         // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
         // anywhere, so a write to it asks for the exact command. Reading
         // one asks nothing more, unless the line may write its input files
@@ -3502,8 +3533,9 @@ fn push_redirect_target(
         RedirectTarget::Dynamic {
             input_only,
             descriptor,
+            ..
         } if !reads_only(input_only, descriptor) => *unknown_cwd = true,
-        RedirectTarget::Dynamic { .. } => {}
+        RedirectTarget::Dynamic { .. } => scan_report::note(Reason::Dynamic, None),
     }
 }
 
@@ -3579,7 +3611,7 @@ pub(super) fn redirect_wrapper(command: Node<'_>) -> Option<(Node<'_>, Node<'_>)
     // carry this wrapper: only their last command owns the trailing
     // redirect, in the directory in effect for that command.
     let mut body = command;
-    while let Some(parent) = body.parent() {
+    while let Some(parent) = body.parent().filter(|_| !scan_limit::expired()) {
         match parent.kind() {
             "redirected_statement" if parent.child_by_field_name("body") == Some(body) => {
                 return Some((parent, body));
@@ -3623,7 +3655,11 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
-    collect_redirect_targets_with(source, node, &|text| path_arg_target(text, cwd), on_target);
+    let resolve = |text: &str| path_arg_target(text, cwd);
+    collect_redirect_targets_with(source, node, &resolve, &mut |target| {
+        target.report_start(cwd, KnownVars::ALL);
+        on_target(target);
+    });
 }
 
 fn collect_redirect_targets_with(
@@ -3672,6 +3708,7 @@ fn collect_redirect_targets_with(
                 // text is input.
                 if file_redirect {
                     on_target(RedirectTarget::Dynamic {
+                        word: node_text(source, child).to_owned(),
                         input_only,
                         descriptor,
                     });
@@ -3707,9 +3744,16 @@ fn collect_redirect_targets_with(
                         }
                     }
                     PathArgTarget::RelativeToUnknown => {
-                        on_target(RedirectTarget::RelativeToUnknown);
+                        // The text of a here-string names no file.
+                        let word = if file_redirect { text } else { "" };
+                        on_target(RedirectTarget::RelativeToUnknown {
+                            word: word.to_owned(),
+                            input_only,
+                            descriptor,
+                        });
                     }
                     PathArgTarget::Dynamic if file_redirect => on_target(RedirectTarget::Dynamic {
+                        word: text.to_owned(),
                         input_only,
                         descriptor,
                     }),
@@ -3870,6 +3914,21 @@ fn runs_unseen_code(readable: &super::readability::Readable, source: &str, node:
     }
 }
 
+/// Whether a later stage of the pipeline around `node` may open the files
+/// whose names `node` prints.
+fn pipes_names_on(node: Node<'_>, source: &str) -> bool {
+    let mut outer = node.parent();
+    while let Some(parent) = outer.filter(|parent| parent.kind() != "pipeline") {
+        outer = parent.parent();
+    }
+    outer.is_some_and(|pipeline| {
+        let text = node_text(source, pipeline);
+        ["xargs", "while", "parallel", "for ", "$(", "`"]
+            .iter()
+            .any(|word| text.contains(word))
+    })
+}
+
 /// Follows the directory change of `command cd ...`, `command pushd ...` or
 /// `command popd ...` (also behind further `command` words), given the words
 /// of the `command` call. `-v` and `-V` only print, and any other program
@@ -3913,219 +3972,6 @@ fn track_command_cwd_change(
             }
         }
     }
-}
-
-/// One argument word of `cd` that bash passes as exactly one argument.
-enum CdWord<'a> {
-    /// A word without expansions, after quote removal.
-    Literal(String),
-    /// A word that is not an option and whose expansions give one word: an
-    /// unquoted tilde prefix, or `$HOME` and `$PWD` inside double quotes.
-    /// Kept as written for [`path_arg_target`].
-    Expanded(&'a str),
-}
-
-/// The words after `cd`, or `None` when one of them has an expansion that
-/// may give no argument, several, or an option (`$x` unquoted, `"$@"`,
-/// `${x}`, `$(…)`, backquotes, a glob).
-fn cd_words(parts: &[Part]) -> Option<Vec<CdWord<'_>>> {
-    parts
-        .iter()
-        .skip(1)
-        .map(|part| {
-            let raw = part.text.as_str();
-            if let Some(word) = crate::bash_parse::decode_literal_word(raw) {
-                Some(CdWord::Literal(word))
-            } else if (unquoted_tilde_prefix(raw)
-                && crate::bash_parse::decode_literal_word(&format!("\\{raw}")).is_some())
-                || quoted_home_or_pwd(raw)
-            {
-                Some(CdWord::Expanded(raw))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Whether every expansion in `raw` is `$HOME`, `${HOME}`, `$PWD` or
-/// `${PWD}` inside double quotes, so the word stays one argument, and the
-/// word can't start with `-` (HOME doesn't; PWD is absolute).
-fn quoted_home_or_pwd(raw: &str) -> bool {
-    let home_is_safe = std::env::var("HOME").is_ok_and(|home| !home.starts_with('-'));
-    let mut rest = raw;
-    let mut plain = String::new();
-    let mut quoted = false;
-    let mut found = false;
-    while let Some(ch) = rest.chars().next() {
-        if quoted && ch == '$' {
-            let Some((name, after)) = ["$HOME", "${HOME}", "$PWD", "${PWD}"]
-                .into_iter()
-                .filter_map(|name| Some((name, rest.strip_prefix(name)?)))
-                .find(|(name, after)| {
-                    name.ends_with('}')
-                        || !after
-                            .starts_with(|next: char| next.is_ascii_alphanumeric() || next == '_')
-                })
-            else {
-                return false;
-            };
-            if name.contains("HOME") && !home_is_safe {
-                return false;
-            }
-            plain.push('x');
-            found = true;
-            rest = after;
-            continue;
-        }
-        if ch == '\\' {
-            plain.push(ch);
-            rest = &rest[1..];
-            if let Some(next) = rest.chars().next() {
-                plain.push(next);
-                rest = &rest[next.len_utf8()..];
-            }
-            continue;
-        }
-        if ch == '\'' && !quoted {
-            let Some(end) = rest[1..].find('\'') else {
-                return false;
-            };
-            plain.push_str(&rest[..end + 2]);
-            rest = &rest[end + 2..];
-            continue;
-        }
-        if ch == '"' {
-            quoted = !quoted;
-        }
-        plain.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    found && crate::bash_parse::decode_literal_word(&plain).is_some()
-}
-
-/// The operands of a `cd` call: options end at `--` or at the first word
-/// that is not an option, and every word after that is an operand.
-fn cd_operands<'w, 'a>(words: &'w [CdWord<'a>]) -> &'w [CdWord<'a>] {
-    for (index, word) in words.iter().enumerate() {
-        match word {
-            CdWord::Literal(word) if word == "--" => return &words[index + 1..],
-            CdWord::Literal(word) if word.starts_with('-') && word.len() > 1 => {}
-            _ => return &words[index..],
-        }
-    }
-    &[]
-}
-
-/// Whether a `cd` with these words follows symlinks physically: its last
-/// `-L` or `-P` option, logical by default. The line can't turn on
-/// `set -o physical` (that `set` is unreadable), and the bash tool's shell
-/// can't inherit it (`SHELLOPTS` is refused).
-fn cd_physical(words: &[CdWord<'_>]) -> bool {
-    let mut physical = false;
-    for word in words {
-        match word {
-            CdWord::Literal(word) if word == "--" => break,
-            CdWord::Literal(word) if word.starts_with('-') && word.len() > 1 => {
-                for flag in word.chars().skip(1) {
-                    match flag {
-                        'L' => physical = false,
-                        'P' => physical = true,
-                        _ => {}
-                    }
-                }
-            }
-            _ => break,
-        }
-    }
-    physical
-}
-
-/// [`cd_destination`] for an operand after quote removal and expansion.
-fn cd_text_destination(
-    text: &str,
-    cwd: Option<&Path>,
-    physical: bool,
-    settled: super::created_links::Settled<'_>,
-) -> Option<PathBuf> {
-    cd_destination(cd_joined(text, cwd)?, physical, settled)
-}
-
-/// The `cd` operand `text`, after quote removal and expansion, as an
-/// absolute path that still has its `..`.
-fn cd_joined(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    let text = match super::msys_path::to_native(text) {
-        super::msys_path::Native::Same => text.to_owned(),
-        super::msys_path::Native::Mapped(native) => native,
-        super::msys_path::Native::Unknown => return None,
-    };
-    if drive_relative(&text) {
-        return None;
-    }
-    let joined = joined_path(&text, cwd)?;
-    (!super::msys_path::leaves_root(&joined)).then_some(joined)
-}
-
-/// `$PWD` after `cd` to `joined`, the operand joined to the old `$PWD`.
-/// Bash's default `cd -L` folds `..` against `$PWD` as text before any
-/// symlink is followed: with `deep -> sub/inner`, `cd deep/..` enters the
-/// project folder, not `sub`, and after `cd deep` a `cd ..` does the same.
-/// `cd -P` follows links the way the kernel does, and `$PWD` gets the
-/// physical path. `resolve` follows the links.
-fn cd_pwd(
-    joined: &Path,
-    physical: bool,
-    resolve: impl FnOnce(&Path) -> Option<PathBuf>,
-) -> Option<PathBuf> {
-    if physical {
-        resolve(joined)
-    } else {
-        Some(super::normalize_path(joined))
-    }
-}
-
-/// The directory, as `$PWD` spells it, that `cd` enters for `joined` (see
-/// [`cd_pwd`]), also when that leads through a per-process folder; `None`
-/// when the scan can't tell. When the folded path can't be entered (it
-/// doesn't exist, its permissions refuse it, or the line removed, renamed
-/// or locked it first), bash passes the operand to `chdir` unchanged, which
-/// follows links as the kernel does. So where the two readings differ, the
-/// folded one counts only when that folder can be entered now and `settled`
-/// tells that nothing in the line can change it before the `cd` runs.
-fn cd_destination(
-    joined: PathBuf,
-    physical: bool,
-    settled: super::created_links::Settled<'_>,
-) -> Option<PathBuf> {
-    if ProcessPath::of(&joined).is_some() {
-        let folded = super::normalize_path(&joined);
-        let entered = !physical
-            && match resolve_physical(&folded) {
-                Some(place) => cd_fallback::can_enter(&folded) && settled(&[&folded, &place]),
-                None => ProcessPath::of(&folded).is_some(),
-            };
-        return Some(if entered { folded } else { joined });
-    }
-    let pwd = cd_pwd(&joined, physical, resolve_physical)?;
-    if physical {
-        return Some(pwd);
-    }
-    let folded = resolve_physical(&pwd)?;
-    if folded == resolve_physical(&joined)?
-        || (cd_fallback::can_enter(&pwd) && settled(&[&pwd, &folded]))
-    {
-        Some(pwd)
-    } else {
-        None
-    }
-}
-
-/// Whether bash searches `CDPATH` for the `cd` or `pushd` operand `word`
-/// (after quote removal): any relative operand whose first component is
-/// not `.` or `..`.
-fn searches_cdpath(word: &str) -> bool {
-    let first = word.split('/').next().unwrap_or("");
-    !word.is_empty() && !word.starts_with('/') && first != "." && first != ".."
 }
 
 /// What the command `head` (with its words `parts`), which may change names,
@@ -4313,6 +4159,7 @@ pub(super) fn expanded_text(arg: &str, cwd: Option<&Path>) -> Result<String, Pat
         if per_process_prefix(&text) {
             return Err(PathArgTarget::RelativeToUnknown);
         }
+        scan_report::note(Reason::Dynamic, Some(&arg));
         return Err(PathArgTarget::Dynamic);
     }
     Ok(text)
@@ -4459,6 +4306,7 @@ fn path_text_target(text: &str, cwd: Option<&Path>, pattern: bool) -> PathArgTar
     if process.is_empty() && (unknown || paths.is_empty()) {
         return PathArgTarget::RelativeToUnknown;
     }
+    scan_report::pattern(&folder, &paths);
     PathArgTarget::Paths(paths, process)
 }
 
@@ -4717,7 +4565,9 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without
 /// the links the line itself creates.
 pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
-    resolve_existing(path)
+    let resolved = resolve_existing(path);
+    scan_report::leads_to(path, &resolved);
+    resolved
 }
 
 /// [`resolve_existing`] for a path the line uses, which also follows the
@@ -4725,15 +4575,22 @@ pub(super) fn resolve_on_disk(path: &Path) -> PathBuf {
 /// `created_links`). `None` when it leads through one whose target the
 /// scan can't tell, or through a per-process folder (see [`on_disk`]).
 pub(super) fn resolve_physical(path: &Path) -> Option<PathBuf> {
-    resolve_physical_using(path, on_disk)
+    resolve_physical_using(path, on_disk).inspect(|resolved| scan_report::leads_to(path, resolved))
 }
 
 fn resolve_physical_using(
     path: &Path,
     resolve_on_disk: impl FnOnce(&Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if super::msys_path::readings_differ(path) {
+    if scan_limit::expired() || super::msys_path::readings_differ(path) {
         return None;
+    }
+    if capturing_omitted_targets() || escape_arguments::active() {
+        // The check refuses such a name. Following it here would give a
+        // place that may not be the file's.
+        if let Some(name) = aft_base::path_aliases::unknown_place_on_the_way(path) {
+            return Some(name);
+        }
     }
     match super::created_links::resolve(path) {
         super::created_links::Resolved::Unaffected => resolve_on_disk(path),
@@ -4744,32 +4601,6 @@ fn resolve_physical_using(
 
 fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-fn push_bash_ask(
-    asks: &mut Vec<PermissionAsk>,
-    seen: &mut HashSet<String>,
-    patterns: Vec<String>,
-    tokens: &[String],
-) {
-    let stable = arity::prefix(tokens).join(" ");
-    if stable.is_empty() {
-        return;
-    }
-    push_ask(
-        asks,
-        seen,
-        PermissionAsk {
-            kind: PermissionKind::Bash,
-            patterns,
-            always: vec![format!("{stable} *")],
-            reason: None,
-            unreadable: false,
-            directories: None,
-            copy_budget_only: false,
-            targets: Vec::new(),
-        },
-    );
 }
 
 /// Match POSIX device-file paths on the RAW string the agent typed (not a
@@ -4828,11 +4659,33 @@ pub(super) fn capturing_omitted_targets() -> bool {
 pub(super) fn record_omitted_target(path: &Path, operation: AccessOperation, kind: GrantKind) {
     OMITTED_TARGETS.with_borrow_mut(|targets| {
         if let Some(targets) = targets {
-            targets.push(AccessGrant {
+            targets.omitted.push(AccessGrant {
                 path: path.to_path_buf(),
                 operation,
                 kind,
             });
+        }
+    });
+}
+
+/// Record a tree of which a command prints only names and sizes.
+fn record_listed_tree(path: &Path) {
+    OMITTED_TARGETS.with_borrow_mut(|targets| {
+        if let Some(targets) = targets {
+            targets.listed.push(AccessGrant {
+                path: path.to_path_buf(),
+                operation: AccessOperation::Read,
+                kind: GrantKind::Subtree,
+            });
+        }
+    });
+}
+
+#[cfg(unix)]
+fn record_matched(matched: Vec<PathBuf>) {
+    OMITTED_TARGETS.with_borrow_mut(|targets| {
+        if let Some(targets) = targets {
+            targets.matched.extend(matched);
         }
     });
 }
@@ -4851,6 +4704,7 @@ fn push_scoped_external_path(
     {
         record_omitted_target(path, operation, kind);
     }
+    scan_report::place(path, operation, kind);
     let Some(grant) = external_target(project_root, path, operation, read_exemption) else {
         return;
     };
@@ -4929,7 +4783,7 @@ fn omitted_from_external_asks(project_root: &Path, path: &Path) -> bool {
 /// Whether `path` lies in `root`. A `cd` keeps the logical spelling bash
 /// gives `$PWD`, so on Windows a path built from it may lack the `\\?\`
 /// prefix that a canonical project folder has; compare both without it.
-fn within(path: &Path, root: &Path) -> bool {
+pub(super) fn within(path: &Path, root: &Path) -> bool {
     #[cfg(windows)]
     {
         crate::windows_path::normalize_windows_path(path)

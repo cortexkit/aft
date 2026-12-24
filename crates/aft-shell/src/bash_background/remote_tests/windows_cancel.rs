@@ -118,7 +118,7 @@ async fn assert_windows_reattach(
     assert_eq!(done.exit_code, exit_code, "{done:?}");
     assert_eq!(
         done.output_preview.contains("result not trusted"),
-        exit_code.is_none(),
+        status == BgTaskStatus::FateUnknown,
         "{done:?}"
     );
 }
@@ -139,6 +139,20 @@ async fn runon_windows_reattach_nonzero_exit_without_acceptance() {
         |record| record.outcome = Outcome::WindowsExit { code: 0xc0000005 },
         BgTaskStatus::Failed,
         Some(3_221_225_477),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn runon_windows_reattach_cancelled_job_without_acceptance_is_stopped() {
+    assert_windows_reattach(
+        |record| {
+            record.outcome = Outcome::WindowsExit { code: 0xc000013a };
+            record.killed = Some(crate::exec_remote::types::Killed::Cancel);
+            record.ran = Some(Ran::Remote);
+        },
+        BgTaskStatus::Killed,
+        None,
     )
     .await;
 }

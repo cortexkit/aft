@@ -556,7 +556,7 @@ fn a_flag_behind_the_subcommand_changes_nothing() {
             "person",
             false,
         ),
-        (&["run", "-R", REPO, "rerun", "1"], "person", false),
+        (&["run", "-R", REPO, "rerun", "1"], "bot", false),
         (&["cache", "--ref=refs/heads/main", "list"], "read", true),
         (&["completion", "-s", "zsh"], "refused", true),
         (&["browse", "--no-browser", "7"], "refused", true),

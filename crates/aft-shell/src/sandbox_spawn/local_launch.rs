@@ -52,6 +52,8 @@ struct SavedLocalLaunch {
     // Snapshots without a stored ceiling represent originally uncapped launches.
     #[serde(default)]
     memory_limit_mib: Option<u64>,
+    #[serde(default = "default_give_way")]
+    give_way: bool,
 }
 
 #[cfg(unix)]
@@ -66,6 +68,11 @@ fn default_scope_max_runtime_secs() -> u64 {
 }
 
 #[cfg(unix)]
+fn default_give_way() -> bool {
+    true
+}
+
+#[cfg(unix)]
 pub(crate) fn save_local_launch(
     plan: &SpawnPlan,
     root: &Path,
@@ -75,6 +82,7 @@ pub(crate) fn save_local_launch(
     linux_scope: bool,
     memory_limit_mib: Option<u64>,
     linux_scope_max_runtime_secs: u64,
+    give_way: bool,
 ) -> Result<String, String> {
     let prepared = plan
         .prepared_task()
@@ -119,6 +127,7 @@ pub(crate) fn save_local_launch(
         linux_scope,
         memory_limit_mib,
         linux_scope_max_runtime_secs,
+        give_way,
     };
     let bytes = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
     let mut file = crate::bash_background::persistence::create_control_file(
@@ -247,7 +256,7 @@ pub(crate) fn restore_local_launch(
         false,
     )?;
     prepared.1 = wire_mode;
-    let env = environment
+    let mut env = environment
         .into_iter()
         .map(|(k, v)| {
             Ok((
@@ -258,6 +267,7 @@ pub(crate) fn restore_local_launch(
             ))
         })
         .collect::<Result<HashMap<_, _>, String>>()?;
+    crate::give_way::set_requested(&mut env, snapshot.give_way);
     Ok((
         plan.with_prepared_task(prepared),
         snapshot.shell_path,

@@ -3,7 +3,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum ArtifactSource {
     Registered {
-        paths: TaskPaths,
+        /// Shared by the streams of one buffer.
+        paths: std::sync::Arc<TaskPaths>,
         artifact: TaskArtifact,
     },
     #[cfg(test)]

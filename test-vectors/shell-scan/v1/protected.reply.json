@@ -1,0 +1,29 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "cat /home/ada/vault/key.txt",
+        "argv": [
+          "cat",
+          "/home/ada/vault/key.txt"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/vault/key.txt",
+        "access": "read",
+        "of": "path",
+        "protected": true
+      }
+    ],
+    "unreadable": []
+  }
+}

@@ -152,7 +152,12 @@ pub(super) fn windows_exit(task: &BgTask, stream: &exec::RemoteStream, verdict: 
     // The Windows-specific outcome proves the platform for the attached job,
     // but it must not override an acceptance that failed to acknowledge Windows.
     // The worker diverts platform mismatches, and the stream checks the terminal job ID.
-    if !stream.is_attach() || !matches!(verdict, Verdict::Exited { .. }) {
+    // A cancel or the time limit can end the job with a Windows exit code, too.
+    let ended = matches!(
+        verdict,
+        Verdict::Exited { .. } | Verdict::CancelKilled | Verdict::DeadlineKilled
+    );
+    if !stream.is_attach() || !ended {
         return false;
     }
     let Some(point) = stream.resume_point() else {

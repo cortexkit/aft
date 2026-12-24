@@ -9,6 +9,9 @@ pub(super) enum ManagementAdmission {
     FlowOnly,
     /// Cingulate's route: the `permissions/v1` operations and nothing else.
     PermissionsOnly,
+    /// The route of another module that the daemon started, such as one the
+    /// person added: `shell.scan` and nothing else.
+    ShellScanOnly,
     /// Callosum-attested operator routes serve shells/v1 only. Phones and
     /// paired Desktop can stop tasks; simulators can only observe them.
     ShellsOnly,
@@ -713,6 +716,16 @@ pub(super) fn admit_management_flow_request(
             Err(ErrorBody::new(
                 "route_not_admitted",
                 "Cingulate's AFT management route serves only permissions.list and permissions.revoke",
+            ))
+        };
+    }
+    if identity.admission == ManagementAdmission::ShellScanOnly {
+        return if body.is_some_and(shell_scan::is_request) {
+            Ok(())
+        } else {
+            Err(ErrorBody::new(
+                "route_not_admitted",
+                "this route serves only shell.scan",
             ))
         };
     }

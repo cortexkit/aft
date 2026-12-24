@@ -161,6 +161,8 @@ On macOS, AFT flushes its own files and directories with plain `fsync()` by defa
 
 AFT caches the login-shell PATH probe in `<storage_dir>/effective-path.json`. The cache records the shell startup files and is invalidated when one is created, removed, or changes size or modification time. A cached timeout stores a null PATH, so a blocked shell profile delays only the first launch after its startup files change; AFT refreshes the cache in a detached helper for a later launch.
 
+While AFT runs, it reads the search path again after a change to a start file, so a program that you install later is found without a restart. Before a command starts, but at most once in 10 seconds, AFT compares the time and size of the start files with what they were at the last read: `/etc/paths`, `/etc/paths.d`, `/etc/profile`, `/etc/environment`, and the usual files of zsh, bash or fish in the home folder, `ZDOTDIR` and `XDG_CONFIG_HOME`. On Windows, it compares the user's and the computer's `Path` in the registry. The comparison and the new read run in the background; a command never waits for them and still uses the old path. If the read fails or takes too long, the old path stays. The log gets one line for each change, without the path itself. Running language servers and commands keep the path that they were started with.
+
 ### Rebuildable cache root (`storage.cache_dir`)
 
 Set this **at the top level of the user config only** to keep large, rebuildable artifacts on a separate local volume, for example a no-backup APFS volume:
@@ -454,7 +456,7 @@ Omit an optional setting instead of using `null`.
   // Choose whether AFT allows access outside the project ("allow"), asks you
   // ("ask"), or refuses access ("refuse"). This applies to reads and writes.
   // An existing grant can still permit access, and other safety checks still
-  // apply. Default: "ask". Set this in user config only.
+  // apply: file tools never open your login files. Default: "ask". Set this in user config only.
   "file_access": { "outside_project": "ask" },
 
   "pi": {
@@ -593,6 +595,12 @@ Omit an optional setting instead of using `null`.
     // bash call). The command keeps running in the background. Default
     // 1800000 (30 minutes); values below 60000 are a config error.
     "worker_wait_max_ms": 1800000,
+
+    // Builds, tests and other local commands run at a lower priority, so your own
+    // apps stay quick. They're as fast as before while the computer is free.
+    // Choose "normal" on a computer that only builds. Default "low". User config
+    // only; applies to every command started afterwards.
+    "priority": "low",
 
     // Linux daemon scopes are on by default. User config can disable them.
     // Standalone mode, PTY tasks, and native-sandbox launches do not use them.
@@ -960,6 +968,8 @@ The canary governs dispatch through the shim only. Running the upstream `gh` bin
 
 On macOS, `credentials`, `standard` and `strict` protect the credential files listed below and `sandbox.read_deny` paths from reads, writes and enclosing-directory renames. On Linux, enforcement depends on the backend, as described below. The credential floor covers both the daemon's `HOME` and the password-database account home. GitHub config denies cover each home's `.config/gh` and configured `GH_CONFIG_DIR` and `XDG_CONFIG_HOME/gh` paths; defaults remain protected when overrides are set. SSH, cloud CLI, GnuPG, netrc, Git credential-store, Docker, npm, PyPI, Kubernetes and Cargo credential paths follow the same home handling. Relative overrides resolve from the checkout, and both symlink aliases and targets are protected. Failure to resolve the password-database home or a credential path, or to inspect an existing Cargo credential directory, refuses the launch rather than silently dropping part of the floor.
 
+**File tools and the same logins:** AFT's file tools refuse every login file and folder in the list below, for reading and for writing, and search tools leave them out. This also counts at the level `off`, with `file_access.outside_project: allow`, with a saved permission, and through links and hard links. File tools follow the same settings as the sandbox: `GNUPGHOME`, `GH_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `AZURE_CONFIG_DIR`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`, `DOCKER_CONFIG`, `KUBECONFIG`, `CARGO_HOME` and `XDG_CONFIG_HOME`. On macOS and Linux, they also refuse the socket in `SSH_AUTH_SOCK`. Only your own files count: a project's own `.npmrc`, `.netrc` or `.docker` folder stays open. So do the other files in `~/.docker`, `~/.kube` and `~/.cargo`, but file tools don't delete or move a folder that is the place of a login. Edit such a file yourself. A command that you approve to run outside the sandbox can still open the ones that it could before.
+
 **macOS keychain and SSH agent:** `credentials`, `standard` and `strict` deny Mach lookups to `com.apple.SecurityServer` (file-based keychains), `com.apple.securityd.xpc` (data-protection keychain), and `com.apple.securityd.systemkeychain` (system keychain in recovery). Certificate trust (`trustd`) remains available for HTTPS. These profiles also deny connections to the operator's `SSH_AUTH_SOCK` pathname and its resolved target. They do not block other sockets in that directory or a separate per-call agent socket.
 
 **macOS setuid limitation:** Seatbelt refuses to execute setuid tools, including `/bin/ps` and `top`, even with an allow-default profile. `pgrep` and `pkill` work in sandboxed shells. Select `off` when a command genuinely needs `ps`; AFT does not add an unsandboxed-exec exception or copy platform binaries to evade this restriction.
@@ -1023,7 +1033,7 @@ On macOS these pathname denies also cover direct creation of missing controls an
 - Landlock does not control Unix-socket connections. A command may be able to ask a service outside the sandbox to read a denied path for it.
 - The launch report (`sandbox-launch: profile=… backend=… unenforced=[...]`) lists only restrictions that are not enforced. It goes to AFT's log, once for each different text, and never into the command's output, unless the launch is refused. If AFT cannot list a folder at launch, `credentials` and `standard` leave reads allowed there and report the denies below it as unenforced.
 
-Linux `strict` retains the allowlist and requires Landlock ABI version 3 or newer. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
+Linux `strict` retains the allowlist and requires Landlock (Linux 5.13 or newer). On Landlock ABI 1 and 2 (before Linux 6.2) a system call filter refuses what those versions can't stop, truncating a file by name; `truncate(2)`, `openat2` and `io_uring` are then unavailable to the command, and on ABI 1 a move between two folders answers `EXDEV`. Invalid profiles, unavailable kernels and writable grants that overlap mandatory credential/private-store denies fail closed with `sandbox_unavailable`: Landlock cannot subtract those secrets from a writable parent. Its direct-Landlock guarantee applies to canonical paths without pre-existing aliases into a granted tree:
 
 - Nested write denies inside writable roots cannot protect `.git/hooks`, `config.worktree`, `.cortexkit` or the worker project execution controls; each limitation is reported. A worker can create or modify any of those project controls inside its writable checkout with direct Landlock. `REFER` is granted only with writable roots to prevent newly created hard links from widening access. Pre-existing hard links, bind mounts, case-insensitive/overlay aliases and pre-opened descriptors remain outside this guarantee.
 - Unix-domain socket connects are not mediated. TCP/DNS remain open; strict's default/operator-selected sccache loopback ports are reported as unenforced because blocking only those destinations would require restricting all other ports too.

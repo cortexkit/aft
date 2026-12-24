@@ -2235,65 +2235,46 @@ fn pty_task_runs_in_its_task_scope() {
 
 /// Kernels before 5.14 have no `cgroup.kill`. A scoped kill then ends the
 /// scope's processes with SIGKILL through their pidfds, so a command that
-/// ignores SIGTERM is still stopped and the kill is confirmed.
+/// ignores SIGTERM is still stopped and the kill is confirmed. SIGTERM ends the
+/// command's wrapper first. `pidfd_open` then answers ESRCH for that reaped
+/// group leader, or EINVAL on older kernels, and the kill must succeed with
+/// either.
 #[test]
 fn task_scope_kill_without_cgroup_kill_sigkills_each_process() {
-    let root = tempfile::tempdir().unwrap();
-    let r = BgTaskRegistry::default();
-    r.inner.shutdown.store(true, Ordering::SeqCst);
-    let id = r
-        .spawn(
-            SpawnPlan::Unsandboxed,
-            "trap '' TERM; echo ready; exec sleep 300",
-            "no-cgroup-kill".into(),
-            root.path().into(),
-            HashMap::new(),
-            super::super::HardKill::Default,
-            None,
-            root.path().into(),
-            8,
-            false,
-            false,
-            None,
-        )
-        .unwrap();
-    let task = r.task(&id).unwrap();
-    until(|| {
-        std::fs::read_to_string(&task.paths.stdout)
-            .unwrap_or_default()
-            .contains("ready")
-    });
-    let pgid = task.lock_state().unwrap().metadata.pgid.unwrap();
-    let members = super::super::process::live_process_group_members(pgid).unwrap();
-    let procs: String = members
-        .identities
-        .iter()
-        .map(|identity| format!("{}\n", identity.pid))
-        .collect();
-    // A scope with processes listed but no `cgroup.kill` file.
-    let cgroup = root.path().join("old-kernel-scope");
-    std::fs::create_dir(&cgroup).unwrap();
-    std::fs::write(cgroup.join("cgroup.procs"), procs).unwrap();
-    r.inner
-        .task_scopes
-        .register(super::super::task_scope::handle_for_test(&id, cgroup));
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let killed = super::super::task_scope::with_kill_events_for_test(events.clone(), || {
-        r.kill(&id, "no-cgroup-kill").unwrap()
-    });
-    let stopped = super::super::process::group_exited(pgid);
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
+    for gone_errno in [None, Some(libc::EINVAL)] {
+        let root = tempfile::tempdir().unwrap();
+        let r = BgTaskRegistry::default();
+        // A scope with processes listed but no `cgroup.kill` file.
+        let (id, pgid) = fake_scoped_command(&r, root.path(), "no-cgroup-kill", false, true);
+        assert!(
+            group_pids(pgid).len() > 1,
+            "requires a wrapper that exits before the command"
+        );
+        let faults = super::super::task_scope::ListingFaults {
+            gone_errno,
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let killed = super::super::task_scope::with_kill_events_for_test(events.clone(), || {
+            super::super::task_scope::with_listing_faults_for_test(faults, || {
+                r.kill(&id, "no-cgroup-kill").unwrap()
+            })
+        });
+        let stopped = super::super::process::group_exited(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        assert!(
+            stopped,
+            "gone={gone_errno:?}: the TERM-ignoring command survived the scoped kill"
+        );
+        assert_eq!(killed.info.status, BgTaskStatus::Killed);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["scope-term", "scope-kill", "scope-member-kill"],
+            "gone={gone_errno:?}"
+        );
     }
-    assert!(
-        stopped,
-        "the TERM-ignoring command survived the scoped kill"
-    );
-    assert_eq!(killed.info.status, BgTaskStatus::Killed);
-    assert_eq!(
-        *events.lock().unwrap(),
-        vec!["scope-term", "scope-kill", "scope-member-kill"]
-    );
 }
 
 /// When a PTY's scope cannot be ended, the kill still publishes the task's
@@ -2488,7 +2469,8 @@ fn fake_scoped_command(
 
 /// Without `cgroup.kill`, a scope whose processes cannot be opened (no file
 /// descriptors left) or whose folder cannot be walked is not confirmed
-/// empty: the kill ends fate unknown and nothing is reported killed.
+/// empty. The command's process group is killed instead, but the scope can
+/// hold processes outside that group, so the kill still ends fate unknown.
 #[test]
 fn task_scope_fallback_fails_closed_when_members_cannot_be_reached() {
     for (case, faults) in [
@@ -2513,11 +2495,11 @@ fn task_scope_fallback_fails_closed_when_members_cannot_be_reached() {
         let killed = super::super::task_scope::with_listing_faults_for_test(faults, || {
             r.kill(&id, "fail-closed").unwrap()
         });
-        let survived = !super::super::process::group_exited(pgid);
+        let stopped = super::super::process::group_exited(pgid);
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);
         }
-        assert!(survived, "{case}: the group was expected to survive");
+        assert!(stopped, "{case}: the command's group was left running");
         assert_eq!(killed.info.status, BgTaskStatus::FateUnknown, "{case}");
         assert_eq!(
             killed.info.status_reason.as_deref(),
@@ -2701,6 +2683,12 @@ fn handed_back_wrapper_is_reaped_by_the_watchdog() {
     let root = tempfile::tempdir().unwrap();
     let r = BgTaskRegistry::default();
     let (id, pgid) = fake_scoped_command(&r, root.path(), "hand-back", false, true);
+    // Neither the scope's processes nor the group can be sent SIGKILL.
+    super::super::process::test_hooks::deny_sigkill(pgid);
+    // A stopped process acts on no SIGTERM, so the wrapper outlives the kill.
+    unsafe {
+        libc::kill(pgid, libc::SIGSTOP);
+    }
     let faults = super::super::task_scope::ListingFaults {
         pidfd_errno: Some(libc::EMFILE),
         ..Default::default()
@@ -2833,4 +2821,221 @@ fn repeated_pty_kill_keeps_the_pending_outcome_reason() {
     let repeated = repeated.unwrap();
     assert_eq!(repeated.info.status, BgTaskStatus::TimedOut);
     assert_eq!(repeated.info.status_reason.as_deref(), Some(reason));
+}
+
+/// The process ids in a process group.
+fn group_pids(pgid: i32) -> Vec<u32> {
+    super::super::process::process_group_identities(pgid)
+        .unwrap()
+        .iter()
+        .map(|identity| identity.pid)
+        .collect()
+}
+
+/// Each way a system can keep AFT from signalling a scope's processes through
+/// pidfds: the calls are missing (before Linux 5.3), or a sandbox refuses to
+/// open a pidfd, or refuses only to signal through it.
+fn unusable_pidfds() -> [(&'static str, super::super::task_scope::ListingFaults); 3] {
+    use super::super::task_scope::ListingFaults;
+    [
+        (
+            "pidfd_open is missing",
+            ListingFaults {
+                pidfd_errno: Some(libc::ENOSYS),
+                ..Default::default()
+            },
+        ),
+        (
+            "pidfd_open is refused",
+            ListingFaults {
+                pidfd_errno: Some(libc::EPERM),
+                ..Default::default()
+            },
+        ),
+        (
+            "pidfd_send_signal is refused",
+            ListingFaults {
+                signal_errno: Some(libc::EPERM),
+                ..Default::default()
+            },
+        ),
+    ]
+}
+
+/// Without `cgroup.kill` and without usable pidfds, a command that ignores
+/// SIGTERM is killed through its process group, and reported killed once the
+/// scope lists none of its processes any more.
+#[test]
+fn task_scope_kill_without_usable_pidfds_kills_the_process_group() {
+    for (case, mut faults) in unusable_pidfds() {
+        let root = tempfile::tempdir().unwrap();
+        let r = BgTaskRegistry::default();
+        let (id, pgid) = fake_scoped_command(&r, root.path(), "refused", false, true);
+        faults.running_members = Some(group_pids(pgid));
+        let killed = super::super::task_scope::with_listing_faults_for_test(faults, || {
+            r.kill(&id, "refused").unwrap()
+        });
+        let stopped = super::super::process::group_exited(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        assert!(stopped, "{case}: the command survived the kill");
+        assert_eq!(
+            killed.info.status,
+            BgTaskStatus::Killed,
+            "{case}: {:?}",
+            killed.info.status_reason
+        );
+    }
+}
+
+/// When the process group refuses SIGKILL as well, the command runs on and the
+/// kill must not claim that it stopped, whether the scope's folder is listed,
+/// lists nothing or is missing.
+#[test]
+fn task_scope_kill_never_reports_a_surviving_command_as_killed() {
+    for folder in ["listed", "empty", "missing"] {
+        let root = tempfile::tempdir().unwrap();
+        let r = BgTaskRegistry::default();
+        let (id, pgid) =
+            fake_scoped_command(&r, root.path(), "survivor", false, folder == "listed");
+        if folder == "missing" {
+            std::fs::remove_dir_all(root.path().join("scope")).unwrap();
+        }
+        super::super::process::test_hooks::deny_sigkill(pgid);
+        let faults = super::super::task_scope::ListingFaults {
+            signal_errno: Some(libc::EPERM),
+            ..Default::default()
+        };
+        let killed = super::super::task_scope::with_listing_faults_for_test(faults, || {
+            r.kill(&id, "survivor").unwrap()
+        });
+        let survived = !super::super::process::group_exited(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        assert!(survived, "{folder}: the command was expected to survive");
+        assert_eq!(killed.info.status, BgTaskStatus::FateUnknown, "{folder}");
+        assert_eq!(killed.stop_evidence, None, "{folder}");
+        assert_eq!(
+            killed.info.status_reason.as_deref(),
+            Some(
+                format!(
+                    "Task outcome is unknown: task scope aft-task-{id}.scope could not be killed."
+                )
+                .as_str()
+            ),
+            "{folder}"
+        );
+    }
+}
+
+/// On a hybrid cgroup hierarchy the scope's folder is not where AFT looks for
+/// it. The scope's processes are then found through `/proc`, and the command's
+/// process group is killed even when that finds none.
+#[test]
+fn task_scope_kill_with_a_missing_folder_stops_the_command() {
+    for found_in_proc in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let r = BgTaskRegistry::default();
+        let (id, pgid) = fake_scoped_command(&r, root.path(), "no-folder", false, true);
+        std::fs::remove_dir_all(root.path().join("scope")).unwrap();
+        let faults = super::super::task_scope::ListingFaults {
+            proc_members: Some(if found_in_proc {
+                group_pids(pgid)
+            } else {
+                Vec::new()
+            }),
+            ..Default::default()
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let killed =
+            super::super::process::test_hooks::with_signal_events(pgid, events.clone(), || {
+                super::super::task_scope::with_kill_events_for_test(events.clone(), || {
+                    super::super::task_scope::with_listing_faults_for_test(faults, || {
+                        r.kill(&id, "no-folder").unwrap()
+                    })
+                })
+            });
+        let stopped = super::super::process::group_exited(pgid);
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+        assert!(stopped, "found in /proc: {found_in_proc}: still running");
+        assert_eq!(killed.info.status, BgTaskStatus::Killed);
+        let expected = if found_in_proc {
+            vec!["scope-term", "scope-kill", "scope-member-kill"]
+        } else {
+            vec!["group-term", "group-kill", "scope-kill"]
+        };
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+}
+
+/// A restart that finishes an interrupted kill stops a command whose scope
+/// folder is missing, instead of taking the missing folder for its end.
+#[test]
+fn task_scope_replayed_kill_with_a_missing_folder_stops_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let r = BgTaskRegistry::default();
+    let (id, pgid) = fake_scoped_command(&r, root.path(), "replay-no-folder", false, true);
+    std::fs::remove_dir_all(root.path().join("scope")).unwrap();
+    let task = r.task(&id).unwrap();
+    let mut metadata = task.lock_state().unwrap().metadata.clone();
+    r.resume_replay_kill(&mut metadata, &task.paths, "resumed");
+    let stopped = super::super::process::group_exited(pgid);
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+    assert!(stopped, "the command was left running");
+    assert_eq!(metadata.status, BgTaskStatus::Killed);
+}
+
+/// A scope found again by its path is absent only when its folder is missing
+/// and no process is placed in it, and a withdrawn call's command is not taken
+/// for gone while one is.
+#[test]
+fn task_scope_lookup_does_not_take_a_missing_folder_for_an_ended_scope() {
+    use super::super::task_scope::{lookup_local, LocalScopeLookup};
+    let root = tempfile::tempdir().unwrap();
+    let r = BgTaskRegistry::default();
+    let (id, pgid) = fake_scoped_command(&r, root.path(), "lookup", false, true);
+    let recorded = root
+        .path()
+        .join("aft.slice")
+        .join(format!("aft-task-{id}.scope"));
+    let mut metadata = r.task(&id).unwrap().lock_state().unwrap().metadata.clone();
+    metadata.memory_policy = Some(super::super::memory_limit::MemoryPolicy {
+        mib: 64,
+        kind: super::super::memory_limit::MemoryPolicy::TASK_SCOPE_MEMORY_KIND.into(),
+        cgroup: Some(recorded.clone()),
+    });
+    // The recorded leader has exited; a descendant still runs in the scope.
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    metadata.child_pid = Some(gone.id());
+    metadata.pgid = Some(gone.id() as i32);
+    let look = |pids: Vec<u32>| {
+        let faults = super::super::task_scope::ListingFaults {
+            proc_members: Some(pids),
+            ..Default::default()
+        };
+        super::super::task_scope::with_listing_faults_for_test(faults, || {
+            (
+                matches!(
+                    lookup_local(&id, Some(&recorded)).unwrap(),
+                    LocalScopeLookup::Present(_)
+                ),
+                r.unregistered_task_process_liveness(&metadata),
+            )
+        })
+    };
+    let running = look(group_pids(pgid));
+    let ended = look(Vec::new());
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+    use crate::process_identity::ProcessLiveness;
+    assert_eq!(running, (true, ProcessLiveness::Unknown));
+    assert_eq!(ended, (false, ProcessLiveness::Gone));
 }

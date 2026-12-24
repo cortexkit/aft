@@ -562,6 +562,234 @@ fn failed_spawn_immediately_pushes_completion_to_its_session() {
 
 #[cfg(unix)]
 #[test]
+fn written_background_spawn_failure_suppresses_completion_but_keeps_status() {
+    assert_written_spawn_failure(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn written_pty_spawn_failure_suppresses_completion_but_keeps_status() {
+    assert_written_spawn_failure(true);
+}
+
+#[cfg(unix)]
+fn assert_written_spawn_failure(pty: bool) {
+    use crate::bash_background::{with_spawn_receipt, SpawnReceipt, StartupOutcome};
+
+    let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+    let session = "failed-spawn-reply";
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let receipt = Arc::new(
+        SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true),
+    );
+    let error = with_spawn_receipt(receipt.clone(), || {
+        let plan = crate::sandbox_spawn::SpawnPlan::Unsandboxed;
+        let shell = crate::bash_background::BashShell::Bash;
+        let shell_path = crate::bash_background::resolve_shell_path(false, shell).unwrap();
+        let workdir = project.path().join("missing-workdir");
+        let limit = crate::bash_background::HardKill::After(Duration::from_secs(30));
+        if pty {
+            // The terminal backend can replace a missing working directory.
+            // A NUL in the command argument forces process creation to fail.
+            return registry.spawn_pty_with_shell(
+                plan,
+                "printf should-not-run\0",
+                shell,
+                shell_path,
+                session.into(),
+                project.path().into(),
+                HashMap::new(),
+                limit,
+                None,
+                storage.path().to_path_buf(),
+                1,
+                true,
+                false,
+                Some(project.path().to_path_buf()),
+                24,
+                80,
+            );
+        }
+        registry.spawn_with_shell_in_slot(
+            plan,
+            "printf should-not-run",
+            shell,
+            shell_path,
+            session.into(),
+            workdir,
+            HashMap::new(),
+            limit,
+            None,
+            storage.path().to_path_buf(),
+            crate::bash_background::TaskSlot::Background { max: 1 },
+            true,
+            false,
+            Some(project.path().to_path_buf()),
+        )
+    })
+    .unwrap_err();
+    let StartupOutcome::Task(task) = receipt.expire() else {
+        panic!("the failed launch committed its task: {error}");
+    };
+    assert_written_failure(&registry, &receipt, session, &task, &error);
+    registry.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn written_memory_setup_failure_suppresses_completion_but_keeps_status() {
+    use crate::bash_background::{with_spawn_receipt, SpawnReceipt};
+
+    let registry = BgTaskRegistry::default();
+    let storage = tempfile::tempdir().unwrap();
+    let session = "memory-setup-failure";
+    let task = random_slug();
+    let paths = task_paths(storage.path(), session, &task).unwrap();
+    fs::create_dir_all(&paths.dir).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task.clone(),
+        session.into(),
+        "printf should-not-run".into(),
+        storage.path().into(),
+        None,
+        Some(30_000),
+        true,
+        false,
+    );
+    write_task(&paths.json, &metadata).unwrap();
+    let receipt = Arc::new(
+        SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true),
+    );
+    let error = "memory scope setup failed";
+    with_spawn_receipt(receipt.clone(), || {
+        crate::bash_background::commit_spawn_receipt(&task).unwrap();
+        registry.fail_memory_spawn(&mut metadata, &paths, error, storage.path().into());
+    });
+    assert_written_failure(&registry, &receipt, session, &task, error);
+    registry.shutdown();
+}
+
+#[cfg(unix)]
+fn assert_written_failure(
+    registry: &BgTaskRegistry,
+    receipt: &crate::bash_background::SpawnReceipt,
+    session: &str,
+    task: &str,
+    error: &str,
+) {
+    let mut reply = crate::protocol::Response::error("launch", "execution_failed", error);
+    receipt.select_launch_reply(Some(&mut reply));
+    assert!(!registry.has_completions_for_session(Some(session)));
+    assert!(!registry.notice_metadata(task).unwrap().completion_delivered);
+    reply
+        .notices
+        .launch_failure
+        .take()
+        .unwrap()
+        .commit_written_text(error);
+    registry.flush_released_watch_notices();
+    let metadata = registry.notice_metadata(task).unwrap();
+    assert!(metadata.completion_delivered);
+    assert_eq!(metadata.status, BgTaskStatus::Failed);
+    assert_eq!(metadata.status_reason.as_deref(), Some(error));
+    assert!(!registry.has_completions_for_session(Some(session)));
+}
+
+/// The call that answers with a launch failure also hands its task to the
+/// background, on another thread, so either can come first. In both orders a
+/// written reply is the only word of the failure, and a lost reply leads to one
+/// notice.
+#[test]
+fn launch_failure_is_delivered_once_whichever_of_reply_and_promotion_comes_first() {
+    use super::launch_reply::{LaunchKind, LaunchReply};
+
+    const ERROR: &str = "the command was not started";
+    for (background, written, promoted_first) in [
+        (true, true, true),
+        (true, true, false),
+        (false, true, true),
+        (false, true, false),
+        (true, false, true),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let case = format!("{background} {written} {promoted_first}");
+        let storage = tempfile::tempdir().unwrap();
+        let (registry, db, frames) = registry_with_db_and_frames(storage.path());
+        // Released notices are published below, not by the watchdog's thread.
+        registry
+            .inner
+            .watchdog_started
+            .store(true, Ordering::SeqCst);
+        let task = lifecycle_running_fixture(&registry, &storage);
+        let slot = LaunchReply::default();
+        slot.hold(&registry, Arc::clone(&task), LaunchKind::LocalFailure);
+        {
+            let mut db = DeferredDbWrites::new(&registry, &task);
+            let mut state = task.lock_state().unwrap();
+            state.metadata.notify_on_completion = background;
+            state
+                .metadata
+                .mark_terminal(BgTaskStatus::Failed, None, Some(ERROR.into()));
+            registry
+                .persist_task_locked(&task, &state.metadata, &mut db)
+                .unwrap();
+        }
+        registry.post_terminal_transition(&task, true).unwrap();
+        let mut reply = crate::protocol::Response::error("launch", "execution_failed", ERROR);
+        slot.select(Some(&mut reply));
+        let receipt = reply.notices.launch_failure.take().unwrap();
+
+        let answer = || {
+            if written {
+                receipt.commit_written_text(ERROR);
+            }
+            drop(receipt);
+            drop(reply);
+            registry.flush_released_watch_notices();
+        };
+        if promoted_first {
+            registry.promote(&task.task_id, "session").unwrap();
+            answer();
+        } else {
+            answer();
+            registry.promote(&task.task_id, "session").unwrap();
+        }
+
+        let notices = usize::from(!written);
+        assert_eq!(registry.drain_completions().len(), notices, "{case}");
+        assert_eq!(
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| matches!(frame, PushFrame::BashCompleted(_)))
+                .count(),
+            notices,
+            "{case}"
+        );
+        // A restarted AFT decides from these two whether to send the notice.
+        assert_eq!(
+            read_task(&task.paths.json).unwrap().completion_delivered,
+            written,
+            "{case}"
+        );
+        let row = crate::db::bash_tasks::get_bash_task(
+            &db.lock().unwrap(),
+            "opencode",
+            "session",
+            &task.task_id,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row.completion_delivered, written, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn rehydrating_sandboxed_task_never_respawns_persisted_command() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
@@ -763,9 +991,7 @@ fn windows_probe_diagnostics(
 }
 
 #[cfg(windows)]
-fn spawn_windows_registry_command(
-    command: &str,
-) -> (BgTaskRegistry, tempfile::TempDir, String) {
+fn spawn_windows_registry_command(command: &str) -> (BgTaskRegistry, tempfile::TempDir, String) {
     spawn_windows_registry_command_with_plan(
         SpawnPlan::Unsandboxed,
         crate::bash_background::BashShell::Bash,
@@ -971,11 +1197,15 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                     entries.extend(path.parent().map(Path::to_path_buf));
                 }
             }
-            entries.extend((0..160).map(|i| {
-                system.join(format!("unused tool directory with long name {i:03}"))
-            }));
+            entries.extend(
+                (0..160)
+                    .map(|i| system.join(format!("unused tool directory with long name {i:03}"))),
+            );
             entries.push(last);
-            let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+            let path = std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap();
             assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
             command.env("PATH", path);
             fixture
@@ -1036,7 +1266,10 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                         .filter(|entry| !entry.as_os_str().is_empty())
                         .map(|entry| {
                             PathBuf::from(
-                                entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                entry
+                                    .to_string_lossy()
+                                    .replace('/', "\\")
+                                    .to_ascii_lowercase(),
                             )
                         })
                         .collect()

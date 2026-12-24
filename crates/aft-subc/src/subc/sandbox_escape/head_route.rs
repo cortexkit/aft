@@ -85,7 +85,7 @@ pub(in crate::subc) fn install(connection: PathBuf) {
 }
 
 /// Replace the production wire in tests. Callers hold `CONSENT_TEST_LOCK`.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn install_test_wire(wire: Option<Arc<dyn HeadWire>>) {
     *TEST_WIRE
         .lock()
@@ -407,7 +407,7 @@ async fn take_back(
 /// Ask the head first. `None` means file the person's card as usual.
 pub(in crate::subc) async fn ask(
     call: &HeldCall,
-    prep: &Prepared,
+    prep: &mut Prepared,
     deadline: Instant,
     route_hold: &RouteHold,
 ) -> Option<Hold> {
@@ -521,7 +521,13 @@ pub(in crate::subc) async fn ask(
     }
 }
 
-async fn forward(call: &HeldCall, prep: &Prepared) -> Option<Hold> {
+async fn forward(call: &HeldCall, prep: &mut Prepared) -> Option<Hold> {
+    // No card has been filed yet, and the head may have taken minutes to answer.
+    let everyday = match card_transport() {
+        Some(transport) => transport.owns_card_check_setting(UNARY_TIMEOUT).await,
+        None => false,
+    };
+    presence::mark_everyday(&mut prep.request, everyday);
     let key = prep.key.clone();
     let call_key = prep.call_key.clone();
     let request = stored_request(&prep.request);

@@ -1,0 +1,30 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "tar -cf /home/ada/archive/src.tar src",
+        "argv": [
+          "tar",
+          "-cf",
+          "/home/ada/archive/src.tar",
+          "src"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive/src.tar",
+        "access": "write",
+        "of": "path"
+      }
+    ],
+    "unreadable": []
+  }
+}

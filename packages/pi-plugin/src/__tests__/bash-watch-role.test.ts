@@ -181,6 +181,22 @@ describe("Pi bash_watch caller role", () => {
     expect(text).not.toContain("don't report a result");
   });
 
+  test("a line about a folder that macOS guards reaches the reply at the time limit", async () => {
+    const line = "The command is still waiting for macOS to allow access to /Volumes/Backup.";
+    // AFT gives the line in one status reply only, here in the first poll.
+    let polls = 0;
+    const tool = watchTool(() => ({
+      success: true,
+      status: "running",
+      ...(polls++ === 0 ? { folder_wait_note: line } : {}),
+    }));
+    const result = await watch(tool, { task_id: "bash-folder", timeout_ms: 150 }, true);
+    const text = result.content[0].text;
+    expect(polls).toBeGreaterThan(1);
+    expect(text).toContain("Still running after");
+    expect(text.split(line)).toHaveLength(2);
+  });
+
   test("a primary's pattern watch says whether a build-server job has started", async () => {
     for (const [remote_not_started, state] of [
       [true, "hasn't started yet"],

@@ -75,7 +75,7 @@ impl BgTaskRegistry {
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
-                task.finish_local_capture_command();
+                task.promote_local_capture_command();
                 Ok::<_, String>(Some(before))
             })?
         };
@@ -98,6 +98,9 @@ impl BgTaskRegistry {
             .map_err(|error| error.to_string())
     }
 
+    /// Hands a foreground task to the background, where it owes its session a
+    /// completion notice. A task whose failure was already written as the
+    /// launch reply owes none, also when the promotion comes after that write.
     pub fn promote_typed(&self, task_id: &str, session_id: &str) -> Result<bool, RegistryError> {
         let task = self
             .task_for_session(task_id, session_id)
@@ -129,7 +132,13 @@ impl BgTaskRegistry {
                 // Foreground tasks start delivered because their reply carries
                 // the result. Promotion creates a new notification obligation;
                 // only this explicit transition may lower the durable bit.
-                if let Some((harness, pool)) = self.db_harness_and_pool_for_task(&task) {
+                let failure_written = task
+                    .lock_state()
+                    .is_ok_and(|state| state.launch_failure_written);
+                let row = (!failure_written)
+                    .then(|| self.db_harness_and_pool_for_task(&task))
+                    .flatten();
+                if let Some((harness, pool)) = row {
                     let conn = pool.lock().map_err(|_| "db mutex poisoned".to_string())?;
                     crate::db::bash_tasks::record_store_write(conn.execute(
                         "UPDATE bash_tasks SET completion_delivered = 0
@@ -146,13 +155,16 @@ impl BgTaskRegistry {
                     .map_err(|_| "background task lock poisoned".to_string())?;
                 let mut updated = state.metadata.clone();
                 updated.notify_on_completion = true;
-                updated.completion_delivered = false;
+                // Read again under the lock that saves the promotion: the
+                // reply can be written after the check above.
+                updated.completion_delivered =
+                    state.launch_failure_written && !updated.has_unsettled_awaited_work();
                 self.persist_task_locked(&task, &updated, &mut db)
                     .map_err(|e| format!("failed to promote background task: {e}"))?;
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
                 #[cfg(unix)]
-                task.finish_local_capture_command();
+                task.promote_local_capture_command();
                 Ok::<_, String>(before)
             })?
         };

@@ -337,6 +337,13 @@ impl BgTask {
             command.finish();
         }
     }
+
+    #[cfg(unix)]
+    pub(super) fn promote_local_capture_command(&self) {
+        if let Some(command) = self.local_capture_command.get() {
+            command.promote();
+        }
+    }
 }
 
 impl BgTaskRegistry {
@@ -346,7 +353,7 @@ impl BgTaskRegistry {
     }
 
     pub fn task_registration_exists(&self, task_id: &str) -> bool {
-        self.task(task_id).is_some()
+        self.holds_registered_task(task_id)
     }
 
     /// Counts and work ages only: no snapshots, output reads, process probes or database access.
@@ -354,7 +361,7 @@ impl BgTaskRegistry {
         let tasks = self.inner.tasks.try_lock().ok()?;
         let watches = self.inner.watch_registry.try_lock().ok()?;
         let now_ms = unix_millis();
-        let mut rows = Vec::with_capacity(tasks.len());
+        let mut rows = Vec::with_capacity(tasks.total());
         for task in tasks.values() {
             let state = task.state.try_lock().ok()?;
             let metadata = &state.metadata;
@@ -371,6 +378,17 @@ impl BgTaskRegistry {
                 running,
                 active_watches: watches.active_count(&task.task_id),
                 last_work_age_ms: age_ms,
+            });
+        }
+        for entry in tasks.compacted() {
+            rows.push(RouteCensusTask {
+                harness: entry.origin.harness.clone(),
+                session_id: entry.origin.session_id.clone(),
+                scope: entry.origin.scope.clone(),
+                running: false,
+                active_watches: watches.active_count(&entry.task_id),
+                last_work_age_ms: now_ms
+                    .saturating_sub(entry.finished_at.unwrap_or(entry.started_at)),
             });
         }
         Some(rows)
@@ -451,7 +469,7 @@ impl BgTaskRegistry {
         self.inner
             .tasks
             .lock()
-            .map(|tasks| !tasks.is_empty())
+            .map(|tasks| tasks.total() > 0)
             .unwrap_or(true)
     }
 
@@ -460,7 +478,7 @@ impl BgTaskRegistry {
     #[doc(hidden)]
     pub fn try_has_task_records(&self) -> Option<bool> {
         match self.inner.tasks.try_lock() {
-            Ok(tasks) => Some(!tasks.is_empty()),
+            Ok(tasks) => Some(tasks.total() > 0),
             Err(std::sync::TryLockError::WouldBlock) => None,
             Err(std::sync::TryLockError::Poisoned(_)) => Some(true),
         }
@@ -496,6 +514,7 @@ impl BgTaskRegistry {
         project_root: &crate::path_identity::ProjectRootId,
     ) -> Option<bool> {
         let tasks = self.inner.tasks.try_lock().ok()?;
+        // A task whose processes could still be alive is never compacted.
         for task in tasks.values().filter(|task| {
             reclaim_root_paths_match(&task.project_root, project_root.as_path(), cfg!(windows))
         }) {
@@ -586,7 +605,14 @@ impl BgTaskRegistry {
         detached: bool,
         canonical_project_root: PathBuf,
     ) -> Result<(), String> {
-        self.insert_registered_task(metadata, paths, detached, None, canonical_project_root)
+        self.insert_registered_task(
+            metadata,
+            paths,
+            detached,
+            None,
+            canonical_project_root,
+            None,
+        )
     }
 
     pub(super) fn insert_registered_task(
@@ -596,12 +622,12 @@ impl BgTaskRegistry {
         detached: bool,
         changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
         canonical_project_root: PathBuf,
+        launch_reply: Option<super::launch_reply::LaunchKind>,
     ) -> Result<(), String> {
         let task_id = metadata.task_id.clone();
         let session_id = metadata.session_id.clone();
         let started = started_instant_from_unix_millis(metadata.started_at);
         let renewable = metadata.default_hard_kill;
-        let persisted_hard_kill_ms = metadata.timeout_ms.unwrap_or(0);
         // A worker may have been waiting on this task when AFT stopped, and
         // its last renewal may have reached the record up to a minute late,
         // or the downtime itself may have outlasted the recorded limit. Grant
@@ -616,126 +642,19 @@ impl BgTaskRegistry {
                 metadata.timeout_ms = Some(limit.max(granted));
             }
         }
-        let suppress_replayed_running_reminder = metadata.status == BgTaskStatus::Running;
         if metadata.cancelled_call_unannounced {
             self.index_cancelled_call(&session_id, &task_id);
         }
-        let mode = metadata.mode.clone();
         let recovered_terminal = metadata.status.is_terminal().then(|| metadata.clone());
-        let terminal_already_delivered =
-            metadata.status.is_terminal() && metadata.completion_delivered;
         #[cfg(any(test, all(unix, feature = "test-support")))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
-        let mut task = BgTask {
-            #[cfg(windows)]
-            local_secret_job: Mutex::new(None),
-            #[cfg(windows)]
-            local_secret_job_released: std::sync::Condvar::new(),
-            local_secret_listeners: Mutex::new(Some(Vec::new())),
-            #[cfg(windows)]
-            windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
-            start_view: Mutex::new(None),
-            #[cfg(unix)]
-            provider_preflight: Mutex::new(None),
+        let mut task = self.build_rehydrated_task(
+            metadata,
+            paths.clone(),
+            detached,
             changed_files,
-            #[cfg(target_os = "linux")]
-            control_rollback: Mutex::new(
-                metadata
-                    .control_rollback
-                    .clone()
-                    .map(super::super::control_rollback::PendingCapture::Recovered),
-            ),
-            completion_secrets: Mutex::new(
-                metadata
-                    .has_safe_completion_redaction_after_restart()
-                    .then(Default::default),
-            ),
-            db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
-            shell_output: Default::default(),
-            db_harness: metadata.harness.clone(),
-            launching_identity: metadata.launching_identity.clone(),
-            scope_key: metadata
-                .lifecycle_scope()
-                .map(task_records::ScopeKey::from_stamp),
-            task_id: task_id.clone(),
-            session_id,
-            paths: paths.clone(),
-            artifact_root: canonical_artifact_root(&paths),
-            project_root: canonical_project_root,
-            started,
-            terminal_reader_done: Arc::new(AtomicBool::new(true)),
-            // A task reloaded after a restart has no caller waiting on it any
-            // more, so it runs as a background task and holds a slot. A remote
-            // launch, which registers through here too, sets its own.
-            holds_background_slot: AtomicBool::new(true),
-            hard_kill_renewable: renewable,
-            drain_reply: self.drain_reply_cache(&metadata.task_id, &metadata.session_id),
-            persisted_hard_kill_ms: AtomicU64::new(persisted_hard_kill_ms),
-            last_reminder_at: Mutex::new(suppress_replayed_running_reminder.then(Instant::now)),
-            terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
-            terminal_published: AtomicBool::new(metadata.is_terminal()),
-            terminal_image_cleaned: AtomicBool::new(false),
-            terminal_notification: Mutex::new(TerminalNotification {
-                routed: terminal_already_delivered,
-                ..TerminalNotification::default()
-            }),
-            terminal_notification_sent: Default::default(),
-            notice_registry: Mutex::new(None),
-            exit_marker_probe: Mutex::new(Default::default()),
-            poll_artifacts: Default::default(),
-            #[cfg(unix)]
-            adopted_exit: Mutex::new(Default::default()),
-            terminal_persist_dirty: AtomicBool::new(false),
-            timeout_kill_queued: AtomicBool::new(false),
-            kill_settled: std::sync::Condvar::new(),
-            descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
-            remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
-            remote_control: Default::default(),
-            #[cfg(unix)]
-            local_capture_command: Default::default(),
-            #[cfg(unix)]
-            runon_copy_overlaps: Mutex::default(),
-            remote_launch_ready: AtomicBool::new(false),
-            runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
-            remote_worker_running: AtomicBool::new(false),
-            terminal_render: Mutex::new(()),
-            state: Mutex::new(BgTaskState {
-                remote_admission_progress: None,
-                temp_cleanup: None,
-                temp_cleanup_retry: Default::default(),
-                removed_temp_dir: None,
-                scratch_released: false,
-                awaited_runtime: awaited_work::Runtime::spawning(&metadata),
-                metadata,
-                runtime: if mode == BgMode::Pty {
-                    TaskRuntime::Pty(None)
-                } else {
-                    TaskRuntime::Piped(None)
-                },
-                io_handles: None,
-                detached,
-                // Replay path: we never observed the child handle's exit
-                // in this process (the previous AFT process did, but its
-                // observation didn't survive restart). Leave this false so
-                // the second-pass reap falls through to the
-                // `is_process_alive(child_pid)` probe rather than declaring
-                // failure based on stale evidence.
-                child_exit_observed: false,
-                descendant_sampling_started: false,
-                descendant_sample_pending: false,
-                root_reclaim_group_unowned: false,
-                kill_in_flight: false,
-                buffer: BgBuffer::registered(&paths, mode.clone()),
-                display_text_cache: Default::default(),
-                terminal_output_cache: None,
-                terminal_output_revision: 0,
-                terminal_output_cache_bytes: 0,
-                pending_terminal_override: None,
-            }),
-        };
+            canonical_project_root,
+        );
         self.record_live_delivery_session(&task.session_id);
         self.remember_session_harness(&task);
         // A watch's single-record recovery can race configure replay. Keep the
@@ -747,7 +666,7 @@ impl BgTaskRegistry {
                 .tasks
                 .lock()
                 .map_err(|_| "background task registry lock poisoned".to_string())?;
-            if tasks.contains_key(&task_id) {
+            if tasks.holds(&task_id) {
                 return Ok(());
             }
             // Only the registration winner may initialize the shared reply.
@@ -760,6 +679,16 @@ impl BgTaskRegistry {
             task.drain_reply
                 .publish_metadata(&state.metadata, renewable);
             let task = Arc::new(task);
+            // A task can publish a completion as soon as it is visible to the watchdog.
+            if let Some(kind) = launch_reply {
+                super::super::CURRENT_SPAWN_RECEIPT.with(|slot| {
+                    if let Some(reply) =
+                        slot.borrow().as_ref().and_then(|r| r.launch_reply.as_ref())
+                    {
+                        reply.hold(self, Arc::clone(&task), kind);
+                    }
+                });
+            }
             tasks.insert(task_id.clone(), Arc::clone(&task));
             task
         };
@@ -792,13 +721,149 @@ impl BgTaskRegistry {
         Ok(())
     }
 
+    /// The in-memory task for a saved record. The caller registers it.
+    pub(super) fn build_rehydrated_task(
+        &self,
+        metadata: PersistedTask,
+        paths: TaskPaths,
+        detached: bool,
+        changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
+        canonical_project_root: PathBuf,
+    ) -> BgTask {
+        let task_id = metadata.task_id.clone();
+        let session_id = metadata.session_id.clone();
+        let started = started_instant_from_unix_millis(metadata.started_at);
+        let renewable = metadata.default_hard_kill;
+        let persisted_hard_kill_ms = metadata.timeout_ms.unwrap_or(0);
+        let suppress_replayed_running_reminder = metadata.status == BgTaskStatus::Running;
+        let mode = metadata.mode.clone();
+        let terminal_already_delivered =
+            metadata.status.is_terminal() && metadata.completion_delivered;
+        BgTask {
+            #[cfg(windows)]
+            local_secret_job: Mutex::new(None),
+            #[cfg(windows)]
+            local_secret_job_released: std::sync::Condvar::new(),
+            local_secret_listeners: Mutex::new(Some(Vec::new())),
+            #[cfg(windows)]
+            windows_job: scope_spawn::reopen_windows_job_on_replay(&metadata),
+            start_view: Mutex::new(None),
+            #[cfg(unix)]
+            provider_preflight: Mutex::new(None),
+            changed_files,
+            #[cfg(target_os = "linux")]
+            control_rollback: Mutex::new(
+                metadata
+                    .control_rollback
+                    .clone()
+                    .map(super::super::control_rollback::PendingCapture::Recovered),
+            ),
+            completion_secrets: Mutex::new(
+                metadata
+                    .has_safe_completion_redaction_after_restart()
+                    .then(Default::default),
+            ),
+            db_write_order: DbWriteOrder::for_task(&session_id, &task_id),
+            shell_output: Default::default(),
+            db_harness: metadata.harness.clone(),
+            launching_identity: metadata.launching_identity.clone(),
+            scope_key: metadata
+                .lifecycle_scope()
+                .map(task_records::ScopeKey::from_stamp),
+            task_id: task_id.clone(),
+            session_id,
+            artifact_root: canonical_artifact_root(&paths),
+            project_root: canonical_project_root,
+            started,
+            terminal_reader_done: Arc::new(AtomicBool::new(true)),
+            // A task reloaded after a restart has no caller waiting on it any
+            // more, so it runs as a background task and holds a slot. A remote
+            // launch, which registers through here too, sets its own.
+            holds_background_slot: AtomicBool::new(true),
+            hard_kill_renewable: renewable,
+            drain_reply: self.drain_reply_slot(&metadata.task_id, &metadata.session_id),
+            persisted_hard_kill_ms: AtomicU64::new(persisted_hard_kill_ms),
+            last_reminder_at: Mutex::new(suppress_replayed_running_reminder.then(Instant::now)),
+            terminal_at: Mutex::new(metadata.finished_at.map(started_instant_from_unix_millis)),
+            terminal_published: AtomicBool::new(metadata.is_terminal()),
+            terminal_image_cleaned: AtomicBool::new(false),
+            terminal_notification: Mutex::new(TerminalNotification {
+                routed: terminal_already_delivered,
+                ..TerminalNotification::default()
+            }),
+            terminal_notification_sent: Default::default(),
+            notice_registry: Mutex::new(None),
+            exit_marker_probe: Mutex::new(Default::default()),
+            poll_artifacts: Default::default(),
+            #[cfg(unix)]
+            adopted_exit: Mutex::new(Default::default()),
+            terminal_persist_dirty: AtomicBool::new(false),
+            timeout_kill_queued: AtomicBool::new(false),
+            kill_settled: std::sync::Condvar::new(),
+            descendant_sample_saved: std::sync::Condvar::new(),
+            #[cfg(unix)]
+            remote_cancel_notify: tokio::sync::Notify::new(),
+            #[cfg(unix)]
+            remote_control: Default::default(),
+            #[cfg(unix)]
+            local_capture_command: Default::default(),
+            #[cfg(unix)]
+            runon_copy_overlaps: Mutex::default(),
+            #[cfg(unix)]
+            earlier_step_calls: Default::default(),
+            remote_launch_ready: AtomicBool::new(false),
+            runon_launch_state: Mutex::new(None),
+            #[cfg(unix)]
+            remote_worker_running: AtomicBool::new(false),
+            terminal_render: Mutex::new(()),
+            state: Mutex::new(BgTaskState {
+                remote_admission_progress: None,
+                temp_cleanup: None,
+                temp_cleanup_retry: Default::default(),
+                removed_temp_dir: None,
+                scratch_released: false,
+                awaited_runtime: awaited_work::Runtime::spawning(&metadata),
+                metadata,
+                runtime: if mode == BgMode::Pty {
+                    TaskRuntime::Pty(None)
+                } else {
+                    TaskRuntime::Piped(None)
+                },
+                io_handles: None,
+                detached,
+                // Replay path: we never observed the child handle's exit
+                // in this process (the previous AFT process did, but its
+                // observation didn't survive restart). Leave this false so
+                // the second-pass reap falls through to the
+                // `is_process_alive(child_pid)` probe rather than declaring
+                // failure based on stale evidence.
+                child_exit_observed: false,
+                descendant_sampling_started: false,
+                descendant_sample_pending: false,
+                launch_failure_written: false,
+                root_reclaim_group_unowned: false,
+                kill_in_flight: false,
+                buffer: BgBuffer::registered(&paths, mode),
+                display_text_cache: Default::default(),
+                terminal_output_cache: None,
+                terminal_output_revision: 0,
+                terminal_output_cache_bytes: 0,
+                pending_terminal_override: None,
+            }),
+            paths,
+        }
+    }
+
+    /// The registered task's full record. For a finished task held as a compact
+    /// entry this reads its saved files, so callers must not hold a
+    /// registry-wide lock, and code that only asks whether a task exists or has
+    /// finished uses `holds_registered_task` or `compact_task` instead.
     pub(crate) fn task(&self, task_id: &str) -> Option<Arc<BgTask>> {
         validate_task_id(task_id).ok()?;
-        self.inner
-            .tasks
-            .lock()
-            .ok()
-            .and_then(|tasks| tasks.get(task_id).cloned())
+        match self.registered_task(task_id)? {
+            compact_tasks::Registered::Full(task) => Some(task),
+            compact_tasks::Registered::Compact(entry) => self.load_compact_task(&entry),
+        }
     }
 
     /// Whether this registry holds the task. Each project root has its own
@@ -806,7 +871,7 @@ impl BgTaskRegistry {
     /// so a withdraw arriving on the program's own root uses this to find the
     /// registry that can kill the task.
     pub fn holds_task(&self, task_id: &str) -> bool {
-        self.task(task_id).is_some()
+        self.holds_registered_task(task_id)
     }
 
     /// Check tracked work without recovering task records or reading output.
@@ -843,15 +908,24 @@ impl BgTaskRegistry {
     /// True when the task has reached a terminal state or is no longer in the
     /// registry at all.
     pub(crate) fn is_task_terminal(&self, task_id: &str) -> bool {
-        self.task(task_id).is_none_or(|task| task.is_terminal())
+        self.compact_task(task_id).is_some()
+            || self.task(task_id).is_none_or(|task| task.is_terminal())
     }
 
     /// The task a requester started under `call_key`: the `(requester,
     /// call_key)` pair a consumer uses to recognise its own call. A call that
     /// came without a key is found under its task id, which stands in for it.
     pub fn task_id_for_call_key(&self, requester: &str, call_key: &str) -> Option<String> {
-        let tasks: Vec<Arc<BgTask>> = self.inner.tasks.lock().ok()?.values().cloned().collect();
-        tasks.into_iter().find_map(|task| {
+        let compacted = self.compact_tasks_where(|entry| {
+            entry
+                .call_key
+                .as_ref()
+                .is_some_and(|recorded| recorded.requester == requester && recorded.key == call_key)
+        });
+        if let Some(entry) = compacted.first() {
+            return Some(entry.task_id.clone());
+        }
+        self.task_arcs().into_iter().find_map(|task| {
             let state = task.lock_state().ok()?;
             let recorded = state.metadata.call_key.as_ref()?;
             (recorded.requester == requester && recorded.key == call_key)
@@ -861,13 +935,25 @@ impl BgTaskRegistry {
 
     /// The requester and call key recorded on a task.
     pub fn task_call_key(&self, task_id: &str) -> Option<super::super::TaskCallKey> {
+        if let Some(entry) = self.compact_task(task_id) {
+            return entry.call_key.as_deref().cloned();
+        }
         let task = self.task(task_id)?;
         let state = task.lock_state().ok()?;
         state.metadata.call_key.clone()
     }
 
     pub(super) fn task_for_session(&self, task_id: &str, session_id: &str) -> Option<Arc<BgTask>> {
-        self.task(task_id).filter(|task| {
+        validate_task_id(task_id).ok()?;
+        match self.registered_task(task_id)? {
+            compact_tasks::Registered::Full(task) => Some(task),
+            // Decide from the entry, so another session's request reads nothing.
+            compact_tasks::Registered::Compact(entry) if entry.visible_to(session_id) => {
+                self.load_compact_task(&entry)
+            }
+            compact_tasks::Registered::Compact(_) => None,
+        }
+        .filter(|task| {
             task.session_id == session_id
                 && super::super::TaskIdentity::allows_current(task.launching_identity.as_ref())
         })
@@ -897,8 +983,15 @@ impl BgTaskRegistry {
         task_id: &str,
         harness_override: Option<&str>,
     ) -> Option<Option<super::super::TaskIdentity>> {
-        if let Some(task) = self.task(task_id) {
-            return (task.session_id == session_id).then(|| task.launching_identity.clone());
+        match self.registered_task(task_id) {
+            Some(compact_tasks::Registered::Full(task)) => {
+                return (task.session_id == session_id).then(|| task.launching_identity.clone());
+            }
+            Some(compact_tasks::Registered::Compact(entry)) => {
+                return (entry.origin.session_id == session_id)
+                    .then(|| entry.origin.launching_identity.clone());
+            }
+            None => {}
         }
         let (harness, pool) = self.db_harness_and_pool_for_task_id(session_id, task_id)?;
         let harness = harness_override.unwrap_or(&harness);
@@ -981,13 +1074,20 @@ impl BgTaskRegistry {
     /// streams. Spill files are deliberately excluded because they do not
     /// occupy the daemon heap.
     pub fn estimated_memory(&self) -> crate::memory::MemoryEstimate {
-        let tasks = match self.inner.tasks.try_lock() {
-            Ok(tasks) => tasks.values().cloned().collect::<Vec<_>>(),
+        let mut sessions = HashSet::new();
+        let (tasks, task_count) = match self.inner.tasks.try_lock() {
+            Ok(tasks) => {
+                sessions.extend(
+                    tasks
+                        .compacted()
+                        .map(|entry| entry.origin.session_id.clone()),
+                );
+                (tasks.values().cloned().collect::<Vec<_>>(), tasks.total())
+            }
             Err(_) => return crate::memory::MemoryEstimate::busy(),
         };
         let mut bytes = 0u64;
         let mut terminal_output_caches = 0usize;
-        let mut sessions = HashSet::new();
         for task in &tasks {
             sessions.insert(task.session_id.clone());
             let state = match task.state.try_lock() {
@@ -1016,7 +1116,7 @@ impl BgTaskRegistry {
                 Err(_) => return crate::memory::MemoryEstimate::busy(),
             };
         crate::memory::MemoryEstimate::estimated(bytes.saturating_add(replay_memo_bytes))
-            .count("tasks", tasks.len())
+            .count("tasks", task_count)
             .count("sessions", sessions.len())
             .count("terminal_output_caches", terminal_output_caches)
             .count("completion_caches", completion_count)
@@ -1112,6 +1212,8 @@ impl BgTaskRegistry {
         holders
     }
 
+    /// The full records. Finished tasks held as compact entries are not among
+    /// them; a caller that also needs those asks `compact_tasks_where`.
     pub(super) fn task_arcs(&self) -> Vec<Arc<BgTask>> {
         self.inner
             .tasks

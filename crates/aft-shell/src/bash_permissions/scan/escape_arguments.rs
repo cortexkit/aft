@@ -17,6 +17,9 @@ struct Capture {
     only_existing: bool,
     /// A relative argument whose folder the scan cannot place at all.
     unplaced_relative: bool,
+    /// What the line now read gives to its variables.
+    #[cfg(unix)]
+    values: std::rc::Rc<super::expanded_line::Values>,
 }
 
 /// What the escape capture found (see [`capture_escape_argument_report`]).
@@ -77,7 +80,8 @@ pub fn capture_escape_argument_report<T>(scan: impl FnOnce() -> T) -> (T, Escape
 }
 
 pub(in crate::bash_permissions) fn active() -> bool {
-    CAPTURE.with_borrow(Option::is_some)
+    // Paths are resolved while the capture is being added to.
+    CAPTURE.with(|state| state.try_borrow().map_or(true, |state| state.is_some()))
 }
 
 pub(super) fn collect<'a>(args: impl IntoIterator<Item = &'a str>, cwd: Option<&Path>) {
@@ -128,6 +132,8 @@ pub(super) struct Placements<'tree> {
     child_shells: std::collections::HashSet<usize>,
     repeated: std::collections::HashMap<usize, RepeatedPlacements>,
     start: Option<PathBuf>,
+    #[cfg(unix)]
+    values: std::rc::Rc<super::expanded_line::Values>,
 }
 
 enum RepeatedChange {
@@ -239,7 +245,20 @@ impl<'tree> Placements<'tree> {
             child_shells,
             repeated,
             start: cwd.map(Path::to_owned),
+            #[cfg(unix)]
+            values: std::rc::Rc::new(super::expanded_line::Values::of(root, source)),
         }
+    }
+
+    /// Read variables as this line gives them. A script inside the line has
+    /// placements of its own.
+    fn enter(&self) {
+        #[cfg(unix)]
+        CAPTURE.with_borrow_mut(|state| {
+            if let Some(state) = state {
+                state.values = self.values.clone();
+            }
+        });
     }
 
     /// Collect `node`'s arguments with `collect` in every folder the walker
@@ -254,6 +273,7 @@ impl<'tree> Placements<'tree> {
         words: &[&str],
         mut collect: impl FnMut(Option<&Path>),
     ) {
+        self.enter();
         let unplaced = Placement {
             unplaced: true,
             ..Placement::default()
@@ -284,6 +304,44 @@ impl<'tree> Placements<'tree> {
             }
         }
         self.collect_repeated(node, words, collect);
+    }
+
+    /// Collect the wildcards in the values that the line gives to variables
+    /// or to a `for` loop, in every folder the line may be in: a later word
+    /// passes them on as `$f`.
+    pub(super) fn collect_values(&self, root: Node<'_>, source: &str) {
+        self.enter();
+        let mut folders: Vec<&Path> = self
+            .by_range
+            .values()
+            .flat_map(|placement| placement.known.iter().chain(&placement.guesses))
+            .map(PathBuf::as_path)
+            .chain(self.start.as_deref())
+            .collect();
+        folders.sort_unstable();
+        folders.dedup();
+        for node in super::super::heredoc::preorder(root) {
+            if !matches!(
+                node.kind(),
+                "for_statement" | "variable_assignment" | "array"
+            ) {
+                continue;
+            }
+            let mut cursor = node.walk();
+            for value in node.named_children(&mut cursor) {
+                let word = super::node_text(source, value);
+                if matches!(value.kind(), "do_group" | "array") || !word.contains(['*', '?', '[']) {
+                    continue;
+                }
+                CAPTURE.with_borrow_mut(|state| {
+                    if let Some(state) = state {
+                        for folder in &folders {
+                            state.wildcard(word, Some(folder));
+                        }
+                    }
+                });
+            }
+        }
     }
 
     fn collect_repeated(
@@ -332,6 +390,7 @@ pub(super) fn collect_in_bases(
     words: &[&str],
     mut collect: impl FnMut(Option<&Path>),
 ) {
+    placements.enter();
     for &base in bases.iter().filter(|base| base.is_some()) {
         collect(base);
     }
@@ -536,7 +595,7 @@ fn may_run_before(
 
 fn inside(node: Node<'_>, kinds: &[&str]) -> bool {
     let mut ancestor = node.parent();
-    while let Some(node) = ancestor {
+    while let Some(node) = ancestor.filter(|_| !super::scan_limit::expired()) {
         if kinds.contains(&node.kind()) {
             return true;
         }
@@ -631,8 +690,9 @@ impl Capture {
     ) {
         let mut options = true;
         for (index, arg) in args.into_iter().enumerate() {
-            // A word with an expansion has no literal value; the card shows it.
+            // Another expansion has no literal value; the card shows it.
             let Ok(Some(word)) = decode_escape_argument_word(arg) else {
+                self.wildcard(arg, cwd);
                 continue;
             };
             let only_existing = self.only_existing;
@@ -653,6 +713,16 @@ impl Capture {
                 self.path(value, cwd, destination);
             }
         }
+    }
+
+    /// Collect the files that a word with a wildcard names now.
+    fn wildcard(&mut self, word: &str, cwd: Option<&Path>) {
+        #[cfg(unix)]
+        for path in super::expanded_line::possible_paths(word, cwd, &self.values) {
+            self.path(&path, cwd, false);
+        }
+        #[cfg(not(unix))]
+        let _ = (word, cwd);
     }
 
     fn path(&mut self, text: &str, cwd: Option<&Path>, destination: bool) {

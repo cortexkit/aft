@@ -34,7 +34,7 @@ use ort::value::Tensor;
 use tokenizers::Tokenizer;
 
 use crate::search_state::rerank::onnx::{
-    pinned_files, pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
+    pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
 };
 use crate::semantic_index::{format_embedding_init_error, pre_validate_onnx_runtime};
 use crate::slog_info;
@@ -765,7 +765,7 @@ fn mask_at(mask: &ndarray::Array2<i64>, row: usize, col: usize) -> i64 {
 
 /// Resolve the MiniLM model.onnx + tokenizer.json: the pinned snapshot already
 /// in the cache when both files match their pinned hashes (offline-safe),
-/// otherwise an hf-hub fetch of the pinned commit.
+/// otherwise a download of the pinned commit.
 fn resolve_model_files(cache_dir: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     let cache_dir = match cache_dir {
         Some(path) => path.to_path_buf(),
@@ -794,7 +794,7 @@ fn provision_pinned_files(
     if verify_pinned_files(&snapshot, pin).is_ok() {
         return Ok(local);
     }
-    download_via_hf_hub(pin, cache_dir, endpoint)?;
+    crate::model_download::download_pinned_files(pin, cache_dir, endpoint.as_deref())?;
     verify_pinned_files(&snapshot, pin)?;
     Ok(local)
 }
@@ -834,76 +834,6 @@ fn embedding_cache_dir_from(
         .map(PathBuf::from)
         .or_else(|| fallback_home.map(PathBuf::from))
         .map(|home| home.join(".cache").join("fastembed"))
-}
-
-/// Download every file of `pin` at its pinned commit into the hf-hub cache
-/// layout under `cache_dir`, where `provision_pinned_files` finds it next time.
-fn download_via_hf_hub(
-    pin: &AllowedModel,
-    cache_dir: &Path,
-    endpoint: Option<String>,
-) -> Result<(), String> {
-    run_hf_download(async {
-        // hf-hub creates missing folders with a recursive mkdir. Re-prove the
-        // cache root right before the hand-off so a vanished cache volume refuses
-        // the download instead of letting it land on the main disk.
-        aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
-        slog_info!(
-            "downloading {} ({}@{}) to {}",
-            pin.name,
-            pin.repo,
-            pin.commit,
-            cache_dir.display()
-        );
-        let mut builder = hf_download_builder(cache_dir);
-        if let Some(endpoint) = endpoint {
-            builder = builder.with_endpoint(endpoint);
-        }
-        let api = builder
-            .build()
-            .map_err(|e| format!("failed to init hf-hub api: {e}"))?;
-        let repo = api.repo(hf_hub::Repo::with_revision(
-            pin.repo.to_string(),
-            hf_hub::RepoType::Model,
-            pin.commit.to_string(),
-        ));
-        for file in pinned_files(pin) {
-            repo.get(file.path)
-                .await
-                .map_err(|e| format!("failed to download {}: {e}", file.path))?;
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn hf_download_builder(cache_dir: &Path) -> hf_hub::api::tokio::ApiBuilder {
-    crate::platform_tls::install_default_provider();
-    // hf-hub's reqwest client leaves connect timing to the OS. An outer
-    // timeout would also cap the transfer of large models, not just connect.
-    hf_hub::api::tokio::ApiBuilder::new()
-        .with_progress(false)
-        .with_cache_dir(cache_dir.to_path_buf())
-}
-
-pub(crate) fn run_hf_download<T: Send>(
-    download: impl std::future::Future<Output = Result<T, String>> + Send,
-) -> Result<T, String> {
-    // The synchronous callers may already be on Tokio. Run and drop the
-    // download runtime on a dedicated thread, not on the caller's runtime.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("aft-model-download".into())
-            .spawn_scoped(scope, || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| format!("start model download runtime: {error}"))?
-                    .block_on(download)
-            })
-            .map_err(|error| format!("start model download thread: {error}"))?
-            .join()
-            .map_err(|_| "model download thread panicked".to_string())?
-    })
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -966,38 +896,23 @@ mod tests {
         }
 
         let cache = tempfile::tempdir().unwrap();
-        let error = super::run_hf_download(async {
-            // Both addresses are loopback with an unusable port. The proxy
-            // error distinguishes the chosen route from a direct connect.
-            let api = super::hf_download_builder(cache.path())
-                .with_endpoint("https://127.0.0.1:0".into())
-                .build()
-                .unwrap();
-            let repo = api.model(super::MINILM.repo.into());
-            let error = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                repo.get(super::MINILM.model_file.path),
-            )
-            .await
-            .expect("loopback connection should fail promptly")
-            .expect_err("neither address can serve a model");
-            Ok(error)
-        })
-        .unwrap();
-        use std::error::Error;
+        // Both addresses are loopback with an unusable port. The proxy
+        // error distinguishes the chosen route from a direct connect.
+        let error = super::provision_pinned_files(
+            &super::MINILM,
+            cache.path(),
+            Some("https://127.0.0.1:0".into()),
+        )
+        .expect_err("neither address can serve a model");
         assert!(
-            std::iter::successors(Some(&error as &dyn Error), |&cause| cause.source()).any(
-                |cause| cause
-                    .to_string()
-                    .contains("error connecting to socks proxy")
-            ),
+            error.contains("error connecting to socks proxy"),
             "expected a SOCKS proxy connection error, got {error:?}"
         );
     }
 
     /// A cache volume that disappears after configure and leaves a writable
-    /// empty folder at its path must not receive the model download: hf-hub
-    /// would recreate the missing folders and put the model on the main disk.
+    /// empty folder at its path must not receive the model download:
+    /// recreating the missing folders would put the model on the main disk.
     #[tokio::test]
     async fn cache_root_model_download_refuses_a_replaced_cache_root() {
         let temp = tempfile::tempdir().unwrap();
@@ -1072,9 +987,8 @@ mod tests {
         Box::leak(hex.into_boxed_str())
     }
 
-    /// Serve `files` the way the Hugging Face resolve endpoint answers hf-hub:
-    /// a ranged GET answered with the commit and etag headers and the requested
-    /// bytes. Returns the endpoint and the name of every file requested.
+    /// Serve `files` the way the Hugging Face resolve endpoint does. Returns the
+    /// endpoint and the name of every file requested.
     fn serve_pinned_files(
         commit: &'static str,
         files: Vec<(&'static str, Vec<u8>)>,
@@ -1229,8 +1143,8 @@ mod tests {
         .assert_repaired_in_one_call(&["model.onnx"]);
     }
 
-    /// hf-hub reuses any file still in the snapshot, so every corrupt file must
-    /// be deleted before the download, not only the first one found.
+    /// The download reuses any file still in the snapshot, so every corrupt file
+    /// must be deleted before the download, not only the first one found.
     #[test]
     fn both_corrupt_cached_files_are_repaired_in_one_provision() {
         pinned_fixture(&[

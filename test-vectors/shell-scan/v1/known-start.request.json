@@ -1,0 +1,6 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "cat /home/ada/archive/$F"
+  }
+}

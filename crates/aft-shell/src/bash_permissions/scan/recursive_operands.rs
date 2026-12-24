@@ -7,13 +7,15 @@
 //! large to walk), the result is an error, which keeps an ask in place of a
 //! silent pass.
 
-use super::{literal_path_target, path_arg_target, record_omitted_target, PathArgTarget};
+use super::{
+    literal_path_target, path_arg_target, record_listed_tree, record_omitted_target, PathArgTarget,
+};
 use crate::access_policy::{AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
 use std::path::Path;
 
-use super::super::copied_links::{follow_links, Budget, Unknown};
-use super::super::created_links::Settled;
+use super::super::copied_links::{follow_links, linked_files, Budget, Unknown};
+use super::super::created_links::{holds_links, Settled};
 use super::super::working_directory::TreeReads;
 use super::super::{copy_options, folder_options};
 
@@ -57,9 +59,11 @@ pub(super) fn file_command_scope(head: &str, words: &[&str]) -> GrantKind {
 
 /// Record the trees `head` reads or writes as a whole with these words
 /// (and, for a modeled recursive reader, `readers`), for the escape check.
+/// `names_read`: a command after it in a pipe opens the files it names.
 pub(super) fn collect(
     head: &str,
     words: &[&str],
+    names_read: bool,
     readers: &Result<Option<TreeReads>, ()>,
     cwd: Option<&Path>,
     settled: Settled<'_>,
@@ -67,6 +71,18 @@ pub(super) fn collect(
 ) -> Result<(), Unknown> {
     use AccessOperation::{Read, Write};
 
+    let runs = find_program(head, words);
+    // `ls`, `du` and a plain `find` tell only names and sizes.
+    let lists = !names_read && matches!(head, "ls" | "du" | "find") && runs.is_none();
+    let report = |target: PathArgTarget, operation, follows: bool, budget: &mut Budget| {
+        if lists && !follows && operation == Read {
+            if let PathArgTarget::Path(path) = &target {
+                record_listed_tree(path);
+                return Ok(());
+            }
+        }
+        report(target, operation, follows, budget)
+    };
     match readers {
         Ok(Some(reads)) => {
             // A reader given no folder walks its working folder.
@@ -89,6 +105,17 @@ pub(super) fn collect(
         Err(()) => return Err(Unknown::Tree),
     }
     let decoded: Vec<_> = words.iter().map(|word| decode_literal_word(word)).collect();
+    // No question is asked about the files these two read, but a login file
+    // among them must be seen.
+    if matches!(head, "rsync" | "sed") {
+        for word in decoded.iter().flatten() {
+            if let PathArgTarget::Path(path) = literal_path_target(word, cwd) {
+                if path.is_file() {
+                    record_omitted_target(&path, Read, GrantKind::File);
+                }
+            }
+        }
+    }
     // These parsers read a word with an expansion as an operand, but it may
     // as well be an option (`-r`, `-L`) or a tree the scan can't place.
     if matches!(head, "cp" | "rsync" | "scp" | "zip") && decoded.iter().any(Option::is_none) {
@@ -110,6 +137,17 @@ pub(super) fn collect(
                 .any(|word| matches!(word.as_deref(), Some("-L" | "-follow")));
             let mut words = words.iter().copied();
             let mut rooted = false;
+            let report = |target: PathArgTarget, operation, follows: bool, budget: &mut Budget| {
+                // The program `find` runs opens a link it is given. Only the
+                // files such links lead to count, as far as the walk gets:
+                // most programs run this way never meet one.
+                if let (Some(false), PathArgTarget::Path(root)) = (runs, &target) {
+                    for file in linked_files(root) {
+                        record_omitted_target(&file, Read, GrantKind::File);
+                    }
+                }
+                report(target, operation, follows, budget)
+            };
             while let Some(word) = words.next() {
                 match decode_literal_word(word).as_deref() {
                     Some(
@@ -236,6 +274,11 @@ fn report(
     let mut record = |path: &Path| {
         record_omitted_target(path, operation, GrantKind::Subtree);
         if follows {
+            // Links that the line itself makes or moves here aren't on disk
+            // yet, so they can't be followed.
+            if path.to_str().is_none_or(|text| holds_links(text, None)) {
+                return Err(Unknown::Tree);
+            }
             follow_links(path, operation, budget)
         } else {
             Ok(())
@@ -251,6 +294,25 @@ fn report(
         PathArgTarget::Dynamic => Err(Unknown::Tree),
         PathArgTarget::None => Ok(()),
     }
+}
+
+/// For a `find` that runs a program: whether that program is known to work on
+/// the names alone, without opening the file a link leads to.
+fn find_program(head: &str, words: &[&str]) -> Option<bool> {
+    if head != "find" {
+        return None;
+    }
+    let mut words = words.iter().map(|word| decode_literal_word(word));
+    words.find(|word| {
+        matches!(
+            word.as_deref(),
+            Some("-exec" | "-execdir" | "-ok" | "-okdir")
+        )
+    })?;
+    Some(matches!(
+        words.next().flatten().as_deref(),
+        Some("basename" | "dirname" | "echo" | "ls" | "mv" | "rm" | "rmdir" | "unlink")
+    ))
 }
 
 fn remote(path: &str) -> bool {
@@ -379,15 +441,17 @@ mod tests {
         }
     }
 
+    /// The program before the copy may add names that the wildcard matches.
     #[test]
-    fn recursive_copy_with_glob_keeps_the_whole_destination() {
+    fn recursive_copy_with_unknown_glob_keeps_the_whole_destination() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path().canonicalize().unwrap();
         let destination = root.join("dest");
         std::fs::create_dir_all(root.join("assets/source")).unwrap();
         std::fs::create_dir(&destination).unwrap();
-        let (_, targets) =
-            capture_omitted_targets(|| scan_with_project_root("cp -r assets/* dest", &root, &root));
+        let (_, targets) = capture_omitted_targets(|| {
+            scan_with_project_root("make; cp -r assets/* dest", &root, &root)
+        });
         assert!(targets.iter().any(|target| {
             target.path == destination
                 && target.operation == Write
@@ -533,7 +597,7 @@ mod tests {
             "du --files0-from=list",
             "find \"$d\" -name x",
             "cp -r \"$source\" dest",
-            "cp -r assets/* dest",
+            "make; cp -r assets/* dest",
             "scp \"$o\" assets dest",
             "rsync \"$o\" assets dest",
             "zip \"$o\" out.zip assets",

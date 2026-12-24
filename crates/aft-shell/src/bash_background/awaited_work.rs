@@ -247,7 +247,7 @@ impl BgTaskRegistry {
         task: &BgTask,
         id: Option<String>,
     ) -> std::io::Result<Option<String>> {
-        let still_registered = self.task(&task.task_id).is_some();
+        let still_registered = self.holds_registered_task(&task.task_id);
         let mut db = DeferredDbWrites::new(self, task);
         let mut state = task
             .lock_state()

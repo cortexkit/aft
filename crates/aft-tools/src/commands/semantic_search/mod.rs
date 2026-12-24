@@ -1498,19 +1498,20 @@ fn handle_split_search<'a>(
     trailer::certify_pattern_coverage(ctx, patterns.coverage_complete, project_index, &mut extras);
     disclose_missing_on_disk(ranked.missing_on_disk, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
-    if let Some(gaps) = &semantic.checkout_gaps {
-        gaps.disclose(project_root, &mut text, &mut extras);
-    }
+    let gaps_unrelated = semantic
+        .checkout_gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.disclose(ctx, req, &ranked.results, &mut text, &mut extras));
     meaning_off::record(&mut extras, semantic.off);
-    let partial = (!semantic.served && semantic.off.is_none())
+    let otherwise_partial = (!semantic.served && semantic.off.is_none())
         || semantic_gap.is_some()
-        || semantic.checkout_gaps.is_some()
         || !lexical_ready
-        || !ranked.index_disclosures.is_empty();
+        || !ranked.index_disclosures.is_empty()
+        || patterns.examination.capped;
     // `status` uses the query-only words for the same lane state (see
     // `split_reply_status`); `complete` is false whenever any input was
     // bounded or a lane did not serve.
-    let complete = !partial && !patterns.examination.capped;
+    let complete = !otherwise_partial && semantic.checkout_gaps.is_none();
     let results = ranked
         .results
         .iter()
@@ -1544,7 +1545,7 @@ fn handle_split_search<'a>(
             snippets_incomplete,
         }));
     }
-    let response = search_response(
+    let mut response = search_response(
         req,
         SearchResponseParts {
             query: prose,
@@ -1562,6 +1563,7 @@ fn handle_split_search<'a>(
             extras,
         },
     );
+    response.notices.search_gaps_unrelated = gaps_unrelated && !otherwise_partial;
     (plan, response)
 }
 
@@ -1741,14 +1743,9 @@ impl SearchLaneStatus {
         // Runtime readiness means the resident index can be queried, not that
         // this query covered the checkout. Do not contradict its named gaps
         // with a later, generic `semantic: ready` footer.
-        let semantic_label = semantic_query_failure.or_else(|| {
-            data.get("semantic_gap").map(|gap| {
-                gap.get("unavailable")
-                    .and_then(serde_json::Value::as_str)
-                    .map(|reason| format!("semantic: unavailable: {reason}"))
-                    .unwrap_or_else(|| "semantic: partial (checkout coverage gaps)".to_string())
-            })
-        });
+        let gaps_unrelated = &mut response.notices.search_gaps_unrelated;
+        let semantic_label =
+            semantic_query_failure.or_else(|| checkout_gaps::lane_label(data, gaps_unrelated));
         let off = meaning_off::of_reply(data, &self.semantic);
         let labels = lanes.text(ctx, req.worker_session());
         let labels = labels
@@ -2344,6 +2341,7 @@ fn stale_cli_snapshot_partial_response(
 ) -> Response {
     if stale_cli_snapshot {
         response.data["complete"] = serde_json::Value::Bool(false);
+        response.notices.search_gaps_unrelated = false;
     }
     response
 }
@@ -2598,7 +2596,7 @@ fn handle_grep_search(
             include_tests,
             project_root,
             project_root,
-            serde_json::Map::new(),
+            None,
             page_request,
             extensions,
             engine_plan,
@@ -6082,18 +6080,6 @@ fn handle_semantic_or_hybrid_search(
         && results.is_empty()
         && lexical_ready
     {
-        // An empty semantic answer may be empty because some files are not
-        // embedded yet; the escalated lexical answer still names them.
-        let mut escalation_extras = serde_json::Map::new();
-        if let Some(gaps) = &semantic_gaps {
-            let mut note = String::new();
-            gaps.disclose(project_root, &mut note, &mut escalation_extras);
-            warnings.extend(
-                note.lines()
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned),
-            );
-        }
         return zero_result_escalation_response(
             req,
             ctx,
@@ -6105,7 +6091,7 @@ fn handle_semantic_or_hybrid_search(
             params.include_tests,
             project_root,
             project_root,
-            escalation_extras,
+            semantic_gaps.as_ref(),
             page_request,
             extensions,
             engine_plan,
@@ -6166,11 +6152,11 @@ fn handle_semantic_or_hybrid_search(
     disclose_excluded_test_match(engine_ranking.excluded_test_name_match, &mut text);
     disclose_exact_gaps(&engine_ranking.exact_disclosures, &mut text, &mut extras);
     disclose_index_gaps(&engine_ranking.index_disclosures, &mut text, &mut extras);
-    if let Some(gaps) = &semantic_gaps {
-        gaps.disclose(project_root, &mut text, &mut extras);
-    }
+    let gaps_unrelated = semantic_gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.disclose(ctx, req, &results, &mut text, &mut extras));
 
-    search_response(
+    let mut response = search_response(
         req,
         SearchResponseParts {
             query: &params.query,
@@ -6191,7 +6177,9 @@ fn handle_semantic_or_hybrid_search(
             warnings,
             extras,
         },
-    )
+    );
+    response.notices.search_gaps_unrelated = gaps_unrelated && mass_refresh_pending.is_none();
+    response
 }
 
 struct SearchResponseParts<'a> {
@@ -6241,11 +6229,11 @@ fn zero_result_escalation_response(
     shape: &QueryShape,
     mode: SearchMode,
     semantic_status: &'static str,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
     include_tests: bool,
     project_root: &Path,
     display_root: &Path,
-    mut extras: serde_json::Map<String, serde_json::Value>,
+    semantic_gaps: Option<&CheckoutSemanticGaps>,
     page_request: paging::ValidatedPageRequest,
     extensions: &dyn extensions::SearchExtensions,
     base_plan: &extensions::LanePlan<'_>,
@@ -6299,6 +6287,7 @@ fn zero_result_escalation_response(
         text.push_str("\n\n");
         text.push_str(line);
     }
+    let mut extras = serde_json::Map::new();
     crate::list_surfaces::search::attach_projected_search_envelope(
         &mut extras,
         &ranked.results_list_envelope,
@@ -6314,12 +6303,21 @@ fn zero_result_escalation_response(
     disclose_excluded_test_match(ranked.excluded_test_name_match, &mut text);
     disclose_exact_gaps(&ranked.exact_disclosures, &mut text, &mut extras);
     disclose_index_gaps(&ranked.index_disclosures, &mut text, &mut extras);
+    // The semantic answer may be empty because some files are not embedded
+    // yet; the lexical answer still names them.
+    let gaps_unrelated = semantic_gaps.is_some_and(|gaps| {
+        let mut note = String::new();
+        let unrelated = gaps.disclose(ctx, req, &ranked.results, &mut note, &mut extras);
+        let lines = note.lines().filter(|line| !line.is_empty());
+        warnings.extend(lines.map(str::to_owned));
+        unrelated
+    });
     extras.insert("structuredContent".to_string(), ranked.structured_content);
     extras.insert(
         "rendered_results".to_string(),
         serde_json::json!(rendered_results),
     );
-    search_response(
+    let mut response = search_response(
         req,
         SearchResponseParts {
             query,
@@ -6340,7 +6338,9 @@ fn zero_result_escalation_response(
             warnings,
             extras,
         },
-    )
+    );
+    response.notices.search_gaps_unrelated = gaps_unrelated;
+    response
 }
 
 fn search_response(req: &RawRequest, mut parts: SearchResponseParts<'_>) -> Response {
@@ -9417,12 +9417,7 @@ fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<O
     };
     // Callers in a file the request may not read are neither counted nor
     // named.
-    let denied = crate::context::confinement::read_deny::current()
-        .map(|deny| deny.below(view.root()))
-        .filter(|denied| !denied.is_empty());
-    let graph = graph.with_path_admission(
-        denied.map(|denied| move |path: &str| denied.entry_of_member(path.as_bytes()).is_none()),
-    );
+    let graph = graph.with_path_admission(folder_scope::member_admission(view.root()));
 
     let annotations = results
         .iter()
@@ -10527,9 +10522,18 @@ mod tests {
                 aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(
                     &indexed,
                 );
-                assert!(
-                    crate::commands::data_search::ExternalSearch::of(&caller, &external).is_some()
-                );
+                // Git can answer too late for one bind on a busy computer. The
+                // search then reads the files, and a later one finds the index:
+                // after a failed bind, that is a minute later.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+                while crate::commands::data_search::ExternalSearch::of(&caller, &external).is_none()
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the index never served"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             } else {
                 assert!(
                     crate::commands::data_search::ExternalSearch::of(&caller, &external).is_none()

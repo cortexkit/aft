@@ -74,6 +74,7 @@ impl Automatic {
             None => "setting",
             Some(Route::Plain) => "plain",
             Some(Route::Refused(_)) => "refused",
+            Some(Route::Renamed(..)) => "renamed",
             Some(Route::Governed(_)) if owner_unread() => "unread",
             Some(Route::Governed(_)) => "governed",
         }
@@ -425,4 +426,193 @@ fn an_older_list_counts_after_a_minute() {
     assert!(owners.knows_a_bot());
     owners.answered_at(&older(2), at(660));
     assert!(!owners.knows_a_bot(), "Service Connections was set up anew");
+}
+
+#[test]
+fn review_thread_operator_bypass_in_automatic_mode_works_like_the_signed_list() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let _clean = [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "AFT_GH_SHIM_WORKER",
+        "AFT_GH_READ_SOCKET",
+        "AFT_GH_READ_CAPABILITY_FILE",
+    ]
+    .map(|key| Env::set(key, None));
+    computer.answers(list(1, &[REPO]));
+    let paths = &computer.fixture.paths;
+    assert!(
+        !paths.manifest.exists(),
+        "automatic mode here has no signed list"
+    );
+
+    let connection = computer.root().join("connection.json");
+    fs::write(&connection, "{}").unwrap();
+    let config = crate::subc_config::cortexkit_user_config_path().unwrap();
+    fs::write(
+        &config,
+        json!({"subc": {"connection_file": connection}}).to_string(),
+    )
+    .unwrap();
+
+    let resolve_query = r#"mutation { resolveReviewThread(input: {threadId: "PRRT_auto1"}) { thread { isResolved } } }"#;
+    let unresolve_query = r#"mutation($id: ID!) { unresolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"#;
+    let args = os(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={resolve_query}"),
+        "--repo",
+        REPO,
+    ]);
+
+    // Aimed at a repository with a bot, automatic mode governs it with or without
+    // the bypass; with nothing naming a bot repository, bypass alone lets it go on
+    // to the governed path, where the bypass leaves an audit line.
+    assert_eq!(computer.route(&args, Path::new("/")), "governed");
+    let bare = os(&["api", "graphql", "-f", &format!("query={resolve_query}")]);
+    assert_eq!(computer.route(&bare, Path::new("/")), "refused");
+    {
+        let _bypass = Env::set("GH_SHIM_BYPASS", Some(OsStr::new("operator")));
+        assert_eq!(computer.route(&bare, Path::new("/")), "governed");
+    }
+
+    // Record a working bot route so run_with reaches rung-3 dispatch without a daemon.
+    let target = TargetRepository::from_invocation(&args);
+    let cwd = std::env::current_dir().unwrap();
+    let provenance = RungRecordProvenance::for_target(&target, &cwd);
+    let owners = super::super::live_owners::view(paths);
+    let record = RungDetermination::r3(unix_seconds(), 1, &provenance)
+        .under(&owners)
+        .record;
+    write_rung_record_silently(paths, &record);
+
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some(OsStr::new("operator")));
+    let mut native_calls = 0;
+    let status = run_with(
+        &args,
+        |forwarded| {
+            native_calls += 1;
+            assert_eq!(
+                forwarded,
+                os(&["api", "graphql", "-f", &format!("query={resolve_query}")]).as_slice()
+            );
+            77
+        },
+        |_, _, _, _| Ok(None),
+    );
+    assert_eq!(status, 77);
+    assert_eq!(native_calls, 1);
+
+    let unresolve_args = os(&[
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={unresolve_query}"),
+        "-f",
+        "id=PRRT_auto1",
+        "--repo",
+        REPO,
+    ]);
+    let unresolve_status = run_with(&unresolve_args, |_| 78, |_, _, _, _| Ok(None));
+    assert_eq!(unresolve_status, 78);
+
+    let (audit, error) = read_bypass_audit(paths);
+    assert!(error.is_none(), "{error:?}");
+    let audit = audit.unwrap();
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["tuple"], "graphql resolvereviewthread");
+    assert_eq!(audit[0]["repository"], REPO);
+    assert_eq!(audit[1]["tuple"], "graphql unresolvereviewthread");
+    assert_eq!(audit[1]["repository"], REPO);
+    assert!(!paths.manifest.exists());
+
+    // Without the bypass the same command never reaches the operator's gh.
+    {
+        let _no_bypass = Env::set("GH_SHIM_BYPASS", None);
+        let (_sink, lines) = capture_refusals_for_test();
+        let status = run_with(
+            &args,
+            |_| panic!("no-bypass call reached operator gh"),
+            |_, _, _, _| Ok(None),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS);
+        assert!(!lines.lock().unwrap().is_empty());
+    }
+
+    // A lookalike document does not take the review-thread path: on the governed
+    // dispatch it stays unclassified in the built-in list, and through the full
+    // entry point it keeps today's unbound endpoint-write rule instead. Name the
+    // repository with GH_REPO here so no flag confuses `gh api` guards.
+    let lookalike = os(&[
+        "api",
+        "graphql",
+        "-f",
+        r#"query=mutation { resolveReviewThread(input: {threadId: "PRRT_auto1"}) { thread { isResolved } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+    ]);
+    let builtin_manifest = command_list::in_force(&owners).expect("built-in list in force");
+    assert!(builtin_manifest.is_built_in());
+    {
+        let _gh_repo = Env::set("GH_REPO", Some(OsStr::new(REPO)));
+        {
+            let (_sink, lines) = capture_refusals_for_test();
+            let status = dispatch_r3(
+                &lookalike,
+                classify(&lookalike, &builtin_manifest, "linux"),
+                &builtin_manifest,
+                paths,
+                &record,
+                &AgentBinding {
+                    repo: REPO.into(),
+                    agent_id: BOT.into(),
+                },
+                unix_seconds(),
+                |_| panic!("unclassified lookalike bypassed governed dispatch"),
+            );
+            assert_eq!(status, REFUSAL_EXIT_STATUS);
+            let lines = lines.lock().unwrap();
+            assert_eq!(lines.len(), 1);
+            assert!(
+                lines[0].contains("is not in AFT's list of GitHub commands for bots"),
+                "{lines:?}"
+            );
+            assert!(
+                lines[0]
+                    .contains("GH_SHIM_BYPASS does not apply to commands that are not in the list"),
+                "{lines:?}"
+            );
+            assert!(names_no_signed_list(&lines[0]), "{lines:?}");
+        }
+        {
+            let _no_bypass = Env::set("GH_SHIM_BYPASS", None);
+            let (_sink, lines) = capture_refusals_for_test();
+            let status = run_with(
+                &lookalike,
+                |_| panic!("lookalike without bypass reached operator gh"),
+                |_, _, _, _| Ok(None),
+            );
+            assert_eq!(status, REFUSAL_EXIT_STATUS);
+            assert!(
+                lines.lock().unwrap()[0].starts_with("gh-shim: gh_shim_unbound_target: "),
+                "{lines:?}"
+            );
+            assert_eq!(read_bypass_audit(paths).0.unwrap().len(), 2);
+        }
+        let status = run_with(&lookalike, |_| 79, |_, _, _, _| Ok(None));
+        assert_eq!(
+            status, 79,
+            "today's unbound bypass still runs undeclared API writes"
+        );
+        let audit = read_bypass_audit(paths).0.unwrap();
+        assert_eq!(audit.len(), 3);
+        assert_eq!(audit[2]["tuple"], "api:POST:/graphql");
+    }
+}
+
+fn names_no_signed_list(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    !lower.contains("manifest") && !lower.contains("signed")
 }

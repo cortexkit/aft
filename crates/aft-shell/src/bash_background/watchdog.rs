@@ -635,6 +635,7 @@ pub(super) fn run_pass(
     registry.evaluate_erased_watch_targets();
     let tasks = registry.running_tasks();
     awaiting_reader.retain(|task_id, _| tasks.iter().any(|task| &task.task_id == task_id));
+    registry.retain_folder_waits(&tasks);
     let shells_watched = registry.shells_watched();
     for task in tasks {
         // Stamp output before any branch below can skip this task, so the
@@ -677,6 +678,7 @@ pub(super) fn run_pass(
             continue;
         }
         registry.maybe_emit_long_running_reminder(&task);
+        registry.check_guarded_folders(&task);
         if leave_to_reader_wake(registry, &task, pass_cause, awaiting_reader) {
             continue;
         }

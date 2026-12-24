@@ -2570,10 +2570,26 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                 else:
                     self.assertNotIn("continue-on-error", job)
 
+    def test_a_named_rust_version_is_the_one_that_is_installed(self) -> None:
+        # The action's version refs (`@1.100.1`) ignore a `toolchain` input; only `@master` reads it.
+        paths = [*(REPO_ROOT / ".github").rglob("*.yml")]
+        self.assertGreater(len(paths), 20)
+        for path in paths:
+            document = workflow_gates.parse_workflow(str(path))
+            jobs = document.get("jobs", {}).values()
+            steps = [*(document.get("runs", {}).get("steps") or []), *(step for job in jobs for step in job.get("steps", []))]
+            for step in steps:
+                action, _, ref = str(step.get("uses", "")).partition("@")
+                if action != "dtolnay/rust-toolchain":
+                    continue
+                with self.subTest(file=path.name, ref=ref):
+                    self.assertRegex(ref, r"^(master|1\.\d+(\.\d+)?)$")
+                    self.assertEqual(ref == "master", "toolchain" in (step.get("with") or {}))
+
     def test_arm64_uses_native_toolchain_and_arch_specific_caches(self) -> None:
         setup = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/windows-unit-rust/action.yml"))
         rust = setup["runs"]["steps"][0]["with"]
-        self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || 'stable' }}")
+        self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || '1.100.1' }}")
         self.assertEqual(rust["targets"], WINDOWS_UNIT_RUST_TARGET)
         for name in self.LANES:
             with self.subTest(job=name):
@@ -3559,7 +3575,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_native_jobs_prepare_host_tools_and_rust_components_before_use(self) -> None:
         shard = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
-        rust_action = "dtolnay/rust-toolchain@stable"
+        rust_action = "dtolnay/rust-toolchain@1.100.1"
         windows_rust = "./.github/actions/windows-unit-rust"
         windows_setup = workflow_gates.parse_workflow(str(REPO_ROOT / windows_rust / "action.yml"))
         for name, job in self.native_jobs():

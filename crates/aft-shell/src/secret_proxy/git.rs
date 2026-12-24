@@ -53,14 +53,14 @@ impl Sources {
 
     /// The production construction with a test's approval route, vault and
     /// credential helper. The Git installation is still the verified one.
-    #[cfg(all(windows, any(test, feature = "test-support")))]
-    pub(crate) fn for_windows_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_test_sources(
         context: approval::Context,
         db: CardDb,
         lifetime: &subc_protocol::scope::ScopeStamp,
         git: TrustedBinary,
         plan: crate::sandbox_spawn::SpawnPlan,
-        setup: &crate::bash_background::secrets::windows_test_support::TestSources,
+        setup: &crate::bash_background::secrets::test_sources::TestSources,
     ) -> Option<Self> {
         Some(Self {
             authorization: crate::local_secret::authorization::for_call(&context.stamp, lifetime)?,

@@ -14,7 +14,7 @@ impl BgTaskRegistry {
         if awaiting.len() >= 1024 && awaiting.len().is_power_of_two() {
             if let Ok(tasks) = self.inner.tasks.try_lock() {
                 awaiting.retain(|id, ticket| {
-                    let held = tasks.contains_key(id);
+                    let held = tasks.holds(id);
                     if !held {
                         ticket.on_drop("evicted_while_awaiting_pool");
                     }

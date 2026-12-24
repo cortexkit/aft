@@ -42,6 +42,7 @@ pub(super) fn registry_memory(r: &Registry) -> MemoryEstimate {
         + slots(&r.waiters)
         + slots(&r.checks)
         + slots(&r.withdrawing)
+        + slots(&r.overtaken)
         + r.replays.capacity() * size_of::<Withdrawal>()
         + frame_bytes
         + r.steps

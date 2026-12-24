@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::diagnostics::{scrubbed_refusal_body, Reason};
 use super::{Body, State};
+use crate::secret::NotFoundReason;
 
 /// Most lines that one command's result shows.
 pub(super) const SHOWN: usize = 10;
@@ -26,17 +27,36 @@ const HOST_BYTES: usize = 255;
 /// Why a key wasn't filled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
-    /// The vault answered `not_found`. That is its one answer for every "no".
-    NoKey,
+    /// The vault answered `not_found`, with the reason if it gave one.
+    NoKey(Option<NotFoundReason>),
     /// The request went to another port than the HTTPS port, so AFT never asked.
     Port(u16),
 }
 
 impl Cause {
-    fn reason(self) -> Reason {
+    pub(super) fn reason(self) -> Reason {
         match self {
-            Self::NoKey => Reason::KeyNotFilled,
+            Self::NoKey(reason) => Reason::KeyNotFilled(reason),
             Self::Port(_) => Reason::HttpsPortOnly,
+        }
+    }
+
+    /// Whether one line speaks for both. The vault's reason can change between
+    /// two tries, for example when the person adds the key: the last one counts.
+    fn same_line(self, other: Self) -> bool {
+        self == other || matches!((self, other), (Self::NoKey(_), Self::NoKey(_)))
+    }
+}
+
+/// Why the vault didn't give the key. A vault that says no reason can mean any
+/// of them, so that sentence covers the name and the site.
+pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
+    match reason {
+        None => "the vault has no key with this name that you may use there.",
+        Some(NotFoundReason::UnknownName) => "the vault has no key with this name for you.",
+        Some(NotFoundReason::OtherDestination) => "the key isn't allowed for this site.",
+        Some(NotFoundReason::NoFonso) => {
+            "this command belongs to no Fonso, so nobody can be asked."
         }
     }
 }
@@ -44,10 +64,7 @@ impl Cause {
 /// The agent's line about one key and one site.
 pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String {
     let (site, why) = match cause {
-        Cause::NoKey => (
-            host.to_owned(),
-            "the vault has no key with this name that you may use there.",
-        ),
+        Cause::NoKey(reason) => (host.to_owned(), no_key_sentence(reason)),
         Cause::Port(port) => (
             format!("{host}:{port}"),
             "AFT fills keys in only on HTTPS port 443.",
@@ -55,10 +72,18 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
     };
     let ending = match (sent, cause) {
         (true, _) => "The request went out with the key's name as plain text.",
-        (false, Cause::NoKey) => {
+        (false, Cause::NoKey(None)) => {
             "The request wasn't sent. Ask the person to check the name and the sites the key is allowed for."
         }
-        (false, Cause::Port(_)) => "The request wasn't sent.",
+        (false, Cause::NoKey(Some(NotFoundReason::UnknownName))) => {
+            "The request wasn't sent. Ask the person to check the name."
+        }
+        (false, Cause::NoKey(Some(NotFoundReason::OtherDestination))) => {
+            "The request wasn't sent. Ask the person to add the site to the key."
+        }
+        (false, Cause::NoKey(Some(NotFoundReason::NoFonso)) | Cause::Port(_)) => {
+            "The request wasn't sent."
+        }
     };
     format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
 }
@@ -99,13 +124,14 @@ pub(crate) fn log_line(
     } else {
         "passed on"
     };
-    let port = match cause {
-        Cause::NoKey => String::new(),
+    let detail = match cause {
+        Cause::NoKey(None) => String::new(),
+        Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
         Cause::Port(port) => format!(" port={port}"),
     };
     let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
     format!(
-        "{source} {verb} reason={} label={label:?} host={host:?}{port} sent={sent}",
+        "{source} {verb} reason={} label={label:?} host={host:?}{detail} sent={sent}",
         cause.reason().code()
     )
 }
@@ -150,12 +176,13 @@ impl Unfilled {
                 cause: c,
                 sent,
                 refused,
-            } if l == label && h == host && *c == cause => Some((sent, refused)),
+            } if l == label && h == host && c.same_line(cause) => Some((c, sent, refused)),
             _ => None,
         });
-        if let Some((sent, refused)) = known {
+        if let Some((known, sent, refused)) = known {
             let seen = if was_sent { sent } else { refused };
-            return !std::mem::replace(seen, true);
+            let new_cause = std::mem::replace(known, cause) != cause;
+            return !std::mem::replace(seen, true) || new_cause;
         }
         self.add(Entry::Request {
             label: label.to_owned(),

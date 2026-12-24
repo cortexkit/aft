@@ -21,12 +21,14 @@ const CHECKPOINT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// cannot grow an unbounded durable artifact store.
 pub(crate) const MAX_NAMED_CHECKPOINTS_PER_SESSION: usize = 20;
 
-// Status is a bounded observation, not hydration. Generous session budgets keep
-// normal stores numeric; larger or ambiguous stores report null and `list`
-// remains the authoritative, unbounded recovery/mutation path.
+// Status is a bounded observation, not hydration: it reads each checkpoint's
+// `meta.json` and none of its saved files. Generous session budgets keep
+// normal stores numeric. A larger or ambiguous store reports null on a push,
+// and a requested status then asks `list`, the authoritative, unbounded
+// recovery/mutation path.
 const STATUS_DIRECTORY_ENTRIES: usize = 256;
-const STATUS_MANIFEST_BYTES: usize = 1024 * 1024;
-const STATUS_BLOB_CHECKS: usize = 4096;
+const STATUS_PUSH_MANIFEST_BYTES: usize = 1024 * 1024;
+const STATUS_REQUEST_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StatusFileVersion {
@@ -78,7 +80,8 @@ thread_local! {
     static STATUS_BLOB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Take this thread's manifest and blob opens in `status_count` and hydration.
+/// Take this thread's opens of index files and of saved files, by status
+/// counts and by loading checkpoints.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn status_file_opens_for_test() -> (usize, usize) {
@@ -441,6 +444,137 @@ impl CheckpointNamespaceRequest {
 /// are reaped by `sweep_empty_scope_dirs` during cleanup instead.
 struct CheckpointLockGuard {
     _guard: fs_lock::LockGuard,
+}
+
+/// Where to read one session's checkpoint count, and how many checkpoints this
+/// process holds in memory. See [`CheckpointStore::status_count_source`].
+#[doc(hidden)]
+pub struct StatusCountSource {
+    session: String,
+    /// `None` for a store without durable storage: memory is all there is.
+    dir: Option<PathBuf>,
+    resident: usize,
+    other_sessions: usize,
+}
+
+/// Checkpoint counts for a status reply.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCounts {
+    /// Checkpoints of the asked session, as its durable folder holds them now.
+    pub session: usize,
+    /// `session` plus the checkpoints other sessions hold in memory.
+    pub all_sessions: usize,
+}
+
+impl StatusCountSource {
+    /// The counts for a push, which runs often and may answer "unknown".
+    #[doc(hidden)]
+    pub fn count_for_push(&self) -> Option<StatusCounts> {
+        self.count(STATUS_PUSH_MANIFEST_BYTES)
+    }
+
+    /// The counts for a status somebody asked for.
+    #[doc(hidden)]
+    pub fn count_for_request(&self) -> Option<StatusCounts> {
+        self.count(STATUS_REQUEST_MANIFEST_BYTES)
+    }
+
+    fn count(&self, manifest_bytes: usize) -> Option<StatusCounts> {
+        let session = match &self.dir {
+            Some(dir) => count_checkpoint_manifests(dir, &self.session, manifest_bytes)?,
+            None => self.resident,
+        };
+        Some(StatusCounts {
+            session,
+            all_sessions: self.other_sessions + session,
+        })
+    }
+}
+
+/// A read-only, bounded observation of one durable session folder: the number
+/// of checkpoints whose `meta.json` commits them. It opens no saved file, so a
+/// checkpoint whose saved files were damaged still counts; `list` and restore
+/// report that damage. Recovery, migration, retention or insufficient evidence
+/// makes this observation unknown rather than repairing storage.
+fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) -> Option<usize> {
+    use std::io::Read;
+    // Commit records are published by replacement, so file identity detects a
+    // concurrent publication on Windows too.
+    let dir_version = match crate::file_identity::metadata(dir) {
+        Ok((meta, identity)) => StatusFileVersion::from_metadata(meta, identity)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let entries = fs::read_dir(dir).ok()?;
+    let mut evidence = vec![(dir.to_path_buf(), dir_version)];
+    let mut bytes_left = manifest_bytes;
+    let mut count = 0;
+    let mut examined = 0;
+    for entry in entries.take(STATUS_DIRECTORY_ENTRIES) {
+        examined += 1;
+        #[cfg(any(test, feature = "test-support"))]
+        STATUS_SCAN_ENTRIES.with(|count| count.set(count.get() + 1));
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(REPLACED_CHECKPOINT_SUFFIX) {
+            return None;
+        }
+        if !is_safe_checkpoint_name(&name) {
+            continue;
+        }
+        let checkpoint_dir = entry.path();
+        evidence.push((
+            checkpoint_dir.clone(),
+            StatusFileVersion::of_path(&checkpoint_dir)?,
+        ));
+        let meta_path = checkpoint_dir.join("meta.json");
+        // A directory without its commit record may be a writer in flight.
+        let mut file = fs::File::open(&meta_path).ok()?;
+        #[cfg(any(test, feature = "test-support"))]
+        STATUS_MANIFEST_OPENS.with(|count| count.set(count.get() + 1));
+        let version = StatusFileVersion::of_file(&file)?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        bytes_left = bytes_left.checked_sub(len)?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes).ok()?;
+        if file.read(&mut [0]).ok()? != 0 {
+            return None;
+        }
+        evidence.push((meta_path, version));
+        let Ok(meta) = serde_json::from_slice::<DiskCheckpointMeta>(&bytes) else {
+            // Loading a session's checkpoints skips one with corrupt JSON and
+            // keeps the others, so it doesn't count here either.
+            continue;
+        };
+        if !matches!(
+            meta.schema_version,
+            CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
+        ) || meta.session_id != session
+            || meta.name != name
+            || meta.pending_drop
+            || !meta.pending_purge.is_empty()
+            || current_timestamp().saturating_sub(meta.created_at)
+                >= NAMED_CHECKPOINT_RETENTION_SECS
+        {
+            return None;
+        }
+        count += 1;
+        if count > MAX_NAMED_CHECKPOINTS_PER_SESSION {
+            return None;
+        }
+    }
+    // Hitting the allowance is not evidence that the iterator ended.
+    if examined == STATUS_DIRECTORY_ENTRIES {
+        return None;
+    }
+    evidence
+        .iter()
+        .all(|(path, version)| StatusFileVersion::of_path(path) == Some(*version))
+        .then_some(count)
 }
 
 impl CheckpointStore {
@@ -1292,20 +1426,17 @@ impl CheckpointStore {
             .sum()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn resident_session_count(&self, session: &str) -> usize {
         self.checkpoints.get(session).map_or(0, HashMap::len)
     }
 
-    /// A read-only, bounded observation of the durable session. `list` remains
-    /// authoritative: recovery, migration, retention or insufficient evidence
-    /// makes this observation unknown rather than repairing storage on a push.
+    /// What a status push needs to count `session`'s checkpoints, copied out
+    /// so the caller can drop this store's mutex before any file is read.
+    /// `None` while the durable folder this session belongs to is not settled.
     #[doc(hidden)]
-    pub fn status_count(&self, session: &str) -> Option<usize> {
-        use std::io::Read;
-        // Checkpoint commit records and blobs are published by replacement,
-        // so file identity detects a concurrent publication on Windows too.
-        use self::StatusFileVersion as DiskFileVersion;
+    pub fn status_count_source(&self, session: &str) -> Option<StatusCountSource> {
         if self.namespace_request.0.lock().ok()?.is_some()
             || self.pending_unbound_migration.is_some()
             || crate::backup::request_harness_segment()
@@ -1313,117 +1444,29 @@ impl CheckpointStore {
         {
             return None;
         }
-        let Some(dir) = self.durable_session_dir(session) else {
-            return Some(self.checkpoints.get(session).map_or(0, HashMap::len));
-        };
-        let dir_version = match crate::file_identity::metadata(&dir) {
-            Ok((meta, identity)) => StatusFileVersion::from_metadata(meta, identity)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
-            Err(_) => return None,
-        };
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => return None,
-        };
-        let mut evidence = vec![(dir.clone(), dir_version)];
-        let mut bytes_left = STATUS_MANIFEST_BYTES;
-        let mut blobs_left = STATUS_BLOB_CHECKS;
-        let mut count = 0;
-        let mut examined = 0;
-        for entry in entries.take(STATUS_DIRECTORY_ENTRIES) {
-            examined += 1;
-            #[cfg(any(test, feature = "test-support"))]
-            STATUS_SCAN_ENTRIES.with(|count| count.set(count.get() + 1));
-            let entry = entry.ok()?;
-            if !entry.file_type().ok()?.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(REPLACED_CHECKPOINT_SUFFIX) {
-                return None;
-            }
-            if !is_safe_checkpoint_name(&name) {
-                continue;
-            }
-            let checkpoint_dir = entry.path();
-            evidence.push((
-                checkpoint_dir.clone(),
-                DiskFileVersion::of_path(&checkpoint_dir)?,
-            ));
-            let meta_path = checkpoint_dir.join("meta.json");
-            let mut file = match fs::File::open(&meta_path) {
-                Ok(file) => file,
-                // A directory without its commit record may be a writer in flight.
-                Err(_) => return None,
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            STATUS_MANIFEST_OPENS.with(|count| count.set(count.get() + 1));
-            let version = DiskFileVersion::of_file(&file)?;
-            let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-            bytes_left = bytes_left.checked_sub(len)?;
-            let mut bytes = vec![0; len];
-            file.read_exact(&mut bytes).ok()?;
-            if file.read(&mut [0]).ok()? != 0 {
-                return None;
-            }
-            evidence.push((meta_path, version));
-            let Ok(meta) = serde_json::from_slice::<DiskCheckpointMeta>(&bytes) else {
-                // Hydration omits corrupt JSON while retaining its neighbours.
-                continue;
-            };
-            if !matches!(
-                meta.schema_version,
-                CHECKPOINT_SCHEMA_VERSION | IMPORTED_CHECKPOINT_SCHEMA_VERSION
-            ) || meta.session_id != session
-                || meta.name != name
-                || meta.pending_drop
-                || !meta.pending_purge.is_empty()
-                || current_timestamp().saturating_sub(meta.created_at)
-                    >= NAMED_CHECKPOINT_RETENTION_SECS
-            {
-                return None;
-            }
-            let mut paths = HashSet::new();
-            for blob in &meta.files {
-                blobs_left = blobs_left.checked_sub(1)?;
-                if !is_safe_blob_name(&blob.blob) || !paths.insert(&blob.original_path) {
-                    return None;
-                }
-                let path = checkpoint_dir.join(&blob.blob);
-                let version = DiskFileVersion::of_path(&path)?;
-                let mut file = fs::File::open(&path).ok()?;
-                #[cfg(any(test, feature = "test-support"))]
-                STATUS_BLOB_OPENS.with(|count| count.set(count.get() + 1));
-                if DiskFileVersion::of_file(&file)? != version {
-                    return None;
-                }
-                if !file.metadata().ok()?.is_file() {
-                    return None;
-                }
-                if matches!(blob.kind, DiskCheckpointFileKind::Symlink) {
-                    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-                    bytes_left = bytes_left.checked_sub(len)?;
-                    let mut bytes = vec![0; len];
-                    file.read_exact(&mut bytes).ok()?;
-                    String::from_utf8(bytes).ok()?;
-                } else {
-                    file.read(&mut [0]).ok()?;
-                }
-                evidence.push((path, version));
-            }
-            count += 1;
-            if count > MAX_NAMED_CHECKPOINTS_PER_SESSION {
-                return None;
-            }
-        }
-        // Hitting the allowance is not evidence that the iterator ended.
-        if examined == STATUS_DIRECTORY_ENTRIES {
-            return None;
-        }
-        evidence
-            .iter()
-            .all(|(path, version)| DiskFileVersion::of_path(path) == Some(*version))
-            .then_some(count)
+        let resident = self.checkpoints.get(session).map_or(0, HashMap::len);
+        Some(StatusCountSource {
+            session: session.to_string(),
+            dir: self.durable_session_dir(session),
+            resident,
+            other_sessions: self.total_count() - resident,
+        })
+    }
+
+    /// [`Self::status_count_source`] for a request on a bound route: selects
+    /// that route's folder and session first, as `list` does.
+    #[doc(hidden)]
+    pub fn requested_status_count_source(&mut self, session: &str) -> Option<StatusCountSource> {
+        let session = &*crate::backup::namespace::request_session(session).ok()?;
+        self.apply_namespace_request();
+        self.status_count_source(session)
+    }
+
+    #[cfg(all(test, unix))]
+    fn status_count(&self, session: &str) -> Option<usize> {
+        self.status_count_source(session)?
+            .count_for_push()
+            .map(|counts| counts.session)
     }
 
     /// Sweep checkpoints older than the fixed fourteen-day retention window.
@@ -5252,11 +5295,13 @@ mod status_count_tests {
         fs::write(corrupt.storage_path.unwrap().join("meta.json"), "{").unwrap();
         assert_eq!(store.status_count(SESSION), Some(1));
         assert_eq!(store.status_count(SESSION), authoritative(&mut store));
+        // A lost saved file is damage that `list` reports; the number of
+        // checkpoints comes from the commit records alone.
         let path = first.storage_path.unwrap();
         let meta: DiskCheckpointMeta =
             serde_json::from_slice(&fs::read(path.join("meta.json")).unwrap()).unwrap();
         fs::remove_file(path.join(&meta.files[0].blob)).unwrap();
-        assert_eq!(store.status_count(SESSION), None);
+        assert_eq!(store.status_count(SESSION), Some(1));
         assert_eq!(authoritative(&mut store), None);
     }
 
@@ -5277,25 +5322,13 @@ mod status_count_tests {
         for index in 20..STATUS_DIRECTORY_ENTRIES - 1 {
             fs::write(session_dir.join(format!("stray_{index}")), "ignored").unwrap();
         }
-        // One immutable blob may back several distinct original paths. This
-        // exercises the validation budget without allocating thousands of blobs.
         let meta_path = dirs[0].join("meta.json");
-        let mut meta: DiskCheckpointMeta =
-            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
-        let template = meta.files[0].clone();
-        meta.files = (0..STATUS_BLOB_CHECKS - 20)
-            .map(|index| {
-                let mut file = template.clone();
-                file.original_path = format!("original_{index}");
-                file
-            })
-            .collect();
-        let mut bytes = serde_json::to_vec(&meta).unwrap();
+        let mut bytes = fs::read(&meta_path).unwrap();
         let other_bytes = dirs[1..]
             .iter()
             .map(|dir| fs::metadata(dir.join("meta.json")).unwrap().len() as usize)
             .sum::<usize>();
-        bytes.resize(STATUS_MANIFEST_BYTES - other_bytes - 1, b' ');
+        bytes.resize(STATUS_PUSH_MANIFEST_BYTES - other_bytes - 1, b' ');
         fs::write(&meta_path, &bytes).unwrap();
         assert_eq!(store.status_count(SESSION), Some(20));
         assert_eq!(store.status_count(SESSION), authoritative(&mut store));
@@ -5314,6 +5347,8 @@ mod status_count_tests {
         bytes.resize(bytes.len() + 2, b' ');
         fs::write(&meta_path, bytes).unwrap();
         assert_eq!(store.status_count(SESSION), None);
+        let requested = store.requested_status_count_source(SESSION).unwrap();
+        assert_eq!(requested.count_for_request().unwrap().session, 20);
     }
 
     #[test]

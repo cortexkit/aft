@@ -89,7 +89,10 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `run_tool_call::PhaseTrace::mark_provider_read_done` | method | Public API | The daemon marks provider read completion on the shared tools trace. |
 | `run_tool_call::PhaseTrace::note_arg_shape` | method | Public API | Both call paths can record the request shape without retaining values. |
 | `run_tool_call::PhaseTrace::note_launch_restore_wait` | method | Public API | The daemon records launch restore timing in the shared tools trace. |
+| `run_tool_call::PhaseTrace::note_step_wait` | method | Public API | The daemon's step gate records on the shared trace how long it held a build-server job. |
 | `run_tool_call::PhaseTrace::received_at` | method | Public API | The daemon bases transport timing on the shared tools trace's receipt time. |
+| `run_tool_call::PhaseTrace::step_wait` | method | Public API | The daemon leaves the step gate's hold out of a shell call's startup time. |
+| `run_tool_call::PhaseTrace::wait_budget_start` | method | Public API | The daemon starts its database wait budgets after the step gate's hold. |
 | `run_tool_call::prepare_tool_call` | function | Public API | The shared runner and daemon preflight use one request translator. |
 | `run_tool_call::PreparedToolCall` | struct | Public API | Both paths carry the translated request and the chosen edit-surface flag. |
 | `run_tool_call::PreparedToolCall::into_parts` | method | Public API | Daemon dispatch consumes the translated request and flag without exposing their fields. |

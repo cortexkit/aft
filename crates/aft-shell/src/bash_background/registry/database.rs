@@ -87,7 +87,7 @@ impl BgTaskRegistry {
             .tasks
             .lock()
             .ok()
-            .map(|tasks| tasks.keys().cloned().collect::<HashSet<_>>());
+            .map(|tasks| tasks.ids().cloned().collect::<HashSet<_>>());
         if let (Ok(mut awaiting), Some(held)) = (self.inner.db_writes_awaiting_pool.lock(), held) {
             awaiting.retain(|id, ticket| {
                 let held = held.contains(id);
@@ -356,6 +356,12 @@ impl BgTaskRegistry {
                     .or_default()
                     .insert(task.task_id.clone());
             }
+            for entry in tasks.compacted() {
+                sessions
+                    .entry(entry.origin.session_id.clone())
+                    .or_default()
+                    .insert(entry.task_id.clone());
+            }
         }
         if let Ok(mut harnesses) = self.inner.session_harnesses.lock() {
             harnesses.retain(|session_id, _| sessions.contains_key(session_id));
@@ -440,8 +446,14 @@ impl BgTaskRegistry {
         session_id: &str,
         task_id: &str,
     ) -> Option<(String, Arc<crate::db::DbMutex>)> {
-        if let Some(task) = self.task(task_id) {
-            return self.db_harness_and_pool_for_task(&task);
+        match self.registered_task(task_id) {
+            Some(compact_tasks::Registered::Full(task)) => {
+                return self.db_harness_and_pool_for_task(&task);
+            }
+            Some(compact_tasks::Registered::Compact(entry)) => {
+                return self.db_harness_and_pool_for_compact_task(&entry);
+            }
+            None => {}
         }
         let (fallback, pool) = self.db_harness_and_pool_for_session(session_id)?;
         let stored = {

@@ -28,18 +28,20 @@ ck_aft_declare_card() {
 }
 
 # Writes $staging/$card.format-versions.json: the highest version of each of
-# AFT's own file formats that the card reads, from the source it was built
-# from. The placement gate compares it with aft/format-floor.json and refuses
-# a card without it.
+# AFT's own file formats that the card reads, as the program $candidate itself
+# reports them. The placement gate compares it with aft/format-floor.json and
+# refuses a card without it.
 ck_aft_write_format_versions() {
-  local staging="$1" card="$2" revision="$3" source backup task
-  source="$(git show "$revision:crates/aft-db/src/persisted_format.rs")" || return 1
-  backup="$(printf '%s\n' "$source" | sed -nE 's/^pub const BACKUP_SCHEMA_VERSION: u32 = ([0-9]+);$/\1/p')"
-  task="$(printf '%s\n' "$source" | sed -nE 's/^pub const BASH_TASK_SCHEMA_VERSION: u32 = ([0-9]+);$/\1/p')"
-  if [ -z "$backup" ] || [ -z "$task" ]; then
-    echo "stage-card: can't read the file format versions of $revision" >&2
+  local staging="$1" card="$2" candidate="$3" formats
+  formats="$("$candidate" --formats 2>/dev/null)" || formats=""
+  if ! CK_FORMATS="$formats" python3 - > "$staging/$card.format-versions.json" 2>/dev/null <<'PY'
+import json, os
+stores = json.loads(os.environ["CK_FORMATS"])["stores"]
+print(json.dumps({name: int(stores[name]) for name in ("backup_meta", "bash_task")}))
+PY
+  then
+    rm -f "$staging/$card.format-versions.json"
+    echo "stage-card: $card does not report its file format versions (--formats)" >&2
     return 1
   fi
-  printf '{"backup_meta": %s, "bash_task": %s}\n' "$backup" "$task" \
-    > "$staging/$card.format-versions.json"
 }

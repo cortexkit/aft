@@ -18,10 +18,15 @@ pub struct PendingNotices {
     pub route: Option<Arc<dyn NoticeSink>>,
     pub items: Vec<Notice>,
     pub cancelled_calls: Option<Arc<dyn NoticeAcknowledgment>>,
+    /// Settles a launch failure only when the reply that carries it is written.
+    pub launch_failure: Option<Arc<dyn NoticeAcknowledgment>>,
     /// Keeps a task's completion notice pending until its watch reply is finalized or dropped.
     pub terminal_watch: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
     /// The graph describes another checkout, not the session's watched root.
     pub side_copy_callgraph: bool,
+    /// A search is incomplete only because of files in languages that neither
+    /// the request nor a hit concerns, so its text doesn't call it partial.
+    pub search_gaps_unrelated: bool,
 }
 
 impl PendingNotices {

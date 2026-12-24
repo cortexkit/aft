@@ -2,6 +2,8 @@
 //! `target`, scope matching compares literal paths without percent-decoding.
 //! Input creation checks the pinned PSL; stored scopes never consult it.
 
+use std::net::IpAddr;
+
 use serde_json::{json, Map, Value};
 
 mod psl;
@@ -11,6 +13,8 @@ pub const MAX_RULES: usize = 8;
 pub const MAX_ORIGINS: usize = 4;
 pub const MAX_HOST_BYTES: usize = 253;
 pub const MAX_PREFIX_BYTES: usize = 1024;
+/// The port of a rule that names none. Emitted rules never spell it out.
+pub const DEFAULT_PORT: u16 = 443;
 
 /// Refusals map directly to the vault's two scope error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,10 +34,23 @@ impl ScopeRefusal {
 
 use ScopeRefusal::{InvalidParams, LimitExceeded};
 
+/// The field order is the canonical rule order. The port comes last, so rules
+/// without one sort as they did before ports existed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Rule {
     host: String,
     prefix: String,
+    port: u16,
+}
+
+impl Rule {
+    fn to_value(&self) -> Value {
+        let mut value = json!({"host": self.host, "path_prefix": self.prefix});
+        if self.port != DEFAULT_PORT {
+            value["port"] = json!(self.port);
+        }
+        value
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +70,8 @@ enum Scope {
 pub struct SecretScope(Scope);
 
 /// One concrete `secret.use` target. A target cannot change the scope's kind.
+/// `host` is compared as spelled: an IP address matches only in its canonical
+/// spelling, IPv6 without brackets.
 #[derive(Debug, Clone, Copy)]
 pub enum UseTarget<'a> {
     ApiKey {
@@ -73,8 +92,9 @@ impl SecretScope {
         parse(kind, fields, false)
     }
 
-    /// Decode emitted scope fields, requiring canonical order and explicit rule
-    /// prefixes. An empty emitted prefix means absent. The PSL is not consulted.
+    /// Decode emitted scope fields, requiring canonical order, explicit rule
+    /// prefixes and no explicit port 443. An empty emitted prefix means absent.
+    /// The PSL is not consulted.
     pub fn decode_stored(kind: &str, fields: &Value) -> Result<Self, ScopeRefusal> {
         parse(kind, fields, true)
     }
@@ -91,14 +111,11 @@ impl SecretScope {
             Scope::ApiKey {
                 rules,
                 extended: true,
-            } => json!({"rules": rules.iter()
-                .map(|r| json!({"host": r.host, "path_prefix": r.prefix})).collect::<Vec<_>>() }),
+            } => json!({"rules": rules.iter().map(Rule::to_value).collect::<Vec<_>>()}),
             Scope::ApiKey {
                 rules,
                 extended: false,
-            } => {
-                json!({"host": rules[0].host, "path_prefix": rules[0].prefix})
-            }
+            } => rules[0].to_value(),
             Scope::SiteLogin {
                 origins,
                 extended: true,
@@ -122,8 +139,7 @@ impl SecretScope {
                 },
             ) => {
                 scheme == "https"
-                    && port == 443
-                    && valid_host(host)
+                    && (valid_host(host) || valid_address(host))
                     && rules.iter().any(|rule| {
                         let host_matches = if let Some(base) = rule.host.strip_prefix("*.") {
                             host.strip_suffix(base)
@@ -133,6 +149,7 @@ impl SecretScope {
                             rule.host == host
                         };
                         host_matches
+                            && rule.port == port
                             && (rule.prefix.is_empty()
                                 || path == rule.prefix
                                 || path
@@ -182,12 +199,12 @@ fn parse(kind: &str, fields: &Value, stored: bool) -> Result<SecretScope, ScopeR
             let mut rules = Vec::with_capacity(entries.len());
             for entry in entries {
                 let host = entry["host"].as_str().ok_or(InvalidParams)?;
-                let base = if extended {
-                    host.strip_prefix("*.").unwrap_or(host)
-                } else {
-                    host
+                let valid_name = |name| valid_host(name) && !is_numeric(name);
+                let valid = match host.strip_prefix("*.").filter(|_| extended) {
+                    Some(base) => valid_name(base),
+                    None => valid_name(host) || valid_address(host),
                 };
-                if !valid_host(base) {
+                if !valid {
                     return Err(InvalidParams);
                 }
                 if host.len() > MAX_HOST_BYTES {
@@ -198,9 +215,14 @@ fn parse(kind: &str, fields: &Value, stored: bool) -> Result<SecretScope, ScopeR
                 if let Some(prefix) = prefix {
                     validate_prefix(prefix)?;
                 }
+                let port = entry.get("port").and_then(port_number);
+                if stored && port == Some(DEFAULT_PORT) {
+                    return Err(InvalidParams);
+                }
                 rules.push(Rule {
                     host: host.into(),
                     prefix: prefix.unwrap_or("").into(),
+                    port: port.unwrap_or(DEFAULT_PORT),
                 });
             }
             if extended && rules.len() == 1 && !rules[0].host.starts_with("*.") {
@@ -274,9 +296,10 @@ fn keys(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), ScopeRefusa
 }
 
 fn rule_shape(fields: &Map<String, Value>, emitted: bool) -> Result<(), ScopeRefusal> {
-    keys(fields, &["host", "path_prefix"])?;
+    keys(fields, &["host", "path_prefix", "port"])?;
     if !fields.get("host").is_some_and(Value::is_string)
         || fields.get("path_prefix").is_some_and(|v| !v.is_string())
+        || fields.get("port").is_some_and(|v| port_number(v).is_none())
         || (emitted && !fields.contains_key("path_prefix"))
     {
         return Err(InvalidParams);
@@ -284,9 +307,67 @@ fn rule_shape(fields: &Map<String, Value>, emitted: bool) -> Result<(), ScopeRef
     Ok(())
 }
 
+/// A JSON integer from 1 to 65535.
+fn port_number(value: &Value) -> Option<u16> {
+    let port = u16::try_from(value.as_u64()?).ok()?;
+    (port != 0).then_some(port)
+}
+
+/// Whether `host` is an IP address a rule may name, in the one spelling the
+/// standard library prints: dotted decimal, or compressed lower-case IPv6.
+///
+/// Refused addresses reach the machine itself, its own link (where cloud
+/// metadata services answer) or many hosts at once, or are IPv6 addresses that
+/// carry an IPv4 address and would be a second spelling of it. Private networks
+/// are allowed.
+fn valid_address(host: &str) -> bool {
+    let Ok(address) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    let refused = match address {
+        IpAddr::V4(v4) => {
+            v4.octets()[0] == 0
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || matches!(
+                    v6.segments(),
+                    // IPv4-compatible (::/96, with :: and ::1), IPv4-mapped
+                    // (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
+                    [0, 0, 0, 0, 0, 0 | 0xffff, ..]
+                    | [0, 0, 0, 0, 0xffff, 0, ..]
+                    // IPv4 behind a NAT64 translator (64:ff9b::/96, and
+                    // 64:ff9b:1::/48 for local ones).
+                    | [0x64, 0xff9b, 0, 0, 0, 0, ..]
+                    | [0x64, 0xff9b, 1, ..]
+                    // IPv4 behind a Teredo (2001::/32) or 6to4 (2002::/16)
+                    // tunnel, then link-local (fe80::/10).
+                    | [0x2001, 0, ..]
+                    | [0x2002, ..]
+                    | [0xfe80..=0xfebf, ..]
+                )
+        }
+    };
+    !refused && address.to_string() == host
+}
+
+/// Whether every label is a decimal, octal or `0x` hexadecimal number. System
+/// resolvers read such names as IPv4 addresses (`127.1`, `0x7f.1`,
+/// `2130706433`), so a rule cannot use one as a name.
+fn is_numeric(host: &str) -> bool {
+    host.split('.').all(|label| match label.strip_prefix("0x") {
+        Some(hex) => hex.bytes().all(|b| b.is_ascii_hexdigit()),
+        None => label.bytes().all(|b| b.is_ascii_digit()),
+    })
+}
+
 fn valid_host(host: &str) -> bool {
     !host.is_empty()
-        && host.parse::<std::net::IpAddr>().is_err()
+        && host.parse::<IpAddr>().is_err()
         && host.split('.').all(|label| {
             !label.is_empty()
                 && !label.starts_with('-')

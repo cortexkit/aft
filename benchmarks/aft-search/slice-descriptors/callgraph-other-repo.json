@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "Call-graph answers for a file in another repository, and the limit of four such graphs in memory, do not change search routing, candidates, scoring, or rendering."
+}

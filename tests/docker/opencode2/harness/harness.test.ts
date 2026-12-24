@@ -1845,6 +1845,7 @@ pub static LIST_SURFACES: &[SurfaceEntry] = &[
       "aft_move",
       "bash:withPermissionLoop",
       "bash:host-fallback",
+      "bash_write",
     ]);
   });
 });
@@ -2338,6 +2339,26 @@ describe("permission scenarios reach the host's own rules", () => {
     expect(permissionAction("read")).toBe("read");
     expect(permissionAction("bash:withPermissionLoop")).toBe("shell");
     expect(permissionAction("bash:host-fallback")).toBe("shell");
+    expect(permissionAction("bash_write")).toBe("shell");
+  });
+
+  test("a rule for text in a terminal leaves the shell command that opens it alone", () => {
+    const rules = (reply: string) =>
+      sessionPermissionRules(
+        permissionScenario(
+          "bash_write/T3/text",
+          "bash_write",
+          { operation: "bash_write", reply },
+          [call({ id: "write", name: "bash_write", arguments: {} })],
+        ),
+      );
+
+    for (const reply of ["once", "reject"]) {
+      expect(rules(reply)).toEqual([{ action: "shell", resource: "bash_write *", effect: "ask" }]);
+    }
+    expect(rules("config_deny")).toEqual([
+      { action: "shell", resource: "bash_write *", effect: "deny" },
+    ]);
   });
 
   test("a configured denial installs a deny rule and leaves nothing to answer", () => {

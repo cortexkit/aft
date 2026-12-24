@@ -15,6 +15,8 @@ struct Daemon {
     module: std::thread::JoinHandle<Result<ModuleLoopExit, SubcError>>,
     executor: Arc<Executor>,
     metrics: Arc<DispatchPathMetrics>,
+    /// Declared by every route bound after this is set.
+    consumer_capabilities: Option<Vec<String>>,
 }
 
 impl Daemon {
@@ -107,6 +109,7 @@ impl Daemon {
             module,
             executor,
             metrics,
+            consumer_capabilities: None,
         };
         assert_eq!(daemon.recv().await.header.ty, FrameType::Hello);
         daemon.send(FrameType::HelloAck, 0, HELLO_CORR, ack).await;
@@ -175,7 +178,7 @@ impl Daemon {
             },
             identity: subc_protocol::BindIdentity::new("opencode", session),
             principal: Some(Principal::Direct),
-            consumer_capabilities: None,
+            consumer_capabilities: self.consumer_capabilities.clone(),
             admission_facts: Default::default(),
             scope,
             role_versions: provider_v1
@@ -1594,6 +1597,8 @@ async fn cancel_of_unrelated_corr_keeps_bg_events_stream_open() {
 #[cfg(unix)]
 #[path = "edge_call_yield_tests.rs"]
 mod call_yield_tests;
+#[path = "edge_build_job_order_tests.rs"]
+mod edge_build_job_order_tests;
 #[path = "edge_ledger_lane_tests.rs"]
 mod edge_ledger_lane_tests;
 #[path = "edge_stop_order_tests.rs"]

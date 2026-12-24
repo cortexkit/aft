@@ -148,8 +148,6 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 memchr = "2"
 rayon = "1"
-# Use rustls-platform-verifier for per-connection OS trust checks instead of
-# enumerating native roots while every reqwest client is built.
 reqwest.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The connector layer reqwest accepts is a tower layer; the URL fetcher wraps
@@ -158,14 +156,12 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 tower-layer = "0.3"
 tower-service = "0.3"
 rustls.workspace = true
-rustls-platform-verifier = "0.6"
 # Verify fleet-served gh routing manifests with a public-key signature before
 # they can authorise governed routing.
 ring = "0.17"
 tree-sitter-scss = { package = "cortexkit-tree-sitter-scss", version = "1.0.1" }
 # Local embedding backend (all-MiniLM-L6-v2) driven directly through ort, so we
-# control intra-op thread count (fastembed hardcoded all-cores). hf-hub fetches
-# the model on fresh installs with its reqwest backend.
+# control intra-op thread count (fastembed hardcoded all-cores).
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray", "load-dynamic", "half"] }
 # We only load tokenizer.json and encode; serde/json support is always-on in
 # tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
@@ -180,7 +176,7 @@ markup5ever_rcdom = "0.38"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.
-cortexkit-role-tool-provider = "=0.15.35"
+cortexkit-role-tool-provider = "=0.15.41"
 cortexkit-role-llm-runner = "=0.10.9"
 cortexkit-role-tool-display = "=0.1.18"
 cortexkit-role-agent-data = "=0.4.2"
@@ -248,8 +244,8 @@ aft-shell = { path = "../aft-shell", version = "0.74.0", features = ["test-suppo
 aft-store = { path = "../aft-store", version = "0.74.0", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 graphql-parser = "0.4.1"
-cortexkit-role-tool-provider-conformance = "=0.15.39"
-cortexkit-role-tool-provider = { version = "=0.15.35", features = ["test-vectors"] }
+cortexkit-role-tool-provider-conformance = "=0.15.46"
+cortexkit-role-tool-provider = { version = "=0.15.41", features = ["test-vectors"] }
 cortexkit-role-agent-data = { version = "=0.4.2", features = ["test-vectors"] }
 cortexkit-role-harness = "=0.1.0"
 async-trait = "0.1"

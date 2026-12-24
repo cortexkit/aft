@@ -55,6 +55,7 @@ pub fn editor_schema() -> Value {
         ("project_filters", json!(defaults.project_filters)),
         // Only the plugin acts on this setting, so `BashConfig` has no field for it.
         ("match_unreadable_text", json!(false)),
+        ("priority", json!(defaults.priority)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",
@@ -63,6 +64,16 @@ pub fn editor_schema() -> Value {
         ("disclaim_privacy", json!(defaults.disclaim_privacy)),
     ] {
         bash["properties"][key]["default"] = default;
+    }
+    let semantic = &mut fields.get_mut("semantic").expect("semantic schema")["properties"];
+    let defaults = crate::config::SemanticBackendConfig::default();
+    for (key, default) in [
+        ("timeout_ms", json!(defaults.timeout_ms)),
+        ("query_timeout_ms", json!(defaults.query_timeout_ms)),
+        ("max_batch_size", json!(defaults.max_batch_size)),
+        ("max_files", json!(defaults.max_files)),
+    ] {
+        semantic[key]["default"] = default;
     }
     fields.get_mut("lsp").expect("lsp schema")["properties"]["idle_shutdown"]["default"] =
         json!(true);
@@ -77,7 +88,7 @@ pub fn editor_schema() -> Value {
     approvals["title"] = json!("Approvals");
     let card_check = &mut approvals["properties"]["card_check"];
     card_check["title"] = json!("Verify it's you for approvals");
-    card_check["default"] = json!(crate::config::CardCheck::default());
+    card_check["default"] = json!("tap");
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
     let close_data = &mut sandbox["properties"]["close_cortexkit_data"];

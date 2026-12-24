@@ -2,6 +2,7 @@
 
 pub mod authorization;
 pub mod caller;
+pub mod card_log;
 pub mod custody;
 pub mod env_names;
 pub mod git_proxy;

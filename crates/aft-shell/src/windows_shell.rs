@@ -361,7 +361,7 @@ pub(crate) fn bash_tool_candidates_with(
 ///
 /// Cached after the first resolution so scanning and launching see the same
 /// preference, even if an executable disappears in between.
-fn shell_candidates() -> Vec<WindowsShell> {
+pub(crate) fn shell_candidates() -> Vec<WindowsShell> {
     static CACHED: OnceLock<Vec<WindowsShell>> = OnceLock::new();
     CACHED
         .get_or_init(|| {

@@ -1059,7 +1059,7 @@ fn finished_retention_keeps_two_hour_task_and_removes_task_past_24_hours() {
 
     let tasks = registry.inner.tasks.lock().unwrap();
     assert!(
-        tasks.contains_key(&task_ids[0]),
+        tasks.holds(&task_ids[0]),
         "2-hour task must remain available"
     );
     assert!(

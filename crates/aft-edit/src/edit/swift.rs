@@ -4,7 +4,7 @@ use crate::process_spawn::CommandExt as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::tool_launcher::{ToolCommand, ToolEnvironment, ToolOutcome, ToolStdin, ToolTimeout};
@@ -13,7 +13,8 @@ use crate::format::{FormatError, SubprocessOutcome};
 const PARSE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(test, target_os = "macos"))]
 const NATIVE_SWIFTC_TEST_TIMEOUT: Duration = Duration::from_secs(120);
-static SWIFTC: OnceLock<LookupOutcome> = OnceLock::new();
+/// The lookup's answer and the search path it belongs to.
+static SWIFTC: Mutex<(u64, Option<LookupOutcome>)> = Mutex::new((0, None));
 
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
@@ -172,11 +173,22 @@ pub fn cached_lookup(
 }
 
 fn find_swiftc() -> LookupOutcome {
-    cached_lookup(&SWIFTC, discover_swiftc)
+    let path = crate::effective_path::generation();
+    let remembered = SWIFTC.lock().unwrap_or_else(|error| error.into_inner());
+    let cache = OnceLock::new();
+    if let (known, Some(outcome)) = &*remembered {
+        if *known == path {
+            let _ = cache.set(outcome.clone());
+        }
+    }
+    drop(remembered);
+    let outcome = cached_lookup(&cache, discover_swiftc);
+    *SWIFTC.lock().unwrap_or_else(|error| error.into_inner()) = (path, cache.into_inner());
+    outcome
 }
 
 fn discover_swiftc() -> LookupOutcome {
-    match which::which("swiftc") {
+    match crate::effective_path::which("swiftc") {
         Ok(path) if path.is_absolute() => return LookupOutcome::Found(path),
         Ok(_) => {
             return LookupOutcome::Unavailable("swiftc lookup returned a relative path".into())

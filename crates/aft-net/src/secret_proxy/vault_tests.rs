@@ -147,7 +147,7 @@ impl Clock {
             ticks,
         })
     }
-    fn advance(&self, ms: u64) {
+    pub fn advance(&self, ms: u64) {
         let now = self.now.fetch_add(ms, Ordering::SeqCst) + ms;
         self.ticks.send_replace(now);
     }
@@ -703,18 +703,18 @@ async fn pending_label_does_not_block_an_immediate_vault_answer_for_another_targ
     ));
     let held = secrets.clone();
     let first = tokio::spawn(async move {
-        held.use_in_request("test", &addressed("localhost"), || async { Ok(()) })
+        held.use_in_request("test", &addressed("localhost"), |_| async { Ok(()) })
             .await
     });
     phone.phone.card(1).await;
     let answer = tokio::time::timeout(
         Duration::from_millis(500),
-        secrets.use_in_request("test", &addressed("other.test"), || async { Ok(()) }),
+        secrets.use_in_request("test", &addressed("other.test"), |_| async { Ok(()) }),
     )
     .await
     .expect("a pending card must not lock another vault lookup")
     .unwrap();
-    assert!(matches!(answer, crate::secret::UseAnswer::NotFound));
+    assert!(matches!(answer, crate::secret::UseAnswer::NotFound(_)));
     assert_eq!(
         daemon.state.lock().unwrap().calls,
         2,
@@ -726,7 +726,7 @@ async fn pending_label_does_not_block_an_immediate_vault_answer_for_another_targ
     daemon.state.lock().unwrap().approve(&statement);
     let released = tokio::time::timeout(
         Duration::from_millis(500),
-        secrets.use_in_request("test", &addressed("localhost"), || async { Ok(()) }),
+        secrets.use_in_request("test", &addressed("localhost"), |_| async { Ok(()) }),
     )
     .await
     .expect("an already-covered request must not wait on the older card")
@@ -757,7 +757,7 @@ async fn dropping_all_waiters_keeps_the_pending_card_for_an_identical_retry() {
         let secrets = secrets.clone();
         tokio::spawn(async move {
             secrets
-                .use_in_request("test", &addressed("localhost"), || async { Ok(()) })
+                .use_in_request("test", &addressed("localhost"), |_| async { Ok(()) })
                 .await
         })
     };
@@ -1048,22 +1048,35 @@ async fn approval_log_unknown_secret_shaped() {
 /// not say that the approval is missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_after_an_allowed_card_names_its_own_reason() {
-    for (short_key, reason, explanation) in [
+    for (key, reason, explanation) in [
         (
-            true,
+            // One character under the limit.
+            Some(b"fifteen-chars-k".to_vec()),
+            "material_too_short",
+            "The saved key `test` is shorter than 16 characters. AFT can't hide so short a key in a command's output, so it doesn't use it.",
+        ),
+        (
+            // Long enough, but a header can't carry its line break.
+            Some(b"a-key-with\na-line-break".to_vec()),
             "material_invalid",
             "The saved secret cannot be used in this place.",
         ),
         (
-            false,
+            // As short, but it can't be told from the placeholder's own text.
+            Some(b"ck-secret".to_vec()),
+            "material_invalid",
+            "The saved secret cannot be used in this place.",
+        ),
+        (
+            None,
             "vault_unavailable",
             "The vault did not release the secret.",
         ),
     ] {
         let daemon = FakeClaustrum::start();
         let mut stored = record("authorization_bearer");
-        if short_key {
-            stored.key = b"short-key-12".to_vec();
+        if let Some(key) = &key {
+            stored.key = key.clone();
         }
         daemon.state.lock().unwrap().record = Some(stored);
         let phone = PhoneGuard::install();
@@ -1078,7 +1091,7 @@ async fn a_failure_after_an_allowed_card_names_its_own_reason() {
         client.connect(false);
         let worker = request_in_thread(client, false);
         let card = phone.phone.card(1).await;
-        if short_key {
+        if key.is_some() {
             phone.phone.decide(&daemon, 1, ConsentOutcome::Answered);
         } else {
             // The card is allowed, but the vault never hears of it and asks
@@ -1102,7 +1115,10 @@ async fn a_failure_after_an_allowed_card_names_its_own_reason() {
             "{}",
             lines[0]
         );
-        assert!(!lines[0].contains("short-key-12"), "{}", lines[0]);
+        if let Some(key) = key {
+            let key = String::from_utf8(key).unwrap();
+            assert!(!lines[0].contains(&key), "{}", lines[0]);
+        }
         assert!(server.seen.lock().is_empty());
     }
 }

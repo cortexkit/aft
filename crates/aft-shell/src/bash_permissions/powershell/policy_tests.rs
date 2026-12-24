@@ -88,9 +88,39 @@ fn powershell_git_status_names_the_command_instead_of_a_wildcard() {
         };
         assert_eq!(ask.kind, crate::bash_permissions::PermissionKind::Bash);
         assert!(!ask.unreadable, "{ask:?}");
-        assert_eq!(ask.patterns, [source]);
-        assert_eq!(ask.always, ["git --git-dir=missing-repository *"]);
+        assert_eq!(ask.patterns, [source, "git status"]);
+        assert_eq!(
+            ask.always,
+            ["git status *", "git --git-dir=missing-repository status *"]
+        );
     }
+}
+
+#[test]
+fn powershell_git_options_before_the_subcommand_do_not_hide_it() {
+    let root = tempfile::tempdir().unwrap();
+    let asks = asks(
+        "git.exe -C 'sub dir' reset --hard",
+        root.path(),
+        WindowsShell::Pwsh,
+    );
+    let [ask] = asks.as_slice() else {
+        panic!("expected one Bash ask, got {asks:?}");
+    };
+    for pattern in ["git reset --hard", "git.exe reset --hard"] {
+        assert!(ask.patterns.iter().any(|p| p == pattern), "{ask:?}");
+    }
+    assert!(ask.always.contains(&"git reset *".to_owned()), "{ask:?}");
+    assert!(
+        ask.always
+            .contains(&"git.exe -C 'sub dir' reset *".to_owned()),
+        "{ask:?}"
+    );
+    // No saved answer covers all subcommands.
+    assert!(
+        ask.always.iter().all(|always| always.contains(" reset ")),
+        "{ask:?}"
+    );
 }
 
 #[test]

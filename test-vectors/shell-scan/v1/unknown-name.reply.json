@@ -1,0 +1,34 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "cp \"$FILE\" /home/ada/archive/copy.txt",
+        "argv": [
+          "cp",
+          null,
+          "/home/ada/archive/copy.txt"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive/copy.txt",
+        "access": "write",
+        "of": "path"
+      }
+    ],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "\"$FILE\""
+      }
+    ]
+  }
+}

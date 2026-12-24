@@ -173,7 +173,6 @@ fn worker_rust_sources_leave_git_db_and_credentials_out() {
     );
     for path in [
         home.cargo.join("git/db/example-1a2b3c/config"),
-        home.cargo.join("credentials.toml"),
         home.cargo.join("config.toml"),
         home.cargo.join("registry/cache/example.crate"),
         home.cargo.join("registry/index/config.json"),
@@ -186,6 +185,11 @@ fn worker_rust_sources_leave_git_db_and_credentials_out() {
             path.display()
         );
     }
+    // Cargo's logins are closed to file tools; nobody is asked about them.
+    assert_eq!(
+        read(&worker, &home.cargo.join("credentials.toml")),
+        AccessDecision::Deny(AccessDenial::Floor)
+    );
 }
 
 #[cfg(unix)]

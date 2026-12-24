@@ -354,30 +354,40 @@ impl AppContext {
         let (checkpoint_total, session_checkpoints) = if !backups_enabled {
             (Some(0), Some(0))
         } else if passive {
-            // Neither slot displays checkpoints. Even status_count opens
-            // every file in each named checkpoint while holding the store.
+            // Neither slot displays checkpoints, so nothing is read for them.
             (None, None)
-        } else if kind == StatusSnapshotKind::Push {
-            self.checkpoint().try_lock().map_or((None, None), |store| {
-                let session = store.status_count(session_id);
-                // Refresh this session's slice without hydrating blobs. Other
-                // sessions retain their resident, in-memory freshness as before.
-                let total = session.map(|count| {
-                    store.total_count() - store.resident_session_count(session_id) + count
-                });
-                (total, session)
-            })
         } else {
-            let mut store = self.checkpoint().lock();
-            let resident_total = store.total_count();
-            let session = store
-                .list(session_id)
-                .map(|checkpoints| checkpoints.len())
-                .unwrap_or_else(|error| {
-                    crate::slog_warn!("status checkpoint hydration failed: {}", error);
-                    0
-                });
-            (Some(resident_total), Some(session))
+            // Copy what the count needs under the store's mutex and read the
+            // index files after it is free. Other sessions keep the count this
+            // process holds in memory.
+            let counts = if kind == StatusSnapshotKind::Push {
+                let source = self
+                    .checkpoint()
+                    .try_lock()
+                    .and_then(|store| store.status_count_source(session_id));
+                source.and_then(|source| source.count_for_push())
+            } else {
+                let source = self
+                    .checkpoint()
+                    .lock()
+                    .requested_status_count_source(session_id);
+                source.and_then(|source| source.count_for_request())
+            };
+            match counts {
+                Some(counts) => (Some(counts.all_sessions), Some(counts.session)),
+                None if kind == StatusSnapshotKind::Push => (None, None),
+                // The folder needs a repair, a migration or a cleanup before
+                // its index files can be counted; `list` does that work.
+                None => {
+                    let mut store = self.checkpoint().lock();
+                    let listed = store.list(session_id).map(|checkpoints| checkpoints.len());
+                    let session = listed.unwrap_or_else(|error| {
+                        crate::slog_warn!("status checkpoint hydration failed: {}", error);
+                        0
+                    });
+                    (Some(store.total_count()), Some(session))
+                }
+            }
         };
         let session_tracked_files = if !backups_enabled {
             Some(0)

@@ -211,7 +211,25 @@ pub struct TaskPaths {
     pub sandbox_profile: PathBuf,
 }
 
+impl TaskLayout {
+    /// The file name this layout gives a task's artifact.
+    pub(super) fn artifact_name(self, task_id: &str, artifact: TaskArtifact) -> OsString {
+        match self {
+            Self::Directory => OsString::from(artifact.file_name()),
+            Self::Flat => OsString::from(format!("{task_id}.{}", artifact.flat_extension())),
+        }
+    }
+}
+
 impl TaskPaths {
+    /// The paths of a task whose layout is already known, without reading disk.
+    pub(super) fn for_layout(layout: TaskLayout, session_dir: PathBuf, task_id: &str) -> Self {
+        match layout {
+            TaskLayout::Directory => Self::directory(session_dir, task_id),
+            TaskLayout::Flat => Self::flat(session_dir, task_id),
+        }
+    }
+
     fn directory(session_dir: PathBuf, task_id: &str) -> Self {
         let dir = session_dir.join(task_id);
         let control_dir = dir.join(CONTROL_DIR);
@@ -288,12 +306,7 @@ impl TaskPaths {
     }
 
     fn artifact_name(&self, artifact: TaskArtifact) -> OsString {
-        match self.layout {
-            TaskLayout::Directory => OsString::from(artifact.file_name()),
-            TaskLayout::Flat => {
-                OsString::from(format!("{}.{}", self.task_id, artifact.flat_extension()))
-            }
-        }
+        self.layout.artifact_name(&self.task_id, artifact)
     }
 }
 
@@ -430,6 +443,10 @@ pub struct PersistedTask {
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_key_lines: Vec<String>,
+    /// AFT's lines about approvals after which ssh or Git got nothing. The ssh
+    /// agent and Git proxy that wrote them stop with the command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approval_lines: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_withheld: bool,
     pub schema_version: u32,
@@ -802,6 +819,7 @@ impl PersistedTask {
             app_launch_denied: false,
             app_launch_blocked: false,
             saved_key_lines: Vec::new(),
+            approval_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -1007,6 +1025,7 @@ impl From<BashTaskRow> for PersistedTask {
             app_launch_denied: false,
             app_launch_blocked: false,
             saved_key_lines: Vec::new(),
+            approval_lines: Vec::new(),
             sandbox_temp_dir: None,
             sandbox_temp_delete_at: None,
             status_reason: None,
@@ -2530,12 +2549,10 @@ fn rename_task_to_tombstone(task: &ResolvedTask) -> io::Result<OsString> {
 /// Removes the metadata last, so that a failed cleanup can still find the task.
 #[cfg(unix)]
 fn remove_control_contents(control: &PinnedDir) -> io::Result<()> {
-    // The only folder here. It is still there if AFT stopped before the call ended.
-    remove_optional_task_directory(
-        control,
-        crate::local_secret::ssh_starter::FOLDER,
-        remove_tree_contents,
-    )?;
+    // The only folders here. They are still there if AFT stopped before the call ended.
+    for folder in crate::local_secret::ssh_starter::FOLDERS {
+        remove_optional_task_directory(control, folder, remove_tree_contents)?;
+    }
     let mut names = control.list_names()?;
     names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
     for name in names {
@@ -3175,6 +3192,16 @@ pub struct TaskIoHandles {
     write_counter: crate::write_ledger::Counter,
 }
 
+/// One counter for the folder that holds all sessions of a harness: a counter
+/// stays registered for the life of the process, so tasks can't have their own.
+fn write_counter(paths: &TaskPaths) -> crate::write_ledger::Counter {
+    let folder = paths.session_dir.parent().unwrap_or(&paths.session_dir);
+    crate::write_ledger::register(
+        crate::write_ledger::Domain::BashTaskIo,
+        folder.display().to_string(),
+    )
+}
+
 impl TaskIoHandles {
     /// Replay fallback retains the same validated task artifacts rather than
     /// creating a new task or replacing its output with another set of files.
@@ -3194,10 +3221,7 @@ impl TaskIoHandles {
             pty: None,
             sandbox_unavailable: open(TaskArtifact::SandboxUnavailable)?,
             launch_report: None,
-            write_counter: crate::write_ledger::register(
-                crate::write_ledger::Domain::BashTaskIo,
-                task.paths.dir.display().to_string(),
-            ),
+            write_counter: write_counter(&task.paths),
         })
     }
     pub fn create(
@@ -3268,10 +3292,7 @@ impl TaskIoHandles {
                 .open_new_file(OsStr::new(TaskArtifact::SandboxUnavailable.file_name()))?,
             #[cfg(unix)]
             launch_report: None,
-            write_counter: crate::write_ledger::register(
-                crate::write_ledger::Domain::BashTaskIo,
-                task.paths.dir.display().to_string(),
-            ),
+            write_counter: write_counter(&task.paths),
         })
     }
 

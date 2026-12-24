@@ -552,6 +552,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 );
             }
 
+            step_order.send_keepalives(|frame| {
+                matches!(
+                    wire::try_enqueue_writer_frame(&writer_tx, &dispatch_path_metrics, frame),
+                    wire::WriterEnqueueOutcome::Enqueued
+                )
+            });
+
             next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
 
             // Held bash calls the loop answers itself: ones whose client
@@ -1142,6 +1149,11 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                 );
                                 continue;
                             }
+                            if shell_scan::is_request(body) {
+                                let settings = shell_scan::SettingsSource::new(session.as_deref(), user_config_path.as_deref(), identity.scope.as_ref());
+                                shell_scan::spawn(&writer_tx, &dispatch_path_metrics, &decoded.frame, identity, body, &executor, settings, storage_dir);
+                                continue;
+                            }
                         }
                         // A codemode program's tool call runs with its owner route's
                         // access (the head agent's, or a worker run's own worker's):
@@ -1266,7 +1278,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         {
                             // Management routes bind only for first-party principals
                             // (CortexKit modules and harnesses AFT trusts; see
-                            // route_bind), and flow-only management routes were
+                            // route_bind), and routes limited to some operations were
                             // refused above, so this caller may use the GitHub relay.
                             spawn_gh_relay(
                                 &writer_tx,
@@ -1487,6 +1499,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  scope_describe_task.abort();
                                  speech_runtime.handoff_startup();
                                   module_drain.begin(until);
+                                  crate::bash_background::registry::BgTaskRegistry::save_saved_task_scan(storage_dir);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
                                  management_waits.drain();
                                 drain_progress = Some(drain::DrainProgress {

@@ -429,6 +429,7 @@ impl Marker {
 mod execution {
     use super::*;
     use crate::local_secret::approval::{Approved, Result};
+    use crate::local_secret::card_log::{CardEnd, CardLog};
     use crate::local_secret::refusal::{Program, Refusal};
     use crate::secret::vault::Material;
     use std::cell::RefCell;
@@ -528,20 +529,64 @@ mod execution {
         }
     }
 
-    pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
+    fn runtime() -> &'static tokio::runtime::Runtime {
         static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        let runtime = RUNTIME.get_or_init(|| {
+        RUNTIME.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("sudo runtime")
-        });
+        })
+    }
+
+    pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        let runtime = runtime();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| runtime.block_on(future))
         } else {
             runtime.block_on(future)
         }
+    }
+
+    /// Wait for the person on the sudo runtime, so that neither the caller's
+    /// thread nor its runtime is held while they decide. Dropping the returned
+    /// wait ends it, and with it the card and everything the card released.
+    pub fn wait_for_person<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> PersonWait<T> {
+        PersonWait(Some(runtime().spawn(future)))
+    }
+
+    pub struct PersonWait<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> std::future::Future for PersonWait<T> {
+        type Output = std::result::Result<T, tokio::task::JoinError>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Self::Output> {
+            let task = self.0.as_mut().expect("only dropping takes the task");
+            std::pin::Pin::new(task).poll(cx)
+        }
+    }
+
+    impl<T> Drop for PersonWait<T> {
+        fn drop(&mut self) {
+            if let Some(task) = self.0.take() {
+                task.abort();
+                // An answer that came just before the abort is dropped here.
+                discard(task);
+            }
+        }
+    }
+
+    /// Drop approved material that will not be used. Dropping it withdraws its
+    /// card, which needs a runtime; the threads that start commands have none.
+    pub fn discard<T>(unused: T) {
+        let _runtime = runtime().enter();
+        drop(unused);
     }
 
     pub struct Handoff {
@@ -585,17 +630,31 @@ mod execution {
         HANDOFF.with(|slot| slot.borrow().is_some())
     }
 
+    /// The approval came before the task, so its log entry learns the task here.
+    pub(crate) fn name_task(task_id: &str) {
+        HANDOFF.with(|slot| {
+            if let Some(handoff) = slot.borrow().as_ref() {
+                handoff.approved.card_log().set_task(task_id);
+            }
+        });
+    }
+
     pub fn with_handoff<R>(handoff: Handoff, launch: impl FnOnce() -> R) -> Result<R> {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                HANDOFF.with(|slot| drop(slot.borrow_mut().take()));
+                HANDOFF.with(|slot| discard(slot.borrow_mut().take()));
             }
         }
-        if pending() {
-            return Err(Refusal::SecretNotApproved {
+        let log = handoff.approved.card_log();
+        let not_started = || {
+            let refusal = Refusal::SecretNotApproved {
                 program: Program::Sudo,
-            });
+            };
+            Err(log.refused(CardEnd::StartFailed, refusal))
+        };
+        if pending() {
+            return not_started();
         }
         HANDOFF.with(|slot| *slot.borrow_mut() = Some(handoff));
         SPAWN_REFUSAL.with(|slot| *slot.borrow_mut() = None);
@@ -605,9 +664,7 @@ mod execution {
             return Err(refusal);
         }
         if pending() {
-            return Err(Refusal::SecretNotApproved {
-                program: Program::Sudo,
-            });
+            return not_started();
         }
         Ok(result)
     }
@@ -617,10 +674,25 @@ mod execution {
         workdir: &Path,
         stdout: File,
         stderr_output: File,
+        give_way: bool,
     ) -> Result<Option<crate::posix_spawn::Child>> {
-        let Some(mut handoff) = HANDOFF.with(|slot| slot.borrow_mut().take()) else {
+        let Some(handoff) = HANDOFF.with(|slot| slot.borrow_mut().take()) else {
             return Ok(None);
         };
+        let log = handoff.approved.card_log();
+        start(handoff, command, workdir, stdout, stderr_output, give_way)
+            .map(Some)
+            .map_err(|refusal| log.refused(CardEnd::StartFailed, refusal))
+    }
+
+    fn start(
+        mut handoff: Handoff,
+        command: &str,
+        workdir: &Path,
+        stdout: File,
+        stderr_output: File,
+        give_way: bool,
+    ) -> Result<crate::posix_spawn::Child> {
         if crate::local_secret::statement::quote_argv(&handoff.argv)? != command
             || handoff.argv.first().map(String::as_str)
                 != Some(crate::local_secret::sudo_shape::SUDO_PATH)
@@ -638,6 +710,15 @@ mod execution {
         let (executable, observer) = TEST_PROCESS
             .with(|slot| slot.borrow().clone())
             .unwrap_or((executable, observer));
+        #[cfg(any(test, feature = "test-support"))]
+        let (executable, observer) =
+            match crate::local_secret::sudo_approval::test_support::executable(&handoff.session) {
+                Some(executable) => (
+                    executable,
+                    Arc::new(super::RootSudoForTest) as Arc<dyn ProcessObserver>,
+                ),
+                None => (executable, observer),
+            };
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
             .current_dir(workdir)
@@ -657,6 +738,10 @@ mod execution {
                 Ok(())
             });
         }
+        // Lowered before sudo starts: once it runs as root, AFT may no longer
+        // change its priority.
+        crate::privacy_spawn::install_for_command(&mut cmd, false, give_way, true)
+            .map_err(|_| Refusal::SecretNotDelivered)?;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
             crate::process_spawn::with_spawn_lock(|held| held.spawn(&mut cmd))
@@ -711,7 +796,12 @@ mod execution {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
+        let log = handoff.approved.card_log();
+        #[cfg(test)]
+        let follow_capture = crate::logging::capture_follower();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            follow_capture();
             let refusal = monitor(
                 handoff,
                 marker,
@@ -721,9 +811,11 @@ mod execution {
                 latch,
                 &capture,
                 &*observer,
+                &log,
                 #[cfg(test)]
                 writes,
-            );
+            )
+            .map(|refusal| log.refused(CardEnd::of_handoff(&refusal), refusal));
             *capture
                 .refusal
                 .lock()
@@ -732,7 +824,7 @@ mod execution {
             capture.done.store(true, Ordering::Release);
         });
         // Only the monitor owns stdin; no other task-startup code can write it.
-        Ok(Some(child.into()))
+        Ok(child.into())
     }
 
     fn monitor(
@@ -744,6 +836,7 @@ mod execution {
         latch: Arc<Mutex<Latch>>,
         capture: &Capture,
         observer: &dyn ProcessObserver,
+        log: &CardLog,
         #[cfg(test)] writes: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Option<Refusal<'static>> {
         use std::os::fd::AsRawFd;
@@ -758,6 +851,7 @@ mod execution {
             pending: Vec::new(),
         };
         let mut prompted = false;
+        let mut asked = false;
         let mut before = Vec::new();
         let started = Instant::now();
         let mut chunk = [0u8; 4096];
@@ -802,6 +896,7 @@ mod execution {
                         }
                     }
                     let (markers, tail) = parser.feed(&chunk[..n]);
+                    asked |= markers > 0;
                     if markers > 0 && (prompted || !capture.draining()) {
                         if prompted || markers > 1 {
                             failure = Some(Refusal::SudoPasswordRejected);
@@ -810,11 +905,18 @@ mod execution {
                         prompted = true;
                         before.clear();
                         let Some(approval) = approved.take() else {
-                            failure = Some(Refusal::SecretNotDelivered);
+                            // Only a failed process check takes the approval away
+                            // before the first prompt.
+                            failure =
+                                Some(log.refused(
+                                    CardEnd::ProcessUnverified,
+                                    Refusal::SecretNotDelivered,
+                                ));
                             break;
                         };
                         let delivery = approval.deliver(|password| {
-                            crate::local_secret::approval::validate_sudo_password(&password)?;
+                            crate::local_secret::approval::validate_sudo_password(&password)
+                                .map_err(|error| log.refused(CardEnd::TypedTextUnusable, error))?;
                             // Recheck immediately before hand-off as well as in
                             // the continuous watcher (which stays live in fetch).
                             if !latch
@@ -822,7 +924,10 @@ mod execution {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .check(observer)
                             {
-                                return Err(Refusal::SecretNotDelivered);
+                                return Err(log.refused(
+                                    CardEnd::ProcessUnverified,
+                                    Refusal::SecretNotDelivered,
+                                ));
                             }
                             if !password.is_empty() {
                                 handoff.registry.register_local_secret_mask(
@@ -833,12 +938,15 @@ mod execution {
                                 )?;
                             }
                             if capture.draining() {
-                                return Err(Refusal::SecretNotDelivered);
+                                return Err(
+                                    log.refused(CardEnd::CommandEnded, Refusal::SecretNotDelivered)
+                                );
                             }
                             let mut pipe = input.take().ok_or(Refusal::SecretNotDelivered)?;
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
                                 .map_err(|_| Refusal::SecretNotDelivered)?;
+                            log.delivered();
                             #[cfg(test)]
                             writes.fetch_add(1, Ordering::Release);
                             #[cfg(test)]
@@ -919,16 +1027,43 @@ mod execution {
         {
             let _ = output.write_all(&parser.pending);
         }
+        if !asked {
+            log.ended(CardEnd::NotAskedFor);
+        }
         None
     }
 }
 
 #[cfg(unix)]
-pub(crate) use execution::{
-    finish_capture, pending, poll_capture_drain, record_spawn_refusal, spawn,
-};
+pub use execution::{discard, run_async, wait_for_person, with_handoff, Handoff, PersonWait};
 #[cfg(unix)]
-pub use execution::{run_async, with_handoff, Handoff};
+pub(crate) use execution::{
+    finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
+};
+
+/// Reports a stand-in program as sudo holding root, so tests can deliver an
+/// invented password without running sudo.
+#[cfg(all(unix, any(test, feature = "test-support")))]
+struct RootSudoForTest;
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+impl ProcessObserver for RootSudoForTest {
+    fn observe(&self, pid: u32) -> Option<Observation> {
+        Some(Observation {
+            start: 1,
+            session: pid,
+            real_uid: 0,
+            effective_uid: 0,
+            saved_uid: 0,
+            name: "sudo".into(),
+            children: false,
+            reaped_child_faults: 0,
+        })
+    }
+    fn root_processes(&self, _: u32) -> Vec<u32> {
+        Vec::new()
+    }
+}
 
 #[cfg(unix)]
 pub fn invoking_identity() -> (String, String) {
@@ -963,6 +1098,8 @@ pub fn invoking_identity() -> (String, String) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod card_log;
+
     use super::*;
     use std::io::Read;
     use std::sync::Arc;
@@ -1273,14 +1410,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
-        assert!(spawn("normal bash", root.path(), out, err)
+        assert!(spawn("normal bash", root.path(), out, err, true)
             .unwrap()
             .is_none());
         let (launch, _, _owner) = handoff(b"tiny", argv);
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
-        let result =
-            with_handoff(launch, || spawn("different argv", root.path(), out, err)).unwrap();
+        let result = with_handoff(launch, || {
+            spawn("different argv", root.path(), out, err, true)
+        })
+        .unwrap();
         assert_eq!(result.unwrap_err().code(), "secret_not_approved");
         assert!(!pending());
     }
@@ -1627,7 +1766,7 @@ assert sys.stdin.buffer.read() == b''
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
         let mut child = execution::with_test_process(executable, observer, || {
-            with_handoff(launch, || spawn(&text, root.path(), out, err))
+            with_handoff(launch, || spawn(&text, root.path(), out, err, true))
         })
         .unwrap()
         .unwrap()
@@ -1636,6 +1775,56 @@ assert sys.stdin.buffer.read() == b''
         let _ = finish_capture(child.id());
         assert_eq!(execution::take_writes(child.id()), 0);
         assert!(std::fs::read(root.path().join("out")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sudo_commands_give_way_while_the_setting_is_on() {
+        use std::os::unix::fs::PermissionsExt;
+        // On a build server that lowers everything it runs, a command at normal
+        // priority looks lowered too.
+        #[cfg(target_os = "macos")]
+        let already_lowered = {
+            let ps = std::process::Command::new("/bin/ps")
+                .args(["-o", "pri=", "-p", &std::process::id().to_string()])
+                .output()
+                .unwrap();
+            let priority = String::from_utf8_lossy(&ps.stdout);
+            priority.trim().parse::<u32>().expect("a priority") <= 20
+        };
+        // SAFETY: the call takes plain integers and reads the caller's priority.
+        #[cfg(not(target_os = "macos"))]
+        let already_lowered = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) } >= 10;
+        for give_way in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("sudo");
+            // macOS shows the lower priority only for a running thread.
+            let script = "#!/usr/bin/python3\nimport os, subprocess, sys\n\
+                          if sys.platform == 'darwin':\n\
+                          \x20   ps = ['/bin/ps', '-o', 'pri=', '-p', str(os.getpid())]\n\
+                          \x20   print(int(subprocess.check_output(ps)) <= 20)\n\
+                          else:\n\
+                          \x20   print(os.nice(0) >= 10)\n";
+            std::fs::write(&executable, script).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let argv = fake_argv();
+            let text = crate::local_secret::statement::quote_argv(&argv).unwrap();
+            let (launch, _, _owner) = handoff(b"never-send", argv);
+            let observer: Arc<dyn ProcessObserver> =
+                Arc::new(FakeObserver(Mutex::new(Some(observation()))));
+            let out = std::fs::File::create(root.path().join("out")).unwrap();
+            let err = std::fs::File::create(root.path().join("err")).unwrap();
+            let mut child = execution::with_test_process(executable, observer, || {
+                with_handoff(launch, || spawn(&text, root.path(), out, err, give_way))
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let _ = child.wait();
+            let _ = finish_capture(child.id());
+            let lowered = std::fs::read_to_string(root.path().join("out")).unwrap();
+            let expected = give_way || already_lowered;
+            assert_eq!(lowered.trim() == "True", expected, "give_way={give_way}");
+        }
     }
 
     #[test]
@@ -1684,6 +1873,7 @@ os.write(1, b'root custody accepted\n')
                     root.path(),
                     std::fs::File::create(root.path().join("out")).unwrap(),
                     std::fs::File::create(root.path().join("err")).unwrap(),
+                    true,
                 )
             })
         })
@@ -1743,7 +1933,7 @@ os.write(1, b'command ran\n')
             let observer: Arc<dyn ProcessObserver> =
                 Arc::new(FakeObserver(Mutex::new(Some(observation()))));
             let mut child = execution::with_test_process(executable, observer, || {
-                with_handoff(launch, || spawn(&text, root.path(), out, err))
+                with_handoff(launch, || spawn(&text, root.path(), out, err, true))
             })
             .unwrap()
             .unwrap()
@@ -1828,7 +2018,7 @@ mod real_sudo_proof {
         let out_path = root.join(format!("{name}.stdout"));
         let err_path = root.join(format!("{name}.stderr"));
         let mut child = with_handoff(launch, || spawn(&text, root,
-            std::fs::File::create(&out_path).unwrap(), std::fs::File::create(&err_path).unwrap()))
+            std::fs::File::create(&out_path).unwrap(), std::fs::File::create(&err_path).unwrap(), true))
             .unwrap_or_else(|error| panic!("{name}: pre-spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))
             .unwrap_or_else(|error| panic!("{name}: spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))
             .unwrap_or_else(|| panic!("{name}: handoff was not consumed; status=not_spawned writes=0 raw_stderr_total=0"));

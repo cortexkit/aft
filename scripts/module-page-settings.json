@@ -317,6 +317,8 @@
     "applies": "when the coding app next starts"
   },
   "/subc/client_reaper": { "applies": "when the coding app next starts" },
+  "/approvals": { "only": "An old setting. Use the \"Verify it's you\" switch in the settings of Approvals instead." },
+  "/approvals/card_check": { "only": "An old setting. Use the \"Verify it's you\" switch in the settings of Approvals instead." },
   "/secrets": { "only": "Settings for a feature that isn't ready for use." },
   "/secrets/local": { "only": "Settings for a feature that isn't ready for use." },
   "/secrets/local/enabled": { "only": "For a feature that isn't ready for use. Leave it out." },

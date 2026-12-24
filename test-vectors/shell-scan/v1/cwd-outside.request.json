@@ -1,0 +1,7 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "cat old.log",
+    "cwd": "/home/ada/archive"
+  }
+}

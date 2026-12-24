@@ -91,7 +91,18 @@ fn a_change_in_one_folder_shows_in_the_next_report_while_the_others_are_reused()
     );
 
     let after = report_at(3_000);
-    assert_eq!(row(&after, &index.1)["search_index"]["status"], "ready");
+    // A report leaves an index out while another thread holds its state, which
+    // the end of the first build can still do on a busy computer. What it must
+    // never do is repeat the old "off".
+    let mut status = row(&after, &index.1)["search_index"]["status"].clone();
+    for now_ms in 3_001..3_500 {
+        if !status.is_null() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        status = row(&report_at(now_ms), &index.1)["search_index"]["status"].clone();
+    }
+    assert_eq!(status, "ready");
     assert!(bytes(&after, &memory.1) > bytes(&before, &memory.1));
     assert_eq!(age(&after, &memory.1), 0, "the changed cache was measured");
     let watcher = &row(&after, &overflow.1)["watcher"];

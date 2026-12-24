@@ -35,7 +35,7 @@ fn key() -> ssh_key::PrivateKey {
 fn public(key: &ssh_key::PrivateKey) -> Vec<u8> {
     key.public_key().to_bytes().unwrap()
 }
-fn encrypted(path: &Path, key: &ssh_key::PrivateKey) {
+pub(super) fn encrypted(path: &Path, key: &ssh_key::PrivateKey) {
     let encrypted = key
         .encrypt(&mut rand::rngs::OsRng, b"correct passphrase")
         .unwrap();
@@ -124,6 +124,34 @@ impl EnrolledKeys for Enrolled {
     }
 }
 
+/// The answer of a card's text field `input`, as the person's device seals it.
+pub(super) fn sealed_passphrase(input: &Value, card: &str, passphrase: &[u8]) -> Value {
+    use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
+    use hpke::{Deserializable, Serializable};
+    let encoding = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let bytes = encoding
+        .decode(input["hpke"]["public_key"].as_str().unwrap())
+        .unwrap();
+    let recipient = <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes).unwrap();
+    let info = format!(
+        "{{\"card\":\"{card}\",\"field\":\"passphrase\",\"round\":0,\"v\":\"ck-sealed-text/v1\"}}"
+    );
+    let (enc, mut sender) =
+        hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
+            &hpke::OpModeS::Base,
+            &recipient,
+            info.as_bytes(),
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap();
+    let ciphertext = sender.seal(passphrase, &[]).unwrap();
+    json!([{
+        "id":"passphrase",
+        "enc":encoding.encode(enc.to_bytes()),
+        "ciphertext":encoding.encode(ciphertext)
+    }])
+}
+
 struct Cards {
     requests: Mutex<Vec<Value>>,
     answers: Mutex<Vec<Value>>,
@@ -145,25 +173,9 @@ impl Consent for Cards {
             let id = format!("el_{}", requests.len() + 1);
             let mut answer = json!({"kind":"consent", "state":"answered", "elicitation_id":id,"round":0,"answered_choice_id":self.choice.lock().unwrap().clone()});
             if let Some(input) = params.get("inputs").and_then(|v| v.get(0)) {
-                use hpke::{aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256};
-                use hpke::{Deserializable, Serializable};
-                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(input["hpke"]["public_key"].as_str().unwrap())
-                    .unwrap();
-                let recipient =
-                    <X25519HkdfSha256 as hpke::Kem>::PublicKey::from_bytes(&bytes).unwrap();
-                let info = format!("{{\"card\":\"{id}\",\"field\":\"passphrase\",\"round\":0,\"v\":\"ck-sealed-text/v1\"}}");
-                let (enc, mut sender) =
-                    hpke::setup_sender::<ChaCha20Poly1305, HkdfSha256, X25519HkdfSha256, _>(
-                        &hpke::OpModeS::Base,
-                        &recipient,
-                        info.as_bytes(),
-                        &mut rand::rngs::OsRng,
-                    )
-                    .unwrap();
-                let ciphertext = sender.seal(&self.passphrase.lock().unwrap(), &[]).unwrap();
                 answer["answered_choice_id"] = json!("send");
-                answer["answer_inputs"] = json!([{"id":"passphrase", "enc":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(enc.to_bytes()),"ciphertext":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext)}]);
+                answer["answer_inputs"] =
+                    sealed_passphrase(input, &id, &self.passphrase.lock().unwrap());
             }
             if params["kind"] == "secret_use" {
                 let request = params["secret_use"]["items"][0]["request_id"]
@@ -180,7 +192,12 @@ impl Consent for Cards {
             Ok(id)
         })
     }
-    fn read<'a>(&'a self, id: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        _: bool,
+        _: &'a crate::local_secret::card_log::CardLog,
+    ) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index = id.strip_prefix("el_").unwrap().parse::<usize>().unwrap() - 1;
             Ok(self.answers.lock().unwrap()[index].clone())
@@ -205,10 +222,12 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
     let root = scratch();
     super::approval::install_shell_provider();
     let stamp: ScopeStamp = serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"kind":"worker","ref":root.path().to_str().unwrap(),"scope_epoch":7,"owner_authorized":true})).unwrap();
+    crate::local_secret::authorization::isolate_from_runtime_end(&stamp);
     let context = Context {
         stamp: stamp.clone(),
         project_root: root.path().to_owned(),
         session: "ssh-test".into(),
+        task_id: Some("bash-ssh".into()),
         argv: vec!["git".into(), "push".into()],
         workdir: root.path().display().to_string(),
         purpose: "must not appear on ssh cards".into(),
@@ -404,6 +423,79 @@ async fn wrong_passphrase_and_replacement_after_listing_deliver_nothing() {
         assert_eq!(result, Err(Refusal::SecretNotDelivered));
         assert!(!signed);
         assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
+    }
+}
+
+/// Signs once with an encrypted key file, handing the signature to `deliver`.
+/// Returns AFT's log lines.
+fn file_key_log(
+    passphrase: &[u8],
+    mut deliver: impl FnMut() -> Result<()> + Send,
+) -> (Result<()>, Vec<String>) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (result, lines) = crate::logging::capture_log_lines(|| {
+        runtime.block_on(async {
+            let f = fixture(Vec::new(), Vec::new());
+            let private = key();
+            let public = public(&private);
+            let mut login = login(f.root.path(), "host.test");
+            let path = f.root.path().join("id_ed25519");
+            encrypted(&path, &private);
+            login.identity_files.push(path);
+            *f.cards.passphrase.lock().unwrap() = passphrase.to_vec();
+            f.sources.identities(&login).await.unwrap();
+            let data = payload(&login, &public);
+            f.sources
+                .sign(&login, &public, &data, 0, &mut |_| deliver())
+                .await
+        })
+    });
+    for line in &lines {
+        for secret in ["passphrase", "id_ed25519", "host.test", "alice"] {
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+    let cards = lines
+        .into_iter()
+        .filter(|line| line.contains("approval card"))
+        .collect();
+    (result, cards)
+}
+
+#[test]
+fn a_typed_passphrase_stays_in_the_card_log_until_ssh_has_its_signature() {
+    let correct = b"correct passphrase".as_slice();
+    let unverified = Refusal::SecretCallerUnverified {
+        program: Program::Ssh,
+    };
+    assert_eq!(file_key_log(correct, || Ok(())), (Ok(()), Vec::new()));
+    for (passphrase, delivery, refusal, reason) in [
+        (
+            b"wrong passphrase".as_slice(),
+            Ok(()),
+            Refusal::SecretNotDelivered,
+            "source_failed",
+        ),
+        (correct, Err(unverified), unverified, "process_unverified"),
+        (
+            correct,
+            Err(Refusal::SecretNotDelivered),
+            Refusal::SecretNotDelivered,
+            "handoff_failed",
+        ),
+    ] {
+        let (result, cards) = file_key_log(passphrase, || delivery);
+        assert_eq!(result, Err(refusal), "{reason}: {cards:?}");
+        assert_eq!(
+            cards,
+            [format!(
+                "INFO approval card gave nothing: reason={reason} code={} kind=ssh request_id=el_1 task_id=bash-ssh",
+                refusal.code()
+            )]
+        );
     }
 }
 

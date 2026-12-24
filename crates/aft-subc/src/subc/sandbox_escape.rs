@@ -76,6 +76,8 @@ pub struct CardRequest {
     pub kind: CardKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_presence: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyday: Option<bool>,
     pub sandbox_escape: CardFields,
 }
 
@@ -179,6 +181,17 @@ fn consent_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
         }
         _ => false,
     })
+}
+
+/// The agent a card's records name. A session without an agent has none; an
+/// empty id counts as none, or all such sessions would appear as one agent.
+fn agent_of(stamp: &ScopeStamp) -> Option<String> {
+    let attributes = &stamp.attributes;
+    [&attributes.agent_id, &attributes.on_behalf_of_agent]
+        .into_iter()
+        .flatten()
+        .find(|agent| !agent.is_empty())
+        .cloned()
 }
 
 fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMode {
@@ -491,10 +504,11 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     }
 }
 
-pub fn request_params(call_key: &str, permission: &Permission, card_check: CardCheck) -> Value {
+pub fn request_params(call_key: &str, permission: &Permission) -> Value {
     let request = CardRequest {
         kind: CardKind::SandboxEscape,
-        require_presence: (card_check == CardCheck::TapAndCheck).then_some(true),
+        require_presence: None,
+        everyday: None,
         sandbox_escape: fields(call_key, permission),
     };
     debug_assert!(request.sandbox_escape.validate().is_ok());
@@ -702,7 +716,7 @@ pub fn prepare(
     arguments: &Value,
     permission: &Permission,
     own_holder: Option<&str>,
-    card_check: CardCheck,
+    everyday: bool,
     offer_context: Option<(&AppContext, bool)>,
 ) -> Result<Prep, String> {
     // Key the ask to the caller so a codemode retry keeps approvals for paths
@@ -725,7 +739,7 @@ pub fn prepare(
         key,
         permission,
         own_holder,
-        card_check,
+        everyday,
         offer_context.map(|(ctx, _)| ctx),
         drafts,
     )
@@ -739,7 +753,7 @@ fn prepare_locked(
     key: AskKey,
     permission: &Permission,
     own_holder: Option<&str>,
-    card_check: CardCheck,
+    everyday: bool,
     ctx: Option<&AppContext>,
     drafts: OfferDrafts,
 ) -> rusqlite::Result<Prep> {
@@ -750,11 +764,12 @@ fn prepare_locked(
     let mut replaces = None;
     if let Some(record) = asks::get(conn, &key)? {
         existing_person_ask = record.call_key.is_some();
-        // A pending head request takes precedence over current routing and
-        // card settings. No card has been displayed for it yet.
+        // A pending head request takes precedence over current routing. No
+        // card has been displayed for it yet.
         if let (Some(call_key), Some(grant)) = (&record.call_key, &record.pending) {
             if let Some(origin) = record.request.as_ref().and_then(head_route::retry_origin) {
-                let request = request_params(call_key, grant, card_check);
+                let mut request = request_params(call_key, grant);
+                presence::mark_everyday(&mut request, everyday);
                 let grant =
                     refreshed_grant(conn, &key, call_key, &request, grant.clone(), permission)?;
                 let request = offered_request(conn, request, &grant, ctx, drafts);
@@ -798,7 +813,7 @@ fn prepare_locked(
             record
                 .request
                 .clone()
-                .filter(|request| presence::matches(request, card_check)),
+                .filter(|request| everyday || !presence::is_everyday(request)),
             record.pending.clone(),
         ) {
             #[cfg(unix)]
@@ -846,13 +861,14 @@ fn prepare_locked(
         }
     }
     let call_key = new_call_key();
-    let request = offered_request(
+    let mut request = offered_request(
         conn,
-        request_params(&call_key, permission, card_check),
+        request_params(&call_key, permission),
         permission,
         ctx,
         drafts,
     );
+    presence::mark_everyday(&mut request, everyday);
     let mut stored = stored_request(&request);
     let head_request = (!existing_person_ask
         && ctx.is_some_and(|ctx| head_route::eligible(identity, ctx, permission)))
@@ -1003,13 +1019,7 @@ fn escape_record(
             .scope
             .as_ref()
             .map_or_else(|| "unknown".into(), |scope| scope.scope_ref.clone()),
-        agent_id: consent_stamp(identity).and_then(|stamp| {
-            stamp
-                .attributes
-                .agent_id
-                .clone()
-                .or_else(|| stamp.attributes.on_behalf_of_agent.clone())
-        }),
+        agent_id: consent_stamp(identity).and_then(agent_of),
         command: command.into(),
         cwd: path_field(cwd),
         shell: path_field(shell),
@@ -1098,19 +1108,15 @@ fn refreshed_grant(
     saved: Permission,
     fresh: &Permission,
 ) -> rusqlite::Result<Permission> {
-    if !is_escape(&saved)
-        || !is_escape(fresh)
-        || saved == *fresh
-        || request_params(
-            call_key,
-            fresh,
-            if presence::required(request) {
-                CardCheck::TapAndCheck
-            } else {
-                CardCheck::Tap
-            },
-        ) != *request
-    {
+    if !is_escape(&saved) || !is_escape(fresh) || saved == *fresh {
+        return Ok(saved);
+    }
+    let mut shown = request_params(call_key, fresh);
+    if presence::required(request) {
+        shown["require_presence"] = json!(true);
+    }
+    presence::mark_everyday(&mut shown, presence::is_everyday(request));
+    if shown != *request {
         return Ok(saved);
     }
     Ok(if asks::refresh_pending(conn, key, call_key, fresh)? {
