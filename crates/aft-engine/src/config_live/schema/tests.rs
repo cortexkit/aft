@@ -1338,7 +1338,7 @@ fn config_settings_has_three_top_level_setup_sections() {
         Value::Object(marks),
         json!({
             "github": {"feature":"github", "order":10, "recommended":{
-                "/github/read":true, "/github/shim":false
+                "/github/read":true
             }},
             "remote_exec": {"feature":"remote_exec", "order":20, "recommended":{
                 "/remote_exec/enabled":true

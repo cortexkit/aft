@@ -59,7 +59,7 @@
 /git/co_author: all
 /github: user
 /github/read: user
-/github/shim: user raise_only [false,true]
+/github/shim: user
 /github/write: user
 /harnesses: all
 /harnesses/*: all
