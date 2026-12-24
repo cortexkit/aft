@@ -101,7 +101,7 @@ still be present because its kernel counters do not require the executor. A
 contended scheduler retains the last successfully sampled memory census rather
 than replacing it with an empty one; the accompanying `health.check` metrics
 describe its freshness with `stale`, `stale_reason`, `generated_at_ms`, and
-`age_ms` (see [health freshness](ops/aft-health-sentinel.md#census-freshness-and-unknown-values)).
+`age_ms` (see [health freshness](health-freshness.md)).
 
 `semantic_worker_bytes` is the private index payload
 owned by semantic refresh threads for that root and is **already included** in
@@ -305,6 +305,7 @@ only sampled instances. No owner counter waits for a contended lock.
 |---|---|
 | `root_commit_cache`, `artifact_cache_key_memo` | Root histories, backing slots where exposed, and retained path, configuration and identity metadata. |
 | `bound_checkout_roots`, `project_content_storage_roots` | The root histories and retained path storage, including roots that were never bound or are no longer active. |
+| `path_names` | The table of file paths that every checkout's per-file lists share: the names' bytes and the table itself. The lists' own figures in the root rows leave the names out. `entries` includes names nobody uses that wait for the table's next sweep; `locked_parts` counts the parts of the table that were in use and are not in the figure. |
 | `applicability_root_metrics`, `applicability_completed_snapshots` | One metrics row per observed root; separately, bytes of completed discovery snapshots. The budget charge also includes lookup keys, cached answers, copied config and per-root scan coordination. Evicting an idle root drops its snapshots; one still in use goes when its last use ends. |
 | `shell_task_records`, `shell_persisted_artifact_owners`, `shell_task_read_records` | Task records and scope memberships, active/terminal counts, and the two ownership/read caches. A record includes its row write order and every copy of its artifact paths. The estimates include lengths of owned metadata buffers but not their contents, disk data, or nested runtime state. |
 | `step_order`, `route_order` | Active and recent step maps and custody queues; the route `queued_frame_bytes` is the sum of body lengths still held in the route queue, not frames already passed to the writer or held by settlement tasks. |

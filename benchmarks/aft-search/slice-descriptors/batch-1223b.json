@@ -1,0 +1,33 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-engine/src/lib.rs",
+    "crates/aft-github/src/lib.rs",
+    "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/search_state/rerank/remote.rs",
+    "crates/aft-index/src/search_state/rerank/synapse.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-index/src/semantic_index/model.rs",
+    "crates/aft-tools/src/commands/semantic_search/checkout_gaps.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/external_pattern.rs",
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/lane_gap.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/planner/readiness.rs",
+    "crates/aft-tools/src/commands/semantic_search/rerank/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/rerank/tests.rs",
+    "crates/aft-tools/src/lib.rs",
+    "crates/aft/src/lib.rs",
+    "packages/pi-plugin/src/tools/semantic.ts"
+  ],
+  "note": "Sixth batch: removal of stale rows, downloads and unused indexes, a faster library for packed index data, lighter call-graph refreshes and symbol loading, a computer without a model for search by meaning, saved keys, one approval card, GitHub bots by themselves, files closed with sandbox.read_deny left out of results and never sent to a provider. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
+}

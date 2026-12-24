@@ -29,6 +29,17 @@ pub(super) fn build(
     access.private_stores.deny.push(session_dir.to_path_buf());
     access.private_stores.read_allow.push(checkout.clone());
     access.private_stores.write_allow.push(checkout.clone());
+    let folders = if mode == SandboxMode::Strict {
+        Default::default()
+    } else {
+        super::super::protected_folders::ProtectedFolders::resolve(ctx, &home)?
+    };
+    // For a folder that both settings name, the protection wins.
+    access.shell_write_allow.retain(|path| {
+        !path
+            .canonicalize()
+            .is_ok_and(|path| folders.denies.contains(&path))
+    });
     let initial_temp = std::env::temp_dir()
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -66,6 +77,7 @@ pub(super) fn build(
     profile
         .read_deny
         .extend(config.sandbox.read_deny.iter().cloned());
+    super::super::protected_folders::protect_inside_writable(&mut profile, &folders);
     controls::add(&mut profile, &access)?;
     super::super::add_credential_floor(&mut profile, &home, &[checkout])?;
     for path in tool_homes::credential_paths(&home, |key| std::env::var_os(key)) {

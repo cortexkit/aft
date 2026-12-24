@@ -205,8 +205,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # Each bundle is about 260 MB and only symbolicates crashes of a binary that
   # can still run. Keep the six newest, plus the bundles of the placed card, the
   # rollback images beside it and the three newest staged cards (the supervisor
-  # keeps its rollback among those). The health sentinel reports a placed card
-  # whose bundle is missing.
+  # keeps its rollback among those).
   KEEP_UUIDS=" "
   for f in "$(dirname "$DEPLOY")"/ck-aft* $(ls -t "$STAGING" | grep -E '^ck-aft\.[0-9a-f]{16}$' | head -3 | sed "s|^|$STAGING/|"); do
     [ -f "$f" ] || continue
@@ -249,6 +248,7 @@ mv "$TMP" "$STAGING/$CARD"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   git rev-parse HEAD > "$STAGING/$CARD.source"
 fi
+ck_aft_write_format_versions "$STAGING" "$CARD" "${CARD_REVISION:-HEAD}" || exit 2
 # Owner declaration of the current card, so the placement gate reads it as
 # declared rather than inferring the newest card from mtimes. One shasum-shaped
 # line plus a UTC stamp; the gate treats it as inert if absent.

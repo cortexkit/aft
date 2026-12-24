@@ -80,6 +80,7 @@ pub mod executor;
 pub mod feature_config;
 pub mod file_identity;
 pub mod file_kind;
+pub mod folder_pass;
 pub mod fs_lock;
 pub mod gh_shim_paths;
 pub mod git_head;
@@ -122,6 +123,7 @@ pub mod no_follow_file;
 pub mod opened_floor;
 pub mod ort_lifecycle;
 pub mod os_metadata;
+pub mod path_aliases;
 pub mod path_identity;
 pub mod path_resolution;
 pub mod pattern_compile;
@@ -154,6 +156,7 @@ pub mod protocol;
 #[doc(hidden)]
 pub mod provider_vault;
 pub mod pty_render;
+pub mod read_deny;
 pub mod read_policy;
 #[doc(hidden)]
 pub mod remote_shell_marker;
@@ -368,7 +371,6 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.project_root.is_none());
         assert_eq!(cfg.validation_depth, 1);
-        assert_eq!(cfg.checkpoint_ttl_hours, 24);
         assert_eq!(cfg.max_symbol_depth, 10);
         assert_eq!(cfg.formatter_timeout_secs, 10);
         assert_eq!(cfg.type_checker_timeout_secs, 30);

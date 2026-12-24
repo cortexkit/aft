@@ -458,7 +458,7 @@ fn try_spawn_pty(
     #[cfg(windows)] memory_file_gate: bool,
     #[cfg(windows)] memory_cmd_waiter: bool,
 ) -> Result<PtyRuntime, PtySpawnError> {
-    let (command, profile_handle) = crate::sandbox_spawn::pty_command_for_plan(
+    let (command, _report) = crate::sandbox_spawn::pty_command_for_plan(
         spawn_plan,
         program,
         args,
@@ -466,6 +466,10 @@ fn try_spawn_pty(
         workdir,
         env,
     )?;
+    #[cfg(unix)]
+    {
+        io_handles.launch_report = _report;
+    }
     // Set after the plan's environment filtering and credential scrubbing so
     // the gate always receives the token it compares against.
     #[cfg(unix)]
@@ -531,7 +535,6 @@ fn try_spawn_pty(
     if crate::privacy_spawn::requested(env) {
         crate::privacy_spawn::note_session(session_id);
     }
-    drop(profile_handle);
     // Own the master in the child guard so every later setup error closes it
     // before cleanup waits for the session leader to exit.
     let mut child = SpawnedPtyChild {

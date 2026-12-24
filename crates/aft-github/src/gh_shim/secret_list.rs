@@ -92,7 +92,7 @@ fn declared(paths: &StatePaths, now: u64) -> Result<Manifest, i32> {
     ) {
         return Err(refuse(
             RefusalCode::Unclassified,
-            &format!("read verb \"secret list\" is not declared in manifest {}; ask the operator to update the manifest.", manifest.manifest_version),
+            &command_list::texts::undeclared_read(TUPLE, &manifest),
         ));
     }
     Ok(manifest)

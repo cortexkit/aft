@@ -534,6 +534,8 @@ impl Checkout {
                 .iter()
                 .filter_map(|path| std::str::from_utf8(path).ok().map(str::to_string))
                 .collect::<BTreeSet<_>>();
+            let cached_as = CacheKey::new();
+            engine.live.make_slices(&cached_as);
             let update = engine.live.update_with_budget(
                 next,
                 &changed_names,
@@ -563,42 +565,56 @@ impl Checkout {
             // it, and the refreshed files keep each resolution encoded, so
             // what an edit resolved again costs its encoded size until the
             // next publication. The slices and encodings are made on the
-            // engine's threads.
-            let cached_as = CacheKey::new();
-            let files = work.stats.touched.iter().collect::<Vec<_>>();
+            // engine's threads: those of the files whose method-call sites
+            // were resolved by the update, from what it had decoded for that,
+            // and the others here.
+            let mut made = engine.live.take_slices();
+            let files = work
+                .stats
+                .touched
+                .iter()
+                .map(|file| (file, made.remove(file)))
+                .collect::<Vec<_>>();
             let (resolved, parses) = (&engine.live.resolved, &engine.live.inputs.parses);
             let graph = &published.graph;
             let made = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
                 let carry = crate::alloc_trace::carry();
                 files
-                    .par_iter()
-                    .map(|file| {
+                    .into_par_iter()
+                    .map(|(file, slice)| {
                         guard.file()?;
                         let _label = carry.enter();
-                        let (Some(resolution), Some((key, parse))) =
-                            (resolved.read(file), parses.read(file))
-                        else {
-                            return Ok(None);
+                        let mut parse = None;
+                        let (slice, key) = if let Some(slice) = slice {
+                            (slice, parses.key(file).expect("its sites were resolved"))
+                        } else {
+                            let (Some(resolution), Some((key, read))) =
+                                (resolved.read(file), parses.read(file))
+                            else {
+                                return Ok((file, None));
+                            };
+                            let slice =
+                                FileSlice::build_checked(file, &key, &read, &resolution, guard)?;
+                            parse = Some(read);
+                            (PreparedSlice::of(&slice, &key, &cached_as), key)
                         };
-                        let slice =
-                            FileSlice::build_checked(file, &key, &parse, &resolution, guard)?;
                         let Some(resolution) = resolved.encoded(file, &key) else {
-                            return Ok(None);
+                            return Ok((file, None));
                         };
-                        let refreshed = RefreshedFile {
-                            resolution,
-                            parse: (graph.record_key_of(file) != Some(key.as_str()))
-                                .then_some(parse),
+                        let parse = if graph
+                            .record_key_of(file)
+                            .is_some_and(|stored| stored.digest().is_spelled(&key))
+                        {
+                            None
+                        } else {
+                            parse.or_else(|| parses.read(file).map(|(_, parse)| parse))
                         };
-                        Ok(Some((
-                            PreparedSlice::of(&slice, &key, &cached_as),
-                            refreshed,
-                        )))
+                        Ok((file, Some((slice, RefreshedFile { resolution, parse }))))
                     })
                     .collect::<Result<Vec<_>, RefreshStop>>()
             })?;
-            for (file, made) in files.into_iter().zip(made) {
+            for (file, made) in made {
                 guard.file()?;
                 // The next refresh's budget counts this file in the class
                 // this one admitted it to. A file any refresh since the

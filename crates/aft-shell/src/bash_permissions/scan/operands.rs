@@ -162,6 +162,23 @@ pub(super) fn file_operands<'a>(
                             PathWord::Literal
                         };
                         add(word(destination.clone()), Write, destination_kind);
+                        // `cp` into a folder writes through a link that has
+                        // the copied name there. (`mv` and `install` replace
+                        // such a link.)
+                        if head == "cp"
+                            && super::capturing_omitted_targets()
+                            && !reading.has(&["-T", "--no-target-directory"])
+                            && is_folder(destination, cwd)
+                        {
+                            for source in sources.iter().flatten() {
+                                if let Some(name) =
+                                    copied_links::copied_name(source, reading.has(&["--parents"]))
+                                {
+                                    let place = format!("{destination}/{name}");
+                                    add(PathWord::Literal(place), Write, File);
+                                }
+                            }
+                        }
                     } else {
                         unresolved = true;
                         if kind == Subtree {
@@ -195,6 +212,10 @@ pub(super) fn file_operands<'a>(
     };
     let kind = super::recursive_operands::file_command_scope(head, words);
     generic().map(|word| (word, operation, kind)).collect()
+}
+
+fn is_folder(text: &str, cwd: Option<&Path>) -> bool {
+    matches!(literal_path_target(text, cwd), PathArgTarget::Path(path) if path.is_dir())
 }
 
 pub(super) fn copy_path(word: &str, cwd: Option<&Path>) -> Result<Option<PathBuf>, ()> {

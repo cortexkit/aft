@@ -25,6 +25,19 @@ impl Drop for MeaningOpenerGuard {
 }
 
 impl AppContext {
+    pub fn mark_subc_unbound(&self) {
+        self.subc_lifecycle
+            .mark_unbound(self.configure_generation.as_ref());
+        crate::lsp_install::unbind_context(&self.app, self);
+        self.repeat_breaker.clear();
+        self.symbol_prewarm.forget_calls();
+    }
+
+    /// Notes that a session called a tool on this root. Waits for nothing.
+    pub fn note_tool_call(&self) {
+        self.symbol_prewarm.note_call();
+    }
+
     /// Standing ownership exempts a root from idle artifact eviction only. It
     /// does not bypass strict verification, budgets, breaker checks, or leases.
     pub fn set_standing_artifact_exempt(&self, exempt: bool) {
@@ -55,6 +68,9 @@ impl AppContext {
     fn sync_background_callgraph_refresh(&self) {
         if let Some(checkout) = self.data_checkout.lock().as_ref() {
             checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
+        }
+        if self.background_callgraph_refresh_allowed() {
+            self.symbol_prewarm.release();
         }
     }
 

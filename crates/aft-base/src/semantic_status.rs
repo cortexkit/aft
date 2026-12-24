@@ -24,6 +24,70 @@ fn remove_refreshing_path(refreshing: &mut Vec<PathBuf>, path: &Path) {
     refreshing.retain(|existing| existing != path);
 }
 
+/// Why a computer cannot search by meaning although nothing is broken. AFT
+/// is healthy in these cases: searches answer from text and names, and the
+/// background fill keeps looking for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeaningOff {
+    /// The Local AI Engine runs and has no model that search by meaning can use.
+    NoModel,
+    /// None of the engine's embedding models can run on this computer.
+    UnusableGraphics,
+    /// The daemon has no Local AI Engine module configured.
+    EngineNotInstalled,
+}
+
+impl MeaningOff {
+    pub const ALL: [Self; 3] = [
+        Self::NoModel,
+        Self::UnusableGraphics,
+        Self::EngineNotInstalled,
+    ];
+
+    /// The machine-readable cause carried in lane payloads.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NoModel => "no_model",
+            Self::UnusableGraphics => "graphics_unusable",
+            Self::EngineNotInstalled => "engine_not_installed",
+        }
+    }
+
+    /// The reason health and status show beside "Search by meaning: off".
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NoModel => {
+                "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB)."
+            }
+            Self::UnusableGraphics => "The Local AI Engine can't use this computer's graphics.",
+            Self::EngineNotInstalled => "The Local AI Engine isn't installed.",
+        }
+    }
+
+    /// The line a search reply shows once in a conversation.
+    pub const fn search_line(self) -> &'static str {
+        match self {
+            Self::NoModel => {
+                "Search by meaning is off, because this computer has no model for it yet. These results come from text and names. The person can turn it on with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB)."
+            }
+            Self::UnusableGraphics => {
+                "Search by meaning is off, because the Local AI Engine can't use this computer's graphics. These results come from text and names."
+            }
+            Self::EngineNotInstalled => {
+                "Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names."
+            }
+        }
+    }
+
+    /// Recovers the case from text that carries [`Self::reason`]. Embedding
+    /// errors travel as strings between the client, the fill and a query.
+    pub fn from_text(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|off| text.contains(off.reason()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SemanticIndexStatus {
     Disabled,
@@ -45,6 +109,8 @@ pub enum SemanticIndexStatus {
         accounting: BTreeMap<PathBuf, SemanticRefreshAccounting>,
     },
     Failed(String),
+    /// This computer cannot search by meaning, and nothing is broken.
+    Off(MeaningOff),
 }
 
 impl SemanticIndexStatus {

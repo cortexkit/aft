@@ -36,7 +36,10 @@ pub(super) fn dispatch(
         ) {
             return Some(refuse(
                 RefusalCode::Unclassified,
-                "environment secret deletion is not declared in the signed manifest",
+                &command_list::texts::undeclared_operation(
+                    "environment secret deletion",
+                    &manifest,
+                ),
             ));
         }
     }
@@ -49,7 +52,7 @@ fn declared(args: &[OsString], paths: &StatePaths, now: u64) -> Result<(Manifest
     };
     match super::classify(args, &manifest, current_platform()) {
         Classification::Admin { tuple } => Ok((manifest, tuple)),
-        _ => Err(undeclared(args, manifest.manifest_version)),
+        _ => Err(undeclared(args, &manifest)),
     }
 }
 
@@ -60,10 +63,10 @@ fn manifest_required() -> i32 {
     )
 }
 
-fn undeclared(args: &[OsString], version: u64) -> i32 {
+fn undeclared(args: &[OsString], manifest: &Manifest) -> i32 {
     refuse(
         RefusalCode::Unclassified,
-        &unclassified_refusal_text(args, version),
+        &command_list::texts::undeclared(args, manifest),
     )
 }
 

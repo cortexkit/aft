@@ -57,10 +57,10 @@ fn assert_matches_cold(checkout: &Checkout, root: &Path, files: usize) {
 }
 
 /// The same edit, reaching the same files: refreshed in place where they are
-/// a third of the checkout at most, rebuilt cold where they are most of it.
+/// two thirds of the checkout at most, rebuilt cold where they are more.
 #[test]
 fn a_fan_out_past_1024_files_is_refreshed_in_place_only_in_a_large_enough_checkout() {
-    for (others, in_place) in [(2_300, true), (700, false)] {
+    for (others, in_place) in [(700, true), (400, false)] {
         let (root, _store, checkout) = edited(others);
         let stats = checkout.refresh_callgraph().unwrap().unwrap();
         assert_eq!(!stats.cold_build, in_place, "{others}: {stats:?}");
@@ -77,6 +77,24 @@ fn a_fan_out_past_1024_files_is_refreshed_in_place_only_in_a_large_enough_checko
         }
         assert_matches_cold(&checkout, root.path(), CALLERS + others + 2);
     }
+}
+
+/// What the earlier passes resolved waits encoded while the call sites are
+/// resolved, the part of a refresh that needs the most memory.
+#[test]
+fn nothing_resolved_earlier_is_held_decoded_while_call_sites_are_resolved() {
+    let (root, _store, checkout) = edited(2_600);
+    let changed = (0..20).map(|i| format!("o{i}.ts")).collect::<Vec<_>>();
+    for path in &changed {
+        std::fs::write(root.path().join(path), "export function moved() {}\n").unwrap();
+    }
+    let paths = changed.iter().map(|path| path.clone().into_bytes());
+    checkout.record_paths(&paths.collect::<Vec<_>>()).unwrap();
+    let stats = checkout.refresh_callgraph().unwrap().unwrap();
+    assert!(!stats.cold_build);
+    assert_eq!((stats.resolved, stats.sites_resolved), (21, CALLERS + 21));
+    assert_eq!(stats.decoded_before_sites, 0);
+    assert_matches_cold(&checkout, root.path(), CALLERS + 2_602);
 }
 
 /// While a wide refresh is working, readers get the published graph without
@@ -134,4 +152,39 @@ fn a_wide_refresh_leaves_readers_alone_and_stops_when_cancelled() {
     let stats = checkout.refresh_callgraph().unwrap().unwrap();
     assert!(!stats.cold_build, "{stats:?}");
     assert_matches_cold(&checkout, root.path(), CALLERS + 2_302);
+}
+
+/// Each file whose sites are resolved again is decoded once, for its inputs,
+/// its new fragment and its slice.
+#[test]
+fn a_refresh_decodes_each_file_whose_sites_it_resolves_once() {
+    use crate::data_layer::callgraph::decode_counts::{self, COUNTED};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: String| std::fs::write(root.path().join(path), text).unwrap();
+    std::fs::create_dir(root.path().join(COUNTED)).unwrap();
+    let callers = 100;
+    let mut expected = BTreeMap::new();
+    for i in 0..callers {
+        let path = format!("{COUNTED}c{i}.ts");
+        write(
+            &path,
+            format!("export function c{i}(x) {{ return x.get(); }}\n"),
+        );
+        expected.insert(path, (1, 1));
+    }
+    let checkout = bind(root.path(), store.path());
+    checkout.build().unwrap();
+    write(
+        "extra.ts",
+        "export class Extra { get(): number { return 2; } }\n".into(),
+    );
+    checkout.record_paths(&[b"extra.ts".to_vec()]).unwrap();
+    checkout.drop_engine_for_test();
+    decode_counts::take();
+    let stats = checkout.refresh_callgraph().unwrap().unwrap();
+    assert_eq!(stats.sites_resolved, callers + 1);
+    assert_eq!(decode_counts::take(), expected);
+    assert_matches_cold(&checkout, root.path(), callers + 1);
 }

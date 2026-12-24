@@ -375,7 +375,7 @@ impl GapAttempt {
             settle.note_change();
         }
         let requested = work.gap_retry.lock().requested();
-        work.catch_up(Publish::WhenMany, requested);
+        work.catch_up_after_comparing(requested);
         drop(self);
         work.compare_in_background_if_due();
     }
@@ -487,7 +487,8 @@ pub fn rebind_configured(ctx: &dyn crate::data_layer::host::IndexHost) {
 }
 
 /// Has a root's checkout catch up as a configure binds the root: binds it on
-/// the root's first bind, then builds it or refreshes its call graph, and
+/// the root's first bind, then builds it or refreshes its call graph (unless
+/// only workers bind the root and nobody has used that graph yet), and
 /// fills meaning search's vectors, as its root's maintenance. A configure
 /// tail calls it, so the work starts when the root is bound rather than at
 /// the first query.
@@ -530,7 +531,8 @@ pub fn root_bound(ctx: &dyn crate::data_layer::host::IndexHost) {
                 .work
                 .compare_for_configure(configures, ctx.watcher_coverage());
         } else {
-            checkout.request_refresh();
+            checkout.work.catch_up_after_bind();
+            checkout.work.resume_refused_comparison();
         }
         checkout
             .work

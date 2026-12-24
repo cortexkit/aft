@@ -815,13 +815,17 @@ fn permissions_subject_labels_show_home_as_tilde() {
     assert_eq!(display_path(Path::new("/Users/person"), &homes), "~");
     assert_eq!(
         display_path(Path::new("/Users/person/Work/x"), &homes),
-        Path::new("~").join("Work/x").display().to_string()
+        Path::new("~").join("Work").join("x").display().to_string()
     );
+    let native = |path: &str| path.replace('/', std::path::MAIN_SEPARATOR_STR);
     assert_eq!(
         display_path(Path::new("/Users/personal/x"), &homes),
-        "/Users/personal/x"
+        native("/Users/personal/x")
     );
-    assert_eq!(display_path(Path::new("/srv/data"), &[]), "/srv/data");
+    assert_eq!(
+        display_path(Path::new("/srv/data"), &[]),
+        native("/srv/data")
+    );
 }
 
 /// The published sample of AFT's `permissions/v1` rows

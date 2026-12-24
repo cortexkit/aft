@@ -508,9 +508,12 @@ pub use test_support::handle_inspect_warm_for_test;
 pub use test_support::handle_inspect_with_hang_budget_for_test;
 
 pub fn handle_inspect_tool_call(req: &RawRequest, ctx: &AppContext) -> Response {
-    handle_inspect_tool_call_with_deadline(req, ctx, || {
+    let _read_deny = ctx.read_deny_guard();
+    let mut response = handle_inspect_tool_call_with_deadline(req, ctx, || {
         InspectRequestDeadline::for_request(req, &ctx.config())
-    })
+    });
+    crate::context::confinement::count_denied(&mut response);
+    response
 }
 
 fn handle_inspect_tool_call_with_deadline(
@@ -1155,6 +1158,7 @@ fn scoped_in_root_files(
                     scope_roots,
                     move || walk_budget.keep_walking(),
                 )
+                .filter(|file| !scope.denies(file))
                 .collect();
                 (files, budget.complete())
             },
@@ -1300,6 +1304,8 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     rust_analyzer_session: Option<RustAnalyzerSession>,
     now: impl Fn() -> Instant + Send + 'static,
 ) -> DispatchOutcome {
+    let _read_deny = ctx.read_deny_guard();
+    let read_deny = crate::context::confinement::read_deny::current();
     let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
     let request_id = req.id.clone();
     let phase_log = InspectPhaseLog::for_request(request_id.clone());
@@ -1372,6 +1378,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             let (deadline, io_budget) =
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
+            let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
             let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             let _config_pin = ctx.pin_config_to(admitted_config);
@@ -1451,6 +1458,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                     set_inspect_completion(payload, &sections);
                 }
             }
+            crate::context::confinement::count_denied(&mut response);
             let _ = tx.send(crate::bounded_io::finish_response(response));
         })
         .expect("spawn inspect request worker");
@@ -3064,13 +3072,13 @@ fn parse_scope(
 ) -> Result<ParsedScope, Response> {
     let Some(value) = req.params.get("scope") else {
         return Ok(ParsedScope {
-            job: JobScope::for_project(project_root.to_path_buf()),
+            job: JobScope::for_project(project_root.to_path_buf()).without_denied(),
             roots: Vec::new(),
         });
     };
     if value.is_null() || empty_string(value) || empty_array(value) {
         return Ok(ParsedScope {
-            job: JobScope::for_project(project_root.to_path_buf()),
+            job: JobScope::for_project(project_root.to_path_buf()).without_denied(),
             roots: Vec::new(),
         });
     }
@@ -3156,7 +3164,7 @@ fn parse_scope(
     roots.sort();
     roots.dedup();
     Ok(ParsedScope {
-        job: JobScope::from_roots(project_root.to_path_buf(), roots.clone()),
+        job: JobScope::from_roots(project_root.to_path_buf(), roots.clone()).without_denied(),
         roots,
     })
 }

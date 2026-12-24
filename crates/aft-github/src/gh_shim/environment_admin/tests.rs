@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
 
 const REPO: &str = "test-org/unbound";
 const ENV: &str = "repos/test-org/unbound/environments/release";
@@ -59,6 +59,7 @@ impl Fixture {
                 serde_json::from_value::<Vec<ApiRule>>(additions["api_rules"].clone()).unwrap(),
             );
         }
+        let manifest = on_this_system(manifest);
         write_signed_manifest(&paths, manifest.clone(), unix_seconds());
         Self {
             paths,
@@ -95,7 +96,6 @@ fn argv(raw: &[&str]) -> Vec<OsString> {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn environment_api_writes_preserve_stdin_or_fields_with_a_fixed_host_and_audit() {
     let fixture = Fixture::new(30, true);
     for (index, (raw, method, path, fields, tuple)) in [
@@ -206,14 +206,13 @@ fn unbound_bypass_cannot_send_unreviewed_environment_writes_or_delete_environmen
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn a_previously_declared_environment_api_rule_keeps_its_existing_dispatch() {
     let mut fixture = Fixture::new(29, false);
     fixture.manifest.api_rules.push(ApiRule {
         method: "DELETE".into(),
         path_glob: PUT_GLOB.into(),
         tier: Tier::Admin,
-        platform: vec!["macos".into(), "linux".into()],
+        platform: vec![current_platform().into()],
         rationale: None,
     });
     write_signed_manifest(&fixture.paths, fixture.manifest.clone(), unix_seconds());
@@ -326,7 +325,6 @@ fn environment_admin_rows_are_refused_on_old_or_undeclared_manifests() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn admin_bypass_is_required_and_terminal_secret_input_refuses_before_audit() {
     let fixture = Fixture::new(30, true);
     {
@@ -366,7 +364,6 @@ fn admin_bypass_is_required_and_terminal_secret_input_refuses_before_audit() {
 }
 
 #[test]
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn secret_set_resolves_the_repo_and_records_only_its_target_metadata() {
     let fixture = Fixture::new(30, true);
     for (args, repo) in [

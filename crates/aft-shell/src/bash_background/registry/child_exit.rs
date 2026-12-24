@@ -392,8 +392,16 @@ impl BgTaskRegistry {
             && task
                 .lock_state()
                 .ok()
-                .map(|state| (state.metadata.clone(), state.buffer.clone()))
-                .is_some_and(|(metadata, buffer)| app_launch_block::blocked(&metadata, &buffer));
+                .map(|state| {
+                    let mounts = state
+                        .io_handles
+                        .as_ref()
+                        .and_then(TaskIoHandles::mounts_applied);
+                    (state.metadata.clone(), state.buffer.clone(), mounts)
+                })
+                .is_some_and(|(metadata, buffer, mounts)| {
+                    app_launch_block::blocked(&metadata, &buffer, mounts)
+                });
         {
             // The aft.db mirror of the terminal row is written when this
             // scope ends, after the state lock is released: the aft.db mutex

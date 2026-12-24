@@ -108,12 +108,17 @@ pub(crate) fn use_current_secret_labels(
             });
             reason
         };
+        // Set once a key of this URL can't be filled in. The request is then
+        // refused, so nobody is asked to approve the others.
+        let refusing = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering;
         let mut pending = futures_util::stream::FuturesUnordered::new();
         for (index, label) in labels.iter().enumerate() {
             let target = &target;
             let request_target = &request_target;
             let coordinator = &coordinator;
             let observed = &observed;
+            let refusing = &refusing;
             pending.push(async move {
                 (
                     index,
@@ -122,6 +127,9 @@ pub(crate) fn use_current_secret_labels(
                             label,
                             target,
                             |location| {
+                                if refusing.load(Ordering::Acquire) {
+                                    return Err(crate::secret::requests::UseError::Cancelled);
+                                }
                                 let location =
                                     secret_rules::location::parse_vault_location(location).ok_or(
                                         crate::secret::requests::UseError::InvalidPlan(
@@ -198,17 +206,30 @@ pub(crate) fn use_current_secret_labels(
         let mut answers: Vec<Option<crate::secret::UseAnswer>> =
             (0..labels.len()).map(|_| None).collect();
         while !pending.is_empty() {
+            if refusing.load(Ordering::Acquire) && coordinator.waiting() == pending.len() {
+                stop(crate::secret::requests::UseError::Cancelled);
+                break;
+            }
             let index = answers.iter().position(Option::is_none).unwrap_or(0);
             let (index, answer) = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => return Err((index, stop(cancellation.reason().unwrap_or(crate::secret::requests::UseError::Cancelled)))),
                 () = budget.expired() => return Err((index, stop(crate::secret::requests::UseError::Expired))),
                 result = pending.next() => result.ok_or((index, crate::secret::requests::UseError::Unavailable))?,
+                // Look again whether the rest now waits for a person.
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)),
+                    if refusing.load(Ordering::Acquire) => continue,
             };
             if let Some(reason) = cancellation.reason() {
                 return Err((index, stop(reason)));
             }
+            if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
+                refusing.store(true, Ordering::Release);
+            }
             match answer {
+                Err(_) if refusing.load(Ordering::Acquire) => {
+                    answers[index] = Some(crate::secret::UseAnswer::Unavailable)
+                }
                 Ok(answer) => answers[index] = Some(answer),
                 Err(crate::secret::requests::UseError::InvalidPlan(reason)) => {
                     return Ok(labels

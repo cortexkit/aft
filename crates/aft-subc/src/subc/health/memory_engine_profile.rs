@@ -77,7 +77,7 @@ fn profile_health_rollup_with_incremental_graphs() {
                     b"crates/"
                 }) && entry.path.ends_with(b".rs")
             })
-            .map(|entry| entry.path.clone())
+            .map(|entry| entry.path.to_vec())
             .collect();
         assert!(seeds.len() >= 40);
         let seeds = &seeds[..40];
@@ -252,7 +252,7 @@ fn retained_aft_engines() {
                 entry.path.starts_with(b"crates/aft-tools/src/") && entry.path.ends_with(b".rs")
             })
             .take(40)
-            .map(|entry| entry.path.clone())
+            .map(|entry| entry.path.to_vec())
             .collect::<Vec<_>>();
         assert_eq!(seeds.len(), 40);
         for (seed, relative) in seeds.iter().enumerate() {

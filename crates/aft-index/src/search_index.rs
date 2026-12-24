@@ -3504,6 +3504,8 @@ fn project_walk_builder_pruned(
     // The named root itself is always admitted (depth 0), so an explicitly
     // targeted walk inside a worktree still reads it.
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(search_root);
+    let read_deny = crate::data_layer::read_fence::read_deny::current()
+        .filter(|deny| !deny.below(search_root).is_empty());
     aft_base::project_walk::apply_project_ignore_rules(
         &mut builder,
         search_root,
@@ -3517,6 +3519,10 @@ fn project_walk_builder_pruned(
         project_walk_admits_entry(entry, excludes)
             && !is_nested_worktree_entry(entry, &worktrees)
             && descend(entry)
+            && !(entry.depth() > 0
+                && read_deny
+                    .as_ref()
+                    .is_some_and(|deny| deny.leaves_out(entry.path())))
     });
     builder
 }

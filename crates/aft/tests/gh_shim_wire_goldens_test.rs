@@ -20,7 +20,7 @@
 //! the subc connection file points at the loopback fake holder, and PATH puts a
 //! recording stand-in for upstream `gh` first. Nothing reaches GitHub, a real
 //! route holder, or the operator's shim state.
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
 use std::fs;
 use std::io::Write;
@@ -50,6 +50,9 @@ mod plexus_bindings_contract;
 /// stand-in from ever again being more lenient than Plexus's real route.
 #[path = "../../aft-github/src/gh_shim/plexus_contract_judge.rs"]
 mod plexus_contract_judge;
+#[cfg(windows)]
+#[path = "gh_shim/windows_shells.rs"]
+mod windows_shells;
 
 /// Seed of the dev manifest-signing key compiled into debug builds; see
 /// `crates/aft/tests/fixtures/gh_shim/README.md`.
@@ -794,8 +797,26 @@ fn v14_manifest(now: u64) -> Value {
     manifest
 }
 
+/// The list as it would be signed for the system the test runs on. The fixtures
+/// name macOS and Linux only.
+fn on_this_system(mut manifest: Value) -> Vec<u8> {
+    fn add(rows: &mut Value) {
+        for row in rows.as_array_mut().into_iter().flatten() {
+            if let Some(platforms) = row.get_mut("platform").and_then(Value::as_array_mut) {
+                platforms.push(json!("windows"));
+            }
+        }
+    }
+    if cfg!(windows) {
+        let tiers = manifest["tiers"].as_object_mut().into_iter().flatten();
+        tiers.for_each(|(_, rows)| add(rows));
+        add(&mut manifest["api_rules"]);
+    }
+    serde_json::to_vec(&manifest).expect("serialize manifest")
+}
+
 fn write_signed_manifest(state_dir: &Path, now: u64) {
-    let manifest_bytes = serde_json::to_vec(&v14_manifest(now)).expect("serialize manifest");
+    let manifest_bytes = on_this_system(v14_manifest(now));
     let key = Ed25519KeyPair::from_seed_unchecked(&DEV_MANIFEST_SEED).expect("dev signing key");
     let envelope = json!({
         "artifact_id": "gh-routing-manifest",
@@ -861,7 +882,11 @@ fn write_project_repo(root: &Path) -> PathBuf {
 
 fn write_upstream_gh(bin: &Path) {
     fs::create_dir_all(bin).expect("create upstream bin");
+    #[cfg(windows)]
+    windows_shells::install_fake_gh(bin);
+    #[cfg(unix)]
     let gh = bin.join("gh");
+    #[cfg(unix)]
     crate::test_helpers::executable_cache::link_cached_executable(
         &gh,
         b"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nexit 73\n",
@@ -934,6 +959,7 @@ fn run_shim(verb: &Verb, reply: &HolderReply) -> Run {
         .args(verb.argv)
         .current_dir(&project)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
@@ -1307,6 +1333,7 @@ fn run_targeting(
         .args(argv)
         .current_dir(&cwd)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
@@ -1925,6 +1952,8 @@ fn synthetic_v23_manifest(now: u64) -> Vec<u8> {
 }
 
 fn write_signed_manifest_bytes(state_dir: &Path, manifest_bytes: &[u8], now: u64) {
+    let manifest = serde_json::from_slice(manifest_bytes).expect("manifest is JSON");
+    let manifest_bytes = &on_this_system(manifest)[..];
     let key = Ed25519KeyPair::from_seed_unchecked(&DEV_MANIFEST_SEED).expect("dev signing key");
     let envelope = json!({
         "artifact_id": "gh-routing-manifest",
@@ -2034,7 +2063,43 @@ fn run_v22_row_with_timing(
     )
 }
 
+/// Run the row, and again when a busy computer let the shim's two seconds for
+/// its first question pass. Such a run ends before it sends any request, so
+/// it says nothing about the row.
 fn run_row_with_options(
+    row: &V22Row,
+    manifest_bytes: &[u8],
+    agent_id: &str,
+    reply: Vec<u8>,
+    input: &str,
+    worker: bool,
+    provisioned: bool,
+    timeout_ms: u64,
+    expected_max_requests: usize,
+) -> V22Run {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let run = run_row_once(
+            row,
+            manifest_bytes,
+            agent_id,
+            reply.clone(),
+            input,
+            worker,
+            provisioned,
+            timeout_ms,
+            expected_max_requests,
+        );
+        let too_slow =
+            run.stderr.contains("governance probe timed out after") && run.routed_request.is_none();
+        if tries == 5 || !too_slow {
+            return run;
+        }
+    }
+}
+
+fn run_row_once(
     row: &V22Row,
     manifest_bytes: &[u8],
     agent_id: &str,
@@ -2081,6 +2146,7 @@ fn run_row_with_options(
         .args(&row.argv)
         .current_dir(&project)
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)

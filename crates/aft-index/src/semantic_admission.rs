@@ -35,6 +35,7 @@ use parking_lot::Mutex;
 use subc_protocol::scope::ScopeKind;
 
 use crate::config::{IndexKind, IndexRootConfig};
+use crate::data_layer::status::MeaningOff;
 use crate::harness::Harness;
 
 /// Text stored as the semantic status of a root that is not opened and has no
@@ -123,6 +124,11 @@ pub(crate) fn generation() -> u64 {
 /// session has already been shown, so it is shown once per session and root.
 static NOTICES_SHOWN: LazyLock<Mutex<HashSet<(String, PathBuf)>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The reason each session was last told for search by meaning being off on
+/// this computer. A session is told again only when the reason changes.
+static MEANING_OFF_SHOWN: LazyLock<Mutex<HashMap<String, MeaningOff>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn canonical(root: &Path) -> PathBuf {
     crate::path_identity::ProjectRootId::from_path(root)
@@ -316,6 +322,14 @@ pub fn take_notice(session: &str, root: &Path) -> Option<String> {
     Some("This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing.".into())
 }
 
+/// The line a search reply shows the first time `session` meets this reason
+/// for search by meaning being off. The reason belongs to the computer, so
+/// searching another root does not show it again.
+pub fn take_meaning_off_notice(session: &str, off: MeaningOff) -> Option<&'static str> {
+    (MEANING_OFF_SHOWN.lock().insert(session.to_string(), off) != Some(off))
+        .then(|| off.search_line())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +449,16 @@ mod tests {
         assert_eq!(first, "This repository is not open for meaning search. Use exact search, or ask the person to include the repository in indexing.");
         assert_eq!(take_notice("ses-notice", &root), None);
         assert!(take_notice("ses-other", &root).is_some());
+    }
+
+    #[test]
+    fn the_meaning_off_line_is_shown_once_per_session_and_again_for_a_new_reason() {
+        let take = |session| move |off| take_meaning_off_notice(session, off);
+        let (first, other) = (take("ses-off-first"), take("ses-off-other"));
+        assert_eq!(first(MeaningOff::EngineNotInstalled), Some("Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names."));
+        assert_eq!(first(MeaningOff::EngineNotInstalled), None);
+        assert_eq!(first(MeaningOff::NoModel), Some("Search by meaning is off, because this computer has no model for it yet. These results come from text and names. The person can turn it on with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB)."));
+        assert_eq!(first(MeaningOff::NoModel), None);
+        assert_eq!(other(MeaningOff::UnusableGraphics), Some("Search by meaning is off, because the Local AI Engine can't use this computer's graphics. These results come from text and names."));
     }
 }

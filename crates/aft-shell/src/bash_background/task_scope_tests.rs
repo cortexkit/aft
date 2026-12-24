@@ -754,7 +754,7 @@ fn bwrap_composition_memory_uses_the_real_task_scope() {
         "1"
     );
     r.kill(&id, "task-scope").unwrap();
-    Fixture::assert_report(
+    fixture.assert_report(
         &r.status(&id, "task-scope", None, None, 0)
             .unwrap()
             .output_preview,

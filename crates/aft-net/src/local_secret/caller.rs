@@ -538,6 +538,24 @@ mod tests {
         socket
     }
 
+    /// Starts `command`. Linux refuses to run a file while any process has it
+    /// open for writing, and another test's fork can briefly inherit the
+    /// handle that wrote this test's copy of the program.
+    fn spawn(command: &mut Command) -> Child {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match command.spawn() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                started => return started.unwrap(),
+            }
+        }
+    }
+
     fn child_command(socket: &std::path::Path, image: &TrustedBinary) -> Command {
         let mut command = Command::new(image.path());
         command
@@ -568,7 +586,7 @@ mod tests {
         if in_new_session {
             new_session(&mut command);
         }
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn(&mut command);
         let socket = accept(listener, &mut child);
         Fixture {
             child,
@@ -667,7 +685,7 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         new_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn(&mut command);
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
         output.read_line(&mut line).unwrap();
@@ -731,7 +749,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         new_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn(&mut command);
         // Wait until the copied program is running, not still starting its loader.
         let socket = accept(listener, &mut child);
         let fixture = Fixture {
@@ -765,7 +783,7 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         new_session(&mut command);
-        let mut child = command.spawn().unwrap();
+        let mut child = spawn(&mut command);
         let socket = accept(listener, &mut child);
         let mut fixture = Fixture {
             child,

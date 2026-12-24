@@ -174,6 +174,11 @@ async fn fake_display(
                 json!({"result":"stored"})
             }
             Some("route.close") => json!({"op":"route.close"}),
+            // A search index that starts late asks whether Local AI Engine is
+            // installed. Here it isn't.
+            Some("supervisor.list") => {
+                json!({"op":"supervisor.list","generation":1,"modules":[]})
+            }
             other => panic!("unexpected display request {other:?}: {body}"),
         };
         respond(&mut stream, &frame, reply).await;

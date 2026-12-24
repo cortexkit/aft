@@ -995,15 +995,13 @@ fn finish_semantic_index_build(
 /// one place so a reader can be checked against it.
 ///
 /// The producers, all of which map into this set:
-/// - `commands/status.rs`: `busy` (status lock contention), `disabled`,
+/// - `commands/status.rs`: `busy` (status lock contention), `disabled`, `off`,
 ///   `loading` (a cold build in progress), `ready`, `failed`,
-///   `backend_unavailable`, and — when an index object is already loaded —
-///   whatever [`SemanticIndex::status_label`] reports for the daemon-held
-///   status (`disabled`, `loading`, `failed`, `ready`, or `refreshing`).
+///   `backend_unavailable`, and what [`SemanticIndex::status_label`] reports.
 /// - the root-health snapshot in `context.rs`: `backend_unavailable`, `ready`,
-///   `refreshing`, `building`, `disabled`, `degraded`.
+///   `refreshing`, `building`, `disabled`, `off`, `degraded`.
 /// - semantic search replies: `ready`, `refreshing`, `building`, `disabled`,
-///   `unavailable`.
+///   `off` (this computer has no model it can use), `unavailable`.
 ///
 /// `refreshing` means the index is queryable but a large batch of files has
 /// its vectors masked while they are re-embedded, so results for those files
@@ -1028,6 +1026,7 @@ pub const SEMANTIC_INDEX_STATUS_WORDS: &[&str] = &[
     "disabled",
     "failed",
     "loading",
+    "off",
     "ready",
     "refreshing",
     "unavailable",
@@ -5603,6 +5602,7 @@ impl SemanticIndex {
     pub fn status_label(&self, status: &SemanticIndexStatus) -> &'static str {
         match status {
             SemanticIndexStatus::Failed(_) => "failed",
+            SemanticIndexStatus::Off(_) => "off",
             SemanticIndexStatus::Disabled => "disabled",
             SemanticIndexStatus::Building { .. } => "loading",
             // Past the mass-refresh threshold a large part of the project has

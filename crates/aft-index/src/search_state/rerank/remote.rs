@@ -115,6 +115,11 @@ impl RerankBackend for RemoteReranker {
             json!({"model": self.model, "query": query, "documents": documents, "top_n": docs.len()})
         };
         let send = |header: Option<HeaderValue>, remaining: Duration| {
+            if !aft_base::read_deny::may_send() {
+                return Err(RerankError::Unavailable(
+                    aft_base::read_deny::NOT_SENT.into(),
+                ));
+            }
             let mut request = client.post(format!("{}/rerank", self.endpoint)).json(&body);
             if let Some(header) = header {
                 request = request.header(AUTHORIZATION, header);
@@ -249,6 +254,25 @@ pub mod remote_fixture;
 pub(crate) mod tests {
     use super::remote_fixture::*;
     use super::*;
+
+    #[test]
+    fn nothing_is_sent_once_the_blocked_paths_changed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let reranker = RemoteReranker::new(&endpoint, "m".into(), None, None, None).unwrap();
+        let _only_while = aft_base::read_deny::send_only_while(|| false);
+        let refused = reranker.score(
+            "question",
+            &[RerankDoc { text: "file text" }],
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&refused, Err(RerankError::Unavailable(reason)) if reason == aft_base::read_deny::NOT_SENT),
+            "{refused:?}"
+        );
+        assert!(listener.accept().is_err(), "the server got a connection");
+    }
 
     #[test]
     fn config_provider_env_builds_a_sensitive_rerank_bearer() {

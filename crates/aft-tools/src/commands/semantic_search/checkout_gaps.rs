@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::{
     callgraph_enrichment_json, project_relative_path, AppContext, IndexEffective, RawRequest,
-    Response, SearchLaneStatus,
+    Response, SearchLaneStatus, SemanticResult,
 };
 
 impl SearchLaneStatus {
@@ -83,6 +83,35 @@ pub(super) struct CheckoutSemanticGaps {
     /// Files past `semantic.max_files` that no checkout has embedded: they
     /// are not waiting for a fill, and the search cannot find them.
     past_cap: usize,
+}
+
+/// The semantic lane's candidates from the data layer's meaning plane, and
+/// what the answer could not cover: files still waiting for vectors while a
+/// fill is under way, or the plane's store failing to read.
+pub(super) fn data_meaning_search(
+    meaning: &crate::commands::data_search::DataMeaning,
+    query_vector: &[f32],
+    fetch_limit: usize,
+    include: &dyn Fn(&Path) -> bool,
+) -> (Vec<SemanticResult>, Option<CheckoutSemanticGaps>) {
+    super::folder_scope::note_denied(meaning);
+    match crate::commands::data_search::MeaningIndex::Data(meaning).search_filtered(
+        query_vector,
+        fetch_limit,
+        include,
+    ) {
+        Ok(results) => (
+            results,
+            (!meaning.complete()
+                || !meaning.coverage().skipped_parses.is_empty()
+                || meaning.coverage().past_cap > 0)
+                .then(|| CheckoutSemanticGaps::from_data(meaning)),
+        ),
+        Err(error) => (
+            Vec::new(),
+            Some(CheckoutSemanticGaps::unavailable(error.to_string())),
+        ),
+    }
 }
 
 /// How many gap paths the response text names before summarizing the rest.

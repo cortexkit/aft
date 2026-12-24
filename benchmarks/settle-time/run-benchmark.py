@@ -19,7 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 TIER2_CATEGORIES = ("dead_code", "unused_exports", "duplicates")
-TERMINAL_INDEX_STATES = {"ready", "disabled", "failed"}
+TERMINAL_INDEX_STATES = {"ready", "disabled", "failed", "off"}
 
 
 def run(cmd: list[str], cwd: Path | None = None, timeout: int | None = None) -> subprocess.CompletedProcess[str]:

@@ -1268,7 +1268,7 @@ pub(crate) struct RegistryInner {
     #[cfg(unix)]
     db_schema_hints: AtomicBool,
     background_admission: Mutex<()>,
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     before_bootstrap_release: Mutex<
         Option<(
             std::sync::mpsc::Sender<String>,
@@ -2232,7 +2232,7 @@ impl BgTaskRegistry {
                 #[cfg(unix)]
                 db_schema_hints: AtomicBool::new(true),
                 background_admission: Mutex::new(()),
-                #[cfg(all(unix, any(test, feature = "test-support")))]
+                #[cfg(any(test, feature = "test-support"))]
                 before_bootstrap_release: Mutex::new(None),
                 #[cfg(all(unix, any(test, feature = "test-support")))]
                 before_watchdog_registration: Mutex::new(None),

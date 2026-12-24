@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 /// Inspect each existing path component. For code files, stop at `/dev` or
 /// `/proc` before a descriptor link can consult the scanner's own process.
 /// Preserve missing components, but fail on other errors and link loops.
+/// The result uses the usual name of a file that has two on macOS (see
+/// `path_aliases`).
 pub fn resolve(path: &Path, reject_streams: bool) -> Option<PathBuf> {
     resolve_with(path, reject_streams.then_some(None))
 }
@@ -244,7 +246,7 @@ fn resolve_walk(
         stop,
     };
     walk(path, &mut resolved, &mut state)?;
-    Some(resolved)
+    Some(crate::path_aliases::fold(resolved))
 }
 
 fn is_stream(path: &Path, project: Option<&Path>) -> bool {

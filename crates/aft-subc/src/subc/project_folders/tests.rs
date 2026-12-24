@@ -1158,10 +1158,9 @@ fn plain_scan_of_another_folder_leaves_out_a_refused_file() {
                 .contains("denied_witness_token() {}"),
         "the plain scan returned a refused file's contents: {response:?}"
     );
-    assert_eq!(
-        response.data["unindexed_scan"]["not_reread"], 1,
-        "{response:?}"
-    );
+    // The walk leaves the refused file out before the scan would read it, and
+    // the reply says so.
+    assert_eq!(response.data["skipped_denied"], 1, "{response:?}");
     assert!(
         response.data.to_string().contains("/* readable */"),
         "{response:?}"

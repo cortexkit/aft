@@ -465,6 +465,21 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     crate::path_identity::lexical_normalize(path)
 }
 
+/// Whether the project folder `root` is confirmed gone: it is not found
+/// while its parent folder can be listed. Any other answer is "can't tell",
+/// and data kept for the project stays: a volume that is not mounted (the
+/// parent is missing too), a folder that cannot be read, or one that exists.
+/// Worker worktrees are created and deleted all day, and what is stored for a
+/// deleted one would otherwise stay for good.
+pub fn folder_is_gone(root: &Path) -> bool {
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return false,
+    }
+    root.parent()
+        .is_some_and(|parent| std::fs::read_dir(parent).is_ok())
+}
+
 /// Canonicalize a path for comparison inside the inspect subsystem.
 ///
 /// Never returns the raw `fs::canonicalize` result: on Windows that is a

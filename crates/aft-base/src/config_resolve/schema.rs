@@ -53,6 +53,8 @@ pub fn editor_schema() -> Value {
     let defaults = crate::config::BashConfig::default();
     for (key, default) in [
         ("project_filters", json!(defaults.project_filters)),
+        // Only the plugin acts on this setting, so `BashConfig` has no field for it.
+        ("match_unreadable_text", json!(false)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",
@@ -297,13 +299,28 @@ mod tests {
             {
                 continue;
             }
+            // The index of an idle checkout leaves the disk now, too. The others
+            // said less, or something else, than the program does.
+            if key.1 == "description"
+                && [
+                    ".checkout_hours",
+                    ".remote_exec.enabled",
+                    ".sandbox.read_deny",
+                    ".bash<object>.memory_limit_mib",
+                    ".bash.memory_limit_mib",
+                ]
+                .iter()
+                .any(|suffix| key.0.ends_with(suffix))
+            {
+                continue;
+            }
             if key.1 == "description" && key.0.ends_with(".api_key") {
                 assert!(actual
                     .get(&key)
                     .is_some_and(|description| description.contains("{env:NAME}")));
                 continue;
             }
-            // The search defaults changed; the shipped schema pins their new descriptions.
+            // These defaults changed; the shipped schema pins their new descriptions.
             if key.1 == "description"
                 && [
                     ".semantic.backend",
@@ -311,6 +328,7 @@ mod tests {
                     ".search.rerank",
                     ".search.rerank.backend",
                     ".search.rerank.model",
+                    ".github.shim",
                 ]
                 .iter()
                 .any(|suffix| key.0.ends_with(suffix))

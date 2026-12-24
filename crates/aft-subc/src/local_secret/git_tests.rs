@@ -71,7 +71,7 @@ impl approval::Consent for Cards {
             }
             let mut record = crate::local_secret::sealed_text::fixtures::fixture_record();
             record["elicitation_id"] = json!(id);
-            record["answer"] = json!({"choice_id":self.choice});
+            record["answered_choice_id"] = json!(self.choice);
             Ok(record)
         })
     }

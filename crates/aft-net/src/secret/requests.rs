@@ -43,6 +43,13 @@ pub(crate) enum UseError {
     Unavailable,
     Indeterminate,
     InvalidPlan(&'static str),
+    /// The vault released the key, but AFT can't hide this key in the
+    /// command's output, for example because it's too short.
+    KeyNotUsable,
+    /// The host didn't answer when AFT connected again after the approval.
+    HostNotReached,
+    /// The vault asked for the same approval again after the person allowed it.
+    NotReleased,
 }
 }
 
@@ -185,6 +192,13 @@ impl RequestSecrets {
         RequestBudget {
             deadline: self.clock.deadline(),
         }
+    }
+    /// How many of the current uses wait for a person's answer.
+    pub(crate) fn waiting(&self) -> usize {
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
     #[rustfmt::skip]
     aft_base::test_support_visibility! {
@@ -397,7 +411,7 @@ impl RequestSecrets {
             // An allowed card that still cannot release fails closed, but only
             // recorded decline/expiry (or the request deadline) means denial.
             if !answered.insert(pending.request_id.clone()) {
-                return Err(UseError::Unavailable);
+                return Err(UseError::NotReleased);
             }
             // A pending statement already names the location. Check its plan
             // before asking the person or consuming a subsequent release.

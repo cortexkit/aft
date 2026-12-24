@@ -2159,6 +2159,9 @@ impl ProjectFacts for ViewBindingFacts<'_> {
             .borrow_mut()
             .insert(root.into(), value);
     }
+    fn js_packages(&self, root: &Path) -> Option<Arc<super::facts::JsPackages>> {
+        self.inner.js_packages(root)
+    }
     fn is_file(&self, rel: &[u8]) -> bool {
         let is_file = self.file_fact(rel);
         if is_file {

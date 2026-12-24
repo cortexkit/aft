@@ -403,15 +403,13 @@ impl LockGuard {
             Err(ReadLockError::Malformed(_)) => Ok(false),
         }
     }
-    #[rustfmt::skip]
-    test_support_visibility! {
     /// Stop and join the heartbeat, closing its kept descriptor without
     /// unlinking the lease. Retention uses this immediately before moving or
     /// removing a cache tree: Windows cannot rename a directory containing an
     /// open lease file. The lease remains on disk and excludes other writers
     /// during the move; the guard must be dropped after the operation, even on
     /// error. Do not stop it early: remote hosts still rely on heartbeat age.
-    pub(crate) fn stop_heartbeat_for_removal(&mut self) {
+    pub fn stop_heartbeat_for_removal(&mut self) {
         // Signal shutdown then unconditionally join the heartbeat thread
         // BEFORE removing the lockfile. The earlier `recv_timeout(100ms)`
         // implementation could let `remove_lock_if_owned` race with a
@@ -458,8 +456,6 @@ impl LockGuard {
         // waits on this guard's closed handle.
         unregister_lease_slot(self.pump.slot, &self.path);
         self.pump.visible.store(false, Ordering::Release);
-    }
-
     }
 }
 
@@ -2513,7 +2509,8 @@ fn speech_windows_boot_id() -> Option<String> {
         flags: 0,
     };
     let mut returned = 0;
-    // SystemBootEnvironmentInformation (90) supplies the kernel's per-boot GUID.
+    // SystemBootEnvironmentInformation (90) names the installed system that was
+    // started. That name stays the same when the computer starts again.
     let status = unsafe {
         nt_query_system_information(
             90,
@@ -2525,7 +2522,16 @@ fn speech_windows_boot_id() -> Option<String> {
     if status < 0 || returned < 16 || info.id == [0; 16] {
         return None;
     }
-    Some(info.id.iter().map(|byte| format!("{byte:02x}")).collect())
+    // Windows shares this page with every process and counts each start of the
+    // computer in it (KUSER_SHARED_DATA.BootId, since Windows 10).
+    const BOOT_COUNT: *const u32 = 0x7FFE_02C4 as *const u32;
+    // SAFETY: the page is mapped readable at this address in every process.
+    let boots = unsafe { BOOT_COUNT.read_volatile() };
+    if boots == 0 {
+        return None;
+    }
+    let system: String = info.id.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("{system}-{boots}"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -2737,6 +2743,35 @@ pub mod retry_clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The identity belongs to one running process of this start of the
+    /// computer, and an ended process has none.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn speech_process_identity_belongs_to_one_running_process() {
+        // Linux counts the start of a process in hundredths of a second.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut child = std::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let own = speech_process_identity(std::process::id()).unwrap();
+        let other = speech_process_identity(child.id()).unwrap();
+        assert_ne!(own, other);
+        assert_eq!(speech_process_identity(child.id()), Some(other.clone()));
+        let boot = |identity: &str| identity.rsplit_once(':').unwrap().0.to_string();
+        assert_eq!(boot(&own), boot(&other));
+        #[cfg(windows)]
+        {
+            let boots = boot(&own).rsplit_once('-').unwrap().1.to_string();
+            assert!(boots.parse::<u32>().unwrap() > 0, "{own}");
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_ne!(speech_process_identity(child.id()), Some(other));
+    }
+
     use std::io::BufRead as _;
     use std::io::Write;
     use std::process::Child;
@@ -4478,29 +4513,29 @@ mod tests {
             )
         });
         for step in 1..=4 {
-            let deadline = Instant::now() + Duration::from_millis(config.stale_heartbeat_ms);
             loop {
-                let observation = harness.observe(step, deadline).unwrap_or_else(|error| {
-                    panic!(
-                        "observer step {step} failed: {error}\n{}",
-                        harness.diagnostics(&path, &guard, step)
-                    )
-                });
+                // A busy computer may answer late. The lease is judged by the
+                // times in the observation, not by when it arrives here.
+                let observation = harness
+                    .observe(step, Instant::now() + Duration::from_secs(30))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "observer step {step} failed: {error}\n{}",
+                            harness.diagnostics(&path, &guard, step)
+                        )
+                    });
                 if let Some(seen) = observation.heartbeat_at_ms.filter(|seen| *seen > previous) {
                     eprintln!("heartbeat observer advanced: {observation:?}");
                     previous = seen;
                     break;
                 }
                 assert!(
-                    Instant::now() < deadline,
+                    observation.observed_at_ms < previous + config.stale_heartbeat_ms,
                     "observer heartbeat did not advance from {previous} within {}ms at step {step}\n{}",
                     config.stale_heartbeat_ms,
                     harness.diagnostics(&path, &guard, step)
                 );
-                thread::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
+                thread::sleep(Duration::from_millis(25));
             }
         }
         let status = harness.finish();

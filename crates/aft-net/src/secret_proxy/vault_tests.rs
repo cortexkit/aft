@@ -566,7 +566,7 @@ async fn live_vault_concurrent_requests_share_one_card_and_once_queues_cards_ser
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_vault_wrong_host_is_literal_and_never_files_a_card() {
+async fn live_vault_wrong_host_is_refused_and_never_files_a_card() {
     let daemon = FakeClaustrum::start();
     let mut other = record("authorization_bearer");
     other.host = "other.test".into();
@@ -587,12 +587,9 @@ async fn live_vault_wrong_host_is_literal_and_never_files_a_card() {
             json!({"authorization":format!("Bearer {MARKER}")}),
             ""
         )["status"],
-        200
+        403
     );
-    assert_eq!(
-        server.seen.lock()[0]["headers"]["authorization"],
-        format!("Bearer {MARKER}")
-    );
+    assert!(server.seen.lock().is_empty());
     assert_eq!(daemon.state.lock().unwrap().calls, 1);
     assert!(phone.phone.state.lock().unwrap().requests.is_empty());
 }
@@ -630,11 +627,8 @@ async fn live_vault_redirect_to_another_host_asks_again_and_sends_no_key() {
         true
     );
     let second = client.command(json!({"op":"request", "authority":format!("other.test:{}", server.address.port()), "path":location.path(), "headers":{"authorization":format!("Bearer {MARKER}")}}));
-    assert_eq!(second["status"], 200);
-    assert_eq!(
-        server.seen.lock()[1]["headers"]["authorization"],
-        format!("Bearer {MARKER}")
-    );
+    assert_eq!(second["status"], 403);
+    assert_eq!(server.seen.lock().len(), 1);
     assert_eq!(daemon.state.lock().unwrap().calls, 3);
     assert_eq!(phone.phone.state.lock().unwrap().requests.len(), 1);
 }
@@ -1048,6 +1042,69 @@ async fn approval_log_unknown_secret_shaped() {
         Some("unlisted"),
     )
     .await;
+}
+
+/// The person said yes, and the request still can't go out. The refusal must
+/// not say that the approval is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_after_an_allowed_card_names_its_own_reason() {
+    for (short_key, reason, explanation) in [
+        (
+            true,
+            "material_invalid",
+            "The saved secret cannot be used in this place.",
+        ),
+        (
+            false,
+            "vault_unavailable",
+            "The vault did not release the secret.",
+        ),
+    ] {
+        let daemon = FakeClaustrum::start();
+        let mut stored = record("authorization_bearer");
+        if short_key {
+            stored.key = b"short-key-12".to_vec();
+        }
+        daemon.state.lock().unwrap().record = Some(stored);
+        let phone = PhoneGuard::install();
+        let server = Server::new("echo-request").await;
+        let proxy = SecretProxy::start_with_tls(
+            live_config(&daemon, server.address.port(), Clock::new()),
+            server.client_tls.clone(),
+        )
+        .unwrap();
+        let mut client = Client::spawn(&proxy, &server);
+        proxy.arm_command(client.process.id()).unwrap();
+        client.connect(false);
+        let worker = request_in_thread(client, false);
+        let card = phone.phone.card(1).await;
+        if short_key {
+            phone.phone.decide(&daemon, 1, ConsentOutcome::Answered);
+        } else {
+            // The card is allowed, but the vault never hears of it and asks
+            // for the same approval again.
+            let mut state = phone.phone.state.lock().unwrap();
+            state
+                .answers
+                .insert(card.request_id, ConsentOutcome::Answered);
+            phone.phone.answer.notify_all();
+        }
+        let (reply, _client) = worker.join().unwrap();
+        assert_eq!(reply["status"], 403);
+        assert_eq!(
+            reply["body"],
+            format!("AFT's secret proxy refused the request: test (localhost). {explanation}")
+        );
+        let lines = proxy.state.test_refusals.lock();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("reason={reason} ")),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("short-key-12"), "{}", lines[0]);
+        assert!(server.seen.lock().is_empty());
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

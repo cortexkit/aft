@@ -54,6 +54,8 @@ export interface ResolvedBashForLiveReload {
   foreground_wait_window_ms: number;
   host_fallback: boolean;
   subagent_background: boolean;
+  /** Absent on hosts that do not act on it. */
+  match_unreadable_text?: boolean;
   watch_sync_max_ms: number;
   worker_wait_max_ms: number;
   memory_limit_mib?: number;
@@ -156,6 +158,7 @@ export function aftLiveConfigKeys<C>(
     pathKey<C>("remote_exec.enabled"),
     pathKey<C>("remote_exec.project_off"),
     bashKey<C>("subagent_background", resolveBash),
+    bashKey<C>("match_unreadable_text", resolveBash),
     bashKey<C>("watch_sync_max_ms", resolveBash),
     bashKey<C>("worker_wait_max_ms", resolveBash),
     bashKey<C>("memory_limit_mib", resolveBash),

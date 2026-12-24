@@ -23,10 +23,14 @@ pub(super) fn run_captured_protected(
         args, paths, target, cwd, now,
     ) {
         Ok(plan) => plan,
-        Err(PlanError::Undeclared) => {
+        Err(PlanError::Undeclared { built_in }) => {
             return refuse(
                 RefusalCode::SeamRefusal,
-                &format!("{}: this GitHub command is not declared in the signed manifest (not_governed); ask the operator to update the manifest and start the command again.", Code::PolicyDenied.as_str()),
+                &format!(
+                    "{}: {}",
+                    Code::PolicyDenied.as_str(),
+                    command_list::texts::undeclared_bot_write(built_in)
+                ),
             );
         }
         Err(PlanError::Refusal(error)) => {
@@ -83,7 +87,7 @@ pub(super) fn captured_rung_refusal(rung: &RungRecord) -> Refusal {
 }
 
 pub(super) enum PlanError {
-    Undeclared,
+    Undeclared { built_in: bool },
     Refusal(Refusal),
 }
 
@@ -97,7 +101,7 @@ impl PlanError {
     #[cfg(test)]
     pub(super) fn refusal(self) -> Refusal {
         match self {
-            Self::Undeclared => Refusal::new(Code::PolicyDenied, "not_governed"),
+            Self::Undeclared { .. } => Refusal::new(Code::PolicyDenied, "not_governed"),
             Self::Refusal(error) => error,
         }
     }
@@ -116,17 +120,18 @@ pub(super) fn captured_plan(
     if operator_bypass_requested() || operator_credential_use(args).is_some() {
         return Err(Refusal::new(Code::PolicyDenied, "not_governed").into());
     }
-    load_manifest(paths, now)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let (snapshot, _, _) = capture_speech_policy_at(paths)?
-        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let mut manifest = verified_speech_manifest_at(&snapshot.signed_envelope, paths)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    live_owners::view(paths).apply(&mut manifest);
+    let manifest = match command_list::in_force(&live_owners::view(paths)) {
+        Some(manifest) => manifest,
+        None => signed_manifest(paths, now)?,
+    };
     let classification = classify(args, &manifest, current_platform());
     match classification {
         Classification::Governed { .. } => {}
-        Classification::Unclassified => return Err(PlanError::Undeclared),
+        Classification::Unclassified => {
+            return Err(PlanError::Undeclared {
+                built_in: manifest.is_built_in(),
+            })
+        }
         _ => return Err(Refusal::new(Code::PolicyDenied, "not_governed").into()),
     }
     let binding =
@@ -143,4 +148,15 @@ pub(super) fn captured_plan(
         return Err(captured_rung_refusal(&determination.record).into());
     }
     Ok((manifest, classification, binding, determination.record))
+}
+
+/// The signed list in force, read as the daemon reads it for a bot write.
+fn signed_manifest(paths: &StatePaths, now: u64) -> Result<Manifest, Refusal> {
+    let unverifiable =
+        |_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable");
+    load_manifest(paths, now).map_err(unverifiable)?;
+    let (snapshot, _, _) = speech_policy::capture_speech_policy_at(paths)?
+        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
+    speech_policy::verified_speech_manifest_at(&snapshot.signed_envelope, paths)
+        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))
 }

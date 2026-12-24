@@ -644,6 +644,31 @@ impl Worker {
     }
 }
 
+/// Whether a route or a shell with the shim switched on came to this daemon
+/// connection.
+pub(crate) fn shim_switched_on() -> bool {
+    ATTACHED_WORKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()
+        .is_some_and(|worker| worker.is_active())
+}
+
+/// Make `shim_switched_on` true while the returned worker lives.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn switch_on_for_test() -> Arc<Worker> {
+    let worker = Arc::new(Worker {
+        _stop: tokio::sync::oneshot::channel().0,
+        ready: Arc::default(),
+        activated: AtomicBool::new(true),
+    });
+    *ATTACHED_WORKER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&worker);
+    worker
+}
+
 #[doc(hidden)]
 pub fn activate_for_launch() {
     let worker = ATTACHED_WORKER
@@ -670,6 +695,7 @@ pub fn start(
     {
         return None;
     }
+    automatic::note_daemon_connection(&connection_file);
     Some(spawn_worker(connection_file, Box::new(read_root)))
 }
 

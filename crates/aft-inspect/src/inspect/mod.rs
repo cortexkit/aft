@@ -27,6 +27,7 @@ pub mod oxc_engine;
 pub mod phase_log;
 mod rollup_reads;
 pub mod scanners;
+pub mod scope_sweep;
 #[cfg(test)]
 mod test_support;
 pub mod tier2_scheduler;
@@ -47,7 +48,7 @@ pub use job::{
     JobOutcome, JobScope, JobStatus, WorkerCtx,
 };
 pub(crate) use manager::scope_files as tier2_scope_files;
-pub use manager::InspectManager;
+pub use manager::{filter_payload_for_scope, InspectManager};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use manager::{filter_payload_for_scope_for_test, InspectBuilderState, ScannerWaitForTest};

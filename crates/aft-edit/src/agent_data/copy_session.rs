@@ -189,7 +189,15 @@ fn copy_inner(
     let target = stores.resolve(&to).map_err(Error::Unavailable)?;
     use crate::backup::namespace::AGENT_SEGMENT;
     if source.segment == AGENT_SEGMENT || target.segment == AGENT_SEGMENT {
-        if source != target {
+        // An agent's history belongs to the agent, so its next session finds it
+        // without a copy. That session is registered at its first edit; until
+        // then nobody owns it. Only another agent's session, or history that
+        // this would leave behind, is a boundary.
+        let same_history = source == target
+            || target.segment != AGENT_SEGMENT
+            || (source.segment != AGENT_SEGMENT
+                && !stores.holds_files(&source).map_err(Error::Unavailable)?);
+        if !same_history {
             return Err(Error::AgentBoundary);
         }
         // Aliases never change owner. A no-op needs no lease on the history.

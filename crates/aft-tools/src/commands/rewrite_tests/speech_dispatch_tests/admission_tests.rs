@@ -137,7 +137,7 @@ pub(super) async fn call_ticket(fixture: &Fixture) -> crate::gh_shim_ticket::Sco
     call_ticket_after(fixture, || ()).await.0
 }
 
-async fn call_ticket_after<T: Send + 'static>(
+pub(super) async fn call_ticket_after<T: Send + 'static>(
     fixture: &Fixture,
     before_mint: impl FnOnce() -> T + Send + 'static,
 ) -> (crate::gh_shim_ticket::ScopedTicket, T) {
@@ -602,6 +602,7 @@ async fn production_relay_requires_the_captured_binding_after_policy_mapping() {
     assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn existing_storage_and_project_aliases_keep_capture_and_path_spellings() {
     let _lock = crate::test_env::process_env_lock();

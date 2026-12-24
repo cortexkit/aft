@@ -14,7 +14,11 @@ import { v2HostToolName } from "../../src/v2-host-tool-names.js";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const ASK_SITE_FIXTURE = {
-  "src/tools/bash.ts": ["runtime.ask(", "context.ask("],
+  "src/tools/bash.ts": [
+    "runtime.ask(", // The folders of an unreadable command whose text is matched against the rules.
+    "runtime.ask(",
+    "context.ask(",
+  ],
   "src/tools/hoisted.ts": ["context.ask(", "context.ask(", "context.ask("],
   "src/tools/permissions.ts": [
     "context.ask(",

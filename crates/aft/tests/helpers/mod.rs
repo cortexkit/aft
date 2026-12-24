@@ -29,7 +29,6 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
 pub fn write_gh_fixture_pin(state: &Path, key: &ring::signature::Ed25519KeyPair, _now: u64) {
     use ring::signature::KeyPair;
     let public_key_hex: String = key
@@ -58,7 +57,6 @@ pub fn write_gh_fixture_pin(state: &Path, key: &ring::signature::Ed25519KeyPair,
     .unwrap();
 }
 
-#[cfg(unix)]
 pub fn gh_fixture_anchor() -> &'static str {
     r#"{"key_id":"21fe31dfa154a261","public_key_hex":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a","generation":1}"#
 }

@@ -9,7 +9,7 @@ use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
-use super::{arity, PermissionAsk, PermissionKind};
+use super::{arity, Directories, PermissionAsk, PermissionKind};
 
 type OmittedTargets = Vec<AccessGrant>;
 
@@ -33,6 +33,8 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
 
 mod cd_fallback;
 pub(super) mod escape_arguments;
+#[cfg(unix)]
+mod home_words;
 #[cfg(unix)]
 mod list_arguments;
 mod operands;
@@ -484,7 +486,7 @@ fn scan_with_cdpath(
     let cwd = resolve_existing(cwd);
     // Listing the folders that the line's patterns match has one budget for
     // the whole scan (see `glob_matches`).
-    super::glob_matches::with_scan_budget(|| {
+    let asks = super::glob_matches::with_scan_budget(|| {
         super::created_links::scan_line(
             || {
                 scan_at_depth(
@@ -501,7 +503,7 @@ fn scan_with_cdpath(
                     names,
                     launch_names,
                     cdpath,
-                    true,
+                    unreadable_paths::KnownVars::ALL,
                 )
             },
             || vec![parse_failed_ask(true)],
@@ -513,6 +515,118 @@ fn scan_with_cdpath(
                 asks
             },
         )
+    });
+    name_directories(command, asks, &project_root, &cwd)
+}
+
+impl Directories {
+    fn add(&mut self, target: &AccessGrant) {
+        let pattern = external_pattern(target);
+        if self.directories.contains(&pattern) {
+            return;
+        }
+        if !super::path_resolution::differs_per_process(&target.path) {
+            self.savable_directories.push(pattern.clone());
+        }
+        self.directories.push(pattern);
+    }
+
+    /// One reading without a list makes the list of the other incomplete.
+    fn both(first: Option<Self>, second: Option<Self>) -> Option<Self> {
+        let (mut all, more) = (first?, second?);
+        for (all, more) in [
+            (&mut all.directories, more.directories),
+            (&mut all.savable_directories, more.savable_directories),
+        ] {
+            for pattern in more {
+                if !all.contains(&pattern) {
+                    all.push(pattern);
+                }
+            }
+        }
+        Some(all)
+    }
+}
+
+/// Add the starting folder to the targets of each unreadable ask, and name the
+/// folders of these targets. A folder that has its own ask is not added again.
+/// An ask without the field stands for a text that was not read. It gets no
+/// list if the text can name an outside path, because the list would not have it.
+pub(super) fn name_directories(
+    command: &str,
+    mut asks: Vec<PermissionAsk>,
+    project_root: &Path,
+    cwd: &Path,
+) -> Vec<PermissionAsk> {
+    let external: Vec<PermissionAsk> = asks
+        .iter()
+        .filter(|ask| ask.kind == PermissionKind::ExternalDirectory)
+        .cloned()
+        .collect();
+    let start = external_target(project_root, cwd, AccessOperation::Write, None).filter(|start| {
+        !external
+            .iter()
+            .flat_map(|ask| &ask.targets)
+            .any(|target| same_external_target(target, start))
+    });
+    for ask in asks.iter_mut().filter(|ask| ask.unreadable) {
+        if let Some(start) = &start {
+            ask.targets
+                .retain(|target| !same_external_target(target, start));
+            ask.targets.insert(0, start.clone());
+        }
+        if ask.directories.is_none() && may_name_outside_path(command, project_root) {
+            continue;
+        }
+        let asked = |pattern: &String| external.iter().any(|ask| ask.patterns.contains(pattern));
+        let mut known = ask.directories.take().unwrap_or_default();
+        for target in &ask.targets {
+            known.add(target);
+        }
+        known.directories.retain(|pattern| !asked(pattern));
+        known.savable_directories.retain(|pattern| !asked(pattern));
+        ask.directories = Some(known);
+    }
+    asks
+}
+
+/// Whether a text can have an absolute path outside the project. Quotes are
+/// only removed, so each doubt counts as such a path.
+fn may_name_outside_path(command: &str, project_root: &Path) -> bool {
+    const BEFORE_PATH: &str = "=:<>(){},;&|`";
+    // An escape can hide the start of a path.
+    if command.contains("$'\\") || (cfg!(windows) && command.contains(":\\")) {
+        return true;
+    }
+    // The home folder is usually outside the project.
+    if command.contains("$HOME") || command.contains("${HOME") {
+        return true;
+    }
+    let text = command.replace("\\\n", "").replace(['\'', '"', '\\'], "");
+    let ends_word = |ch: char| ch.is_whitespace() || BEFORE_PATH.contains(ch);
+    let mut before = ' ';
+    text.char_indices().any(|(at, ch)| {
+        let starts_path = matches!(ch, '/' | '~') && ends_word(before);
+        before = ch;
+        if !starts_path {
+            return false;
+        }
+        let word = text[at..].split(ends_word).next().unwrap_or_default();
+        let Some(word) = expand_tilde_prefix(word) else {
+            return true;
+        };
+        let path = aft_base::git_root_resolution::expand_tilde(&word);
+        // A quoted blank can stand before a later `..`, so the word is not enough.
+        if text.contains("/..") {
+            return true;
+        }
+        match literal_path_target(&path.to_string_lossy(), None) {
+            PathArgTarget::None => false,
+            PathArgTarget::Path(path) => {
+                external_target(project_root, &path, AccessOperation::Write, None).is_some()
+            }
+            _ => true,
+        }
     })
 }
 
@@ -535,7 +649,7 @@ fn scan_at_depth(
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
-    trust_directory_vars: bool,
+    known_vars: unreadable_paths::KnownVars,
 ) -> Vec<PermissionAsk> {
     if depth > super::indirect::MAX_DEPTH {
         return vec![parse_failed_ask(true)];
@@ -573,10 +687,11 @@ fn scan_at_depth(
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
-            ask.targets = unreadable_paths::Recovery {
+            let (targets, folders) = unreadable_paths::Recovery {
                 project_root,
                 read_exemption,
                 names,
+                start: escape_start.as_deref(),
             }
             .known_targets(
                 root,
@@ -586,8 +701,10 @@ fn scan_at_depth(
                 syntax,
                 input_tail,
                 depth,
-                trust_directory_vars,
+                known_vars,
             );
+            ask.targets = targets;
+            ask.directories = folders;
         }
         ask
     };
@@ -642,7 +759,8 @@ fn scan_at_depth(
     // outside-project policy or a command deny rule can still check.
     let mut unreadable = false;
     let mut unreadable_targets = Vec::new();
-    let nested_directory_vars = std::cell::OnceCell::new();
+    let mut script_folders = Some(Directories::default());
+    let nested_vars = std::cell::OnceCell::new();
     let mut copy_budget_exhausted = false;
     // An outside working folder is a read only when every command in the
     // line just reads; see `working_directory::operation`.
@@ -771,7 +889,9 @@ fn scan_at_depth(
         if exact {
             asks.push(exact_command_ask(command, input_tail, quoted_argv_time));
         }
-        asks.push(parse_failed_ask(unreadable));
+        let mut ask = parse_failed_ask(unreadable);
+        ask.directories = unreadable.then(Directories::default);
+        asks.push(ask);
         return asks;
     }
 
@@ -966,6 +1086,21 @@ fn scan_at_depth(
         let program = program_name(decoded, names);
         let head = basename(program.as_ref());
         parts[0].text = head.to_owned();
+        // The words as typed, so permission patterns keep the command's own
+        // spelling.
+        let typed: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
+        #[cfg(unix)]
+        if depth == 0
+            && capturing_omitted_targets()
+            && home_words::is_copy_program(head)
+            && home_words::line_keeps_home(root, source)
+        {
+            for part in &mut parts[1..] {
+                if let Some(path) = home_words::spelled_out(&part.text) {
+                    part.text = path;
+                }
+            }
+        }
         let tokens: Vec<String> = parts.iter().map(|part| part.text.clone()).collect();
 
         // A function the line defines takes precedence over the `cd`,
@@ -1421,7 +1556,7 @@ fn scan_at_depth(
             };
             let head_len = raw_head.len();
             let argv = std::iter::once(raw_head)
-                .chain(tokens[1..].iter().cloned())
+                .chain(typed[1..].iter().cloned())
                 .collect::<Vec<_>>()
                 .join(" ");
             host_patterns(&argv, Some(0..head_len), names)
@@ -1435,7 +1570,7 @@ fn scan_at_depth(
                 }
             }
         }
-        let canonical = super::indirect::normalized_words(&tokens);
+        let canonical = super::indirect::normalized_words(&typed);
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(source, name));
@@ -1443,15 +1578,12 @@ fn scan_at_depth(
             command,
             node,
             first.unwrap_or(head),
-            &tokens[1..],
+            &typed[1..],
             &patterns,
             names,
             quoted_argv_time,
         );
-        if first != Some(head)
-            || depth != 0
-            || !patterns[0].starts_with(head)
-            || canonical != tokens
+        if first != Some(head) || depth != 0 || !patterns[0].starts_with(head) || canonical != typed
         {
             let normalized = canonical.join(" ");
             extra.retain(|pattern| *pattern != normalized);
@@ -1499,7 +1631,7 @@ fn scan_at_depth(
                         let raw_head = super::indirect::quote(&program);
                         let head_len = raw_head.len();
                         let candidate = std::iter::once(raw_head)
-                            .chain(tokens[1..].iter().cloned())
+                            .chain(typed[1..].iter().cloned())
                             .collect::<Vec<_>>();
                         let argv = candidate.join(" ");
                         push_bash_ask(
@@ -1574,13 +1706,8 @@ fn scan_at_depth(
                     // A launcher can change the environment or source startup files.
                     None,
                     cdpath,
-                    *nested_directory_vars.get_or_init(|| {
-                        trust_directory_vars
-                            && unreadable_paths::directory_vars_unchanged(
-                                super::heredoc::preorder(root),
-                                source,
-                            )
-                    }),
+                    *nested_vars
+                        .get_or_init(|| known_vars.after(&super::heredoc::preorder(root), source)),
                 )
             });
             for ask in nested {
@@ -1588,6 +1715,9 @@ fn scan_at_depth(
                     copy_budget_exhausted = true;
                 } else if ask.unreadable {
                     unreadable = true;
+                    if !script.remote {
+                        script_folders = Directories::both(script_folders, ask.directories);
+                    }
                     unreadable_targets.extend(ask.targets);
                 } else {
                     push_ask(&mut asks, &mut seen, ask);
@@ -1652,6 +1782,7 @@ fn scan_at_depth(
         let mut ask = parse_failed_ask(true);
         ask.copy_budget_only = !unreadable;
         ask.targets = unreadable_targets;
+        ask.directories = script_folders;
         asks.push(ask);
     }
     asks
@@ -1672,6 +1803,7 @@ fn exact_command_ask(command: &str, input_tail: bool, quoted_argv_time: bool) ->
         always: Vec::new(),
         reason: Some(UNKNOWN_CWD_PERMISSION_REASON.into()),
         unreadable: false,
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }
@@ -1687,6 +1819,7 @@ pub(super) fn parse_failed_ask(unreadable: bool) -> PermissionAsk {
         always: Vec::new(),
         reason: None,
         unreadable,
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }
@@ -4424,7 +4557,12 @@ fn home(text: &str, cwd: Option<&Path>) -> String {
     }
     if let Some(rest) = text.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            return Path::new(&home).join(rest).to_string_lossy().into_owned();
+            // Bash reads `~//x` as `$HOME//x`, but joining `/x` to a path
+            // here would leave only `/x`.
+            return Path::new(&home)
+                .join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned();
         }
     }
     let home = std::env::var("HOME").unwrap_or_default();
@@ -4566,10 +4704,14 @@ fn on_disk(path: &Path) -> Option<PathBuf> {
     if super::path_resolution::reaches_own_process(path) {
         return None;
     }
-    Some(std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let resolved = super::path_resolution::resolve(path, false);
-        super::normalize_path(resolved.as_deref().unwrap_or(path))
-    }))
+    Some(
+        std::fs::canonicalize(path)
+            .map(aft_base::path_aliases::fold)
+            .unwrap_or_else(|_| {
+                let resolved = super::path_resolution::resolve(path, false);
+                super::normalize_path(resolved.as_deref().unwrap_or(path))
+            }),
+    )
 }
 
 /// [`resolve_existing`]: `path` as the folders on disk lead now, without
@@ -4623,6 +4765,7 @@ fn push_bash_ask(
             always: vec![format!("{stable} *")],
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: Vec::new(),
         },
@@ -4722,10 +4865,7 @@ fn push_external_grant(
     scope: &AccessGrant,
     grant: AccessGrant,
 ) {
-    let pattern = match scope.kind {
-        GrantKind::File => display_path(&scope.path),
-        GrantKind::Subtree => format!("{}/*", display_path(&scope.path)),
-    };
+    let pattern = scope_pattern(scope);
     push_ask(
         asks,
         seen,
@@ -4735,10 +4875,27 @@ fn push_external_grant(
             always: vec![pattern],
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: vec![grant],
         },
     );
+}
+
+/// The pattern of the ask for `grant`. As in [`ProcessPath::push`], a place in
+/// a process folder is shown as it is.
+fn external_pattern(grant: &AccessGrant) -> String {
+    if ProcessPath::granted(grant).is_some() {
+        return scope_pattern(grant);
+    }
+    scope_pattern(&crate::access_policy::directory_scope(grant))
+}
+
+fn scope_pattern(scope: &AccessGrant) -> String {
+    match scope.kind {
+        GrantKind::File => display_path(&scope.path),
+        GrantKind::Subtree => format!("{}/*", display_path(&scope.path)),
+    }
 }
 
 fn external_target(
@@ -4800,6 +4957,13 @@ pub(super) fn push_ask(
             && existing.patterns == ask.patterns
             && existing.always == ask.always
     }) {
+        if ask.unreadable {
+            existing.directories = if existing.unreadable {
+                Directories::both(existing.directories.take(), ask.directories)
+            } else {
+                ask.directories
+            };
+        }
         existing.unreadable |= ask.unreadable;
         existing.copy_budget_only &= ask.copy_budget_only;
         // A single displayed folder ask may represent several files. Keep all
@@ -6078,6 +6242,7 @@ mod tests {
             always: vec![pattern.into()],
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: vec![target],
         };

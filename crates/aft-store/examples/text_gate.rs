@@ -162,7 +162,7 @@ fn main() {
             let path = root.join(std::str::from_utf8(&record.path).ok()?);
             std::fs::read(path)
                 .ok()
-                .map(|bytes| (record.path.clone(), bytes))
+                .map(|bytes| (record.path.to_vec(), bytes))
         })
         .collect();
 

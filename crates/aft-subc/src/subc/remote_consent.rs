@@ -144,14 +144,14 @@ impl Card {
             can_ask,
             require_presence: card_check == CardCheck::TapAndCheck,
         };
-        let path = group.folder.path_text();
+        let path = consent::path_field(&group.folder.path);
         let folder = display(
             call.folder
                 .file_name()
                 .and_then(|name| name.to_str())
-                .unwrap_or(path),
+                .unwrap_or(&path),
         );
-        let pattern = format!("{}/**", path.trim_end_matches(std::path::MAIN_SEPARATOR));
+        let pattern = consent::tree_pattern(&path);
         let mut open = consent::ConsentCall {
             scope: consent::selector(&call.scope),
             project_root: call.folder.clone(),
@@ -165,7 +165,7 @@ impl Card {
                 } else {
                     "write"
                 },
-                path,
+                &path,
                 &reason(&agent, &peer, &folder, call.mode),
                 &call.args_hash,
                 &pattern,
@@ -200,6 +200,9 @@ impl Card {
         cancel: &CancellationToken,
         card_check: &CardCheckReader,
     ) -> Result<Option<(bool, String)>, ErrorBody> {
+        if aft_base::windows_path::consent_path_text(&self.open.project_root).is_none() {
+            return Err(self.filing_refusal());
+        }
         let id = presence::file(transport, self.open.clone())
             .await
             .map_err(|_| self.filing_refusal())?;

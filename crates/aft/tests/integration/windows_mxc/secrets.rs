@@ -748,7 +748,7 @@ impl approval::Consent for Approvals {
         Box::pin(async move {
             Ok(
                 json!({"kind": "consent", "state": "answered", "elicitation_id": id, "round": 0,
-                "answer": {"choice_id": "once"}}),
+                "answered_choice_id": "once"}),
             )
         })
     }

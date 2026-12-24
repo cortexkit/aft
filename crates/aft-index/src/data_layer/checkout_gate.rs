@@ -51,11 +51,12 @@
 use crate::process_spawn::CommandExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use aft_base::private_storage;
 use aft_store::ids::{Digest128, FamilyId};
 use aft_store::text::{plan_pattern, Scope};
 
@@ -183,30 +184,24 @@ pub fn compare_engines(checkout: &Checkout, cold: &Checkout) -> Result<EngineCom
     Ok(comparison)
 }
 
-/// A folder under the system's temporary folder, removed when dropped.
-struct Scratch(PathBuf);
+/// A private folder under the system's temporary folder (mode 0700 on Unix),
+/// removed when dropped. Its name has a random suffix and is created fresh, so
+/// a file, link, or folder someone placed at a guessable name is never used.
+struct Scratch(private_storage::PrivateTempDir);
 
 impl Scratch {
     fn new(name: &str) -> Result<Self, String> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let path = std::env::temp_dir().join(format!(
-            "aft-checkout-gate-{}-{nanos}-{name}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
-        Ok(Self(path))
+        Self::in_temp_dir(&std::env::temp_dir(), name)
+    }
+
+    fn in_temp_dir(temp_root: &Path, name: &str) -> Result<Self, String> {
+        private_storage::create_temp_dir_in(temp_root, &format!("aft-checkout-gate-{name}-"))
+            .map(Self)
+            .map_err(|error| error.to_string())
     }
 
     fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.0.path()
     }
 }
 
@@ -387,7 +382,7 @@ impl EngineInputs {
                         String::from_utf8_lossy(&record.link)
                     )
                 };
-                (record.path.clone(), what)
+                (record.path.to_vec(), what)
             })
             .collect();
         let parses = if decode {
@@ -605,9 +600,11 @@ fn compare_checkout(
 }
 
 /// A cold build of the folder at `root` in a store of its own.
+/// Fields drop in declaration order: `_store` is last so the checkout's open
+/// files close before its store folder is deleted.
 struct Cold {
-    _store: Scratch,
     checkout: Checkout,
+    _store: Scratch,
     build_ms: f64,
     /// What the build shows of the probe folder that it should not.
     probe_unexpected: Vec<String>,
@@ -635,8 +632,8 @@ impl Cold {
             .map_err(|error| error.to_string())?
             .ok_or("the cold build published no call graph")?;
         Ok(Self {
-            _store: store,
             checkout,
+            _store: store,
             build_ms,
             probe_unexpected,
         })
@@ -1782,4 +1779,124 @@ pub fn run(pack: &Path, threads: usize, out: &mut dyn std::io::Write) -> Result<
         return Err("nothing was compared".to_string());
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn checkout_gate_scratch_is_private_unique_and_leaves_legacy_names_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy_dir = temp.path().join(format!(
+            "aft-checkout-gate-{}-12345-store",
+            std::process::id()
+        ));
+        std::fs::create_dir(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("sentinel.txt"), "legacy store").unwrap();
+
+        let victim_dir = temp.path().join("victim-work");
+        std::fs::create_dir(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("keep.txt"), "victim data").unwrap();
+        #[cfg(unix)]
+        let legacy_link = temp
+            .path()
+            .join(format!("aft-checkout-gate-{}-999-work", std::process::id()));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim_dir, &legacy_link).unwrap();
+
+        let first = Scratch::in_temp_dir(temp.path(), "store").unwrap();
+        let second = Scratch::in_temp_dir(temp.path(), "store").unwrap();
+        assert_ne!(first.path(), second.path());
+        for scratch in [&first, &second] {
+            assert_eq!(scratch.path().parent(), Some(temp.path()));
+            let name = scratch.path().file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with("aft-checkout-gate-store-"), "{name}");
+            assert!(!name.contains(&std::process::id().to_string()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(scratch.path())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
+            std::fs::create_dir_all(scratch.path().join("nested")).unwrap();
+            std::fs::write(scratch.path().join("nested/file"), b"data").unwrap();
+        }
+
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second_path.exists());
+        drop(second);
+        assert!(!second_path.exists());
+
+        assert_eq!(
+            std::fs::read_to_string(legacy_dir.join("sentinel.txt")).unwrap(),
+            "legacy store"
+        );
+        assert_eq!(
+            std::fs::read_to_string(victim_dir.join("keep.txt")).unwrap(),
+            "victim data"
+        );
+        #[cfg(unix)]
+        assert!(std::fs::symlink_metadata(&legacy_link)
+            .unwrap()
+            .is_symlink());
+
+        let mut remaining: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        let mut expected = vec![
+            legacy_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            victim_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        #[cfg(unix)]
+        expected.push(
+            legacy_link
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        expected.sort();
+        assert_eq!(remaining, expected);
+    }
+
+    #[test]
+    fn checkout_gate_scratch_is_removed_on_error_return() {
+        fn failing_work(temp_root: &Path, seen: &mut PathBuf) -> Result<(), String> {
+            let scratch = Scratch::in_temp_dir(temp_root, "work")?;
+            *seen = scratch.path().to_path_buf();
+            std::fs::create_dir_all(scratch.path().join("w")).map_err(|e| e.to_string())?;
+            std::fs::write(scratch.path().join("w/main.ts"), "export const x = 1;\n")
+                .map_err(|e| e.to_string())?;
+            Err("simulated gate failure after creating checkout".to_string())
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut seen = PathBuf::new();
+        let result = failing_work(temp.path(), &mut seen);
+        assert!(result.is_err());
+        assert!(!seen.as_os_str().is_empty());
+        assert!(!seen.exists());
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
 }

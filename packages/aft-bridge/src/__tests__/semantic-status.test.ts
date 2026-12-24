@@ -77,6 +77,14 @@ describe("formatSemanticIndexStatus", () => {
     expect(label).toContain("ONNX Runtime");
   });
 
+  test("a computer without a usable model reads as off, with the reason", () => {
+    const reason =
+      "No model yet. Download it with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB).";
+    expect(formatSemanticIndexStatus("off", null, null, { reason })).toBe(`off. ${reason}`);
+    expect(formatSemanticIndexStatus("off")).toBe("off");
+    expect(semanticIndexStatusKind("off")).toBe("inactive");
+  });
+
   test("an ordinary failure keeps its word and gains no progress wording", () => {
     expect(formatSemanticIndexStatus("failed", "fingerprint_change")).toBe("failed");
     expect(formatSemanticIndexStatus("backend_unavailable", null)).toBe("backend unavailable");

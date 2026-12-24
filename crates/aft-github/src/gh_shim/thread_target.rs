@@ -1,3 +1,5 @@
+use super::api_rules::starts_with_ignore_ascii_case;
+use super::repo_scope::{address, Address};
 use super::{canonical_repository_key, valid_repository_component, CanonicalizeError};
 
 /// A governed CLI call cannot look up a branch on GitHub to discover its PR.
@@ -54,9 +56,14 @@ fn thread_url_parts(path: &str) -> Option<(&str, &str, &str, &str)> {
 /// Repository discovery also runs for upstream commands, so it recognizes
 /// HTTP URLs even though governed thread writes accept only HTTPS.
 pub(super) fn thread_url_repository(value: &str) -> Option<String> {
-    let path = ["https://github.com/", "http://github.com/"]
-        .iter()
-        .find_map(|prefix| strip_url_prefix(value, prefix))?;
+    if !starts_with_ignore_ascii_case(value, "https://")
+        && !starts_with_ignore_ascii_case(value, "http://")
+    {
+        return None;
+    }
+    let Address::GitHub(path) = address(value) else {
+        return None;
+    };
     let (owner, name, _, _) = thread_url_parts(path)?;
     canonical_repository_key(&format!("{owner}/{name}"))
 }

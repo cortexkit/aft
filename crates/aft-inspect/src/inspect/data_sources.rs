@@ -114,7 +114,7 @@ impl DeadCodeSources {
         let Some(checkout) = self.checkout(project_root) else {
             return true;
         };
-        match checkout.fresh_view(SNAPSHOT_WAIT) {
+        match checkout.fresh_view_in_turn(SNAPSHOT_WAIT) {
             crate::data_layer::runtime::Fresh::Ready(_) => false,
             crate::data_layer::runtime::Fresh::Building
             | crate::data_layer::runtime::Fresh::Failed(_) => self.callgraph_busy(project_root),
@@ -148,7 +148,7 @@ impl DeadCodeSources {
         };
         // The call graph is refreshed lazily, so ask for the edits recorded
         // since the last refresh to be resolved, as any exact reader does.
-        let view = match checkout.fresh_view(SNAPSHOT_WAIT) {
+        let view = match checkout.fresh_view_in_turn(SNAPSHOT_WAIT) {
             crate::data_layer::runtime::Fresh::Ready(view) => view,
             crate::data_layer::runtime::Fresh::Building => {
                 let state = checkout.view().map_or_else(

@@ -40,6 +40,25 @@ fn bash_permissions_unknown_cwd_forwards_rm_rule_resource() {
     assert_eq!(plan.grants, ["rm *", command]);
 }
 
+#[cfg(unix)]
+#[test]
+fn elicitation_leaves_out_the_folders_of_an_unreadable_ask() {
+    let project = tempfile::tempdir().unwrap();
+    let command = "X=1 cat /srv/aft-other";
+    let asks = crate::bash_permissions::scan::scan_with_project_root(
+        command,
+        project.path(),
+        project.path(),
+    );
+    let known = asks[0].directories.as_ref().unwrap();
+    assert_eq!(known.directories, ["/srv/aft-other"]);
+    let body = bash_elicitation_request_body(command, &asks);
+    assert_eq!(
+        body["params"]["_meta"]["aft"]["asks"],
+        json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}])
+    );
+}
+
 #[test]
 fn bash_permissions_unknown_cwd_reason_in_consent() {
     let project = tempfile::tempdir().unwrap();

@@ -1,6 +1,9 @@
 //! Request-local root fencing for the synchronous, read-only worker surface.
 
 use crate::{protocol::Response, read_policy::ReadPolicy};
+#[doc(hidden)]
+pub use aft_base::read_deny;
+use aft_base::read_deny::ReadDeny;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
@@ -19,6 +22,7 @@ thread_local! {
             floor_omissions: None,
             floor_filter_root: None,
             close_cortexkit_data: false,
+            read_deny: None,
         })
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -37,6 +41,8 @@ pub struct Fence {
     floor_omissions: Option<Arc<parking_lot::Mutex<FloorOmissions>>>,
     floor_filter_root: Option<PathBuf>,
     close_cortexkit_data: bool,
+    /// The paths `sandbox.read_deny` keeps out of this call's results.
+    read_deny: Option<ReadDeny>,
 }
 
 #[derive(Default)]
@@ -50,6 +56,7 @@ impl PartialEq for Fence {
         self.requests == other.requests
             && self.remote_mutation == other.remote_mutation
             && self.close_cortexkit_data == other.close_cortexkit_data
+            && self.read_deny == other.read_deny
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -79,6 +86,7 @@ impl Fence {
     #[doc(hidden)]
     pub fn without_floor_disclosure(mut self) -> Self {
         self.floor_omissions = None;
+        self.read_deny = self.read_deny.map(|deny| deny.uncounted());
         self
     }
 
@@ -145,11 +153,12 @@ impl Fence {
         !self.requests.is_empty()
     }
 
-    /// Whether a confined walk may yield `path` (a file, or a directory to
-    /// descend into). The read policy is the one `read` applies to a single
-    /// path: inside the confined root and not denied by a floor such as
-    /// `sandbox.read_deny`. A denied path is remembered so the reply can say
-    /// how many paths were left out. Unconfined walks admit everything.
+    /// Whether a walk may yield `path` (a file, or a directory to descend
+    /// into). For a confined walk the read policy is the one `read` applies
+    /// to a single path: inside the confined root and not blocked by a setting
+    /// such as `sandbox.read_deny`. Any other walk leaves out only what
+    /// `sandbox.read_deny` and `sandbox.close_cortexkit_data` name. A denied
+    /// path is remembered so the reply can say how many paths were left out.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
         if self.close_cortexkit_data
@@ -159,7 +168,10 @@ impl Fence {
             return false;
         }
         if !self.active() {
-            return true;
+            return !self
+                .read_deny
+                .as_ref()
+                .is_some_and(|deny| deny.leaves_out(path));
         }
         // A confined thread without its read policy fails closed.
         let Some(gate) = &self.gate else {
@@ -189,6 +201,7 @@ mod ignore_probe_tests {
             floor_omissions: Some(Arc::clone(&omissions)),
             floor_filter_root: None,
             close_cortexkit_data: false,
+            read_deny: None,
         };
         let detached = original.clone().without_floor_disclosure();
         assert_eq!(detached.requests, original.requests);
@@ -342,6 +355,7 @@ fn replace_fence(fence: Fence) -> Fence {
         }))
     };
     crate::project_content::set_close_cortexkit_data(fence.close_cortexkit_data);
+    read_deny::set_current(fence.read_deny.clone());
     let previous = FENCE.with(|current| current.replace(fence));
     let restore = previous.clone();
     crate::bounded_io::replace_carry_factory(
@@ -386,17 +400,78 @@ pub fn with_closed_cortexkit_data<R>(close: bool, run: impl FnOnce() -> R) -> R 
     }
 }
 
-/// How many paths this thread's confined call has left out of its walks
-/// because the read policy denies them.
+/// Restores the thread's earlier denied paths when dropped.
+#[doc(hidden)]
+pub struct ReadDenyGuard {
+    _fence: FenceScope,
+}
+
+/// Keep the paths `sandbox.read_deny` lists out of the results of the call on
+/// this thread until the guard is dropped. A call made inside another keeps
+/// the outer call's count.
+#[doc(hidden)]
+#[must_use]
+pub fn read_deny_guard(configured: &[PathBuf], home: &Path) -> Option<ReadDenyGuard> {
+    let current = read_deny::current();
+    match &current {
+        None if configured.is_empty() => None,
+        Some(deny) if deny.is_for(configured) => None,
+        _ => carry_read_deny(ReadDeny::new(configured, home)),
+    }
+}
+
+/// Keep a call's denied paths, which [`read_deny::current`] gave on the call's
+/// own thread, on a thread that works for it.
+#[doc(hidden)]
+#[must_use]
+pub fn carry_read_deny(deny: Option<ReadDeny>) -> Option<ReadDenyGuard> {
+    let mut fence = capture();
+    if fence.read_deny == deny {
+        return None;
+    }
+    fence.read_deny = deny;
+    Some(ReadDenyGuard {
+        _fence: FenceScope::enter(fence),
+    })
+}
+
+/// How many paths this thread's call has left out because the read policy
+/// denies them.
 #[doc(hidden)]
 pub fn denied_count() -> usize {
     FENCE.with(|fence| {
-        fence
-            .borrow()
+        let fence = fence.borrow();
+        let walked = fence
             .gate
             .as_ref()
-            .map_or(0, |gate| gate.denied.lock().len())
+            .map_or(0, |gate| gate.denied.lock().len());
+        // A confined walk counts what its gate refused; the same paths can
+        // also have been left out of an index's answer.
+        walked.max(fence.read_deny.as_ref().map_or(0, ReadDeny::count))
     })
+}
+
+/// The line that says how many paths the read policy kept out of a reply. It
+/// never names one.
+#[doc(hidden)]
+pub fn denied_note(count: usize) -> String {
+    format!(
+        "({count} path(s) under the walked directory are denied by the read policy and were skipped.)"
+    )
+}
+
+/// Record in a finished reply how many paths `sandbox.read_deny` kept out of
+/// it, unless the command said so itself. The tool's text gets the line from
+/// this count.
+#[doc(hidden)]
+pub fn count_denied(response: &mut Response) {
+    let count = read_deny::current().map_or(0, |deny| deny.count());
+    if count > 0 && response.data.is_object() {
+        let known = &mut response.data["skipped_denied"];
+        if known.is_null() {
+            *known = serde_json::json!(count);
+        }
+    }
 }
 
 /// Say in a walk's reply how many paths the read policy kept out of it, so a
@@ -409,9 +484,7 @@ pub fn disclose_denied(body: &mut Value) {
         return;
     }
     body["skipped_denied"] = serde_json::json!(count);
-    let note = format!(
-        "({count} path(s) under the walked directory are denied by the read policy and were skipped.)"
-    );
+    let note = denied_note(count);
     let text = body["text"].as_str().unwrap_or_default();
     // A directory outline ends its text with a structure footer that the
     // formatter peels off by suffix, so the note goes before that footer.
@@ -445,6 +518,15 @@ pub fn admits_walk_root(root: &Path) -> bool {
     }
     FENCE.with(|fence| {
         let fence = fence.borrow();
+        // Resolving the root here lets the walk compare every entry below it
+        // by name alone.
+        if fence
+            .read_deny
+            .as_ref()
+            .is_some_and(|deny| deny.holds(root) || deny.below(root).denies_root())
+        {
+            return false;
+        }
         // A confined thread without its read policy fails closed.
         !fence.active() || fence.gate.as_ref().is_some_and(|gate| gate.admits(root))
     })
@@ -465,6 +547,15 @@ pub fn check_walk_root(id: &str, root: &Path) -> Result<(), Response> {
     }
     if admits_walk_root(root) {
         Ok(())
+    } else if !active() {
+        Err(Response::error(
+            id,
+            "denied_floor",
+            format!(
+                "path '{}' is denied by the access policy floor",
+                root.display()
+            ),
+        ))
     } else {
         Err(refusal(id, root))
     }

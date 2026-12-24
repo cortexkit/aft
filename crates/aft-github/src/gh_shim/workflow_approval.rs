@@ -1,10 +1,10 @@
 use super::api_rules::{starts_with_ignore_ascii_case, with_path_segments};
 use super::{
-    admin_tier_refusal_text, api_rule_matches_path, api_tuple, current_platform,
+    admin_tier_refusal_text, api_rule_matches_path, api_tuple, command_list, current_platform,
     dispatch_audited_bypass, operator_bypass_requested, platform_matches, refuse,
-    refuse_bypass_bot_credentials, rename_guard, resolve_manifest, unclassified_refusal_text,
-    unix_seconds, valid_repository_component, ApiRequestShape, Classification, Manifest,
-    ManifestResolution, RefusalCode, StatePaths, Tier,
+    refuse_bypass_bot_credentials, rename_guard, resolve_manifest, unix_seconds,
+    valid_repository_component, ApiRequestShape, Classification, Manifest, ManifestResolution,
+    RefusalCode, StatePaths, Tier,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -263,7 +263,7 @@ fn declared(args: &[OsString], paths: &StatePaths, now: u64) -> Result<(Manifest
         Classification::Admin { tuple } => Ok((manifest, tuple)),
         _ => Err(refuse(
             RefusalCode::Unclassified,
-            &unclassified_refusal_text(args, manifest.manifest_version),
+            &command_list::texts::undeclared(args, &manifest),
         )),
     }
 }

@@ -62,7 +62,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "sandbox.escape",
-        "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need approval.",
+        "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.",
     ),
     (
         "approvals.card_check",
@@ -78,7 +78,7 @@ pub(super) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     (
         "bash.memory_limit_mib",
-        "Limit the total memory, in MiB, that local shell commands can use.",
+        "Limit the memory, in MiB, that each local shell command can use.",
     ),
     (
         "lsp.diagnostics_on_edit",

@@ -76,18 +76,6 @@ pub(super) fn set(node: &mut Map<String, Value>, path: &str) {
                 ],
             )
         }
-        "github.shim" => {
-            let bot = "Agents post on GitHub as their own bot";
-            (
-                Some(json!([false, true])),
-                [
-                    (false.into(), "Agents use GitHub with your own sign-in"),
-                    (true.into(), bot),
-                    (true.into(), bot),
-                    (true.into(), bot),
-                ],
-            )
-        }
         "bash.project_filters" => {
             let trusted = "A project's output filters run after you trust it";
             (

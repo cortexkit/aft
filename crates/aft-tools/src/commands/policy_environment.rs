@@ -9,7 +9,7 @@ pub fn register() {
 
 fn managed_read_paths(config: &Config, storage: &Path) -> Vec<PathBuf> {
     let mut managed_paths = Vec::new();
-    if config.github.shim {
+    if crate::gh_shim::automatic::interposed(&config.github) {
         managed_paths.push(crate::pinned_executable::shims_dir(storage));
         if let Ok(binary) = crate::agent_child_env::shim_binary(config) {
             managed_paths.push(binary);

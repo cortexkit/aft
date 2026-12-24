@@ -80,7 +80,7 @@ fn members(checkout: &Checkout) -> BTreeSet<(String, String)> {
         .iter()
         .map(|record| {
             (
-                String::from_utf8(record.path.clone()).unwrap(),
+                String::from_utf8(record.path.to_vec()).unwrap(),
                 format!("{:?} {:?} {:?}", record.kind, record.content, record.link),
             )
         })

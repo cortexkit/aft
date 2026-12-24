@@ -40,7 +40,7 @@ fn queue_rows_require_both_v23_and_the_signed_declaration_on_supported_platforms
             ));
         }
         #[cfg(target_os = "windows")]
-        assert_eq!(current_platform(), "unsupported");
+        assert_eq!(current_platform(), "windows");
         for platform in ["macos", "linux"] {
             let mut current = manifest();
             assert!(

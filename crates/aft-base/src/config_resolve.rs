@@ -675,6 +675,11 @@ pub struct RawBashFeatures {
     pub subagent_background: Option<bool>,
     #[schemars(description = "Stop waiting on a long shell command when you send a new message.")]
     pub detach_on_user_message: Option<bool>,
+    /// User-only and plugin-owned: Rust accepts and merges it, but never acts on it.
+    #[schemars(
+        description = "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you."
+    )]
+    pub match_unreadable_text: Option<bool>,
     #[schemars(
         description = "Add a database schema hint when a command fails on a missing SQLite table or column."
     )]
@@ -716,7 +721,7 @@ pub struct RawBashFeatures {
     #[serde(deserialize_with = "deserialize_opt_memory_limit_mib")]
     #[schemars(range(min = 1, max = 4294967295_u64))]
     #[schemars(
-        description = "Limit the total memory, in MiB, that local shell commands can use; off by default."
+        description = "Limit the memory, in MiB, that each local shell command can use; off by default."
     )]
     pub memory_limit_mib: Option<u64>,
     #[schemars(
@@ -804,7 +809,9 @@ pub struct RawInspectDuplicates {
 #[derive(Debug, Clone, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RawExpectedMirror {
+    #[schemars(description = "The original files, as a path pattern.")]
     pub source: String,
+    #[schemars(description = "Their copies, as a path pattern.")]
     pub mirror: String,
 }
 
@@ -822,7 +829,7 @@ pub struct RawIdle {
     )]
     pub root_ttl_minutes: Option<Value>,
     #[schemars(
-        description = "Free a checkout's memory after it goes unused for this many hours; the default is one week."
+        description = "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week."
     )]
     pub checkout_hours: Option<Value>,
 }
@@ -859,7 +866,9 @@ pub struct RawSubc {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawGithub {
-    #[schemars(description = "Interpose the governed gh shim in agent child PATHs.")]
+    #[schemars(
+        description = "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in."
+    )]
     pub shim: Option<bool>,
     #[schemars(
         description = "Enable structured issue:// and pr:// reads. github.write=true also enables this to keep comment ordinals visible."
@@ -952,7 +961,7 @@ pub struct RawBackup {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawRemoteExec {
-    #[schemars(description = "Let agents run commands on the remote Linux build server.")]
+    #[schemars(description = "Let agents run commands on a Linux, Windows or macOS build server.")]
     pub enabled: Option<bool>,
     #[schemars(
         description = "Choose the runner that a remote run uses when the agent names none."
@@ -969,17 +978,46 @@ pub struct RawApprovals {
     pub card_check: Option<CardCheck>,
 }
 
+/// Every entry adds rules to each command's sandbox, so the list is bounded.
+const MAX_SANDBOX_WRITE_DENY: usize = 64;
+
+/// Refuse a longer list instead of protecting only part of it.
+fn deserialize_write_deny<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<PathBuf>>, D::Error> {
+    let paths = Option::<Vec<PathBuf>>::deserialize(deserializer)?;
+    if paths
+        .as_ref()
+        .is_some_and(|paths| paths.len() > MAX_SANDBOX_WRITE_DENY)
+    {
+        return Err(serde::de::Error::custom(format!(
+            "sandbox.write_deny accepts at most {MAX_SANDBOX_WRITE_DENY} folders"
+        )));
+    }
+    Ok(paths)
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawSandbox {
     #[schemars(description = "Choose the sandbox level for each kind of session.")]
     pub profile: Option<RawSandboxRoles>,
-    #[schemars(description = "List more absolute folders that sandboxed commands may write to.")]
+    #[schemars(
+        description = "List more absolute folders that commands may write to at the Strict level."
+    )]
     pub write_allow: Option<Vec<PathBuf>>,
-    #[schemars(description = "List more absolute paths that sandboxed commands may not read.")]
+    #[serde(deserialize_with = "deserialize_write_deny")]
+    #[schemars(length(max = MAX_SANDBOX_WRITE_DENY))]
+    #[schemars(
+        description = "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+    )]
+    pub write_deny: Option<Vec<PathBuf>>,
+    #[schemars(
+        description = "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
+    )]
     pub read_deny: Option<Vec<PathBuf>>,
     #[schemars(
-        description = "When on, file tools refuse every path in the CortexKit data folder, as in AFT 0.68.0. A session can still read its own command output, worker checkouts and the staging folder."
+        description = "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder."
     )]
     pub close_cortexkit_data: Option<bool>,
     #[schemars(
@@ -1014,8 +1052,12 @@ pub struct RawIndex {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RawIndexRoot {
+    #[schemars(description = "The folder to keep indexed.")]
     pub path: Option<String>,
-    #[schemars(schema_with = "index_root_indexes_schema")]
+    #[schemars(
+        schema_with = "index_root_indexes_schema",
+        description = "The indexes to build for this folder."
+    )]
     pub indexes: Option<Vec<String>>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, Value>,
@@ -1573,7 +1615,6 @@ fn carry_process_state(base: &Config, resolved: &mut Config) {
     resolved.project_root = base.project_root.clone();
     resolved.harness = base.harness.clone();
     resolved.validation_depth = base.validation_depth;
-    resolved.checkpoint_ttl_hours = base.checkpoint_ttl_hours;
     resolved.max_symbol_depth = base.max_symbol_depth;
     resolved.diagnostic_cache_size = base.diagnostic_cache_size;
     resolved.max_background_bash_tasks = base.max_background_bash_tasks;
@@ -2546,8 +2587,13 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
     if override_config.backup.is_some() {
         base.backup = override_config.backup;
     }
-    if override_config.github.is_some() {
-        base.github = override_config.github;
+    if let Some(mut github) = override_config.github {
+        // The block replaces the base block, but an explicit setting there must
+        // not turn into "not set", which is a state of its own.
+        github.shim = github
+            .shim
+            .or_else(|| base.github.as_ref().and_then(|base| base.shim));
+        base.github = Some(github);
     }
     if override_config.gh_shim.is_some() {
         base.gh_shim = override_config.gh_shim;
@@ -2571,6 +2617,9 @@ fn merge_trusted_config(base: &mut RawAftConfig, override_config: RawAftConfig) 
         }
         if next.write_allow.is_some() {
             sandbox.write_allow = next.write_allow;
+        }
+        if next.write_deny.is_some() {
+            sandbox.write_deny = next.write_deny;
         }
         if next.read_deny.is_some() {
             sandbox.read_deny = next.read_deny;
@@ -2765,6 +2814,7 @@ fn merge_project_sandbox(
     }
     (sandbox.profile.is_some()
         || sandbox.write_allow.is_some()
+        || sandbox.write_deny.is_some()
         || sandbox.read_deny.is_some()
         || sandbox.close_cortexkit_data.is_some()
         || sandbox.escape.is_some()
@@ -3009,6 +3059,7 @@ fn project_safe_bash(project: Option<RawBashFeatures>) -> Option<RawBashFeatures
         features.changed_files = features
             .changed_files
             .filter(|mode| *mode == crate::config::BashChangedFiles::Off);
+        features.match_unreadable_text = None;
         features.linux_scope = None;
         features.linux_scope_max_runtime_secs = None;
         // Project environment entries retain their own tier through resolution.
@@ -3201,6 +3252,9 @@ fn merge_bash_config(
                 detach_on_user_message: override_features
                     .detach_on_user_message
                     .or(base.detach_on_user_message),
+                match_unreadable_text: override_features
+                    .match_unreadable_text
+                    .or(base.match_unreadable_text),
                 db_schema_hints: override_features.db_schema_hints.or(base.db_schema_hints),
                 long_running_reminder_enabled: override_features
                     .long_running_reminder_enabled
@@ -3588,6 +3642,9 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         if sandbox.write_allow.is_some() {
             push_drop(dropped, "sandbox.write_allow", tier, USER_ONLY_REASON);
         }
+        if sandbox.write_deny.is_some() {
+            push_drop(dropped, "sandbox.write_deny", tier, USER_ONLY_REASON);
+        }
         if sandbox.escape.is_some() {
             push_drop(dropped, "sandbox.escape", tier, USER_ONLY_REASON);
         }
@@ -3604,6 +3661,18 @@ fn record_project_drops(raw: &RawAftConfig, tier: &str, dropped: &mut Vec<Droppe
         |bash| matches!(bash, features if features.changed_files.is_some_and(|mode| mode != crate::config::BashChangedFiles::Off)),
     ) {
         push_drop(dropped, "bash.changed_files", tier, "a project config may only turn changed-file reporting off");
+    }
+    if raw
+        .bash
+        .as_ref()
+        .is_some_and(|bash| bash.match_unreadable_text.is_some())
+    {
+        push_drop(
+            dropped,
+            "bash.match_unreadable_text",
+            tier,
+            USER_ONLY_REASON,
+        );
     }
     if raw
         .bash
@@ -4149,8 +4218,9 @@ fn resolve_github_config(
     warnings: &mut Vec<ConfigWarning>,
 ) -> GithubConfig {
     let mut github = GithubConfig::default();
-    if let Some(value) = raw.and_then(|raw| raw.shim) {
-        github.shim = value;
+    match raw.and_then(|raw| raw.shim) {
+        Some(value) => github.shim = value,
+        None => github.shim_automatic = true,
     }
     if let Some(value) = raw.and_then(|raw| raw.read) {
         github.read = value;
@@ -4221,6 +4291,7 @@ fn resolve_sandbox_config(raw: Option<&RawSandbox>) -> SandboxConfig {
                 .is_some_and(|profile| profile.head.is_some()),
         },
         write_allow: raw.write_allow.clone().unwrap_or_default(),
+        write_deny: raw.write_deny.clone().unwrap_or_default(),
         read_deny: raw.read_deny.clone().unwrap_or_default(),
         close_cortexkit_data: raw.close_cortexkit_data.unwrap_or_default(),
         escape: raw.escape.unwrap_or_default(),
@@ -6883,6 +6954,46 @@ mod tests {
     }
 
     #[test]
+    fn the_gh_shim_is_automatic_only_while_nobody_set_it() {
+        let github = |doc: &str| {
+            resolve_config_for_harness(
+                &[tier("user", doc)],
+                Some(&crate::harness::Harness::Opencode),
+            )
+            .config
+            .github
+        };
+        let unset = (false, true);
+        for (doc, expected) in [
+            ("{}", unset),
+            (r#"{"github":{"read":true}}"#, unset),
+            (r#"{"github":{"shim":true}}"#, (true, false)),
+            (r#"{"github":{"shim":false}}"#, (false, false)),
+            (
+                r#"{"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+                (true, false),
+            ),
+            // A harness block replaces the base block, but not an explicit setting.
+            (
+                r#"{"github":{"shim":true},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
+                (true, false),
+            ),
+            (
+                r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"read":true}}}}"#,
+                (false, false),
+            ),
+            (
+                r#"{"github":{"shim":false},"harnesses":{"opencode":{"github":{"shim":true}}}}"#,
+                (true, false),
+            ),
+        ] {
+            let github = github(doc);
+            assert_eq!((github.shim, github.shim_automatic), expected, "{doc}");
+        }
+        assert_eq!(resolve_config(&[]).config.github.shim_automatic, unset.1);
+    }
+
+    #[test]
     fn github_is_user_only_and_records_project_drops() {
         let remains_disabled = resolve_config(&[
             tier(
@@ -7509,6 +7620,47 @@ mod tests {
     }
 
     #[test]
+    fn sandbox_write_deny_comes_only_from_the_user() {
+        let user = r#"{"sandbox":{"write_deny":["~/code"]},
+            "harnesses":{"pi":{"sandbox":{"write_deny":["/pi"]}}}}"#;
+        for project in [
+            r#"{"sandbox":{"write_deny":["/project"]}}"#,
+            r#"{"sandbox":{"write_deny":[]}}"#,
+        ] {
+            let result = resolve_config(&[tier("user", user), tier("project", project)]);
+            assert!(result.errors.is_empty(), "{:?}", result.errors);
+            assert_eq!(
+                result.config.sandbox.write_deny,
+                [PathBuf::from("~/code")],
+                "{project}"
+            );
+            assert!(drop_keys(&result).contains(&"sandbox.write_deny".to_string()));
+        }
+        let pi = resolve_config_for_harness(&[tier("user", user)], Some(&Harness::Pi));
+        assert_eq!(pi.config.sandbox.write_deny, [PathBuf::from("/pi")]);
+        assert!(resolve_config(&[]).config.sandbox.write_deny.is_empty());
+    }
+
+    #[test]
+    fn sandbox_write_deny_refuses_a_list_that_is_too_long() {
+        let with = |count: usize| {
+            let paths = (0..count).map(|i| format!("/p{i}")).collect::<Vec<_>>();
+            let user = serde_json::json!({"sandbox": {"write_deny": paths}}).to_string();
+            resolve_config(&[tier("user", &user)])
+        };
+        let longest = with(MAX_SANDBOX_WRITE_DENY);
+        assert!(longest.errors.is_empty(), "{:?}", longest.errors);
+        assert_eq!(
+            longest.config.sandbox.write_deny.len(),
+            MAX_SANDBOX_WRITE_DENY
+        );
+        assert_eq!(
+            with(MAX_SANDBOX_WRITE_DENY + 1).errors,
+            ["invalid_security_config:sandbox"]
+        );
+    }
+
+    #[test]
     fn sandbox_close_cortexkit_data_only_tightens_in_project() {
         let close = r#"{"sandbox":{"close_cortexkit_data":true}}"#;
         let open = r#"{"sandbox":{"close_cortexkit_data":false}}"#;
@@ -8106,6 +8258,24 @@ mod tests {
         ]);
         assert!(result.config.bash.linux_scope);
         assert!(drop_keys(&result).contains(&"bash.linux_scope".to_string()));
+    }
+
+    #[test]
+    fn bash_match_unreadable_text_is_user_only() {
+        let user = tier("user", r#"{"bash":{"match_unreadable_text":true}}"#);
+        assert!(drop_keys(&resolve_config(&[user])).is_empty());
+        for value in [true, false] {
+            let project = format!(r#"{{"bash":{{"match_unreadable_text":{value}}}}}"#);
+            let result = resolve_config(&[tier("project", &project)]);
+            assert_eq!(drop_keys(&result), ["bash.match_unreadable_text"]);
+            assert_eq!(result.dropped[0].reason, USER_ONLY_REASON);
+
+            let raw: RawBashFeatures =
+                serde_json::from_str(&format!(r#"{{"match_unreadable_text":{value}}}"#)).unwrap();
+            assert_eq!(raw.match_unreadable_text, Some(value));
+            let safe = project_safe_bash(Some(raw)).unwrap();
+            assert_eq!(safe.match_unreadable_text, None);
+        }
     }
 
     #[test]

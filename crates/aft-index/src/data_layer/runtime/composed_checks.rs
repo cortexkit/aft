@@ -1,3 +1,4 @@
+use super::pool::PoolState;
 use super::publication_fixture::{wait_until, PublicationFixture};
 use super::*;
 use crate::config::Config;
@@ -36,8 +37,9 @@ pub fn memory_live_change_applies_to_next_cold_build_admission(
     assert_eq!(Pool::Fill.cap(), 2);
     let old_profile = memory_profile::current();
     let mut state = PoolState::new();
-    state.queue.push_back(Box::new(|| {}));
-    state.queue.push_back(Box::new(|| {}));
+    for _ in 0..2 {
+        state.queue.push_back((Turn::InOrder, Box::new(|| {})));
+    }
     assert!(state.admit(Pool::Build.cap()).is_some());
     let candidate = crate::config::Config {
         memory: Some(MemoryMode::Lean),
@@ -53,7 +55,7 @@ pub fn memory_live_change_applies_to_next_cold_build_admission(
             256 * 1024 * 1024
         );
     });
-    let job = state
+    let (_, job) = state
         .admit(Pool::Build.cap())
         .expect("lean keeps the second cold-build slot available");
     let next = memory_profile::current();
@@ -328,6 +330,7 @@ pub fn admitted_work_runs_off_the_executor_and_blocks_no_other_work(
     let (maintenance, submit_read) = setup(&root);
     let runner = Runner {
         root: root.clone(),
+        waiters: Arc::default(),
         executor: parking_lot::Mutex::new(Some(maintenance)),
     };
 
@@ -414,6 +417,43 @@ pub fn an_unbound_root_builds_nothing_until_it_is_bound(
         Fresh::Failed(failure) => panic!("the build failed: {}", failure.error),
     };
     assert!(view.status().callgraph_published);
+}
+
+/// A refresh asks again whether its root is bound when it gets its place, and
+/// one that was refused leaves the changes to the next bind.
+pub fn a_refresh_of_a_root_closed_in_the_queue_does_not_run(
+    setup: impl FnOnce(&Path) -> (RootMaintenanceExecutor, Box<dyn Fn(bool)>),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("lib.rs"), "pub fn first() {}\n").unwrap();
+    let (maintenance, set_bound) = setup(&root);
+    let handle = DataCheckout::open(&root, storage.path(), Some(maintenance)).unwrap();
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    wait_until(|| !handle.work.running());
+    let started = || handle.work.refreshes_started.load(Ordering::SeqCst);
+    let before = started();
+
+    let held = Pool::hold_unasked_refreshes_for_test();
+    let added = root.join("second.rs");
+    std::fs::write(&added, "pub fn second() {}\n").unwrap();
+    handle.note_paths(&[added]);
+    handle.request_refresh();
+    wait_until(|| Pool::refresh_queued_for_test(&handle.work.checkout.resolver_waiters));
+    set_bound(false);
+    drop(held);
+    wait_until(|| !handle.work.running());
+    assert_eq!(started(), before, "a closed root's graph was resolved");
+    assert!(pending(handle.checkout()));
+
+    set_bound(true);
+    handle.request_refresh();
+    wait_until(|| !pending(handle.checkout()));
+    assert_eq!(started(), before + 1);
 }
 
 impl QuietTimer {

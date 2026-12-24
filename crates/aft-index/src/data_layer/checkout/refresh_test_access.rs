@@ -14,3 +14,16 @@ impl crate::data_layer::checkout::Checkout {
         self.clear_engine_for_build();
     }
 }
+
+#[cfg(test)]
+impl crate::data_layer::checkout::Checkout {
+    /// Takes the lock that a build of this checkout needs.
+    pub(crate) fn hold_build_lock_for_test(&self) -> aft_store::family::ScratchClaim {
+        self.family
+            .try_write()
+            .unwrap()
+            .unwrap()
+            .claim_scratch(self.checkout)
+            .unwrap()
+    }
+}

@@ -66,8 +66,12 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
         if let SpawnPlan::Refused { code, message, .. } = launch.plan.policy() {
             return Err(format!("{code}: {message}"));
         }
-        let (program, args, _profile_handle) =
+        let (program, args, _report) =
             command_argv_for_plan(&launch.plan, program, args, Path::new(""), None)?;
+        #[cfg(unix)]
+        if let Some(report) = _report {
+            report.log_later();
+        }
         #[cfg(windows)]
         let mut command = if crate::windows_command::is_batch_file(Path::new(&program)) {
             crate::windows_command::batch_command(Path::new(&program), &args)

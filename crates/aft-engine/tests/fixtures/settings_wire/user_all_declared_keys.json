@@ -35,7 +35,7 @@
   "pi": {"tool_presentation": "top_level", "external_access_ask": true},
   "sandbox": {
     "profile": {"worker": "standard", "head": "credentials"},
-    "write_allow": ["/mock/write"], "read_deny": ["/mock/private"], "escape": "ask",
+    "write_allow": ["/mock/write"], "write_deny": ["/mock/protected"], "read_deny": ["/mock/private"], "escape": "ask",
     "worker_escape_route": "head"
   },
   "approvals": {"card_check": "tap_and_check"},
@@ -43,6 +43,7 @@
     "changed_files": "list", "enabled": true, "rewrite": true, "compress": true,
     "project_filters": "trusted_only", "background": true, "host_fallback": false,
     "subagent_background": true, "detach_on_user_message": false, "db_schema_hints": true,
+    "match_unreadable_text": true,
     "long_running_reminder_enabled": true, "long_running_reminder_interval_ms": 1000,
     "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
     "linux_scope": true, "linux_scope_max_runtime_secs": 60, "memory_limit_mib": 1024,
@@ -103,7 +104,7 @@
       "bash": {
         "changed_files": "list", "enabled": true, "rewrite": true, "compress": true,
         "background": true, "host_fallback": false, "subagent_background": true,
-        "detach_on_user_message": false, "db_schema_hints": true,
+        "detach_on_user_message": false, "db_schema_hints": true, "match_unreadable_text": true,
         "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
         "linux_scope": true, "linux_scope_max_runtime_secs": 60,
         "memory_limit_mib": 1024, "disclaim_privacy": false,
@@ -120,7 +121,7 @@
         }
       },
       "github": {"read": true, "write": false},
-      "sandbox": {"write_allow": ["/mock/write"], "read_deny": ["/mock/private"]},
+      "sandbox": {"write_allow": ["/mock/write"], "write_deny": ["/mock/protected"], "read_deny": ["/mock/private"]},
       "lsp": {"diagnostics_on_edit": true},
       "semantic": {"query_timeout_ms": 1000, "query_instruction": "Example query"}
     }

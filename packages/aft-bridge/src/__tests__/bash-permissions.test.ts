@@ -346,3 +346,61 @@ test.each([
   );
   expect(error.cause).toBe(cause);
 });
+
+test.each([
+  [
+    "shell",
+    ["cd sub && git tag x $y", "git tag x $y", "tag x $y", "*"],
+    "`git tag x $y` (deny rule `git tag *`)",
+  ],
+  // The host can compare folders without case, so the rule is not certain.
+  [
+    "external_directory",
+    ["/srv/One/*", "/srv/Two"],
+    "`external_directory` for `/srv/One/*`, `/srv/Two`",
+  ],
+])("permission loop names what the host denied for an unreadable command (%s)", async (permission, resources, denied) => {
+  const cause = Object.assign(new Error(`Permission denied: ${permission}`), {
+    _tag: "Permission.BlockedError",
+    permission,
+    resources,
+    rules: [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "shell", resource: "git tag *", effect: "deny" },
+      { action: "external_directory", resource: "/srv/One/*", effect: "deny" },
+    ],
+  });
+  const error = await withBashPermissionLoop({
+    request: async () => ({
+      ...required,
+      asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+    }),
+    approve: async () => {
+      throw cause;
+    },
+  }).catch((error) => error);
+  expect(error.message).toBe(
+    `Permission denied for this shell command: the host denied ${denied} (Permission denied: ${permission}). The parts are checked together, so one denied part denies the whole command; run the allowed parts in a separate call.`,
+  );
+});
+
+test("permission loop shortens a long denied text", async () => {
+  const text = `git tag ${"\u{1F600}a ".repeat(4000)}`;
+  const cause = Object.assign(new Error("Permission denied: shell"), {
+    _tag: "Permission.BlockedError",
+    permission: "shell",
+    resources: [text, "*"],
+    rules: [{ action: "shell", resource: "git tag *", effect: "deny" }],
+  });
+  const error = await withBashPermissionLoop({
+    request: async () => ({
+      ...required,
+      asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+    }),
+    approve: async () => {
+      throw cause;
+    },
+  }).catch((error) => error);
+  const shown = /the host denied `([^`]*)` \(deny rule `git tag \*`\)/.exec(error.message)?.[1];
+  expect(shown).toBe(`${Array.from(text).slice(0, 200).join("")}…`);
+});

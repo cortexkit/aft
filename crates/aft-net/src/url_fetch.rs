@@ -10,6 +10,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::secret_proxy::unfilled::{self, Cause};
 use htmd::{
     element_handler::{HandlerResult, Handlers},
     Element, HtmlToMarkdown,
@@ -35,6 +36,7 @@ use zeroize::Zeroizing;
 
 use aft_base::lang_id::language_by_extension;
 
+pub mod cache_cleanup;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture_cache;
 #[path = "url_html_refresh.rs"]
@@ -1147,6 +1149,30 @@ fn secret_fetch_refused(reason: &str, url: &str) -> UrlFetchError {
     )
 }
 
+/// Refuse a hop whose URL names keys that weren't filled in, with the line that
+/// the proxy gives for the same request, and log each key.
+fn unfilled_refusal<'a>(
+    labels: impl IntoIterator<Item = &'a String>,
+    host: &str,
+    cause: Cause,
+    held: &HeldKeys,
+) -> UrlFetchError {
+    // A name or a redirect's host can spell a key that this call holds.
+    let host = held.sanitize_detail(host);
+    let lines: Vec<_> = labels
+        .into_iter()
+        .map(|label| {
+            let label = held.sanitize_detail(label);
+            aft_base::slog_warn!(
+                "{}",
+                unfilled::log_line("secret fetch", &label, &host, cause, Some(false))
+            );
+            unfilled::line(&label, &host, cause, false)
+        })
+        .collect();
+    UrlFetchError::secret(crate::secret::SECRET_REFUSED, lines.join("\n"))
+}
+
 fn scrub_refusal(url: &str) -> impl Fn(ScrubError) -> UrlFetchError + '_ {
     move |_| secret_fetch_refused("scrubber_unavailable", url)
 }
@@ -1672,7 +1698,9 @@ aft_base::test_support_visibility! {
 /// evaluated as a new request.
 ///
 /// Returns the URL to send when a rule substitutes a key into this hop, or
-/// `None` to send `current` itself, whose placeholders then go out literally.
+/// `None` to send `current` itself. A hop whose placeholder gets no key, from
+/// the vault or because of its port, is refused. A released key whose location
+/// is elsewhere in the query leaves the placeholder as it is.
 /// Only `query` rules substitute; another location refuses before any card or
 /// releasing retry. Each scanned label gets one audit record for the hop,
 /// and a hop whose records cannot be written is not sent.
@@ -1697,7 +1725,20 @@ fn secret_hop(
                 .ok()
                 .map(|host| ConnectAuthority { host, port })
         });
+    let present = secret_labels_in_url(logical).unwrap_or_default();
+    let named = |label: &&String| present.contains(label);
     let Some(authority) = authority else {
+        let mut missing = secrets.labels.iter().filter(named).peekable();
+        if missing.peek().is_some() {
+            let _ = emit_hop_audit(secrets, held, hop, None, &[], |_| {
+                (Decision::Refused, AuditReason::Refused)
+            });
+            let site = current.host_str().zip(current.port_or_known_default());
+            return Err(match site.filter(|_| current.scheme() != "https") {
+                Some((host, port)) => unfilled_refusal(missing, host, Cause::Port(port), held),
+                None => secret_fetch_refused("malformed_host", logical),
+            });
+        }
         emit_hop_audit(secrets, held, hop, None, &[], |_| {
             (Decision::Literal, AuditReason::OutOfScope)
         })
@@ -1713,7 +1754,6 @@ fn secret_hop(
 
     let mut rules = Vec::new();
     let mut materials = Vec::new();
-    let present = secret_labels_in_url(logical).unwrap_or_default();
     let normalized = normalize_request_target(path).map_err(|_| refused(held, "malformed_path"))?;
     let addressed = crate::secret::ApiKeyTarget {
         scheme: "https".into(),
@@ -1721,15 +1761,14 @@ fn secret_hop(
         port: Some(443),
         path: String::from_utf8(normalized.wire).map_err(|_| refused(held, "malformed_path"))?,
     };
-    let mut eligible = Vec::new();
-    for label in &secrets.labels {
-        let https_port = authority.port == 443;
-        #[cfg(any(test, feature = "test-support"))]
-        let https_port = https_port || secrets.test_https_port == Some(authority.port);
-        if !https_port || !present.contains(label) {
-            continue;
-        }
-        eligible.push(label.clone());
+    let eligible: Vec<String> = secrets.labels.iter().filter(named).cloned().collect();
+    let https_port = authority.port == 443;
+    #[cfg(any(test, feature = "test-support"))]
+    let https_port = https_port || secrets.test_https_port == Some(authority.port);
+    if !https_port && !eligible.is_empty() {
+        let _ = refused(held, "port");
+        let cause = Cause::Port(authority.port);
+        return Err(unfilled_refusal(&eligible, &authority.host, cause, held));
     }
     let answers = crate::secret::fetch::use_current_secret_labels(
         secrets.vault.clone(),
@@ -1738,6 +1777,21 @@ fn secret_hop(
         &target,
         &secrets.cancellation,
     );
+    let missing: Vec<&String> = eligible
+        .iter()
+        .zip(&answers)
+        .filter(|(_, answer)| {
+            matches!(
+                answer,
+                crate::secret::fetch::FetchDecision::Proceed(crate::secret::UseAnswer::NotFound)
+            )
+        })
+        .map(|(label, _)| label)
+        .collect();
+    if !missing.is_empty() {
+        let _ = refused(held, "not_filled");
+        return Err(unfilled_refusal(missing, &authority.host, Cause::NoKey, held));
+    }
     for (label, answer) in eligible.iter().zip(answers) {
         let answer = match answer {
             crate::secret::fetch::FetchDecision::InvalidPlan(reason) => {
@@ -1972,133 +2026,6 @@ fn emit_hop_audit(
     } else {
         Ok(())
     }
-}
-
-/// What a cleanup sweep learned from one metadata file, kept so the next sweep
-/// can skip re-reading it. `len` and `modified` identify the file version the
-/// fetch time was read from: the cache rewrites metadata only through a rename
-/// of a freshly written file, which always produces a new modification time.
-#[derive(Debug, Clone)]
-struct CleanupMemoEntry {
-    len: u64,
-    modified: SystemTime,
-    fetched_at: u64,
-    extension: String,
-}
-
-/// Per cache directory, the metadata facts of the last sweep, keyed by file
-/// name. Every configure runs the cleanup sweep, and almost every metadata
-/// file is unchanged since the previous one, so an unchanged file costs one
-/// stat instead of an open, a read and a JSON parse. A sweep replaces its
-/// directory's map with only the files it saw and kept, so removed entries do
-/// not accumulate.
-fn cleanup_memo() -> &'static std::sync::Mutex<HashMap<PathBuf, HashMap<String, CleanupMemoEntry>>>
-{
-    static MEMO: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<PathBuf, HashMap<String, CleanupMemoEntry>>>,
-    > = std::sync::OnceLock::new();
-    MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    /// Metadata files the cleanup sweep opened on this thread, for tests that
-    /// check unchanged files are not read again.
-    pub static CLEANUP_META_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-pub fn cleanup_url_cache(storage_dir: &Path) -> Result<usize, UrlFetchError> {
-    cleanup_url_cache_at(storage_dir, now_ms())
-}
-
-fn cleanup_url_cache_at(storage_dir: &Path, now: u64) -> Result<usize, UrlFetchError> {
-    let dir = cache_dir(storage_dir);
-    if !dir.exists() {
-        return Ok(0);
-    }
-
-    let entries = fs::read_dir(&dir).map_err(|error| {
-        UrlFetchError::new(format!(
-            "URL cache cleanup failed reading {}: {error}",
-            dir.display()
-        ))
-    })?;
-    let mut removed = 0usize;
-    // Taken out for the sweep and put back at the end, so the lock is never
-    // held across file I/O. A concurrent sweep of the same directory finds no
-    // memo and reads every file, which is only slower.
-    let previous = cleanup_memo()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&dir)
-        .unwrap_or_default();
-    let mut kept = HashMap::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !name.ends_with(".meta.json") {
-            continue;
-        }
-
-        let version = entry
-            .metadata()
-            .ok()
-            .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)));
-        let remembered = version.and_then(|(len, modified)| {
-            previous
-                .get(name)
-                .filter(|known| known.len == len && known.modified == modified)
-                .cloned()
-        });
-        let facts = match remembered {
-            Some(known) => known,
-            None => {
-                #[cfg(any(test, feature = "test-support"))]
-                CLEANUP_META_READS.with(|reads| reads.set(reads.get() + 1));
-                let meta = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|content| serde_json::from_str::<CacheMeta>(&content).ok());
-                let Some(meta) = meta else {
-                    if fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                    }
-                    continue;
-                };
-                let (len, modified) = version.unwrap_or((u64::MAX, UNIX_EPOCH));
-                CleanupMemoEntry {
-                    len,
-                    modified,
-                    fetched_at: meta.fetched_at,
-                    extension: meta.extension,
-                }
-            }
-        };
-
-        if now.saturating_sub(facts.fetched_at) <= CACHE_TTL_MS {
-            // A file whose version could not be read is not remembered, so the
-            // next sweep reads it again.
-            if version.is_some() {
-                kept.insert(name.to_string(), facts);
-            }
-            continue;
-        }
-
-        let hash = name.trim_end_matches(".meta.json");
-        let content = content_path(storage_dir, hash, &facts.extension);
-        let _ = fs::remove_file(content);
-        if fs::remove_file(&path).is_ok() {
-            removed += 1;
-        }
-    }
-
-    cleanup_memo()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(dir, kept);
-    Ok(removed)
 }
 
 #[doc(hidden)]
@@ -3950,94 +3877,6 @@ mod tests {
     #[test]
     fn h_header_url_cache_preserves_ambiguous_extension() {
         assert_eq!(super::static_extension_for_lang_ext("h"), Some(".h"));
-    }
-
-    fn write_cache_entry(storage: &Path, hash: &str, url: &str, fetched_at: u64) -> PathBuf {
-        let dir = cache_dir(storage);
-        fs::create_dir_all(&dir).unwrap();
-        let meta = CacheMeta {
-            format_version: URL_CACHE_FORMAT,
-            url: url.to_string(),
-            content_type: "text/markdown".to_string(),
-            response_content_type: None,
-            extension: ".md".to_string(),
-            html_converted: None,
-            html_refresh_target: None,
-            fetched_at,
-            download_truncated: false,
-            downloaded_bytes: 4,
-            total_bytes: Some(4),
-        };
-        fs::write(content_path(storage, hash, ".md"), "body").unwrap();
-        let meta_file = meta_path(storage, hash);
-        fs::write(&meta_file, serde_json::to_vec(&meta).unwrap()).unwrap();
-        meta_file
-    }
-
-    fn cleanup_counting_reads(storage: &Path, now: u64) -> (usize, usize) {
-        CLEANUP_META_READS.with(|reads| reads.set(0));
-        let removed = cleanup_url_cache_at(storage, now).unwrap();
-        (removed, CLEANUP_META_READS.with(std::cell::Cell::get))
-    }
-
-    /// Every configure sweeps the URL cache, so a sweep must not reopen
-    /// metadata files that have not changed since the previous sweep.
-    #[test]
-    fn url_cache_cleanup_does_not_reread_unchanged_metadata() {
-        let storage = tempfile::tempdir().unwrap();
-        let now = 10 * CACHE_TTL_MS;
-        for index in 0..3 {
-            write_cache_entry(
-                storage.path(),
-                &format!("fresh{index}"),
-                "https://example.com/a",
-                now - 1_000,
-            );
-        }
-        let stale = write_cache_entry(
-            storage.path(),
-            "stale",
-            "https://example.com/b",
-            now - CACHE_TTL_MS - 1,
-        );
-
-        assert_eq!(cleanup_counting_reads(storage.path(), now), (1, 4));
-        assert!(!stale.exists());
-        assert!(!content_path(storage.path(), "stale", ".md").exists());
-
-        // Nothing changed: no metadata file is opened again.
-        assert_eq!(cleanup_counting_reads(storage.path(), now), (0, 0));
-    }
-
-    /// A remembered fetch time is still compared with the current time, and a
-    /// rewritten metadata file is read again, so the memo never keeps an entry
-    /// alive past its TTL.
-    #[test]
-    fn url_cache_cleanup_memo_still_expires_and_notices_rewrites() {
-        let storage = tempfile::tempdir().unwrap();
-        let now = 10 * CACHE_TTL_MS;
-        let kept = write_cache_entry(storage.path(), "kept", "https://example.com/a", now);
-        let rewritten =
-            write_cache_entry(storage.path(), "rewritten", "https://example.com/b", now);
-        assert_eq!(cleanup_counting_reads(storage.path(), now), (0, 2));
-
-        // A different size is a different version even within one mtime tick.
-        write_cache_entry(
-            storage.path(),
-            "rewritten",
-            "https://example.com/b-longer",
-            now - CACHE_TTL_MS - 1,
-        );
-        assert_eq!(cleanup_counting_reads(storage.path(), now), (1, 1));
-        assert!(!rewritten.exists());
-        assert!(kept.exists());
-
-        // The unchanged file expires from its remembered fetch time.
-        assert_eq!(
-            cleanup_counting_reads(storage.path(), now + CACHE_TTL_MS + 1),
-            (1, 0)
-        );
-        assert!(!kept.exists());
     }
 
     #[test]

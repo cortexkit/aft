@@ -12,6 +12,7 @@ use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse, PendingResponsePoll};
+use crate::sandbox_spawn::start_failure;
 
 const TEST_FOREGROUND_WAIT_ENV: &str = "AFT_TEST_FOREGROUND_WAIT_MS";
 /// Test-only override for `bash.worker_wait_max_ms`, read once per call.
@@ -761,7 +762,11 @@ pub fn build_bash_outcome_with_wake(
             0,
         ) {
             if snapshot.info.status.is_terminal() {
-                Some(foreground_result_response(&request_id_for_poll, snapshot))
+                Some(finished_reply(
+                    &request_id_for_poll,
+                    snapshot,
+                    ctx.is_daemon_mode(),
+                ))
             } else if detach_on_user_message
                 && ctx
                     .bash_background()
@@ -1384,6 +1389,12 @@ pub fn with_runon_capture_state(
 /// warning asks the caller to wait for an acceptance that a finished task will
 /// not get, even when the runner never confirmed capture.
 pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) -> Response {
+    finished_reply(request_id, snapshot, true)
+}
+
+/// [`foreground_result_response`] for a caller that may run without the
+/// CortexKit service, which `service` says.
+fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> Response {
     let task_line = foreground_task_line(&snapshot);
     let (mut output, foreground_envelope) =
         if let Some(envelope) = snapshot.bash_output_list_envelope.as_ref() {
@@ -1446,14 +1457,18 @@ pub fn foreground_result_response(request_id: &str, snapshot: BgTaskSnapshot) ->
                 crate::sandbox_spawn::SANDBOX_UNAVAILABLE_EXIT_CODE,
             ))
     {
-        #[cfg(windows)]
-        let message = crate::sandbox_spawn::windows_mxc::START_FAILED;
-        #[cfg(not(windows))]
-        let message = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        // The launcher prints its reason into the command's output, and the
+        // reply drops everything but the message.
+        crate::slog_warn!(
+            "native sandbox failed before command execution: task={} {}",
+            snapshot.info.task_id,
+            start_failure::refusal_line(&output).unwrap_or("no reason in the output")
+        );
+        let message = start_failure::message(&output, service);
         return Response::error_with_data(
             request_id,
             "sandbox_unavailable",
-            message,
+            &message,
             json!({
                 "task_id": snapshot.info.task_id,
                 "exit_code": snapshot.exit_code,
@@ -2135,7 +2150,7 @@ mod tests {
         #[cfg(windows)]
         let expected = "AFT couldn't start the Windows sandbox, so the command didn't run.";
         #[cfg(not(windows))]
-        let expected = "The command did not run because sandbox setup failed. Ask the person to repair sandboxing or authorize a safe alternative.";
+        let expected = "The command didn't run, because its sandbox couldn't start: backend failed. Ask the person to run `ck doctor`.";
         assert_eq!(response.data["message"].as_str(), Some(expected));
     }
 

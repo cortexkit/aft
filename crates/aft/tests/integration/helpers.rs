@@ -414,6 +414,7 @@ pub fn wait_for_published_call_graph_in(ctx: &aft::context::AppContext) {
         match warm(ctx).1 {
             WarmState::Ready => return,
             WarmState::Failed(reason) => panic!("the call graph failed to build: {reason}"),
+            WarmState::Off(off) => panic!("only search by meaning can be off: {off:?}"),
             WarmState::Pending(state) => {
                 assert!(
                     Instant::now() < deadline,

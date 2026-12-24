@@ -11,13 +11,15 @@
 //! tmp/<id>.seg                        segments the current writer is still building
 //! checkouts/<checkout>/STATE-<n>      checkout states
 //! inspect-facts/<bucket>/<key>       optional, replaceable per-content inspect facts
+//! used/<checkout>                     empty; its modification time is when the checkout was last used
 //! leases/<owner>.owner                one per process reading the family, locked while it lives
 //! leases/<owner>.<n>.lease            one per snapshot in use: the generation it reads
 //! incoming/<owner>.owner              an owner file before it is locked into place
 //! ```
 //!
-//! Except for optional inspect facts, every file is written once under a new name and never changed, renamed
-//! over or reused. The rules:
+//! Except for optional inspect facts and the use marks, every file is
+//! written once under a new name and never changed, renamed over or reused.
+//! The rules:
 //!
 //! - **Writing.** One process at a time holds `writer.lock` and does all
 //!   writing: it builds segments in `tmp/`, renames them into `segments/`,
@@ -36,6 +38,11 @@
 //!   horizon names. A lease that appeared below the horizon in between stops
 //!   the reclamation.
 //!
+//! - **Removing.** The writer of a family that names no checkout and that no
+//!   process reads may remove its folder, `writer.lock` last. A process that
+//!   opened the family before then finds no generation, and makes the folder
+//!   again when it writes.
+//!
 //! A process is alive while it holds the lock on its owner file. The
 //! operating system releases that lock when the process ends however it
 //! ends, so a lease never outlives its process, and a reused process id
@@ -46,6 +53,7 @@ mod lease;
 mod manifest;
 pub(crate) mod record;
 mod snapshot;
+mod upkeep;
 pub mod workspace;
 mod writer;
 
@@ -69,6 +77,7 @@ pub use inspect_facts::InspectFacts;
 pub use lease::with_lease_error_for_test;
 pub use manifest::{Manifest, SegmentEntry, StateRef};
 pub use snapshot::Snapshot;
+pub use upkeep::MARK_EVERY;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use writer::with_manifest_sync_error_for_test;
@@ -305,14 +314,7 @@ impl Family {
     /// When a directory cannot be created.
     pub fn open(dir: &Path, id: FamilyId) -> Result<Self, FamilyError> {
         let layout = Layout::new(dir);
-        for sub in [
-            layout.dir.clone(),
-            layout.segments_dir(),
-            layout.tmp_dir(),
-            layout.checkouts_dir(),
-            layout.leases_dir(),
-            layout.incoming_dir(),
-        ] {
+        for sub in std::iter::once(layout.dir.clone()).chain(layout.folders()) {
             std::fs::create_dir_all(&sub).map_err(FamilyError::io(&sub))?;
         }
         Ok(Self {
@@ -372,6 +374,9 @@ impl Family {
     /// When the directory cannot be listed.
     pub fn has_manifest_above(&self, generation: Generation) -> Result<bool, FamilyError> {
         let dir = &self.layout.dir;
+        if self.is_removed() {
+            return Ok(false);
+        }
         for entry in std::fs::read_dir(dir).map_err(FamilyError::io(dir))? {
             let name = entry.map_err(FamilyError::io(dir))?.file_name();
             if name
@@ -396,7 +401,6 @@ impl Family {
     /// written, when a newer build wrote the newest generation or a file it
     /// names (see [`check_formats`](Self::check_formats)).
     pub fn try_write(&self) -> Result<Option<WriteSession<'_>>, FamilyError> {
-        let path = self.layout.writer_lock();
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -404,12 +408,33 @@ impl Family {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let lock = options.open(&path).map_err(FamilyError::io(&path))?;
-        match lock.try_lock() {
-            Ok(()) => WriteSession::start(self, AdvisoryLockGuard(lock)).map(Some),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-            Err(std::fs::TryLockError::Error(error)) => Err(FamilyError::io(&path)(error)),
+        let path = self.layout.writer_lock();
+        // Another process may remove the family's folder, its lock file
+        // included, between any two of these steps. Only a lock on the file
+        // the name still leads to keeps other writers out.
+        for _ in 0..snapshot::MAX_TRIES {
+            self.layout.create_missing()?;
+            let lock = match options.open(&path) {
+                Ok(lock) => lock,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(FamilyError::io(&path)(error)),
+            };
+            let lock = match lock.try_lock() {
+                Ok(()) => AdvisoryLockGuard(lock),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(FamilyError::io(&path)(error));
+                }
+            };
+            if disk::names_open_file(&path, &lock.0).map_err(FamilyError::io(&path))? {
+                // The removal deletes everything but the lock file and the
+                // folder itself while it holds the lock, so what is here now
+                // stays.
+                self.layout.create_missing()?;
+                return WriteSession::start(self, lock).map(Some);
+            }
         }
+        Ok(None)
     }
 
     /// Fails with [`FamilyError::NewerFormat`] when a newer build wrote the
@@ -482,7 +507,10 @@ impl Family {
     fn list_newest_manifest(&self) -> Result<Option<(Manifest, usize)>, FamilyError> {
         let mut skipped = 0;
         let mut vanished = false;
-        let listed = numbered_desc(&self.layout.dir, MANIFEST_PREFIX)?;
+        let listed = match numbered_desc(&self.layout.dir, MANIFEST_PREFIX) {
+            Err(_) if self.is_removed() => Vec::new(),
+            listed => listed?,
+        };
         #[cfg(test)]
         tests::AFTER_MANIFEST_LIST.with(|slot| {
             let callback = slot.borrow_mut().take();
@@ -544,6 +572,35 @@ impl Layout {
         Self {
             dir: dir.to_path_buf(),
         }
+    }
+
+    /// The folders every open family has besides its own.
+    fn folders(&self) -> [PathBuf; 5] {
+        [
+            self.segments_dir(),
+            self.tmp_dir(),
+            self.checkouts_dir(),
+            self.leases_dir(),
+            self.incoming_dir(),
+        ]
+    }
+
+    /// Makes the family's folder and [`Self::folders`] again where they are
+    /// missing. The folder that holds every family is not made: it is
+    /// missing when its volume is not connected.
+    fn create_missing(&self) -> Result<(), FamilyError> {
+        for dir in std::iter::once(self.dir.clone()).chain(self.folders()) {
+            if dir.is_dir() {
+                continue;
+            }
+            match std::fs::create_dir(&dir) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(FamilyError::io(&dir)(error));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn writer_lock(&self) -> PathBuf {

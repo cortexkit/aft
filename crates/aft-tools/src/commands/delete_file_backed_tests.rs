@@ -26,9 +26,7 @@ impl Fixture {
         let mut config = crate::config::Config::default();
         config.project_root = Some(project.path().to_path_buf());
         let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
-        ctx.backup()
-            .lock()
-            .set_storage_dir(storage.path().into(), 24);
+        ctx.backup().lock().set_storage_dir(storage.path().into());
         Self {
             _project: project,
             storage,
@@ -72,7 +70,7 @@ fn backed_delete_commits_one_full_sync_before_unlink_and_restores_after_restart(
     assert!(response.success, "{:?}", response.data);
     assert!(!fixture.tree.path().exists());
     let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
-    reopened.set_storage_dir(fixture.storage.path().into(), 24);
+    reopened.set_storage_dir(fixture.storage.path().into());
     reopened
         .restore_last_operation(crate::protocol::DEFAULT_SESSION_ID)
         .unwrap();
@@ -148,7 +146,7 @@ fn assert_capture_expires(files: usize) {
         )
         .is_empty());
     let mut reopened = aft_engine::test_bridge::search_misc::backup::new_for_test();
-    reopened.set_storage_dir(fixture.storage.path().into(), 24);
+    reopened.set_storage_dir(fixture.storage.path().into());
     assert!(reopened
         .history(crate::protocol::DEFAULT_SESSION_ID, fixture.tree.path())
         .is_empty());

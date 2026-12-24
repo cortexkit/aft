@@ -49,16 +49,6 @@
       "locked": { "value": "tap_and_check", "line": "Cards need you to verify it's you" }
     }
   },
-  "/properties/github/properties/shim": {
-    "x-ck-bound": "raise_only",
-    "x-ck-ordering": [false, true],
-    "x-ck-safety": {
-      "open": { "value": false, "line": "Agents use GitHub with your own sign-in" },
-      "balanced": { "value": true, "line": "Agents post on GitHub as their own bot" },
-      "careful": { "value": true, "line": "Agents post on GitHub as their own bot" },
-      "locked": { "value": true, "line": "Agents post on GitHub as their own bot" }
-    }
-  },
   "/properties/bash/properties/project_filters": {
     "x-ck-bound": "raise_only",
     "x-ck-ordering": ["always", "trusted_only"],

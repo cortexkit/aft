@@ -3,7 +3,9 @@
 //! failure marker: the shared launcher calls back into the hooks here, and
 //! writes no reason code of its own (caller-owned reason delivery).
 
-use super::{LaunchArgs, SandboxLaunchError};
+#[cfg(target_os = "linux")]
+use super::report_sink;
+use super::{report_sink::ReportSink, LaunchArgs, SandboxLaunchError};
 use aft::sandbox_profile::SandboxProfile;
 #[cfg(target_os = "macos")]
 use aft::sandbox_profile::WorkerGhFence;
@@ -35,6 +37,7 @@ const PASSED_DESCRIPTORS: [RawFd; 2] = [3, 4];
 pub(super) fn launch(
     args: &LaunchArgs,
     profile: &SandboxProfile,
+    reports: ReportSink,
 ) -> Result<(), SandboxLaunchError> {
     let backend = NativeBackend::current();
     let translated = native_profile::native_profile(profile, backend)
@@ -46,11 +49,13 @@ pub(super) fn launch(
         .filter(|&fd| Some(fd) != args.failure_fd && descriptor_open(fd))
         .collect::<Vec<_>>();
     // The failure channel stays writable in this process for AFT's marker,
-    // and the shared launcher closes it in the target.
+    // and the report file for its report. The shared launcher closes both in
+    // the target.
     let caller_fds = args
         .failure_fd
         .filter(|&fd| fd >= 3 && descriptor_open(fd))
         .into_iter()
+        .chain(reports.descriptor())
         .collect::<Vec<_>>();
     let profile_fd = stage_profile(&translated, &rules).map_err(|error| {
         SandboxLaunchError::unavailable(format!("cannot stage the sandbox profile: {error}"))
@@ -62,7 +67,14 @@ pub(super) fn launch(
     }
     argv.push("--".into());
     argv.extend(args.command.iter().cloned());
-    let mut hooks = OuterHooks::new(profile, &translated);
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
+    let mut reentry = vec![OsString::from(REENTRY_PREFIX)];
+    let mut hooks = OuterHooks::new(profile, &translated, reports);
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = report_sink::inner_number(&hooks.reports) {
+        hooks.inner_report_fd = Some(fd);
+        reentry.extend(["--report-fd".into(), fd.to_string().into()]);
+    }
     #[cfg(target_os = "linux")]
     session_env::set_for_planning(profile);
     // SAFETY: `aft sandbox-launch` runs before logging, threads or any other
@@ -71,7 +83,7 @@ pub(super) fn launch(
     let result = unsafe {
         native::run_launcher_with(
             argv,
-            &[OsString::from(REENTRY_PREFIX)],
+            &reentry,
             false,
             LaunchPhase::Outer,
             ReasonDelivery::Caller,
@@ -109,7 +121,24 @@ pub(super) fn run_inner(args: &LaunchArgs, raw: Vec<OsString>) -> Result<(), San
             "--bwrap-inner needs its setup descriptor",
         ));
     }
-    let mut hooks = InnerHooks::default();
+    // The shared launcher doesn't know AFT's report option, which comes first.
+    // As a caller's descriptor, the report is closed in the target.
+    let raw = match args.report_fd {
+        Some(_) => raw.into_iter().skip(2).collect(),
+        None => raw,
+    };
+    let report_fd = args.report_fd.filter(|&fd| {
+        fd >= 3
+            && descriptor_open(fd)
+            && Some(fd) != args.profile_fd
+            && Some(fd) != args.setup_fd
+            && !args.keep_fds.contains(&fd)
+    });
+    let caller_fds = report_fd.into_iter().collect::<Vec<_>>();
+    let mut hooks = InnerHooks {
+        reports: ReportSink::inherited(report_fd),
+        error: None,
+    };
     // SAFETY: as for the outer launch; bubblewrap started this process with
     // only the descriptors named in its trusted re-entry arguments.
     let result = unsafe {
@@ -119,7 +148,7 @@ pub(super) fn run_inner(args: &LaunchArgs, raw: Vec<OsString>) -> Result<(), San
             false,
             LaunchPhase::Inner,
             ReasonDelivery::Caller,
-            &[],
+            &caller_fds,
             &mut hooks,
         )
     };
@@ -140,7 +169,7 @@ fn descriptor_open(fd: RawFd) -> bool {
 
 /// Hand the translated profile to the shared launcher through an anonymous
 /// file, so it never appears in a process listing or on a stable path.
-fn stage_profile(
+pub(super) fn stage_profile(
     profile: &native::SandboxProfile,
     rules: &native::SandboxOptionalRules,
 ) -> std::io::Result<RawFd> {
@@ -222,13 +251,19 @@ struct OuterHooks<'a> {
     #[cfg(target_os = "linux")]
     fell_back: bool,
     error: Option<SandboxLaunchError>,
-    /// Report lines collected instead of printed, for tests.
-    #[cfg(test)]
-    captured: Option<Vec<String>>,
+    reports: ReportSink,
+    /// The descriptor number under which the launcher inside bubblewrap finds
+    /// the report file.
+    #[cfg(target_os = "linux")]
+    inner_report_fd: Option<RawFd>,
 }
 
 impl<'a> OuterHooks<'a> {
-    fn new(profile: &'a SandboxProfile, translated: &native::SandboxProfile) -> Self {
+    fn new(
+        profile: &'a SandboxProfile,
+        translated: &native::SandboxProfile,
+        reports: ReportSink,
+    ) -> Self {
         let _ = translated;
         Self {
             profile,
@@ -241,22 +276,16 @@ impl<'a> OuterHooks<'a> {
             #[cfg(target_os = "linux")]
             fell_back: false,
             error: None,
-            #[cfg(test)]
-            captured: None,
+            reports,
+            #[cfg(target_os = "linux")]
+            inner_report_fd: None,
         }
-    }
-
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
-    fn emit(&mut self, line: String) {
-        #[cfg(test)]
-        if let Some(captured) = self.captured.as_mut() {
-            captured.push(line);
-            return;
-        }
-        eprintln!("{line}");
     }
 
     fn record_failure(&mut self, reason: FailureReason, detail: &str) -> ExitCode {
+        // Lines remain only if the launch was refused before the sandbox
+        // applied. They belong next to the refusal.
+        self.reports.print();
         let error = launch_error(reason, detail);
         let code = exit_code(&error);
         self.error = Some(error);
@@ -307,9 +336,11 @@ impl LaunchHooks for OuterHooks<'_> {
                     dropped,
                     &self.no_search_dirs,
                 );
-                self.emit(line);
+                self.reports.add(line);
             }
-            LaunchEvent::SignalScope { scope, .. } => self.emit(reports::signal_line(*scope)),
+            LaunchEvent::SignalScope { scope, .. } => {
+                self.reports.add(reports::signal_line(*scope));
+            }
             LaunchEvent::LandlockReport {
                 profile,
                 unenforced,
@@ -321,7 +352,7 @@ impl LaunchHooks for OuterHooks<'_> {
                     profile,
                     unenforced,
                 );
-                self.emit(line);
+                self.reports.add(line);
             }
             _ => {}
         }
@@ -331,7 +362,12 @@ impl LaunchHooks for OuterHooks<'_> {
 
     #[cfg(target_os = "linux")]
     fn before_bubblewrap(&mut self, _plan: &native::MountPlan<'_>) -> Result<(), HookError> {
-        prepare_bubblewrap(self.profile).map_err(HookError::new)
+        prepare_bubblewrap(self.profile).map_err(HookError::new)?;
+        // From here on this process starts only bubblewrap, never the target.
+        if let Some((from, to)) = self.reports.descriptor().zip(self.inner_report_fd) {
+            report_sink::pass_to_inner(from, to);
+        }
+        Ok(())
     }
 
     fn deny_checks(&self) -> DenyChecks {
@@ -347,9 +383,9 @@ impl LaunchHooks for OuterHooks<'_> {
             if self.profile.mode == aft::config::SandboxMode::Credentials
                 && self.profile.worker_gh_fence == Some(WorkerGhFence::Unenforced)
             {
-                self.emit("sandbox-launch: profile=credentials unenforced=[operator gh fence: unenforced (credentials profile)]".to_string());
+                self.reports.add("sandbox-launch: profile=credentials unenforced=[operator gh fence: unenforced (credentials profile)]".to_string());
             }
-            verify_canaries(native_profile::canary_paths(self.profile))
+            verify_canaries(native_profile::canary_paths(self.profile))?;
         }
         #[cfg(target_os = "linux")]
         {
@@ -359,8 +395,10 @@ impl LaunchHooks for OuterHooks<'_> {
                     .must_be_denied
                     .iter()
                     .chain(checks.denied_when_mounts_apply.into_iter().flatten()),
-            )
+            )?;
         }
+        self.reports.publish();
+        Ok(())
     }
 
     fn on_failure(&mut self, error: &LaunchError) -> ExitCode {
@@ -394,13 +432,12 @@ pub(super) fn check_bubblewrap_profile(profile: &SandboxProfile) -> Result<(), S
     reports::check_worker_read_broker_socket(profile)
 }
 
-/// Hooks of the launcher re-entered inside bubblewrap. Its report lines are
-/// held until AFT's canary check passes, so a refused worker prints only the
-/// refusal, as before.
+/// Hooks of the launcher re-entered inside bubblewrap. A launch that is refused
+/// here prints only the refusal.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct InnerHooks {
-    staged: Vec<String>,
+    reports: ReportSink,
     error: Option<SandboxLaunchError>,
 }
 
@@ -409,20 +446,22 @@ impl LaunchHooks for InnerHooks {
     fn report(&mut self, event: &LaunchEvent<'_>) {
         match event {
             LaunchEvent::SignalScope { scope, .. } => {
-                self.staged.push(reports::signal_line(*scope))
+                self.reports.add(reports::signal_line(*scope));
             }
             LaunchEvent::LandlockReport {
                 profile,
                 unenforced,
                 ..
-            } => self
-                .staged
-                .extend(reports::inner_landlock_line(profile, unenforced)),
+            } => {
+                if let Some(line) = reports::inner_landlock_line(profile, unenforced) {
+                    self.reports.add(line);
+                }
+            }
             LaunchEvent::MountReport {
                 profile,
                 unenforced,
                 ..
-            } => self.staged.push(reports::mount_line(profile, unenforced)),
+            } => self.reports.add(reports::mount_line(profile, unenforced)),
             _ => {}
         }
     }
@@ -439,9 +478,7 @@ impl LaunchHooks for InnerHooks {
                 .iter()
                 .chain(checks.denied_when_mounts_apply.into_iter().flatten()),
         )?;
-        for line in self.staged.drain(..) {
-            eprintln!("{line}");
-        }
+        self.reports.publish();
         Ok(())
     }
 

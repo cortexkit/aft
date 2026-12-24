@@ -6,8 +6,9 @@
 //! shared crate, which names only what the operating system enforces, so each
 //! AFT concept becomes one or more mechanism fields here. The translation is
 //! per backend because AFT's Seatbelt and Linux renderers used different
-//! subsets of the same profile (for example, Credentials on macOS rendered only
-//! its read denies, while Linux also enforced its write denies).
+//! subsets of the same profile (for example, Credentials on macOS renders only
+//! its read denies and protected folders, while Linux also enforces its other
+//! write denies).
 #![cfg(unix)]
 
 use crate::config::SandboxMode;
@@ -80,7 +81,7 @@ pub fn native_profile(
             .data_policy
             .session_task_read_dir
             .as_ref()
-            .map(|dir| session_task_reads(dir)),
+            .map(|dir| session_task_reads(dir, backend)),
     };
     let mut translated = native::SandboxProfile {
         deny_process_inspection: profile.secret_proxy,
@@ -122,13 +123,13 @@ pub fn native_profile(
         NativeBackend::Seatbelt => {
             if mode == SandboxMode::Credentials {
                 // AFT's Credentials Seatbelt profile renders only its read
-                // denies (as read and write denies), its prefixes, the
-                // ancestors of both, socket denies and keychain item lookups.
+                // denies (as read and write denies), its prefixes, protected
+                // folders, the ancestors of all three, socket denies and
+                // keychain item lookups.
                 translated.deny_process_inspection = false;
                 translated.deny_authorization_services = false;
                 translated.case_insensitive_nested_write_denies = false;
                 translated.keychain_deny.clear();
-                translated.write_deny_nested.clear();
                 let read_deny = &profile.read_deny;
                 translated
                     .write_deny
@@ -256,14 +257,28 @@ fn check_local_secret_support(
     Ok(())
 }
 
-fn session_task_reads(dir: &Path) -> native::ReadableNames {
-    use crate::bash_background::persistence::{readable_task_file_names, TaskLayout};
+fn session_task_reads(dir: &Path, backend: NativeBackend) -> native::ReadableNames {
+    use crate::bash_background::persistence::{
+        is_task_record_name, readable_task_file_names, TaskLayout,
+    };
+    // Linux grants the file that a name stands for while the sandbox is set up.
+    // AFT replaces a task's record at every state change, also during that
+    // setup: bubblewrap then can't mount it and the command doesn't start, and
+    // a grant that did succeed would show an old state. Seatbelt checks the
+    // name at each access, so macOS keeps the record.
+    let names = |layout| {
+        let mut names = readable_task_file_names(layout);
+        if backend == NativeBackend::Linux {
+            names.retain(|name| !is_task_record_name(layout, name));
+        }
+        names
+    };
     native::ReadableNames {
         dir: dir.to_path_buf(),
         prefix: TASK_ID_PREFIX.to_string(),
         hex_digits: TASK_ID_HEX_DIGITS,
-        directory_names: readable_task_file_names(TaskLayout::Directory),
-        flat_names: readable_task_file_names(TaskLayout::Flat),
+        directory_names: names(TaskLayout::Directory),
+        flat_names: names(TaskLayout::Flat),
         max_entries: MAX_SESSION_READ_TASKS,
     }
 }

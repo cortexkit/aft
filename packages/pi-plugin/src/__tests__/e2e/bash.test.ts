@@ -176,14 +176,15 @@ maybeDescribe("e2e bash command (Pi adapter + bridge + Rust)", () => {
   ): Promise<Record<string, unknown>> {
     const launched = await h.bridge.send("bash", args);
     expect(launched.success).toBe(true);
-    // A fast command can finish before the spawn reply is built; bash_status
-    // below reads the finished task either way.
-    expect(["running", "completed"]).toContain(String(launched.status));
+    // A fast command can finish, and a very short timeout can already stop the
+    // command, before the spawn reply is built; bash_status below reads the
+    // finished task either way.
+    expect(["running", "killing", "completed", "timed_out"]).toContain(String(launched.status));
     const taskId = launched.task_id as string;
     const started = Date.now();
     while (Date.now() - started < 5_000) {
       const status = await h.bridge.send("bash_status", { task_id: taskId });
-      if (status.status !== "running") return status;
+      if (status.status !== "running" && status.status !== "killing") return status;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     throw new Error(`timed out waiting for ${taskId}`);

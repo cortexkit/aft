@@ -32,23 +32,30 @@ use subc_protocol::manifest::ProviderRole;
 
 use crate::db::github_read_cache::{invalidate_github_read_cache_resource, GithubReadResourceKind};
 
+mod unbound_safe;
 #[path = "gh_shim/user_config.rs"]
 mod user_config;
 use subc_protocol::{BindIdentity, RouteTarget};
 pub use user_config::configured_connection_file;
 #[cfg(test)]
 use user_config::configured_connection_file_from;
-use user_config::{connection_file_from_config_doc, read_user_config_doc};
+use user_config::{connection_file_for_route, read_user_config_doc};
 
 mod api_rules;
+#[doc(hidden)]
+pub mod automatic;
 mod bypass_audit;
 mod cache_delete;
 mod captured_dispatch;
+#[doc(hidden)]
+pub mod command_list;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod governed_state;
+mod graphql_files;
 mod manifest_acceptance;
 mod native_commands;
+use graphql_files::graphql_query_is_read_only;
 use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
 #[cfg(test)]
@@ -68,10 +75,12 @@ mod origin_remote;
 mod prefrontal_route;
 #[doc(hidden)]
 pub mod read_contract;
+mod real_gh;
 mod rename_guard;
 mod repo_scope;
 mod rung_cache;
 mod secret_list;
+mod speech_policy;
 mod thread_target;
 mod ticket_repository;
 #[doc(hidden)]
@@ -83,6 +92,7 @@ pub(crate) mod vocabulary;
 mod worker_reads;
 mod worker_state;
 mod workflow_approval;
+mod write_names;
 #[cfg(unix)]
 #[doc(hidden)]
 pub use worker_state::seed_worker_state;
@@ -90,22 +100,34 @@ pub(crate) use worker_state::verified_worker_read_repository;
 
 use api_rules::{
     api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
-    is_api_tuple, ApiRequestShape,
+    is_api_tuple, nested_action, ApiRequestShape,
 };
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
-use repo_scope::{canonical_repository_key, valid_repository_component};
+use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
+use repo_scope::{
+    attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
+};
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+use speech_policy::validate_speech_policy;
+pub(crate) use speech_policy::{
+    capture_speech_policy, speech_start_classification, validate_speech_policy_for,
+};
+#[cfg(test)]
+use speech_policy::{capture_speech_policy_at, verified_speech_manifest_at};
+use write_names::{account_write_description, write_command};
 
 use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
 
+use unbound_safe::{help_requested, is_unbound_safe};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
-    review_thread_mutation,
+    review_thread_mutation, takes_next_argument,
 };
 
 #[cfg(test)]
@@ -396,6 +418,8 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
     "search code",
     "search commits",
     "cache list",
+    "discussion list",
+    "discussion view",
 ];
 /// Commands that may pass through to upstream `gh` even when the repository
 /// they name has no bot binding. The shim allows the tuples listed here,
@@ -728,13 +752,11 @@ impl Rung {
     }
 }
 
-/// Return true when the process was invoked through the `gh` symlink or the
+/// Return true when the process was invoked through the `gh` entry or the
 /// explicit `aft gh-shim` development entry point. This is public so the binary
 /// can perform it before its own global `--version` and `--subc` scans.
 pub fn is_shim_invocation(program: &OsStr, args: &[OsString]) -> bool {
-    Path::new(program)
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("gh"))
+    crate::gh_shim_paths::started_as_gh(Some(program))
         || args.first().is_some_and(|arg| arg == OsStr::new("gh-shim"))
 }
 
@@ -751,15 +773,16 @@ pub fn is_shim_invocation_from_env() -> bool {
 /// to upstream stderr.
 pub fn run_from_env() -> i32 {
     crate::reader_floor::register_cache_hooks();
+    if crate::gh_shim_paths::refuses_every_command() {
+        eprintln!("{}", crate::gh_shim_paths::GH_SHIM_VERIFICATION_REFUSAL);
+        return REFUSAL_EXIT_STATUS;
+    }
     let mut argv = std::env::args_os();
     let Some(program) = argv.next() else {
         return refuse(RefusalCode::NoRealGh, "the executing image was unavailable");
     };
     let raw_args = argv.collect::<Vec<_>>();
-    let shim_args = if Path::new(&program)
-        .file_name()
-        .is_some_and(|name| name == OsStr::new("gh"))
-    {
+    let shim_args = if crate::gh_shim_paths::started_as_gh(Some(&program)) {
         raw_args
     } else {
         raw_args.into_iter().skip(1).collect()
@@ -812,6 +835,10 @@ fn run_with_native(
         );
     }
     let paths = StatePaths::from_process();
+    let _owner = match automatic::enter(args, &paths, &mut native_dispatch) {
+        Ok(owner) => owner,
+        Err(status) => return status,
+    };
     if is_reserved_self_report(args) {
         print_self_report(&paths, status_audit_requested(args));
         return 0;
@@ -1020,14 +1047,17 @@ fn run_with_native(
     }
     let determination = determine_rung(&paths, &target, &cwd, now);
     if determination.record.rung != Rung::R3 {
-        let disposition = match manifest_guard.observe(now) {
-            ManifestResolution::Active(manifest) => non_r3_governance_disposition(
-                &cwd,
-                &target,
-                &determination,
-                args,
-                &manifest,
-                current_platform(),
+        let (disposition, built_in) = match manifest_guard.observe(now) {
+            ManifestResolution::Active(manifest) => (
+                non_r3_governance_disposition(
+                    &cwd,
+                    &target,
+                    &determination,
+                    args,
+                    &manifest,
+                    current_platform(),
+                ),
+                manifest.is_built_in(),
             ),
             ManifestResolution::Regressed { manifest, problem } => {
                 if let Some(status) = captured_now() {
@@ -1061,7 +1091,7 @@ fn run_with_native(
             }
             GovernanceDisposition::Unclassified { manifest_version } => refuse(
                 RefusalCode::Unclassified,
-                &unclassified_refusal_text(args, manifest_version),
+                &command_list::texts::undeclared_in(args, built_in, manifest_version),
             ),
             GovernanceDisposition::Destructive => refuse_destructive(),
             GovernanceDisposition::Delegate | GovernanceDisposition::Ready => {
@@ -1223,8 +1253,7 @@ where
                 return dispatch_operator_row_admin(
                     args,
                     &tuple,
-                    manifest.manifest_version,
-                    &manifest.detectors,
+                    manifest,
                     paths,
                     now,
                     delegate_to_upstream,
@@ -1342,7 +1371,7 @@ where
         }
         Classification::Unclassified => refuse(
             RefusalCode::Unclassified,
-            &unclassified_refusal_text(args, manifest.manifest_version),
+            &command_list::texts::undeclared(args, manifest),
         ),
         Classification::Destructive => refuse_destructive(),
     }
@@ -1365,8 +1394,7 @@ use native_guard::{operator_bypass_requested, refuse_bypass_bot_credentials};
 fn dispatch_operator_row_admin<F>(
     args: &[OsString],
     tuple: &str,
-    manifest_version: u64,
-    detectors: &Detectors,
+    manifest: &Manifest,
     paths: &StatePaths,
     now: u64,
     delegate_to_upstream: F,
@@ -1374,6 +1402,7 @@ fn dispatch_operator_row_admin<F>(
 where
     F: FnOnce(&[OsString]) -> i32,
 {
+    let detectors = &manifest.detectors;
     let row_text = match tuple {
         "pr edit" => LabelTarget::PullRequest.row_text(),
         _ => OPERATOR_LABEL_CREATE_ROW_TEXT,
@@ -1381,9 +1410,7 @@ where
     if !operator_bypass_requested() {
         return refuse(
             RefusalCode::Unclassified,
-            &format!(
-                "verb \"{tuple}\" has no bot-speech route in manifest {manifest_version}; {row_text}"
-            ),
+            &command_list::texts::no_bot_route(tuple, row_text, manifest),
         );
     }
     match tuple {
@@ -1687,64 +1714,6 @@ fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
     )
 }
 
-/// The name a write goes by in its refusal and audit line.
-fn write_command(args: &[OsString]) -> String {
-    let Some((verb, subcommand, head_index)) = command_head(args) else {
-        return "this invocation".to_string();
-    };
-    if verb == "api" {
-        return match api_request_shape(&args[head_index..]) {
-            Some(shape) => format!("api:{}:{}", shape.effective_method(), shape.path),
-            None => verb,
-        };
-    }
-    verb_tuple(verb, subcommand)
-}
-
-/// True when `args` may run under the operator's login even though what it
-/// names has no bot binding: a known read, a command that acts only on the
-/// local machine (`UNBOUND_SAFE_COMMANDS`), or a `gh api` read. Everything
-/// else, including a verb or subcommand this build does not recognise and any
-/// `gh auth` use that reveals or changes the operator's credentials, is not
-/// safe.
-fn is_unbound_safe(args: &[OsString]) -> bool {
-    if has_exact_flag(args, "--help") {
-        // Upstream `gh` prints help and runs nothing.
-        return true;
-    }
-    let Some((verb, subcommand, head_index)) = command_head(args) else {
-        // No verb: upstream `gh` prints help or its version. An argument the
-        // shim cannot read might hide a verb, so it is not safe.
-        return args.iter().all(|arg| arg.to_str().is_some());
-    };
-    // A flag before the verb is one the shim does not model: its value could
-    // be what `command_head` took for the verb, so the real verb is unknown.
-    if args[..head_index]
-        .iter()
-        .any(|arg| arg.to_str().is_none_or(|value| value.starts_with('-')))
-    {
-        return false;
-    }
-    if operator_credential_use(args).is_some() {
-        return false;
-    }
-    if verb == "api" {
-        return !api_invocation_writes(&args[head_index..]);
-    }
-    if verb == "browse" {
-        // One location argument at most (read as the subcommand); a second
-        // positional is something the shim does not model.
-        return has_exact_flag(args, "--no-browser") && nested_action(args).is_none();
-    }
-    let tuple = verb_tuple(verb, subcommand);
-    if NESTED_ACTION_GROUPS.contains(&tuple.as_str()) {
-        return matches!(nested_action(args).as_deref(), Some("list" | "view"));
-    }
-    READ_ONLY_ACTION_TUPLES.contains(&tuple.as_str())
-        || UNBOUND_SAFE_COMMANDS.contains(&tuple.as_str())
-        || local_text::UNBOUND_TUPLES.contains(&tuple.as_str())
-}
-
 /// How a `gh auth` command touches the operator's credentials.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CredentialUse {
@@ -1761,7 +1730,7 @@ enum CredentialUse {
 /// credentials, or `None` when it does not: `auth status` without a token
 /// flag, `gh auth` alone (help), or any other verb.
 fn operator_credential_use(args: &[OsString]) -> Option<(String, CredentialUse)> {
-    if has_exact_flag(args, "--help") {
+    if help_requested(args) {
         return None;
     }
     let (verb, subcommand, head_index) = command_head(args)?;
@@ -1861,7 +1830,7 @@ enum AuthStatusAnswer {
 /// `--show-token`) stay on the operator-credential refusal path, and
 /// `--help` stays with the real `gh`, which only prints help.
 fn is_local_auth_status(args: &[OsString]) -> bool {
-    if has_exact_flag(args, "--help") {
+    if help_requested(args) {
         return false;
     }
     let Some((verb, Some(subcommand), head_index)) = command_head(args) else {
@@ -1983,8 +1952,14 @@ where
     let mut unavailable = Vec::new();
 
     let manifest_line = match &manifest {
+        ManifestResolution::Active(manifest) if manifest.is_built_in() => {
+            command_list::texts::AUTH_STATUS_LINE.to_string()
+        }
         ManifestResolution::Active(manifest) => {
-            format!("version {}, signature verified", manifest.manifest_version)
+            format!(
+                "Routing manifest: version {}, signature verified",
+                manifest.manifest_version
+            )
         }
         ManifestResolution::Regressed { manifest, problem } => {
             unavailable.push(format!(
@@ -1992,7 +1967,7 @@ where
                 problem.status_label()
             ));
             format!(
-                "failed verification: {} (last valid version {} is cached)",
+                "Routing manifest: failed verification: {} (last valid version {} is cached)",
                 problem.status_label(),
                 manifest.manifest_version
             )
@@ -2002,7 +1977,10 @@ where
                 "Governed writes unavailable: the installed routing manifest failed verification ({})",
                 problem.status_label()
             ));
-            format!("failed verification: {}", problem.status_label())
+            format!(
+                "Routing manifest: failed verification: {}",
+                problem.status_label()
+            )
         }
         ManifestResolution::Dormant => unreachable!("a dormant shim passes auth status through"),
     };
@@ -2045,7 +2023,7 @@ where
         repository.as_deref().unwrap_or("none")
     ));
     text.push_str(&format!("  {identity_line}\n"));
-    text.push_str(&format!("  - Routing manifest: {manifest_line}\n"));
+    text.push_str(&format!("  - {manifest_line}\n"));
     text.push_str(&format!("  - Governed routing: {routing_line}\n"));
     // Reads are classified mechanical and handed to the real `gh` unchanged
     // (see `classify` and `is_unbound_safe`), so they use whatever login the
@@ -2072,7 +2050,7 @@ fn auth_status_routing_problem(
     config_doc: Option<&str>,
     now: u64,
 ) -> Result<String, (String, String)> {
-    let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
+    let Some(connection_file) = connection_file_for_route(config_doc) else {
         return Err((
             "no governance connection file is configured".to_string(),
             "Governed GitHub writes are not set up. Ask the person to connect this session to the service that authorizes them."
@@ -2123,33 +2101,6 @@ fn auth_status_routing_problem(
             "Governed writes unavailable: governed routing is unavailable: the last rung recorded was {rung} ({causes}), not R3"
         ),
     ))
-}
-
-/// The third positional word (`add` in `gh repo deploy-key add key.pub`).
-fn nested_action(args: &[OsString]) -> Option<String> {
-    let mut skip_next = false;
-    args.iter()
-        .filter_map(|arg| arg.to_str())
-        .filter(|value| {
-            if std::mem::take(&mut skip_next) {
-                return false;
-            }
-            if matches!(*value, "--repo" | "-R" | "--hostname" | "--config-dir") {
-                skip_next = true;
-                return false;
-            }
-            !value.starts_with('-')
-        })
-        .nth(2)
-        .map(str::to_ascii_lowercase)
-}
-
-/// Admit only inline documents consisting entirely of query operations.
-/// External payloads and unknown argv forms cannot establish that the actual
-/// document sent by gh is the one inspected here, so they fail closed.
-fn graphql_query_is_read_only(args: &[OsString]) -> bool {
-    api_rules::inline_graphql_queries(args)
-        .is_some_and(|queries| queries.into_iter().all(graphql_document_is_read_only))
 }
 
 fn graphql_document_is_read_only(document: &str) -> bool {
@@ -2264,20 +2215,6 @@ fn write_target(args: &[OsString], target: &TargetRepository, cwd: &Path) -> Wri
                     .to_string(),
             ),
         },
-    }
-}
-
-fn account_write_description(tuple: &str, named: Option<&str>) -> String {
-    match (tuple, named) {
-        ("repo create", Some(named)) => format!("creates the new repository {named}"),
-        ("repo create", None) => "creates a new repository".to_string(),
-        ("repo fork", Some(named)) => format!("forks {named} into the caller's account"),
-        ("repo fork", None) => "creates a fork in the caller's account".to_string(),
-        _ if tuple.starts_with("gist ") => "acts on the caller's gists".to_string(),
-        _ if tuple.starts_with("project ") => {
-            "acts on a project owned by a user or organization".to_string()
-        }
-        _ => "changes the caller's account keys".to_string(),
     }
 }
 
@@ -2742,7 +2679,7 @@ fn determine_rung_for_target(
         return RungDetermination::r1(now, R1Reason::DisabledByConfig);
     }
 
-    let Some(connection_file) = connection_file_from_config_doc(config_doc.unwrap_or("")) else {
+    let Some(connection_file) = connection_file_for_route(config_doc) else {
         // R1 has no daemon dial and no durable determination write.
         return RungDetermination::r1(now, R1Reason::AbsentOrUnparseable);
     };
@@ -3385,7 +3322,7 @@ struct Manifest {
     bindings: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     worker_reads: Vec<TupleDecl>,
-    /// Who decided `bindings`. Never part of the signed or stored list.
+    /// Who decided `bindings`, and with it which list this is. Never stored.
     #[serde(skip)]
     owner_source: live_owners::OwnerSource,
 }
@@ -3442,7 +3379,7 @@ impl Manifest {
             if let Some(platform) = rule
                 .platform
                 .iter()
-                .find(|platform| !matches!(platform.as_str(), "macos" | "linux"))
+                .find(|platform| !matches!(platform.as_str(), "macos" | "linux" | "windows"))
             {
                 return Err(format!(
                     "api rule {} {} names unknown host platform {platform}",
@@ -4271,6 +4208,9 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
         // the active user or account. Therefore this invocation is mechanical.
         return Classification::Mechanical;
     };
+    if api_rules::command_is_hidden(args) {
+        return Classification::Unclassified;
+    }
     if verb == "help" {
         // `gh help <command>` only renders upstream CLI help and has no GitHub-side effects.
         return Classification::Mechanical;
@@ -4556,131 +4496,6 @@ fn attach_invocation(
     Ok(request)
 }
 
-type CapturedSpeechPolicy = (
-    crate::gh_shim_speech::model::PolicySnapshot,
-    BTreeMap<String, String>,
-    u64,
-);
-
-pub(crate) fn capture_speech_policy(
-) -> Result<Option<CapturedSpeechPolicy>, crate::gh_shim_speech::Refusal> {
-    capture_speech_policy_at(&StatePaths::from_process().for_daemon())
-}
-
-fn capture_speech_policy_at(
-    paths: &StatePaths,
-) -> Result<Option<CapturedSpeechPolicy>, crate::gh_shim_speech::Refusal> {
-    use crate::gh_shim_speech::{Code, Refusal};
-    use sha2::Digest;
-    if !paths.manifest.exists()
-        && !paths.last_valid_manifest.exists()
-        && !paths.version_high_water.exists()
-    {
-        return Ok(None);
-    }
-    let high: VersionHighWater = fs::read(&paths.version_high_water)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(|high: &VersionHighWater| high.newest_accepted_version > 0)
-        .ok_or_else(|| Refusal::new(Code::PolicyDenied, "manifest_rollback"))?;
-    let accepted: LastValidManifest = fs::read(&paths.last_valid_manifest)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let bytes = accepted.signed_envelope;
-    let current = fs::read(&paths.manifest)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    let manifest = verified_speech_manifest_at(&bytes, paths)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    if manifest.manifest_version != high.newest_accepted_version {
-        return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-    }
-    if bytes != current
-        || serde_json::to_value(&accepted.manifest).ok() != serde_json::to_value(&manifest).ok()
-    {
-        return Err(Refusal::new(
-            Code::AuthorityUnavailable,
-            "current_manifest_unverifiable",
-        ));
-    }
-    Ok(Some((
-        crate::gh_shim_speech::model::PolicySnapshot {
-            artifact_id: manifest.artifact_id.clone(),
-            version: manifest.manifest_version,
-            digest: sha2::Sha256::digest(&bytes).to_vec(),
-            signed_envelope: bytes,
-        },
-        manifest.bindings,
-        high.newest_accepted_version,
-    )))
-}
-
-fn verified_speech_manifest_at(
-    bytes: &[u8],
-    paths: &StatePaths,
-) -> Result<Manifest, crate::gh_shim_speech::Refusal> {
-    let invalid = |check| {
-        crate::gh_shim_speech::snapshot_invalid(
-            "gh_shim::verified_speech_manifest",
-            check,
-            json!({"envelope_bytes": bytes.len()}),
-        )
-    };
-    let envelope: SignedManifest =
-        serde_json::from_slice(bytes).map_err(|_| invalid("envelope_json"))?;
-    if envelope.artifact_id != MANIFEST_ARTIFACT_ID {
-        return Err(invalid("artifact_id"));
-    }
-    if envelope.envelope_version != ENVELOPE_VERSION {
-        return Err(invalid("envelope_version"));
-    }
-    let pin = trust_root::read(paths).map_err(|_| invalid("envelope_verification"))?;
-    let verified =
-        verify_manifest_envelope(&envelope, &pin).map_err(|_| invalid("envelope_verification"))?;
-    let manifest = verified.manifest;
-    manifest
-        .validate()
-        .map_err(|_| invalid("manifest_validation"))?;
-    if manifest.schema_floor < SCHEMA_FLOOR {
-        return Err(invalid("schema_floor"));
-    }
-    if manifest.issued_at_unix_secs > unix_seconds() + ISSUED_AT_FUTURE_SKEW.as_secs() {
-        return Err(invalid("issued_at_in_future"));
-    }
-    Ok(manifest)
-}
-
-pub(crate) fn speech_start_classification(
-    snapshot: &crate::gh_shim_speech::model::PolicySnapshot,
-    args: &[OsString],
-) -> Result<bool, crate::gh_shim_speech::Refusal> {
-    use sha2::Digest;
-    let paths = StatePaths::from_process();
-    let mut manifest = verified_speech_manifest_at(&snapshot.signed_envelope, &paths)?;
-    live_owners::view(&paths).apply(&mut manifest);
-    if snapshot.version != manifest.manifest_version
-        || snapshot.artifact_id != manifest.artifact_id
-        || snapshot.digest.as_slice() != sha2::Sha256::digest(&snapshot.signed_envelope).as_slice()
-    {
-        return Err(crate::gh_shim_speech::Refusal::new(
-            crate::gh_shim_speech::Code::PolicyDenied,
-            "manifest_rollback",
-        ));
-    }
-    Ok(!matches!(
-        classify(args, &manifest, current_platform()),
-        Classification::Mechanical
-    ) || unbound_write(
-        args,
-        &manifest,
-        current_platform(),
-        &TargetRepository::from_invocation(args),
-        &std::env::current_dir().unwrap_or_default(),
-    )
-    .is_some()
-        || operator_credential_use(args).is_some())
-}
-
 fn mutation_semantics(request: &GovernedRequest) -> Value {
     json!({"action":request.action,"repository":request.repository,"target":request.target,"body":request.body,"edit_last":request.edit_last,"author_scope":request.author_scope})
 }
@@ -4760,94 +4575,6 @@ fn wire_mutation_semantics(request: &Value) -> Option<Value> {
     Some(
         json!({"action":action,"repository":object.get("repository")?,"target":target,"body":body,"edit_last":edit_last,"author_scope":object.get("author_scope").cloned().unwrap_or(Value::Null)}),
     )
-}
-
-pub(crate) fn validate_speech_policy(
-    start: &crate::gh_shim_speech::model::PolicySnapshot,
-    current: &crate::gh_shim_speech::model::PolicySnapshot,
-    request: &Value,
-    invocation: &crate::gh_shim_speech::invocation::Invocation,
-) -> Result<(), crate::gh_shim_speech::Refusal> {
-    validate_speech_policy_for(start, current, request, invocation, true)
-}
-
-/// `signed_owner` is false while Service Connections decides who owns a
-/// repository; the caller then compares the request with the live owner.
-pub(crate) fn validate_speech_policy_for(
-    start: &crate::gh_shim_speech::model::PolicySnapshot,
-    current: &crate::gh_shim_speech::model::PolicySnapshot,
-    request: &Value,
-    invocation: &crate::gh_shim_speech::invocation::Invocation,
-    signed_owner: bool,
-) -> Result<(), crate::gh_shim_speech::Refusal> {
-    use crate::gh_shim_speech::{Code, Refusal};
-    use sha2::Digest;
-    let paths = StatePaths::from_process().for_daemon();
-    invocation.validate()?;
-    let actual = wire_mutation_semantics(request)
-        .ok_or_else(|| Refusal::new(Code::PolicyDenied, "payload_denied"))?;
-    let args: Vec<OsString> = invocation.args.iter().map(OsString::from).collect();
-    let mut previous = None;
-    for snapshot in [start, current] {
-        if snapshot.digest.as_slice() != sha2::Sha256::digest(&snapshot.signed_envelope).as_slice()
-        {
-            return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-        }
-        let manifest = verified_speech_manifest_at(&snapshot.signed_envelope, &paths)?;
-        if manifest.manifest_version != snapshot.version
-            || manifest.artifact_id != snapshot.artifact_id
-            || current.version < start.version
-        {
-            return Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"));
-        }
-        let Classification::Governed { tuple, canonical } =
-            classify(&args, &manifest, current_platform())
-        else {
-            return Err(Refusal::new(Code::PolicyDenied, "classification_changed"));
-        };
-        if previous.as_ref().is_some_and(|old| old != &tuple) {
-            return Err(Refusal::new(Code::PolicyDenied, "classification_changed"));
-        }
-        previous = Some(tuple.clone());
-        let parsed = crate::gh_shim_speech::invocation::replay(invocation, || {
-            let mut stdin = io::Cursor::new(Vec::<u8>::new());
-            if is_api_tuple(&tuple) {
-                canonicalize_governed_api_from(
-                    &args,
-                    &tuple,
-                    &canonical,
-                    manifest.manifest_version,
-                    &mut stdin,
-                )
-            } else {
-                canonicalize_governed_from(
-                    &args,
-                    &tuple,
-                    &canonical,
-                    manifest.manifest_version,
-                    &mut stdin,
-                )
-            }
-        })?
-        .map_err(|_| Refusal::new(Code::PolicyDenied, "canonicalization_changed"))?;
-        if mutation_semantics(&parsed) != actual {
-            return Err(Refusal::new(Code::PolicyDenied, "canonicalization_changed"));
-        }
-        let repo = parsed
-            .repository
-            .as_deref()
-            .ok_or_else(|| Refusal::new(Code::PolicyDenied, "repository_denied"))?;
-        if signed_owner
-            && manifest.bindings.get(repo).map(String::as_str)
-                != request
-                    .get("metadata")
-                    .and_then(|v| v.get("agent_id"))
-                    .and_then(Value::as_str)
-        {
-            return Err(Refusal::new(Code::IdentityConflict, "binding_changed"));
-        }
-    }
-    Ok(())
 }
 
 /// The normalized GitHub resource changed by a structured governed request.
@@ -5087,7 +4814,7 @@ fn canonicalize_governed_from<R: Read>(
                 declared_body_value(value, canonical, args.get(index + 1), stdin)?
             {
                 body.insert(field, Value::String(supplied));
-                if !value.contains('=') {
+                if takes_next_argument(value) {
                     index += 1;
                 }
             } else if value.starts_with('-') {
@@ -5118,7 +4845,7 @@ fn canonicalize_governed_from<R: Read>(
                 declared_body_value(value, canonical, args.get(index + 1), stdin)?
             {
                 body.insert(field, Value::String(supplied));
-                if !value.contains('=') {
+                if takes_next_argument(value) {
                     index += 1;
                 }
             } else if value.starts_with('-') {
@@ -5132,11 +4859,7 @@ fn canonicalize_governed_from<R: Read>(
             declared_body_value(value, canonical, args.get(index + 1), stdin)?
         {
             body.insert(field, Value::String(supplied));
-            if !value.contains('=') && !value.starts_with('-') {
-                // Kept for completeness; declared_body_value only returns flags.
-                positional.push(value.to_string());
-            }
-            if !value.contains('=') {
+            if takes_next_argument(value) {
                 index += 1;
             }
         } else if value.starts_with('-') {
@@ -5791,30 +5514,6 @@ fn declared_review_event(value: &str) -> Option<&'static str> {
     }
 }
 
-fn explicit_repo(args: &[OsString]) -> Option<String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        let value = arg.to_str()?;
-        if value == "--repo" || value == "-R" {
-            return args.next()?.to_str().map(str::to_string);
-        }
-        if let Some(repository) = attached_repo_value(value) {
-            return Some(repository.to_string());
-        }
-    }
-    None
-}
-
-/// The value of `--repo=<r>`, or of the shorthand spelling upstream `gh`
-/// also accepts, `-R=<r>`. The glued `-R<r>` form is not read: a comment body
-/// such as `-Really?` would otherwise be taken for a repository.
-fn attached_repo_value(value: &str) -> Option<&str> {
-    value
-        .strip_prefix("--repo=")
-        .or_else(|| value.strip_prefix("-R="))
-        .filter(|repository| !repository.is_empty())
-}
-
 /// The repository when the command names none itself: `GH_REPO`, else the
 /// working directory's origin. Same order and resolver as a full invocation.
 fn infer_repository_from_git() -> Option<String> {
@@ -5960,7 +5659,10 @@ fn positional_target_repository(args: &[OsString]) -> Option<String> {
     if verb == "repo" {
         return subcommand
             .as_deref()
-            .filter(|subcommand| REPO_POSITIONAL_TARGET_SUBCOMMANDS.contains(subcommand))
+            .filter(|subcommand| {
+                REPO_POSITIONAL_TARGET_SUBCOMMANDS.contains(subcommand)
+                    || subcommand.starts_with('-')
+            })
             .and_then(|_| repo_positional_repository(&args[head_index + 1..]));
     }
     // `pr review --comment` is a switch selecting the review event, not a
@@ -6992,11 +6694,19 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
     // and never probes the daemon or catalog, so the status report reflects that
     // disabled determination instead of whatever stale rung/manifest cache exists.
     let disabled = enable_gate::operator_disabled();
+    let built_in = !disabled && live_owners::view(paths).is_live();
     let (cached_manifest, last_rung) = if disabled {
-        (disabled_manifest_report(), disabled_last_rung_report())
+        (
+            manifest_report_without_a_signed_list("disabled"),
+            disabled_last_rung_report(),
+        )
     } else {
         (
-            cached_manifest_report_at(paths, unix_seconds()),
+            if built_in {
+                manifest_report_without_a_signed_list(command_list::texts::STATUS_STATE)
+            } else {
+                cached_manifest_report_at(paths, unix_seconds())
+            },
             last_rung_report(paths),
         )
     };
@@ -7006,7 +6716,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
         read_last_probe(paths)
     };
     let last_read_lookup =
-        if !disabled && cached_manifest.version.is_some_and(|version| version >= 20) {
+        if built_in || cached_manifest.version.is_some_and(|version| version >= 20) {
             worker_reads::last_lookup(paths)
         } else {
             None
@@ -7050,17 +6760,16 @@ fn retained_manifest_count(paths: &StatePaths) -> usize {
         .unwrap_or(0)
 }
 
-/// Self-report for the disabled-by-config state: the shim is a hard passthrough
-/// and never consults the manifest, so the cached-manifest slot reports that
-/// disabled state rather than a stale on-disk manifest.
-fn disabled_manifest_report() -> CachedManifestReport {
+/// Self-report while no signed list matters: the shim is switched off, or the
+/// built-in list decides. The slot names that state instead of a stale file.
+fn manifest_report_without_a_signed_list(state: &'static str) -> CachedManifestReport {
     CachedManifestReport {
         version: None,
         issued_at_unix_secs: None,
         verified_by_key_id: None,
         pinned_trust_root_key_id: None,
         version_error: None,
-        state: Some("disabled"),
+        state: Some(state),
         state_error: None,
         diagnostics: Vec::new(),
         diagnostic_guidance: None,
@@ -7277,92 +6986,6 @@ fn self_report_executing_image() -> Result<PathBuf, String> {
     Ok(path.canonicalize().unwrap_or(path))
 }
 
-fn executing_image() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|path| path.canonicalize().ok().or(Some(path)))
-        .unwrap_or_else(|| PathBuf::from("unavailable"))
-}
-
-fn executing_image_path_positions(image: &Path) -> Vec<usize> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .enumerate()
-        .filter_map(|(index, directory)| same_image(&directory.join("gh"), image).then_some(index))
-        .collect()
-}
-
-fn resolve_real_gh(executing_image: &Path) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let shims_dir = crate::environment::non_empty_os_var("AFT_GH_SHIMS_DIR").map(PathBuf::from);
-    resolve_real_gh_in_path(executing_image, &path, shims_dir.as_deref())
-}
-
-fn resolve_real_gh_in_path(
-    executing_image: &Path,
-    path: &OsStr,
-    shims_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    std::env::split_paths(path).find_map(|directory| {
-        if shims_dir.is_some_and(|shims_dir| same_directory(&directory, shims_dir)) {
-            return None;
-        }
-        gh_candidate_names().iter().find_map(|name| {
-            let candidate = directory.join(name);
-            (is_executable_file(&candidate) && !same_image(&candidate, executing_image))
-                .then_some(candidate)
-        })
-    })
-}
-
-#[cfg(windows)]
-fn gh_candidate_names() -> &'static [&'static str] {
-    &["gh.exe", "gh.cmd", "gh.bat", "gh"]
-}
-
-#[cfg(not(windows))]
-fn gh_candidate_names() -> &'static [&'static str] {
-    &["gh"]
-}
-
-fn same_directory(left: &Path, right: &Path) -> bool {
-    left == right
-        || left
-            .canonicalize()
-            .ok()
-            .zip(right.canonicalize().ok())
-            .is_some_and(|(left, right)| left == right)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        return fs::metadata(path).is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0);
-    }
-    #[cfg(not(unix))]
-    true
-}
-
-fn same_image(left: &Path, right: &Path) -> bool {
-    let left_canonical = left.canonicalize().ok();
-    let right_canonical = right.canonicalize().ok();
-    if left_canonical.is_some() && left_canonical == right_canonical {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(left), Ok(right)) = (fs::metadata(left), fs::metadata(right)) {
-            return left.dev() == right.dev() && left.ino() == right.ino();
-        }
-    }
-    false
-}
-
 fn refusal_line(code: RefusalCode, text: &str) -> String {
     let text = text.replace(['\n', '\r'], " ");
     format!("gh-shim: {}: {text}", code.as_str())
@@ -7422,6 +7045,8 @@ fn current_platform() -> &'static str {
         "macos"
     } else if cfg!(target_os = "linux") {
         "linux"
+    } else if cfg!(windows) {
+        "windows"
     } else {
         "unsupported"
     }
@@ -7459,11 +7084,15 @@ mod workflow_approval_tests;
 #[cfg(test)]
 #[path = "gh_shim/bypass_bot_credentials_tests.rs"]
 mod bypass_bot_credentials_tests;
-#[cfg(all(test, debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    test,
+    debug_assertions,
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 #[path = "gh_shim/review_thread_tests.rs"]
 mod review_thread_tests;
 #[rustfmt::skip]
-#[cfg(all(any(test, feature = "test-support"), debug_assertions, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(any(test, feature = "test-support"), debug_assertions, any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "gh_shim_speech/dispatch_test_support.rs"]
 pub(crate) mod speech_dispatch_support;
 #[cfg(feature = "test-support")]
@@ -7721,7 +7350,7 @@ pub(crate) mod tests {
         let path = std::env::join_paths([shims.clone(), upstream]).unwrap();
 
         assert_eq!(
-            resolve_real_gh_in_path(&image, &path, Some(&shims)),
+            real_gh::resolve_real_gh_in_path(&image, &path, Some(&shims)),
             Some(real)
         );
     }
@@ -10614,7 +10243,7 @@ pub(crate) mod tests {
         let linked_parent = directory.path().join("linked-bin");
         symlink(&bin, &linked_parent).unwrap();
 
-        assert!(same_image(&linked_parent.join("gh"), &image));
+        assert!(real_gh::same_image(&linked_parent.join("gh"), &image));
     }
 
     #[test]
@@ -14586,7 +14215,8 @@ INHERITED FLAGS
         ));
 
         let mut variant = |name: &str, mutate: fn(&mut Manifest), seed: &[u8; 32], key_id: &str| {
-            let mut manifest = fixture_manifest();
+            let mut manifest: Manifest =
+                serde_json::from_slice(&canonical).expect("canonical manifest");
             mutate(&mut manifest);
             let bytes = serde_json::to_vec(&manifest).expect("variant manifest bytes");
             fixtures.push((

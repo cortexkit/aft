@@ -86,10 +86,13 @@ impl CardFields {
         }
         aft_engine::sandbox_spawn::sandbox_escape::validate_fields(&self.command, &self.reason)
             .map_or(Ok(()), |refusal| Err(refusal.message))?;
-        if !Path::new(&self.cwd).is_absolute() || self.cwd.contains('\0') {
+        // The folder and the shell are in the spelling Approvals accepts, not
+        // merely in one that this system would open.
+        let agreed = |path: &str| consent_path_text(Path::new(path)).as_deref() == Some(path);
+        if !agreed(&self.cwd) {
             return Err("cwd must be an absolute path without NUL");
         }
-        if !Path::new(&self.shell).is_absolute() || self.shell.contains('\0') {
+        if !agreed(&self.shell) {
             return Err("shell must be an absolute path without NUL");
         }
         if aft_engine::sandbox_spawn::sandbox_escape::escaped_level_name(self.escapes_level)
@@ -286,6 +289,11 @@ pub fn dispatch_with_setting(
     if settings.sandbox.escape != SandboxEscape::Allow {
         return first;
     }
+    // The setting answers whether a command may leave the sandbox, not whether
+    // it may touch a folder outside the project. Only the card answers both.
+    if first.data[aft_engine::sandbox_spawn::sandbox_escape::CARD_COVERS_OUTSIDE] == true {
+        return first;
+    }
     if let Some(refusal) = preflight(&identity, &request.id, &request.params, || {
         settings.sandbox.head_enabled()
     }) {
@@ -295,7 +303,10 @@ pub fn dispatch_with_setting(
     else {
         return first;
     };
-    if !plan.grant_id.starts_with("esc_") || !consent_path_representable(&plan.cwd) {
+    if !plan.grant_id.starts_with("esc_")
+        || consent_path_text(&plan.cwd).is_none()
+        || consent_path_text(&plan.shell).is_none()
+    {
         return first;
     }
     if !can_start() {
@@ -469,8 +480,8 @@ fn fields(call_key: &str, permission: &Permission) -> CardFields {
     CardFields {
         call_key: call_key.into(),
         command: command.clone(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        shell: shell.to_string_lossy().into_owned(),
+        cwd: path_field(cwd),
+        shell: path_field(shell),
         escapes_level: serde_json::from_value(json!(escapes_level)).expect("valid sandbox level"),
         background: *background,
         reason: reason.clone(),
@@ -736,6 +747,7 @@ fn prepare_locked(
         consent_stamp(identity).expect("sandbox escape preflight requires an approval scope");
     let selector = selector(stamp);
     let mut existing_person_ask = false;
+    let mut replaces = None;
     if let Some(record) = asks::get(conn, &key)? {
         existing_person_ask = record.call_key.is_some();
         // A pending head request takes precedence over current routing and
@@ -754,11 +766,34 @@ fn prepare_locked(
                     selector,
                     grant,
                     head_request: Some(origin),
+                    replaces: None,
                 }));
             }
         }
+        // The person approves a command together with the folders outside the
+        // project it reached when its card was filed. If the call now reaches
+        // others, or nothing tells what the card stood for, the old card must
+        // not approve it.
+        let same_targets = record
+            .pending
+            .as_ref()
+            .is_none_or(|saved| ctx.is_none_or(|ctx| same_outside(ctx, saved, permission)));
+        if !same_targets {
+            if let (Some(call_key), Some(request)) = (&record.call_key, &record.request) {
+                records::note_decision(conn, call_key, "withdrawn")?;
+                #[cfg(unix)]
+                if let Some((ctx, saved)) = ctx.zip(record.pending.as_ref()) {
+                    program_offer::refuse(ctx, saved);
+                }
+                replaces = Some(ReplacedCard {
+                    request: request.clone(),
+                    elicitation: record.elicitation_id.clone(),
+                });
+            }
+        }
         #[cfg_attr(not(unix), allow(unused_mut))]
-        if let (Some(call_key), Some(mut request), Some(grant)) = (
+        if let (true, Some(call_key), Some(mut request), Some(grant)) = (
+            same_targets,
             record.call_key.clone(),
             record
                 .request
@@ -800,6 +835,7 @@ fn prepare_locked(
                 selector,
                 grant,
                 head_request: None,
+                replaces: None,
             }));
         }
         if record.holder_is_live() && record.holder.as_deref() != own_holder {
@@ -864,6 +900,7 @@ fn prepare_locked(
         selector,
         grant: permission.clone(),
         head_request,
+        replaces,
     }))
 }
 
@@ -974,10 +1011,71 @@ fn escape_record(
                 .or_else(|| stamp.attributes.on_behalf_of_agent.clone())
         }),
         command: command.into(),
-        cwd: cwd.to_string_lossy().into_owned(),
-        shell: shell.to_string_lossy().into_owned(),
+        cwd: path_field(cwd),
+        shell: path_field(shell),
         escapes_level: escapes_level.into(),
         background,
+    }
+}
+
+/// An open card that a new one takes the place of.
+#[derive(Clone)]
+pub struct ReplacedCard {
+    /// The request as stored, under its call key.
+    request: Value,
+    elicitation: Option<String>,
+}
+
+/// Whether two escape grants of one call stand for the same targets outside
+/// the project. Any other permission has none.
+fn same_outside(ctx: &AppContext, saved: &Permission, fresh: &Permission) -> bool {
+    let token = |grant: &Permission| match grant {
+        Permission::SandboxEscape { permissions, .. } => permissions.first().cloned(),
+        _ => None,
+    };
+    match (token(saved), token(fresh)) {
+        (Some(saved), Some(fresh)) => {
+            aft_engine::sandbox_spawn::sandbox_escape::same_outside_targets(ctx, &saved, &fresh)
+        }
+        _ => true,
+    }
+}
+
+/// Take the replaced card off the person's screen. Its ask is stored no
+/// longer, so an answer to it starts nothing, even when this fails.
+pub(super) async fn withdraw_replaced(call: &HeldCall, prep: &Prepared, card: &ReplacedCard) {
+    let Some(transport) = card_transport() else {
+        return;
+    };
+    let mut elicitation = card.elicitation.clone();
+    #[cfg(unix)]
+    let resendable = !recovery_is_live_only(&card.request);
+    #[cfg(not(unix))]
+    let resendable = true;
+    if elicitation.is_none() && resendable {
+        // The connection may have ended before the card's id arrived. The
+        // same request again returns that card's id.
+        let request = consent_call(
+            call,
+            prep,
+            "consent.request",
+            card.request.clone(),
+            UNARY_TIMEOUT,
+        );
+        elicitation = presence::file(&*transport, request).await.ok();
+    }
+    let Some(elicitation) = elicitation else {
+        return;
+    };
+    let withdraw = consent_call(
+        call,
+        prep,
+        "consent.withdraw",
+        json!({"elicitation_id": elicitation}),
+        UNARY_TIMEOUT,
+    );
+    if let Err(error) = transport.call(withdraw).await {
+        log::warn!("replaced sandbox escape card was not withdrawn: {error:?}");
     }
 }
 

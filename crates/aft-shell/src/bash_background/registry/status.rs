@@ -584,7 +584,7 @@ impl BgTaskRegistry {
                 let marker = read_exit_marker(&resolved.paths).ok()??;
                 metadata = terminal_metadata_from_marker(metadata, marker, None);
                 let buffer = BgBuffer::registered(&resolved.paths, metadata.mode.clone());
-                crate::bash_background::app_launch_block::record(&mut metadata, &buffer);
+                crate::bash_background::app_launch_block::record(&mut metadata, &buffer, None);
             }
         }
         let row = metadata.to_bash_task_row("", &resolved.paths).ok()?;
@@ -605,6 +605,7 @@ impl BgTaskRegistry {
         }
         let note = cache.read_only_note.as_deref();
         push_read_only_note(&mut snapshot.output_preview, note);
+        self.append_saved_key_lines(&mut snapshot, &metadata.saved_key_lines);
         Some((snapshot, resolved.paths))
     }
 

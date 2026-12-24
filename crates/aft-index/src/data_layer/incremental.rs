@@ -50,6 +50,7 @@ use super::callgraph::{
     OwnedHeapMemo, Resolutions,
 };
 use super::graph_store::StoredSlices;
+use super::overlay::{CacheKey, PreparedSlice};
 use super::refresh_budget::{RefreshBudget, RefreshLimit, Stage};
 use super::refresh_memory::{RefreshChecks, RefreshMemory, RefreshStop};
 use super::subjects::{affected_by, subjects, Subject};
@@ -98,6 +99,9 @@ pub struct UpdateStats {
     /// Files whose stored resolution changed: rebound, resolved, traced or
     /// re-sited again, or removed.
     pub touched: BTreeSet<String>,
+    /// Resolutions held decoded when the method-call sites' pass began.
+    #[cfg(test)]
+    pub decoded_before_sites: usize,
 }
 
 pub(super) enum UpdateError {
@@ -170,6 +174,23 @@ struct Readers {
     owned_heap: OwnedHeapMemo,
 }
 
+/// The keys one file recorded, hashed as [`Readers`] files them: in ascending
+/// order, each once. A thread that resolves files hands these over in place
+/// of the keys' text, which takes ten times the memory.
+pub(super) struct KeyHashes(Box<[u64]>);
+
+impl KeyHashes {
+    pub(super) fn of(keys: &BTreeSet<String>) -> Self {
+        let mut hashes = keys
+            .iter()
+            .map(|key| Readers::hash(key))
+            .collect::<Vec<_>>();
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self(hashes.into_boxed_slice())
+    }
+}
+
 impl Readers {
     fn new(kind: TermKind) -> Self {
         Self {
@@ -202,21 +223,23 @@ impl Readers {
     }
 
     fn set(&mut self, file: &str, keys: &BTreeSet<String>) {
+        self.set_hashed(file, KeyHashes::of(keys));
+        if let Some(names) = &mut self.names {
+            names.extend(keys.iter().map(|key| (Self::hash(key), key.clone())));
+        }
+    }
+
+    /// [`Self::set`] for keys already hashed, whose text is not listed.
+    fn set_hashed(&mut self, file: &str, KeyHashes(hashes): KeyHashes) {
         self.remove(file);
         let number = self.number(file);
-        let mut hashes = keys.iter().map(|key| Self::hash(key)).collect::<Vec<_>>();
-        hashes.sort_unstable();
-        hashes.dedup();
         for hash in &hashes {
             let files = self.by_key.entry(*hash).or_default();
             if let Err(at) = files.binary_search(&number) {
                 files.insert(at, number);
             }
         }
-        if let Some(names) = &mut self.names {
-            names.extend(keys.iter().map(|key| (Self::hash(key), key.clone())));
-        }
-        self.keys_of.insert(number, hashes.into_boxed_slice());
+        self.keys_of.insert(number, hashes);
     }
 
     fn remove(&mut self, file: &str) {
@@ -442,8 +465,14 @@ pub struct LiveCheckout {
     pub(crate) resolved: Resolutions,
     calls: MethodCallInputs,
     reverse: ReverseInputs,
+    /// The slices an update makes while it resolves method-call sites, when
+    /// its caller asked for them ([`Self::make_slices`]).
+    slices: Option<MadeSlices>,
     owner: super::owner_memory::LiveOwner,
 }
+
+/// Each file's slice, and the key they are cached under.
+type MadeSlices = (Arc<CacheKey>, BTreeMap<String, PreparedSlice>);
 
 /// Files whose recorded checkout reads now get different answers, by the
 /// part of their resolution that made the read.
@@ -716,6 +745,7 @@ impl LiveCheckout {
             resolved: resolved.into(),
             calls,
             reverse,
+            slices: None,
             owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         })
     }
@@ -737,6 +767,7 @@ impl LiveCheckout {
             resolved,
             calls,
             reverse,
+            slices: None,
             owner: super::owner_memory::ENGINES.track(size_of::<Self>() as u64),
         }
     }
@@ -833,13 +864,27 @@ impl LiveCheckout {
                 state,
                 parses,
                 configs: self.inputs.configs,
+                js_workspaces: self.inputs.js_workspaces,
             },
             bound: self.bound,
             resolved,
             calls,
             reverse: ReverseInputs::new(Some(stored)),
+            slices: None,
             owner: self.owner,
         })
+    }
+
+    /// Has the next update make the slice of each file whose method-call
+    /// sites it resolves, cached under `cached_as`.
+    pub(super) fn make_slices(&mut self, cached_as: &Arc<CacheKey>) {
+        self.slices = Some((Arc::clone(cached_as), BTreeMap::new()));
+    }
+
+    /// The slices the update made, by file. A touched file without one
+    /// resolved no sites.
+    pub(super) fn take_slices(&mut self) -> BTreeMap<String, PreparedSlice> {
+        self.slices.take().map(|(_, made)| made).unwrap_or_default()
     }
 
     /// The files resolution itself bound, and the files whose method-call
@@ -851,6 +896,16 @@ impl LiveCheckout {
             self.bound.take_bound_on_first_use(),
             self.calls.take_computed_while_resolving(),
         )
+    }
+
+    /// Lets go of what earlier work bound and found, as an engine started
+    /// from a publication after a restart has none of it.
+    #[cfg(test)]
+    pub(crate) fn forget_bound_for_test(&mut self) {
+        let listings = Arc::clone(&self.inputs.js_workspaces.listings);
+        self.inputs.js_workspaces = Default::default();
+        self.inputs.js_workspaces.listings = listings;
+        self.bound = BindCache::surfaces();
     }
 
     /// The files held bound, and those held with their binding.
@@ -985,6 +1040,17 @@ impl LiveCheckout {
         // key; a Rust reader records the key of each crate name it looked
         // up, so only the names whose entry changed are set.
         let is_named = |path: &String, name: &str| is_config_named(path, name);
+        // Which folders are JavaScript workspace members, and their names,
+        // follow from the manifests and symlinks alone: when none changed,
+        // the packages found for the old checkout hold for the new one.
+        let workspaces_changed = !links.is_empty()
+            || configs.iter().any(|path| {
+                is_named(path, "package.json") || is_named(path, "pnpm-workspace.yaml")
+            });
+        if !workspaces_changed {
+            self.inputs.js_workspaces.reuse(&old.js_workspaces);
+        }
+        let inputs = &self.inputs;
         let maps = |build: &dyn Fn(&FactPaths<'_>) -> HashMap<String, String>| {
             let root = std::path::Path::new("/");
             let before = build(&FactPaths {
@@ -1001,11 +1067,7 @@ impl LiveCheckout {
         // manifest added, removed or edited (its name, or a root's member
         // list) or a symlink changed. Every folder holding a manifest before
         // or after is a candidate workspace root.
-        let changed_packages = if !links.is_empty()
-            || configs
-                .iter()
-                .any(|path| is_named(path, "package.json") || is_named(path, "pnpm-workspace.yaml"))
-        {
+        let changed_packages = if workspaces_changed {
             let candidates = old
                 .configs
                 .keys()
@@ -1457,13 +1519,29 @@ impl LiveCheckout {
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
-        for (path, (encoded, dependencies)) in
+        // This pass holds the most memory, and each of its workers reads one
+        // file's resolution at a time. So before it starts, what the passes
+        // above resolved is encoded and the old checkout goes.
+        drop(old);
+        let parses = &inputs.parses;
+        self.resolved
+            .encode_changed(|path| parses.key(path), guard)?;
+        self.resolved.release_decoded();
+        #[cfg(test)]
+        {
+            stats.decoded_before_sites = self.resolved.held_for_test();
+        }
+        let cached_as = self.slices.as_ref().map(|(cached_as, _)| cached_as);
+        for (path, file) in
             self.calls
-                .resolve_sites_encoded(inputs, &self.resolved, &paths, guard)?
+                .resolve_sites_encoded(inputs, &self.resolved, &paths, cached_as, guard)?
         {
             guard.file()?;
-            self.resolved.set_encoded_sites(&path, encoded);
-            self.reverse.sites.set(&path, &dependencies);
+            self.resolved.set_encoded_sites(&path, file.resolution);
+            self.reverse.sites.set_hashed(&path, file.dependencies);
+            if let (Some((_, made)), Some(slice)) = (&mut self.slices, file.slice) {
+                made.insert(path, slice);
+            }
         }
         stats.sites_resolved = paths.len();
         stats.sites_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1544,6 +1622,7 @@ impl LiveCheckout {
                     state,
                     parses,
                     configs,
+                    js_workspaces,
                 },
             bound,
             resolved,
@@ -1564,6 +1643,7 @@ impl LiveCheckout {
         let state = part!(state, "engine / state");
         let rest = part!(parses, "engine / parses")
             + part!(configs, "engine / configs")
+            + part!(js_workspaces, "engine / JavaScript workspaces")
             + part!(bound, "engine / bound")
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
@@ -1586,6 +1666,7 @@ impl LiveCheckout {
                     state,
                     parses,
                     configs,
+                    js_workspaces,
                 },
             bound,
             resolved,
@@ -1597,6 +1678,7 @@ impl LiveCheckout {
             ("engine_state", state.heap_bytes(seen)),
             ("engine_parses", parses.heap_bytes(seen)),
             ("engine_configs", configs.heap_bytes(seen)),
+            ("engine_js_workspaces", js_workspaces.heap_bytes(seen)),
             ("engine_bound", bound.heap_bytes(seen)),
             ("engine_resolutions", resolved.heap_bytes(seen)),
             ("engine_method_calls", calls.heap_bytes(seen)),

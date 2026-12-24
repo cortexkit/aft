@@ -1385,7 +1385,9 @@ fn collect_ts_js_files(root: &Path, out: &mut Vec<PathBuf>, source_path: &Path, 
     .build();
 
     for entry in walker.filter_map(|e| e.ok()) {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file())
+            || crate::context::confinement::read_deny::leaves_out(entry.path())
+        {
             continue;
         }
         let path = entry.into_path();

@@ -15,6 +15,10 @@ export const RpcSession = Schema.Struct({
   sessionID: Schema.optional(Schema.String),
 });
 
+const GetStatusInput = Schema.Struct({
+  ...RpcSession.fields,
+  passive: Schema.optional(Schema.Boolean),
+});
 const BackgroundTaskSession = Schema.Struct({ sessionID: Schema.String });
 const StopBackgroundTaskInput = Schema.Struct({
   sessionID: Schema.String,
@@ -49,6 +53,7 @@ export const HostToolOverlapNotice = Schema.Struct({
 });
 
 export type AftRpcSession = typeof RpcSession.Type;
+export type AftGetStatusInput = typeof GetStatusInput.Type;
 export type AftBackgroundTaskSession = typeof BackgroundTaskSession.Type;
 export type AftStopBackgroundTaskInput = typeof StopBackgroundTaskInput.Type;
 export type AftBackgroundTask = typeof BackgroundTask.Type;
@@ -60,7 +65,7 @@ export const AftRpc = Rpc.define({
   id: "aft",
   methods: {
     getStatus: {
-      input: RpcSession,
+      input: GetStatusInput,
       output: Schema.Record(Schema.String, Schema.Unknown),
     },
     getBackgroundTasks: {

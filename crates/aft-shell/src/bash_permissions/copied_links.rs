@@ -15,9 +15,11 @@ use super::scan::{capturing_omitted_targets, record_omitted_target};
 use crate::access_policy::{AccessOperation, GrantKind};
 
 mod destination;
+mod landing;
 pub(super) mod tar;
 
 use destination::Placement;
+pub(super) use landing::copied_name;
 
 pub(super) fn is_copy(head: &str) -> bool {
     matches!(head, "cp" | "rsync" | "ditto") || tar::is_tar(head)
@@ -154,7 +156,8 @@ pub(super) fn link_targets(
             merge(&mut result, Err(Unknown::Tree));
         }
     } else {
-        for copy in destination::Copy::parses(head, args, &unquote)? {
+        let copies = destination::Copy::parses(head, args, &unquote)?;
+        for copy in &copies {
             let dest = copy.destination(cwd, &unquote, paths);
             if capturing && head == "ditto" {
                 if let Some(dest) = &dest {
@@ -169,6 +172,14 @@ pub(super) fn link_targets(
                     &|path| copy.place(word, path, dest.as_deref(), &unquote),
                     capturing && head == "ditto",
                     true,
+                );
+            }
+        }
+        if capturing {
+            for copy in &copies {
+                merge(
+                    &mut result,
+                    landing::link_targets(copy, cwd, targets, &unquote, paths),
                 );
             }
         }

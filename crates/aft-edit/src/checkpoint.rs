@@ -74,6 +74,18 @@ impl StatusFileVersion {
 thread_local! {
     static STATUS_MUTATION_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STATUS_SCAN_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STATUS_MANIFEST_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STATUS_BLOB_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Take this thread's manifest and blob opens in `status_count` and hydration.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn status_file_opens_for_test() -> (usize, usize) {
+    (
+        STATUS_MANIFEST_OPENS.with(|count| count.replace(0)),
+        STATUS_BLOB_OPENS.with(|count| count.replace(0)),
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1344,6 +1356,8 @@ impl CheckpointStore {
                 // A directory without its commit record may be a writer in flight.
                 Err(_) => return None,
             };
+            #[cfg(any(test, feature = "test-support"))]
+            STATUS_MANIFEST_OPENS.with(|count| count.set(count.get() + 1));
             let version = DiskFileVersion::of_file(&file)?;
             let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
             bytes_left = bytes_left.checked_sub(len)?;
@@ -1378,6 +1392,8 @@ impl CheckpointStore {
                 let path = checkpoint_dir.join(&blob.blob);
                 let version = DiskFileVersion::of_path(&path)?;
                 let mut file = fs::File::open(&path).ok()?;
+                #[cfg(any(test, feature = "test-support"))]
+                STATUS_BLOB_OPENS.with(|count| count.set(count.get() + 1));
                 if DiskFileVersion::of_file(&file)? != version {
                     return None;
                 }
@@ -2127,6 +2143,8 @@ fn read_checkpoint_from_disk(
         path: meta_path.display().to_string(),
         message: format!("failed to read durable checkpoint metadata: {error}"),
     })?;
+    #[cfg(any(test, feature = "test-support"))]
+    STATUS_MANIFEST_OPENS.with(|count| count.set(count.get() + 1));
     let meta = serde_json::from_slice::<DiskCheckpointMeta>(&bytes).map_err(|error| {
         AftError::IoError {
             path: meta_path.display().to_string(),
@@ -2215,6 +2233,8 @@ fn read_checkpoint_from_disk(
                 })
             }
         };
+        #[cfg(any(test, feature = "test-support"))]
+        STATUS_BLOB_OPENS.with(|count| count.set(count.get() + 1));
         if let Some(version) =
             version.filter(|version| DiskFileVersion::of_path(&blob_path) == Some(*version))
         {
@@ -4289,7 +4309,7 @@ mod tests {
         let path = storage.path().join("tracked.txt");
         fs::write(&path, b"restore me").unwrap();
         let mut backup = BackupStore::new();
-        backup.set_storage_dir(storage.path().join("backup"), 72);
+        backup.set_storage_dir(storage.path().join("backup"));
         backup
             .snapshot(DEFAULT_SESSION_ID, &path, "before edit")
             .unwrap();
@@ -4341,14 +4361,14 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             let backup_storage = storage.path().join("backup");
             let mut backup = BackupStore::new();
-            backup.set_storage_dir(backup_storage.clone(), 72);
+            backup.set_storage_dir(backup_storage.clone());
             backup
                 .snapshot(DEFAULT_SESSION_ID, &path, "tracked")
                 .unwrap();
             backup.release_memory();
             if restart {
                 backup = BackupStore::new();
-                backup.set_storage_dir(backup_storage, 72);
+                backup.set_storage_dir(backup_storage);
             }
             let checkpoint_storage = storage.path().join(format!("checkpoint-{restart}"));
             let mut checkpoints = fresh_checkpoint_store(&checkpoint_storage);

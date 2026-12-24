@@ -24,8 +24,9 @@ pub(crate) fn verified_worker_read_repository(
     Ok(repository.to_string())
 }
 
-/// Copy public signed routing data into command-local, non-authoritative state.
-/// The child still verifies signatures, while the daemon independently checks
+/// Copy the routing data into command-local, non-authoritative state: the owners
+/// from Service Connections, or the signed list while it decides.
+/// The child still verifies signatures, and the daemon independently checks
 /// its own current manifest before serving reads. No cache or audit is shared.
 #[cfg(unix)]
 #[doc(hidden)]
@@ -38,12 +39,15 @@ pub fn seed_worker_state(root: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let result = (|| {
         let paths = StatePaths::from_process();
+        if live_owners::for_root(&paths.root).view().is_live() {
+            // The child has the built-in list and needs only the owners.
+            return live_owners::seed_worker(&paths.root, root).map_err(|error| error.to_string());
+        }
         if !paths.root.exists() {
             return Ok(());
         }
         let _lock = manifest_acceptance_lock(&paths).map_err(|error| error.to_string())?;
         trust_root::seed_worker(&paths, root).map_err(|error| error.to_string())?;
-        live_owners::seed_worker(&paths.root, root).map_err(|error| error.to_string())?;
         let source = match std::fs::File::open(&paths.manifest) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

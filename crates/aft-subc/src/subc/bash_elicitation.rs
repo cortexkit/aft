@@ -126,6 +126,15 @@ pub(super) fn bash_elicitation_request_body(
     command: &str,
     asks: &[crate::bash_permissions::PermissionAsk],
 ) -> Value {
+    // Only a plugin that compares rules with the text of a line uses this field.
+    let forwarded: Vec<_> = asks
+        .iter()
+        .cloned()
+        .map(|mut ask| {
+            ask.directories = None;
+            ask
+        })
+        .collect();
     json!({
         "method": BASH_ELICITATION_CREATE_METHOD,
         "params": {
@@ -147,7 +156,7 @@ pub(super) fn bash_elicitation_request_body(
                 "aft": {
                     "tool": "bash",
                     "command": command,
-                    "asks": asks
+                    "asks": forwarded
                 }
             }
         }

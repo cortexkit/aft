@@ -8,12 +8,16 @@ use aft_engine::sandbox_spawn::{
     resolve_sandbox_spawn, with_worker_jail, AuthenticatedPrincipal, RequestedSandboxTier,
     SandboxTaskKind, SpawnPlan,
 };
-use aft_engine::test_bridge::bash_remote::sandbox_spawn::install_sandbox_launcher_for_test;
+use aft_engine::test_bridge::bash_remote::sandbox_spawn::{
+    install_sandbox_launcher_for_test, launch_reports_for_test,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const SESSION: &str = "sandbox-acceptance";
+/// Names the task's own temporary folder to a sandboxed script.
+pub(super) const TASK_TEMP: &str = "AFT_ACCEPTANCE_TASK_TEMP";
 
 pub(super) struct Shell {
     ctx: AppContext,
@@ -114,6 +118,14 @@ impl Shell {
             .update_config(|config| config.sandbox.read_deny.push(path));
     }
 
+    /// Replace the folders that commands may not change, and those they may.
+    pub(super) fn protect(&self, deny: Vec<PathBuf>, allow: Vec<PathBuf>) {
+        self.ctx.update_config(|config| {
+            config.sandbox.write_deny = deny;
+            config.sandbox.write_allow = allow;
+        });
+    }
+
     /// Let commands at the `strict` level use a folder outside the project.
     pub(super) fn allow_in_strict(&self, path: PathBuf) {
         self.ctx
@@ -147,7 +159,7 @@ impl Shell {
     }
 
     /// Run `script` to its end, whatever its exit code, and return the task's
-    /// final state with everything it printed.
+    /// final state with everything it printed, after the sandbox report.
     pub(super) fn finish_task(
         &self,
         mode: SandboxMode,
@@ -208,6 +220,15 @@ impl Shell {
                     self.worker
                 ),
             }
+            let temp_dir = match &plan {
+                SpawnPlan::Launcher { profile, .. } => Some(profile.temp_dir.clone()),
+                _ => None,
+            };
+            // Production hands the task's temporary folder over as TMPDIR.
+            let env = temp_dir
+                .iter()
+                .map(|dir| (TASK_TEMP.to_owned(), dir.display().to_string()))
+                .collect::<std::collections::HashMap<_, _>>();
             let mut script = script.to_owned();
             let call = check_call_socket.then(|| {
                 let SpawnPlan::Launcher { profile, .. } = &plan else {
@@ -223,7 +244,7 @@ impl Shell {
                     &script,
                     SESSION.into(),
                     self.project.clone(),
-                    Default::default(),
+                    env,
                     HardKill::After(self.limit),
                     None,
                     self.storage.clone(),
@@ -264,6 +285,14 @@ impl Shell {
                 .unwrap()
                 .unwrap_or_default();
             let transcript = format!("{stdout}\n{stderr}");
+            let refused = snapshot.sandbox_unavailable;
+            assert!(
+                refused || !transcript.contains("sandbox-launch:"),
+                "the report reached the command's output: {transcript}"
+            );
+            let report =
+                temp_dir.map_or_else(String::new, |dir| launch_reports_for_test(Some(&dir)));
+            let transcript = format!("{report}{transcript}");
             let role = if self.worker { "worker" } else { "head" };
             for line in transcript.lines() {
                 if line.starts_with("PROBE ") || line.starts_with("sandbox-launch:") {

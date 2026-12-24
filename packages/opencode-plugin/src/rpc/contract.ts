@@ -1,6 +1,7 @@
 export {
   type AftBackgroundTask,
   type AftBackgroundTaskSession,
+  type AftGetStatusInput,
   type AftHostToolOverlapNotice,
   type AftIndexProgress,
   AftRpc,

@@ -37,6 +37,7 @@ pub fn with_tool_call_policy<T, R>(
         ctx.mark_standalone_plugin_host();
     }
     let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+    let _read_deny = ctx.read_deny_guard();
     let _grants =
         crate::access_policy::scope_grants_guard(access_grants::scope_grants_denial(identity));
     let _linked = crate::access_policy::linked_worktree::head_scope_guard(

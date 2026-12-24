@@ -196,7 +196,7 @@ fn mib(bytes: usize) -> String {
 fn push_frame(line: &mut String, ip: usize) {
     match frame_location(ip) {
         Some(location) => {
-            let _ = write!(line, "{}+{:#x}", location.image, ip - location.base);
+            let _ = write!(line, "{location}");
             if let Some(symbol) = location.symbol {
                 let _ = write!(line, "[{symbol}]");
             }
@@ -207,14 +207,49 @@ fn push_frame(line: &mut String, ip: usize) {
     }
 }
 
-struct FrameLocation {
-    image: String,
-    base: usize,
+/// The calling thread's stack as `build_id=<id> frames=<image+0xoffset>,…`,
+/// the form of an allocation line without its symbol names, for a panic
+/// report. `build_id` is an argument because [`build_id`] waits when another
+/// thread is reading the id for the first time, which a panic hook must not
+/// do. Frames that would exceed `max_bytes` are left out whole, because a cut
+/// address would name the wrong function.
+pub(crate) fn stack_addresses(build_id: &str, max_bytes: usize) -> String {
+    let mut frames = [0usize; 128];
+    let count = super::capture::frames(&mut frames, 0);
+    addresses_line(build_id, &frames[..count], max_bytes)
+}
+
+pub(super) fn addresses_line(build_id: &str, frames: &[usize], max_bytes: usize) -> String {
+    let mut line = format!("build_id={build_id} frames=");
+    for (index, &ip) in frames.iter().enumerate() {
+        let separator = if index > 0 { "," } else { "" };
+        let frame = match frame_location(ip) {
+            Some(location) => format!("{separator}{location}"),
+            None => format!("{separator}{ip:#x}"),
+        };
+        if line.len() + frame.len() > max_bytes {
+            break;
+        }
+        line.push_str(&frame);
+    }
+    line
+}
+
+/// Where an address lies: `image+0xoffset` when displayed.
+pub(crate) struct FrameLocation {
+    pub(crate) image: String,
+    pub(crate) offset: usize,
     symbol: Option<String>,
 }
 
+impl std::fmt::Display for FrameLocation {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}+{:#x}", self.image, self.offset)
+    }
+}
+
 #[cfg(unix)]
-fn frame_location(ip: usize) -> Option<FrameLocation> {
+pub(crate) fn frame_location(ip: usize) -> Option<FrameLocation> {
     let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
     // SAFETY: dladdr only reads the loader's tables and fills `info`.
     if unsafe { libc::dladdr(ip as *const libc::c_void, info.as_mut_ptr()) } == 0 {
@@ -239,20 +274,53 @@ fn frame_location(ip: usize) -> Option<FrameLocation> {
     });
     Some(FrameLocation {
         image,
-        base: info.dli_fbase as usize,
+        offset: ip - info.dli_fbase as usize,
         symbol,
     })
 }
 
-#[cfg(not(unix))]
-fn frame_location(_ip: usize) -> Option<FrameLocation> {
+#[cfg(windows)]
+pub(crate) fn frame_location(ip: usize) -> Option<FrameLocation> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    let mut module = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the name argument is an address to look up,
+    // not a string, and `module` outlives the call.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            ip as *const u16,
+            &mut module,
+        )
+    };
+    // A module's handle is its load address.
+    let base = module as usize;
+    if found == 0 || base == 0 || base > ip {
+        return None;
+    }
+    let mut path = [0u16; 1024];
+    // SAFETY: the buffer is writable for the length given.
+    let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+    let path = String::from_utf16_lossy(&path[..(length as usize).min(path.len())]);
+    let image = path.rsplit('\\').next().unwrap_or(&path);
+    Some(FrameLocation {
+        image: if image.is_empty() { "?" } else { image }.to_string(),
+        offset: ip - base,
+        symbol: None,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn frame_location(_ip: usize) -> Option<FrameLocation> {
     None
 }
 
 /// The running binary's build id: the Mach-O UUID on macOS, the GNU build
 /// id on Linux, as uppercase hex without separators. That is how
 /// `aft profile` names the folder it keeps a binary's debug symbols in.
-pub(super) fn build_id() -> &'static str {
+pub(crate) fn build_id() -> &'static str {
     static ID: OnceLock<String> = OnceLock::new();
     ID.get_or_init(|| read_build_id().unwrap_or_else(|| "unknown".to_string()))
 }

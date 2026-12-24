@@ -256,20 +256,27 @@ fn admitted_work_runs_off_the_executor_and_blocks_no_other_work() {
     });
 }
 
+fn bindable_actor(root: &Path) -> (RootMaintenanceExecutor, Box<dyn Fn(bool)>) {
+    let (ctx, executor, _, maintenance) = actor(root);
+    let set_bound = move |bound| {
+        let _keep_actor_alive = &executor;
+        if bound {
+            ctx.mark_subc_bound();
+        } else {
+            ctx.mark_subc_unbound();
+        }
+    };
+    (maintenance, Box::new(set_bound))
+}
+
 #[test]
 fn an_unbound_root_builds_nothing_until_it_is_bound() {
-    checks::an_unbound_root_builds_nothing_until_it_is_bound(|root| {
-        let (ctx, executor, _, maintenance) = actor(root);
-        let set_bound = move |bound| {
-            let _keep_actor_alive = &executor;
-            if bound {
-                ctx.mark_subc_bound();
-            } else {
-                ctx.mark_subc_unbound();
-            }
-        };
-        (maintenance, Box::new(set_bound))
-    });
+    checks::an_unbound_root_builds_nothing_until_it_is_bound(bindable_actor);
+}
+
+#[test]
+fn a_refresh_of_a_root_closed_in_the_queue_does_not_run() {
+    checks::a_refresh_of_a_root_closed_in_the_queue_does_not_run(bindable_actor);
 }
 
 fn wait_until(ready: impl Fn() -> bool) {

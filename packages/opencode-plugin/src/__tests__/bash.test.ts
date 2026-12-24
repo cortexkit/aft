@@ -204,7 +204,10 @@ function safeParse(schema: unknown, value: unknown): { success: boolean } {
 }
 
 describe("OpenCode bash adapter", () => {
-  test("V1 refuses an unreadable command only when it can read restrictive policy", async () => {
+  test.each([
+    false,
+    true,
+  ])("V1 refuses an unreadable command only when it can read restrictive policy (match_unreadable_text: %s)", async (matchText) => {
     for (const [agentPermission, sessionPermission, refused] of [
       [[{ permission: "b*sh", pattern: "git status *", action: "deny" }], [], true],
       [[], [{ permission: "*", pattern: "git status *", action: "ask" }], true],
@@ -212,19 +215,28 @@ describe("OpenCode bash adapter", () => {
       [undefined, [], false],
     ] as const) {
       let ran = 0;
-      let nativeAsks = 0;
+      const nativeAsks: Array<{ patterns: string[] }> = [];
       const { tool, ctx } = createHarness((command, params) => {
         if (command !== "bash") return { success: true };
         if (!params.permissions_granted) {
           return {
             success: false,
             code: "permission_required",
-            asks: [{ kind: "bash", patterns: ["*"], always: [], unreadable: true }],
+            asks: [
+              {
+                kind: "bash",
+                patterns: ["*"],
+                always: [],
+                unreadable: true,
+                directories: ["/srv/other"],
+              },
+            ],
           };
         }
         ran++;
         return { success: true, output: "ran\n", exit_code: 0, truncated: false };
       });
+      ctx.config = { ...ctx.config, bash: { match_unreadable_text: matchText } };
       ctx.client = {
         ...ctx.client,
         session: {
@@ -237,10 +249,10 @@ describe("OpenCode bash adapter", () => {
         },
       } as never;
       const execute = tool.execute(
-        { command: "eval 'git status'" },
+        { command: "X=1 git status" },
         createMockSdkContext({
-          ask: async () => {
-            nativeAsks++;
+          ask: async (request) => {
+            nativeAsks.push(request);
           },
         }),
       );
@@ -249,7 +261,7 @@ describe("OpenCode bash adapter", () => {
       } else {
         await execute;
       }
-      expect(nativeAsks).toBe(refused ? 0 : 1);
+      expect(nativeAsks.map((request) => request.patterns)).toEqual(refused ? [] : [["*"]]);
       expect(ran).toBe(refused ? 0 : 1);
     }
   });

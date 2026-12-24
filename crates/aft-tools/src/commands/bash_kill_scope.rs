@@ -307,7 +307,7 @@ pub(crate) fn handle_bash_kill_scope(
 }
 
 /// [`handle_bash_kill_scope_timed`] for a call that arrives now.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn handle_bash_kill_scope_with_saved_tasks(
     params: Value,
     principal: Option<&Principal>,

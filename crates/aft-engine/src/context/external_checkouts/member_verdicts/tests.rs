@@ -96,7 +96,7 @@ impl PathMaps {
                 Some(&(earlier, single)) if earlier == print => single,
                 _ => {
                     let single = classified.contains(record.path.as_slice());
-                    identities.insert(record.path.clone(), (print, single));
+                    identities.insert(record.path.to_vec(), (print, single));
                     single
                 }
             };
@@ -107,7 +107,7 @@ impl PathMaps {
             match verdict {
                 Some(admitted) => {
                     if known.is_none() {
-                        statics.insert(record.path.clone(), admitted);
+                        statics.insert(record.path.to_vec(), admitted);
                     }
                     denied += usize::from(!admitted);
                 }
@@ -115,7 +115,7 @@ impl PathMaps {
                     if known.is_some() {
                         statics.remove(record.path.as_slice());
                     }
-                    dynamic.push(record.path.clone());
+                    dynamic.push(record.path.to_vec());
                 }
             }
         }
@@ -188,7 +188,7 @@ impl Random {
 
 fn record(path: &[u8], kind: PathKind, content: u64, ctime_ns: i64) -> PathRecord {
     PathRecord {
-        path: path.to_vec(),
+        path: path.into(),
         mode: 0,
         kind,
         content: ContentKey::of(&content.to_le_bytes()),
@@ -196,14 +196,16 @@ fn record(path: &[u8], kind: PathKind, content: u64, ctime_ns: i64) -> PathRecor
             content.to_le_bytes().to_vec()
         } else {
             Vec::new()
-        },
+        }
+        .into(),
         stat: StatEvidence {
             ctime_ns,
             file_id: content % 7,
             device: 1,
             ..StatEvidence::default()
-        },
-        language: String::new(),
+        }
+        .into(),
+        language: "".into(),
     }
 }
 
@@ -385,11 +387,11 @@ fn packed_verdicts_answer_like_the_path_maps_they_replaced() {
                     .iter()
                     .filter(|record| std::str::from_utf8(&record.path).is_ok())
                     .filter(|record| {
-                        asked.0.insert(record.path.clone());
+                        asked.0.insert(record.path.to_vec());
                         !matches!(record.kind, PathKind::Symlink | PathKind::Unreadable)
-                            && single[&record.path]
+                            && single[record.path.as_slice()]
                     })
-                    .map(|record| record.path.clone())
+                    .map(|record| record.path.to_vec())
                     .collect::<HashSet<_>>()
             };
             let decide = |asked: &RefCell<Asked>, path: &str| {
@@ -535,7 +537,7 @@ fn packed_verdicts_cost_a_few_bytes_per_file() {
         let mut slot = PathMaps::default();
         slot.examine(
             &state,
-            |members| members.iter().map(|record| record.path.clone()).collect(),
+            |members| members.iter().map(|record| record.path.to_vec()).collect(),
             |_| Some(true),
         );
         maps += heap_bytes_of(&slot.identities) + heap_bytes_of(&slot.statics);

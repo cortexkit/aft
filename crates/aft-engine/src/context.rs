@@ -36,6 +36,7 @@ mod status_bar_todos;
 mod watcher_changes;
 mod watcher_drain_phase;
 mod watcher_slice;
+use git_entry::{git_entry_signature, GitEntrySignature};
 use status_bar_todos::StatusBarTodos;
 #[doc(hidden)]
 pub use watcher_changes::{BashChanges, WatcherCountersHandle};
@@ -84,6 +85,7 @@ mod edit_diagnostics;
 #[path = "context_executor.rs"]
 mod executor_adapter;
 pub mod external_checkouts;
+mod git_entry;
 #[path = "context_index_host.rs"]
 mod index_host;
 mod status_debounce;
@@ -274,11 +276,11 @@ pub struct StatusBarCountValues {
     pub todos: Option<usize>,
     pub diagnostics: Option<&'static str>,
     /// Why `diagnostics` is `"pending"`: `applicability_walk_running` while
-    /// the background walk that decides which language servers apply to the
-    /// project has not finished, `applicability_unknown` when no such walk has
-    /// recorded a result (it failed or never ran), and
-    /// `producer_reports_pending` when an applicable server has not provided a
-    /// current report needed for the counts. `None` otherwise.
+    /// the project walk checks which language servers apply, `applicability_unknown`
+    /// when the walk failed or never ran, `producer_reports_pending` when an
+    /// applicable server has not provided a current report, or `lsp_manager_busy`
+    /// when a passive read skipped diagnostics because the manager was busy.
+    /// `None` otherwise.
     pub diagnostics_reason: Option<&'static str>,
     pub diagnostics_gaps: Vec<serde_json::Value>,
 }
@@ -641,7 +643,7 @@ impl RootHealthSnapshot {
             && self
                 .semantic_index
                 .as_ref()
-                .is_some_and(|semantic| matches!(semantic.status, "ready" | "disabled"))
+                .is_some_and(|semantic| matches!(semantic.status, "ready" | "disabled" | "off"))
             && self
                 .callgraph_store
                 .as_ref()
@@ -1982,24 +1984,6 @@ const _: fn() = || {
     assert_send::<crate::semantic_index::EmbeddingModel>();
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GitEntryKind {
-    Missing,
-    File,
-    Directory,
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GitEntrySignature {
-    kind: GitEntryKind,
-    modified: Option<SystemTime>,
-    /// A `.git` entry replaced within one tick of the filesystem clock keeps
-    /// its kind and modification time; only its identity shows that it is a
-    /// different entry.
-    identity: crate::file_identity::FileIdentity,
-}
-
 #[derive(Clone, Debug)]
 struct WorktreeBridgeCacheEntry {
     git_entry: GitEntrySignature,
@@ -2010,32 +1994,6 @@ struct WorktreeBridgeCacheEntry {
 struct ReadonlyArtifactCacheKey {
     record: Option<crate::root_identity::RecordStamp>,
     key: String,
-}
-
-fn git_entry_signature(project_root: &Path) -> GitEntrySignature {
-    match crate::file_identity::symlink_metadata(&project_root.join(".git")) {
-        Ok((metadata, identity)) => GitEntrySignature {
-            kind: if metadata.file_type().is_file() {
-                GitEntryKind::File
-            } else if metadata.file_type().is_dir() {
-                GitEntryKind::Directory
-            } else {
-                GitEntryKind::Other
-            },
-            modified: metadata.modified().ok(),
-            identity,
-        },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => GitEntrySignature {
-            kind: GitEntryKind::Missing,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-        Err(_) => GitEntrySignature {
-            kind: GitEntryKind::Other,
-            modified: None,
-            identity: crate::file_identity::FileIdentity::Unavailable,
-        },
-    }
 }
 
 struct WatcherRuntimeIdentity {
@@ -2135,6 +2093,7 @@ pub struct AppContext {
     standing_artifact_exempt: AtomicBool,
     /// Reconciled from the daemon's installed routes, never from root paths.
     worker_only_routes: AtomicBool,
+    symbol_prewarm: Arc<crate::data_layer::outline::SymbolPrewarm>,
     project_folder_index_held: AtomicBool,
     cold_build_limiter: RwLock<Arc<crate::cold_build_limiter::ColdBuildLimiter>>,
     /// This root's checkout in the data layer that replaces the views and
@@ -2679,6 +2638,7 @@ impl AppContext {
             heavy_root_work_allowed: Arc::clone(&heavy_root_work_allowed),
             standing_artifact_exempt: AtomicBool::new(false),
             worker_only_routes: AtomicBool::new(false),
+            symbol_prewarm: Arc::default(),
             project_folder_index_held: AtomicBool::new(false),
             cold_build_limiter: RwLock::new(crate::cold_build_limiter::global_limiter()),
             data_checkout: parking_lot::Mutex::new(None),
@@ -2901,13 +2861,10 @@ impl AppContext {
         let ((current_errors, current_warnings), readiness) = match self.canonical_cache_root_opt()
         {
             Some(root) => {
-                // The cache root is verbatim on Windows, while diagnostic keys
-                // are normalized. Compare against a normalized copy of the root
-                // so the prefix test can find matching diagnostic keys.
-                let root = crate::path_identity::normalize_path(&root);
+                let counts = self.status_bar_files(&root);
                 let mut membership = self.tsconfig_membership.lock();
                 lsp.filtered_error_warning_counts_with_readiness(|producer, file| {
-                    file.starts_with(&root) && !membership.excludes_producer(file, producer)
+                    counts(file) && !membership.excludes_producer(file, producer)
                 })
             }
             None => lsp.warm_error_warning_counts_with_readiness(),
@@ -3107,49 +3064,14 @@ impl AppContext {
                         fill: None,
                     }
                 }
-                SemanticIndexStatus::Disabled => SemanticHealthComponentSnapshot {
-                    status: "disabled",
-                    reason: None,
-                    since_ms: None,
-                    next_retry_ms: None,
-                    paused_until_ms: None,
-                    stage: None,
-                    embedded_chunks: None,
-                    total_chunks: None,
-                    current_batch: None,
-                    total_batches: None,
-                    fill: None,
-                },
+                SemanticIndexStatus::Disabled => SemanticHealthComponentSnapshot::of("disabled"),
+                SemanticIndexStatus::Off(off) => SemanticHealthComponentSnapshot::meaning_off(*off),
                 SemanticIndexStatus::Failed(message)
                     if crate::semantic_admission::is_not_opened_status(message) =>
                 {
-                    SemanticHealthComponentSnapshot {
-                        status: crate::semantic_admission::NOT_OPENED_LABEL,
-                        reason: None,
-                        since_ms: None,
-                        next_retry_ms: None,
-                        paused_until_ms: None,
-                        stage: None,
-                        embedded_chunks: None,
-                        total_chunks: None,
-                        current_batch: None,
-                        total_batches: None,
-                        fill: None,
-                    }
+                    SemanticHealthComponentSnapshot::of(crate::semantic_admission::NOT_OPENED_LABEL)
                 }
-                SemanticIndexStatus::Failed(_) => SemanticHealthComponentSnapshot {
-                    status: "degraded",
-                    reason: None,
-                    since_ms: None,
-                    next_retry_ms: None,
-                    paused_until_ms: None,
-                    stage: None,
-                    embedded_chunks: None,
-                    total_chunks: None,
-                    current_batch: None,
-                    total_batches: None,
-                    fill: None,
-                },
+                SemanticIndexStatus::Failed(_) => SemanticHealthComponentSnapshot::of("degraded"),
             }
         };
         if let Some(health) = data_store
@@ -3620,13 +3542,6 @@ impl AppContext {
             self.attach_ready_database_pools(&self.database_open.lock(), app_slot);
         }
         self.inspect_manager.resume_root_work();
-    }
-
-    pub fn mark_subc_unbound(&self) {
-        self.subc_lifecycle
-            .mark_unbound(self.configure_generation.as_ref());
-        crate::lsp_install::unbind_context(&self.app, self);
-        self.repeat_breaker.clear();
     }
 
     #[doc(hidden)]
@@ -4324,7 +4239,8 @@ impl AppContext {
         git_common_dir: Option<&Path>,
         timings: &mut crate::root_identity::key::ArtifactCacheKeyTimings,
     ) -> Result<Option<String>, crate::root_identity::key::ArtifactCacheKeyProbeError> {
-        {
+        use crate::root_identity::key::bind_git;
+        if bind_git::can_reuse_key(&self.degraded_reasons.lock()) {
             let waiting = Instant::now();
             let keys = self.configure_artifact_cache_keys.lock();
             timings.context_memo_wait += waiting.elapsed();
@@ -4362,18 +4278,18 @@ impl AppContext {
             .fetch_add(1, Ordering::SeqCst);
         let waiting = Instant::now();
         let mut verified = self.configure_artifact_cache_keys.lock();
-        verified.insert(
-            (storage_root.to_path_buf(), canonical_root.to_path_buf()),
-            key.clone(),
-        );
-        verified.insert(
-            (storage_root.to_path_buf(), raw_root.to_path_buf()),
-            key.clone(),
-        );
         let mut keys = self.artifact_cache_keys.lock();
         timings.context_memo_wait += waiting.elapsed();
-        keys.insert(canonical_root.to_path_buf(), key.clone());
-        keys.insert(raw_root.to_path_buf(), key.clone());
+        // A saved key can serve reads but cannot certify the next configure.
+        for root in [canonical_root, raw_root] {
+            keys.insert(root.to_path_buf(), key.clone());
+            let slot = (storage_root.to_path_buf(), root.to_path_buf());
+            if timings.retained_after_timeout {
+                verified.remove(&slot);
+            } else {
+                verified.insert(slot, key.clone());
+            }
+        }
         Ok(Some(key))
     }
 
@@ -5205,6 +5121,9 @@ impl AppContext {
                 self.filter_registry
                     .reset(self.filter_registry_paths(&next), None);
             }
+            if guard.sandbox.read_deny != next.sandbox.read_deny {
+                self.forget_status_bar_counts();
+            }
             *guard = Arc::clone(&next);
             // This policy is process-wide and user-only. Constructors must not
             // reset it when another root starts with a default config. Before
@@ -5471,7 +5390,7 @@ impl AppContext {
             self.status_bar_todos
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .forget_for_new_root();
+                .forget();
             self.status_bar_last_emitted.clear();
         }
     }
@@ -5515,16 +5434,16 @@ impl AppContext {
         if slot.as_ref().is_none_or(|checkout| {
             checkout.root() != root || checkout.checkout().planes() != planes
         }) {
-            let executor = self.callgraph_executor.lock().clone();
-            *slot = match crate::data_layer::runtime::DataCheckout::open_planes(
+            *slot = match crate::data_layer::runtime::DataCheckout::open_bound(
                 &root,
                 &self.storage_dir(),
-                executor,
+                self.callgraph_executor.lock().clone(),
                 planes,
+                self.background_callgraph_refresh_allowed(),
             ) {
                 Ok(checkout) => {
-                    checkout.set_background_refresh(self.background_callgraph_refresh_allowed());
                     *self.data_bind_failure.lock() = None;
+                    checkout.follow_read_deny(self.read_deny_source());
                     // Status pushes follow the data layer's builds and
                     // refreshes. Only a context its transport owns can push.
                     let context = self
@@ -5945,9 +5864,8 @@ impl AppContext {
 
     /// The bound root's artifact identity was provisional at its last bind
     /// (aft.db was busy or Git was unreadable), so its indexes cannot serve.
-    /// A busy aft.db is retried in the background
-    /// ([`crate::provisional_identity_retry`]); an unreadable Git identity
-    /// waits for the next bind.
+    /// A busy aft.db or a Git timeout is retried in the background. Other
+    /// Git failures wait for the next bind.
     pub fn artifact_identity_provisional(&self) -> bool {
         self.artifact_identity_provisional_reason().is_some()
     }
@@ -7025,7 +6943,7 @@ impl AppContext {
         {
             SemanticIndexStatus::Building { .. } => true,
             SemanticIndexStatus::Ready { refreshing, .. } => !refreshing.is_empty(),
-            SemanticIndexStatus::Disabled | SemanticIndexStatus::Failed(_) => false,
+            _ => false,
         };
         if crate::runtime_drain::any_build_in_flight(self) {
             return Some(ArtifactEvictionBlocker::BuildInFlight);
@@ -7130,7 +7048,7 @@ impl AppContext {
             Some(status) => match &*status {
                 SemanticIndexStatus::Building { .. } => true,
                 SemanticIndexStatus::Ready { refreshing, .. } => !refreshing.is_empty(),
-                SemanticIndexStatus::Disabled | SemanticIndexStatus::Failed(_) => false,
+                _ => false,
             },
             None => return Some(Blocker::LockContended),
         };
@@ -7956,7 +7874,7 @@ impl AppContext {
     ) -> Result<(PathBuf, PathBuf), crate::protocol::Response> {
         // Only mutations validate write locations (see `MutationScope`).
         let _io = crate::bounded_io::enter_mutation();
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
@@ -8147,7 +8065,7 @@ impl AppContext {
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
         let _io = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
@@ -9573,9 +9491,6 @@ mod readonly_artifact_cache_key_tests {
 }
 
 #[cfg(test)]
-mod git_entry_signature_tests {}
-
-#[cfg(test)]
 mod subc_lifecycle_admission_tests {
     use super::*;
 
@@ -10785,7 +10700,7 @@ mod callgraph_store_for_ops_tests {
         std::fs::write(&path, "fn edited() {}\n".repeat(4096)).unwrap();
         ctx.backup()
             .lock()
-            .set_storage_dir(root.path().join("storage"), 72);
+            .set_storage_dir(root.path().join("storage"));
         ctx.backup()
             .lock()
             .snapshot("session", &path, "before edit")
@@ -13039,19 +12954,7 @@ mod data_layer_health_tests {
         RootHealthSummary {
             state: RootHealthState::Ready,
             search_index_status: Some(search),
-            semantic_index: Some(SemanticHealthComponentSnapshot {
-                status: "disabled",
-                reason: None,
-                since_ms: None,
-                next_retry_ms: None,
-                paused_until_ms: None,
-                stage: None,
-                embedded_chunks: None,
-                total_chunks: None,
-                current_batch: None,
-                total_batches: None,
-                fill: None,
-            }),
+            semantic_index: Some(SemanticHealthComponentSnapshot::of("disabled")),
             callgraph_store_status: Some(callgraph),
             tier2_status: Some("ready"),
             ..RootHealthSummary::busy()

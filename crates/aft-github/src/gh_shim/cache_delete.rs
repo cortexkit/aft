@@ -43,7 +43,7 @@ fn dispatch_delete(
     if !declared(manifest, current_platform()) {
         return refuse(
             RefusalCode::Unclassified,
-            &unclassified_refusal_text(args, manifest.manifest_version),
+            &command_list::texts::undeclared(args, manifest),
         );
     }
     let Some(invocation) = Invocation::parse(args) else {

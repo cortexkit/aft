@@ -8,11 +8,14 @@ pub fn root_commit_cache_memory() -> MemoryEstimate {
         .map_or_else(|_| MemoryEstimate::busy(), |cache| commit_cache(&cache))
 }
 
-fn commit_cache(cache: &HashMap<PathBuf, (RootCommitStamp, String)>) -> MemoryEstimate {
-    let mut bytes = cache.capacity() * size_of::<(PathBuf, (RootCommitStamp, String))>();
-    for (root, (stamp, commit)) in cache {
-        bytes += root.capacity()
-            + commit.capacity()
+fn commit_cache(cache: &RootCommitCache) -> MemoryEstimate {
+    let mut bytes = cache.capacity() * size_of::<(PathBuf, CachedRootCommit)>();
+    for (root, entry) in cache {
+        bytes += root.capacity();
+        let Some((stamp, commit)) = entry else {
+            continue;
+        };
+        bytes += commit.capacity()
             + stamp.common_dir.capacity()
             + stamp.head.capacity()
             + [
@@ -120,7 +123,7 @@ mod tests {
         let root = PathBuf::from("root");
         cache.insert(
             root.clone(),
-            (
+            Some((
                 RootCommitStamp {
                     common_dir: PathBuf::from(".git"),
                     common_dir_identity: identity,
@@ -134,15 +137,19 @@ mod tests {
                     watched: Vec::new(),
                 },
                 "identity".into(),
-            ),
+            )),
         );
         let filled = commit_cache(&cache);
         assert_eq!(filled.counts["entries"], 1);
         assert_eq!(filled.counts["capacity"], cache.capacity() as u64);
+        cache.insert(root.clone(), None);
+        let plain = commit_cache(&cache);
+        assert_eq!(plain.counts["entries"], 1);
+        assert!(filled.estimated_bytes.unwrap() - plain.estimated_bytes.unwrap() >= 120);
         cache.remove(&root);
         let empty = commit_cache(&cache);
         assert_eq!(empty.counts["entries"], 0);
         assert_eq!(empty.counts["capacity"], filled.counts["capacity"]);
-        assert!(filled.estimated_bytes.unwrap() - empty.estimated_bytes.unwrap() >= 120);
+        assert!(plain.estimated_bytes > empty.estimated_bytes);
     }
 }

@@ -33,6 +33,8 @@ mod aft_binary;
 mod executable_cache;
 #[path = "helpers/gh_shim_attached.rs"]
 mod gh_shim_attached;
+#[path = "helpers/launch_report.rs"]
+mod launch_report;
 #[path = "helpers/subc_fake.rs"]
 mod subc_fake;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -632,7 +634,7 @@ impl Jail {
         std::fs::create_dir_all(xdg.join("config/cortexkit")).unwrap();
         std::fs::write(
             xdg.join("config/cortexkit/aft.jsonc"),
-            format!(r#"{{"sandbox":{{"profile":{{"worker":"{profile}"}}}},"git":{{"co_author":"Jail Bot <jail@example.com>"}}}}"#),
+            format!(r#"{{"sandbox":{{"profile":{{"worker":"{profile}"}},"write_deny":["~/Work"]}},"git":{{"co_author":"Jail Bot <jail@example.com>"}}}}"#),
         )
         .unwrap();
 
@@ -1011,6 +1013,11 @@ impl Jail {
         )
         .unwrap()
         .paths
+    }
+
+    /// What the sandbox launcher reported, which only AFT's log has.
+    fn launch_reports(&self) -> String {
+        launch_report::logged(&self.data.join("cortexkit/aft/cache/aft"))
     }
 
     // Runner replies intentionally contain no status or exit fields.
@@ -1526,9 +1533,11 @@ async fn off_worker_keeps_private_temp_and_governance_without_os_confinement() {
     // SAFETY: geteuid has no arguments and cannot fail.
     let own_root = format!("/tmp/aft-w-{}/", unsafe { libc::geteuid() });
     assert!(reply.contains(&own_root), "{reply}");
+    assert!(!reply.contains("sandbox-launch:"), "{reply}");
+    let report = jail.launch_reports();
     assert!(
-        reply.contains("profile=off unenforced=[operator gh fence: unenforced"),
-        "{reply}"
+        report.contains("profile=off unenforced=[operator gh fence: unenforced"),
+        "{report}"
     );
     assert_eq!(
         std::fs::read_to_string(jail.base.join("sibling/off-write")).unwrap(),
@@ -2861,15 +2870,15 @@ async fn worker_jail_private_hook_chain_executes_read_only() {
     eprintln!("Native hook commit output:\n{committed}");
     assert!(committed.contains("HOOK_COMMIT_2"), "{committed}");
     #[cfg(target_os = "linux")]
-    assert!(
-        committed.contains("worktree_git_config_mutable_on_landlock"),
-        "the writable Git configuration limitation was not reported: {committed}"
-    );
-    #[cfg(target_os = "linux")]
-    assert!(
-        committed.contains("worktree_git_binding_mutable_on_landlock"),
-        "the writable Git binding limitation was not reported: {committed}"
-    );
+    {
+        let report = jail.launch_reports();
+        for limit in [
+            "worktree_git_config_mutable_on_landlock",
+            "worktree_git_binding_mutable_on_landlock",
+        ] {
+            assert!(report.contains(limit), "{limit} was not reported: {report}");
+        }
+    }
     assert_eq!(
         std::fs::read_to_string(jail.worktree.join("hook-marker")).unwrap(),
         "chained"

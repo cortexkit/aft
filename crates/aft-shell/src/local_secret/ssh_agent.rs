@@ -395,14 +395,6 @@ fn supported_version(banner: &[u8]) -> bool {
     let Ok(banner) = std::str::from_utf8(banner) else {
         return false;
     };
-    // On Linux, AFT's sandbox launcher reports to the same stderr before it starts
-    // ssh.
-    let Some(banner) = banner
-        .lines()
-        .find(|line| !line.starts_with("sandbox-launch: "))
-    else {
-        return false;
-    };
     let Some(rest) = banner
         .strip_prefix("OpenSSH_for_Windows_")
         .or_else(|| banner.strip_prefix("OpenSSH_"))
@@ -1027,7 +1019,7 @@ mod tests {
             "OpenSSH_9.0",
             "OpenSSH_10.6p1, OpenSSL 3.5.9",
             include_str!("../../../aft/tests/fixtures/ssh-version/windows-ssh-v.txt"),
-            "sandbox-launch: profile=strict unenforced=[a]\nsandbox-launch: b\nOpenSSH_9.6p1 Ubuntu-3ubuntu13.16, OpenSSL 3.0.13\n",
+            "OpenSSH_9.6p1 Ubuntu-3ubuntu13.16, OpenSSL 3.0.13\n",
         ] {
             assert!(supported_version(good.as_bytes()), "{good}");
         }
@@ -1040,8 +1032,6 @@ mod tests {
             "OpenSSH_9.0evil",
             "OpenSSH_.9",
             "",
-            "sandbox-launch: profile=strict unenforced=[]\n",
-            "sandbox-launch: OpenSSH_9.6p1\nOpenSSH_8.8p1",
             "warning: x\nOpenSSH_9.6p1",
         ] {
             assert!(!supported_version(bad.as_bytes()), "{bad}");

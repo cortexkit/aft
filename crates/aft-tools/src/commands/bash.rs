@@ -694,6 +694,8 @@ fn handle_with_preflight(
             }
         };
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
+        // Targets outside the project whose question the escape card answers.
+        let mut card_outside = Vec::new();
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
             let check_arguments = host_grant_id.is_none() && !req.worker_session();
             let scanner_required = no_responder
@@ -724,11 +726,13 @@ fn handle_with_preflight(
                 }
                 asks
             };
+            let scanned_omitted = std::cell::RefCell::new(Vec::new());
             let scan_for_escape = || {
                 if no_responder {
                     let (asks, omitted) =
                         crate::bash_permissions::scan::capture_omitted_targets(scan);
                     ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    scanned_omitted.replace(omitted);
                     Ok(asks)
                 } else {
                     Ok(scan())
@@ -780,7 +784,16 @@ fn handle_with_preflight(
                 return response;
             }
             if no_responder {
-                retain_escape_safety_asks(ctx, &mut asks);
+                card_outside = match retain_escape_safety_asks(
+                    ctx,
+                    &req.id,
+                    host_grant_id.map(String::as_str),
+                    &mut asks,
+                    &scanned_omitted.borrow(),
+                ) {
+                    Ok(targets) => targets,
+                    Err(response) => return response,
+                };
             }
             if (no_responder && !asks.is_empty())
                 || !permissions_granted_cover(&asks, &params.permissions_granted)
@@ -857,7 +870,14 @@ fn handle_with_preflight(
                 command: &execution_command,
                 session: req.session(),
             };
-            match escape.mint_match(&prepared, &req.id, &params) {
+            // Allowing a program for the project never approved other folders,
+            // so a command that names one always gets the card.
+            let matched = if card_outside.is_empty() {
+                escape.mint_match(&prepared, &req.id, &params)
+            } else {
+                Ok(None)
+            };
+            match matched {
                 Ok(Some(grant_id)) => {
                     let snapshot = prepared.snapshot;
                     host_provider_failure = snapshot.failure.clone();
@@ -874,7 +894,7 @@ fn handle_with_preflight(
                     list_scanner_checked = true;
                 }
                 Ok(None) => {
-                    return escape.file_card(&req.id, &params, prepared);
+                    return escape.file_card(&req.id, &params, prepared, card_outside);
                 }
                 Err(response) => return response,
             }
@@ -926,12 +946,7 @@ fn handle_with_preflight(
                     .clone()
                     .expect("Windows escape reason"),
             };
-            return Response::error_with_data(
-                &req.id,
-                sandbox_escape::REQUIRED_CODE,
-                sandbox_escape::APPROVAL_REQUIRED,
-                json!({"sandbox_escape": plan}),
-            );
+            return escape_card_required(ctx, &req.id, plan, card_outside);
         }
     }
     if host_requested && host_escalation.is_none() {
@@ -978,10 +993,23 @@ fn handle_with_preflight(
     {
         return response;
     }
-    if host_escalation.is_some() && crate::bash_permissions::no_shell_permission_responder() {
+    #[cfg(any(unix, windows))]
+    if let Some(escalation) = host_escalation
+        .as_ref()
+        .filter(|_| crate::bash_permissions::no_shell_permission_responder())
+    {
         // The escape branch above already refused this rerun's remaining
         // safety asks; the person's card approved the command itself.
-        retain_escape_safety_asks(ctx, &mut permission_asks);
+        if let Err(response) = retain_escape_safety_asks(
+            ctx,
+            &req.id,
+            Some(&escalation.grant_id),
+            &mut permission_asks,
+            // The escape branch above compared these targets already.
+            &[],
+        ) {
+            return response;
+        }
     }
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
@@ -1488,12 +1516,31 @@ fn scanner_permission_asks(
 /// so drop those plain patterns unless `bash_permissions` is configured. Keep
 /// every other kind of ask, and Bash asks that carry a reason, cannot be read,
 /// have no reusable pattern, or name a target path.
+///
+/// Questions about folders outside the project are dropped too when the card
+/// can stand for them, and their targets returned. `grant_id` names the
+/// approval of a rerun: its card stands only for the targets found when it
+/// was filed, so a new one keeps its question. `omitted` holds the targets
+/// the scan asks nothing about.
+#[cfg(any(unix, windows))]
 fn retain_escape_safety_asks(
     ctx: &AppContext,
+    req_id: &str,
+    grant_id: Option<&str>,
     asks: &mut Vec<crate::bash_permissions::PermissionAsk>,
-) {
+    omitted: &[crate::access_policy::AccessGrant],
+) -> Result<Vec<crate::access_policy::AccessGrant>, Response> {
+    use aft_engine::sandbox_spawn::sandbox_escape::outside_targets_covered;
+
+    let mut remaining = asks.clone();
+    let mut outside = ctx.take_outside_asks_for_escape_card(req_id, &mut remaining, omitted)?;
+    if grant_id.is_none_or(|id| outside_targets_covered(ctx, id, &outside)) {
+        *asks = remaining;
+    } else {
+        outside.clear();
+    }
     if ctx.config().bash_permissions {
-        return;
+        return Ok(outside);
     }
     asks.retain(|ask| {
         ask.kind != crate::bash_permissions::PermissionKind::Bash
@@ -1502,6 +1549,34 @@ fn retain_escape_safety_asks(
             || ask.always.is_empty()
             || !ask.targets.is_empty()
     });
+    Ok(outside)
+}
+
+/// The reply that asks for the escape card. `outside` holds the targets
+/// outside the project that the card stands for.
+#[cfg(any(unix, windows))]
+fn escape_card_required(
+    ctx: &AppContext,
+    req_id: &str,
+    plan: aft_engine::sandbox_spawn::sandbox_escape::EscapePlan,
+    outside: Vec<crate::access_policy::AccessGrant>,
+) -> Response {
+    use aft_engine::sandbox_spawn::sandbox_escape;
+
+    let covers_outside = !outside.is_empty();
+    if covers_outside {
+        sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, outside);
+    }
+    let mut response = Response::error_with_data(
+        req_id,
+        sandbox_escape::REQUIRED_CODE,
+        sandbox_escape::APPROVAL_REQUIRED,
+        json!({"sandbox_escape": plan}),
+    );
+    if covers_outside {
+        response.data[sandbox_escape::CARD_COVERS_OUTSIDE] = json!(true);
+    }
+    response
 }
 
 fn conservative_powershell_permission_asks(
@@ -1513,6 +1588,7 @@ fn conservative_powershell_permission_asks(
         always: Vec::new(),
         reason: None,
         unreadable: false,
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }]
@@ -2119,6 +2195,13 @@ mod tests {
         };
         assert_eq!(target.path, canonical_source);
         assert_eq!(target.operation, AccessOperation::Read);
+        assert_eq!(
+            unreadable[0].directories,
+            Some(crate::bash_permissions::Directories {
+                directories: vec![source_pattern.clone()],
+                savable_directories: vec![source_pattern.clone()],
+            })
+        );
         assert!(!permissions_granted_cover(
             &unreadable,
             std::slice::from_ref(&source_pattern)
@@ -2226,8 +2309,14 @@ mod tests {
         asks: &[crate::bash_permissions::PermissionAsk],
         context: &str,
     ) {
-        let response =
+        let mut response =
             crate::bash_permissions::permission_required(context, context, asks.to_vec());
+        // The folders have their own field. They must not change the ask for the command.
+        for ask in response.data["asks"].as_array_mut().unwrap() {
+            let ask = ask.as_object_mut().unwrap();
+            ask.remove("directories");
+            ask.remove("savable_directories");
+        }
         assert_eq!(
             response.data["asks"],
             json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
@@ -2554,6 +2643,7 @@ mod tests {
             always: vec![folder.clone()],
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: vec![target],
         };
@@ -4627,8 +4717,9 @@ mv -f "$BASHENV_TEST_LAUNCH_ARGS.tmp" "$BASHENV_TEST_LAUNCH_ARGS"
 [ "$1" = "--profile-json" ] || exit 92
 [ -n "$2" ] || exit 93
 [ "$3" = "--failure-fd" ] || exit 95
-[ "$5" = "--" ] || exit 94
-shift 5
+[ "$5" = "--report-file" ] || exit 96
+[ "$7" = "--" ] || exit 94
+shift 7
 exec "$@"
 "#,
             0o700,
@@ -4688,8 +4779,10 @@ exec "$@"
             lines[4],
             aft_engine::test_bridge::bash_remote::CHILD_FAILURE_FD.to_string()
         );
-        assert_eq!(lines[5], "--");
-        assert!(lines.len() >= 8, "wrapped argv missing target: {lines:?}");
+        assert_eq!(lines[5], "--report-file");
+        assert!(Path::new(lines[6]).starts_with(storage.path().canonicalize().unwrap()));
+        assert_eq!(lines[7], "--");
+        assert!(lines.len() >= 10, "wrapped argv missing target: {lines:?}");
 
         stop_spawned_test_task(&ctx, &response);
     }

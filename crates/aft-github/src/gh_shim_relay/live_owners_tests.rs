@@ -156,6 +156,42 @@ async fn without_the_mark_nothing_is_requested_or_written() {
     assert_eq!(fixture.root.path().read_dir().unwrap().count(), 0);
 }
 
+/// The generation stays when AFT's permission for a bot is taken away or given
+/// back, because every bot write that is under way names it.
+#[tokio::test]
+async fn a_changed_permission_makes_the_next_command_read_the_list() {
+    let list = |usable: bool| {
+        let row = json!([{"repository":"o/a","agent_id":"agent-y","app_handle_id":"app","reason":"no_permission"}]);
+        let (bindings, unusable) = if usable {
+            (row, json!([]))
+        } else {
+            (json!([]), row)
+        };
+        json!({"bindings":bindings,"unusable":unusable})
+    };
+    let reply = |usable: bool, number: &str| {
+        let mut reply = list(usable);
+        reply[number] = 8.into();
+        json!({"result": reply})
+    };
+    let provider = Provider::new(offered(), reply(true, "generation"));
+    let fixture = Fixture::new(&provider).await;
+    fixture.probe().await;
+    assert_eq!(fixture.owner("o/a").as_deref(), Some("agent-y"));
+    for usable in [false, true, false, true] {
+        provider.set(offered(), reply(usable, "generation"));
+        let before = fixture.lists_read();
+        for _ in 0..2 {
+            let binding = reply(usable, "repo_binding_generation");
+            let observed = Observed::from_reply(&binding, "agent-y").unwrap();
+            let budget = tokio::time::Instant::now() + Duration::from_secs(6);
+            fixture.relay.refresh_owners(&observed, budget).await;
+        }
+        assert_eq!(fixture.lists_read(), before + 1, "one read for one change");
+        assert_eq!(fixture.owner("o/a").is_some(), usable);
+    }
+}
+
 #[tokio::test]
 async fn the_mark_reads_the_recorded_list_with_the_recorded_request() {
     let provider = Provider::new(offered(), recorded_list());

@@ -442,7 +442,7 @@ mod audit_regressions {
             ));
             ctx.backup()
                 .lock()
-                .set_storage_dir(dir.path().join("storage"), 72);
+                .set_storage_dir(dir.path().join("storage"));
             let first: RawRequest = serde_json::from_value(serde_json::json!({
                 "id": "successful", "command": "write", "file": path, "content": successful,
             }))
@@ -552,7 +552,7 @@ mod audit_regressions {
         );
         ctx.backup()
             .lock()
-            .set_storage_dir(dir.path().join("storage"), 72);
+            .set_storage_dir(dir.path().join("storage"));
         let request: RawRequest = serde_json::from_value(serde_json::json!({
             "id": "successful", "command": "write", "file": path, "content": successful,
         }))

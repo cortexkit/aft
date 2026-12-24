@@ -151,7 +151,7 @@ use root_quiesce::{
 use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
 pub(crate) use secret_consent::{
-    SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
+    desktop_choice, SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
 };
 mod settings;
 
@@ -201,6 +201,7 @@ pub async fn runner_notice_transport_for_test(
 ) -> serde_json::Value {
     runner_notices::transport_for_test(connection, session, scope).await
 }
+mod index_upkeep;
 pub(crate) mod scope_background_tasks;
 mod scope_describe;
 pub(crate) mod scope_watch;

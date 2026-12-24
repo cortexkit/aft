@@ -174,7 +174,12 @@ class AftBridgeDriver implements EvalDriver {
       lastStatus = response;
       const searchStatus = nestedStatus(response.search_index);
       const semanticStatus = nestedStatus(response.semantic_index);
-      if (searchStatus === "failed" || semanticStatus === "failed") {
+      // `off`: this computer cannot search by meaning, so waiting is pointless.
+      if (
+        searchStatus === "failed" ||
+        semanticStatus === "failed" ||
+        (requireSemantic && semanticStatus === "off")
+      ) {
         throw new Error(`AFT index failed: ${JSON.stringify(response)}`);
       }
       const searchReady = searchStatus === "ready" || searchStatus === undefined;

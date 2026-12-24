@@ -1244,7 +1244,7 @@ pub(super) async fn handle_control_request(
                 &shared_app.route_delivery_sessions,
                 routes,
                 root_channels,
-                &bind_root_id,
+                &route_identity,
                 metrics,
             );
             let configure_request_id = configure_req.id.clone();
@@ -1273,7 +1273,7 @@ pub(super) async fn handle_control_request(
                     let standing_actor = Arc::clone(standing_actor);
                     let output_identity = route_identity.clone();
                     Arc::new(move |ctx| {
-                        log_ctx::with_session(Some(configure_session.clone()), || {
+                        let configure = || {
                             let bind_started = Instant::now();
                             job_snapshot.store(0, Ordering::Release);
                             let response = installed_routes::configure_for_bind(
@@ -1285,6 +1285,10 @@ pub(super) async fn handle_control_request(
                             );
                             if response.success {
                                 job_gh_shim.store(ctx.config().github.shim, Ordering::Release);
+                                crate::gh_shim::automatic::ask_again(
+                                    &ctx.config().github,
+                                    &ctx.storage_dir(),
+                                );
                                 output_identity.output_scope.get_or_init(|| {
                                     Arc::new(crate::output_store::OutputScope::new(
                                         ctx,
@@ -1312,6 +1316,9 @@ pub(super) async fn handle_control_request(
                                 log::debug!("subc attach: bind configure finished: {timings}");
                             }
                             response
+                        };
+                        log_ctx::with_session(Some(configure_session.clone()), || {
+                            crate::root_identity::key::bind_git::foreground(configure)
                         })
                     })
                 },

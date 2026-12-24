@@ -1,0 +1,4116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AFT configuration",
+  "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/.",
+  "type": "object",
+  "properties": {
+    "memory": {
+      "description": "Choose lean to use less memory with slower builds, or balanced; by default, AFT picks from this machine's RAM.",
+      "type": "string",
+      "oneOf": [
+        {
+          "const": "lean",
+          "title": "Lean"
+        },
+        {
+          "const": "balanced",
+          "title": "Balanced"
+        }
+      ],
+      "title": "Memory profile",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "x-ck-level": "expert",
+      "x-ck-order": 130
+    },
+    "durability": {
+      "description": "Set how AFT makes sure its own files reach the disk.",
+      "type": "object",
+      "properties": {
+        "macos_full_sync": {
+          "description": "Make AFT's file writes survive a power loss, at some cost in speed, when this machine's operating system supports it.",
+          "type": "boolean",
+          "title": "Full macOS disk flush",
+          "x-ck-platforms": [
+            "macos"
+          ],
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "expert"
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "Disk write safety",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "expert",
+      "x-ck-order": 121
+    },
+    "storage": {
+      "description": "Set where AFT keeps its data on this machine.",
+      "type": "object",
+      "properties": {
+        "cache_dir": {
+          "description": "Choose where AFT keeps its disk caches.",
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "default",
+                  "description": "Select the default cache behavior."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "title": "Default location",
+              "description": "AFT's default place for disk caches."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "main_disk",
+                  "description": "Select the storage root for disk caches."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind"
+              ],
+              "title": "Storage folder",
+              "description": "Keep disk caches inside AFT's storage folder."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "const": "dir",
+                  "description": "Select an explicit cache parent directory."
+                },
+                "path": {
+                  "type": "string",
+                  "title": "Folder",
+                  "description": "Absolute path of an existing folder. ~ means your home folder."
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "path"
+              ],
+              "title": "Separate folder",
+              "description": "Keep disk caches in a folder you choose, for example on another drive."
+            }
+          ],
+          "x-ck-kind": "json",
+          "title": "Cache folder",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": {
+            "kind": "default"
+          },
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Storage",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 120
+    },
+    "$schema": {
+      "type": "string",
+      "title": "Editor schema address",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "description": "Link to the schema that lets editors check and complete this file.",
+      "x-ck-hidden": true
+    },
+    "edit_mode": {
+      "description": "Choose how agents read and edit files. Applies to sessions that start after the change.",
+      "type": "string",
+      "title": "Edit style",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": "default",
+      "oneOf": [
+        {
+          "const": "default",
+          "title": "Find and replace"
+        },
+        {
+          "const": "hashline",
+          "title": "Tagged lines"
+        }
+      ],
+      "x-ck-level": "advanced",
+      "x-ck-order": 50,
+      "x-ck-section": "Edits"
+    },
+    "format_on_edit": {
+      "description": "Format each file with its language's formatter after an agent edits it.",
+      "type": "boolean",
+      "title": "Format after edits",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 51,
+      "x-ck-section": "Edits"
+    },
+    "revision_reads": {
+      "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
+      "type": "boolean",
+      "title": "Read past file versions",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": false,
+      "x-ck-level": "expert",
+      "x-ck-order": 100,
+      "x-ck-section": "Tools"
+    },
+    "formatter_timeout_secs": {
+      "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
+      "type": "integer",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 600,
+      "title": "Formatter time limit (seconds)",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "advanced",
+      "x-ck-order": 53,
+      "x-ck-section": "Edits"
+    },
+    "type_checker_timeout_secs": {
+      "description": "Stop a type checker that runs longer than this many seconds.",
+      "type": "integer",
+      "default": 30,
+      "minimum": 1,
+      "maximum": 600,
+      "title": "Type checker time limit (seconds)",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "advanced",
+      "x-ck-order": 56,
+      "x-ck-section": "Edits"
+    },
+    "validate_on_edit": {
+      "description": "Check each file after an agent edits it. When this isn't set, AFT runs no extra check.",
+      "type": "string",
+      "oneOf": [
+        {
+          "const": "syntax",
+          "title": "Syntax only"
+        },
+        {
+          "const": "full",
+          "title": "Syntax and types"
+        }
+      ],
+      "title": "Validation after edits",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 54,
+      "x-ck-section": "Edits"
+    },
+    "formatter": {
+      "description": "Choose a formatter for each language, instead of AFT's default.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "patternProperties": {
+        "^.+$": {
+          "type": "string",
+          "enum": [
+            "biome",
+            "oxfmt",
+            "prettier",
+            "deno",
+            "ruff",
+            "black",
+            "rustfmt",
+            "goimports",
+            "gofmt",
+            "nixfmt",
+            "none"
+          ],
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "description": "Choose a formatter for each language, instead of AFT's default."
+        }
+      },
+      "title": "Formatter per language",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": {},
+      "x-ck-level": "advanced",
+      "x-ck-order": 52,
+      "x-ck-section": "Edits"
+    },
+    "checker": {
+      "description": "Choose a type checker for each language, instead of AFT's default.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "title": "Type checker per language",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": {},
+      "patternProperties": {
+        "^.+$": {
+          "type": "string",
+          "enum": [
+            "tsc",
+            "tsgo",
+            "biome",
+            "pyright",
+            "ruff",
+            "cargo",
+            "go",
+            "staticcheck",
+            "none"
+          ],
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "description": "Choose a type checker for each language, instead of AFT's default."
+        }
+      },
+      "x-ck-level": "advanced",
+      "x-ck-order": 55,
+      "x-ck-section": "Edits"
+    },
+    "configure_warnings_delivery": {
+      "description": "Choose how AFT tells you that a formatter, type checker or language server is missing.",
+      "type": "string",
+      "oneOf": [
+        {
+          "const": "toast",
+          "title": "Pop-up notice"
+        },
+        {
+          "const": "log",
+          "title": "Log file only"
+        },
+        {
+          "const": "chat",
+          "title": "Message in the chat"
+        }
+      ],
+      "title": "Missing tool warnings",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "default": "toast",
+      "x-ck-hidden": true
+    },
+    "disabled_tools": {
+      "description": "List the AFT tools to turn off; by default, the move and delete tools are off.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "x-ck-layers": [
+          "user"
+        ],
+        "x-ck-apply": "module_restart",
+        "x-ck-required": false,
+        "description": "List the AFT tools to turn off; by default, the move and delete tools are off."
+      },
+      "title": "Disabled tools",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "module_restart",
+      "default": [
+        "aft_delete",
+        "aft_move"
+      ],
+      "x-ck-hidden": true
+    },
+    "file_access": {
+      "description": "Settings for how AFT tools access files and folders.",
+      "type": "object",
+      "properties": {
+        "outside_project": {
+          "description": "Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply.",
+          "type": "string",
+          "default": "ask",
+          "title": "Access outside the project",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            "allow",
+            "ask",
+            "refuse"
+          ],
+          "x-ck-safety": {
+            "open": {
+              "value": "allow",
+              "line": "File tools reach any folder without asking"
+            },
+            "balanced": {
+              "value": "ask",
+              "line": "File tools ask before leaving the project"
+            },
+            "careful": {
+              "value": "ask",
+              "line": "File tools ask before leaving the project"
+            },
+            "locked": {
+              "value": "refuse",
+              "line": "File tools stay inside the project"
+            }
+          },
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "allow",
+              "title": "Allow"
+            },
+            {
+              "const": "ask",
+              "title": "Ask me"
+            },
+            {
+              "const": "refuse",
+              "title": "Refuse"
+            }
+          ],
+          "x-ck-level": "simple"
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "File access",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "simple",
+      "x-ck-order": 10
+    },
+    "indexes": {
+      "description": "Choose which search indexes AFT builds in the background.",
+      "type": "object",
+      "properties": {
+        "trigram": {
+          "description": "Build a text index that makes grep, glob and search faster; when off, they scan the folder.",
+          "type": "boolean",
+          "title": "Text index",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "new_sessions",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "semantic": {
+          "description": "Build an index that lets search find code by meaning; it can download a model and use CPU.",
+          "type": "boolean",
+          "title": "Meaning search index",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "new_sessions",
+          "default": true,
+          "x-ck-level": "simple"
+        },
+        "callgraph": {
+          "description": "Build an index of which functions call which, for the call graph tool and search.",
+          "type": "boolean",
+          "title": "Call graph index",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "new_sessions",
+          "default": true,
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Background indexes",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 80
+    },
+    "index": {
+      "description": "Keep search indexes for folders that you choose, even when no session is open in them.",
+      "type": "object",
+      "properties": {
+        "roots": {
+          "description": "List the folders to keep indexed and the indexes to build for each folder.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "The folder to keep indexed.",
+                "type": "string",
+                "title": "Folder",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-apply": "module_restart",
+                "x-ck-required": false
+              },
+              "indexes": {
+                "description": "The indexes to build for this folder.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "search",
+                    "semantic",
+                    "callgraph"
+                  ],
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false,
+                  "description": "The indexes to build for this folder."
+                },
+                "title": "Indexes",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-apply": "module_restart",
+                "x-ck-required": false
+              }
+            },
+            "unevaluatedProperties": false,
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "module_restart",
+            "x-ck-required": false
+          },
+          "title": "Folders",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Always-indexed folders",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 112
+    },
+    "inspect": {
+      "description": "Set up code health checks for the project.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Let agents run code health checks.",
+          "type": "boolean",
+          "title": "Allow code health checks",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "diagnostics_timeout_ms": {
+          "description": "Wait up to this many milliseconds for language servers to report errors during a health check.",
+          "type": "integer",
+          "default": 120000,
+          "minimum": 0,
+          "title": "Error check time limit (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "tier2_pass_timeout_ms": {
+          "description": "Stop one deep code scan after this many milliseconds.",
+          "type": "integer",
+          "default": 600000,
+          "minimum": 0,
+          "title": "Deep scan time limit (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "categories": {
+          "description": "Choose which kinds of code health checks run.",
+          "type": "object",
+          "properties": {
+            "diagnostics": {
+              "description": "Report errors and warnings from the project's language servers.",
+              "type": "boolean",
+              "title": "Errors and warnings",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "todos": {
+              "description": "Find to-do comments in the code.",
+              "type": "boolean",
+              "title": "To-do comments",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "dead_code": {
+              "description": "Find code that nothing uses.",
+              "type": "boolean",
+              "title": "Unused code",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "unused_exports": {
+              "description": "Find exports that no other file uses.",
+              "type": "boolean",
+              "title": "Unused exports",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "duplicates": {
+              "description": "Find blocks of code that repeat in more than one place.",
+              "type": "boolean",
+              "title": "Duplicate code",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "cycles": {
+              "description": "Find files and modules that depend on each other in a loop.",
+              "type": "boolean",
+              "title": "Dependency cycles",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            },
+            "complexity": {
+              "description": "Find functions that are hard to follow because they are too complex.",
+              "type": "boolean",
+              "title": "Complex code",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "lower_only",
+              "x-ck-ordering": [
+                false,
+                true
+              ],
+              "x-ck-apply": "live",
+              "default": true,
+              "x-ck-level": "advanced"
+            }
+          },
+          "unevaluatedProperties": false,
+          "title": "Checks to run",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        },
+        "duplicates": {
+          "description": "Settings for the duplicate code check.",
+          "type": "object",
+          "properties": {
+            "expected_mirrors": {
+              "description": "List file pairs that are meant to be copies, so the duplicate check does not report them.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "source": {
+                    "description": "The original files, as a path pattern.",
+                    "type": "string",
+                    "title": "Source pattern",
+                    "x-ck-layers": [
+                      "user",
+                      "workspace",
+                      "project"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false
+                  },
+                  "mirror": {
+                    "description": "Their copies, as a path pattern.",
+                    "type": "string",
+                    "title": "Mirror pattern",
+                    "x-ck-layers": [
+                      "user",
+                      "workspace",
+                      "project"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false
+                  }
+                },
+                "unevaluatedProperties": false,
+                "required": [
+                  "source",
+                  "mirror"
+                ],
+                "x-ck-layers": [
+                  "user",
+                  "workspace",
+                  "project"
+                ],
+                "x-ck-apply": "live",
+                "x-ck-required": false
+              },
+              "title": "Expected mirrored files",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "default": [],
+              "x-ck-level": "expert"
+            }
+          },
+          "title": "Duplicate code options",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "unevaluatedProperties": false,
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Code health",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 90
+    },
+    "idle": {
+      "description": "Set how long AFT keeps index data for folders and checkouts that no session is using.",
+      "type": "object",
+      "properties": {
+        "root_ttl_minutes": {
+          "description": "Free a folder's search indexes from memory after this many minutes without tool use.",
+          "type": "integer",
+          "title": "Idle folder cleanup (minutes)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": 30,
+          "x-ck-level": "expert"
+        },
+        "checkout_hours": {
+          "description": "Delete a checkout's index after it goes unused for this many hours; the next use builds it again. The default is one week.",
+          "type": "integer",
+          "title": "Idle checkout cleanup (hours)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": 168,
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Idle cleanup",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "expert",
+      "x-ck-order": 122
+    },
+    "backup": {
+      "description": "Set how AFT keeps undo backups of the files that agents change.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Keep backups of the files agents edit, so you can undo their changes.",
+          "type": "boolean",
+          "title": "Keep undo backups",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": true,
+          "x-ck-level": "simple"
+        },
+        "max_depth": {
+          "description": "Set how many undo steps AFT keeps for each file.",
+          "type": "integer",
+          "default": 20,
+          "minimum": 0,
+          "title": "Undo steps per file",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "x-ck-level": "advanced"
+        },
+        "max_file_size": {
+          "description": "Set the largest file, in bytes, that AFT backs up before an edit; zero turns automatic backups off.",
+          "type": "integer",
+          "default": 67108864,
+          "minimum": 0,
+          "title": "Maximum file size (bytes)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Undo backups",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 60
+    },
+    "github": {
+      "description": "Choose what agents can do on GitHub.",
+      "type": "object",
+      "properties": {
+        "shim": {
+          "description": "Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules.",
+          "type": "boolean",
+          "title": "Managed gh command",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "x-ck-level": "advanced"
+        },
+        "read": {
+          "description": "Let agents read issues and pull requests through AFT. Turning on comment posting also turns this on.",
+          "type": "boolean",
+          "title": "Read issues and pull requests",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": false,
+          "x-ck-level": "simple"
+        },
+        "write": {
+          "description": "Let agents post and edit comments on issues and pull requests, which also lets them read these.",
+          "type": "boolean",
+          "title": "Post and edit comments",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": false,
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "GitHub",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-setup": {
+        "feature": "github",
+        "order": 10,
+        "recommended": {
+          "/github/read": true
+        }
+      },
+      "x-ck-order": 70
+    },
+    "gh_shim": {
+      "description": "Choose which program runs AFT's managed gh command.",
+      "type": "object",
+      "properties": {
+        "binary_path": {
+          "description": "Set the absolute path of the AFT program that runs the managed gh command; by default, the running one.",
+          "type": "string",
+          "title": "Program path",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "x-ck-required": false,
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Managed gh program",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 113
+    },
+    "git": {
+      "description": "Choose how commits that agents make name a co-author.",
+      "type": "object",
+      "properties": {
+        "co_author": {
+          "description": "Add a co-author to commits that agents make: off, auto, or a Name <email> that you choose.",
+          "type": "string",
+          "title": "Co-author credit",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": "off",
+          "x-ck-level": "simple"
+        }
+      },
+      "title": "Git",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 71
+    },
+    "pi": {
+      "description": "Settings that apply only to the Pi and OMP agent apps.",
+      "type": "object",
+      "properties": {
+        "tool_presentation": {
+          "description": "In Pi and OMP, choose whether AFT tools show at the top level or where the host puts them.",
+          "type": "string",
+          "title": "OMP tool placement",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": "top_level"
+        },
+        "external_access_ask": {
+          "description": "In Pi, ask before an AFT tool reaches a path outside the project.",
+          "type": "boolean",
+          "title": "Ask before outside access",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": true
+        }
+      },
+      "title": "Pi and OMP",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-hidden": true
+    },
+    "sandbox": {
+      "description": "Choose how strictly AFT limits what agent shell commands can read and write.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "Choose the sandbox level for each kind of session.",
+          "type": "object",
+          "properties": {
+            "worker": {
+              "description": "Choose how strictly AFT limits shell commands in worker sessions.",
+              "type": "string",
+              "default": "standard",
+              "title": "Worker sandbox level",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "raise_only",
+              "x-ck-ordering": [
+                "off",
+                "credentials",
+                "standard",
+                "strict"
+              ],
+              "x-ck-safety": {
+                "open": {
+                  "value": "credentials",
+                  "line": "Workers' commands can't read passwords or keys"
+                },
+                "balanced": {
+                  "value": "standard",
+                  "line": "Workers' commands also can't touch CortexKit's data or start-up files"
+                },
+                "careful": {
+                  "value": "standard",
+                  "line": "Workers' commands also can't touch CortexKit's data or start-up files"
+                },
+                "locked": {
+                  "value": "strict",
+                  "line": "Workers' commands write only inside the project"
+                }
+              },
+              "x-ck-apply": "live",
+              "oneOf": [
+                {
+                  "const": "off",
+                  "title": "Off"
+                },
+                {
+                  "const": "credentials",
+                  "title": "Credentials only"
+                },
+                {
+                  "const": "standard",
+                  "title": "Standard"
+                },
+                {
+                  "const": "strict",
+                  "title": "Strict"
+                }
+              ],
+              "x-ck-level": "advanced"
+            },
+            "head": {
+              "description": "Choose how strictly AFT limits shell commands that a Fonso runs itself.",
+              "type": "string",
+              "default": "off",
+              "title": "Main agent sandbox level",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-bound": "raise_only",
+              "x-ck-ordering": [
+                "off",
+                "credentials",
+                "standard",
+                "strict"
+              ],
+              "x-ck-safety": {
+                "open": {
+                  "value": "off",
+                  "line": "Main agents' commands run without a sandbox"
+                },
+                "balanced": {
+                  "value": "credentials",
+                  "line": "Main agents' commands can't read passwords or keys"
+                },
+                "careful": {
+                  "value": "credentials",
+                  "line": "Main agents' commands can't read passwords or keys"
+                },
+                "locked": {
+                  "value": "strict",
+                  "line": "Main agents' commands write only inside the project"
+                }
+              },
+              "x-ck-apply": "live",
+              "oneOf": [
+                {
+                  "const": "off",
+                  "title": "Off"
+                },
+                {
+                  "const": "credentials",
+                  "title": "Credentials only"
+                },
+                {
+                  "const": "standard",
+                  "title": "Standard"
+                },
+                {
+                  "const": "strict",
+                  "title": "Strict"
+                }
+              ],
+              "x-ck-level": "advanced"
+            }
+          },
+          "title": "Sandbox levels",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "unevaluatedProperties": false,
+          "x-ck-level": "simple"
+        },
+        "write_allow": {
+          "description": "List more absolute folders that commands may write to at the Strict level.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "live",
+            "x-ck-required": false,
+            "description": "List more absolute folders that commands may write to at the Strict level."
+          },
+          "title": "Extra writable folders",
+          "x-ck-platforms": [
+            "macos",
+            "linux"
+          ],
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        },
+        "write_deny": {
+          "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "live",
+            "x-ck-required": false,
+            "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+          },
+          "maxItems": 64,
+          "title": "Extra protected folders",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        },
+        "read_deny": {
+          "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "live",
+            "x-ck-required": false,
+            "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
+          },
+          "title": "Extra blocked paths",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        },
+        "close_cortexkit_data": {
+          "description": "When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder.",
+          "type": "boolean",
+          "title": "Keep file tools out of the CortexKit data folder",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "advanced"
+        },
+        "escape": {
+          "description": "Choose whether a Fonso needs your approval to run a command outside its sandbox. Workers always need it, except for programs that you always allow in this project.",
+          "type": "string",
+          "default": "ask",
+          "title": "Sandbox escape",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            "allow",
+            "ask"
+          ],
+          "x-ck-safety": {
+            "open": {
+              "value": "allow",
+              "line": "Commands leave the sandbox without asking"
+            },
+            "balanced": {
+              "value": "ask",
+              "line": "A command that leaves the sandbox asks you"
+            },
+            "careful": {
+              "value": "ask",
+              "line": "A command that leaves the sandbox asks you"
+            },
+            "locked": {
+              "value": "ask",
+              "line": "A command that leaves the sandbox asks you"
+            }
+          },
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "allow",
+              "title": "Allow"
+            },
+            {
+              "const": "ask",
+              "title": "Ask me"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
+        "worker_escape_route": {
+          "description": "Who first sees a worker's request to run one command outside its sandbox. \"Ask the worker's Fonso\" sends it to the Fonso that started the worker when that Fonso's sandbox is looser than the worker's. The Fonso can run the command itself, decline, or pass the request to you, but it can never approve it. Otherwise the request comes to you. A project can choose \"Ask you\" but not \"Ask the worker's Fonso\".",
+          "type": "string",
+          "default": "person",
+          "title": "Worker requests to run outside the sandbox",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            "head",
+            "person"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "person",
+              "title": "Ask you"
+            },
+            {
+              "const": "head",
+              "title": "Ask the worker's Fonso"
+            }
+          ],
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Command sandbox",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 20
+    },
+    "approvals": {
+      "description": "Settings for AFT approval cards.",
+      "type": "object",
+      "properties": {
+        "card_check": {
+          "description": "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.",
+          "type": "string",
+          "default": "tap",
+          "title": "Verify it's you for approvals",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            "tap",
+            "tap_and_check"
+          ],
+          "x-ck-safety": {
+            "open": {
+              "value": "tap",
+              "line": "AFT's approval cards need a tap"
+            },
+            "balanced": {
+              "value": "tap",
+              "line": "AFT's approval cards need a tap"
+            },
+            "careful": {
+              "value": "tap_and_check",
+              "line": "Cards need you to verify it's you"
+            },
+            "locked": {
+              "value": "tap_and_check",
+              "line": "Cards need you to verify it's you"
+            }
+          },
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "tap",
+              "title": "Tap to approve"
+            },
+            {
+              "const": "tap_and_check",
+              "title": "Verify it's you to approve"
+            }
+          ],
+          "x-ck-level": "advanced"
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "Approvals",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "advanced",
+      "x-ck-order": 30
+    },
+    "bash": {
+      "description": "Control how agents run shell commands and how AFT handles their output.",
+      "type": "object",
+      "properties": {
+        "changed_files": {
+          "description": "After each shell command, report the project files that the command changed.",
+          "type": "string",
+          "default": "off",
+          "title": "Report changed files",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "off",
+              "title": "Off"
+            },
+            {
+              "const": "list",
+              "title": "List of files"
+            },
+            {
+              "const": "diff",
+              "title": "Changes"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
+        "enabled": {
+          "description": "Let agents run shell commands; when off, AFT refuses every shell command.",
+          "type": "boolean",
+          "title": "Allow shell commands",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "rewrite": {
+          "description": "Run common commands such as cat, grep, find and ls through AFT's own tools, for faster and shorter output.",
+          "type": "boolean",
+          "title": "Rewrite common commands",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "compress": {
+          "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
+          "type": "boolean",
+          "title": "Shorten command output",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "simple"
+        },
+        "project_filters": {
+          "description": "Choose whether Bash uses output filters from projects you have not trusted. This setting has no effect when Bash output compression is off.",
+          "type": "string",
+          "default": "trusted_only",
+          "title": "Project output filters",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            "always",
+            "trusted_only"
+          ],
+          "x-ck-safety": {
+            "open": {
+              "value": "always",
+              "line": "A project's output filters run without asking"
+            },
+            "balanced": {
+              "value": "trusted_only",
+              "line": "A project's output filters run after you trust it"
+            },
+            "careful": {
+              "value": "trusted_only",
+              "line": "A project's output filters run after you trust it"
+            },
+            "locked": {
+              "value": "trusted_only",
+              "line": "A project's output filters run after you trust it"
+            }
+          },
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "always",
+              "title": "Always"
+            },
+            {
+              "const": "trusted_only",
+              "title": "Trusted projects only"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
+        "background": {
+          "description": "Let agents run long shell commands in the background. Applies to sessions that start after the change.",
+          "type": "boolean",
+          "title": "Allow background commands",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "host_fallback": {
+          "description": "When AFT's command service is down, run shell commands directly on this machine after you approve each one.",
+          "type": "boolean",
+          "title": "Fall back to host shell",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-hidden": true
+        },
+        "subagent_background": {
+          "description": "Let subagents run shell commands in the background.",
+          "type": "boolean",
+          "title": "Subagent background commands",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-hidden": true
+        },
+        "detach_on_user_message": {
+          "description": "Stop waiting on a long shell command when you send a new message. Applies to sessions that start after the change.",
+          "type": "boolean",
+          "title": "Stop waiting on new message",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-hidden": true
+        },
+        "match_unreadable_text": {
+          "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+          "type": "boolean",
+          "title": "Check unreadable commands by text",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-hidden": true
+        },
+        "db_schema_hints": {
+          "description": "Add a database schema hint when a command fails on a missing SQLite table or column.",
+          "type": "boolean",
+          "title": "Database schema hints",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "long_running_reminder_enabled": {
+          "description": "Remind the agent from time to time that a background shell command is still running.",
+          "type": "boolean",
+          "title": "Running command reminders",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "long_running_reminder_interval_ms": {
+          "description": "Remind the agent this often, in milliseconds, that a background command is still running.",
+          "type": "integer",
+          "default": 600000,
+          "minimum": 0,
+          "title": "Reminder interval (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "foreground_wait_window_ms": {
+          "description": "Move a shell command to the background after it runs for this many milliseconds.",
+          "type": "integer",
+          "default": 15000,
+          "minimum": 0,
+          "title": "Move to background after (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "watch_sync_max_ms": {
+          "description": "Set the longest time, in milliseconds, that one wait on a background command can block the agent.",
+          "type": "integer",
+          "default": 120000,
+          "minimum": 0,
+          "title": "Maximum watch wait (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-hidden": true
+        },
+        "worker_wait_max_ms": {
+          "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back.",
+          "type": "integer",
+          "default": 1800000,
+          "minimum": 0,
+          "title": "Maximum subagent wait (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "linux_scope": {
+          "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
+          "type": "boolean",
+          "x-ck-platforms": [
+            "linux"
+          ],
+          "title": "Linux command scopes",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "expert"
+        },
+        "linux_scope_max_runtime_secs": {
+          "description": "On Linux, stop a shell command that runs longer than this many seconds unless it sets its own time limit.",
+          "type": "integer",
+          "default": 86400,
+          "minimum": 1,
+          "maximum": 4294967295,
+          "x-ck-platforms": [
+            "linux"
+          ],
+          "title": "Command scope time limit (seconds)",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "memory_limit_mib": {
+          "description": "Limit the memory, in MiB, that each local shell command can use.",
+          "type": "integer",
+          "x-ck-required": false,
+          "minimum": 1,
+          "maximum": 4294967295,
+          "title": "Command memory limit (MiB)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        },
+        "disclaim_privacy": {
+          "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting.",
+          "type": "boolean",
+          "x-ck-platforms": [
+            "macos"
+          ],
+          "title": "Withhold macOS privacy access",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "expert"
+        },
+        "powershell_tool": {
+          "description": "In Pi, add the PowerShell tool when Pi does not report which of its tools are on. Applies to sessions that start after the change.",
+          "type": "boolean",
+          "title": "Pi PowerShell tool",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-hidden": true
+        },
+        "env": {
+          "description": "Set environment variables for every local shell command that agents run.",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "title": "Environment variables",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": {},
+          "patternProperties": {
+            "^.+$": {
+              "type": "string",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "description": "Set environment variables for every local shell command that agents run."
+            }
+          },
+          "x-ck-level": "advanced"
+        },
+        "runon_env": {
+          "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "live",
+            "x-ck-required": false,
+            "description": "Choose which variables set in bash.env also go to commands on the remote build server."
+          },
+          "title": "Variables sent to remote runs",
+          "x-ck-platforms": [
+            "macos",
+            "linux"
+          ],
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": [],
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Shell commands",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "simple",
+      "x-ck-order": 40
+    },
+    "shell": {
+      "description": "Set up the environment that shell commands start with.",
+      "type": "object",
+      "properties": {
+        "env_provider": {
+          "description": "Load each project's environment variables before shell commands run.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "description": "Choose the program that loads the environment: mise, direnv (not on Windows) or your own command.",
+              "title": "Loader type",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "oneOf": [
+                {
+                  "const": "mise",
+                  "title": "mise"
+                },
+                {
+                  "const": "direnv",
+                  "title": "direnv"
+                },
+                {
+                  "const": "custom",
+                  "title": "Your own command"
+                }
+              ],
+              "x-ck-level": "advanced"
+            },
+            "command": {
+              "description": "Set the command that prints the project's environment; a custom loader needs one.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-apply": "live",
+                "x-ck-required": false,
+                "description": "Set the command that prints the project's environment; a custom loader needs one."
+              },
+              "title": "Loader command",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "x-ck-level": "advanced"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "default": 2000,
+              "minimum": 0,
+              "title": "Loader time limit (milliseconds)",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "description": "Stop the environment loader after this many milliseconds.",
+              "x-ck-level": "advanced"
+            },
+            "watch": {
+              "description": "List the files whose changes make a custom loader run again.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-apply": "live",
+                "x-ck-required": false,
+                "description": "List the files whose changes make a custom loader run again."
+              },
+              "title": "Reload trigger files",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "default": [],
+              "x-ck-level": "advanced"
+            }
+          },
+          "unevaluatedProperties": false,
+          "required": [
+            "kind"
+          ],
+          "title": "Project environment loader",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "x-ck-level": "advanced"
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "Shell environment",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-level": "advanced",
+      "x-ck-order": 111
+    },
+    "experimental": {
+      "description": "Turn on features that are still experimental and may change between releases.",
+      "type": "object",
+      "properties": {
+        "lsp_ty": {
+          "description": "Check Python types with the experimental ty checker as well as Pyright.",
+          "type": "boolean",
+          "title": "Run ty alongside Pyright",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Experimental features",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 123
+    },
+    "lsp": {
+      "description": "Set up the language servers that check code for errors.",
+      "type": "object",
+      "properties": {
+        "idle_minutes": {
+          "description": "Stop a language server after its repository goes this many minutes without AFT tool use.",
+          "type": "integer",
+          "default": 60,
+          "title": "Idle shutdown (minutes)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        },
+        "idle_shutdown": {
+          "description": "Stop language servers that sit idle, to free memory.",
+          "type": "boolean",
+          "title": "Shut down idle servers",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "raise_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "max_servers": {
+          "description": "Set the most language servers that can run at once; AFT stops the least recently used one first.",
+          "type": "integer",
+          "default": 8,
+          "minimum": 0,
+          "title": "Maximum running servers",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        },
+        "worker_rust_analyzers": {
+          "description": "Set the most rust-analyzer processes that subagent sessions can run at once.",
+          "type": "integer",
+          "default": 2,
+          "minimum": 0,
+          "title": "Maximum worker rust-analyzers",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "servers": {
+          "description": "Add language servers of your own, each under a name you choose.",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "title": "Custom language servers",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": {},
+          "patternProperties": {
+            "^.+$": {
+              "type": "object",
+              "properties": {
+                "extensions": {
+                  "description": "File extensions this server handles (e.g. ['.tf', '.tfvars']). Optional when overriding a built-in server — the built-in's extensions are inherited.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "module_restart",
+                    "x-ck-required": false,
+                    "description": "File extensions this server handles (e.g. ['.tf', '.tfvars']). Optional when overriding a built-in server — the built-in's extensions are inherited."
+                  },
+                  "title": "File extensions",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "binary": {
+                  "description": "LSP binary command (must be on PATH or absolute path). Optional when overriding a built-in server — the built-in's binary is inherited.",
+                  "type": "string",
+                  "title": "Command",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "args": {
+                  "description": "Extra command-line arguments passed to the LSP binary.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "module_restart",
+                    "x-ck-required": false,
+                    "description": "Extra command-line arguments passed to the LSP binary."
+                  },
+                  "title": "Arguments",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "root_markers": {
+                  "description": "Workspace root marker files. AFT walks up from each opened file looking for any of these.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "module_restart",
+                    "x-ck-required": false,
+                    "description": "Workspace root marker files. AFT walks up from each opened file looking for any of these."
+                  },
+                  "title": "Project root markers",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "disabled": {
+                  "description": "Disable this server entirely without removing the config block.",
+                  "type": "boolean",
+                  "title": "Disabled",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "env": {
+                  "description": "Extra environment variables passed to the LSP server child process.",
+                  "type": "object",
+                  "unevaluatedProperties": false,
+                  "title": "Environment variables",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false,
+                  "patternProperties": {
+                    "^.+$": {
+                      "type": "string",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "module_restart",
+                      "x-ck-required": false,
+                      "description": "Extra environment variables passed to the LSP server child process."
+                    }
+                  }
+                },
+                "initialization_options": {
+                  "description": "JSON text passed as `initializationOptions` in the LSP `initialize` request. Invalid JSON prevents this server from starting.",
+                  "type": "string",
+                  "title": "Startup options",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                }
+              },
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "module_restart",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            }
+          },
+          "x-ck-level": "expert"
+        },
+        "disabled": {
+          "description": "List the built-in language servers that AFT must not start.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "x-ck-layers": [
+              "user"
+            ],
+            "x-ck-apply": "module_restart",
+            "x-ck-required": false,
+            "description": "List the built-in language servers that AFT must not start."
+          },
+          "title": "Disabled built-in servers",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "default": [],
+          "x-ck-level": "advanced"
+        },
+        "python": {
+          "description": "Choose the Python language server. Automatic uses Pyright while ty is experimental.",
+          "type": "string",
+          "default": "auto",
+          "title": "Python language server",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "pyright",
+              "title": "Pyright"
+            },
+            {
+              "const": "ty",
+              "title": "ty"
+            },
+            {
+              "const": "auto",
+              "title": "Automatic"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
+        "diagnostics_on_edit": {
+          "description": "After each edit, wait for language servers to report errors in the file.",
+          "type": "boolean",
+          "title": "Wait for errors after edits",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "advanced"
+        },
+        "auto_install": {
+          "description": "Install the language servers a project needs automatically; when off, you install them yourself.",
+          "type": "boolean",
+          "title": "Install servers automatically",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": true,
+          "x-ck-level": "advanced"
+        },
+        "grace_days": {
+          "description": "Install only language server versions that were released at least this many days ago.",
+          "type": "integer",
+          "default": 7,
+          "minimum": 0,
+          "title": "Minimum release age (days)",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "versions": {
+          "description": "Pin language servers to exact versions.",
+          "type": "object",
+          "unevaluatedProperties": false,
+          "title": "Pinned versions",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": {},
+          "patternProperties": {
+            "^.+$": {
+              "type": "string",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "description": "Pin language servers to exact versions."
+            }
+          },
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Language servers",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 91
+    },
+    "url_fetch_allow_private": {
+      "description": "Let agents fetch web pages from private network, loopback and link-local addresses.",
+      "type": "boolean",
+      "title": "Fetch from private networks",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "default": false,
+      "x-ck-level": "expert",
+      "x-ck-order": 101,
+      "x-ck-section": "Tools"
+    },
+    "semantic": {
+      "description": "Choose the service that powers meaning search, and how AFT connects to it.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "Choose the embedding provider for meaning search.",
+          "type": "string",
+          "default": "synapse",
+          "title": "Provider",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "oneOf": [
+            {
+              "const": "fastembed",
+              "title": "FastEmbed"
+            },
+            {
+              "const": "openai_compatible",
+              "title": "OpenAI-compatible"
+            },
+            {
+              "const": "ollama",
+              "title": "Ollama"
+            },
+            {
+              "const": "synapse",
+              "title": "Local AI Engine",
+              "x-ck-requires": [
+                "local-embed-rerank/v1"
+              ]
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
+        "model": {
+          "description": "Choose the embedding model; Local AI Engine uses its default model when none is set. Applies to sessions that start after the change.",
+          "type": "string",
+          "title": "Model",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "x-ck-level": "advanced"
+        },
+        "base_url": {
+          "description": "Set the base address of the embedding provider's server; OpenAI-compatible providers need one.",
+          "type": "string",
+          "title": "Server address",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "x-ck-required": false,
+          "x-ck-level": "advanced"
+        },
+        "api_key": {
+          "description": "Name the CortexKit vault credential for the embedding provider using a {vault:<credential id>} reference.",
+          "type": "string",
+          "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$",
+          "title": "API key credential",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "x-ck-level": "advanced"
+        },
+        "timeout_ms": {
+          "description": "Set the starting time limit, in milliseconds, for each embedding request; AFT raises it for large or slow batches. Applies to sessions that start after the change.",
+          "type": "integer",
+          "default": 25000,
+          "minimum": 0,
+          "title": "Indexing request time limit (milliseconds)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "query_timeout_ms": {
+          "description": "Wait up to this many milliseconds for the embedding of a search query.",
+          "type": "integer",
+          "default": 3000,
+          "minimum": 0,
+          "title": "Search time limit (milliseconds)",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "query_instruction": {
+          "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
+          "type": "string",
+          "title": "Search instruction",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "default": "auto",
+          "x-ck-level": "expert"
+        },
+        "max_batch_size": {
+          "description": "Set the most items that AFT sends to the embedding provider in one batch. Applies to sessions that start after the change.",
+          "type": "integer",
+          "default": 64,
+          "minimum": 0,
+          "title": "Maximum batch size",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "max_input_tokens": {
+          "description": "Set the most tokens a remote embedding provider gets per item; a change rebuilds the index. Applies to sessions that start after the change.",
+          "type": "integer",
+          "x-ck-required": false,
+          "minimum": 0,
+          "title": "Maximum input size (tokens)",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "expert"
+        },
+        "max_files": {
+          "description": "Set the most project files that meaning search indexes. Applies to sessions that start after the change.",
+          "type": "integer",
+          "default": 20000,
+          "minimum": 0,
+          "title": "Maximum files",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Meaning search",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-setup": {
+        "feature": "semantic",
+        "order": 30,
+        "recommended": {}
+      },
+      "x-ck-order": 82
+    },
+    "search": {
+      "description": "Settings for AFT's code search.",
+      "type": "object",
+      "properties": {
+        "rerank": {
+          "description": "Reorder the top search results with a ranking model.",
+          "type": "object",
+          "properties": {
+            "backend": {
+              "description": "Choose the reranking provider.",
+              "type": "string",
+              "default": "synapse",
+              "title": "Provider",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "oneOf": [
+                {
+                  "const": "off",
+                  "title": "Off"
+                },
+                {
+                  "const": "onnx",
+                  "title": "Local ONNX model"
+                },
+                {
+                  "const": "remote",
+                  "title": "Remote server"
+                },
+                {
+                  "const": "synapse",
+                  "title": "Local AI Engine",
+                  "x-ck-requires": [
+                    "local-embed-rerank/v1"
+                  ]
+                }
+              ],
+              "x-ck-level": "advanced"
+            },
+            "model": {
+              "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
+              "type": "string",
+              "title": "Model",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "x-ck-level": "advanced"
+            },
+            "endpoint": {
+              "description": "Set the base address of the remote reranking server.",
+              "type": "string",
+              "title": "Server address",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "x-ck-level": "advanced"
+            },
+            "api_key": {
+              "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference.",
+              "type": "string",
+              "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$",
+              "title": "API key credential",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "x-ck-level": "advanced"
+            },
+            "top_n": {
+              "description": "Set how many of the top search results get reordered.",
+              "type": "integer",
+              "x-ck-required": false,
+              "minimum": 0,
+              "title": "Results to rerank",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-level": "advanced"
+            },
+            "timeout_ms": {
+              "description": "Keep the original result order when reranking takes longer than this many milliseconds.",
+              "type": "integer",
+              "x-ck-required": false,
+              "minimum": 0,
+              "title": "Reranking time limit (milliseconds)",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-level": "advanced"
+            }
+          },
+          "title": "Result reranking",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "unevaluatedProperties": false,
+          "x-ck-level": "advanced"
+        }
+      },
+      "title": "Search",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-order": 81
+    },
+    "auto_update": {
+      "description": "In OpenCode, update the AFT plugin automatically when a newer version is published.",
+      "type": "boolean",
+      "title": "Automatic updates",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "default": true,
+      "x-ck-hidden": true
+    },
+    "bridge": {
+      "description": "Tune the connection between the agent plugin and AFT.",
+      "type": "object",
+      "properties": {
+        "request_timeout_ms": {
+          "description": "Fail a request from the plugin to AFT after this many milliseconds; raise it on slow file systems.",
+          "type": "integer",
+          "default": 30000,
+          "minimum": 0,
+          "title": "Request time limit (milliseconds)",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live"
+        }
+      },
+      "title": "Plugin connection",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-hidden": true
+    },
+    "subc": {
+      "description": "Choose how the agent plugin connects to AFT.",
+      "type": "object",
+      "properties": {
+        "connection_file": {
+          "description": "Set the daemon connection file, so the plugin reaches AFT through the daemon instead of starting AFT itself.",
+          "type": "string",
+          "title": "Connection file",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "x-ck-required": false
+        },
+        "client_reaper": {
+          "description": "Disconnect from a checkout after its folder goes missing; off by default.",
+          "type": "boolean",
+          "title": "Forget deleted checkouts",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-hidden": true
+        }
+      },
+      "title": "Daemon connection",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-hidden": true
+    },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "local": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "description": "Turns on approval-gated local secrets for sudo, ssh signing and git over HTTPS. Off by default. Only the base of the user config may set it; project files and harness blocks are ignored. A change takes effect after AFT restarts. On Linux a shell can still reach the user's own ssh agent socket directly, so the ssh approval there is a convenience, not a protection. A git command's own -c credential.helper=… option can bypass the credential helper list AFT clears in agent shells.",
+              "type": "boolean",
+              "title": "Enable local secret delivery",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "module_restart",
+              "x-ck-required": false,
+              "x-ck-hidden": true
+            }
+          },
+          "unevaluatedProperties": false,
+          "title": "Local secret delivery",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false,
+          "x-ck-hidden": true
+        }
+      },
+      "unevaluatedProperties": false,
+      "title": "Secrets",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "x-ck-hidden": true
+    },
+    "remote_exec": {
+      "description": "Run commands on a remote build server when an agent asks for it.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Let agents run commands on a Linux, Windows or macOS build server.",
+          "type": "boolean",
+          "title": "Allow remote runs",
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-bound": "lower_only",
+          "x-ck-ordering": [
+            false,
+            true
+          ],
+          "x-ck-apply": "live",
+          "default": false,
+          "x-ck-level": "advanced"
+        },
+        "default_demand": {
+          "description": "Choose the runner that a remote run uses when the agent names none.",
+          "type": "string",
+          "title": "Default runner",
+          "x-ck-shown-when": {
+            "setting": "/remote_exec/enabled",
+            "equals": true
+          },
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "module_restart",
+          "x-ck-required": false,
+          "x-ck-level": "expert"
+        }
+      },
+      "title": "Remote runs",
+      "x-ck-requires": [
+        "exec-remote/v1"
+      ],
+      "x-ck-platforms": [
+        "macos",
+        "linux"
+      ],
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "unevaluatedProperties": false,
+      "x-ck-level": "advanced",
+      "x-ck-setup": {
+        "feature": "remote_exec",
+        "order": 20,
+        "recommended": {
+          "/remote_exec/enabled": true
+        }
+      },
+      "x-ck-order": 110
+    },
+    "harnesses": {
+      "description": "Override settings for one agent app only, such as OpenCode or Pi.",
+      "type": "object",
+      "unevaluatedProperties": false,
+      "title": "Per-agent overrides",
+      "x-ck-layers": [
+        "user",
+        "workspace",
+        "project"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "patternProperties": {
+        "^.+$": {
+          "type": "object",
+          "properties": {
+            "edit_mode": {
+              "description": "Choose how agents read and edit files. Applies to sessions that start after the change.",
+              "type": "string",
+              "title": "Edit style",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "oneOf": [
+                {
+                  "const": "default",
+                  "title": "Find and replace"
+                },
+                {
+                  "const": "hashline",
+                  "title": "Tagged lines"
+                }
+              ]
+            },
+            "format_on_edit": {
+              "description": "Format each file with its language's formatter after an agent edits it; off by default.",
+              "type": "boolean",
+              "title": "Format after edits",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "revision_reads": {
+              "description": "Let agents read a file as it was at a past Git revision, such as a branch, tag or commit.",
+              "type": "boolean",
+              "title": "Read past file versions",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "formatter_timeout_secs": {
+              "description": "Stop a formatter that runs longer than this many seconds and report formatting as skipped.",
+              "type": "integer",
+              "x-ck-required": false,
+              "minimum": 1,
+              "maximum": 600,
+              "title": "Formatter time limit (seconds)",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live"
+            },
+            "type_checker_timeout_secs": {
+              "description": "Stop a type checker that runs longer than this many seconds; the default is 30.",
+              "type": "integer",
+              "x-ck-required": false,
+              "minimum": 1,
+              "maximum": 600,
+              "title": "Type checker time limit (seconds)",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live"
+            },
+            "validate_on_edit": {
+              "description": "Auto-validate after edits: 'syntax' (tree-sitter parse check) or 'full' (also runs type checker).",
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "syntax",
+                  "title": "Syntax only"
+                },
+                {
+                  "const": "full",
+                  "title": "Syntax and types"
+                }
+              ],
+              "title": "Validation after edits",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "formatter": {
+              "description": "Choose a formatter for each language, instead of AFT's default.",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "patternProperties": {
+                "^.+$": {
+                  "type": "string",
+                  "enum": [
+                    "biome",
+                    "oxfmt",
+                    "prettier",
+                    "deno",
+                    "ruff",
+                    "black",
+                    "rustfmt",
+                    "goimports",
+                    "gofmt",
+                    "nixfmt",
+                    "none"
+                  ],
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "description": "Choose a formatter for each language, instead of AFT's default."
+                }
+              },
+              "title": "Formatter per language",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "checker": {
+              "description": "Choose a type checker for each language, instead of AFT's default.",
+              "type": "object",
+              "unevaluatedProperties": false,
+              "title": "Type checker per language",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "patternProperties": {
+                "^.+$": {
+                  "type": "string",
+                  "enum": [
+                    "tsc",
+                    "tsgo",
+                    "biome",
+                    "pyright",
+                    "ruff",
+                    "cargo",
+                    "go",
+                    "staticcheck",
+                    "none"
+                  ],
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "description": "Choose a type checker for each language, instead of AFT's default."
+                }
+              }
+            },
+            "configure_warnings_delivery": {
+              "description": "Choose how AFT tells you that a formatter, type checker or language server is missing.",
+              "type": "string",
+              "oneOf": [
+                {
+                  "const": "toast",
+                  "title": "Pop-up notice"
+                },
+                {
+                  "const": "log",
+                  "title": "Log file only"
+                },
+                {
+                  "const": "chat",
+                  "title": "Message in the chat"
+                }
+              ],
+              "title": "Missing tool warnings",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "disabled_tools": {
+              "description": "List the AFT tools to turn off; by default, the move and delete tools are off.",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "x-ck-layers": [
+                  "user"
+                ],
+                "x-ck-apply": "module_restart",
+                "x-ck-required": false,
+                "description": "List the AFT tools to turn off; by default, the move and delete tools are off."
+              },
+              "title": "Disabled tools",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "module_restart",
+              "x-ck-required": false
+            },
+            "restrict_to_project_root": {
+              "type": "boolean",
+              "title": "Keep edits inside project",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "description": "Override settings for one agent app only, such as OpenCode or Pi."
+            },
+            "inspect": {
+              "description": "Set up code health checks for the project.",
+              "type": "object",
+              "properties": {
+                "enabled": {
+                  "description": "Let agents run code health checks.",
+                  "type": "boolean",
+                  "title": "Allow code health checks",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "diagnostics_timeout_ms": {
+                  "description": "Wait up to this many milliseconds for language servers to report errors during a health check.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Error check time limit (milliseconds)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-bound": "raise_only",
+                  "x-ck-apply": "live"
+                },
+                "tier2_pass_timeout_ms": {
+                  "description": "Stop one deep code scan after this many milliseconds.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Deep scan time limit (milliseconds)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "categories": {
+                  "description": "Choose which kinds of code health checks run.",
+                  "type": "object",
+                  "properties": {
+                    "diagnostics": {
+                      "description": "Report errors and warnings from the project's language servers.",
+                      "type": "boolean",
+                      "title": "Errors and warnings",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "todos": {
+                      "description": "Find to-do comments in the code.",
+                      "type": "boolean",
+                      "title": "To-do comments",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "dead_code": {
+                      "description": "Find code that nothing uses.",
+                      "type": "boolean",
+                      "title": "Unused code",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "unused_exports": {
+                      "description": "Find exports that no other file uses.",
+                      "type": "boolean",
+                      "title": "Unused exports",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "duplicates": {
+                      "description": "Find blocks of code that repeat in more than one place.",
+                      "type": "boolean",
+                      "title": "Duplicate code",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "cycles": {
+                      "description": "Find files and modules that depend on each other in a loop.",
+                      "type": "boolean",
+                      "title": "Dependency cycles",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "complexity": {
+                      "description": "Find functions that are hard to follow because they are too complex.",
+                      "type": "boolean",
+                      "title": "Complex code",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-bound": "lower_only",
+                      "x-ck-ordering": [
+                        false,
+                        true
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    }
+                  },
+                  "unevaluatedProperties": false,
+                  "title": "Checks to run",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "duplicates": {
+                  "description": "Duplicate suppression config for the duplicates inspect category.",
+                  "type": "object",
+                  "properties": {
+                    "expected_mirrors": {
+                      "description": "List file pairs that are meant to be copies, so the duplicate check does not report them.",
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "description": "The original files, as a path pattern.",
+                            "type": "string",
+                            "title": "Source pattern",
+                            "x-ck-layers": [
+                              "user",
+                              "workspace",
+                              "project"
+                            ],
+                            "x-ck-apply": "live",
+                            "x-ck-required": false
+                          },
+                          "mirror": {
+                            "description": "Their copies, as a path pattern.",
+                            "type": "string",
+                            "title": "Mirror pattern",
+                            "x-ck-layers": [
+                              "user",
+                              "workspace",
+                              "project"
+                            ],
+                            "x-ck-apply": "live",
+                            "x-ck-required": false
+                          }
+                        },
+                        "unevaluatedProperties": false,
+                        "required": [
+                          "source",
+                          "mirror"
+                        ],
+                        "x-ck-layers": [
+                          "user",
+                          "workspace",
+                          "project"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false
+                      },
+                      "title": "Expected mirrored files",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    }
+                  },
+                  "title": "Duplicate code options",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                }
+              },
+              "title": "Code health",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "git": {
+              "description": "Choose how commits that agents make name a co-author.",
+              "type": "object",
+              "properties": {
+                "co_author": {
+                  "description": "Add a co-author to commits that agents make: off, auto, or a Name <email> that you choose.",
+                  "type": "string",
+                  "title": "Co-author credit",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Git",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "pi": {
+              "description": "Settings that apply only to the Pi and OMP agent apps.",
+              "type": "object",
+              "properties": {
+                "tool_presentation": {
+                  "description": "In Pi and OMP, choose whether AFT tools show at the top level or where the host puts them.",
+                  "type": "string",
+                  "title": "OMP tool placement",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "external_access_ask": {
+                  "description": "In Pi, ask before an AFT tool reaches a path outside the project.",
+                  "type": "boolean",
+                  "title": "Ask before outside access",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-bound": "raise_only",
+                  "x-ck-ordering": [
+                    false,
+                    true
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Pi and OMP",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "bash": {
+              "description": "Control how agents run shell commands and how AFT handles their output.",
+              "type": "object",
+              "properties": {
+                "changed_files": {
+                  "description": "After each shell command, report the project files that the command changed.",
+                  "type": "string",
+                  "enum": [
+                    "off",
+                    "list",
+                    "diff"
+                  ],
+                  "title": "Report changed files",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "enabled": {
+                  "description": "Let agents run shell commands; when off, AFT refuses every shell command.",
+                  "type": "boolean",
+                  "title": "Allow shell commands",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "rewrite": {
+                  "description": "Rewrite common bash commands (cat, grep, find, sed, ls) into AFT tool calls for faster, formatted output.",
+                  "type": "boolean",
+                  "title": "Rewrite common commands",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "compress": {
+                  "description": "Shorten the output of common build, test and Git commands so agents read less noise.",
+                  "type": "boolean",
+                  "title": "Shorten command output",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "background": {
+                  "description": "Let agents run long shell commands in the background. Applies to sessions that start after the change.",
+                  "type": "boolean",
+                  "title": "Allow background commands",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "host_fallback": {
+                  "description": "When AFT's command service is down, run shell commands directly on this machine after you approve each one.",
+                  "type": "boolean",
+                  "title": "Fall back to host shell",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "subagent_background": {
+                  "description": "Let subagents run shell commands in the background.",
+                  "type": "boolean",
+                  "title": "Subagent background commands",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "detach_on_user_message": {
+                  "description": "Stop waiting on a long shell command when you send a new message. Applies to sessions that start after the change.",
+                  "type": "boolean",
+                  "title": "Stop waiting on new message",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "match_unreadable_text": {
+                  "description": "In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.",
+                  "type": "boolean",
+                  "title": "Check unreadable commands by text",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "db_schema_hints": {
+                  "description": "Add a database schema hint when a command fails on a missing SQLite table or column.",
+                  "type": "boolean",
+                  "title": "Database schema hints",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "foreground_wait_window_ms": {
+                  "description": "Move a shell command to the background after it runs for this many milliseconds.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Move to background after (milliseconds)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "watch_sync_max_ms": {
+                  "description": "Set the longest time, in milliseconds, that one wait on a background command can block the agent.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Maximum watch wait (milliseconds)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "worker_wait_max_ms": {
+                  "description": "Set the longest time, in milliseconds, that a subagent waits on one command before it gets control back.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Maximum subagent wait (milliseconds)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "linux_scope": {
+                  "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
+                  "type": "boolean",
+                  "title": "Linux command scopes",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "linux_scope_max_runtime_secs": {
+                  "description": "On Linux, stop a shell command that runs longer than this many seconds unless it sets its own time limit.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 1,
+                  "maximum": 4294967295,
+                  "title": "Command scope time limit (seconds)",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "memory_limit_mib": {
+                  "description": "Limit the memory, in MiB, that each local shell command can use; off by default.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 1,
+                  "maximum": 4294967295,
+                  "title": "Command memory limit (MiB)",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-bound": "lower_only",
+                  "x-ck-apply": "live"
+                },
+                "disclaim_privacy": {
+                  "description": "On macOS, stop agent shell commands from using the privacy access that macOS gave the app; other systems ignore this setting.",
+                  "type": "boolean",
+                  "title": "Withhold macOS privacy access",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-bound": "raise_only",
+                  "x-ck-ordering": [
+                    false,
+                    true
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "env": {
+                  "description": "Set environment variables for every local shell command that agents run.",
+                  "type": "object",
+                  "unevaluatedProperties": false,
+                  "title": "Environment variables",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "patternProperties": {
+                    "^.+$": {
+                      "type": "string",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "Set environment variables for every local shell command that agents run."
+                    }
+                  }
+                },
+                "runon_env": {
+                  "description": "Choose which variables set in bash.env also go to commands on the remote build server.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false,
+                    "description": "Choose which variables set in bash.env also go to commands on the remote build server."
+                  },
+                  "title": "Variables sent to remote runs",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Shell commands",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "shell": {
+              "description": "Set up the environment that shell commands start with.",
+              "type": "object",
+              "properties": {
+                "env_provider": {
+                  "description": "Load each project's environment variables before shell commands run; off by default.",
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "mise",
+                        "direnv",
+                        "custom"
+                      ],
+                      "title": "Loader type",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false,
+                      "description": "`mise` (runs `mise env --json`), `direnv` (runs `direnv export json`; not supported on Windows) or `custom`."
+                    },
+                    "command": {
+                      "description": "Set the command that prints the project's environment; a custom loader needs one.",
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "x-ck-layers": [
+                          "user"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false,
+                        "description": "Set the command that prints the project's environment; a custom loader needs one."
+                      },
+                      "title": "Loader command",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "timeout_ms": {
+                      "type": "integer",
+                      "x-ck-required": false,
+                      "minimum": 0,
+                      "title": "Loader time limit (milliseconds)",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "description": "Stop the environment loader after this many milliseconds."
+                    },
+                    "watch": {
+                      "description": "List the files whose changes make a custom loader run again.",
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "x-ck-layers": [
+                          "user"
+                        ],
+                        "x-ck-apply": "live",
+                        "x-ck-required": false,
+                        "description": "List the files whose changes make a custom loader run again."
+                      },
+                      "title": "Reload trigger files",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    }
+                  },
+                  "unevaluatedProperties": false,
+                  "required": [
+                    "kind"
+                  ],
+                  "title": "Project environment loader",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "unevaluatedProperties": false,
+              "title": "Shell environment",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "url_fetch_allow_private": {
+              "description": "Let agents fetch web pages from private network, loopback and link-local addresses.",
+              "type": "boolean",
+              "title": "Fetch from private networks",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "search": {
+              "description": "Settings for AFT's code search.",
+              "type": "object",
+              "properties": {
+                "rerank": {
+                  "description": "Reorder the top search results with a ranking model; on with Local AI Engine by default.",
+                  "type": "object",
+                  "properties": {
+                    "backend": {
+                      "description": "Choose the reranking provider; the default is Local AI Engine.",
+                      "type": "string",
+                      "enum": [
+                        "off",
+                        "onnx",
+                        "remote",
+                        "synapse"
+                      ],
+                      "title": "Provider",
+                      "x-ck-layers": [
+                        "user",
+                        "workspace",
+                        "project"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "model": {
+                      "description": "Choose the reranking model; a remote server needs one, and Local AI Engine uses its default when none is set.",
+                      "type": "string",
+                      "title": "Model",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "endpoint": {
+                      "description": "Set the base address of the remote reranking server.",
+                      "type": "string",
+                      "title": "Server address",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "api_key": {
+                      "description": "Name the CortexKit vault credential for the remote reranking server using a {vault:<credential id>} reference. In standalone mode, use an {env:NAME} reference instead.",
+                      "type": "string",
+                      "pattern": "^\\{(vault:[\\x21-\\x7A\\x7C\\x7E]+|env:[A-Za-z_][A-Za-z0-9_]*)\\}$",
+                      "title": "API key credential",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live",
+                      "x-ck-required": false
+                    },
+                    "top_n": {
+                      "description": "Set how many of the top search results get reordered.",
+                      "type": "integer",
+                      "x-ck-required": false,
+                      "minimum": 0,
+                      "title": "Results to rerank",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live"
+                    },
+                    "timeout_ms": {
+                      "description": "Keep the original result order when reranking takes longer than this many milliseconds.",
+                      "type": "integer",
+                      "x-ck-required": false,
+                      "minimum": 0,
+                      "title": "Reranking time limit (milliseconds)",
+                      "x-ck-layers": [
+                        "user"
+                      ],
+                      "x-ck-apply": "live"
+                    }
+                  },
+                  "title": "Result reranking",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false,
+                  "unevaluatedProperties": false
+                }
+              },
+              "title": "Search",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "file_access": {
+              "description": "Settings for how AFT tools access files and folders.",
+              "type": "object",
+              "properties": {
+                "outside_project": {
+                  "description": "Choose whether AFT allows access outside the project, asks you, or refuses access. This applies to reads and writes. An existing grant can still permit access, and other safety checks still apply. Default: `ask`.",
+                  "type": "string",
+                  "enum": [
+                    "allow",
+                    "ask",
+                    "refuse"
+                  ],
+                  "title": "Access outside the project",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "unevaluatedProperties": false,
+              "title": "File access",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false
+            },
+            "github": {
+              "description": "Choose what agents can do on GitHub.",
+              "type": "object",
+              "properties": {
+                "read": {
+                  "description": "Enable structured issue:// and pr:// reads. github.write=true also enables this to keep comment ordinals visible.",
+                  "type": "boolean",
+                  "title": "Read issues and pull requests",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                },
+                "write": {
+                  "description": "Let agents post and edit comments on issues and pull requests, which also lets them read these.",
+                  "type": "boolean",
+                  "title": "Post and edit comments",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "module_restart",
+                  "x-ck-required": false
+                }
+              },
+              "title": "GitHub",
+              "x-ck-layers": [
+                "user"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "sandbox": {
+              "description": "Choose how strictly AFT limits what agent shell commands can read and write.",
+              "type": "object",
+              "properties": {
+                "write_allow": {
+                  "description": "List more absolute folders that commands may write to at the Strict level.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false,
+                    "description": "List more absolute folders that commands may write to at the Strict level."
+                  },
+                  "title": "Extra writable folders",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "write_deny": {
+                  "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false,
+                    "description": "List more absolute folders that sandboxed commands may not change. The project itself and folders that you approved stay writable."
+                  },
+                  "maxItems": 64,
+                  "title": "Extra protected folders",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                },
+                "read_deny": {
+                  "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on.",
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "x-ck-layers": [
+                      "user"
+                    ],
+                    "x-ck-apply": "live",
+                    "x-ck-required": false,
+                    "description": "List more absolute paths that agents may not read. File tools always refuse them; commands do when their sandbox is on."
+                  },
+                  "title": "Extra blocked paths",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Command sandbox",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "lsp": {
+              "description": "Set up the language servers that check code for errors.",
+              "type": "object",
+              "properties": {
+                "diagnostics_on_edit": {
+                  "description": "After each edit, wait for language servers to report errors in the file; off by default.",
+                  "type": "boolean",
+                  "title": "Wait for errors after edits",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Language servers",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            },
+            "semantic": {
+              "description": "Choose the service that powers meaning search, and how AFT connects to it.",
+              "type": "object",
+              "properties": {
+                "query_timeout_ms": {
+                  "description": "Wait up to this many milliseconds for the embedding of a search query.",
+                  "type": "integer",
+                  "x-ck-required": false,
+                  "minimum": 0,
+                  "title": "Search time limit (milliseconds)",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live"
+                },
+                "query_instruction": {
+                  "description": "Choose the instruction that AFT sends to the embedding model with each search query.",
+                  "type": "string",
+                  "title": "Search instruction",
+                  "x-ck-layers": [
+                    "user",
+                    "workspace",
+                    "project"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
+                }
+              },
+              "title": "Meaning search",
+              "x-ck-layers": [
+                "user",
+                "workspace",
+                "project"
+              ],
+              "x-ck-apply": "live",
+              "x-ck-required": false,
+              "unevaluatedProperties": false
+            }
+          },
+          "x-ck-layers": [
+            "user",
+            "workspace",
+            "project"
+          ],
+          "x-ck-apply": "live",
+          "unevaluatedProperties": false
+        }
+      },
+      "x-ck-hidden": true
+    },
+    "restrict_to_project_root": {
+      "type": "boolean",
+      "x-ck-hidden": true,
+      "title": "Keep edits inside project",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "description": "Configuration schema for the @cortexkit/aft-opencode and @cortexkit/aft-pi plugins. Place as aft.jsonc in ~/.config/opencode/, <project>/.opencode/, ~/.pi/agent/, or <project>/.pi/."
+    },
+    "dev": {
+      "type": "object",
+      "description": "Development settings for AFT benchmarks.",
+      "x-ck-hidden": true,
+      "properties": {
+        "text_overrides": {
+          "type": "object",
+          "description": "Map benchmark catalog text override names to absolute file paths.",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "x-ck-hidden": true,
+          "x-ck-kind": "json",
+          "title": "Tool catalog text overrides",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "x-ck-required": false
+        }
+      },
+      "title": "Benchmark development settings",
+      "x-ck-layers": [
+        "user"
+      ],
+      "x-ck-apply": "live",
+      "x-ck-required": false,
+      "unevaluatedProperties": false
+    }
+  },
+  "x-ck-apply": "live",
+  "unevaluatedProperties": false,
+  "x-ck-layers": [
+    "user",
+    "workspace",
+    "project"
+  ]
+}

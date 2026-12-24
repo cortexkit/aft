@@ -143,6 +143,13 @@ fn navigation_requires_deferred_execution(req: &RawRequest, ctx: &AppContext) ->
         .is_none_or(|lsp| lsp.navigation_requires_deferred_execution(&file_path, &config))
 }
 
+/// Whether a location a language server gave may be named: servers read the
+/// whole project, whatever `sandbox.read_deny` keeps from this caller.
+pub(super) fn may_name(uri: &lsp_types::Uri) -> bool {
+    !crate::lsp::position::uri_to_path(uri)
+        .is_some_and(|path| crate::context::confinement::read_deny::leaves_out_target(&path))
+}
+
 #[cfg(any(test, feature = "test-support"))]
 fn wait_at_deferred_navigation_gate_for_test() {
     let gate = DEFERRED_NAVIGATION_GATE
@@ -225,6 +232,7 @@ fn defer_lsp_navigation(
         #[cfg(any(test, feature = "test-support"))]
         let _worker = DeferredNavigationWorkerGuard::new();
         let _config_pin = ctx.pin_config_to(admitted_config);
+        let _read_deny = ctx.read_deny_guard();
         let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
         let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
         wait_at_deferred_navigation_gate_for_test();

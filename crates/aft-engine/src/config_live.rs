@@ -892,6 +892,17 @@ fn hold_project_loosening(candidate: &mut Config, floor: &Config) -> Vec<&'stati
         candidate.sandbox.read_deny.extend(missing_denies);
         held.push("sandbox.read_deny");
     }
+    let missing_denies: Vec<PathBuf> = floor
+        .sandbox
+        .write_deny
+        .iter()
+        .filter(|path| !candidate.sandbox.write_deny.contains(path))
+        .cloned()
+        .collect();
+    if !missing_denies.is_empty() {
+        candidate.sandbox.write_deny.extend(missing_denies);
+        held.push("sandbox.write_deny");
+    }
     let before = candidate.sandbox.write_allow.len();
     candidate
         .sandbox
@@ -1169,6 +1180,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     sandbox_role!(worker);
     sandbox_role!(head);
     live!("sandbox.write_allow", sandbox.write_allow);
+    live!("sandbox.write_deny", sandbox.write_deny);
     live!("sandbox.read_deny", sandbox.read_deny);
     live!("sandbox.close_cortexkit_data", sandbox.close_cortexkit_data);
     live!("sandbox.escape", sandbox.escape);
@@ -1232,6 +1244,13 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Integrations.
     live!("git.co_author", git.co_author);
     live!("github.shim", github.shim);
+    // Unset and off differ too, although both read as `false`.
+    if published.github.shim_automatic != candidate.github.shim_automatic {
+        next.github.shim_automatic = candidate.github.shim_automatic;
+        if !applied.contains(&"github.shim") {
+            applied.push("github.shim");
+        }
+    }
     // The user switch and project refusal apply to the next call, even if
     // the caller still holds a catalog that offered runon. A later catalog
     // fetch reflects the new switch; the runner default waits for reconnect.
@@ -1259,7 +1278,6 @@ fn classification_is_exhaustive(config: &Config) {
         // Process state, carried over and never compared.
         project_root: _,
         validation_depth: _,
-        checkpoint_ttl_hours: _,
         max_symbol_depth: _,
         max_background_bash_tasks: _,
         bash_permissions: _,
@@ -1364,6 +1382,7 @@ fn classification_is_exhaustive(config: &Config) {
         profile: _,
         profile_explicit: _,
         write_allow: _,
+        write_deny: _,
         read_deny: _,
         close_cortexkit_data: _,
         escape: _,
@@ -1402,6 +1421,7 @@ fn classification_is_exhaustive(config: &Config) {
     } = backup;
     let crate::config::GithubConfig {
         shim: _,
+        shim_automatic: _,
         read: _,
         write: _,
     } = github;

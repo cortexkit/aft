@@ -1,5 +1,5 @@
 use super::{trust_root, GH_SHIM_STATE_DIR_ENV};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -30,9 +30,11 @@ impl StatePaths {
 
     pub(super) fn process_root() -> PathBuf {
         gh_shim_state_dir_from(
-            crate::environment::non_empty_os_var(GH_SHIM_STATE_DIR_ENV).as_deref(),
+            crate::environment::non_empty_os_var(GH_SHIM_STATE_DIR_ENV)
+                .or_else(|| super::automatic::state_dir().map(Into::into))
+                .as_deref(),
             crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
-            crate::environment::non_empty_os_var("HOME").as_deref(),
+            home().as_deref(),
         )
     }
 
@@ -55,16 +57,28 @@ impl StatePaths {
     }
 }
 
+/// On Windows only some shells, such as Git Bash, set `HOME`. Without the other
+/// name the record of known bots would lie in the temporary folder, and the shim
+/// in Git Bash would look for it somewhere else.
+fn home() -> Option<OsString> {
+    let home = crate::environment::non_empty_os_var("HOME");
+    if cfg!(windows) {
+        home.or_else(|| crate::environment::non_empty_os_var("USERPROFILE"))
+    } else {
+        home
+    }
+}
+
 pub(super) fn default_root() -> PathBuf {
     gh_shim_state_dir_from(
         None,
         crate::environment::non_empty_os_var("XDG_STATE_HOME").as_deref(),
-        crate::environment::non_empty_os_var("HOME").as_deref(),
+        home().as_deref(),
     )
 }
 
 /// Keep the signed manifest and its history in their original state directory:
-/// an absolute shim override, then XDG state-home, then `$HOME/.local/state`.
+/// an absolute shim override, then XDG state-home, then `$HOME/.local/state` (`%USERPROFILE%` on Windows).
 /// If the shim loses that history, it can mistake a previously governed computer
 /// for a new one and pass a bot write through to the operator's login.
 pub(super) fn gh_shim_state_dir_from(
@@ -91,4 +105,24 @@ pub(super) fn gh_shim_state_dir_from(
         .join("cortexkit")
         .join("aft")
         .join("gh-shim")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::gh_shim::tests::ScopedTestEnvVar as Env;
+
+    #[test]
+    fn every_windows_shell_leads_to_one_state_folder() {
+        let _lock = crate::test_env::process_env_lock();
+        let person = tempfile::tempdir().unwrap();
+        let _unset = [GH_SHIM_STATE_DIR_ENV, "XDG_STATE_HOME"].map(|name| Env::set(name, None));
+        let _profile = Env::set("USERPROFILE", person.path().to_str());
+        let expected = person.path().join(".local/state/cortexkit/aft/gh-shim");
+        for home in [None, person.path().to_str()] {
+            let _home = Env::set("HOME", home);
+            assert_eq!(StatePaths::process_root(), expected, "{home:?}");
+            assert_eq!(default_root(), expected, "{home:?}");
+        }
+    }
 }

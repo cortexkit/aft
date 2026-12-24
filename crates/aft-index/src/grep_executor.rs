@@ -1910,6 +1910,8 @@ fn target_walk_builder(
     let floor_disclosure = filter_root
         .map(|root| crate::data_layer::read_fence::capture().for_floor_filter_root(root))
         .unwrap_or_default();
+    let read_deny = crate::data_layer::read_fence::read_deny::current()
+        .filter(|deny| confined.is_none() && !deny.below(search_root).is_empty());
     // A disappearing child mount can make ReadDir::drop panic on ENXIO and abort
     // the daemon, so never open directories outside this walk root's filesystem.
     builder
@@ -1996,6 +1998,13 @@ fn target_walk_builder(
             {
                 return false;
             }
+        }
+        if entry.depth() > 0
+            && read_deny
+                .as_ref()
+                .is_some_and(|deny| deny.leaves_out(entry.path()))
+        {
+            return false;
         }
         // A directory at the depth limit is only named, never opened.
         // Probing its contents would turn a shallow ignore comparison
@@ -2115,6 +2124,7 @@ fn is_disclosable_ignore_boundary(
     worktrees: &crate::project_content::NestedWorktreeBoundary,
 ) -> bool {
     entry.file_name() != ".git"
+        && !crate::data_layer::read_fence::read_deny::holds(&entry.path())
         && !crate::project_content::is_excluded_with_file_type(&entry.path(), Some(kind))
         && !(kind.is_dir() && worktrees.is_nested_worktree_root(&entry.path()))
         && aft_base::task_entry::safe_task_entry(&entry.path())
@@ -2402,6 +2412,10 @@ fn diagnose_scope_counts_unbounded(
             }
             counts.entries_visited += 1;
             let (entry, admitted) = entry.ok()?;
+            if !admitted && crate::data_layer::read_fence::read_deny::holds(&entry.path()) {
+                // The reply counts denied paths apart, not among the ignored.
+                continue;
+            }
             let kind = entry.file_type().ok()?;
             if kind.is_file() {
                 counts.examined += 1;

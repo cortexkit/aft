@@ -86,8 +86,10 @@ struct Envelope {
     #[serde(default, deserialize_with = "present")]
     message: Option<Text>,
 }
+/// A refusal releases nothing, so a member that AFT doesn't know is ignored:
+/// the vault can say more about a refusal without an older AFT misreading it.
+/// The replies that release something keep their closed key sets.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Failure {
     code: Text,
     class: Option<Text>,
@@ -303,6 +305,20 @@ mod escaped_tests {
 #[cfg(test)]
 mod classified_error_tests {
     use super::*;
+    #[test]
+    fn a_refusal_with_a_member_aft_does_not_know_keeps_its_code() {
+        for reason in ["unknown_name", "other_destination", "no_fonso", "later"] {
+            let body = format!(
+                r#"{{"result":{{"error":{{"class":"permanent","code":"not_found","reason":"{reason}"}}}}}}"#
+            );
+            let SecretUseAnswer::Refused(error) = parse(body.as_bytes()).unwrap() else {
+                panic!("{reason} is a refusal");
+            };
+            assert_eq!(error.code, "not_found");
+            assert_eq!(error.class.as_deref(), Some("permanent"));
+        }
+    }
+
     #[test]
     fn owned_error_decode_retains_only_a_static_classification_and_wipes_peer_detail() {
         const KEY: &str = "peer-error-credential-0123456789";
