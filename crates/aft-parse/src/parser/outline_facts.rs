@@ -74,7 +74,7 @@ impl FileParser {
         path: &Path,
         need_structure: bool,
     ) -> Option<CachedOutline> {
-        let cached = self.symbol_cache.read().ok()?.entries.get(path)?.clone();
+        let cached = self.symbol_cache.read().ok()?.cached(path)?;
         let has_error = cached.has_error?;
         let facts = match cached.outline_facts {
             Some(facts) => facts,

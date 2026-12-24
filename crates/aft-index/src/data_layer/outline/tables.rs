@@ -9,18 +9,17 @@
 //!
 //! Every table a symbol cache took from here stays listed here, weakly, for
 //! as long as any cache holds it, so its memory is counted once, here, and
-//! not by each cache (see [`SymbolCache::insert_shared_table`]). Beyond
+//! not by each cache (see [`ContentSymbols::shared`]). Beyond
 //! those, the most recently used tables are held here too, up to
 //! [`KEPT_BYTES`], so a checkout bound again after its cache was cleared,
 //! or a worktree bound after its siblings' caches were, still finds them.
-//!
-//! [`SymbolCache::insert_shared_table`]: crate::parser::SymbolCache::insert_shared_table
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use aft_store::content::RecordKey;
 
+use crate::parser::ContentSymbols;
 use crate::symbols::Symbol;
 
 /// The most bytes of tables held here for later binds, on top of those
@@ -28,17 +27,10 @@ use crate::symbols::Symbol;
 /// come to about 16 MiB).
 const KEPT_BYTES: u64 = 64 << 20;
 
-/// A shared table, with the content hash a symbol cache records beside it.
-pub(super) struct Table {
-    pub(super) symbols: Arc<Vec<Symbol>>,
-    /// The symbol cache's content hash of the bytes the table describes.
-    pub(super) content_hash: blake3::Hash,
-}
-
 struct Slot {
-    table: Weak<Vec<Symbol>>,
-    content_hash: blake3::Hash,
-    /// The table's estimated size, as a symbol cache estimates it.
+    table: Weak<ContentSymbols>,
+    /// The estimated size of the table's symbols, as a symbol cache
+    /// estimates it.
     bytes: u64,
     /// The tick of its last use; while the table is held for later binds,
     /// its key in [`State::kept`].
@@ -49,7 +41,7 @@ struct Slot {
 struct State {
     slots: HashMap<RecordKey, Slot>,
     /// The tables held for later binds, oldest use first.
-    kept: BTreeMap<u64, (RecordKey, Arc<Vec<Symbol>>, u64)>,
+    kept: BTreeMap<u64, (RecordKey, Arc<ContentSymbols>, u64)>,
     kept_bytes: u64,
     tick: u64,
     /// How many slots there were after the last sweep of those whose table
@@ -65,7 +57,7 @@ impl State {
         self.tick
     }
 
-    /// Holds `symbols` for later binds as used at `now`, moving it from its
+    /// Holds `table` for later binds as used at `now`, moving it from its
     /// place at `previous` when it was held already, and lets go of the
     /// least recently used tables past the budget.
     fn keep(
@@ -73,7 +65,7 @@ impl State {
         previous: Option<u64>,
         now: u64,
         key: RecordKey,
-        symbols: &Arc<Vec<Symbol>>,
+        table: &Arc<ContentSymbols>,
         bytes: u64,
         budget: u64,
     ) {
@@ -82,7 +74,7 @@ impl State {
                 self.kept.insert(now, held);
             }
             None => {
-                self.kept.insert(now, (key, Arc::clone(symbols), bytes));
+                self.kept.insert(now, (key, Arc::clone(table), bytes));
                 self.kept_bytes = self.kept_bytes.saturating_add(bytes);
             }
         }
@@ -152,7 +144,7 @@ impl Tables {
 
     /// The table of the record under `key`, when some checkout of the
     /// process took it from that record and it is still held.
-    pub(super) fn get(&self, key: RecordKey) -> Option<Table> {
+    pub(super) fn get(&self, key: RecordKey) -> Option<Arc<ContentSymbols>> {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         if sharing_off() {
             return None;
@@ -160,66 +152,63 @@ impl Tables {
         let mut state = self.lock();
         let now = state.next_tick();
         let found = state.slots.get_mut(&key).and_then(|slot| {
-            let symbols = slot.table.upgrade()?;
+            let table = slot.table.upgrade()?;
             let previous = std::mem::replace(&mut slot.used, now);
-            Some((symbols, slot.content_hash, slot.bytes, previous))
+            Some((table, slot.bytes, previous))
         });
-        let Some((symbols, content_hash, bytes, previous)) = found else {
+        let Some((table, bytes, previous)) = found else {
             state.misses += 1;
             return None;
         };
         state.hits += 1;
-        state.keep(Some(previous), now, key, &symbols, bytes, self.budget);
-        Some(Table {
-            symbols,
-            content_hash,
-        })
+        state.keep(Some(previous), now, key, &table, bytes, self.budget);
+        Some(table)
     }
 
-    /// Lists `symbols`, the table taken from the record under `key`, for
-    /// every checkout of the process. Returns the table a symbol cache
+    /// Lists `symbols`, the table taken from the record under `key`, with
+    /// the size and hash of the content they describe, for every checkout of
+    /// the process. Returns the table a symbol cache
     /// should hold, which is one already listed for `key` when there is
-    /// one, and whether it is listed here (it is unless a test turned
-    /// sharing off), so its memory is counted here.
+    /// one. Its memory is counted here.
     pub(super) fn share(
         &self,
         key: RecordKey,
         mut symbols: Vec<Symbol>,
+        size: u64,
         content_hash: blake3::Hash,
-    ) -> (Arc<Vec<Symbol>>, bool) {
+    ) -> Arc<ContentSymbols> {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         if sharing_off() {
-            return (Arc::new(symbols), false);
+            return ContentSymbols::private(Arc::new(symbols), size, content_hash);
         }
         let mut state = self.lock();
         let now = state.next_tick();
         let listed = state.slots.get_mut(&key).and_then(|slot| {
-            let symbols = slot.table.upgrade()?;
+            let table = slot.table.upgrade()?;
             let previous = std::mem::replace(&mut slot.used, now);
-            Some((symbols, slot.bytes, previous))
+            Some((table, slot.bytes, previous))
         });
-        if let Some((symbols, bytes, previous)) = listed {
-            state.keep(Some(previous), now, key, &symbols, bytes, self.budget);
-            return (symbols, true);
+        if let Some((table, bytes, previous)) = listed {
+            state.keep(Some(previous), now, key, &table, bytes, self.budget);
+            return table;
         }
         // A decoded table was collected without knowing its length, so it can
         // have room for nearly twice its symbols, and it is held for as long
         // as any checkout with this content is bound.
         symbols.shrink_to_fit();
-        let symbols = Arc::new(symbols);
         let bytes = crate::parser::symbols_estimated_bytes(&symbols);
+        let table = ContentSymbols::shared(Arc::new(symbols), size, content_hash);
         state.slots.insert(
             key,
             Slot {
-                table: Arc::downgrade(&symbols),
-                content_hash,
+                table: Arc::downgrade(&table),
                 bytes,
                 used: now,
             },
         );
-        state.keep(None, now, key, &symbols, bytes, self.budget);
+        state.keep(None, now, key, &table, bytes, self.budget);
         state.sweep_when_due();
-        (symbols, true)
+        table
     }
 
     /// What the tables hold now, or `None` while another thread holds them.
@@ -235,9 +224,11 @@ impl Tables {
             });
         let bookkeeping = state.slots.capacity()
             * (std::mem::size_of::<RecordKey>() + std::mem::size_of::<Slot>())
+            // A slot keeps its table's own allocation, not the symbols.
+            + state.slots.len() * ContentSymbols::OWN_BYTES
             + state.kept.len()
                 * (std::mem::size_of::<u64>()
-                    + std::mem::size_of::<(RecordKey, Arc<Vec<Symbol>>, u64)>());
+                    + std::mem::size_of::<(RecordKey, Arc<ContentSymbols>, u64)>());
         Some(TableStats {
             tables,
             bytes: table_bytes.saturating_add(bookkeeping as u64),
@@ -312,21 +303,20 @@ mod tests {
         let one = crate::parser::symbols_estimated_bytes(&table(0));
         let tables = Tables::new(2 * one);
         let hash = blake3::hash(b"bytes");
-        let (held, listed) = tables.share(key(0), table(0), hash);
-        assert!(listed);
+        let held = tables.share(key(0), table(0), 5, hash);
         // A second share of the same record gives the listed table.
-        let (again, _) = tables.share(key(0), table(0), hash);
+        let again = tables.share(key(0), table(0), 5, hash);
         assert!(Arc::ptr_eq(&held, &again));
         drop(again);
-        tables.share(key(1), table(1), hash);
-        tables.share(key(2), table(2), hash);
+        tables.share(key(1), table(1), 5, hash);
+        tables.share(key(2), table(2), 5, hash);
         // Past the budget the oldest kept table goes, but a cache holds it.
         let found = tables.get(key(0)).expect("a held table is found");
-        assert!(Arc::ptr_eq(&found.symbols, &held));
-        assert_eq!(found.content_hash, hash);
+        assert!(Arc::ptr_eq(&found, &held));
+        assert_eq!((found.size, found.content_hash), (5, hash));
         drop((found, held));
-        tables.share(key(3), table(3), hash);
-        tables.share(key(4), table(4), hash);
+        tables.share(key(3), table(3), 5, hash);
+        tables.share(key(4), table(4), 5, hash);
         assert!(tables.get(key(0)).is_none(), "nothing holds it any more");
         assert!(tables.get(key(4)).is_some());
         let stats = tables.stats().unwrap();
@@ -340,8 +330,8 @@ mod tests {
         let mut symbols = Vec::with_capacity(64);
         symbols.extend(table(0));
         symbols.extend(table(1));
-        let (held, _) = tables.share(key(0), symbols, blake3::hash(b"bytes"));
-        assert_eq!((held.len(), held.capacity()), (2, 2));
+        let held = tables.share(key(0), symbols, 5, blake3::hash(b"bytes"));
+        assert_eq!((held.symbols.len(), held.symbols.capacity()), (2, 2));
     }
 
     #[test]
@@ -349,8 +339,8 @@ mod tests {
         let one = crate::parser::symbols_estimated_bytes(&table(0));
         let tables = Tables::new(one);
         let hash = blake3::hash(b"bytes");
-        let (reader_hold, _) = tables.share(key(0), table(0), hash);
-        tables.share(key(1), table(1), hash);
+        let reader_hold = tables.share(key(0), table(0), 5, hash);
+        tables.share(key(1), table(1), 5, hash);
 
         let stats = tables.stats().unwrap();
         assert_eq!(stats.tables, 2);
