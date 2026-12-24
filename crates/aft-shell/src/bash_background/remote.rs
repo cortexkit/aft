@@ -67,6 +67,7 @@ use refusal_text::remote_refusal_message;
 pub(crate) use refusal_text::rendered_refusal_reason;
 #[cfg(unix)]
 use refusal_text::return_paths_unsupported;
+pub(crate) use refusal_text::RemotePreStartRefusal;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub(crate) use refusal_text::RETURN_PATHS_UNSUPPORTED_MESSAGE;
 use serde::{Deserialize, Serialize};
@@ -805,30 +806,6 @@ impl RemoteOutputIncomplete {
         format!(
             "Output incomplete ({reason}): {streams}; missing bytes cannot be mapped to replay sequences."
         )
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "code")]
-pub(crate) enum RemotePreStartRefusal {
-    #[serde(rename = "runon_cd_outside_checkout")]
-    CdOutsideCheckout { message: String, ran: Ran },
-    #[serde(rename = "runon_edits_checkout")]
-    EditsCheckout { message: String, ran: Ran },
-}
-
-impl RemotePreStartRefusal {
-    fn as_response(&self) -> super::RemoteRefusal {
-        match self {
-            Self::CdOutsideCheckout { message, .. } => super::RemoteRefusal {
-                code: "runon_cd_outside_checkout",
-                message: message.clone(),
-            },
-            Self::EditsCheckout { message, .. } => super::RemoteRefusal {
-                code: "runon_edits_checkout",
-                message: message.clone(),
-            },
-        }
     }
 }
 
@@ -3763,9 +3740,18 @@ impl BgTaskRegistry {
         let detail = refusal_detail.map(str::to_owned);
         // A failed local launch can wait out process-group termination. Keep
         // that cleanup off the async runtime thread handling the remote task.
-        tokio::task::spawn_blocking(move || match local {
-            Some(local) => registry.remote_fallback(&task, local, &reason, detail.as_deref()),
-            None => registry.restored_remote_fallback(&task, &remote, &reason, detail.as_deref()),
+        tokio::task::spawn_blocking(move || {
+            let started = match local {
+                Some(local) => registry.remote_fallback(&task, local, &reason, detail.as_deref()),
+                None => {
+                    registry.restored_remote_fallback(&task, &remote, &reason, detail.as_deref())
+                }
+            };
+            // Both return an error only for a command that didn't start.
+            started.map_err(|error| {
+                let foreground = !task.holds_background_slot.load(Ordering::Acquire);
+                super::super::start_error::text(error, foreground)
+            })
         })
         .await
         .map_err(|error| error.to_string())?
@@ -3890,6 +3876,21 @@ impl BgTaskRegistry {
         // Missing discovery providers and other proven pre-dispatch failures
         // cannot satisfy an explicit remote demand. Do not turn them into a
         // local run.
+        if crate::process_spawn::names_no_file_handles(error) {
+            crate::slog_info!(
+                "runon: remote task refusal task_id={} code={}",
+                task.task_id,
+                crate::process_spawn::NO_FILE_HANDLES_CODE,
+            );
+            self.refuse_before_start(
+                task,
+                RemotePreStartRefusal::NoFileHandles {
+                    message: crate::process_spawn::NO_FILE_HANDLES.to_owned(),
+                    ran: Ran::None,
+                },
+            );
+            return Ok(());
+        }
         self.remote_terminal(
             task,
             Verdict::RunLocally {

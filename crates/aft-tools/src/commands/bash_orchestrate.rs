@@ -13,6 +13,7 @@ use crate::protocol::BgTaskStatus;
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse, PendingResponsePoll};
 use crate::sandbox_spawn::start_failure;
+use aft_base::process_spawn::{NO_FILE_HANDLES, NO_FILE_HANDLES_CODE};
 
 const TEST_FOREGROUND_WAIT_ENV: &str = "AFT_TEST_FOREGROUND_WAIT_MS";
 /// Test-only override for `bash.worker_wait_max_ms`, read once per call.
@@ -1442,11 +1443,27 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             request_id,
             refusal.code,
             &refusal.message,
+            refusal.reply_data(json!({
+                "task_id": snapshot.info.task_id,
+                "status": snapshot.info.status,
+                "exit_code": snapshot.exit_code,
+                "output": output,
+            })),
+        );
+    }
+    // A build-server run that fell back to this computer has no refusal of its
+    // own. Its reason is all that says why it didn't start.
+    if snapshot.info.status_reason.as_deref() == Some(NO_FILE_HANDLES) {
+        return Response::error_with_data(
+            request_id,
+            NO_FILE_HANDLES_CODE,
+            NO_FILE_HANDLES,
             json!({
                 "task_id": snapshot.info.task_id,
                 "status": snapshot.info.status,
                 "exit_code": snapshot.exit_code,
                 "output": output,
+                "retryable": true,
             }),
         );
     }
@@ -2077,6 +2094,22 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("remote refused: unreachable"));
+
+        assert!(response.data.get("retryable").is_none());
+
+        let mut no_handles = snapshot("", false, None, BgTaskStatus::Failed, None);
+        no_handles.remote_refusal = Some(crate::bash_background::registry::RemoteRefusal {
+            code: NO_FILE_HANDLES_CODE,
+            message: NO_FILE_HANDLES.into(),
+        });
+        let mut fallback = snapshot("", false, None, BgTaskStatus::FateUnknown, None);
+        fallback.info.status_reason = Some(NO_FILE_HANDLES.into());
+        for snapshot in [no_handles, fallback] {
+            let response = foreground_result_response("no-handles", snapshot);
+            assert_eq!(response.data["code"], "spawn_no_file_handles");
+            assert_eq!(response.data["message"], NO_FILE_HANDLES);
+            assert_eq!(response.data["retryable"], true);
+        }
 
         let failed = snapshot("command failed", false, None, BgTaskStatus::Failed, Some(1));
         let response = foreground_result_response("failed", failed);

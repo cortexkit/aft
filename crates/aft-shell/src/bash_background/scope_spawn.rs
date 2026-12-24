@@ -156,18 +156,20 @@ pub(super) fn spawn_detached_child(
             super::super::process::PAYLOAD_WRAPPER_ENV,
             &payload.wrapper_text,
         );
-        let child = crate::sandbox_spawn::spawn_detached_for_plan(
-            spawn_plan,
-            &mut child_command,
-            env,
-            &crate::posix_spawn::PipeIo {
-                gated_stdin: matches!(identity_gate, LocalIdentityGate::Required),
-                stdout: &stdout,
-                stderr: &stderr,
-                exit: exit.as_raw_fd(),
-                failure: failure.as_raw_fd(),
-            },
-        )
+        let child = super::super::start_error::or_injected(|| {
+            crate::sandbox_spawn::spawn_detached_for_plan(
+                spawn_plan,
+                &mut child_command,
+                env,
+                &crate::posix_spawn::PipeIo {
+                    gated_stdin: matches!(identity_gate, LocalIdentityGate::Required),
+                    stdout: &stdout,
+                    stderr: &stderr,
+                    exit: exit.as_raw_fd(),
+                    failure: failure.as_raw_fd(),
+                },
+            )
+        })
         .map_err(|error| {
             super::super::format_spawn_failure(
                 "failed to spawn background bash command",

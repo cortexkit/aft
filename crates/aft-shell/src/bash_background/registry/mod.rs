@@ -211,6 +211,8 @@ pub enum RegistryError {
     TaskNotFound(String),
     TaskLimit(String),
     StartupDeadline(String),
+    /// The process was created, so the command may have run before AFT gave up.
+    AfterStart(String),
     Operation(String),
 }
 
@@ -226,6 +228,7 @@ impl std::fmt::Display for RegistryError {
             Self::TaskNotFound(id) => write!(f, "background task not found: {id}"),
             Self::TaskLimit(message)
             | Self::StartupDeadline(message)
+            | Self::AfterStart(message)
             | Self::Operation(message) => f.write_str(message),
         }
     }
@@ -658,11 +661,23 @@ pub struct RemoteRefusal {
 }
 
 impl RemoteRefusal {
+    /// `data` of a reply with this refusal, marked if the same call can work in
+    /// a moment.
+    pub fn reply_data(&self, mut data: serde_json::Value) -> serde_json::Value {
+        if self.code == crate::process_spawn::NO_FILE_HANDLES_CODE {
+            data["retryable"] = serde_json::Value::Bool(true);
+        }
+        data
+    }
+
     /// Whether an error code names a `runon` task that never started.
     pub fn is_code(code: &str) -> bool {
         matches!(
             code,
-            "remote_unavailable" | "runon_cd_outside_checkout" | "runon_edits_checkout"
+            "remote_unavailable"
+                | "runon_cd_outside_checkout"
+                | "runon_edits_checkout"
+                | crate::process_spawn::NO_FILE_HANDLES_CODE
         )
     }
 }

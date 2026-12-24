@@ -256,6 +256,54 @@ fn detach_persistence_failure_is_not_task_absence() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_start_without_a_file_handle_says_so_and_other_causes_keep_their_text() {
+    use crate::bash_background::start_error::fault;
+
+    let storage = tempfile::tempdir().unwrap();
+    let mut config = crate::config::Config {
+        project_root: Some(storage.path().into()),
+        storage_dir: Some(storage.path().into()),
+        experimental_bash_background: true,
+        ..Default::default()
+    };
+    config.sandbox.profile.head = crate::config::SandboxMode::Off;
+    let ctx = crate::test_context(Box::new(crate::parser::TreeSitterProvider::new()), config);
+    let start = |errno: i32, background: bool| {
+        let request = serde_json::from_value(serde_json::json!({
+            "id": "no-handles", "command": "bash", "session_id": "no-handles",
+            "params": { "command": "exit 0", "background": background }
+        }))
+        .unwrap();
+        fault::with_errno(errno, || crate::commands::bash::handle(&request, &ctx))
+    };
+    for background in [false, true] {
+        for errno in [libc::EBADF, libc::EMFILE, libc::ENFILE] {
+            let reply = start(errno, background);
+            assert!(!reply.success);
+            assert_eq!(reply.data["code"], "spawn_no_file_handles");
+            assert_eq!(reply.data["retryable"], true);
+            assert_eq!(
+                reply.data["message"],
+                "The command didn't start, because AFT has too many files open. The command isn't at fault. Try it again in a minute."
+            );
+        }
+        let other = std::io::Error::from_raw_os_error(libc::EAGAIN);
+        let words = if background {
+            "background bash"
+        } else {
+            "bash"
+        };
+        let reply = start(libc::EAGAIN, background);
+        assert_eq!(reply.data["code"], "execution_failed");
+        assert_eq!(
+            reply.data["message"],
+            format!("failed to spawn {words} command: {other}")
+        );
+    }
+}
+
 #[test]
 fn spawn_storage_error_text_cannot_impersonate_slot_refusal() {
     let storage = tempfile::tempdir().unwrap();

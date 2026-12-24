@@ -322,7 +322,7 @@ pub fn handle_with_task_scopes(
                 if extend_timeout.is_some() {
                     return timeout_extension_error(req, &task_id, ExtendHardKillError::Remote);
                 }
-                let extra = json!(snapshot);
+                let extra = refusal.reply_data(json!(snapshot));
                 Response::error_with_data(&req.id, refusal.code, &refusal.message, extra)
             } else if snapshot.sandbox_native
                 && snapshot.sandbox_unavailable
