@@ -87,8 +87,15 @@ pub fn submit_deferred_bash(
             return;
         }
     }
+    // A sudo command waits for the person before it starts. Submit it as a call
+    // that can be held, so the wait takes no startup time and no executor lane.
+    #[cfg(unix)]
+    let sudo = consent::sudo::requested(&arguments);
+    #[cfg(not(unix))]
+    let sudo = false;
     let program = identity.filter(|identity| {
         escape
+            || sudo
             || (identity
                 .run_owner
                 .as_ref()

@@ -10,6 +10,8 @@ pub mod ssh_sources;
 #[cfg(unix)]
 pub mod ssh_starter;
 pub mod sudo;
+#[cfg(unix)]
+pub mod sudo_approval;
 pub mod sudo_shape;
 pub mod trusted_binary;
 #[cfg(all(unix, any(test, feature = "test-support")))]

@@ -60,6 +60,8 @@ pub(super) mod expiry;
 pub(super) mod presence;
 #[path = "sandbox_escape.rs"]
 pub(super) mod sandbox_escape;
+#[cfg(unix)]
+pub(super) mod sudo;
 
 pub(super) const CINGULATE_MODULE_ID: &str = "cingulate";
 
@@ -1670,12 +1672,16 @@ impl Drop for ClaimedAsk {
 pub async fn run_with_consent<F, Fut>(
     call: HeldCall,
     first: (Response, String),
-    rerun: F,
+    mut rerun: F,
 ) -> Option<(Response, Option<String>)>
 where
     F: FnMut(AskRoute, Vec<String>) -> Fut,
     Fut: Future<Output = Option<(Response, String)>>,
 {
+    #[cfg(unix)]
+    if let Some(plan) = sudo::plan(&first.0) {
+        return sudo::run(&call, plan, &mut rerun).await;
+    }
     if !matches!(
         access_grants::ask_route(&call.identity),
         AskRoute::Consent { .. }
@@ -1709,10 +1715,56 @@ where
         ));
     }
     let owner = SettlementOwner::new(&call);
-    let result = run_held(&call, grant, rerun, &owner.0).await;
+    let result = run_held(&call, grant, &mut rerun, &owner.0).await;
     owner.complete(&result);
     sandbox_escape::complete(&call, result.as_ref()).await;
+    // A command whose shell permission was just approved can still need the
+    // person's sudo approval. It has not started, so its call waits again.
+    #[cfg(unix)]
+    if let Some(plan) = result.as_ref().and_then(|(first, _)| sudo::plan(first)) {
+        if persist_permission_hold(&call).await.is_err() {
+            return sudo::unavailable(&call);
+        }
+        return sudo::run(&call, plan, &mut rerun).await;
+    }
     result
+}
+
+/// The route of a dispatch that carries the person's approval.
+fn approved_route(call: &HeldCall, once: Vec<AccessGrant>) -> AskRoute {
+    AskRoute::Consent {
+        once,
+        launch: super::access_grants::launch_key(&call.identity, "worker"),
+    }
+}
+
+/// Wait for an approved run. `None` means nobody waits for its result: the run
+/// answered elsewhere, or the consumer closed the route and the run was stopped.
+async fn finish_approved_run(
+    call: &HeldCall,
+    route_hold: &RouteHold,
+    running: impl Future<Output = Option<(Response, String)>>,
+) -> Option<(Response, String)> {
+    tokio::pin!(running);
+    loop {
+        tokio::select! {
+            done = &mut running => return done,
+            _ = tokio::time::sleep(SIGNAL_POLL) => {
+                // The consumer closed the route while the approved run was in
+                // flight: stop the run, which is the call's active job.
+                if route_hold.closed() {
+                    cancel_active_tool_call(
+                        &call.active,
+                        &call.executor,
+                        call.route,
+                        call.corr,
+                        "route closed during an approved rerun",
+                    );
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 async fn run_held<F, Fut>(
@@ -1786,44 +1838,14 @@ where
                         Permission::Shell { .. } | Permission::SandboxEscape { .. } => None,
                     })
                     .collect();
-                let running = rerun(
-                    AskRoute::Consent {
-                        once,
-                        launch: super::access_grants::launch_key(&call.identity, "worker"),
-                    },
-                    shell,
-                );
-                tokio::pin!(running);
-                let (response, text) = loop {
-                    tokio::select! {
-                        done = &mut running => {
-                            match done {
-                                Some(done) => break done,
-                                None => {
-                                    if let Some(claim) = holder.take() { claim.clear().await; }
-                                    return None;
-                                }
-                            }
-                        },
-                        _ = tokio::time::sleep(SIGNAL_POLL) => {
-                            // The consumer closed the route while the approved
-                            // run was in flight: stop the run (it is the call's
-                            // active job) and drop what was approved for it.
-                            if route_hold.closed() {
-                                cancel_active_tool_call(
-                                    &call.active,
-                                    &call.executor,
-                                    call.route,
-                                    call.corr,
-                                    "route closed during an approved rerun",
-                                );
-                                if let Some(claim) = holder.take() {
-                                    claim.clear().await;
-                                }
-                                return None;
-                            }
-                        }
+                let running = rerun(approved_route(call, once), shell);
+                let Some((response, text)) = finish_approved_run(call, &route_hold, running).await
+                else {
+                    // Drop what was approved for a run that nobody waits for.
+                    if let Some(claim) = holder.take() {
+                        claim.clear().await;
                     }
+                    return None;
                 };
                 match requested_permission(call, &response) {
                     Some(next) => {

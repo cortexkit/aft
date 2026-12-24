@@ -471,8 +471,18 @@ impl HeldBashCalls {
         claim
     }
 
+    /// Tracks the call's next stage. A cancel that reached the stage before it
+    /// carries over: between the check, the permission card and the start of
+    /// one command, nobody else would act on it.
     pub(super) fn insert_claim(&self, route: RouteChannel, corr: u64, claim: Arc<BashCallClaim>) {
-        self.lock().insert(
+        let mut calls = self.lock();
+        if calls
+            .get(&(route, corr))
+            .is_some_and(|call| call.claim.cancel_requested())
+        {
+            claim.request_cancel();
+        }
+        calls.insert(
             (route, corr),
             HeldBashCall {
                 since: Instant::now(),
