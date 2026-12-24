@@ -393,7 +393,6 @@ A CortexKit safety level sets these AFT settings:
 | Setting | Open | Balanced | Careful | Locked |
 | --- | --- | --- | --- | --- |
 | `/file_access/outside_project` | `allow` | `ask` | `ask` | `refuse` |
-| `/github/shim` | `false` | `true` | `true` | `true` |
 | `/sandbox/profile/worker` | `credentials` | `standard` | `standard` | `strict` |
 | `/sandbox/profile/head` | `off` | `credentials` | `credentials` | `strict` |
 | `/sandbox/escape` | `allow` | `ask` | `ask` | `ask` |

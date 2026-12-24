@@ -973,29 +973,6 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-bound": "raise_only",
-          "x-ck-ordering": [
-            false,
-            true
-          ],
-          "x-ck-safety": {
-            "open": {
-              "value": false,
-              "line": "Agents use GitHub with your own sign-in"
-            },
-            "balanced": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            },
-            "careful": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            },
-            "locked": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            }
-          },
           "x-ck-apply": "live",
           "x-ck-required": false,
           "x-ck-level": "advanced"
@@ -1034,8 +1011,7 @@
         "feature": "github",
         "order": 10,
         "recommended": {
-          "/github/read": true,
-          "/github/shim": false
+          "/github/read": true
         }
       },
       "x-ck-order": 70

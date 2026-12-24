@@ -255,11 +255,7 @@ fn annotate_nested_choices(fields: &mut Value) {
 
 fn setup_sections(fields: &mut Value) {
     for (feature, order, recommended) in [
-        (
-            "github",
-            10,
-            json!({"/github/read": true, "/github/shim": false}),
-        ),
+        ("github", 10, json!({"/github/read": true})),
         ("remote_exec", 20, json!({"/remote_exec/enabled": true})),
         // Offer backend selection without recommending a backend. Disabling
         // meaning search is a separate setting under `indexes`.
