@@ -457,3 +457,78 @@ fn temp_guards_leave_a_heads_project_and_permissions_alone() {
         }
     }
 }
+
+/// Publish `folders` as the approved folders of `session`'s project.
+fn approve_folders(ctx: &AppContext, root: &Path, session: &str, folders: &[&Path]) {
+    let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
+    for folder in folders {
+        let identity = aft_base::dir_identity::dir_identity(folder).unwrap();
+        readers.record_approved(root, session, folder, identity);
+    }
+    ctx.app().publish_project_folder_readers(readers);
+}
+
+#[test]
+fn head_reads_its_projects_approved_folders_under_ask() {
+    let (dir, ctx, head, worker) = default_fixture();
+    let base = policy_path(dir.path());
+    let library = base.join("library");
+    std::fs::create_dir(&library).unwrap();
+    let file = library.join("source.txt");
+    let closed = library.join("closed.txt");
+    let other = base.join("other.txt");
+    for path in [&file, &closed, &other] {
+        std::fs::write(path, "fixture").unwrap();
+    }
+    ctx.set_canonical_cache_root(head.project_root.clone());
+    approve_folders(&ctx, &head.project_root, &head.session, &[&library]);
+    ctx.update_config(|config| config.sandbox.read_deny = vec![closed.clone()]);
+    let read =
+        |route: &RouteIdentity, path: &Path| file_check(&ctx, route, path, AccessOperation::Read);
+    let changed = |change: &dyn Fn(&mut RouteIdentityData)| {
+        let mut data = copied_identity(&head);
+        change(&mut data);
+        RouteIdentity::new(Arc::new(data))
+    };
+    let ask = Some(ACCESS_ASK_REQUIRED.to_owned());
+
+    assert_eq!(read(&head, &file), None);
+    assert_eq!(read(&basal_session_run(&head, false), &file), None);
+    assert_eq!(read(&head, &other), ask);
+    assert_eq!(read(&head, &closed).as_deref(), Some("denied_floor"));
+    assert_eq!(file_check(&ctx, &head, &file, AccessOperation::Write), ask);
+    assert_eq!(bash_check(&ctx, &head, &file), Ok(1));
+    let raw = json!([{"path":library,"mode":"read"}]);
+    let refused = remote_policy::catalog(catalog_request(raw), &worker, &ctx).unwrap_err();
+    assert_head_not_held(&refused, &library);
+
+    // The folders belong to one session's project: not to its worker, a flow,
+    // an untrusted connection, or a session whose project doesn't have them.
+    assert_eq!(read(&worker, &file), ask);
+    let flow = changed(&|data| {
+        data.scope.as_mut().unwrap().attributes.flow_id = Some("flow".into());
+    });
+    assert_eq!(read(&flow, &file), ask);
+    let untrusted = changed(&|data| data.trust = BindTrust::Untrusted);
+    assert_eq!(
+        read(&untrusted, &file).as_deref(),
+        Some("path_outside_root")
+    );
+    let elsewhere = changed(&|data| data.session = "other-session".into());
+    assert_eq!(read(&elsewhere, &file), ask);
+
+    set_outside(&ctx, OutsideProject::Refuse);
+    assert_eq!(read(&head, &file).as_deref(), Some("path_outside_root"));
+    set_outside(&ctx, OutsideProject::Ask);
+
+    // The session stays open while its folder is replaced, approved again and
+    // taken out of the project.
+    std::fs::rename(&library, base.join("moved")).unwrap();
+    std::fs::create_dir(&library).unwrap();
+    std::fs::write(&file, "another folder").unwrap();
+    assert_eq!(read(&head, &file), ask);
+    approve_folders(&ctx, &head.project_root, &head.session, &[&library]);
+    assert_eq!(read(&head, &file), None);
+    approve_folders(&ctx, &head.project_root, &head.session, &[]);
+    assert_eq!(read(&head, &file), ask);
+}

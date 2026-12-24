@@ -282,3 +282,63 @@ async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
         assert_eq!(f.fake.calls("consent.request").len(), cards, "{path:?}");
     }
 }
+
+/// Searches find the files of an approved folder as they do in the project,
+/// also those of a repository inside it, and nobody is asked.
+#[tokio::test]
+async fn searches_cover_an_approved_project_folder_without_a_card() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    set_outside(&f, OutsideProject::Ask);
+    let root = f.worker.project_root.clone();
+    let library = aft_base::policy_path::policy_path(f.dir.path()).join("library");
+    std::fs::create_dir_all(library.join("nested/.git")).unwrap();
+    for name in ["first.txt", "nested/second.txt"] {
+        std::fs::write(library.join(name), "approved_folder_marker\n").unwrap();
+    }
+    let head = identity(&root, Some(stamp("head", "head", None)));
+    f.ctx.set_canonical_cache_root(root.clone());
+    let publish = |folders: &[&Path]| {
+        let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
+        for folder in folders {
+            let identity = aft_base::dir_identity::dir_identity(folder).unwrap();
+            readers.record_approved(&root, &head.session, folder, identity);
+        }
+        f.ctx.app().publish_project_folder_readers(readers);
+    };
+    publish(&[&library]);
+    let calls = [
+        (
+            "grep",
+            json!({"pattern":"approved_folder_marker","path":library}),
+            scope_dispatch as DispatchFn,
+        ),
+        (
+            "glob",
+            json!({"pattern":"**/*.txt","path":library}),
+            scope_dispatch,
+        ),
+        (
+            "search",
+            json!({"pattern":"approved_folder_marker","path":library}),
+            aft_search_dispatch,
+        ),
+    ];
+    for (index, (tool, arguments, dispatch)) in calls.iter().enumerate() {
+        let reply = f
+            .checkout_tool(&head, tool, arguments.clone(), 1 + index as u64, *dispatch)
+            .await;
+        assert_ne!(reply["isError"], true, "{tool}: {reply}");
+        for name in ["first.txt", "second.txt"] {
+            assert!(text(&reply).contains(name), "{tool} misses {name}: {reply}");
+        }
+    }
+    assert!(f.fake.calls("consent.request").is_empty());
+    publish(&[]);
+    let (tool, arguments, dispatch) = &calls[0];
+    let reply = f
+        .checkout_tool(&head, tool, arguments.clone(), 9, *dispatch)
+        .await;
+    assert_eq!(code(&reply), "access_pending", "{reply}");
+}

@@ -597,7 +597,13 @@ impl super::AppContext {
         let worker_control_mode =
             worker_control_mode(self, role == crate::db::access_grants::ScopeRole::Worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
-        let in_head_scope = access_policy::linked_worktree::head_session().is_some();
+        let head_session = access_policy::linked_worktree::head_session();
+        let in_head_scope = head_session.is_some();
+        // Published per session for first-party heads with a project only.
+        let project_folders = head_session
+            .filter(|_| outside_exemptions)
+            .map(|session| self.approved_project_folder_identities(&session))
+            .unwrap_or_default();
         let linked_worktrees = if outside_exemptions && in_head_scope {
             roots
                 .first()
@@ -615,6 +621,10 @@ impl super::AppContext {
             let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
             policy.standalone_main_roots = main_roots;
             policy.set_linked_worktrees(linked_worktrees);
+            policy.set_project_folders(access_policy::project_folders::readable(
+                &project_folders,
+                &home,
+            ));
             if guarded {
                 policy.standalone_temp_guard_roots =
                     crate::access_policy::temp::guard_roots(temp_override.as_deref());

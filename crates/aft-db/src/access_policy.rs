@@ -265,6 +265,7 @@ pub fn unasked_refusal(
 pub mod linked_worktree;
 #[path = "access_policy_plugin.rs"]
 pub mod plugin;
+pub mod project_folders;
 pub use aft_base::prefrontal;
 
 #[path = "access_policy_temp.rs"]
@@ -661,6 +662,8 @@ pub struct AccessPolicy {
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
+    /// Folders the person approved for the project of the calling main agent.
+    project_folders: Vec<PathBuf>,
 }
 
 /// The rule for paths outside a worker's checkout, given the person's
@@ -700,6 +703,12 @@ fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, 
 impl AccessPolicy {
     pub fn set_linked_worktrees(&mut self, linked_worktrees: Option<linked_worktree::Project>) {
         self.linked_worktrees = linked_worktrees;
+    }
+
+    /// Open these folders for reading to a main agent's file tools. Take them
+    /// from [`project_folders::readable`], which checks them for this policy.
+    pub fn set_project_folders(&mut self, folders: Vec<PathBuf>) {
+        self.project_folders = folders;
     }
     /// Snapshot the route configuration before applying any request-specific restrictions.
     pub fn from_config(config: &Config, storage: &Path, roots: Vec<PathBuf>, home: &Path) -> Self {
@@ -849,6 +858,7 @@ impl AccessPolicy {
             head_temp: false,
             standalone_main_roots: Vec::new(),
             linked_worktrees: None,
+            project_folders: Vec::new(),
             mode: ApprovalMode::Ask,
             private_stores: SandboxDataPolicy {
                 deny,
@@ -957,6 +967,7 @@ impl AccessPolicy {
                 path,
                 false,
                 self.linked_worktrees.as_ref(),
+                false,
             )
     }
 
@@ -1094,8 +1105,14 @@ impl AccessPolicy {
             return AccessDecision::Deny(AccessDenial::Floor);
         }
         // A plugin's guards come first, whatever else opens the path.
-        let admitted =
-            self.admitted_without_temp(operation, path, owned_artifact, linked_worktrees);
+        let delegated = matches!(check, PathCheck::DelegatedCapability);
+        let admitted = self.admitted_without_temp(
+            operation,
+            path,
+            owned_artifact,
+            linked_worktrees,
+            delegated,
+        );
         if !self.standalone_temp_guard_roots.is_empty() && !(self.head_temp && admitted) {
             let managed = self
                 .standalone_managed_temp_roots
@@ -1136,7 +1153,7 @@ impl AccessPolicy {
             || self.standalone_owned_scratch
             || (self.outside_may_ask()
                 // A main agent can't hand the temporary folder to a worker.
-                && !(self.head_temp && matches!(check, PathCheck::DelegatedCapability))
+                && !(self.head_temp && delegated)
                 && self.temp_admits(path))
         {
             AccessDecision::Allow
@@ -1185,6 +1202,7 @@ impl AccessPolicy {
         path: &Path,
         owned_artifact: bool,
         linked_worktrees: Option<&linked_worktree::Project>,
+        delegated: bool,
     ) -> bool {
         let exceptions = match operation {
             AccessOperation::Read => &self.private_stores.read_allow,
@@ -1211,6 +1229,15 @@ impl AccessPolicy {
                     .grants
                     .iter()
                     .any(|grant| grant.covers(operation, path)))
+            // Neither a worker nor a shell command gets a folder by this rule.
+            || (operation == AccessOperation::Read
+                && !delegated
+                && scope_denial.is_none()
+                && self.outside_may_ask()
+                && self
+                    .project_folders
+                    .iter()
+                    .any(|folder| path.starts_with(folder)))
             || (operation == AccessOperation::Read
                 && self.outside_may_ask()
                 && self.mode != ApprovalMode::FullAccess
@@ -1594,6 +1621,7 @@ impl AccessPolicy {
                     path,
                     false,
                     self.linked_worktrees.as_ref(),
+                    false,
                 ))
         {
             if self
@@ -2295,7 +2323,7 @@ mod tests {
                     kind: GrantKind::Subtree,
                 })
                 .to_vec(),
-            true,
+            crate::db::access_grants::ScopeRole::Worker,
         );
         let profile = policy.compile_shell(home.clone(), vec![], vec![]).unwrap();
         let expected = [
