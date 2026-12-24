@@ -64,6 +64,7 @@ export {
   watchPollDelayMs,
   watchTimeoutSteer,
   watchUnavailableSteer,
+  withWokenWorkerNote,
   workerBackgroundTaskNote,
   workerWatchStillRunning,
 } from "./bash-hints.js";

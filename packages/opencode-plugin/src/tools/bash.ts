@@ -30,6 +30,7 @@ import {
   sleep,
   type WatchCallerRole,
   withBashPermissionLoop,
+  withWokenWorkerNote,
   workerBackgroundTaskNote,
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
@@ -47,7 +48,11 @@ import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
-import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
+import {
+  trackV2BackgroundTask,
+  v2StopEpoch,
+  v2SubagentIsWoken,
+} from "../v2-session-lifecycle.js";
 import {
   callBashBridge,
   coerceOptionalInt,
@@ -751,7 +756,9 @@ export function createBashTool(
         // the worker wait limit hands back a still-running task the worker
         // must know how to wait on.
         if (isSubagent) {
-          rendered += workerBackgroundTaskNote(taskId);
+          rendered = (await v2SubagentIsWoken(ctx.client, context.sessionID))
+            ? withWokenWorkerNote(rendered, taskId)
+            : rendered + workerBackgroundTaskNote(taskId);
         }
         const metadataPayload = { description, output: rendered, status: "running", taskId };
         await metadata(metadataPayload);

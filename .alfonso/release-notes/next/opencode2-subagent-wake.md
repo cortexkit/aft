@@ -1,0 +1,1 @@
+- On OpenCode 2.3.0 and newer, a subagent that has ended its turn is woken when its background command finishes, and its parent gets the answer (#1986).

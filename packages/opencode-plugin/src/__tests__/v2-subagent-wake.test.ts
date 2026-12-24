@@ -16,6 +16,7 @@ import {
   allowV2WatchWake,
   decideV2SubagentNotice,
   registerV2SessionLifecycle,
+  v2SubagentIsWoken,
 } from "../v2-session-lifecycle.js";
 import { registerV2ToolHooks } from "../v2-tool-hooks.js";
 import { __resetV2WakeRoutesForTests, createV2RuntimeConsumer } from "../wakes/runtime-consumer.js";
@@ -349,4 +350,24 @@ test("the rule never applies to an OpenCode 1 client", async () => {
   expect(v2HostReportsEverySubagentTurn(client)).toBe(false);
   expect(await decideV2SubagentNotice(client, "child", "bash-a")).toBe("hold");
   expect(sessionBgStates.has("child")).toBe(false);
+});
+
+test("a subagent is told about its later wake only where one comes", async () => {
+  const cases: Array<[RigOptions, boolean]> = [
+    [{}, true],
+    [{ version: "2.2.9" }, false],
+    [{ version: undefined }, false],
+    [{ sessionID: "ses_aut_1" }, false],
+    [{ metadata: { codemodeAgent: { childID: "child" } } }, false],
+  ];
+  for (const [options, woken] of cases) {
+    const r = await rig(options);
+    expect(await v2SubagentIsWoken(r.host, options.sessionID ?? "child")).toBe(woken);
+    await r.close();
+  }
+  const unknown = {
+    app: { version: "2.3.0" },
+    session: { get: () => Effect.fail(new Error("no such session")) },
+  };
+  expect(await v2SubagentIsWoken(unknown, "child")).toBe(false);
 });

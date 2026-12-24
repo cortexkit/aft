@@ -288,6 +288,14 @@ export async function decideV2SubagentNotice(
   };
   const early = decide();
   if (early !== "wake") return early;
+  if (await isUnreportedSubagent(client, sessionID)) return "hold";
+  // The subagent may have started a turn or been stopped during the lookup.
+  const decision = decide();
+  if (decision === "wake") state.woken = true;
+  return decision;
+}
+
+async function isUnreportedSubagent(client: unknown, sessionID: string): Promise<boolean> {
   const host = client as {
     session: {
       get(input: {
@@ -298,11 +306,19 @@ export async function decideV2SubagentNotice(
   const session = await Effect.runPromise(
     Effect.timeout(host.session.get({ sessionID }), V2_SESSION_LOOKUP_TIMEOUT_MS),
   );
-  if (v2SubagentIsUnreported(sessionID, session)) return "hold";
-  // The subagent may have started a turn or been stopped during the lookup.
-  const decision = decide();
-  if (decision === "wake") state.woken = true;
-  return decision;
+  return v2SubagentIsUnreported(sessionID, session);
+}
+
+/**
+ * Whether a background result wakes this subagent after its turn, so that it
+ * may be told so. False when the host can't say.
+ */
+export async function v2SubagentIsWoken(client: unknown, sessionID: string): Promise<boolean> {
+  if (!v2HostReportsEverySubagentTurn(client)) return false;
+  return isUnreportedSubagent(client, sessionID).then(
+    (unreported) => !unreported,
+    () => false,
+  );
 }
 
 export function forgetV2Watch(client: unknown, sessionID: string, taskId: string): void {
