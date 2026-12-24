@@ -1868,6 +1868,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
     ) && ctx.config().sandbox.close_cortexkit_data;
     let _read_deny = ctx.read_deny_guard();
+    let _own_workspace = ctx.own_workspace_guard();
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {

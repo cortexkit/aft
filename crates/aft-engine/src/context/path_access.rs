@@ -10,6 +10,7 @@ use crate::policy_path::{
     ReadPathResolution,
 };
 use crate::protocol::Response;
+use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
@@ -41,6 +42,25 @@ impl AppContext {
             return None;
         }
         super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// Let the call on this thread treat its project as ordinary project code
+    /// when that is, or lies in, the working folder of an agent without a
+    /// project folder. Only the entry points of a call use this: a call can
+    /// also search another project's context, and that one must not open its
+    /// folder to the caller.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn own_workspace_guard(&self) -> Option<super::confinement::OwnWorkspaceGuard> {
+        let config = self.config();
+        let own = config.project_root.as_deref().and_then(|root| {
+            AgentWorkspace::of_project(
+                root,
+                || self.resolved_path_restriction_root(root),
+                &home_folder(),
+            )
+        });
+        super::confinement::own_workspace_guard(own)
     }
 
     /// `sandbox.read_deny` as published at the time of asking, not as a

@@ -127,10 +127,16 @@ impl CortexkitFloorFixture {
     }
 
     fn with_private_shim_image(copy_shim: bool) -> Self {
+        Self::start(copy_shim, "alfonso/worktrees/own", "strict")
+    }
+
+    /// A head session at sandbox level `head`, whose project is `project`
+    /// below the data folder.
+    fn start(copy_shim: bool, project: &str, head: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap().join("home");
         let data = home.join(".local/share/cortexkit");
-        let project = data.join("alfonso/worktrees/own");
+        let project = data.join(project);
         let storage = data.join("aft");
         let cache = storage.join("cache");
         let connection = home.join("daemon/connection.json");
@@ -176,7 +182,7 @@ impl CortexkitFloorFixture {
                 "bash_permissions": true,
                 "config": user_config(json!({
                     "bash": { "background": true, "rewrite": true, "shell": "/bin/bash" },
-                    "sandbox": { "profile": { "worker": "strict", "head": "strict" } },
+                    "sandbox": { "profile": { "worker": "strict", "head": head } },
                     "subc": { "connection_file": "~/daemon/connection.json" },
                 "github": { "shim": true },
                 // Without a private image, leave the path unset (a user file
@@ -337,6 +343,57 @@ fn cortexkit_floor_own_worktree_is_readable_and_writable() {
         "{response:?}"
     );
     assert_eq!(std::fs::read_to_string(path).unwrap(), "after");
+}
+
+#[test]
+fn cortexkit_floor_own_agent_workspace_is_readable_and_writable() {
+    skip_if_landlock_absent!();
+    for level in ["strict", "standard"] {
+        let mut f = CortexkitFloorFixture::start(false, "prefrontal/agents/one/workspace", level);
+        let project = f.project.clone();
+        std::fs::write(project.join("design-tokens.css"), "before").unwrap();
+        let response = foreground(
+            &mut f.aft,
+            "own-agent-workspace",
+            "ls; cat design-tokens.css; printf after > notes.db; cat notes.db",
+        );
+        assert_eq!(response["status"], "completed", "{level}: {response:?}");
+        let output = response["output"].as_str().unwrap();
+        assert!(
+            output.contains("design-tokens.css\nbeforeafter"),
+            "{level}: {response:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join("notes.db")).unwrap(),
+            "after"
+        );
+        let agents = project.parent().unwrap().parent().unwrap().to_path_buf();
+        for private in ["two/workspace/notes.txt", "one/notes.txt"] {
+            f.denied_read(agents.join(private));
+        }
+    }
+}
+
+#[test]
+fn cortexkit_floor_project_inside_an_agent_workspace_reads_the_whole_workspace() {
+    skip_if_landlock_absent!();
+    let mut f =
+        CortexkitFloorFixture::start(false, "prefrontal/agents/one/workspace/sub", "standard");
+    let shared = f.project.parent().unwrap().join("design-tokens.css");
+    std::fs::write(&shared, "workspace file").unwrap();
+    let response = foreground(
+        &mut f.aft,
+        "workspace-file",
+        &format!("cat {}", quote(&shared)),
+    );
+    assert_eq!(response["status"], "completed", "{response:?}");
+    assert!(
+        response["output"]
+            .as_str()
+            .unwrap()
+            .contains("workspace file"),
+        "{response:?}"
+    );
 }
 
 #[test]

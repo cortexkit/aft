@@ -3,6 +3,8 @@
 use crate::{protocol::Response, read_policy::ReadPolicy};
 #[doc(hidden)]
 pub use aft_base::confined_read::refuses;
+use aft_base::cortexkit_data::AgentWorkspace;
+use aft_base::project_content::{own_agent_workspace, replace_own_agent_workspace};
 #[doc(hidden)]
 pub use aft_base::read_deny;
 use aft_base::read_deny::ReadDeny;
@@ -24,6 +26,7 @@ thread_local! {
             floor_omissions: None,
             floor_filter_root: None,
             close_cortexkit_data: false,
+            own_workspace: None,
             read_deny: None,
         })
     };
@@ -43,6 +46,9 @@ pub struct Fence {
     floor_omissions: Option<Arc<parking_lot::Mutex<FloorOmissions>>>,
     floor_filter_root: Option<PathBuf>,
     close_cortexkit_data: bool,
+    /// The agent's working folder that belongs to this call's session. The
+    /// thread's own value decides; a fence only carries it to other threads.
+    own_workspace: Option<AgentWorkspace>,
     /// The paths `sandbox.read_deny` keeps out of this call's results.
     read_deny: Option<ReadDeny>,
 }
@@ -58,6 +64,7 @@ impl PartialEq for Fence {
         self.requests == other.requests
             && self.remote_mutation == other.remote_mutation
             && self.close_cortexkit_data == other.close_cortexkit_data
+            && self.own_workspace == other.own_workspace
             && self.read_deny == other.read_deny
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
@@ -165,6 +172,10 @@ impl Fence {
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
         if self.close_cortexkit_data
             && crate::project_content::is_cortexkit_data_outside_carveouts(path)
+            && !self
+                .own_workspace
+                .as_ref()
+                .is_some_and(|own| own.holds(path))
         {
             self.record_floor(path);
             return false;
@@ -203,6 +214,7 @@ mod ignore_probe_tests {
             floor_omissions: Some(Arc::clone(&omissions)),
             floor_filter_root: None,
             close_cortexkit_data: false,
+            own_workspace: None,
             read_deny: None,
         };
         let detached = original.clone().without_floor_disclosure();
@@ -382,7 +394,9 @@ pub fn for_request(id: &str) -> bool {
 
 #[doc(hidden)]
 pub fn capture() -> Fence {
-    FENCE.with(|fence| fence.borrow().clone())
+    let mut fence = FENCE.with(|fence| fence.borrow().clone());
+    fence.own_workspace = own_agent_workspace();
+    fence
 }
 
 struct FenceScope {
@@ -407,7 +421,9 @@ fn replace_fence(fence: Fence) -> Fence {
         let check = ReadCheck::of(&fence);
         Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
     }));
-    let previous = FENCE.with(|current| current.replace(fence));
+    let own_workspace = replace_own_agent_workspace(fence.own_workspace.clone());
+    let mut previous = FENCE.with(|current| current.replace(fence));
+    previous.own_workspace = own_workspace;
     let restore = previous.clone();
     crate::bounded_io::replace_carry_factory(
         factory,
@@ -449,6 +465,29 @@ pub fn with_closed_cortexkit_data<R>(close: bool, run: impl FnOnce() -> R) -> R 
     } else {
         run()
     }
+}
+
+/// Restores the thread's earlier agent workspace when dropped.
+#[doc(hidden)]
+pub struct OwnWorkspaceGuard {
+    _fence: FenceScope,
+}
+
+/// Let the call on this thread, and the threads that work for it, treat
+/// `own` as its project until the guard is dropped. Only the call's own
+/// project may name it: a call that reads another project's index keeps its
+/// own value.
+#[doc(hidden)]
+#[must_use]
+pub fn own_workspace_guard(own: Option<AgentWorkspace>) -> Option<OwnWorkspaceGuard> {
+    let mut fence = capture();
+    if fence.own_workspace == own {
+        return None;
+    }
+    fence.own_workspace = own;
+    Some(OwnWorkspaceGuard {
+        _fence: FenceScope::enter(fence),
+    })
 }
 
 /// Restores the thread's earlier denied paths when dropped.

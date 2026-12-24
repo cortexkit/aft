@@ -172,6 +172,13 @@ pub(super) fn build_relaxed_profile(
     }
     stores.read_allow = roots.to_vec();
     stores.write_allow = roots.to_vec();
+    if !worker_jail_active() {
+        // The project can be a folder inside the agent's working folder. A
+        // worker still reads only its own project.
+        stores
+            .read_allow
+            .extend(policy.own_workspace().map(Path::to_path_buf));
+    }
     for data in [
         Some(home.join(".local/share")),
         absolute_env_path("XDG_DATA_HOME"),

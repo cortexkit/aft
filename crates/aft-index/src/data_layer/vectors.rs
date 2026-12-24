@@ -2225,7 +2225,7 @@ impl VectorPlane {
                     }
                     let started = Instant::now();
                     let bytes = native_path(&path)
-                        .map(|relative| crate::project_content::read(parts.root.join(relative)));
+                        .map(|relative| crate::project_content::read_member(parts.root, relative));
                     report.read_ms += elapsed_ms(started);
                     let bytes = match bytes {
                         Some(Ok(bytes)) if ContentKey::of(&bytes) == content => bytes,

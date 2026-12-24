@@ -256,7 +256,7 @@ impl IndexWorker {
         };
         let roots = Arc::clone(&state.roots);
         drop(state);
-        if is_protected_location(path, &roots) {
+        if was_judged_by_name(path, &roots) {
             Ok(())
         } else {
             Err(refusal(path, protected))
@@ -294,8 +294,8 @@ impl IndexWorker {
         // A protected file opened by its own name was judged by that name.
         // The opened spelling may differ from the walked one (a symlinked
         // folder, for example), so the resolved spelling counts too.
-        if is_protected_location(path, &roots)
-            || std::fs::canonicalize(path).is_ok_and(|real| is_protected_location(&real, &roots))
+        if was_judged_by_name(path, &roots)
+            || std::fs::canonicalize(path).is_ok_and(|real| was_judged_by_name(&real, &roots))
         {
             return Ok(());
         }
