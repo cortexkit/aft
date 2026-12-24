@@ -410,7 +410,14 @@ impl SubcSecretUseTransport {
         });
         let (reply, answer) = std::sync::mpsc::channel();
         let failure = Arc::new(Mutex::new(None));
-        let deadline = tokio::time::Instant::now() + self.timeout;
+        // Calls run one after the other. A slow answer about ports must not keep
+        // the next request for a key waiting longer than AFT itself waits.
+        let timeout = if method == METHOD {
+            self.timeout.min(super::port_targets::TIMEOUT)
+        } else {
+            self.timeout
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
         sender
             .try_send(Work {
                 method,

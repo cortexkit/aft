@@ -19,10 +19,25 @@ use crate::secret::{PortTargets, VaultFault};
 /// a person can add a port to a key while the command still runs.
 pub(super) const KEEP: Duration = Duration::from_secs(30);
 
-/// The vault's last answer and when it came. The lock is held during the ask,
-/// so tunnels that open meanwhile wait for that answer and don't ask again.
+/// How long a failed answer counts. Until the next ask, the proxy passes every
+/// tunnel to another port on without reading it, also to the key's own server,
+/// which then gets the key's name instead of the key. So this has to be short.
+pub(super) const KEEP_FAILED: Duration = Duration::from_secs(2);
+
+/// The vault's last answer. The lock is held during the ask, so tunnels that
+/// open meanwhile wait for that answer and don't ask again.
 #[derive(Default)]
-pub(super) struct KnownPorts(pub(super) tokio::sync::Mutex<Option<(Instant, PortTargets)>>);
+pub(super) struct KnownPorts(pub(super) tokio::sync::Mutex<Known>);
+
+#[derive(Default)]
+pub(super) struct Known {
+    targets: PortTargets,
+    /// When to ask again.
+    pub(super) until: Option<Instant>,
+    /// When the next failure may be logged, so that a vault that stays away
+    /// doesn't fill the log.
+    quiet_until: Option<Instant>,
+}
 
 impl State {
     /// The port as the vault gets it. A test server can stand for port 443.
@@ -44,27 +59,31 @@ impl State {
             return false;
         }
         let mut known = self.ports.0.lock().await;
-        if let Some((at, targets)) = &*known {
-            if at.elapsed() < KEEP {
-                return targets.contains(&authority.host, authority.port);
+        if known.until.is_none_or(|until| Instant::now() >= until) {
+            let answer = self
+                .approvals
+                .port_targets(&self.config.scanned_labels)
+                .await;
+            let now = Instant::now();
+            let keep = match &answer {
+                Err(fault) if !vault_too_old(fault) => KEEP_FAILED,
+                _ => KEEP,
+            };
+            if let Err(fault) = &answer {
+                if known.quiet_until.is_none_or(|until| now >= until) {
+                    self.log_ports_unknown(fault);
+                    known.quiet_until = Some(now + KEEP);
+                }
             }
+            known.targets = answer.unwrap_or_default();
+            known.until = Some(now + keep);
         }
-        let targets = self
-            .approvals
-            .port_targets(&self.config.scanned_labels)
-            .await
-            .unwrap_or_else(|fault| {
-                self.log_ports_unknown(&fault);
-                PortTargets::default()
-            });
-        let opens = targets.contains(&authority.host, authority.port);
-        *known = Some((Instant::now(), targets));
-        opens
+        known.targets.contains(&authority.host, authority.port)
     }
 
     fn log_ports_unknown(&self, fault: &VaultFault) {
         let reason = match fault {
-            VaultFault::Refused { code, .. } if code == UNKNOWN_METHOD => "vault_too_old",
+            fault if vault_too_old(fault) => "vault_too_old",
             VaultFault::NoRoute | VaultFault::Transport => "vault_unreachable",
             VaultFault::Refused { .. } | VaultFault::UnreadableReply | VaultFault::NoCardSaved => {
                 "vault_refused"
@@ -82,4 +101,9 @@ impl State {
             aft_base::slog_warn!("{line}");
         }
     }
+}
+
+/// Such a vault gives the same answer until it is updated.
+fn vault_too_old(fault: &VaultFault) -> bool {
+    matches!(fault, VaultFault::Refused { code, .. } if code == UNKNOWN_METHOD)
 }

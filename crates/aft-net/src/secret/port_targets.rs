@@ -5,6 +5,7 @@
 //! where a key may go only once a request has been read.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use secret_rules::scope::{SecretScope as RuleScope, UseTarget};
 use serde_json::{json, Value};
@@ -24,6 +25,10 @@ pub(super) const METHOD: &str = "secret.targets";
 pub(super) const NAMES: usize = 64;
 /// The code of a vault that doesn't have this method yet.
 pub const UNKNOWN_METHOD: &str = "unknown_method";
+
+/// How long AFT waits for the whole answer. Every connection of a command to
+/// another port waits for it, also those that have nothing to do with a key.
+pub(super) const TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The hosts and ports that the vault named. The default names none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

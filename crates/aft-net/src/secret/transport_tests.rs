@@ -191,6 +191,27 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
     }
 }
 
+/// Calls share one connection, so a vault that hangs on the ports would hold up
+/// the next key too.
+#[test]
+fn a_vault_silent_about_ports_holds_the_next_key_only_for_a_moment() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().hold_open = true;
+    let mut transport = transport(&daemon);
+    transport.timeout = Duration::from_secs(60);
+    transport.test_principal = Some(principal("aft"));
+    let started = std::time::Instant::now();
+    let params = json!({"names": ["test"], "stamp": golden(0)["stamp"]});
+    assert_eq!(transport.secret_targets(params).unwrap_err(), UNAVAILABLE);
+    daemon.state.lock().unwrap().hold_open = false;
+    assert_eq!(
+        call(&transport, golden(0)),
+        json!({"result":golden(5)}),
+        "the key's own ask goes through"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
 #[test]
 fn secret_use_sender_never_sends_a_non_https_target_or_a_nameless_one_off_port_443() {
     let daemon = FakeClaustrum::start();

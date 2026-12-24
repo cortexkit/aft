@@ -2,7 +2,6 @@
 //! `test_upstream` leads the reserved example names and addresses to a server
 //! on this computer, which no rule may name.
 
-use super::super::ports::KEEP;
 use super::vault_tests::{live_config, record, Clock, PhoneGuard};
 use super::*;
 use crate::secret::transport::fake::FakeClaustrum;
@@ -214,10 +213,7 @@ async fn parallel_tunnels_share_one_answer_until_its_time_is_over() {
     assert_eq!(vault.port_asks.lock().len(), 1);
     // The person removed the port meanwhile.
     *vault.port_targets.lock() = Ok(PortTargets::default());
-    let mut known = proxy.state.ports.0.lock().await;
-    let (at, _) = known.as_mut().unwrap();
-    *at = at.checked_sub(KEEP).unwrap();
-    drop(known);
+    proxy.state.ports.0.lock().await.until = None;
     assert_eq!(open_eight().await, [false; 8]);
     assert_eq!(vault.port_asks.lock().len(), 2);
 }

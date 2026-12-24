@@ -3,6 +3,7 @@
 
 use super::ports_tests::{bearer, open, rule, start, start_with, vault_with, NAS};
 use super::*;
+use crate::secret::{PortTargets, VaultFault};
 
 /// A command whose key belongs to one host, on the port that its rule names.
 fn start_nas(server: &Server) -> (String, SecretProxy, Client) {
@@ -151,7 +152,7 @@ async fn a_port_that_the_sandbox_forbids_on_this_computer_stays_closed() {
     // the proxy reads that tunnel. Its own connection must be refused too.
     let server = Server::new("plain").await;
     let vault = Vault::new();
-    *vault.port_targets.lock() = Ok(crate::secret::PortTargets::from_entries(&[
+    *vault.port_targets.lock() = Ok(PortTargets::from_entries(&[
         json!({"host":"localhost","port":port}),
     ]));
     let mut cfg = config(vault, 0, &[("test", Location::Bearer)]);
@@ -189,4 +190,78 @@ async fn a_port_that_the_sandbox_forbids_on_this_computer_stays_closed() {
     let reply = tunnel(&mut client, &format!("127.0.0.1:{other}"));
     assert!(reply.ends_with("from the service"), "{reply}");
     service.join().unwrap();
+}
+
+/// A vault that answers nothing until the test ends.
+struct SilentVault(Mutex<std::sync::mpsc::Receiver<()>>);
+
+impl SecretVault for SilentVault {
+    fn use_secret(&self, _: &SecretScope, _: &str, _: &ApiKeyTarget) -> UseAnswer {
+        UseAnswer::Unavailable
+    }
+    fn port_targets(&self, _: &SecretScope, _: &[String]) -> Result<PortTargets, VaultFault> {
+        let _ = self.0.lock().recv();
+        Err(VaultFault::Transport)
+    }
+    fn audit(&self, _: &secret_rules::audit::AuditRecordV1) -> Result<(), AuditError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_vault_holds_other_tunnels_only_for_a_moment() {
+    let (answer, silence) = std::sync::mpsc::channel();
+    let mut cfg = config(Vault::new(), 0, &[("test", Location::Bearer)]);
+    cfg.test_https_port = None;
+    cfg.vault = Arc::new(SilentVault(Mutex::new(silence)));
+    let proxy = SecretProxy::start(cfg).unwrap();
+    let tunnels = ["db.test:5432", "mail.test:993", "ssh.test:22"].map(|text| {
+        let state = proxy.state.clone();
+        async move { state.opens(&ConnectAuthority::parse(text).unwrap()).await }
+    });
+    // Without a limit of its own, the ask never ends.
+    let opens = tokio::time::timeout(
+        Duration::from_secs(20),
+        futures_util::future::join_all(tunnels),
+    )
+    .await
+    .expect("the tunnels wait for a vault that doesn't answer");
+    assert_eq!(opens, [false; 3]);
+    drop(answer);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_answer_about_ports_is_asked_again_soon() {
+    let nas = || ConnectAuthority::parse(&format!("{NAS}:8443")).unwrap();
+    let (briefly, long) = (Duration::from_secs(2), Duration::from_secs(30));
+    let refused = |code: &str| {
+        Err(VaultFault::Refused {
+            code: code.into(),
+            transient: true,
+            reason: None,
+        })
+    };
+    for (answer, keep) in [
+        (Err(VaultFault::Transport), briefly),
+        (Err(VaultFault::UnreadableReply), briefly),
+        (refused("store_error"), briefly),
+        (refused("unknown_method"), long),
+        (Ok(PortTargets::default()), long),
+    ] {
+        let vault = Vault::new();
+        *vault.port_targets.lock() = answer.clone();
+        let mut cfg = config(vault, 0, &[("test", Location::Bearer)]);
+        cfg.test_https_port = None;
+        let proxy = SecretProxy::start(cfg).unwrap();
+        let before = tokio::time::Instant::now();
+        for _ in 0..2 {
+            assert!(!proxy.state.opens(&nas()).await);
+            let mut known = proxy.state.ports.0.lock().await;
+            let until = known.until.take().unwrap();
+            assert!(until >= before + keep, "{answer:?}");
+            assert!(until <= tokio::time::Instant::now() + keep, "{answer:?}");
+        }
+        let logged = proxy.state.test_refusals.lock().len();
+        assert_eq!(logged, usize::from(answer.is_err()), "one line, not two");
+    }
 }

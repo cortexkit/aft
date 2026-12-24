@@ -279,9 +279,11 @@ impl RequestSecrets {
         names: &[String],
     ) -> Result<super::PortTargets, VaultFault> {
         let (vault, scope, names) = (self.vault.clone(), self.scope.clone(), names.to_vec());
-        tokio::task::spawn_blocking(move || vault.port_targets(&scope, &names))
-            .await
-            .unwrap_or(Err(VaultFault::Transport))
+        let ask = tokio::task::spawn_blocking(move || vault.port_targets(&scope, &names));
+        match tokio::time::timeout(super::port_targets::TIMEOUT, ask).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => Err(VaultFault::Transport),
+        }
     }
 
     #[rustfmt::skip]
