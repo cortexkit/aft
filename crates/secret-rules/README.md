@@ -61,7 +61,8 @@ name:
   suffix policy doesn't apply to it. Private networks are allowed. These are
   refused: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`,
   `255.255.255.255`, `::`, `::1`, `fe80::/10`, `ff00::/8`, and IPv6 addresses
-  that carry an IPv4 address (`::/96`, `::ffff:0:0/96`, `64:ff9b::/96`,
+  that carry an IPv4 address (`::/96`, `::ffff:0:0/96`,
+  `::ffff:0:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32`,
   `2002::/16`).
 
 `origin` and `origins` have neither: a login origin is a name on port 443.
