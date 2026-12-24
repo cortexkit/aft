@@ -174,10 +174,11 @@ mod linux {
             if let Some(handle) = self.resolve_handle(task_id, recorded)? {
                 super::super::registry::log_bash_kill(task_id, pid, pgid, reason);
                 if handle.kill().is_err() {
-                    // Without `cgroup.kill` (before Linux 5.14), or when its
-                    // write fails, SIGKILL the scope's processes one by one.
+                    // Without `cgroup.kill` (before Linux 5.14), when its write
+                    // fails, or when the scope's folder is missing while its
+                    // processes run, SIGKILL those processes one by one.
                     if !super::scope_kill::kill_members(&handle.cgroup) {
-                        return Err(format!("task scope {} could not be killed", handle.unit));
+                        return Err(handle.not_killed());
                     }
                     #[cfg(test)]
                     KILL_EVENTS.with(|slot| {
@@ -395,9 +396,14 @@ mod linux {
             };
             cgroup
         };
-        if !cgroup
-            .try_exists()
-            .map_err(|_| format!("task scope {unit} could not be killed"))?
+        // A missing folder alone does not show that the scope has ended: it is
+        // also missing where the hierarchy is mounted elsewhere. The scope is
+        // absent only when no process is still placed in it either.
+        let unconfirmed = || format!("task scope {unit} could not be killed");
+        if !cgroup.try_exists().map_err(|_| unconfirmed())?
+            && super::scope_kill::processes_naming(&cgroup)
+                .map_err(|_| unconfirmed())?
+                .is_empty()
         {
             return Ok(LocalScopeLookup::Absent);
         }
@@ -433,7 +439,7 @@ mod linux {
         (metadata.is_dir() && metadata.uid() == uid).then(|| service.join(TASK_SLICE).join(unit))
     }
 
-    fn local_cgroup_mount() -> Option<PathBuf> {
+    pub(super) fn local_cgroup_mount() -> Option<PathBuf> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(mount) = LOCAL_RECOVERY_FIXTURE
             .with(|fixture| fixture.borrow().as_ref().map(|(_, mount)| mount.clone()))
@@ -1243,7 +1249,7 @@ mod linux {
         /// grace period, ending early once the scope is empty. `reap` runs on
         /// each check so a direct child that exits does not linger as a zombie.
         /// The caller ends the scope with [`Self::kill`] afterwards.
-        /// Returns false, having sent nothing, when this kernel has no pidfds.
+        /// Returns false when no process in the scope accepted the signal.
         pub(crate) fn terminate_members(&self, before: impl FnOnce(), reap: impl FnMut()) -> bool {
             let sent = super::scope_kill::terminate_members(&self.cgroup, before, reap);
             #[cfg(test)]
@@ -1253,6 +1259,10 @@ mod linux {
                 }
             });
             sent
+        }
+        /// The error for a scope whose processes were not all seen gone.
+        pub(crate) fn not_killed(&self) -> String {
+            format!("task scope {} could not be killed", self.unit)
         }
         /// Whether any process is still in the scope.
         pub(crate) fn has_members(&self) -> bool {
