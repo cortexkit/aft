@@ -1784,10 +1784,13 @@ impl AccessPolicy {
 
     /// Select held shell capabilities without widening file grants to directories.
     /// A subtree must be usable in full; a denied descendant cannot be delegated.
+    /// The built-in library folders are for a worker's shell. A main agent reads
+    /// them with its file tools only.
     pub fn shell_grants(&self, operation: AccessOperation) -> Vec<PathBuf> {
+        let libraries = self.library_read_grants.iter().filter(|_| self.worker);
         self.grants
             .iter()
-            .chain(&self.library_read_grants)
+            .chain(libraries)
             .filter(|grant| {
                 grant.covers(operation, &grant.path)
                     && match operation {
