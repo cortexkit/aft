@@ -390,7 +390,11 @@ fn refusal_explanation_review_thread_not_own_preserves_not_sent_detail() {
             "message": "'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator.",
         },
     });
-    assert_eq!(refusal_explanation(json!({"result": refusal})), "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator. Nothing reached GitHub. The agent must change the request.");
+    assert_eq!(refusal_explanation(json!({"result": refusal})), "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.");
+    assert_eq!(refusal_explanation(json!({"result": {
+        "status": "refused", "refusal_code": "review_thread_not_own", "retry_same_nonce": false,
+    }})), "Plexus refused the bot write: review_thread_not_own. The pull request was not opened by this bot. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. GitHub received only reads; nothing was written. The agent must change the request.");
+    assert_eq!(refusal_text("AFT", "review_thread_not_own", &RefusalFacts::default(), None), "AFT refused the bot write: review_thread_not_own. The pull request was not opened by this bot. GitHub received only reads; nothing was written. The agent must change the request.");
 }
 
 #[test]
@@ -405,10 +409,6 @@ fn refusal_explanation_read_only_gates_do_not_warn_unless_steps_were_sent() {
     for (code, explanation) in [
         (
             "pr_edit_not_own",
-            "The pull request was not opened by this bot.",
-        ),
-        (
-            "review_thread_not_own",
             "The pull request was not opened by this bot.",
         ),
         (
@@ -860,6 +860,9 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
     const UNSENT_TRANSIENT: &str = " Nothing reached GitHub. Rerunning the command is safe.";
     const READS_AGENT: &str =
         " GitHub received only reads; nothing was written. The agent must change the request.";
+    // Review-thread refusals also name the operator bypass after the explanation.
+    const READS_REVIEW_THREAD_AGENT: &str =
+        " Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. GitHub received only reads; nothing was written. The agent must change the request.";
     const MAYBE_AGENT: &str = " Earlier reads or writes may have reached GitHub. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
     const MAYBE_OPERATOR: &str = " Earlier reads or writes may have reached GitHub. An operator must fix the setup, grants, or policy. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
     const MAYBE_TRANSIENT: &str = " Earlier reads or writes may have reached GitHub. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
@@ -914,7 +917,7 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
         ("Plexus", "pre_dispatch_read_incomplete{reason: invalid_response}", "The GitHub read response could not be used.", MAYBE_TRANSIENT),
         ("Plexus", "pre_dispatch_read_incomplete", "The GitHub read did not finish.", MAYBE_TRANSIENT),
         ("Plexus", "pr_edit_not_own", "The pull request was not opened by this bot.", READS_AGENT),
-        ("Plexus", "review_thread_not_own", "The pull request was not opened by this bot.", READS_AGENT),
+        ("Plexus", "review_thread_not_own", "The pull request was not opened by this bot.", READS_REVIEW_THREAD_AGENT),
         ("Plexus", "issue_edit_not_own", "The issue was not opened by this bot.", READS_AGENT),
         ("Plexus", "pr_head_cross_repository", "The pull request head is outside the bound repository.", UNSENT_AGENT),
         ("Plexus", "pull_request_head_moved", "The pull request's head changed after the commit given with --match-head-commit; read its current head and enqueue again with that commit.", READS_AGENT),
@@ -1172,7 +1175,7 @@ fn vendored_reply_contract_handles_every_native_plexus_outcome() {
                 panic!("expected refusal");
             };
             assert_eq!(plexus_refusal_text(code, &facts),
-                "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Nothing reached GitHub. The agent must change the request.");
+                "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.");
         }
     }
 }

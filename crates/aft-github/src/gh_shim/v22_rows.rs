@@ -928,6 +928,76 @@ pub(super) fn review_thread_mutation(args: &[OsString]) -> Result<ReviewThreadMu
     })
 }
 
+/// Run a review-thread mutation as the operator when `GH_SHIM_BYPASS=operator`
+/// is set and `args` is the one admitted review-thread document, through the
+/// same audited bypass as `pr enqueue`: the audit line is synced before
+/// upstream `gh` runs under the operator's login. Returns `None` without
+/// touching audit or upstream otherwise, so the caller applies its normal
+/// handling. Takes the delegate out of `upstream` only when it handles the call.
+pub(super) fn review_thread_bypass<F>(
+    args: &[OsString],
+    manifest: &Manifest,
+    paths: &StatePaths,
+    now: u64,
+    upstream: &mut Option<F>,
+) -> Option<i32>
+where
+    F: FnOnce(&[OsString]) -> i32,
+{
+    if !super::operator_bypass_requested() {
+        return None;
+    }
+    let mutation = review_thread_mutation(args).ok()?;
+    let repository = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| TargetRepository::from_invocation(args).resolve(&cwd));
+    let forwarded = review_thread_upstream_args(args);
+    let upstream = upstream
+        .take()
+        .expect("the operator-bypass upstream delegate is used at most once");
+    Some(dispatch_audited_bypass(
+        &forwarded,
+        mutation.tuple,
+        repository.as_deref(),
+        &manifest.detectors,
+        paths,
+        now,
+        upstream,
+    ))
+}
+
+/// The argv upstream `gh` receives for a bypassed review-thread mutation.
+/// `--repo`/`-R` is admitted by `review_thread_mutation` so the shim can pick a
+/// repository; `gh api` itself has no `--repo` flag and would reject it, so
+/// leave it and its value out. Only called for argv `review_thread_mutation`
+/// accepted, where every other flag and field is one upstream `gh` knows.
+pub(super) fn review_thread_upstream_args(args: &[OsString]) -> Vec<OsString> {
+    let mut forwarded = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let value = args[index].to_str().unwrap_or_default();
+        if matches!(value, "--repo" | "-R") {
+            index += 2;
+            continue;
+        }
+        if attached_repo_value(value).is_some() {
+            index += 1;
+            continue;
+        }
+        let takes_value = matches!(
+            value,
+            "-f" | "-F" | "--field" | "--raw-field" | "-X" | "--method"
+        ) || is_separate_api_output_filter(value);
+        forwarded.push(args[index].clone());
+        index += 1;
+        if takes_value && index < args.len() {
+            forwarded.push(args[index].clone());
+            index += 1;
+        }
+    }
+    forwarded
+}
+
 fn is_graphql_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes
