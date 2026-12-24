@@ -1,7 +1,7 @@
 //! Calls of the same model step that a build-server job did not wait out.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 /// An earlier call of the job's model step that could still change files when
 /// the job stopped waiting for it. The daemon's step gate keeps this up to date
@@ -39,7 +39,7 @@ impl EarlierStepCall {
 
 /// The calls the job being started on this thread did not wait out.
 #[cfg(unix)]
-pub(crate) fn for_spawn() -> Vec<Arc<EarlierStepCall>> {
+pub(crate) fn for_spawn() -> Vec<std::sync::Arc<EarlierStepCall>> {
     super::CURRENT_SPAWN_RECEIPT.with(|slot| {
         slot.borrow()
             .as_ref()
