@@ -38,13 +38,15 @@
 #
 # Usage: scripts/stage-card.sh [--skip-build] [--keep-current] [discriminator ...]
 #        scripts/stage-card.sh --app=<folder>
-#   --app          check a finished, signed app folder, such as the one in a
-#                  release's ck-aft-darwin-arm64.zip: its signature, the ONNX
-#                  Runtime and grammar loads, the debug symbols and the storage
-#                  floor. Unpack the dSYM of the same release to
-#                  target/release/aft.dSYM first. The app is not staged: a
-#                  card, its sidecar and ck-aft.current are about one file, and
-#                  the placer has no rule for a folder yet.
+#   --app          stage a finished, signed app folder, such as the one in a
+#                  release's ck-aft-darwin-arm64.zip, after checking its
+#                  signature, the ONNX Runtime and grammar loads, the debug
+#                  symbols and the storage floor. Unpack the dSYM of the same
+#                  release to target/release/aft.dSYM first. The app goes into
+#                  a folder of its own, with its checksum and format versions
+#                  beside it, as the service takes it from CortexKit core
+#                  0.25.36 on. ck-aft.current names single files only, so it
+#                  stays as it is.
 #   --keep-current stage the card and its sidecars but leave ck-aft.current
 #                  naming the card it names now. Use it while a placement
 #                  window is armed for another card: the placer refuses a
@@ -109,10 +111,10 @@ check_dsym() {
   fi
 }
 
-# Check a finished app where it lies. Its signature seals the whole folder, so
-# unlike a bare card it is never signed or changed here.
-check_app() {
-  local app program revision
+# Check a finished app and stage a copy. Its signature seals the whole folder,
+# so unlike a bare card it is never signed or changed here.
+stage_app() {
+  local app program revision name hash folder
   app="$(cd "$CALLER_DIR" && ck_aft_whole "$1")"
   program="$(ck_aft_program "$app")"
   if [ "$(uname -s)" != Darwin ] || [ ! -d "$app" ] || [ ! -f "$program" ]; then
@@ -127,8 +129,22 @@ check_app() {
   echo "    dSYM: matches the app's program (UUID $DSYM_UUID)"
   ck_aft_check_storage_floor "$program" "$(ck_aft_default_storage_root)" || return 1
   revision="$(ck_aft_card_revision "$program")"
-  echo "==> app: $app"
+  name="$(basename "$app")"
+  hash="$(shasum -a 256 "$program" | awk '{ print $1 }')"
+  folder="$STAGING/ck-aft-app.${hash:0:16}"
+  rm -rf "$folder"
+  mkdir -p "$folder"
+  # ditto keeps the modes and the links, which the signature covers.
+  ditto "$app" "$folder/$name"
+  ck_aft_write_format_versions "$folder" ck-aft "$program" || return 1
+  # The checksum names the program alone. The signature covers the rest, so
+  # check it once more on the copy.
+  (cd "$folder" && shasum -a 256 "$name/Contents/MacOS/ck-aft" > "$name.sha256" && shasum -c "$name.sha256" > /dev/null) || return 1
+  ck_aft_check_signature "$folder/$name" stage-card || return 1
+  echo "==> app: $folder/$name"
+  echo "    sha256 of its program: $hash"
   echo "    self-report: $("$program" --version 2>/dev/null | head -1) (source ${revision:-unknown})"
+  echo "==> hand SUBC: --staged \"$folder/$name\""
 }
 
 if [ -n "$APP" ]; then
@@ -136,9 +152,8 @@ if [ -n "$APP" ]; then
     echo "stage-card: --app takes no other option" >&2
     exit 2
   fi
-  check_app "$APP" || exit 2
-  echo "stage-card: the app passed every check but is not staged: the placer has no rule for a card that is a folder" >&2
-  exit 4
+  stage_app "$APP" || exit 2
+  exit 0
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
