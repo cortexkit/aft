@@ -21,11 +21,10 @@ struct Question;
 
 impl Question {
     fn new() -> Option<Self> {
-        OPEN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |open| {
-            (open < OPEN_QUESTIONS).then_some(open + 1)
-        })
-        .ok()
-        .map(|_| Self)
+        let open = OPEN.fetch_add(1, Ordering::SeqCst);
+        // Dropping the question takes it out of the count again.
+        let question = Self;
+        (open < OPEN_QUESTIONS).then_some(question)
     }
 }
 
