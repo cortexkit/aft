@@ -55,4 +55,6 @@ exception rules, with IDNA conversion. `scope::PSL_SNAPSHOT` exposes its URL,
 date and SHA-256. The unmodified file `src/scope/public_suffix_list.dat` is
 MPL-2.0, from publicsuffix/list commit
 `ab73a956765706dc3f42dbac5c7e48df2297e1ac`; its original license header is
-preserved. The rest of this crate remains MIT. Tests pin the file's SHA-256.
+preserved. Programs embed `public_suffix_rules.txt`, the same rules without the
+comments, under the same license. The rest of this crate remains MIT. Tests pin
+the list's SHA-256 and compare the two files.
