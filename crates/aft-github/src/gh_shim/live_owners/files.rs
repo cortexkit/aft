@@ -61,7 +61,7 @@ impl Content {
 
     pub(super) fn view(&self) -> OwnerView {
         match self {
-            Self::Absent => OwnerView::SignedList,
+            Self::Absent => OwnerView::Undecided,
             Self::Unreadable => OwnerView::Live(None),
             Self::Bytes(bytes) => OwnerView::decode(bytes),
         }
@@ -70,7 +70,7 @@ impl Content {
     pub(super) fn list(&self) -> Option<Arc<OwnerList>> {
         match self.view() {
             OwnerView::Live(list) => list,
-            OwnerView::SignedList => None,
+            OwnerView::Undecided => None,
         }
     }
 
@@ -201,7 +201,7 @@ fn when_free<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 impl LiveOwners {
     /// Repair a file that was deleted or changed since the daemon wrote it.
-    /// Shells follow any file they find, also while the signed list decides.
+    /// Shells follow any file they find, also while nobody decides.
     pub(crate) fn restore_file(&self) {
         self.publish(&mut self.state());
     }

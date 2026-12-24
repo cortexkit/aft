@@ -15,23 +15,6 @@ impl SpeechManifest {
         self.0.bindings.insert(repo, agent);
     }
 
-    pub fn bump_version(&mut self) {
-        self.0.manifest_version += 1;
-    }
-
-    pub fn remove_issue_comment(&mut self) {
-        for rows in self.0.tiers.values_mut() {
-            rows.retain(|row| row.tuple() != "issue comment");
-        }
-        self.0.canonicalization.remove("issue comment");
-    }
-
-    pub fn sign_and_load(&self, root: PathBuf) {
-        let paths = StatePaths::from_root(root);
-        write_signed_manifest(&paths, self.0.clone(), unix_seconds());
-        load_manifest(&paths.for_daemon(), unix_seconds()).unwrap();
-    }
-
     pub fn issue_comment_wire(
         &self,
         args: &[OsString],
@@ -61,5 +44,4 @@ impl SpeechManifest {
     }
 }
 
-use ring::signature::{Ed25519KeyPair, KeyPair};
 include!("manifest_fixture.rs");

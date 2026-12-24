@@ -1,17 +1,10 @@
 # gh routing shim: declared rows
 
 The shim classifies each `gh` invocation against a list of commands and routes
-it by authority class. Which list that is depends on who decides which bot a
-repository belongs to:
-
-- **Service Connections decides** (it offers
-  `plexus:github.bindings-authority/v1`): the list built into AFT counts, on
-  every computer. A signed list has no effect then, whether it is missing, valid
-  or damaged.
-- **Otherwise** the signed `gh-routing-manifest` counts, with the owners it
-  names. A row is only live when BOTH the signed manifest declares it AND this
-  build's classifier allowlist admits it at that manifest version, so a signed
-  artifact alone cannot widen what the shim will speak.
+it by authority class. The list is built into AFT. Which bot a repository belongs
+to comes from Service Connections, while it offers
+`plexus:github.bindings-authority/v1`. A row is live only when the list has it and
+the classifier admits it, so neither alone widens what the shim will speak.
 
 The user-only setting `github.shim` in `aft.jsonc` has three states:
 
@@ -19,7 +12,8 @@ The user-only setting `github.shim` in `aft.jsonc` has three states:
   else `gh` works as if AFT were not there. See
   [Without a setting](#without-a-setting).
 - **`true`:** the shim governs every repository. A bot command is refused where
-  no bot is connected.
+  no bot is connected. While Service Connections isn't there or hasn't said which
+  repositories have a bot, every write is refused, also with the operator bypass.
 - **`false`:** AFT leaves the shim off the main agent shell's `PATH`, so `gh`
   always runs under your own GitHub login. Changes to the
 effective setting apply to the next command AFT launches without a restart;
@@ -105,98 +99,77 @@ it.
 
 ## The built-in list
 
-The list is `crates/aft-github/src/gh_shim/command_list.json`. It has the
-format of the signed manifest without repositories, a version, a date and a
-signature: commands by class, `gh api` rules, the argument shape of each bot
-command, and the reads of workers. It is the same on every computer, so it names
-no repository, login or person. A new command for bots comes with an AFT update.
+The list is `crates/aft-github/src/gh_shim/command_list.json`: commands by class,
+`gh api` rules, the argument shape of each bot command, and the reads of workers.
+It is the same on every computer, so it names no repository, login or person. A
+new command for bots comes with an AFT update.
 
-A computer without a signed list learns at the first shell start with the shim
-switched on whether Service Connections decides. While no answer comes, a shell
-start asks again at most once a minute. The daemon remembers a positive answer
-across restarts. An empty list of bots is a full answer: no repository has a bot.
-A refused or missing answer is not: AFT keeps the last list, and without one it
-refuses every write that a bot might own.
+The list is in force while Service Connections decides who owns a repository. AFT
+learns that at a shell start. While no answer comes, a shell start asks again at
+most once a minute. The daemon remembers a positive answer across restarts. An
+empty list of bots is a full answer: no repository has a bot. A refused or missing
+answer is not: AFT keeps the last list of bots, and without one it refuses every
+write that a bot might own.
 
 A shell's start saves the list it started under. A bot write is sent only if
-that list and the list in force both give the command to the bot. A saved
-built-in list is known by the digest of its bytes. It has no version that must
-rise and is not in the ledger of signed lists in `aft.db`, so an update of AFT,
-the way back to an older AFT and another update do not stop a running command
-because of a number. An AFT from before the built-in list can read such a record
-but not check it; it asks to start the command again.
+that list and the list in force both give the command to the bot, and the bot is
+still the one the shell started with. A saved list is known by the digest of its
+bytes. It has no version that must rise, so an update of AFT, the way back to an
+older AFT and another update do not stop a running command because of a number.
 
-If who decides changes while a shell runs, the same rule applies across both
-kinds of list. The bot, too, must still be the one the shell started with.
+### What decides, and what happens to a write
 
-## Signing root
+A write never runs under the person's login because something is missing,
+unreadable or unreachable. With `github.shim: true`:
 
-This section applies while the signed list decides.
+| State | A write in a repository with a bot | A write in another repository | With `GH_SHIM_BYPASS=operator` |
+| --- | --- | --- | --- |
+| Service Connections decides and answers | sent as the bot | refused | the person's commands run, with an audit line |
+| It decides, but nothing answers now | refused; the saved list of bots counts | refused | the person's commands run where no bot is connected; in a repository with a bot they are refused |
+| It decides, but no list of bots came yet, or the saved one is damaged | refused | refused | refused where a bot may own the write; the person's own commands run |
+| It isn't installed, is too old, or stopped deciding | refused | refused | refused |
 
-The shim verifies lists only against this installation's policy root. The
-operator pins the vault's signing root with `ck policy-root set --vault-key
-<id>` and applies the printed digest with `ck config apply <digest>`. AFT starts
-fetching policy after a route configured to enable the shim binds. That
-includes per-client overrides such as `harnesses.opencode.github.shim`.
-If a live settings update enables the shim on an already-bound route, the
-next enabled shell launch starts fetching instead. Until then AFT does not
-poll the pin or create policy state. AFT reads the pin before activating a
-new list and every five minutes. The AFT relay, worker broker and speech
-verifier use the pin in memory, never the cached pin on disk. Each new shell
-gets the current key ID, public key and generation from AFT. The shim checks
-them against `trust-root.json` beside the list. The cached key must also be the
-current key in `trust-root-generation.json`, and must not be superseded or
-retired there. This closes trust on a recorded rotation or clear even if the
-old pin file is left behind. A worker shell gets a private copy of the list,
-pin and generation record from AFT. There is no built-in signing key or
-fallback key. The file is owner-only on Unix. On Windows it inherits the state
-directory's ACL, so keep that directory private; there is no worker copy.
+Reads run in every state. A worker's shell never writes as the person and reads
+only through AFT's broker. Without a setting the same holds for repositories with
+a bot; see [Without a setting](#without-a-setting) for the others. On a computer
+where no bot was ever connected, `gh` then works as if AFT were not there.
 
 The filter prevents accidental writes under the person's GitHub login. It
 doesn't protect against a shell that sets its own environment variables or
-chooses to run the real `gh` directly. The key AFT gives a new shell keeps
-another agent from replacing that shell's trust merely by changing shared
-files. The AFT relay and worker broker still verify policy independently.
+chooses to run the real `gh` directly. The AFT relay and worker broker decide
+from the daemon's own memory, not from files that a shell can change.
 
-A root change makes lists signed by the retired key unusable. The vault must
-publish a newer list signed by the new root before governed writes can resume.
-AFT fetches the current list again when the generation changes. If the daemon
-clears the pin, AFT removes the trust file. If refreshes fail, AFT and the shim
-stop trusting a pin 15 minutes after AFT last read it from the daemon. Relaunch
-a shell that started before the first pin arrived or before a rotation to
-get the current key and generation. A worker shell's copy
-of `trust-root.json` is made at launch and does not refresh; start a new
-worker shell when that copy expires.
-A shell AFT started with the shim enabled refuses writes without a verified
-list, even before the first pin arrives. A list, a trust file, or a record of
-a previous pin or accepted list also prevents fallback to the person's login.
-For a direct `aft gh-shim` invocation with no launch marker or such files,
-commands pass through only when the shim can rule out a daemon that handles
-governed GitHub writes, as on a standalone install.
+### Files of earlier versions
 
-Commit attribution is separate. In `git.co_author: "auto"` mode, the Git
+Earlier versions of AFT could also download a signed list of commands. This one
+doesn't. It ignores what that left in the shim's state folder
+(`~/.local/state/cortexkit/aft/gh-shim`) and doesn't delete it:
+`gh-routing-manifest.json`, `last-valid-manifest.json`,
+`manifest-version-high-water.json`, `trust-root.json`, `trust-root-generation.json`
+and `ever-governed`. A shell that started under such a list keeps refusing bot
+writes until it is started again.
+
+## Commit attribution
+
+In `git.co_author: "auto"` mode, the Git
 hook uses the committing agent's GitHub identity from Entorhinal, not the bot
-bound to the repository in the list. For a worker, the daemon's parent link
+of the repository. For a worker, the daemon's parent link
 must identify exactly one active head session that AFT can see. If the daemon
 also names a sponsoring agent for the worker or a program it runs, that name
 must agree with the head's identity. Auto attribution requires a shell launched
 through a route where
 the daemon identifies the agent and that agent has a GitHub identity in
-Entorhinal. It does not require a verified list. A standalone shell, or one
+Entorhinal. It does not need Service Connections. A standalone shell, or one
 launched without a daemon-stamped agent identity, gets no automatic trailer.
 Start a new shell after upgrading to pick up the new hook environment.
 
 ## Shim status
 
 `gh --status` prints one JSON document from local shim state, including
-`cached_manifest` and `last_rung`. `cached_manifest.pinned_trust_root_key_id`
-replaces `cached_manifest.compiled_trust_set_key_ids`. It reports the cached
-pin only when it matches the key and generation AFT gave the shell at launch
-and is fresh. `verified_by_key_id`
-is unchanged and reports the key that verified the list.
-While the built-in list decides, `cached_manifest.state` is `built_in` and the
-other fields of `cached_manifest` are empty; `shim_version` names the AFT version
-the list came with.
+`cached_manifest` and `last_rung`. `cached_manifest.state` is `built_in` while the
+list is in force, and `none` while nobody decides which repositories have a bot.
+`last_rung` is the last check whether a write can reach the bot. `shim_version`
+names the AFT version, and with it the list.
 The audit fields are `bypass_audit_count`
 (the total number of operator-bypass entries) and `bypass_audit_recent`
 (the newest 10 entries, or all entries when fewer exist, with the newest last).
@@ -254,9 +227,8 @@ node-id string literal or as the one variable the operation declares and one
 `-f name=value` passes. Admitted argv is `graphql` (or `/graphql`), an optional
 `-X POST`/`--method POST`, those fields (plus output filters, which only the
 bot route refuses), and at most one `--repo`/`-R` after `api graphql`. The list
-in force must also declare `graphql resolvereviewthread` or `graphql
-unresolvereviewthread` as governed on this system (v22 and later on a signed
-list; both are in the built-in list).
+must also declare `graphql resolvereviewthread` or `graphql
+unresolvereviewthread` as governed on this system, as the built-in one does.
 
 On this admitted shape, bot speech is unchanged without the bypass. The shim
 sends only `thread_id` and the repository to the route holder; Plexus checks
@@ -281,8 +253,7 @@ on this path. Because upstream `gh api` has no `--repo` flag, on this
 governed-path bypass `--repo`/`-R` is used to resolve `repository` and is
 left out of the argv given to real `gh`.
 
-The same bypass works while the built-in list decides (no signed command list),
-including in automatic mode (`github.shim` unset): when the target repository
+The same bypass works in automatic mode (`github.shim` unset): when the target repository
 is known in Service Connections to have a bot — named by `--repo` or `GH_REPO`,
 or the checkout's own repository — the shim governs the call and the bypass
 runs it under your login with the same audit line. In automatic mode on a
@@ -297,14 +268,13 @@ unread-owner guard does not refuse it.
 field or variable, a `threadId` that is not a node id, or a `query` read from a
 file with `-F`) never takes this review-thread path. Directly on the governed
 dispatch it is unclassified (`gh_shim_unclassified`, and the refusal says
-`GH_SHIM_BYPASS` does not apply to undeclared invocations). Through the full
+`GH_SHIM_BYPASS` does not apply to commands that are not in the list). Through the full
 command entry point it falls under the unbound-write rules below, because a
 GraphQL document outside the admitted form is read as an endpoint outside
 `/repos/<owner>/<repo>`: without the bypass it refuses as `gh_shim_unbound_target`
 (which already names the operator bypass), and with the bypass it runs through
 the existing unbound audited bypass recorded as `api:POST:/graphql`, exactly
-as before. A list that does not declare the row (such as a signed manifest
-older than v22) likewise keeps its existing rule. Workers can never use this
+as before. Workers can never use this
 bypass, and a shell holding bot credentials is refused before audit or
 execution as described above.
 
@@ -317,7 +287,7 @@ Unless it is known to be safe (below), such a command is refused with
 `GH_SHIM_BYPASS=operator` is set. For example:
 
 ```text
-gh-shim: gh_shim_unbound_target: `issue comment` targets earendil-works/pi, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it); bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line.
+gh-shim: gh_shim_unbound_target: `issue comment` targets earendil-works/pi, which is not a bot-bound repository (no bot is connected to it in Service Connections); bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line.
 ```
 
 With the bypass the command runs under the operator's own `gh`. Before starting
@@ -376,7 +346,7 @@ could call the GitHub API directly, around the shim. `gh auth login`,
 `logout`, `refresh`, `switch` and `setup-git`, and any other `auth`
 subcommand other than `status` and `token`, can change the operator's gh login
 or git's credential configuration. The shim refuses those changes even with
-operator bypass. With a list in force, commands that print the token are
+operator bypass. With the list in force, commands that print the token are
 refused with `gh_shim_operator_credentials` (exit 86, nothing sent) unless the
 operator approves the bypass:
 
@@ -387,28 +357,26 @@ gh-shim: gh_shim_operator_credentials: `auth token` prints the operator's GitHub
 With the bypass the command runs after an audit line
 `{as_of_unix_secs, tuple: "auth token", repository: null}`.
 
-**`gh auth status`.** Without a token flag, and while the built-in list
-decides or a signed routing manifest is installed, the shim answers `gh auth status` itself, from local
-state only: it runs neither the real `gh` nor a governance probe. The answer
+**`gh auth status`.** Without a token flag, and while the list is in force, the
+shim answers `gh auth status` itself, from local state only: it runs neither the real `gh` nor a governance probe. The answer
 names the repository resolved from the working directory (or `GH_REPO`), the
 bot identity governed writes use there (or that the repository is unbound, so
-writes are refused unless the operator bypass applies), the list in force (the
-built-in one with its AFT version, or the manifest version and whether it
-verified), and whether governed routing is ready, from the last
+writes are refused unless the operator bypass applies), the list with its AFT
+version, and whether governed routing is ready, from the last
 recorded rung. It exits 0 when governed writes work in that repository and 1
 otherwise, with one `Governed writes unavailable: <reason>` line per reason,
 mirroring upstream `gh`'s not-logged-in status. Only `--hostname github.com`
-(`-h`) is accepted; other flags are refused by name. With no list in force, or with `github.shim` turned off, `gh auth status` passes through to
+(`-h`) is accepted; other flags are refused by name. While no list is in force, or with `github.shim` turned off, `gh auth status` passes through to
 the real `gh` unchanged and reports the operator's own login.
 
 **What the target is.** The same resolver the governed rows use: `--repo`/`-R`,
 a thread URL, a `gh repo` subcommand's repository positional (`gh repo delete
 owner/name`), a `/repos/<owner>/<name>` endpoint, `GH_REPO`, then the working
 directory's `origin`. When that target is bound, the governed path applies
-unchanged, and the bypass there still reaches only manifest-declared
-administration. A command that is not bot speech, run from inside a bound
+unchanged, and the bypass there still reaches only the administration in the
+list. A command that is not bot speech, run from inside a bound
 checkout, also stays on the governed path whatever it names, as before. On a
-bound target the bypass reaches manifest-declared administration and the
+bound target the bypass reaches the administration in the list and the
 operator-bypass exceptions named above (`pr merge`/`pr enqueue`, label-only
 edits and review-thread mutations).
 
@@ -423,14 +391,10 @@ be resolved (nothing named and no github.com `origin`, or a `--repo` that is
 not a github.com `owner/name`) is refused the same way, and the refusal says
 why.
 
-The check needs the built-in list in force or a verified signed manifest to
-compare against. Without one (no
-manifest installed, or one that never verified) nothing is bound and the shim
-may pass commands through subject to the native command guards. An installed
-manifest that fails validation after an earlier one verified (a regressed
-manifest) already refuses every
-command that is not a read. Destructive forms keep their own refusal, and
-`github.shim: false` turns the whole shim off.
+While nobody decides which repositories have a bot, no list is in force, and
+every command that is not on the safe list is refused with
+`gh_shim_manifest_unavailable`, also with the bypass. Destructive forms keep their
+own refusal, and `github.shim: false` turns the whole shim off.
 
 The operator's own terminal is not affected. When the shim is enabled, AFT puts
 its `shims` directory first on `PATH` for the bash and PTY children it spawns for
@@ -465,8 +429,8 @@ Workers cannot read GitHub on Windows: their reads need a Unix socket. A worker'
 
 ## Rows
 
-The **Since** column names the minimum signed manifest version unless noted. The
-built-in list has every row, except those refused as destructive.
+The **Since** column names the version of the list that first had the row. The
+list built into AFT has every row, except those refused as destructive.
 
 | Row | Class | Since |
 | --- | --- | --- |
@@ -483,7 +447,6 @@ built-in list has every row, except those refused as destructive.
 | `api` POST `/repos/*/*/actions/runs/*/cancel`, `force-cancel`, `rerun` and `rerun-failed-jobs`, `/repos/*/*/actions/jobs/*/rerun`, `/repos/*/*/actions/workflows/*/dispatches` | SPEECH-AS-BOT | v33 |
 | `pr merge`, `release create` | ADMINISTRATION | v1 |
 | `repo edit`, `run delete` | ADMINISTRATION | v9 |
-| `workflow run`, `run rerun` | ADMINISTRATION (until v32) | v10 |
 | `api` POST `/repos/*/*/actions/runs/*/approve` | ADMINISTRATION (fork-run safety check) | v30 |
 | `secret list` (repository scope, names and update dates only) | ADMINISTRATION (operator read) | v30 |
 | `api` PUT `/repos/*/*/environments/*` | ADMINISTRATION | v30 |
@@ -491,7 +454,6 @@ built-in list has every row, except those refused as destructive.
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
-| `run cancel` (including `--force`) | ADMINISTRATION-AS-OPERATOR (until v32) | v15 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `workflow disable`, `workflow enable` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `api` PUT and DELETE `/repos/*/*/private-vulnerability-reporting` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -508,32 +470,18 @@ built-in list has every row, except those refused as destructive.
 | **`graphql resolvereviewthread`, `graphql unresolvereviewthread` under `GH_SHIM_BYPASS=operator`** (same single-mutation form) | **ADMINISTRATION (audited operator bypass of a bot-speech row)** | **v22** |
 | `release delete`, `release delete-asset`, and any `release` verb with a `--delete-*` flag | refused as destructive | — |
 
-In the built-in list and from v33 on, `run cancel`, `run rerun` and `workflow
-run` belong to the bot; see [the v33 rows](#the-v33-rows-workflow-runs). In older signed lists
-`run cancel` uses the same operator gate as `run rerun`: without
-`GH_SHIM_BYPASS=operator` it returns `gh_shim_admin_tier`; with the bypass
-it appends and syncs the audit before upstream execution. Hung CI runs can
-otherwise hold a seat until GitHub's timeout. `--force` is allowed because it
-only changes the single selected run's cancellation endpoint to `force-cancel`,
-not the scope of the operation (checked against gh 2.93.0 help and source).
-Neither rerun nor cancel belongs in the unbound safe-read list: the existing
-unbound-write refusal and audited bypass apply unchanged. The signed manifest
-must declare cancellation at v15 or later on the bound-repository path; older
-manifests retain their existing behavior. Code availability is not activation:
-the credential-custody owner (CKCRED) signs the exact unsigned payload bytes for
-an envelope-version-2 manifest, and the Subconscious daemon owner (SUBC)
-coordinates placement. Production payloads and signing handoffs stay
-outside git in `.alfonso/ceremonies/gh-routing-manifest-v15/`, never in public
-docs or test fixtures. Prepare the payload from the trusted production v13
-envelope with `python3 scripts/prepare-gh-shim-v15.py /path/to/v13-envelope.json`;
-the script prints its SHA-256 and defaults to that private ceremony directory.
-An optional second argument selects another output path. Verify the printed hash
-before signing, and do not re-serialize the payload after signing.
+`run cancel`, `run rerun` and `workflow run` belong to the bot; see
+[the v33 rows](#the-v33-rows-workflow-runs). A hung CI run can otherwise
+stay active until GitHub's timeout. `--force` is allowed because it only changes the
+single selected run's cancellation endpoint to `force-cancel`, not the scope of
+the operation (checked against gh 2.93.0 help and source). Neither rerun nor
+cancel belongs in the unbound safe-read list: the existing unbound-write refusal
+and audited bypass apply unchanged.
 
 Use `gh api --method POST repos/OWNER/REPO/actions/runs/ID/approve` for fork-run
 approval. `-X POST` also works; put `api` first and omit all other flags. The
-enabled shim requires `GH_SHIM_BYPASS=operator` and a signed v30 or newer
-manifest declaring the row, even for repositories without a bot binding.
+enabled shim requires `GH_SHIM_BYPASS=operator`, even for repositories without a
+bot binding.
 All approval requests target `github.com`.
 The run must be awaiting approval (`action_required`) for `pull_request`,
 `pull_request_review`, or `pull_request_review_comment`. Before auditing or
@@ -570,7 +518,7 @@ inherited groups. It refuses if any registered runner could satisfy all
 requested labels for any checked job, or if any required read fails or appears
 incomplete. The operator credential must have repository and, for organization
 repositories, runner inventory access (classic tokens need `repo` and
-`admin:org`). These internal reads do not need additional signed manifest rows.
+`admin:org`). These internal reads do not need rows of their own.
 
 Keep runner scale sets (including Actions Runner Controller) out of the
 repository's reach. GitHub's REST runner inventory does not enumerate idle
@@ -611,15 +559,13 @@ files, stdin, and other opaque payloads cannot rule out a check rerequest. For
 same-repository Actions runs,
 use `gh run rerun` or an Actions REST rerun endpoint.
 
-`secret list` is an audited operator read: it requires `GH_SHIM_BYPASS=operator`
-and a signed v30 or newer manifest declaring the row. It never returns secret
-values. Select a repository with `-R OWNER/REPO` or let the shim use `GH_REPO`
+`secret list` is an audited operator read: it requires
+`GH_SHIM_BYPASS=operator`. It never returns secret values. Select a repository with `-R OWNER/REPO` or let the shim use `GH_REPO`
 or the current checkout's GitHub origin. The `--app` choices are `actions`,
 `dependabot`, and `codespaces`; `--json` accepts `name` and `updatedAt`.
 Organization, user, and environment scopes are refused.
 
-Deployment environment writes require the signed v30 rows and the audited
-operator bypass, even for unbound repositories. PUT an environment or POST a
+Deployment environment writes require the audited operator bypass, even for unbound repositories. PUT an environment or POST a
 deployment branch/tag policy by naming an explicit GitHub repository and one
 environment path segment. Supply the API body as `--input -` or as `-f`/`-F`
 fields, not both. File-based input and extra options are refused. Field-free
@@ -637,7 +583,7 @@ the repository, environment, and secret name, not the value.
 `variable set NAME` is an audited operator action. Supply a nonempty `--body`
 or `-b` value, or pass the value on stdin from a pipe or file. `variable list`
 is a read and does not need the operator bypass or add an audit line. Both
-require a signed v30 or newer manifest, a GitHub repository (use `-R OWNER/REPO`
+require a GitHub repository (use `-R OWNER/REPO`
 or the current repository), and may use `--env ENV`. Organization and user
 scopes, bulk files, and `variable delete` are not admitted by these rows.
 The `variable set` audit records the repository, optional environment, and
@@ -645,10 +591,9 @@ variable name, not the value. These commands are available in the main session,
 not in shells launched for delegated workers.
 
 The schema requires a non-empty `platform` list on tuples and API rules alike, so
-no row is OS-neutral. The built-in list declares every row for `macos`, `linux`
+no row is OS-neutral. The list declares every row for `macos`, `linux`
 and `windows`, except the reads of workers, which exist on `macos` and `linux`
-only. The signed lists declare `macos` and `linux`. Where a list declares no row
-for a system, the shim refuses every bot and administration command there as
+only. Where it declares no row for a system, the shim refuses every bot and administration command there as
 unclassified or unbound and sends nothing. Only the safe commands above run,
 under the person's login.
 
@@ -699,13 +644,11 @@ itself — is not admitted by this row, and every other PATCH stays as v13 has i
 
 Bots may open pull requests. Opening one proposes a change under the bot
 identity and lands nothing, so it is speech, the same class as `issue create`;
-merging stays operator-only on the admin `pr merge` row. The manifest must
-declare `pr create` at v16 or later: under v15 and earlier it refuses as
-`gh_shim_unclassified` (undeclared), even if an older manifest carries the row.
+merging stays operator-only on the admin `pr merge` row.
 
 Declared `fields-only` (a pull request has no number until it exists) with the
 body fields `title`, `body`, `base`, `head`, `draft`, in that order. The shim
-reads only that exact declaration; a signed row naming other fields refuses.
+reads only that exact declaration; a row naming other fields refuses.
 The request travels in the same envelope as `issue create`:
 `{"action":"pr create","target":{},"body":{"title","body","base","head","draft"}}`
 plus the repository, which Plexus checks against the bot's binding.
@@ -734,12 +677,6 @@ Refused with `gh_shim_unsupported_flag` (exit 86, nothing sent): `--assignee`,
 `gh_shim_unclassified`. On success the shim prints the new pull request's URL,
 as `gh pr create` does.
 
-Prepare the unsigned payload from the unsigned v15 bytes with
-`python3 scripts/prepare-gh-shim-v16.py /path/to/unsigned-v15.json`; it writes
-to `.alfonso/ceremonies/gh-routing-manifest-v16/` by default and prints the
-SHA-256. It adds the one row and its canonicalization and keeps every other
-byte of v15.
-
 ## The v19 rows
 
 `pr ready` changes a pull request's public state as the calling session's bot,
@@ -756,8 +693,7 @@ The canonicalization is `argv_forms: ["target-and-state"]`,
 thread-state wire shape with `verb: "pr ready"`, `repository`, `number`, and
 `undo: false` by default or `undo: true` for `--undo`, alongside the usual
 schema, manifest-version, rung and metadata fields. The relay preserves the
-request and the caller's scoped identity; the GitHub route holder must support
-this verb and boolean before activation.
+request and the caller's scoped identity.
 
 `repo rename`, `repo create`, and the PUT/DELETE private vulnerability reporting
 setting run only as administration under `GH_SHIM_BYPASS=operator`, with the audit
@@ -789,7 +725,7 @@ line records `rename_published_override: "allow"`
 and the full sorted `published_paths` list, including an empty array when the
 inspection succeeds without finding any. If inspection fails or times out, it
 records `published_paths: null` and the reason in `published_paths_unverified`.
-This guard does not change other administration verbs or the v19 manifest.
+This guard does not change other administration verbs.
 
 `workflow disable` and `workflow enable` take the same operator gate, for the
 same reason `run cancel` does: a workflow that keeps refusing every attempt
@@ -802,27 +738,10 @@ these rows, exactly as for `run cancel`, so a flag these verbs do not have is
 forwarded unchanged and refused by upstream `gh`'s own argument parser before it
 makes any request. `workflow view`/`workflow list` stay mechanical reads.
 
-Older manifests refuse both verbs as `gh_shim_unclassified`, whatever the
-bypass says: the declaration and the code-side review are each version-gated at
-v19.
-
 The API setting matches exactly `/repos/<owner>/<repo>/private-vulnerability-reporting`
 (with or without the leading slash in argv). Neither nested or neighbouring
 paths nor POST/PATCH inherit its allowance. Field-free GET remains a mechanical
-read. Both the tuple declarations and these API write rules require manifest
-version 19 or later; adding code does not activate them.
-
-The exact additive JSON fields are recorded in the synthetic
-`crates/aft/tests/fixtures/gh_shim/v19-additions.json` fixture: append the rows to
-the corresponding arrays of the trusted unsigned v18 payload, add the
-`canonicalization["pr ready"]` entry, and set `manifest_version` to `19`.
-Preserve all existing declarations and bindings. The fixture is an additions
-fragment, not a complete production manifest and not signing material. CKCRED
-signs the exact UTF-8 bytes of the complete reviewed unsigned payload; envelope
-version 2 carries the complete payload verbatim as a JSON string in
-`manifest_bytes` and the base64-encoded Ed25519 signature in `signature`. Do not
-re-serialize after signing. No signed envelope, production identity, or activation
-artifact is part of this change.
+read.
 
 ## The v33 rows: workflow runs
 
@@ -860,10 +779,8 @@ Maintainers running the shared design gate put `design-approved` on issues and
 `trivial` on pull requests, and create those labels where a repository lacks
 them. Labels are repository administration, not bot speech, so these rows run
 under the operator's own `gh` with `GH_SHIM_BYPASS=operator`, like `pr merge`.
-Each row is live only when the signed manifest declares its tuple at v14 or
-later: `issue edit` in the governed tier, `pr edit` and `label create` in the
-admin tier. Under the deployed v13 manifest none of them exists and the argv
-stays `gh_shim_unclassified`.
+The list has `issue edit` in the governed tier, `pr edit` and `label create` in the
+admin tier.
 
 Upstream `gh` runs the whole argv, so every argument outside a row refuses by
 name (exit 86, nothing sent, no audit line), even beside an admitted flag: a
@@ -888,8 +805,7 @@ labels_removed}` for `issue edit`, and the same with `pr_number` in place of
 `issue_number` for `pr edit`.
 
 Without the bypass `issue edit` stays on the governed own-issue route, and
-`pr edit` has no bot-speech route: it refuses as `gh_shim_unclassified`, as it
-did before v14.
+`pr edit` has no bot-speech route: it refuses as `gh_shim_unclassified`.
 
 ### `label create`
 
@@ -915,9 +831,8 @@ particular `gh` executable nor process ancestry is authenticated by the bearer.
 
 The daemon derives the command identity, live scope and repository binding; it
 admits only session-context lookup and the typed governed read operation. The
-worker's copy of the owners or the signed manifest is not daemon authority, and
-the daemon checks the list in force itself (a signed one must be v20 or later)
-before serving reads.
+worker's copy of the owners is not daemon authority, and the daemon checks the
+list in force itself before serving reads.
 
 Only the worker broker's `github.repo.get` query map has the following closed
 key set. Existing operator/head execution paths retain their current behavior.

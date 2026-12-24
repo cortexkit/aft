@@ -22,7 +22,7 @@ pub mod test_bridge;
 pub(crate) const REFUSAL_STAGE: &str = "task_authority";
 
 pub(crate) const IDENTITY_TEXT: &str = "this command's bot identity no longer matches the repository's bot ({reason}); start the command again from a live session.";
-pub(crate) const POLICY_TEXT: &str = "this GitHub write is not allowed by the routing policy the command started under, or by the current one ({reason}); use a permitted operation, or ask the operator to update the policy and start the command again.";
+pub(crate) const POLICY_TEXT: &str = "this GitHub write is not allowed for bots, or wasn't when the shell started ({reason}). Nothing was sent. Start the command again in a new shell.";
 pub(crate) const TEMPORARY_TEXT: &str = "bot writes from background commands are briefly unavailable ({reason}); retry in a few seconds.";
 pub(crate) const UNAVAILABLE_TEXT: &str = "this command's bot-write permission cannot be verified ({reason}); start the command again from a live session, and tell the operator if it repeats.";
 // `owner_unresolved` means the session's route has no verified head scope yet.

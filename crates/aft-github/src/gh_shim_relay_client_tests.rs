@@ -129,7 +129,7 @@ fn approved_background_policy_text_is_preserved() {
     assert_approved_background_refusal(
         crate::gh_shim_speech::Refusal::new(crate::gh_shim_speech::Code::PolicyDenied, "manifest_rollback"),
         "task_gh_policy_denied",
-        "this GitHub write is not allowed by the routing policy the command started under, or by the current one (manifest_rollback); use a permitted operation, or ask the operator to update the policy and start the command again.",
+        "this GitHub write is not allowed for bots, or wasn't when the shell started (manifest_rollback). Nothing was sent. Start the command again in a new shell.",
     );
 }
 
@@ -1216,55 +1216,6 @@ fn bot_write_requires_scope_is_an_aft_refusal_with_the_governance_exit() {
             .unwrap()
             .code,
         "bot_write_requires_scope"
-    );
-}
-
-#[test]
-fn bindings_comparison_accepts_only_an_exact_match_and_shows_both_views() {
-    let manifest = BTreeMap::from([
-        ("cortexkit/aft".to_string(), "alfonso-aft".to_string()),
-        ("cortexkit/commons".to_string(), "alfonso-subc".to_string()),
-    ]);
-    // plexus's real reply shape wraps the body in `result`; the manifest may
-    // govern repositories (commons) that plexus does not bind.
-    let matching = json!({"result": {
-        "repo_binding_generation": 5,
-        "bindings": [{"repository": "cortexkit/aft", "app_handle_id": "h", "agent_id": "alfonso-aft"}],
-    }});
-    assert_eq!(compare_bindings(&manifest, &matching), Ok(5));
-    let bare = matching["result"].clone();
-    assert_eq!(compare_bindings(&manifest, &bare), Ok(5));
-    assert!(
-        compare_bindings(&manifest, &json!({"error": {"code": "connection_unknown"}}))
-            .unwrap_err()
-            .contains("connection_unknown")
-    );
-    let wrong_agent = json!({"result": {
-        "repo_binding_generation": 7,
-        "bindings": [{"repository": "cortexkit/aft", "app_handle_id": "h", "agent_id": "someone-else"}],
-    }});
-    assert!(compare_bindings(&manifest, &wrong_agent)
-        .unwrap_err()
-        .contains("for cortexkit/aft->someone-else"));
-    let extra = json!({"result": {
-        "repo_binding_generation": 6,
-        "bindings": [
-            {"repository": "cortexkit/aft", "app_handle_id": "h", "agent_id": "alfonso-aft"},
-            {"repository": "cortexkit/plexus", "app_handle_id": "p", "agent_id": "alfonso-plexus"},
-        ],
-    }});
-    let error = compare_bindings(&manifest, &extra).unwrap_err();
-    assert!(
-        error.contains("for cortexkit/plexus->alfonso-plexus"),
-        "{error}"
-    );
-    assert!(
-        error.contains("manifest: cortexkit/aft->alfonso-aft, cortexkit/commons->alfonso-subc"),
-        "{error}"
-    );
-    assert!(
-        error.contains("plexus: cortexkit/aft->alfonso-aft, cortexkit/plexus->alfonso-plexus"),
-        "{error}"
     );
 }
 
@@ -2988,7 +2939,7 @@ fn a_bindings_mismatch_at_activation_refuses_before_any_write() {
     let seam = super::super::seam_state(&harness.paths);
     assert_eq!(
         seam.last_seam_refusal.unwrap().code,
-        "binding_view_mismatch"
+        "agent_identity_conflict"
     );
 }
 
@@ -3769,7 +3720,6 @@ fn a_live_binding_read_must_name_only_this_agent_once_with_a_handle() {
             other => panic!("unexpected outcome {other:?}"),
         })
     };
-    // No signed list is consulted: these repositories are in none.
     assert_eq!(check(vec![row("o/x", "agent-x", "h")]), Ok(6));
     assert_eq!(check(vec![]), Ok(6));
     let (code, text) = check(vec![row("o/a", "agent-y", "h")]).unwrap_err();

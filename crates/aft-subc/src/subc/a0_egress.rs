@@ -247,7 +247,7 @@ pub(super) struct A0Egress {
     slots: Arc<tokio::sync::Semaphore>,
     closing: AtomicBool,
     probe: Option<SubcTestLifecycleProbe>,
-    manifest_sync: Option<Arc<crate::gh_shim::manifest_sync::Worker>>,
+    gh_shim_use: Option<Arc<crate::gh_shim::switched_on::Attachment>>,
     #[cfg(test)]
     waiter_gate: Option<Arc<WaiterGate>>,
 }
@@ -266,7 +266,7 @@ impl A0Egress {
             slots: Arc::new(tokio::sync::Semaphore::new(WRITER_QUEUE_CAPACITY)),
             closing: AtomicBool::new(false),
             probe: None,
-            manifest_sync: None,
+            gh_shim_use: None,
             #[cfg(test)]
             waiter_gate: None,
         }
@@ -276,25 +276,21 @@ impl A0Egress {
         self
     }
 
-    pub(super) fn with_manifest_sync(
+    pub(super) fn with_gh_shim_use(
         mut self,
-        worker: Option<Arc<crate::gh_shim::manifest_sync::Worker>>,
+        attachment: Option<Arc<crate::gh_shim::switched_on::Attachment>>,
     ) -> Self {
-        self.manifest_sync = worker;
+        self.gh_shim_use = attachment;
         self
     }
 
-    pub(super) fn activate_manifest_sync(&self) {
-        if let Some(worker) = &self.manifest_sync {
-            worker.activate();
+    /// Note that a session came that has the gh shim switched on.
+    pub(super) fn note_gh_shim_use(&self) {
+        if let Some(attachment) = &self.gh_shim_use {
+            attachment.note_use();
         }
     }
 
-    pub(super) fn manifest_sync(
-        &self,
-    ) -> Option<std::sync::Weak<crate::gh_shim::manifest_sync::Worker>> {
-        self.manifest_sync.as_ref().map(Arc::downgrade)
-    }
     pub(super) fn reserve(
         &self,
         route: RouteChannel,

@@ -30,8 +30,7 @@ fn v21_manifest() -> Manifest {
     parse(v21_value())
 }
 
-/// The synthetic v21 baseline with the v22 additions applied the way
-/// `scripts/prepare-gh-shim-v22.py` applies them (bindings stay synthetic).
+/// The synthetic v21 baseline with the v22 additions applied.
 pub(super) fn manifest() -> Manifest {
     let mut value = v21_value();
     let additions = additions();
@@ -58,7 +57,7 @@ pub(super) fn manifest() -> Manifest {
     parse(value)
 }
 
-/// The same v22 rows on a manifest that claims version 21: a signed row alone
+/// The same v22 rows on a manifest that claims version 21: a row alone
 /// must not admit a v22 verb before the classifier reviewed it.
 fn v22_rows_at_v21() -> Manifest {
     let mut manifest = manifest();
@@ -1448,7 +1447,7 @@ fn pull_patch_operator_bypass_refuses_before_discovery_or_delegation() {
     )
     .unwrap();
     let paths = StatePaths::from_process();
-    tests::write_signed_manifest(&paths, manifest(), unix_seconds());
+    tests::connect_bots(&paths, &manifest());
 
     for raw in [
         &[
@@ -2126,119 +2125,4 @@ fn v22_pr_edit_labels_keep_the_operator_row_and_speech_never_uses_operator_gh() 
             REFUSAL_EXIT_STATUS
         );
     }
-}
-
-#[test]
-fn v22_preparer_applies_the_additions_to_a_synthetic_v21_baseline() {
-    let root = Path::new(crate::test_support::manifest_dir()).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    // The production v21 payload is not tracked, so the preparer runs on a
-    // synthetic baseline in the same JSON formatting, with its pinned digest
-    // replaced by the synthetic one.
-    let baseline = dir.path().join("v21.json");
-    let encoded = {
-        let mut value = v21_value();
-        value["bindings"] = json!({
-            "cortexkit/aft": "alfonso-aft",
-            "cortexkit/openai-auth": "agent-fixture-auth"
-        });
-        let mut text = String::new();
-        let python = Command::new("python3")
-            .args([
-                "-c",
-                // Written as bytes: text-mode stdout turns "\n" into "\r\n" on
-                // Windows, and the preparer refuses a baseline whose formatting
-                // differs from its own.
-                "import json,sys; sys.stdout.buffer.write((json.dumps(json.loads(sys.stdin.read()), indent=2, ensure_ascii=False) + '\\n').encode('utf-8'))",
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        python
-            .stdin
-            .as_ref()
-            .unwrap()
-            .write_all(value.to_string().as_bytes())
-            .unwrap();
-        let output = python.wait_with_output().unwrap();
-        assert!(output.status.success());
-        text.push_str(&String::from_utf8(output.stdout).unwrap());
-        text
-    };
-    fs::write(&baseline, &encoded).unwrap();
-    let destination = dir.path().join("v22.json");
-    let probe = "import hashlib, importlib.util, pathlib, sys\n\
-spec = importlib.util.spec_from_file_location('prepare', sys.argv[1])\n\
-m = importlib.util.module_from_spec(spec)\n\
-spec.loader.exec_module(m)\n\
-m.BASELINE_SHA256 = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()\n\
-m.prepare(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), int(sys.argv[4]))\n";
-    let output = Command::new("python3")
-        .args(["-c", probe])
-        .arg(root.join("scripts/prepare-gh-shim-v22.py"))
-        .arg(&baseline)
-        .arg(&destination)
-        .arg("1800000000")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let payload = fs::read(&destination).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&payload));
-    assert!(String::from_utf8(output.stdout).unwrap().contains(&digest));
-    let prepared: Manifest = serde_json::from_slice(&payload).unwrap();
-    prepared.validate().unwrap();
-    assert_eq!(prepared.manifest_version, 22);
-    assert_eq!(prepared.issued_at_unix_secs, 1_800_000_000);
-    assert_eq!(
-        prepared
-            .bindings
-            .get("cortexkit/claustrum-auth")
-            .map(String::as_str),
-        Some("agent_0f4d7713e64e7cc4")
-    );
-    assert_eq!(
-        prepared.bindings.get("cortexkit/aft").map(String::as_str),
-        Some("alfonso-aft")
-    );
-    // For every speech row, the prepared payload yields the same governed tuple
-    // as the in-test v22 manifest.
-    let expected = manifest();
-    for (raw, _) in speech_rows() {
-        assert_eq!(
-            governed_tuple(classify(&args(&raw), &prepared, "linux")),
-            governed_tuple(classify(&args(&raw), &expected, "linux"))
-        );
-    }
-    // Everything except the declared changes is unchanged from the baseline.
-    let mut current: Value = serde_json::from_slice(&payload).unwrap();
-    let mut previous: Value = serde_json::from_str(&encoded).unwrap();
-    for value in [&mut current, &mut previous] {
-        let object = value.as_object_mut().unwrap();
-        for field in [
-            "manifest_version",
-            "issued_at_unix_secs",
-            "tiers",
-            "api_rules",
-            "canonicalization",
-            "bindings",
-        ] {
-            object.remove(field);
-        }
-    }
-    assert_eq!(current, previous);
-    // A baseline whose digest differs from the pin is refused.
-    let output = Command::new("python3")
-        .arg(root.join("scripts/prepare-gh-shim-v22.py"))
-        .arg(&baseline)
-        .arg(dir.path().join("refused.json"))
-        .args(["--issued-at-unix-secs", "1800000000"])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("expected reviewed v21 baseline"));
 }

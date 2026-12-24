@@ -85,8 +85,8 @@ while IFS= read -r injected_git_config_var; do
   unset "$injected_git_config_var"
 done < <(compgen -e | grep -E '^GIT_CONFIG_(KEY|VALUE)_[0-9]+$' || true)
 
-# Agent shells also carry the live gh shim's per-command ticket, trust anchor
-# and speech settings. The gh shim tests read these from the environment, so a
+# Agent shells also carry the live gh shim's per-command ticket and
+# speech settings. The gh shim tests read these from the environment, so a
 # gate started from an agent shell would check the live ticket instead of the
 # test's own fixtures. Drop them too.
 while IFS= read -r injected_gh_shim_var; do

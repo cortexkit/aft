@@ -813,7 +813,6 @@ fn health_live_fleet_keeps_process_sections_and_all_five_abnormal_roots() {
         "memory",
         "sqlite",
         "runner_notices",
-        "manifest_sync",
         "indexing",
         "gh_speech",
         "embedding_backend",

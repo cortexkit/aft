@@ -6,7 +6,6 @@ pub fn normalize_v19_status(raw: &str) -> Result<String, String> {
     for (key, replacement) in [
         ("shim_version", "\"<VERSION_PROVENANCE>\""),
         ("executing_image", "\"<EXECUTING_IMAGE>\""),
-        ("manifests_dir", "\"<STATE_DIR>/manifests\""),
         ("real_gh_resolution", "null"),
         ("real_gh_resolution_error", "\"<HOST_PATH_RESOLUTION>\""),
     ] {
