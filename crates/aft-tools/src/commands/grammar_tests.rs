@@ -831,6 +831,52 @@ fn luau_s4_callgraph_off_skips_luau_without_blocking_meaning_search() {
     assert!(text.contains(reason["message"].as_str().unwrap()));
     assert!(text.contains("source.luau"));
     assert!(text.contains("searchable"));
+    let status_lines = |response: &Response| {
+        let text = crate::subc_format::format_response("search", response, false);
+        assert!(text.contains("searchable"), "{text}");
+        text.lines()
+            .filter(|line| line.starts_with("semantic: ") || line.starts_with("Search status: "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    const PARTIAL: [&str; 2] = [
+        "semantic: partial (checkout coverage gaps)",
+        "Search status: partial/incomplete.",
+    ];
+    assert_eq!(status_lines(&response), PARTIAL);
+
+    // Nobody asked about Luau, so the text gives no sign of the gap that the
+    // structured reply still reports.
+    let response = meaning_query(&ctx);
+    assert_eq!(response.data["complete"], false, "{:?}", response.data);
+    assert_eq!(response.data["semantic_gap"]["skipped_files_count"], 1);
+    assert_eq!(status_lines(&response), ["semantic: ready"]);
+
+    // The same for a search with a pattern beside its query.
+    let split = |query: &str| {
+        crate::commands::semantic_search::with_precomputed_query_vector(
+            query,
+            vec![1.0, 0.0],
+            || {
+                ask(
+                    &ctx,
+                    "semantic_search",
+                    json!({"query":query,"pattern":"searchable"}),
+                )
+            },
+        )
+    };
+    let response = split("searchable source input");
+    assert_eq!(response.data["complete"], false, "{:?}", response.data);
+    assert_eq!(status_lines(&response), ["semantic: ready"]);
+    let response = split("searchable Luau source input");
+    assert_eq!(
+        status_lines(&response),
+        [
+            PARTIAL[0],
+            "Search status: ranked results partial; pattern coverage complete."
+        ]
+    );
 
     // The same checkout searched for a caller working elsewhere: its call
     // graph is missing whatever that caller's setting says.
@@ -841,6 +887,8 @@ fn luau_s4_callgraph_off_skips_luau_without_blocking_meaning_search() {
     let text = response.data["text"].as_str().unwrap();
     assert!(text.contains("searchable"), "{text}");
     assert!(!text.contains("call-graph index is off"), "{text}");
+    // The question names Luau, so the reply stays partial without a reason.
+    assert_eq!(status_lines(&response), PARTIAL);
 }
 
 #[cfg(all(

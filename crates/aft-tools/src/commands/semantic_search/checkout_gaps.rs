@@ -146,6 +146,28 @@ fn concerns_language_of(path: &Path, req: &RawRequest, hits: &[HybridResult]) ->
         })
 }
 
+/// The `semantic:` status line at the end of a reply that has checkout gaps.
+/// `None` means the reply keeps the line that says how the index is doing (for
+/// example `semantic: ready`): there are no gaps, or `unrelated` says that they
+/// all concern languages nobody asked about. Clears `unrelated` when the reply
+/// also names passages that could not be embedded.
+pub(super) fn lane_label(
+    data: &serde_json::Map<String, serde_json::Value>,
+    unrelated: &mut bool,
+) -> Option<String> {
+    let gap = data.get("semantic_gap")?;
+    *unrelated &= gap.get("skipped_chunks").is_none();
+    if *unrelated {
+        return None;
+    }
+    Some(
+        gap.get("unavailable")
+            .and_then(serde_json::Value::as_str)
+            .map(|reason| format!("semantic: unavailable: {reason}"))
+            .unwrap_or_else(|| "semantic: partial (checkout coverage gaps)".to_string()),
+    )
+}
+
 /// How many gap paths the response text names before summarizing the rest.
 const CHECKOUT_SEMANTIC_GAP_NAMES: usize = 5;
 
@@ -212,6 +234,10 @@ impl CheckoutSemanticGaps {
     /// Adds the gaps to the reply. The structured gap counts every file; the
     /// text names a file of a language with a downloaded grammar only when the
     /// request or a hit concerns that language.
+    ///
+    /// Call it after every other step that can mark `extras` incomplete: it
+    /// returns whether the reply is incomplete only because of files in
+    /// languages that neither the request nor a hit concerns.
     pub(super) fn disclose(
         &self,
         ctx: &AppContext,
@@ -219,7 +245,7 @@ impl CheckoutSemanticGaps {
         hits: &[HybridResult],
         text: &mut String,
         extras: &mut serde_json::Map<String, serde_json::Value>,
-    ) {
+    ) -> bool {
         let project_root = &crate::grep_executor::project_root(ctx);
         let relative = |paths: &[PathBuf]| {
             paths
@@ -279,14 +305,18 @@ impl CheckoutSemanticGaps {
         let untrue = |gap: &serde_json::Value| {
             ctx.searches_pinned_checkout() && gap["code"] == "callgraph_off"
         };
-        let named_skipped = self
+        let mut named_skipped = self
             .skipped
             .iter()
             .filter(|gap| {
                 let path = Path::new(gap["path"].as_str().unwrap_or_default());
-                !untrue(gap) && concerns_language_of(path, req, hits)
+                concerns_language_of(path, req, hits)
             })
             .collect::<Vec<_>>();
+        // Files of a language someone asked about leave the answer partial
+        // even when the text has no true reason to give for them.
+        let mut unrelated = named_skipped.is_empty() && !extras.contains_key("complete");
+        named_skipped.retain(|gap| !untrue(gap));
         let named_skipped_count = named_skipped.len();
         let named_skipped = skipped_rows(named_skipped);
         for gap in &named_skipped {
@@ -347,6 +377,7 @@ impl CheckoutSemanticGaps {
         let failed = failed_rows(self.failed.iter().collect());
         let failed_preview =
             crate::data_layer::surfaces::parse_gap_preview(failed.len(), self.failed.len());
+        unrelated &= lines.is_empty();
         extras.insert("complete".into(), serde_json::json!(false));
         let mut gap = serde_json::json!({
             "pending": pending,
@@ -382,6 +413,7 @@ impl CheckoutSemanticGaps {
             text.push('\n');
             text.push_str(&line);
         }
+        unrelated
     }
 }
 
@@ -419,6 +451,48 @@ mod tests {
         }
     }
 
+    fn says_partial(response: &Response) -> bool {
+        crate::subc_format::format_response("search", response, false)
+            .contains("Search status: partial/incomplete.")
+    }
+
+    #[test]
+    fn other_reasons_keep_the_status_lines_of_unrelated_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ctx = context(&root);
+        let req = RawRequest {
+            id: "gaps".into(),
+            command: "semantic_search".into(),
+            session_id: None,
+            lsp_hints: None,
+            params: serde_json::json!({"query": "how does the Rust renderer value its frames"}),
+        };
+        let gaps = |pending: Vec<PathBuf>| CheckoutSemanticGaps {
+            skipped: vec![serde_json::json!({"path": root.join("symbols.luau")})],
+            pending,
+            unavailable: None,
+            ..CheckoutSemanticGaps::unavailable(String::new())
+        };
+        let unrelated = |gaps: CheckoutSemanticGaps, extras: &mut serde_json::Map<_, _>| {
+            gaps.disclose(&ctx, &req, &[], &mut String::new(), extras)
+        };
+        assert!(unrelated(gaps(vec![]), &mut serde_json::Map::new()));
+        assert!(!unrelated(
+            gaps(vec![root.join("lib.rs")]),
+            &mut serde_json::Map::new()
+        ));
+        let mut incomplete = serde_json::Map::new();
+        incomplete.insert("complete".into(), false.into());
+        assert!(!unrelated(gaps(vec![]), &mut incomplete));
+
+        let mut extras = serde_json::Map::new();
+        let mut only_unrelated = unrelated(gaps(vec![]), &mut extras);
+        extras["semantic_gap"]["skipped_chunks"] = 1.into();
+        assert!(lane_label(&extras, &mut only_unrelated).is_some());
+        assert!(!only_unrelated);
+    }
+
     #[test]
     fn a_reply_names_only_the_languages_a_question_or_a_hit_concerns() {
         const FAILED: &str = "outline failed";
@@ -436,7 +510,8 @@ mod tests {
                 skipped("shaders/sky.hlsl", "hlsl"),
             ],
             failed: vec![(root.join("broken.v"), FAILED.into())],
-            ..CheckoutSemanticGaps::unavailable("test".into())
+            unavailable: None,
+            ..CheckoutSemanticGaps::unavailable(String::new())
         };
         let disclosed = |params: serde_json::Value, hits: &[&str]| {
             let req = RawRequest {
@@ -448,12 +523,24 @@ mod tests {
             };
             let hits: Vec<_> = hits.iter().map(|file| hit(root.join(file))).collect();
             let (mut text, mut extras) = (String::new(), serde_json::Map::new());
-            gaps.disclose(&ctx, &req, &hits, &mut text, &mut extras);
+            let mut unrelated = gaps.disclose(&ctx, &req, &hits, &mut text, &mut extras);
             // The structured gap still counts every file.
             assert_eq!(extras["complete"], false);
             assert_eq!(extras["semantic_gap"]["skipped_files_count"], 3);
             assert_eq!(extras["semantic_gap"]["failed_files_count"], 1);
-            ["luau was", "hlsl was", FAILED].map(|line| text.contains(line))
+            let named = ["luau was", "hlsl was", FAILED].map(|line| text.contains(line));
+            // Both status lines appear exactly when a gap is named.
+            let label = lane_label(&extras, &mut unrelated);
+            let shown = label.as_deref() == Some("semantic: partial (checkout coverage gaps)");
+            assert_eq!(shown, named.contains(&true), "{label:?}");
+            let mut response = Response::success("gaps", serde_json::Value::Object(extras));
+            response.data["text"] = text.into();
+            response.notices.search_gaps_unrelated = unrelated;
+            assert_eq!(says_partial(&response), shown);
+            // A reason found after the search is always reported.
+            crate::response_finalize::attach_watcher_query_gap(&mut response, true);
+            assert!(says_partial(&response));
+            named
         };
         let query = |query: &str| serde_json::json!({ "query": query });
         let rust = "how does the Rust renderer value its frames";
