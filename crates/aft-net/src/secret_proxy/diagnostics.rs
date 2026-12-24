@@ -20,6 +20,7 @@ pub(super) enum Reason {
     VaultUnavailable,
     LocationMismatch,
     MaterialInvalid,
+    MaterialTooShort,
     MaterialInstall,
     AuditFailed,
     UpstreamSend,
@@ -59,6 +60,7 @@ impl Reason {
             Self::VaultUnavailable => "vault_unavailable",
             Self::LocationMismatch => "location_mismatch",
             Self::MaterialInvalid => "material_invalid",
+            Self::MaterialTooShort => "material_too_short",
             Self::MaterialInstall => "material_install",
             Self::AuditFailed => "audit_failed",
             Self::UpstreamSend => "upstream_send",
@@ -103,6 +105,13 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::VaultUnavailable => "The vault did not release the secret.",
         Reason::LocationMismatch => "The placeholder is not in a place where this secret may go.",
         Reason::MaterialInvalid => "The saved secret cannot be used in this place.",
+        Reason::MaterialTooShort => {
+            sentence = format!(
+                "The saved key `{label}` is shorter than {} characters. AFT can't hide so short a key in a command's output, so it doesn't use it.",
+                secret_rules::material::MIN_KEY_LEN
+            );
+            &sentence
+        }
         Reason::MaterialInstall | Reason::AuditFailed | Reason::ScrubFailed | Reason::TlsConfiguration => {
             "AFT's proxy had an internal error. Nothing was sent."
         }
