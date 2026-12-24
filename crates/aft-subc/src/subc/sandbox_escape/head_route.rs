@@ -85,7 +85,7 @@ pub(in crate::subc) fn install(connection: PathBuf) {
 }
 
 /// Replace the production wire in tests. Callers hold `CONSENT_TEST_LOCK`.
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(feature = "test-hooks")]
 pub fn install_test_wire(wire: Option<Arc<dyn HeadWire>>) {
     *TEST_WIRE
         .lock()

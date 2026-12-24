@@ -3784,7 +3784,6 @@ mod runon_refusal_log_tests {
 #[cfg(test)]
 mod suspend_deadline_tests {
     use super::*;
-    use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
     use futures_util::FutureExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
