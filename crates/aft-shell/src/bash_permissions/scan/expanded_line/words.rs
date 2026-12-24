@@ -250,6 +250,12 @@ pub(super) fn matches(
         let last = index + 1 == parts.len();
         if part.iter().any(|ch| ch.wild()) {
             listed = true;
+            // Only bash reads `[^a]` as `[!a]`. The shell without braces may
+            // be another one.
+            let negates = |pair: &[Ch]| pair[0].is('[') && pair[1].is('^');
+            if exact && !setting.braces && part.windows(2).any(negates) {
+                return None;
+            }
             let pattern = Pattern::new(part);
             // Bash before 5.2 also gives `.` and `..`.
             if exact

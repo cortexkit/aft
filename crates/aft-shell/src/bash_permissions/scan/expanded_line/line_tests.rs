@@ -284,3 +284,11 @@ fn an_option_among_the_names_of_a_wildcard_keeps_the_word() {
     project.stay(&["cp * out", "head *"]);
     project.gives(&[("cp ./* out", "cp ./-t ./a ./z out")]);
 }
+
+#[test]
+fn a_set_with_a_caret_stays_in_sh() {
+    let project = Project::new(&["a.md", "b.md"]);
+    let line = "cat [^a].md";
+    assert_eq!(project.written(line, ShellSyntax::Posix), line);
+    assert_eq!(project.written(line, ShellSyntax::Bash), "cat b.md");
+}
