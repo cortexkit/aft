@@ -3174,6 +3174,16 @@ pub struct TaskIoHandles {
     write_counter: crate::write_ledger::Counter,
 }
 
+/// One counter for the folder that holds all sessions of a harness: a counter
+/// stays registered for the life of the process, so tasks can't have their own.
+fn write_counter(paths: &TaskPaths) -> crate::write_ledger::Counter {
+    let folder = paths.session_dir.parent().unwrap_or(&paths.session_dir);
+    crate::write_ledger::register(
+        crate::write_ledger::Domain::BashTaskIo,
+        folder.display().to_string(),
+    )
+}
+
 impl TaskIoHandles {
     /// Replay fallback retains the same validated task artifacts rather than
     /// creating a new task or replacing its output with another set of files.
@@ -3193,10 +3203,7 @@ impl TaskIoHandles {
             pty: None,
             sandbox_unavailable: open(TaskArtifact::SandboxUnavailable)?,
             launch_report: None,
-            write_counter: crate::write_ledger::register(
-                crate::write_ledger::Domain::BashTaskIo,
-                task.paths.dir.display().to_string(),
-            ),
+            write_counter: write_counter(&task.paths),
         })
     }
     pub fn create(
@@ -3267,10 +3274,7 @@ impl TaskIoHandles {
                 .open_new_file(OsStr::new(TaskArtifact::SandboxUnavailable.file_name()))?,
             #[cfg(unix)]
             launch_report: None,
-            write_counter: crate::write_ledger::register(
-                crate::write_ledger::Domain::BashTaskIo,
-                task.paths.dir.display().to_string(),
-            ),
+            write_counter: write_counter(&task.paths),
         })
     }
 

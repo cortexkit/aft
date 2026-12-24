@@ -18,6 +18,10 @@ use subc_protocol::scope::ScopeStamp;
 /// earlier would only load them again.
 pub(super) const COMPACT_AFTER: Duration = Duration::from_secs(65 * 60);
 
+/// How long a task whose saved record doesn't match memory is left alone. Mostly
+/// a write failed, and it stays that way.
+pub(super) const RETRY_UNMATCHED_AFTER: Duration = Duration::from_secs(60 * 60);
+
 /// What the tasks of one session normally have in common. Entries share it, so
 /// a session's paths, owner and scope are stored once instead of once per task.
 #[derive(PartialEq)]
@@ -418,7 +422,7 @@ impl BgTaskRegistry {
         if now.saturating_duration_since(terminal_at) < min_age {
             return false;
         }
-        let Some((saved, stop_description, origin)) = self.compactable_record(&task) else {
+        let Some((saved, stop_description, origin)) = self.compactable_record(&task, now) else {
             return false;
         };
         let task_id = task.task_id.clone();
@@ -478,6 +482,7 @@ impl BgTaskRegistry {
     fn compactable_record(
         &self,
         task: &Arc<BgTask>,
+        now: Instant,
     ) -> Option<(Vec<u8>, Option<String>, TaskOrigin)> {
         // A changed-files report exists only in memory.
         if task.changed_files.is_some()
@@ -541,12 +546,17 @@ impl BgTaskRegistry {
         }
         // The saved record must bring back exactly what memory holds now. This
         // also keeps the full record of a task that could not be written.
-        let saved = resolve_task_layout(&task.paths.session_dir, &task.task_id).ok()?;
-        if saved.paths.json != task.paths.json || saved.paths.stdout != task.paths.stdout {
+        let tasks = self.inner.tasks.lock().ok()?;
+        if tasks.saved_record_unmatched(&task.task_id, now, RETRY_UNMATCHED_AFTER) {
             return None;
         }
-        let saved = serde_json::to_vec(&read_task_at(&saved).ok()?).ok()?;
-        (saved == current).then_some((saved, stop_description, origin))
+        drop(tasks);
+        if saved_record(task).is_none_or(|saved| saved != current) {
+            let mut tasks = self.inner.tasks.lock().ok()?;
+            tasks.note_unmatched_record(&task.task_id, now);
+            return None;
+        }
+        Some((current, stop_description, origin))
     }
 
     /// Bring back the full record of a compact task from its saved files.
@@ -709,6 +719,15 @@ impl BgTaskRegistry {
         task.db_harness = entry.origin.db_harness.clone();
         Arc::new(task)
     }
+}
+
+/// The task's saved record, from the files it was registered with.
+fn saved_record(task: &BgTask) -> Option<Vec<u8>> {
+    let saved = resolve_task_layout(&task.paths.session_dir, &task.task_id).ok()?;
+    if saved.paths.json != task.paths.json || saved.paths.stdout != task.paths.stdout {
+        return None;
+    }
+    serde_json::to_vec(&read_task_at(&saved).ok()?).ok()
 }
 
 /// Whether nothing about a finished task can still change or be handed back.

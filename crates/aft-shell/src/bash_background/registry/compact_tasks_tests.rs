@@ -610,8 +610,18 @@ fn tasks_that_still_owe_something_keep_their_full_record() {
         .registry
         .task_paths_for_session(&missing, SESSION)
         .unwrap();
+    let record = fs::read(&paths.json).unwrap();
     fs::remove_file(&paths.json).unwrap();
     f.stays_full(&missing, "its saved record is gone");
+
+    // The files of such a task aren't read again for an hour.
+    fs::write(&paths.json, record).unwrap();
+    f.stays_full(&missing, "it was looked at just now");
+    assert!(f.registry.compact_finished_task(
+        f.registry.task(&missing).unwrap(),
+        Instant::now() + super::compact_tasks::RETRY_UNMATCHED_AFTER,
+        Duration::ZERO
+    ));
 }
 
 fn remote_task(job: &str, fields: serde_json::Value) -> remote::RemoteTask {

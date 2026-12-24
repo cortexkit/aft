@@ -7,7 +7,7 @@ use crate::db::access_grants::owner_key;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) use crate::db::access_grants::ScopeKey;
 
@@ -30,6 +30,9 @@ pub(crate) struct TaskRecords {
     /// task the watchdog never took. Scope discovery reads these ids instead
     /// of checking every finished task kept in `by_id`.
     unwatched: HashSet<String>,
+    /// Finished tasks whose saved record didn't match memory, and when that was
+    /// seen. Reading it again on every cleanup pass would cost a file each.
+    unmatched: HashMap<String, Instant>,
 }
 
 // Let callers read by id or enumerate the full records. Compact entries have
@@ -152,10 +155,25 @@ impl TaskRecords {
         self.by_id.insert(task.task_id.clone(), task);
     }
 
+    /// Whether the task's saved record didn't match memory less than `pause`
+    /// before `now`.
+    pub(super) fn saved_record_unmatched(&self, id: &str, now: Instant, pause: Duration) -> bool {
+        self.unmatched
+            .get(id)
+            .is_some_and(|seen| now.saturating_duration_since(*seen) < pause)
+    }
+
+    pub(super) fn note_unmatched_record(&mut self, id: &str, now: Instant) {
+        if self.by_id.contains_key(id) {
+            self.unmatched.insert(id.to_owned(), now);
+        }
+    }
+
     /// Register an entry whose task was taken out with [`Self::take_full`] or
     /// [`Self::take_compact`].
     pub(super) fn put_compact(&mut self, entry: Arc<CompactTask>) {
         self.unwatched.remove(&entry.task_id);
+        self.unmatched.remove(&entry.task_id);
         self.compacted_by_age
             .insert((entry.terminal_at, entry.task_id.clone()));
         self.compacted.insert(entry.task_id.clone(), entry);
@@ -249,6 +267,7 @@ impl TaskRecords {
         }
         let task = self.by_id.remove(id)?;
         self.unwatched.remove(id);
+        self.unmatched.remove(id);
         self.remove_from_scope(task.scope_key.as_ref(), id);
         Some(task)
     }
@@ -282,6 +301,7 @@ impl TaskRecords {
         self.origins.clear();
         self.by_scope.clear();
         self.unwatched.clear();
+        self.unmatched.clear();
     }
 }
 
