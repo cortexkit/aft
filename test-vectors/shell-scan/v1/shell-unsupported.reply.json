@@ -1,0 +1,8 @@
+{
+  "op": "shell.scan",
+  "status": "error",
+  "data": {
+    "code": "shell_unsupported",
+    "message": "AFT can't read commands for this shell on this computer"
+  }
+}

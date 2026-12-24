@@ -653,6 +653,15 @@ impl Collector {
     }
 
     fn report(mut self, shell: Shell, project: PathBuf, cwd: PathBuf) -> Report {
+        // The part of the line that is to blame says more than the bare reason.
+        let explained: Vec<Reason> = self
+            .unreadable
+            .iter()
+            .filter(|part| part.text.is_some())
+            .map(|part| part.reason)
+            .collect();
+        self.unreadable
+            .retain(|part| part.text.is_some() || !explained.contains(&part.reason));
         if self.limited {
             self.unreadable.push(Unreadable {
                 reason: Reason::Limit,

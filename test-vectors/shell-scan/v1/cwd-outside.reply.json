@@ -1,0 +1,29 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/archive",
+    "readable": true,
+    "commands": [
+      {
+        "text": "cat old.log"
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive",
+        "access": "read",
+        "of": "folder"
+      },
+      {
+        "path": "/home/ada/archive/old.log",
+        "access": "read",
+        "of": "path"
+      }
+    ],
+    "unreadable": []
+  }
+}

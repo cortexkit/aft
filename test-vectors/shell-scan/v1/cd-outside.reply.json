@@ -1,0 +1,27 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "cd /home/ada/archive"
+      },
+      {
+        "text": "ls"
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive",
+        "access": "read",
+        "of": "folder"
+      }
+    ],
+    "unreadable": []
+  }
+}

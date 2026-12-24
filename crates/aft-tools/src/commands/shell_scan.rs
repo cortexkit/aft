@@ -139,12 +139,15 @@ fn reply(report: &Report, protected: &dyn Fn(AccessOperation, &Path) -> bool) ->
         .iter()
         .map(|place| entry(place, refused(place)))
         .collect();
-    let mut inside: Vec<Value> = report
-        .inside
-        .iter()
-        .filter(|place| refused(place))
-        .map(|place| entry(place, true))
-        .collect();
+    let mut inside = Vec::new();
+    let mut full = false;
+    for place in report.inside.iter().filter(|place| refused(place)) {
+        if inside.len() == MAX_ENTRIES {
+            full = true;
+            break;
+        }
+        inside.push(entry(place, true));
+    }
     let mut unreadable: Vec<Value> = report
         .unreadable
         .iter()
@@ -156,12 +159,9 @@ fn reply(report: &Report, protected: &dyn Fn(AccessOperation, &Path) -> bool) ->
             entry
         })
         .collect();
-    if inside.len() > MAX_ENTRIES {
-        inside.truncate(MAX_ENTRIES);
-        let limit = json!({ "reason": code(Reason::Limit) });
-        if !unreadable.contains(&limit) {
-            unreadable.push(limit);
-        }
+    let limit = json!({ "reason": code(Reason::Limit) });
+    if full && !unreadable.contains(&limit) {
+        unreadable.push(limit);
     }
     let mut reply = json!({
         "format": FORMAT,

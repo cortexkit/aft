@@ -1,0 +1,8 @@
+{
+  "op": "shell.scan",
+  "status": "error",
+  "data": {
+    "code": "busy",
+    "message": "two scans of this module are running already; try again"
+  }
+}

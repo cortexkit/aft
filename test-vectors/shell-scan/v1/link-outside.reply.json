@@ -1,0 +1,25 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "cat shared/plan.txt"
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/shop/shared/plan.txt",
+        "access": "read",
+        "of": "path",
+        "resolves_to": "/home/ada/drafts/plan.txt"
+      }
+    ],
+    "unreadable": []
+  }
+}
