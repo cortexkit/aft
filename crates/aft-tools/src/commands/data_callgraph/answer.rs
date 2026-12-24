@@ -328,7 +328,7 @@ impl ResultPolicy<'_> {
                 unsettled: admission.uncheckable > 0,
             };
             let registered = self.registered().iter().map(String::as_bytes);
-            let dynamic = admission.dynamic.iter().map(Vec::as_slice);
+            let dynamic = admission.dynamic.iter().map(|path| path.as_slice());
             let mut checked = HashSet::new();
             for path in dynamic.chain(registered) {
                 let Ok(path) = std::str::from_utf8(path) else {
@@ -391,7 +391,7 @@ pub(in crate::commands) fn folder_readable(
         && admission
             .dynamic
             .iter()
-            .map(Vec::as_slice)
+            .map(|path| path.as_slice())
             .chain(policy.registered().iter().map(String::as_bytes))
             .all(|path| {
                 std::str::from_utf8(path).is_ok_and(|path| {
