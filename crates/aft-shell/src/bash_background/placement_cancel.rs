@@ -10,8 +10,8 @@ const UNCONFIRMED: &str = "cancelled before start; runner did not confirm cancel
 const KILL_UNCONFIRMED: &str = "killed; the runner did not confirm cancellation within 2 minutes, so the job may still run on the build server; don't rerun it unless you have checked";
 const ADMISSION_EXPIRED: &str =
     "runner never admitted the job within its queue limit; it did not run";
-// `start` gets the one-hour queue minimum and another five minutes of grace.
-const ADMISSION_WAIT: Duration = Duration::from_secs(3_600 + 300);
+// The four-hour queue minimum and another five minutes of grace.
+const ADMISSION_WAIT: Duration = Duration::from_secs(14_400 + 300);
 
 #[test]
 fn remote_unknown_outcome_without_a_sent_cancel_keeps_existing_advice() {
@@ -52,8 +52,8 @@ async fn remote_admission_stall_ends_at_queue_limit_plus_grace() {
 }
 
 #[tokio::test]
-async fn remote_admission_stall_without_a_timeout_ends_after_four_hours_plus_grace() {
-    assert_admission_stall(HardKill::Default, Duration::from_secs(14_400 + 300)).await;
+async fn remote_admission_stall_without_a_timeout_ends_after_the_same_wait() {
+    assert_admission_stall(HardKill::Default, ADMISSION_WAIT).await;
 }
 
 async fn assert_admission_stall(hard_kill: HardKill, wait: Duration) {

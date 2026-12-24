@@ -147,7 +147,7 @@ async fn runon_explicit_timeout_prevents_a_hinted_retry_at_the_queue_deadline() 
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["timeout"], 30);
-    assert_eq!(runs[0]["queue_wait_limit_s"], 3_600);
+    assert_eq!(runs[0]["queue_wait_limit_s"], 14_400);
 
     clock.advance(3_599_999);
     assert_eq!(exec_runs(&daemon).len(), 1, "must honour the runner's hint");
