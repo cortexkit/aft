@@ -1027,7 +1027,11 @@ impl BgTaskRegistry {
                 self.ack_persisted_watches_for_task(&task.session_id, task_id, terminal);
                 if terminal {
                     self.clear_task_watch_state(task_id);
-                    if task.set_completion_delivered(true, self).is_ok() {
+                    if let Err(error) = task.set_completion_delivered(true, self) {
+                        crate::slog_warn!(
+                            "bash completion of {task_id} stays pending: its delivery could not be saved: {error}"
+                        );
+                    } else {
                         // Remove only after the delivered mark persists, so a
                         // failed mark leaves the completion pending for plugins
                         // too. Queue writers hold the task state lock through

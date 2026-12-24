@@ -8978,8 +8978,14 @@ mod grant_path_tests {
             let mut frame = done.reply_frame_for_test(policy);
             frame.prepare_client_delivery().unwrap();
             drop(done);
+            // Shown when the wait fails: an acknowledgement needs the refusal
+            // at the start of the reply that was written.
+            let written = format!(
+                "written refusal acknowledged, reply {}",
+                String::from_utf8_lossy(frame.body())
+            );
             frame.finish_ack_write(true);
-            wait_for_task_state(&ctx, "written refusal acknowledged", |registry| {
+            wait_for_task_state(&ctx, &written, |registry| {
                 registry
                     .notice_metadata(&task)
                     .unwrap()
