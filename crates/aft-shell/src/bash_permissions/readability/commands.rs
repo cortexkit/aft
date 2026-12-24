@@ -337,6 +337,7 @@ impl Checker<'_> {
                     node.id(),
                     vec![indirect::Script {
                         code: action,
+                        argv: false,
                         same_directory: false,
                         remote: false,
                         input_tail: false,

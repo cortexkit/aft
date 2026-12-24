@@ -6,9 +6,11 @@ use crate::access_policy::{AccessOperation, GrantKind};
 use super::super::{
     copied_links, copy_options, created_links, msys_path, option_paths, readability::Readable,
 };
+use super::unreadable_paths::KnownVars;
 use super::{
-    basename, command_parts, expanded_text, joined_path, literal_path_target, path_arg_target,
-    path_args, program_name, resolve_physical, ExecutableNames, Part, PathArgTarget, ProcessPath,
+    basename, command_parts, expanded_text, joined_path, known_start, literal_path_target,
+    path_arg_target, path_args, program_name, resolve_physical, ExecutableNames, Part,
+    PathArgTarget, ProcessPath,
 };
 
 /// A word a file command reads as a path.
@@ -45,6 +47,19 @@ impl PathWord<'_> {
                 target => target,
             },
             Self::Unknown => PathArgTarget::RelativeToUnknown,
+        }
+    }
+
+    /// Tell the report of the scan the certain start of a word whose rest is
+    /// unknown.
+    pub(super) fn report_start(
+        &self,
+        cwd: Option<&Path>,
+        vars: KnownVars,
+        operation: AccessOperation,
+    ) {
+        if let Self::Raw(raw) = self {
+            known_start::report(raw, cwd, vars, operation);
         }
     }
 }

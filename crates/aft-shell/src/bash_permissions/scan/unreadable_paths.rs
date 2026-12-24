@@ -2,16 +2,18 @@
 //! boundaries but the readability check could not model the whole line.
 
 use super::super::{
-    created_links, descriptor_aliases, folder_options, function_scope, heredoc, heredoc_args,
+    created_links, descriptor_aliases, folder_options, function_scope, git_repository, heredoc,
+    heredoc_args,
     indirect::{self, ShellSyntax},
-    readability, redirect_args,
+    readability, redirect_args, scan_report,
 };
 use super::operands::PathWord;
 use super::{
-    basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
-    may_name_outside_path, node_text, path_arg_target, permission_tree, program_name,
-    redirect_operation, same_external_target, Directories, ExecutableNames, Part, PathArgTarget,
-    ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS, FILE_COMMANDS, LINK_MAKERS,
+    basename, collect_redirect_targets_with, external_target, file_operands, known_start,
+    literal_path_target, may_name_outside_path, node_text, path_arg_target, path_args,
+    permission_tree, program_name, redirect_operation, same_external_target, Directories,
+    ExecutableNames, Part, PathArgTarget, ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS,
+    FILE_COMMANDS, LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
@@ -21,13 +23,13 @@ use tree_sitter::Node;
 /// Whether the line leaves the variables that a path can start with as they
 /// are. A folder change sets `PWD`, but not `HOME`.
 #[derive(Clone, Copy)]
-pub(super) struct KnownVars {
-    home: bool,
-    home_and_pwd: bool,
+pub(in crate::bash_permissions) struct KnownVars {
+    pub(super) home: bool,
+    pub(super) home_and_pwd: bool,
 }
 
 impl KnownVars {
-    pub(super) const ALL: Self = Self {
+    pub(in crate::bash_permissions) const ALL: Self = Self {
         home: true,
         home_and_pwd: true,
     };
@@ -120,7 +122,7 @@ impl Recovery<'_> {
         let mut report = |target, operation, exemption| {
             let grant = match target {
                 PathArgTarget::Path(path) => {
-                    super::super::scan_report::place(&path, operation, GrantKind::File);
+                    scan_report::place(&path, operation, GrantKind::File);
                     external_target(self.project_root, &path, operation, exemption)
                 }
                 // A literal word names one place.
@@ -204,6 +206,13 @@ impl Recovery<'_> {
                     })
                     .collect::<Vec<_>>()
             };
+            if CWD_COMMANDS.contains(&head.as_str()) {
+                let parts = parts();
+                let operand = path_args(&parts).next();
+                if let Some(word) = operand {
+                    known_start::entered(word, cwd_at(command), known_vars, AccessOperation::Read);
+                }
+            }
             if head == "cd" {
                 if let Some(path) = literal_cd_directory(&words) {
                     report(
@@ -234,7 +243,28 @@ impl Recovery<'_> {
                 for (word, operation, _) in
                     file_operands(&program, &parts(), &words, None, &|_| false)
                 {
+                    word.report_start(cwd_at(command), known_vars, operation);
                     report(word.literal_absolute_target(), operation, exemption);
+                }
+            }
+            // The permission request for a line that the scanner can't read names
+            // no folder that `git` is sent to, so only a report shows them.
+            if program == "git" && scan_report::active() {
+                let spelled = |names: &[&str]| {
+                    let named = |word: &&str| names.iter().any(|name| word.contains(name));
+                    words.iter().any(named)
+                };
+                if (known_vars.home || !spelled(&["~", "$HOME", "${HOME"]))
+                    && (known_vars.home_and_pwd || !spelled(&["$PWD", "${PWD"]))
+                {
+                    let mut process = Vec::new();
+                    let write = AccessOperation::Write;
+                    git_repository::targets(&words, cwd_at(command), &mut process, |path| {
+                        scan_report::place(path, write, GrantKind::File);
+                    });
+                    for place in process {
+                        scan_report::place(&place.path, write, GrantKind::Subtree);
+                    }
                 }
             }
             if LINK_MAKERS.contains(&program.as_ref()) {
@@ -257,14 +287,12 @@ impl Recovery<'_> {
                     }
                     // `ln /srv/a b`: the place of `b` is not known here, but `a` is.
                     for word in created_links::checked_ln_words(&words) {
+                        let cwd = cwd_at(command);
+                        known_start::report(&word, cwd, known_vars, AccessOperation::Write);
                         let PathArgTarget::Path(path) = literal_word_target(&word) else {
                             continue;
                         };
-                        super::super::scan_report::place(
-                            &path,
-                            AccessOperation::Write,
-                            GrantKind::File,
-                        );
+                        scan_report::place(&path, AccessOperation::Write, GrantKind::File);
                         let target =
                             external_target(self.project_root, &path, AccessOperation::Write, None);
                         if let (Some(folders), Some(target)) = (&mut folders, target) {
@@ -297,6 +325,7 @@ impl Recovery<'_> {
                 for word in named {
                     self.name_expanded(word, cwd_at(command), known_vars, None, &mut folders);
                 }
+                folder_options::report_start(&folder, cwd_at(command), known_vars);
                 let mut write = |target| report(target, AccessOperation::Write, None);
                 match folder {
                     Raw(raw) => write(literal_word_target(&raw)),
@@ -339,11 +368,10 @@ impl Recovery<'_> {
                     );
                 }
                 follows |= !readable.delegated(command).is_empty();
-                for script in readable
-                    .delegated(command)
-                    .iter()
-                    .filter(|script| !script.remote)
-                {
+                for (number, script) in readable.delegated(command).iter().enumerate() {
+                    if script.remote {
+                        continue;
+                    }
                     if let Some(indirect::Folder::Literal(folder)) = &script.folder {
                         report(
                             literal_path_target(folder, None),
@@ -359,7 +387,9 @@ impl Recovery<'_> {
                     let (known, script_folders) = {
                         let start = cwd_at(command).filter(|_| script.same_directory);
                         let inner = Recovery { start, ..*self };
-                        inner.delegated_targets(script, syntax, depth + 1, known_vars)
+                        scan_report::started(command, number, script, || {
+                            inner.delegated_targets(script, syntax, depth + 1, known_vars)
+                        })
                     };
                     folders = Directories::both(folders, script_folders);
                     for target in known {
@@ -385,7 +415,12 @@ impl Recovery<'_> {
                 let word = node_text(source, word);
                 self.name_expanded(word, cwd_at(node), known_vars, None, &mut folders);
             }
-            collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
+            let literal = |raw: &str| match decode_literal_word(raw) {
+                Some(text) => literal_path_target(&text, None),
+                None => PathArgTarget::Dynamic,
+            };
+            collect_redirect_targets_with(source, node, &literal, &mut |target| {
+                target.report_start(cwd_at(node), known_vars);
                 let (place, input_only, descriptor) = match target {
                     RedirectTarget::Path {
                         path,
@@ -425,7 +460,7 @@ impl Recovery<'_> {
                 literal.starts_with('/'),
                 literal_path_target(&literal, Some(cwd)),
             ) {
-                super::super::scan_report::unknown_use(&path);
+                scan_report::unknown_use(&path);
                 let target =
                     external_target(self.project_root, &path, AccessOperation::Read, exemption);
                 if let Some(target) = target.filter(|_| !named_by_start(&path, cwd)) {
@@ -455,7 +490,7 @@ impl Recovery<'_> {
             return;
         };
         for path in paths {
-            super::super::scan_report::unknown_use(&path);
+            scan_report::unknown_use(&path);
             if cwd.is_some_and(|cwd| named_by_start(&path, cwd)) {
                 continue;
             }
@@ -518,6 +553,7 @@ impl Recovery<'_> {
         let Some((commands, heredoc_args)) = heredoc_args::permission_commands(root) else {
             return (Vec::new(), None);
         };
+        scan_report::parts(root, &script.code, source);
         self.known_targets(
             root,
             source,

@@ -9,10 +9,18 @@
     "readable": true,
     "commands": [
       {
-        "text": "ls src"
+        "text": "ls src",
+        "argv": [
+          "ls",
+          "src"
+        ]
       },
       {
-        "text": "sort notes.txt"
+        "text": "sort notes.txt",
+        "argv": [
+          "sort",
+          "notes.txt"
+        ]
       }
     ],
     "outside": [],

@@ -9,7 +9,11 @@
     "readable": true,
     "commands": [
       {
-        "text": "cat shared/plan.txt"
+        "text": "cat shared/plan.txt",
+        "argv": [
+          "cat",
+          "shared/plan.txt"
+        ]
       }
     ],
     "outside": [

@@ -2,6 +2,7 @@
 // Copyright (c) 2025 opencode. MIT License; see ../../../licenses/opencode.txt.
 
 mod aliases;
+mod argv;
 mod array_arguments;
 mod cmdlet_table;
 mod cmdlets;

@@ -9,7 +9,11 @@
     "readable": true,
     "commands": [
       {
-        "text": "cat old.log"
+        "text": "cat old.log",
+        "argv": [
+          "cat",
+          "old.log"
+        ]
       }
     ],
     "outside": [

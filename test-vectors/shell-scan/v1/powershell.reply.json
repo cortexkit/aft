@@ -9,10 +9,17 @@
     "readable": true,
     "commands": [
       {
-        "text": "Get-Content /home/ada/archive/old.log"
+        "text": "Get-Content /home/ada/archive/old.log",
+        "argv": [
+          "Get-Content",
+          "/home/ada/archive/old.log"
+        ]
       },
       {
-        "text": "Get-Date"
+        "text": "Get-Date",
+        "argv": [
+          "Get-Date"
+        ]
       }
     ],
     "outside": [

@@ -9,7 +9,12 @@
     "readable": false,
     "commands": [
       {
-        "text": "cp \"$FILE\" /home/ada/archive/copy.txt"
+        "text": "cp \"$FILE\" /home/ada/archive/copy.txt",
+        "argv": [
+          "cp",
+          null,
+          "/home/ada/archive/copy.txt"
+        ]
       }
     ],
     "outside": [
