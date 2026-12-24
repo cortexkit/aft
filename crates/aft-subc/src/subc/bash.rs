@@ -8992,6 +8992,16 @@ mod grant_path_tests {
                     .completion_delivered
             })
             .await;
+            // The call hands its task to the background on another thread,
+            // which can run after the reply was written.
+            assert!(registry.promote(&task, session).unwrap());
+            assert!(
+                registry
+                    .notice_metadata(&task)
+                    .unwrap()
+                    .completion_delivered,
+                "a late handover must not reopen the written refusal"
+            );
             assert!(!registry.has_completions_for_session(Some(session)));
             let status = admission_status(&ctx, &task);
             assert_eq!(status.data["code"], code, "{status:?}");

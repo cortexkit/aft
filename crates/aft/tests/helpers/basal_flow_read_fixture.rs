@@ -61,21 +61,25 @@ async fn register_scopes(fixture: &Path) {
         .unwrap()
         .as_millis() as u64
         + 120_000;
-    let scopes = vec![
-        head("head/fixture", 37).with_carriers(vec![ScopeCarrier::new(Principal::Direct), basal()]),
-        head("head/other", 38).with_carriers(vec![basal()]),
-        ScopeRecord::new("flow-read/fixture", 1, ScopeKind::Ephemeral)
+    let flow_read = |scope_ref, parent, parent_epoch| {
+        ScopeRecord::new(scope_ref, 1, ScopeKind::Ephemeral)
             .with_workdir(Some(workdir.clone()))
             .with_parent(Some(ScopeParent::new(
                 reserved("prefrontal"),
-                "head/fixture",
-                37,
+                parent,
+                parent_epoch,
             )))
             .with_expires_at_ms(Some(expires))
-            .with_carriers(vec![basal()]),
+            .with_carriers(vec![basal()])
+    };
+    let scopes = vec![
+        head("head/fixture", 37).with_carriers(vec![ScopeCarrier::new(Principal::Direct), basal()]),
+        head("head/other", 38).with_carriers(vec![ScopeCarrier::new(Principal::Direct), basal()]),
+        flow_read("flow-read/fixture", "head/fixture", 37),
+        flow_read("flow-read/orphan", "head/other", 38),
     ];
     let reply = handle.scope_sync(1, scopes).await.unwrap();
-    assert_eq!(reply.results.len(), 3, "{reply:?}");
+    assert_eq!(reply.results.len(), 4, "{reply:?}");
     assert!(
         reply
             .results
@@ -197,6 +201,7 @@ async fn read_flows(fixture: &Path) {
         ("head-manifest", route, manifest.as_bytes()),
         ("other-head", &with_scope("head/other", 38), script),
         ("flow-read", &with_scope("flow-read/fixture", 1), script),
+        ("orphan", &with_scope("flow-read/orphan", 1), script),
     ]
     .into_iter()
     .enumerate()

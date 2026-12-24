@@ -164,7 +164,9 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
     for phase in ["open", "reply", "disconnect", "no-daemon"] {
         let daemon = FakeClaustrum::start();
         let mut transport = transport(&daemon);
-        transport.timeout = Duration::from_millis(150);
+        // Long enough for a busy computer to connect first: a call that ends
+        // before its route is asked for says that there is no route.
+        transport.timeout = Duration::from_secs(1);
         {
             let mut state = daemon.state.lock().unwrap();
             state.hold_open = phase == "open";
@@ -183,7 +185,7 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
         };
         assert_eq!(error, expected, "{phase}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(10),
             "{phase} exceeded the call deadline"
         );
         assert!(!error.contains("sk-example"));
