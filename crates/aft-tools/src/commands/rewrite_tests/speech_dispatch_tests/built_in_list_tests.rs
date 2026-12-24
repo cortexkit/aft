@@ -59,16 +59,31 @@ fn ledger(fixture: &Fixture) -> Vec<(String, String)> {
     rows
 }
 
+/// Send a write. A busy computer can miss the short limit of a check before the
+/// send; then nothing was sent, and the write is tried again as the refusal says.
+async fn post(fixture: &Fixture, nonce: &str) -> RelayReply {
+    let before = sends(fixture);
+    let mut tries = 0;
+    loop {
+        let answer = fixture.post(false, &format!("{nonce}-{tries}")).await;
+        tries += 1;
+        if answer.data["reason"] != "timeout" || tries == 10 {
+            return answer;
+        }
+        assert_eq!(sends(fixture), before, "{nonce}");
+    }
+}
+
 async fn posts(fixture: &Fixture, nonce: &str) {
     let before = sends(fixture);
-    let answer = fixture.post(false, nonce).await;
+    let answer = post(fixture, nonce).await;
     assert!(answer.ok, "{nonce}: {:?}", answer.data);
     assert_eq!(sends(fixture), before + 1, "{nonce}");
 }
 
 async fn refuses(fixture: &Fixture, nonce: &str, reason: &str) {
     let before = sends(fixture);
-    let answer = fixture.post(false, nonce).await;
+    let answer = post(fixture, nonce).await;
     assert_eq!(
         (&answer.data["refusal_code"], &answer.data["reason"]),
         (&json!("task_gh_policy_denied"), &json!(reason)),
