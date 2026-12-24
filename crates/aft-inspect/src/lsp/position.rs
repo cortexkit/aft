@@ -130,7 +130,7 @@ pub fn url_to_path(url: &Url) -> Result<PathBuf, LspError> {
             path.push('\\');
             path.push_str(&decode_uri_segment(segment)?);
         }
-        return Ok(normalize_lookup_path(&PathBuf::from(path)));
+        return lookup_path(url, &PathBuf::from(path));
     }
 
     let path = url.path();
@@ -143,12 +143,26 @@ pub fn url_to_path(url: &Url) -> Result<PathBuf, LspError> {
             .map(decode_uri_segment)
             .collect::<Result<Vec<_>, _>>()?
             .join("\\");
-        return Ok(normalize_lookup_path(&PathBuf::from(decoded)));
+        return lookup_path(url, &PathBuf::from(decoded));
     }
 
     url.to_file_path()
-        .map(|path| normalize_lookup_path(&path))
-        .map_err(|_| LspError::NotFound(format!("failed to convert '{}' to path", url)))
+        .map_err(|_| not_a_path(url))
+        .and_then(|path| lookup_path(url, &path))
+}
+
+fn not_a_path(url: &Url) -> LspError {
+    LspError::NotFound(format!("failed to convert '{}' to path", url))
+}
+
+/// [`normalize_lookup_path`] of the path in `url`. The address can come from a
+/// language server, which takes it from a file, so it can name any network
+/// share. Resolving that would sign in there, so such an address has no path.
+fn lookup_path(url: &Url, path: &Path) -> Result<PathBuf, LspError> {
+    if aft_base::network_share::outside_allowance(path) {
+        return Err(not_a_path(url));
+    }
+    Ok(normalize_lookup_path(path))
 }
 
 /// Convert a file path to an LSP URI.
@@ -329,16 +343,36 @@ mod tests {
         );
     }
 
+    /// An address on a network share has a path only when AFT may use the share.
+    fn put_the_project_on_the_share() {
+        aft_base::network_share::use_own_folders([Path::new(r"\\server\share\project")]);
+    }
+
     #[test]
     fn windows_extended_unc_path_preserves_unc_host_and_share() {
         let path = Path::new(r"\\?\UNC\server\share\dir\file.rs");
         let uri = path_to_uri(path).expect("uri");
 
         assert_eq!(uri.as_str(), "file://server/share/dir/file.rs");
+        put_the_project_on_the_share();
         assert_eq!(
             url_to_path(&uri).expect("path"),
             PathBuf::from(r"\\server\share\dir\file.rs")
         );
+    }
+
+    /// A language server takes addresses from files, so one can name any server.
+    #[test]
+    fn an_address_on_a_foreign_network_share_has_no_path() {
+        use aft_base::network_share::Allowance;
+
+        let url = Url::parse("file://foreign/share/a.rs").unwrap();
+        let foreign = Allowance::for_test([PathBuf::from(r"\\server\share")]);
+        let _rule = aft_db::read_fence::allow_network_shares(foreign);
+        assert!(url_to_path(&url).is_err());
+        let own = Allowance::with_current([PathBuf::from(r"\\foreign\share")]);
+        let _rule = aft_db::read_fence::allow_network_shares(own);
+        assert!(url_to_path(&url).is_ok());
     }
 
     #[test]
@@ -418,6 +452,7 @@ mod tests {
 
     #[test]
     fn unc_uri_with_space_decodes() {
+        put_the_project_on_the_share();
         let url = Url::parse("file://server/share/space%20dir/file.rs").expect("url");
         assert_eq!(
             url_to_path(&url).expect("path"),
@@ -427,6 +462,7 @@ mod tests {
 
     #[test]
     fn unc_uri_with_utf8_segment_decodes() {
+        put_the_project_on_the_share();
         let url = Url::parse("file://server/share/caf%C3%A9/file.rs").expect("url");
         assert_eq!(
             url_to_path(&url).expect("path"),

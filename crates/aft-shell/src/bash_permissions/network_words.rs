@@ -237,7 +237,8 @@ fn powershell_words(line: &str, words: &mut Vec<String>) {
 /// The paths on a share in `text`, each up to its first wildcard. A path
 /// counts at the start, and where an option, a list or a quoted line can hold
 /// one: after a space, a quote or one of the signs in `starts_after`. Web
-/// addresses don't count. `total` is the length of all the paths of the line.
+/// addresses don't count, but a `file:` address with a server does. `total` is
+/// the length of all the paths of the line.
 fn shares_in(text: &str, total: &mut usize) -> Vec<String> {
     let is_separator = |c: char| matches!(c, '/' | '\\');
     let mut found = Vec::new();
@@ -248,7 +249,11 @@ fn shares_in(text: &str, total: &mut usize) -> Vec<String> {
             continue;
         }
         let before = &text[..at];
-        if !(before.is_empty() || starts_after(before)) {
+        let in_address = ends_in_file_scheme(before);
+        if !(before.is_empty() || in_address || starts_after(before)) {
+            continue;
+        }
+        if in_address && !names_server_in_address(rest) {
             continue;
         }
         if *total > MAX_FOUND {
@@ -274,15 +279,54 @@ fn shares_in(text: &str, total: &mut usize) -> Vec<String> {
                 &path[..end.unwrap_or_default()]
             });
         let Some(share) = share_in_text(fixed) else {
+            // Git Bash takes `..` out of a path first, so one that starts in a
+            // Linux system of this computer can end on any server.
+            if let Some(folded) = without_parents(fixed) {
+                *total += folded.len();
+                found.push(folded);
+            }
             continue;
         };
-        // `//word` alone names no share; `//server/*` names all of them.
-        if share.is_readable() && (!share.is_whole_server() || fixed.len() < path.len()) {
+        // `//word` alone names no share; `//server/*` names all of them, and
+        // `\\server` can hardly mean anything else.
+        let whole_server = fixed.len() < path.len() || is_bare_server(fixed);
+        if share.is_readable() && (!share.is_whole_server() || whole_server) {
             *total += fixed.len();
-            found.push(fixed.to_owned());
+            found.push(if share.is_whole_server() {
+                fixed.trim_end_matches(is_separator).to_owned()
+            } else {
+                fixed.to_owned()
+            });
         }
     }
     found
+}
+
+fn ends_in_file_scheme(before: &str) -> bool {
+    let start = before.len().saturating_sub("file:".len());
+    before
+        .get(start..)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        && !before[..start].ends_with(|c: char| c.is_ascii_alphanumeric())
+}
+
+/// Whether `rest`, a `file:` address behind its scheme, names a server:
+/// `//server/share` or `////server/share`. The path in `///home/zoe` and in
+/// `//localhost/home/zoe` is on this computer.
+fn names_server_in_address(rest: &str) -> bool {
+    let name = rest.trim_start_matches(['/', '\\']);
+    let slashes = rest.len() - name.len();
+    let host = name.split(['/', '\\']).next().unwrap_or_default();
+    slashes > 3 || slashes == 2 && !host.eq_ignore_ascii_case("localhost")
+}
+
+/// `\\server` in backslashes. One letter there is rather an escape of a
+/// pattern, such as `\\n`.
+fn is_bare_server(path: &str) -> bool {
+    path.strip_prefix(r"\\").is_some_and(|name| {
+        let name = name.trim_end_matches(['/', '\\']);
+        name.chars().count() > 1 && name.starts_with(char::is_alphanumeric)
+    })
 }
 
 /// Whether a path can start after the text `before`.
@@ -368,6 +412,9 @@ mod tests {
             "bash <<EOF\ncat //server/share/a\nEOF",
             "cat <<EOF > //server/share/a\nx\nEOF",
             "f() { cat //server/share/a; }; f",
+            "git ls-remote file://server/share/a",
+            "curl FILE:////server/share/a",
+            "cat '//wsl$/x/../../server/share/a'",
         ] {
             let found = folders(command, Dialect::Posix);
             assert!(
@@ -376,6 +423,14 @@ mod tests {
             );
         }
         assert_eq!(folders("ls //server/*", Dialect::Posix), ["//server"]);
+        assert_eq!(
+            folders(r"net view '\\server'", Dialect::Posix),
+            ["//server"]
+        );
+        assert_eq!(
+            folders(r"cmd //c 'dir \\server'", Dialect::Posix),
+            ["//server"]
+        );
         let climbs = folders("cat //server/share/../other/a", Dialect::Posix);
         assert!(
             climbs.contains(&"//server/other/a".to_owned()),
@@ -406,6 +461,13 @@ mod tests {
             );
         }
         assert!(folders(r"# see \\server\share\a", Dialect::PowerShell).is_empty());
+        for command in [r"dir \\server", r"net view \\server\"] {
+            assert_eq!(
+                folders(command, Dialect::PowerShell),
+                ["//server"],
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -421,6 +483,11 @@ mod tests {
             "echo 1 # //server/share/a",
             "cat /server/share/a",
             r"printf '\n\t'",
+            r"printf '\\n'",
+            r"grep '\\.rs' src",
+            "curl file:///home/zoe/a/b",
+            "curl file://localhost/home/zoe/a",
+            "cat //wsl$/Ubuntu/home/../etc/hosts",
         ] {
             assert_eq!(folders(command, Dialect::Posix), [""; 0], "{command}");
         }

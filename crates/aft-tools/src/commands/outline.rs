@@ -589,12 +589,14 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
 }
 
 /// Host adapters can re-render a held outline after applying their own read policy.
-/// This transport-only field is not part of the model-facing tool schema.
+/// This transport-only field is not part of the model-facing tool schema, and it
+/// counts only in a call of the plugin.
 fn excluded_read_paths(req: &RawRequest, ctx: &AppContext) -> HashSet<PathBuf> {
     let mut excluded = HashSet::new();
     for raw_path in req
         .params
         .get("_exclude_read_paths")
+        .filter(|_| crate::access_policy::called_by_plugin())
         .and_then(|value| value.as_array())
         .into_iter()
         .flatten()
@@ -602,9 +604,13 @@ fn excluded_read_paths(req: &RawRequest, ctx: &AppContext) -> HashSet<PathBuf> {
     {
         let path = PathBuf::from(raw_path);
         excluded.insert(path.clone());
+        let resolved = ctx.resolve_relative_path(&path);
+        if aft_base::network_share::outside_allowance(&resolved) {
+            continue;
+        }
         // Restricted reads can use a canonical path internally even when the
         // host denied the file using the project-root path supplied by the caller.
-        if let Ok(canonical) = std::fs::canonicalize(ctx.resolve_relative_path(&path)) {
+        if let Ok(canonical) = std::fs::canonicalize(resolved) {
             excluded.insert(crate::path_identity::normalize_path(&canonical));
         }
     }
@@ -5383,6 +5389,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 request["id"] = serde_json::json!("read-policy");
                 request["command"] = serde_json::json!("outline");
                 let request: RawRequest = serde_json::from_value(request).unwrap();
+                let _plugin = crate::access_policy::plugin_call_for_test();
                 let response = handle_outline(&request, &ctx);
                 assert!(response.success);
                 let paths = response.data["content_files"].as_array().unwrap();
@@ -5516,6 +5523,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
 
             args["_exclude_read_paths"] = serde_json::json!([root.join("src/secret.ts")]);
             let request: RawRequest = serde_json::from_value(args.clone()).unwrap();
+            let _plugin = crate::access_policy::plugin_call_for_test();
             let response = handle_outline(&request, &ctx);
             assert!(response.success, "{args}: {:?}", response.data);
             let text = response.data["text"].as_str().unwrap();

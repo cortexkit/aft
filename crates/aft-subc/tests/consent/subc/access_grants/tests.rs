@@ -3035,6 +3035,43 @@ fn modes_full_access_head_holds_outside_allow_paths_except_denied_floor() {
     }
 }
 
+/// Windows signs in at a server as soon as something resolves a path there, so a
+/// network folder that the head has no permission for is refused by its text.
+/// The access time of a link in the path shows whether anything followed it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plan_with_a_foreign_network_folder_is_refused_without_a_look() {
+    use aft_engine::context::confinement::allow_network_shares;
+    use std::os::unix::fs::MetadataExt;
+
+    let (_dir, ctx, head, worker) = fixture();
+    let share = tempfile::tempdir_in("/dev/shm").unwrap();
+    let folder = share.path().join("folder");
+    std::fs::create_dir_all(folder.join(".git")).unwrap();
+    let link = share.path().join("link");
+    std::os::unix::fs::symlink(&folder, &link).unwrap();
+    let old = |seconds| filetime::FileTime::from_unix_time(seconds, 0);
+    filetime::set_symlink_file_times(&link, old(1_000_000_000), old(1_100_000_000)).unwrap();
+    let named = format!("/{}", link.display());
+
+    // Paths with two leading slashes count as network folders on this thread.
+    let _rule = allow_network_shares(aft_base::network_share::Allowance::for_test([]));
+    for caller in [&head, &worker] {
+        let paths = catalog_request(json!([{"path":named,"mode":"read"}]));
+        let refused = remote_policy::catalog(paths, caller, &ctx).unwrap_err();
+        assert_eq!(refused.code, "plan_param_refused", "{refused:?}");
+        assert_eq!(refused.detail.unwrap()["reason"], "head_not_held");
+
+        let siblings = json!({"preset":"worker","params":{
+            "remote_exec":{"enabled":true},"siblings":[named],
+        }});
+        let refused = remote_policy::catalog(siblings, caller, &ctx).unwrap_err();
+        assert!(refused.message.contains(&named), "{refused:?}");
+    }
+    let visited = std::fs::symlink_metadata(&link).unwrap().atime() != 1_000_000_000;
+    assert!(!visited);
+}
+
 /// The head may pass on any folder here, so only the spelling can refuse these.
 #[cfg(unix)]
 #[test]

@@ -859,6 +859,7 @@ pub fn validate(
             head_key,
         ));
     }
+    let _shares = head.and_then(AccessPolicy::allow_network_shares);
     let mut grants: Vec<AccessGrant> = Vec::new();
     for (index, entry) in list.iter().enumerate() {
         let path_value = entry.get("path").cloned().unwrap_or(Value::Null);
@@ -898,6 +899,11 @@ pub fn validate(
                 head_key,
             ));
         };
+        // Resolving a network folder signs in at its server, so one that the
+        // head has no permission for is refused by its text.
+        if aft_base::network_share::outside_allowance(Path::new(path)) {
+            return Err(param_refused(index, path_value, "head_not_held", head_key));
+        }
         // `/proc/self/cwd` and its kin would become the folder this daemon
         // finds there, which is not the one the worker finds.
         if differs_per_process(Path::new(path)) {
@@ -953,7 +959,17 @@ fn missing_target(error: &std::io::Error) -> bool {
     )
 }
 
+/// Let this thread look at the folder of a saved permission, also when it is
+/// on a network share.
+fn look_at_granted(path: &Path) -> Option<aft_db::read_fence::NetworkShareGuard> {
+    use aft_base::network_share::{network_share_of, Allowance};
+    network_share_of(path).map(|_| {
+        aft_db::read_fence::allow_network_shares(Allowance::with_current([path.to_path_buf()]))
+    })
+}
+
 fn save_launch_target(path: &Path) -> std::io::Result<LaunchTarget> {
+    let _share = look_at_granted(path);
     match crate::bounded_io::metadata(path) {
         Ok(_) => Ok(LaunchTarget::Existing {}),
         Err(error) if missing_target(&error) => {
@@ -999,6 +1015,7 @@ fn restorable_launch_target(
         .map(|target| serde_json::from_value::<LaunchTarget>(target.clone()))
         .transpose()
         .map_err(|error| restore_refusal(&grant.path, "invalid_launch_target", error))?;
+    let _share = look_at_granted(&grant.path);
     // Grants name canonical paths, not inodes: an atomic save replaces the
     // object without changing the path authority delegated by the head.
     match (crate::bounded_io::metadata(&grant.path), target) {
