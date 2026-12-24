@@ -3,9 +3,9 @@ use crate::root_identity::key::bind_git;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -440,6 +440,7 @@ struct PreparedWatcher {
     thread_id: thread::ThreadId,
     sees_config: Option<bool>,
     attached: Arc<AtomicBool>,
+    attached_at: Arc<OnceLock<Instant>>,
     start: crate::context::ProjectWatcherStart,
 }
 
@@ -608,6 +609,8 @@ where
     let thread_shutdown = Arc::clone(&shutdown);
     let attached = Arc::new(AtomicBool::new(false));
     let thread_attached = Arc::clone(&attached);
+    let attached_at = Arc::new(OnceLock::new());
+    let thread_attached_at = Arc::clone(&attached_at);
     let start = ctx.project_watcher_start(root_path);
     let thread_start = start.clone();
 
@@ -644,6 +647,7 @@ where
                             (live, watcher)
                         });
                         if result.is_ok() {
+                            let _ = thread_attached_at.set(Instant::now());
                             thread_attached.store(true, Ordering::Release);
                             thread_start.attached();
                         } else {
@@ -697,6 +701,7 @@ where
         runtime,
         sees_config: None,
         attached,
+        attached_at,
         start,
     };
     if sync_start {
@@ -799,12 +804,19 @@ fn configure_project_watcher(
 ) -> Option<bool> {
     let gap_epoch = ctx.watcher_gap_epoch();
     // A real gap waits for the replacement backend before requesting its
-    // scan. Standalone startup installs asynchronously and scans on attach.
+    // scan. Standalone startup installs asynchronously and scans on attach,
+    // reporting the call graph as building meanwhile. Every other start
+    // compares in the background.
     let gap_pending = gap_epoch & 1 != 0;
     let reconcile_on_attach = !gap_pending && ctx.standalone_watcher_reconcile_pending();
-    let Some(prepared) = prepare(gap_pending) else {
+    let Some(mut prepared) = prepare(gap_pending) else {
         return ctx.run_if_subc_bound_generation(generation, || false);
     };
+    if !gap_pending && !reconcile_on_attach {
+        prepared
+            .runtime
+            .compare_after_attachment(Arc::clone(&prepared.attached_at));
+    }
     // The lifecycle gate covers installation, not backend preparation.
     let published = ctx.run_if_subc_bound_generation(generation, || {
         prepared.publish(ctx, Some(gap_epoch), reconcile_on_attach)
@@ -1028,6 +1040,76 @@ mod initial_watcher_tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// The daemon's configure tail starts the watcher on a thread of its own,
+    /// so the checkout is often scanned before the watcher attaches. No event
+    /// tells of a caller added between the two.
+    #[test]
+    fn a_daemon_finds_a_caller_added_between_its_scan_and_the_watchers_attachment() {
+        use crate::data_layer::runtime::Fresh;
+        // Other tests count the watchers this process starts.
+        let _watchers = super::tests::watcher_test_mutex()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        fs::write(root.join("sink.ts"), "export function sink() {}\n").unwrap();
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            },
+        ));
+        ctx.set_canonical_cache_root(root.clone());
+        let executor = crate::context::Executor::new();
+        let root_id = crate::path_identity::ProjectRootId::from_path(&root).unwrap();
+        assert!(executor.register_actor(root_id, Arc::clone(&ctx)));
+        ctx.mark_subc_bound();
+        crate::data_layer::runtime::root_bound(ctx.as_ref());
+        let checkout = ctx.data_checkout().unwrap();
+        checkout.wait_for_memory_profile_idle_for_test();
+
+        let (release, arm) = mpsc::channel();
+        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
+            prepare_project_watcher_runtime(
+                &ctx,
+                &root,
+                Vec::new(),
+                move |_, _, tx| {
+                    arm.recv().map_err(|_| "attachment cancelled")?;
+                    Ok::<_, &'static str>(tx)
+                },
+                |builder, job| builder.spawn(job),
+                await_backend,
+            )
+        });
+        assert_eq!(result, Some(true));
+        fs::write(
+            root.join("caller.ts"),
+            "import { sink } from './sink';\nexport function late() { sink(); }\n",
+        )
+        .unwrap();
+        release.send(()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            // The daemon's maintenance drains a root only when it has work.
+            if ctx.watcher_drain_has_work() {
+                crate::runtime_drain::drain_watcher_events_bounded(&ctx, 0);
+            }
+            if let Fresh::Ready(view) = checkout.fresh_callgraph_view() {
+                if view.callgraph_has_file("caller.ts") {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "the added caller stays unknown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctx.watcher_drain_has_work(), "one comparison per watcher");
     }
 }
 
@@ -9502,7 +9584,7 @@ mod tests {
     /// Shared mutex serializing the watcher tests below. They install watcher
     /// runtimes on an `AppContext`, and each test must stop its runtime before
     /// the next one starts.
-    fn watcher_test_mutex() -> &'static std::sync::Mutex<()> {
+    pub(super) fn watcher_test_mutex() -> &'static std::sync::Mutex<()> {
         static M: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         M.get_or_init(|| std::sync::Mutex::new(()))
     }

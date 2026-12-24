@@ -456,6 +456,61 @@ pub fn a_refresh_of_a_root_closed_in_the_queue_does_not_run(
     assert_eq!(started(), before + 1);
 }
 
+/// Once a watcher has started, one comparison finds what changed after the
+/// checkout's scan. While it waits its turn the call graph stays ready, and a
+/// root closed by then is left out. A scan begun after the watcher needs none.
+pub fn a_watcher_start_compares_an_open_root_once(
+    setup: impl FnOnce(&Path) -> (RootMaintenanceExecutor, Box<dyn Fn(bool)>),
+) {
+    use super::super::checkout::{source_work_for_test, PlaneStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("lib.rs"), "pub fn first() {}\n").unwrap();
+    let (maintenance, set_bound) = setup(&root);
+    let before_the_scan = Instant::now();
+    let handle = DataCheckout::open(&root, storage.path(), Some(maintenance)).unwrap();
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    wait_until(|| !handle.work.running());
+    let comparisons = || source_work_for_test(&root).comparisons;
+    let before = comparisons();
+    let ready = || {
+        let status = handle.checkout().status();
+        (status.callgraph, status.text) == (PlaneStatus::Ready, PlaneStatus::Ready)
+    };
+    // Returns once every comparison queued before has ended.
+    let hold = || Pool::hold_refresh_place_for_test(pool::Turn::AfterWatcherStart);
+    let taken = || handle.work.rebind.lock().watching.is_none();
+
+    handle.compare_after_watcher_start(before_the_scan);
+    wait_until(taken);
+    drop(hold());
+    assert_eq!(comparisons(), before, "the scan began after the watcher");
+
+    let held = hold();
+    std::fs::write(root.join("second.rs"), "pub fn second() {}\n").unwrap();
+    handle.compare_after_watcher_start(Instant::now());
+    wait_until(Pool::after_watcher_start_queued_for_test);
+    assert!(ready(), "a comparison nobody asked for withholds nothing");
+    set_bound(false);
+    drop(held);
+    drop(hold());
+    assert_eq!(comparisons(), before, "a closed root was compared");
+
+    set_bound(true);
+    handle.compare_after_watcher_start(Instant::now());
+    wait_until(taken);
+    drop(hold());
+    let Fresh::Ready(view) = handle.fresh_view(Duration::from_secs(60)) else {
+        panic!("the change was not resolved");
+    };
+    assert!(view.callgraph_has_file("second.rs"));
+    assert_eq!(comparisons(), before + 1);
+}
+
 impl QuietTimer {
     pub(super) fn use_manual_clock_for_test(&self) {
         assert!(!self.armed.load(Ordering::Acquire));

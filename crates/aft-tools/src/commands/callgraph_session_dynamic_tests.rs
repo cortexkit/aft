@@ -566,7 +566,8 @@ fn session_callgraph_shows_a_file_saved_again_with_the_text_the_graph_has() {
             let saved = file.with_file_name(format!("{name}.tmp"));
             std::fs::copy(file, &saved).unwrap();
             std::fs::hard_link(&saved, second_names.join(format!("{round}-{name}"))).unwrap();
-            // The old file still exists, so the new one has another identity.
+            // The copy was made while `file` still existed, so the two have
+            // different identities.
             std::fs::rename(&saved, file).unwrap();
         }
     };
