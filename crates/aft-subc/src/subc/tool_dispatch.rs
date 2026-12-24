@@ -1740,6 +1740,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(&identity_for_run),
             );
+            let _head = call_policy::head_scope_guard(&identity_for_run, bind_trust);
             let _ask_route = crate::access_policy::ask_route_guard(Some(fork_call::ask_route(
                 fork_tool.as_deref(),
                 access_grants::ask_route_for_call(

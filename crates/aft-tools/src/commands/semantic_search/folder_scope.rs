@@ -186,6 +186,18 @@ fn external_data_layer_search(
     stale_cli_snapshot_partial_response(response, stale)
 }
 
+/// The question that a search of the requested folder would put to the person.
+pub(super) fn access_request(req: &RawRequest, ctx: &AppContext) -> Option<Response> {
+    let raw = req.params["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())?;
+    let project_root = ctx.config().project_root.clone()?;
+    resolve(req, ctx, &project_root, raw)
+        .err()
+        .filter(crate::access_policy::is_access_request)
+}
+
 fn resolve(
     req: &RawRequest,
     ctx: &AppContext,

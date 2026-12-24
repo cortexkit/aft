@@ -816,6 +816,40 @@ fn flow_read_parent_root_and_grants() {
     );
 }
 
+/// Installing an automation and running one read files under the head's scope.
+/// Both work in its project whatever the person chose for access outside it,
+/// and neither leaves the project, not even for the temporary folder that the
+/// head's own tools may use.
+#[test]
+fn flow_read_stays_in_the_heads_project_under_every_outside_setting() {
+    use crate::config::OutsideProject;
+    let (dir, ctx, head, flow) = read_fixture();
+    let outside = dir.path().join("script-in-temp");
+    std::fs::write(&outside, "abc").unwrap();
+    let install = identity(&head.project_root, head_stamp(), "reserved:basal");
+    for setting in [
+        OutsideProject::Ask,
+        OutsideProject::Allow,
+        OutsideProject::Refuse,
+    ] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        // The head can have a route of its own, or none.
+        for (carrier, parent) in [(&install, &head), (&install, &install), (&flow, &head)] {
+            assert_eq!(
+                read_as_parent(carrier, parent, &json!({"path":"script"}), &ctx, limit()).unwrap()
+                    ["bytes_base64"],
+                "YWJj",
+                "{setting:?}"
+            );
+            assert_eq!(
+                read_as_parent(carrier, parent, &json!({"path":outside}), &ctx, limit()),
+                Err(Refusal::AccessDenied),
+                "{setting:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn flow_read_parent_floor_from_stored_policy() {
     let dir = tempfile::tempdir().unwrap();

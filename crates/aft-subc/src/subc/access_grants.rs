@@ -626,7 +626,7 @@ pub fn policy_for_scope(
     ctx: &AppContext,
 ) -> rusqlite::Result<Option<AccessPolicy>> {
     Ok(
-        policy_snapshot(conn, key, ctx.grant_revoke_gate().hold_person(), None)?
+        policy_snapshot(conn, key, ctx, ctx.grant_revoke_gate().hold_person(), None)?
             .map(|snapshot| snapshot.resolve(&ctx.storage_dir())),
     )
 }
@@ -636,7 +636,7 @@ pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
-    worker: bool,
+    role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
 
@@ -647,7 +647,7 @@ pub struct PolicySnapshot {
 impl PartialEq for PolicySnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.mode == other.mode
-            && self.worker == other.worker
+            && self.role == other.role
             && self.grants == other.grants
             && self.person_could_cover == other.person_could_cover
             && match (
@@ -661,15 +661,22 @@ impl PartialEq for PolicySnapshot {
 }
 
 /// Copy database-backed authority without probing any filesystem paths.
+///
+/// The stored configuration dates from the scope's last bind, so the person's
+/// setting for access outside the project is read from `ctx` instead: a change
+/// counts at once, also for a head that stays bound while it launches workers.
 pub fn policy_snapshot(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
+    ctx: &AppContext,
     hold_person: bool,
     requested: Option<&AccessGrant>,
 ) -> rusqlite::Result<Option<PolicySnapshot>> {
-    let Some(config) = store::scope_config(conn, key)? else {
+    let Some(mut config) = store::scope_config(conn, key)? else {
         return Ok(None);
     };
+    let outside = ctx.current_outside_project(config.harness.as_ref());
+    config.file_access.outside_project = outside;
     let rows = store::list_for_policy(conn, key, hold_person, |grant| {
         requested.is_some_and(|request| {
             grant.covers_kind(request.operation, &request.path, request.kind)
@@ -677,9 +684,9 @@ pub fn policy_snapshot(
     })?;
     Ok(Some(PolicySnapshot {
         config,
-        mode: store::mode(conn, key)?,
+        mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
-        worker: store::is_worker(conn, key)?,
+        role: store::scope_role(conn, key)?,
         person_could_cover: rows.person_could_cover,
     }))
 }
@@ -701,9 +708,9 @@ impl PolicySnapshot {
             .unwrap_or_default();
         let mut policy = AccessPolicy::from_config(&self.config, storage, roots, &home);
         policy.mode = self.mode;
-        // Worker standing reads resolve daemon-owned roots on disk, so they
+        // Built-in library reads resolve daemon-owned roots on disk, so they
         // are installed here rather than while the database lock is held.
-        policy.install_scope_grants(self.grants, self.worker);
+        policy.install_scope_grants(self.grants, self.role);
         policy
     }
 }
@@ -780,13 +787,14 @@ impl HeadSnapshot {
 pub(super) fn consent_head_snapshot(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
+    ctx: &AppContext,
     hold_person: bool,
     requested: &AccessGrant,
 ) -> rusqlite::Result<HeadSnapshot> {
     let Some(key) = consent_head(conn, identity)? else {
         return Ok(HeadSnapshot::default());
     };
-    let policy = policy_snapshot(conn, &key, hold_person, Some(requested))?;
+    let policy = policy_snapshot(conn, &key, ctx, hold_person, Some(requested))?;
     Ok(HeadSnapshot {
         key: Some(key),
         policy,
@@ -839,6 +847,25 @@ fn param_refused(
     );
     error.detail = Some(json!({"param":"allow_paths","index":index,"path":path,"reason":reason}));
     error
+}
+
+/// What a head can do about a folder it can't hand over. The detail of the
+/// refusal keeps its reason for programs; this text is for the agent.
+fn not_held_advice(head: &AccessPolicy, grant: &AccessGrant) -> String {
+    use crate::access_policy::{AccessDecision, AccessDenial};
+    let (access, first_step) = match grant.operation {
+        AccessOperation::Read => ("read", "Read something in it first."),
+        AccessOperation::Write => ("write", "Make a change in it yourself first."),
+    };
+    let mut advice = format!(". You don't have {access} access to this folder yourself, so you can't give it to a worker.");
+    match head.decide_capability(grant.operation, grant.kind, &grant.path) {
+        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again.")),
+        AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => advice
+            .push_str(" The person's settings don't allow access outside the project."),
+        // No card can lift another denial, and it isn't about the setting.
+        _ => {}
+    }
+    advice
 }
 
 /// Launch entries are subtree capabilities. Checking only the entry's root would
@@ -922,7 +949,9 @@ pub fn validate(
             return Err(error);
         }
         if head.head_policy(&grant) != HeadPolicy::Allow {
-            return Err(param_refused(index, path_value, "head_not_held", head_key));
+            let mut error = param_refused(index, path_value, "head_not_held", head_key);
+            error.message.push_str(&not_held_advice(head, &grant));
+            return Err(error);
         }
         merge_grant(&mut grants, grant);
     }
@@ -1104,6 +1133,7 @@ pub fn restore_launch_before(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )
@@ -1296,6 +1326,7 @@ pub fn catalog(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )

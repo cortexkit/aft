@@ -1,33 +1,72 @@
 //! Read authority for other checkouts of the same repository. The caller
 //! enables it only for first-party routes with an authenticated head scope.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 thread_local! {
-    static HEAD_SCOPE: Cell<Option<bool>> = const { Cell::new(None) };
+    static HEAD_SCOPE: RefCell<HeadScope> = const { RefCell::new(HeadScope::Unset) };
 }
 
-pub struct HeadScopeGuard(Option<bool>, std::marker::PhantomData<*const ()>);
+/// Whether the call on this thread runs for a main agent, and for which of
+/// its sessions.
+#[derive(Clone)]
+enum HeadScope {
+    Unset,
+    NotHead,
+    Head(Arc<str>),
+}
 
-pub fn head_scope_guard(head: bool) -> HeadScopeGuard {
+pub struct HeadScopeGuard(HeadScope, std::marker::PhantomData<*const ()>);
+
+/// Mark the call on this thread as one of a head's session, or as not a
+/// head's (`None`). Nested work can't get back what an outer call withholds.
+pub fn head_scope_guard(session: Option<&str>) -> HeadScopeGuard {
+    let outer = HEAD_SCOPE.with(|slot| slot.borrow().clone());
+    let next = match (outer, session) {
+        (HeadScope::NotHead, _) | (_, None) => HeadScope::NotHead,
+        (_, Some(session)) => HeadScope::Head(session.into()),
+    };
+    install_head_scope(next)
+}
+
+fn install_head_scope(next: HeadScope) -> HeadScopeGuard {
     HeadScopeGuard(
-        HEAD_SCOPE.with(|slot| slot.replace(Some(head && slot.get().unwrap_or(true)))),
+        HEAD_SCOPE.with(|slot| slot.replace(next)),
         std::marker::PhantomData,
     )
 }
 
 impl Drop for HeadScopeGuard {
     fn drop(&mut self) {
-        HEAD_SCOPE.with(|slot| slot.set(self.0));
+        HEAD_SCOPE.with(|slot| slot.replace(std::mem::replace(&mut self.0, HeadScope::Unset)));
     }
 }
 
-pub fn in_head_scope() -> bool {
-    HEAD_SCOPE.with(|slot| slot.get() == Some(true))
+/// What this thread's call may read as a head, for a thread that carries on
+/// the call: without it, that thread would ask about a checkout that the call
+/// itself may read.
+pub struct CapturedHeadScope(HeadScope);
+
+pub fn capture_head_scope() -> CapturedHeadScope {
+    CapturedHeadScope(HEAD_SCOPE.with(|slot| slot.borrow().clone()))
+}
+
+impl CapturedHeadScope {
+    pub fn install(self) -> HeadScopeGuard {
+        install_head_scope(self.0)
+    }
+}
+
+/// The session of the head this thread's call runs for.
+pub fn head_session() -> Option<Arc<str>> {
+    HEAD_SCOPE.with(|slot| match &*slot.borrow() {
+        HeadScope::Head(session) => Some(session.clone()),
+        HeadScope::Unset | HeadScope::NotHead => None,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -188,4 +227,29 @@ pub fn verified_linked_main_root(worktree: &Path, common: &Path) -> Option<PathB
         return None;
     }
     Some(aft_base::path_identity::normalize_path(common.parent()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access_policy::capture_ask_route;
+
+    #[test]
+    fn a_thread_that_carries_on_a_heads_call_keeps_its_session_and_no_more() {
+        let on_its_own_thread = || {
+            let captured = capture_ask_route();
+            std::thread::spawn(move || {
+                let before = head_session();
+                let _call = captured.install();
+                (before, head_session())
+            })
+            .join()
+            .unwrap()
+        };
+        let _head = head_scope_guard(Some("head"));
+        assert_eq!(on_its_own_thread(), (None, Some("head".into())));
+        let _not_head = head_scope_guard(None);
+        let _nested = head_scope_guard(Some("head"));
+        assert_eq!(on_its_own_thread(), (None, None));
+    }
 }
