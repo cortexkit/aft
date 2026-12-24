@@ -3061,7 +3061,10 @@ impl BgTaskRegistry {
                 let point = stream
                     .resume_point()
                     .or_else(|| task.state.lock().ok()?.metadata.remote.as_ref()?.point());
-                if let Some(point) = point {
+                if recovery.stream_follows_cancel(stream, point.as_ref()) {
+                    cancelled = true;
+                    pending_cancel_deadline = None;
+                } else if let Some(point) = point {
                     // Stands in for the daemon stopping before it sent the
                     // cancellation to the runner.
                     #[cfg(any(test, feature = "test-support"))]
