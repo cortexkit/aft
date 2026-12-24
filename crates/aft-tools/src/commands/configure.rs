@@ -1135,7 +1135,9 @@ fn validate_storage_dir(raw: &str) -> Result<PathBuf, String> {
 
 #[path = "configure/worktree.rs"]
 mod worktree;
+#[cfg(test)]
 use worktree::detect_worktree_bridge;
+use worktree::GitLayout;
 
 fn semantic_fingerprint_config_changed(
     previous: &SemanticBackendConfig,
@@ -2816,7 +2818,7 @@ fn configure_prepared(
     managed_indexes: Option<crate::config::IndexesConfig>,
 ) -> Response {
     // The configuration active before a connect, kept only to recognise a
-    // refused connect that left it in place.
+    // connect that left it in place.
     let active_before = prepared.is_none().then(|| ctx.config_unpinned());
     if prepared.is_none() {
         ctx.config_live().clear_applied_bind_snapshot();
@@ -2829,14 +2831,22 @@ fn configure_prepared(
     crate::lsp::typescript_project::clear_typescript_selection();
     let response =
         bind_git::foreground(|| handle_configure_inner(req, ctx, prepared, managed_indexes));
-    crate::provisional_identity_retry::note_configure_outcome(ctx, req, response.success);
+    // Every configure that sets the root up publishes a new configuration.
+    let published_nothing =
+        active_before.is_some_and(|before| Arc::ptr_eq(&before, &ctx.config_unpinned()));
+    crate::provisional_identity_retry::note_bind_outcome(
+        ctx,
+        req,
+        response.success,
+        published_nothing,
+    );
     // A successful configure applied the files it read; record them so a live
     // config reload can tell later edits apart and knows what is deferred.
     ctx.begin_configure_ack_step("finish_configure");
     crate::config_live::finish_configure(ctx, response.success);
     if response.success {
         ctx.retain_cache_recovery_request(req);
-    } else if active_before.is_some_and(|before| Arc::ptr_eq(&before, &ctx.config_unpinned())) {
+    } else if published_nothing {
         // The refused connect published nothing, so the earlier connect's
         // request still describes the active configuration. Without a new
         // stamp every later cache recovery would be dropped as stale and
@@ -3381,33 +3391,19 @@ fn handle_configure_inner(
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
-    // A shared pass may have to run again on another worker. Only consume
-    // the Git budget on the final pass, never once per admission.
-    let (is_worktree_bridge, git_common_dir) = if crate::executor::current_bind_gate_is_shared() {
-        match ctx.cached_worktree_bridge(&canonical_cache_root) {
-            Some(cached) => cached,
-            // Plain folders have no successful Git probe to cache. Confirm the
-            // same topology without Git, then run the usual equivalence checks.
-            None if !project_root_changed
-                && !root_too_broad
-                && !needs_identity_bind
-                && !ctx.is_worktree_bridge()
-                && ctx.git_common_dir().is_none()
-                && crate::git_probe::repository_absence_confirmed(&canonical_cache_root) =>
-            {
-                (false, None)
-            }
-            None => return defer_to_exclusive_configure(&req.id).expect("shared bind gate"),
-        }
-    } else {
-        detect_worktree_bridge(ctx, &canonical_cache_root)
+    let git_answer_pending = !recovery
+        && !project_root_changed
+        && !bind_git::replaying()
+        && crate::provisional_identity_retry::git_answer_pending(ctx);
+    let may_be_plain = !project_root_changed && !root_too_broad && !needs_identity_bind;
+    let Some(mut layout) =
+        GitLayout::for_bind(ctx, &canonical_cache_root, git_answer_pending, may_be_plain)
+    else {
+        return defer_to_exclusive_configure(&req.id).expect("shared bind gate");
     };
-    let topology_timed_out = is_worktree_bridge && git_common_dir.is_none() && bind_git::expired();
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
-    let watcher_topology_changed =
-        ctx.is_worktree_bridge() != is_worktree_bridge || ctx.git_common_dir() != git_common_dir;
 
     // `_bypass_size_limits` (set by `aft warmup --force`) lifts the semantic
     // `max_files` cap so a very large repo is fully embedded for measurement.
@@ -3441,6 +3437,7 @@ fn handle_configure_inner(
     // walk for every child runs on the parent session's worker.
     let parent_folder = !root_too_broad
         && crate::parent_search::prepare(
+            ctx,
             &canonical_cache_root,
             crate::parent_search::RequestedPlanes {
                 trigram: next_config.indexes.trigram,
@@ -3473,20 +3470,20 @@ fn handle_configure_inner(
         &canonical_cache_root,
         &next_config,
         root_too_broad,
-        is_worktree_bridge,
+        layout.is_worktree_bridge,
         ctx.shared_artifacts_read_only(),
-        false,
+        git_answer_pending && ctx.artifact_identity_provisional(),
     );
     if ctx.configure_generation() > 0
         && !root_too_broad
         && (!parent_folder || crate::parent_search::held_by(ctx, &canonical_cache_root))
         && !ctx.database_runtime_failed()
-        && !needs_identity_bind
+        && (git_answer_pending || !needs_identity_bind)
         && current_fingerprint.as_ref() == Some(&requested_fingerprint)
         && previous_config.user_formatting == next_config.user_formatting
         && ctx.configure_warm_key_matches(&preflight_warm_key)
-        && ctx.is_worktree_bridge() == is_worktree_bridge
-        && ctx.git_common_dir() == git_common_dir
+        && ctx.is_worktree_bridge() == layout.is_worktree_bridge
+        && ctx.git_common_dir() == layout.git_common_dir
     {
         // Equivalent-configure fast path: same commit boundary as the full
         // path — session binding registration is a state mutation. The seal
@@ -3608,6 +3605,17 @@ fn handle_configure_inner(
         return deferred;
     }
     wait_on_configure_writer_gate_for_test(&canonical_cache_root);
+    if git_answer_pending {
+        // The root changes, so this bind needs Git's own answer after all.
+        layout = GitLayout::ask(ctx, &canonical_cache_root);
+    }
+    let GitLayout {
+        is_worktree_bridge,
+        git_common_dir,
+        timed_out: topology_timed_out,
+    } = layout;
+    let watcher_topology_changed =
+        ctx.is_worktree_bridge() != is_worktree_bridge || ctx.git_common_dir() != git_common_dir;
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }

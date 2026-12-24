@@ -309,10 +309,25 @@ impl RetrySlot {
     }
 }
 
-/// Record what a finished configure means for the retry. Called for every
-/// configure, including a replay prepared by [`poll`].
+/// [`note_configure_outcome`] for every configure, including a replay prepared
+/// by [`poll`]. `published_nothing` says that it left the configuration as it
+/// was. Such a bind learned nothing about Git, so a Git retry it relied on
+/// stands: arming it anew would cancel a question that is already running,
+/// and a steady stream of binds could keep Git from ever answering.
 #[doc(hidden)]
-pub fn note_configure_outcome(ctx: &AppContext, request: &RawRequest, success: bool) {
+pub fn note_bind_outcome(
+    ctx: &AppContext,
+    request: &RawRequest,
+    success: bool,
+    published_nothing: bool,
+) {
+    if !(success && published_nothing && git_answer_pending(ctx)) {
+        note_configure_outcome(ctx, request, success);
+    }
+}
+
+/// Record what a finished configure means for the retry.
+fn note_configure_outcome(ctx: &AppContext, request: &RawRequest, success: bool) {
     if !success {
         // A failed configure publishes nothing, so the bind the retry belongs
         // to still stands. If the failed attempt advanced the generation, the
@@ -405,6 +420,31 @@ pub(crate) fn cache_retry_pending(ctx: &AppContext) -> bool {
     retry.kind == RetryKind::CacheCoordination
         && !retry.exhausted
         && stale_reason(ctx, &retry).is_none()
+}
+
+/// Whether a background retry will still ask Git for the bound root, or is
+/// asking now. Until it has the answer, an unchanged bind can only learn what
+/// the last one published, so configure answers it from that state instead of
+/// asking Git a second time. False once the retry gave up or its window has
+/// passed: then only a new bind asks Git again.
+#[doc(hidden)]
+pub fn git_answer_pending(ctx: &AppContext) -> bool {
+    let root = ctx.canonical_cache_root_opt();
+    let generation = ctx.configure_generation();
+    let armed = ctx
+        .provisional_identity_retry()
+        .0
+        .lock()
+        .pending
+        .as_ref()
+        .is_some_and(|retry| {
+            retry.kind == RetryKind::Git
+                && !retry.exhausted
+                && !retry.git_remaining().is_zero()
+                && retry.generation == generation
+                && root.as_ref() == Some(&retry.root)
+        });
+    armed && !ctx.subc_unbound_quiesced() && bind_git::retry_pending(&ctx.degraded_reasons())
 }
 
 /// Why `retry` is no longer safe to replay, if it is not. It may be replayed
