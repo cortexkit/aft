@@ -319,6 +319,38 @@ fn absolute(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The physical places of the links that `path` runs through. Moving one of
+/// them, or a folder above it, changes where `path` leads.
+pub(super) fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+    /// More links than the system follows in one path.
+    const MAX_LINKS: usize = 40;
+    let names = |path: &Path| -> Vec<_> {
+        path.components()
+            .rev()
+            .map(|name| name.as_os_str().to_owned())
+            .collect()
+    };
+    let mut links = Vec::new();
+    let mut at = PathBuf::new();
+    let mut pending = names(path);
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        if links.len() == MAX_LINKS {
+            break;
+        }
+        if let Ok(target) = std::fs::read_link(&at) {
+            links.push(at.clone());
+            at.pop();
+            pending.extend(names(&target));
+        }
+    }
+    links
+}
+
 /// Whether `path` leads to a folder that is another one for each process, or
 /// goes by a file's number, where names may not show up in their folder.
 pub(super) fn own_place(path: &Path) -> bool {
@@ -346,6 +378,7 @@ fn names(
     if own_place(&folder) {
         return unknown();
     }
+    found.folders.extend(links_on_the_way(&folder));
     let folder = match std::fs::canonicalize(&folder) {
         Ok(folder) => folder,
         Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {

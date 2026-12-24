@@ -189,3 +189,19 @@ fn a_cd_whose_redirect_may_fail_leaves_the_folder_unknown() {
         "cd sub 2>/dev/null && cat x.md",
     )]);
 }
+
+#[test]
+fn a_link_below_a_moved_folder_may_lead_elsewhere() {
+    let project = Project::new(&["d1/", "d2/", "one/a", "two/b"]);
+    project.link("one", "d1/l");
+    project.link("two", "d2/l");
+    project.stay(&[
+        "mv d1 d3; mv d2 d1; cat d1/l/*",
+        "mv d1 d3; mv d2 d1; cat d*/l/*",
+        "rm -r d1; mv d2 d1; cp d1/l/* .",
+        "mv d1 d3; mv d2 d1; cd d1/l; cat *",
+        "mv d1 d3; mv d2 d1; for f in d1/l/*; do cat $f; done",
+        "mv d1 d3; mv d2 d1; find d1/l/ -type f -exec cat '{}' ';'",
+    ]);
+    project.gives(&[("mv one d3; cat d2/l/*", "mv one d3; cat d2/l/b")]);
+}

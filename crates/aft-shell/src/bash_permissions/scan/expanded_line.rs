@@ -586,7 +586,10 @@ impl Writer<'_> {
                 return None;
             }
             let physical = std::fs::canonicalize(&place).ok()?;
-            if words::own_place(&physical) || self.may_change(line, node, &physical) {
+            if words::own_place(&physical)
+                || self.may_change(line, node, &physical)
+                || self.may_lead_elsewhere(line, node, &place)
+            {
                 return None;
             }
             let mut pending = vec![(root.to_owned(), physical, 0)];
@@ -679,7 +682,10 @@ impl Writer<'_> {
             }
             folder.push(target);
             let physical = std::fs::canonicalize(&folder).ok()?;
-            if self.may_change(line, command, &physical) || !may_enter(&physical) {
+            if self.may_change(line, command, &physical)
+                || self.may_lead_elsewhere(line, command, &folder)
+                || !may_enter(&physical)
+            {
                 return None;
             }
         }
@@ -717,6 +723,13 @@ impl Writer<'_> {
                     .and_then(|target| self.place(line, node, target))
                     .is_none_or(|place| place.touches(folder))
         })
+    }
+
+    /// Whether such a command may change a link that `path` runs through.
+    fn may_lead_elsewhere(&self, line: &Line<'_, '_>, node: Node<'_>, path: &Path) -> bool {
+        words::links_on_the_way(path)
+            .iter()
+            .any(|link| self.may_change(line, node, link))
     }
 
     /// The words of `command`, when none of them depends on what is on disk.
