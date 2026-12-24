@@ -12,7 +12,7 @@ struct Session {
     aft: AftProcess,
     data: PathBuf,
     own: PathBuf,
-    root: tempfile::TempDir,
+    _root: tempfile::TempDir,
 }
 
 impl Session {
@@ -55,7 +55,7 @@ impl Session {
             aft,
             own: data.join("prefrontal/agents/one/workspace"),
             data,
-            root,
+            _root: root,
         }
     }
 
@@ -231,7 +231,7 @@ fn agent_workspace_links_lead_to_the_rules_of_their_target() {
     for name in ["state.db", "x.key", "token.rs"] {
         put(&module.join(name), "fn linked_probe() {}\n");
     }
-    let login = session.root.path().join("home/.ssh/id_ed25519");
+    let login = session._root.path().join("home/.ssh/id_ed25519");
     put(&login, "private key\n");
     let own = session.own.clone();
     symlink(module.join("state.db"), own.join("notes.txt")).unwrap();

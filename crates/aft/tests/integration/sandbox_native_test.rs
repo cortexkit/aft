@@ -207,13 +207,25 @@ impl CortexkitFloorFixture {
         }
     }
 
+    /// Run `command` without a question, which only Strict skips by itself.
+    fn run(&mut self, id: &str, command: &str) -> Value {
+        self.aft.send(
+            &json!({
+                "id": id, "method": "bash", "session_id": "native-sandbox-session",
+                "params": {
+                    "command": command, "foreground_orchestrate": true, "compressed": false,
+                },
+            })
+            .to_string(),
+        )
+    }
+
     fn denied_read(&mut self, path: PathBuf) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "private-sentinel").unwrap();
         // First prove the sandbox actually launched and captured a child, rather
         // than accepting a setup refusal as evidence of a denied file read.
-        let response = foreground(
-            &mut self.aft,
+        let response = self.run(
             "floor-read",
             &format!("printf child-ready; cat {}", quote(&path)),
         );
@@ -353,8 +365,7 @@ fn cortexkit_floor_own_agent_workspace_is_readable_and_writable() {
         let mut f = CortexkitFloorFixture::start(false, "prefrontal/agents/one/workspace", level);
         let project = f.project.clone();
         std::fs::write(project.join("design-tokens.css"), "before").unwrap();
-        let response = foreground(
-            &mut f.aft,
+        let response = f.run(
             "own-agent-workspace",
             "ls; cat design-tokens.css; printf after > notes.db; cat notes.db",
         );
@@ -382,11 +393,7 @@ fn cortexkit_floor_project_inside_an_agent_workspace_reads_the_whole_workspace()
         CortexkitFloorFixture::start(false, "prefrontal/agents/one/workspace/sub", "standard");
     let shared = f.project.parent().unwrap().join("design-tokens.css");
     std::fs::write(&shared, "workspace file").unwrap();
-    let response = foreground(
-        &mut f.aft,
-        "workspace-file",
-        &format!("cat {}", quote(&shared)),
-    );
+    let response = f.run("workspace-file", &format!("cat {}", quote(&shared)));
     assert_eq!(response["status"], "completed", "{response:?}");
     assert!(
         response["output"]
