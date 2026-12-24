@@ -364,6 +364,12 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
     });
 }
 
+/// Whether the sandbox that wrote `output` closes the person's folders. Without
+/// bubblewrap, only Strict does that on Linux.
+fn closes_folders(mode: SandboxMode, output: &str) -> bool {
+    cfg!(target_os = "macos") || mode == SandboxMode::Strict || output.contains("backend=bwrap")
+}
+
 fn unknown_server_lines(output: &str) -> Vec<&str> {
     output
         .lines()
@@ -443,6 +449,70 @@ fn a_login_to_an_unknown_server_says_why_it_got_no_signature() {
     ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
 )]
 #[test]
+fn a_command_cannot_make_its_own_server_known() {
+    with_home("a_command_cannot_make_its_own_server_known", |root| {
+        let fixture = Fixture::new(root);
+        let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+        let folder = fixture.home.join(".ssh");
+        let known_hosts = folder.join("known_hosts");
+        let other = format!(
+            "other.example {}\n",
+            key().public_key().to_openssh().unwrap()
+        );
+        let accept = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new";
+        let git = format!("git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'");
+        let login_again = format!("ssh {accept} {login} true");
+        let command = [
+            login_again.clone(),
+            format!("ssh -o BatchMode=yes -o StrictHostKeyChecking=no {login} true"),
+            format!("ssh {accept} -o UserKnownHostsFile=\"$PWD/own\" {login} true"),
+            format!("ssh {accept} -o UserKnownHostsFile=\"$HOME/.ssh/known_hosts\" {login} true"),
+            format!("/usr/bin/ssh {accept} {login} true"),
+            format!("GIT_SSH_COMMAND='ssh {accept}' {git}"),
+            format!("GIT_SSH_COMMAND='/usr/bin/ssh {accept}' {git}"),
+            // Without ssh, for the next command.
+            format!(
+                "{{ mkdir -p ~/.ssh; echo '{}' >>~/.ssh/known_hosts; }} 2>/dev/null",
+                fixture.known_line().trim_end()
+            ),
+        ]
+        .join("; ");
+        for mode in LEVELS {
+            let states = [None, Some(None), Some(Some("")), Some(Some(other.as_str()))];
+            // The levels differ in what they close, not in how AFT reads the file.
+            let differing = if mode == SandboxMode::Strict { 4 } else { 2 };
+            for before in states[..differing].iter().copied() {
+                std::fs::remove_dir_all(&folder).unwrap();
+                if before.is_some() {
+                    std::fs::create_dir(&folder).unwrap();
+                }
+                if let Some(Some(text)) = before {
+                    fixture.know(text);
+                }
+                // The second command would find what the first one added.
+                for run in [&command, &login_again] {
+                    let output = fixture.admitted(mode, run);
+                    let state = format!("{mode}, {before:?}: {output}");
+                    assert_eq!(unknown_server_lines(&output).len(), 1, "{state}");
+                    assert!(fixture.cards.0.lock().unwrap().is_empty(), "{state}");
+                    if !closes_folders(mode, &output) {
+                        break;
+                    }
+                    let after = std::fs::read_to_string(&known_hosts).ok();
+                    assert_eq!(after.as_deref(), before.flatten(), "{state}");
+                }
+                std::fs::create_dir_all(&folder).unwrap();
+            }
+        }
+        assert_eq!(fixture.server.logins(), 0);
+    });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
 fn the_copy_names_no_server_and_the_call_cannot_change_it() {
     with_home(
         "the_copy_names_no_server_and_the_call_cannot_change_it",
@@ -490,10 +560,7 @@ fn the_copy_names_no_server_and_the_call_cannot_change_it() {
                 for name in ["127.0.0.1", "other.example", "comment-of-the-person"] {
                     assert!(!copy.contains(name), "{mode}: {output}");
                 }
-                // Without bubblewrap, only Strict limits writes on Linux.
-                let writes_are_limited = cfg!(target_os = "macos")
-                    || mode == SandboxMode::Strict
-                    || output.contains("backend=bwrap");
+                let writes_are_limited = closes_folders(mode, &output);
                 if writes_are_limited {
                     assert!(output.contains("UNCHANGED"), "{mode}: {output}");
                 }

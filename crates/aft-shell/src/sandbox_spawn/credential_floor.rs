@@ -16,7 +16,49 @@ pub(super) fn add_credential_floor(
     let account = credential_account_home().map_err(|error| {
         format!("cannot resolve account home for the credential floor: {error}")
     })?;
+    #[cfg(target_os = "linux")]
+    for home in [home, &account] {
+        create_missing_ssh_folder(home);
+    }
     add_credential_floor_with_account_home(profile, home, &account, roots)
+}
+
+/// Bubblewrap can close only a folder that exists. Where `~/.ssh` is missing, a command
+/// could make one with its own list of known servers, and the next command would log in
+/// to them. So AFT makes the folder first, empty and private, as ssh itself would.
+#[cfg(target_os = "linux")]
+fn create_missing_ssh_folder(home: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = home.join(".ssh");
+    if !folder.is_absolute() {
+        return;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            crate::slog_debug!("cannot make the missing {}: {error}", folder.display());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_missing_ssh_folder_is_made_private_and_an_existing_name_stays() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join(".ssh");
+    create_missing_ssh_folder(home.path());
+    assert_eq!(
+        folder.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    std::fs::write(folder.join("known_hosts"), "kept").unwrap();
+    create_missing_ssh_folder(home.path());
+    assert_eq!(std::fs::read(folder.join("known_hosts")).unwrap(), b"kept");
+    std::fs::remove_dir_all(&folder).unwrap();
+    std::os::unix::fs::symlink("elsewhere", &folder).unwrap();
+    create_missing_ssh_folder(home.path());
+    assert!(!home.path().join("elsewhere").exists());
 }
 
 fn credential_account_home() -> std::io::Result<PathBuf> {
