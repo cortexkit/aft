@@ -93,6 +93,9 @@ pub const TASK_IMAGE_DIR: &str = "startup-image";
 /// app folder there.
 const BARE_PROGRAM: &str = if cfg!(windows) { "aft.exe" } else { "aft" };
 
+/// The program's name in messages when it doesn't lie in an app folder.
+const MODULE_NAME: &str = "ck-aft";
+
 /// The macOS app folder that a program started through `path` belongs to, with
 /// all links resolved. A policy that lets a command run the program must also
 /// let it read this folder.
@@ -104,6 +107,30 @@ pub fn app_folder(path: &Path) -> Option<PathBuf> {
         let _ = path;
         None
     }
+}
+
+/// The name under which macOS lists this program in System Settings: the app's,
+/// when it was started from an app folder, else `ck-aft`. The daemon's path is
+/// the one that it resolved at its start, so a placement that replaces the
+/// program meanwhile doesn't change the name.
+pub fn listed_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| app_name().unwrap_or_else(|| MODULE_NAME.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn app_name() -> Option<String> {
+    let program = match SOURCE.get() {
+        Some(Ok(source)) => source.path.clone(),
+        _ => std::env::current_exe().ok()?.canonicalize().ok()?,
+    };
+    let app = app_folder::enclosing(&program)?;
+    Some(app.file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_name() -> Option<String> {
+    None
 }
 
 /// Directories used by the initialized pin. The image may live separately

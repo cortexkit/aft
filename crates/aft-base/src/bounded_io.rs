@@ -511,6 +511,19 @@ fn missing_probe_target(error: &io::Error, path: &Path, windows: bool) -> bool {
             }))
 }
 
+fn permission_refusal(req_id: &str, folder: &Path) -> Response {
+    let program = crate::pinned_executable::listed_name();
+    Response::error_with_data(
+        req_id,
+        "macos_permission_denied",
+        format!(
+            "macOS denied access to {}; grant {program} access in System Settings → Privacy & Security, then retry",
+            folder.display()
+        ),
+        serde_json::json!({"folder": folder, "program": program}),
+    )
+}
+
 #[doc(hidden)]
 pub fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
     let code = if cfg!(target_os = "macos") && error.raw_os_error() == Some(1) {
@@ -524,7 +537,7 @@ pub fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
             })
             .unwrap_or_else(|| permission_folder(path.parent().unwrap_or(path)));
         observe_permission(&folder, &Err(io::Error::from_raw_os_error(1)), true);
-        return Response::error_with_data(req_id, "macos_permission_denied", format!("macOS denied access to {}; grant ck-aft access in System Settings → Privacy & Security, then retry", folder.display()), serde_json::json!({"folder":folder,"program":"ck-aft"}));
+        return permission_refusal(req_id, &folder);
     } else if error.kind() == io::ErrorKind::TimedOut {
         timeout_code(&error)
     } else {
@@ -567,7 +580,7 @@ fn finish_response_without_skips(mut response: Response) -> Response {
             .find(|p| !p.readable)
             .map(|p| p.folder)
     }) {
-        return Response::error_with_data(&response.id, "macos_permission_denied", format!("macOS denied access to {}; grant ck-aft access in System Settings → Privacy & Security, then retry", folder.display()), serde_json::json!({"folder":folder,"program":"ck-aft"}));
+        return permission_refusal(&response.id, &folder);
     }
     let error = current().and_then(|budget| {
         budget
@@ -3255,6 +3268,28 @@ pub mod tests {
 mod modes_macos_tests {
     use super::*;
 
+    /// Set for a run of this test program from an app folder.
+    const LISTED_NAME: &str = "AFT_TEST_LISTED_NAME";
+
+    /// System Settings lists an app under its own name, which the refusal must say.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_permission_refusal_names_the_app_that_aft_runs_from() {
+        use crate::pinned_executable::app_fixture::{build_app_fixture, APP_FIXTURE_PROGRAM};
+        let deploy = tempfile::tempdir().unwrap();
+        let app = build_app_fixture(&std::env::current_exe().unwrap(), deploy.path(), "1");
+        // An installed app is started through a link outside it.
+        let link = deploy.path().join("ck-aft");
+        std::os::unix::fs::symlink(app.join(APP_FIXTURE_PROGRAM), &link).unwrap();
+        let output = std::process::Command::new(link)
+            .args(["--exact", "bounded_io::modes_macos_tests::macos_permission_observation_preserves_eperm_and_named_folder"])
+            .env(LISTED_NAME, "Code Tools")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn macos_permission_observation_preserves_eperm_and_named_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -3266,8 +3301,21 @@ mod modes_macos_tests {
         let response = finish_response(Response::success("probe", serde_json::json!({})));
         assert_eq!(response.data["code"], "macos_permission_denied");
         assert_eq!(response.data["folder"], serde_json::json!(dir.path()));
-        assert_eq!(response.data["program"], "ck-aft");
+        let program = std::env::var(LISTED_NAME).unwrap_or_else(|_| "ck-aft".into());
+        assert_eq!(response.data["program"], program);
+        let grant =
+            format!("; grant {program} access in System Settings → Privacy & Security, then retry");
+        let message = response.data["message"].as_str().unwrap();
+        assert!(message.ends_with(&grant), "{message}");
         assert_eq!(budget.permissions().len(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            // This records its own observation, so it comes after the count.
+            let refused = access_error("probe", dir.path(), error.error());
+            assert_eq!(refused.data["program"], program);
+            let message = refused.data["message"].as_str().unwrap();
+            assert!(message.ends_with(&grant), "{message}");
+        }
         let non_macos = Budget::after(IO_BUDGET);
         let _scope = enter(Some(non_macos.clone()));
         observe_permission(dir.path(), &Err(error.error()), false);
