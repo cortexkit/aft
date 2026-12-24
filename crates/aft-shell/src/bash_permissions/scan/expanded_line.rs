@@ -717,10 +717,11 @@ impl Writer<'_> {
                     .is_none_or(|places| places.iter().any(|place| place.touches(folder)))
         }) || line.outputs.iter().any(|(redirect, target)| {
             // Bash opens a command's own redirects after its words are known,
-            // but those of a group around it before.
-            let own = redirect_args::owned(node)
-                .iter()
-                .any(|own| own.id() == redirect.id());
+            // but those of a group or a loop before.
+            let own = node.kind() == "command"
+                && redirect_args::owned(node)
+                    .iter()
+                    .any(|own| own.id() == redirect.id());
             let first = !own
                 && (line.jobs
                     || redirect.start_byte() < node.start_byte()
@@ -730,7 +731,7 @@ impl Writer<'_> {
             first
                 && target
                     .as_deref()
-                    .and_then(|target| self.place(line, node, target))
+                    .and_then(|target| self.place(line, *redirect, target))
                     .is_none_or(|place| place.touches(folder))
         })
     }
@@ -867,6 +868,10 @@ impl Writer<'_> {
             // this one doesn't depend on `node`'s own.
             self.folder_at(line, node)?.join(word)
         };
+        // Writing to a link that leads to nothing makes a file elsewhere.
+        if written.is_symlink() && !written.exists() {
+            return None;
+        }
         Some(Place {
             // The folder in which the first missing name appears.
             holder: written

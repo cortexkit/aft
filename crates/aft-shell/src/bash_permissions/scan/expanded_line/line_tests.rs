@@ -227,3 +227,18 @@ fn a_redirect_may_give_a_variable_a_value() {
         "for f in a b; do : {f}>log; cat $f; done",
     ]);
 }
+
+#[test]
+fn a_file_that_a_redirect_makes_counts_where_it_is_made() {
+    let project = Project::new(&["a.md", "sub/x.md", "other/y.md"]);
+    project.link("other/new.md", "dangling");
+    project.stay(&[
+        "echo > n.md; cd sub; cat ../*.md",
+        "(cd sub; echo > n.md); cat sub/*.md",
+        "for f in *; do cat $f; done > n.md",
+        "echo > dangling; cat other/*",
+        "touch dangling; cat other/*",
+        "cp a.md dangling; cat other/*",
+    ]);
+    project.gives(&[("cat *.md > n.md", "cat a.md > n.md")]);
+}
