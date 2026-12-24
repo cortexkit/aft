@@ -309,12 +309,13 @@ async fn non_user_answer_denies_all_waiters_and_fresh_card_uses_remote_scope_and
     assert_eq!(card.scope, asking_scope);
     assert_eq!(card.session, "remote-caller-session");
     assert_eq!(card.project_root, f.root.as_path());
-    let path = f.root.as_path().to_str().unwrap();
+    let path = aft_base::windows_path::consent_path_text(f.root.as_path()).unwrap();
+    let tree = format!("{path}{}**", std::path::MAIN_SEPARATOR);
     let label = f.root.as_path().file_name().unwrap().to_string_lossy();
     let tap_wire = format!(
         r#"{{"method":"consent.request","params":{{"args_hash":"abc123","call_key":{first_key},"kind":"tool_permission","operation":"read","paths":{},"pattern":{},"reason":{},"tool":"read"}}}}"#,
         json!([path]),
-        json!(format!("{path}/**")),
+        json!(tree),
         json!(format!(
             "{CALLER} on Computer A wants to read files in {label}."
         )),
@@ -323,10 +324,7 @@ async fn non_user_answer_denies_all_waiters_and_fresh_card_uses_remote_scope_and
         consent::encode(card.method, &card.params).unwrap(),
         tap_wire.as_bytes()
     );
-    assert_eq!(
-        card.params["pattern"],
-        format!("{}/**", f.root.as_path().display())
-    );
+    assert_eq!(card.params["pattern"], tree);
     assert_eq!(
         card.params["reason"],
         format!(

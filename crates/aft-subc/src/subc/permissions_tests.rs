@@ -815,7 +815,7 @@ fn permissions_subject_labels_show_home_as_tilde() {
     assert_eq!(display_path(Path::new("/Users/person"), &homes), "~");
     assert_eq!(
         display_path(Path::new("/Users/person/Work/x"), &homes),
-        Path::new("~").join("Work/x").display().to_string()
+        Path::new("~").join("Work").join("x").display().to_string()
     );
     assert_eq!(
         display_path(Path::new("/Users/personal/x"), &homes),
