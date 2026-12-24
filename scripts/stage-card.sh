@@ -37,6 +37,14 @@
 # commits a card leaves out on purpose.
 #
 # Usage: scripts/stage-card.sh [--skip-build] [--keep-current] [discriminator ...]
+#        scripts/stage-card.sh --app=<folder>
+#   --app          check a finished, signed app folder, such as the one in a
+#                  release's ck-aft-darwin-arm64.zip: its signature, the ONNX
+#                  Runtime and grammar loads, the debug symbols and the storage
+#                  floor. Unpack the dSYM of the same release to
+#                  target/release/aft.dSYM first. The app is not staged: a
+#                  card, its sidecar and ck-aft.current are about one file, and
+#                  the placer has no rule for a folder yet.
 #   --keep-current stage the card and its sidecars but leave ck-aft.current
 #                  naming the card it names now. Use it while a placement
 #                  window is armed for another card: the placer refuses a
@@ -50,6 +58,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CALLER_DIR="$PWD"
 cd "$REPO_ROOT"
 # shellcheck source=lib/ck-aft-signature.sh
 source "$REPO_ROOT/scripts/lib/ck-aft-signature.sh"
@@ -66,15 +75,71 @@ STAGING="${CK_STAGING_DIR:-$HOME/.local/share/cortexkit/staging}"
 DEPLOY="${CK_DEPLOY_PATH:-$HOME/.local/share/cortexkit/bin/ck-aft}"
 SKIP_BUILD=0
 KEEP_CURRENT=0
+APP=""
 DISCRIMINATORS=()
 for arg in "$@"; do
   case "$arg" in
     --skip-build) SKIP_BUILD=1 ;;
     --keep-current) KEEP_CURRENT=1 ;;
+    --app=*) APP="${arg#--app=}" ;;
     -h|--help) sed -n '2,/^set /p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit 0 ;;
     *) DISCRIMINATORS+=("$arg") ;;
   esac
 done
+
+# Refuse a card whose dSYM is another build's or has no debug info. Sets
+# DSYM_UUID. Usage: check_dsym <program> <dSYM>
+check_dsym() {
+  IMAGE_UUID="$(dwarfdump --uuid "$1" | awk 'NR == 1 { gsub(/-/, "", $2); print toupper($2) }')"
+  DSYM_UUID="$(dwarfdump --uuid "$2" | awk 'NR == 1 { gsub(/-/, "", $2); print toupper($2) }')"
+  if [ -z "$IMAGE_UUID" ] || [ -z "$DSYM_UUID" ] || [ "$IMAGE_UUID" != "$DSYM_UUID" ]; then
+    echo "stage-card: dSYM mismatch: card UUID ${IMAGE_UUID:-missing}, dSYM UUID ${DSYM_UUID:-missing}" >&2
+    return 1
+  fi
+  # A matching UUID does not prove the bundle carries DWARF. Symbolicate the
+  # executable's entry point (LC_MAIN) through it: a bundle with debug info
+  # names it `main`, an empty one echoes the raw address back.
+  DSYM_DWARF="$(find "$2/Contents/Resources/DWARF" -type f | head -1)"
+  ENTRY_OFF="$(otool -l "$1" | awk '/LC_MAIN/ { found = 1 } found && /entryoff/ { print $2; exit }')"
+  if [ -z "$DSYM_DWARF" ] || [ -z "$ENTRY_OFF" ] ||
+    ! atos -o "$DSYM_DWARF" -arch arm64 "$(printf '0x%x' $((0x100000000 + ENTRY_OFF)))" 2>/dev/null |
+    grep -q '^main '; then
+    echo "stage-card: dSYM $2 has no usable debug info (the entry point does not symbolicate)" >&2
+    return 1
+  fi
+}
+
+# Check a finished app where it lies. Its signature seals the whole folder, so
+# unlike a bare card it is never signed or changed here.
+check_app() {
+  local app program revision
+  app="$(cd "$CALLER_DIR" && ck_aft_whole "$1")"
+  program="$(ck_aft_program "$app")"
+  if [ "$(uname -s)" != Darwin ] || [ ! -d "$app" ] || [ ! -f "$program" ]; then
+    echo "stage-card: --app needs a Mac and an app folder with Contents/MacOS/ck-aft: $1" >&2
+    return 1
+  fi
+  ck_aft_check_signature "$app" stage-card || return 1
+  echo "==> smoke: ONNX Runtime load under the signed app"
+  ck_aft_smoke_onnx "$app" stage-card || return 1
+  ck_aft_smoke_grammar "$program" stage-card || return 1
+  check_dsym "$program" "$REPO_ROOT/target/release/aft.dSYM" || return 1
+  echo "    dSYM: matches the app's program (UUID $DSYM_UUID)"
+  ck_aft_check_storage_floor "$program" "$(ck_aft_default_storage_root)" || return 1
+  revision="$(ck_aft_card_revision "$program")"
+  echo "==> app: $app"
+  echo "    self-report: $("$program" --version 2>/dev/null | head -1) (source ${revision:-unknown})"
+}
+
+if [ -n "$APP" ]; then
+  if [ "$SKIP_BUILD" -eq 1 ] || [ "$KEEP_CURRENT" -eq 1 ] || [ "${#DISCRIMINATORS[@]}" -gt 0 ]; then
+    echo "stage-card: --app takes no other option" >&2
+    exit 2
+  fi
+  check_app "$APP" || exit 2
+  echo "stage-card: the app passed every check but is not staged: the placer has no rule for a card that is a folder" >&2
+  exit 4
+fi
 
 if [ -n "$(git status --porcelain)" ]; then
   echo "stage-card: working tree is dirty; a card must be cut from a committed tree" >&2
@@ -177,23 +242,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     exit 2
   fi
 
-  IMAGE_UUID="$(dwarfdump --uuid "$TMP" | awk 'NR == 1 { gsub(/-/, "", $2); print toupper($2) }')"
-  DSYM_UUID="$(dwarfdump --uuid "$DSYM" | awk 'NR == 1 { gsub(/-/, "", $2); print toupper($2) }')"
-  if [ -z "$IMAGE_UUID" ] || [ -z "$DSYM_UUID" ] || [ "$IMAGE_UUID" != "$DSYM_UUID" ]; then
-    echo "stage-card: dSYM mismatch: card UUID ${IMAGE_UUID:-missing}, dSYM UUID ${DSYM_UUID:-missing}" >&2
-    exit 2
-  fi
-  # A matching UUID does not prove the bundle carries DWARF. Symbolicate the
-  # executable's entry point (LC_MAIN) through it: a bundle with debug info
-  # names it `main`, an empty one echoes the raw address back.
-  DSYM_DWARF="$(find "$DSYM/Contents/Resources/DWARF" -type f | head -1)"
-  ENTRY_OFF="$(otool -l "$TMP" | awk '/LC_MAIN/ { found = 1 } found && /entryoff/ { print $2; exit }')"
-  if [ -z "$DSYM_DWARF" ] || [ -z "$ENTRY_OFF" ] ||
-    ! atos -o "$DSYM_DWARF" -arch arm64 "$(printf '0x%x' $((0x100000000 + ENTRY_OFF)))" 2>/dev/null |
-    grep -q '^main '; then
-    echo "stage-card: dSYM $DSYM has no usable debug info (the entry point does not symbolicate)" >&2
-    exit 2
-  fi
+  check_dsym "$TMP" "$DSYM" || exit 2
   DSYM_ROOT="${AFT_DSYM_DIR:-$HOME/.local/share/cortexkit/aft/dsym}"
   mkdir -p "$DSYM_ROOT"
   DSYM_DEST="$DSYM_ROOT/$DSYM_UUID"

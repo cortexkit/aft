@@ -4125,7 +4125,7 @@ pub async fn macos_permissions(
     };
     let _serial = MACOS_CARDS_LOCK.lock().await;
     let stamp = identity.scope.as_ref().expect("consent route is stamped");
-    let program = "ck-aft";
+    let program = crate::pinned_executable::listed_name();
     for observation in observations {
         let folder = observation.folder.to_string_lossy().into_owned();
         let read_db = Arc::clone(&db);
@@ -4160,7 +4160,7 @@ pub async fn macos_permissions(
         let id = match id {
             Some(id) => id,
             None => {
-                let params = macos_request_params(&folder, program, "System Settings → Privacy & Security → Files and Folders: allow ck-aft access to this folder, then retry.");
+                let params = macos_request_params(&folder, program, &format!("System Settings → Privacy & Security → Files and Folders: allow {program} access to this folder, then retry."));
                 let result = tokio::time::timeout(
                     UNARY_TIMEOUT,
                     transport.call(ConsentCall {

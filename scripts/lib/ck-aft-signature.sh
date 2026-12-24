@@ -14,11 +14,19 @@
 # AFT needs it to load the ONNX Runtime library downloaded from Microsoft's
 # releases, which is signed without a Team ID and would otherwise be refused.
 #
+# On macOS arm64 the module can also be an app folder, such as Code Tools.app,
+# with the program at Contents/MacOS/ck-aft. The same rule holds for it with one
+# difference: its identifier is the app's. Its signature names the Info.plist and
+# every other file in the folder, so the functions below take the folder and
+# check it whole.
+#
 # The identity for a daemon staged on a developer's Mac (stage-card.sh) comes
 # from CK_AFT_SIGN_IDENTITY, else the first valid "Apple Development:" identity
 # in the login keychain. It is never committed.
 
 CK_AFT_IDENTIFIER="ck-aft"
+# The app's identifier in cortexkit/commons, .github/actions/macos-module-app/modules.json.
+CK_AFT_APP_IDENTIFIER="io.cortexkit.code-tools"
 # CortexKit's Apple developer team. It is public: every signature names it.
 # shellcheck disable=SC2034 # The release signing script reads it too.
 CK_AFT_TEAM="5R5846NBPW"
@@ -26,6 +34,43 @@ CK_AFT_ENTITLEMENTS="${CK_AFT_ENTITLEMENTS:-$(cd "$(dirname "${BASH_SOURCE[0]}")
 CK_AFT_EXCEPTION="com.apple.security.cs.disable-library-validation"
 # Overridable so the release scripts can be tested on Linux.
 CK_AFT_PLIST_BUDDY="${CK_AFT_PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
+
+# Print what has to be checked as one piece for a module path: the app folder,
+# when the path is one or leads to a program inside one, else the path itself.
+# An installed app is started through a link, so links are followed.
+ck_aft_whole() {
+  python3 - "$1" <<'PY'
+import os, sys
+given = sys.argv[1]
+real = os.path.realpath(given)
+macos, contents = os.path.dirname(real), os.path.dirname(os.path.dirname(real))
+app = os.path.dirname(contents)
+if os.path.isdir(real):
+    print(real)
+elif os.path.basename(macos) == "MacOS" and os.path.basename(contents) == "Contents" and app.endswith(".app"):
+    print(app)
+else:
+    print(given)
+PY
+}
+
+# Print the program itself: the one inside an app folder, else the path.
+ck_aft_program() {
+  if [ -d "$1" ]; then
+    printf '%s/Contents/MacOS/ck-aft\n' "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Print the identifier that a module must be signed with.
+ck_aft_expected_identifier() {
+  if [ -d "$1" ]; then
+    printf '%s\n' "$CK_AFT_APP_IDENTIFIER"
+  else
+    printf '%s\n' "$CK_AFT_IDENTIFIER"
+  fi
+}
 
 # Resolve the team signing identity, or fail with the reason.
 ck_aft_sign_identity() {
@@ -75,7 +120,7 @@ ck_aft_sign_release() {
 
 # Read back the signed bytes, including all entitlements, before publication.
 # <team> is "none" (ad hoc allowed), "any" (some team), or an exact team ID.
-# Usage: ck_aft_check_binary_signature <binary> <error-prefix> <identifier> <team>
+# Usage: ck_aft_check_binary_signature <binary-or-app> <error-prefix> <identifier> <team>
 ck_aft_check_binary_signature() {
   local binary="$1" prefix="$2" identifier="$3" required_team="$4"
   local details entitlements_xml flags plist keys key team
@@ -92,6 +137,11 @@ ck_aft_check_binary_signature() {
 
   if ! printf '%s\n' "$details" | grep -qx "Identifier=$identifier"; then
     echo "$prefix: signature identifier is not $identifier" >&2
+    return 1
+  fi
+  # The later checks start this program, so it must be the one that was signed.
+  if [ -d "$binary" ] && ! printf '%s\n' "$details" | grep -q '^Executable=.*/Contents/MacOS/ck-aft$'; then
+    echo "$prefix: the app's program is not Contents/MacOS/ck-aft" >&2
     return 1
   fi
   team="$(printf '%s\n' "$details" | sed -n 's/^TeamIdentifier=//p')"
@@ -141,7 +191,7 @@ ck_aft_check_binary_signature() {
 
 # Daemon permissions are keyed to identifier plus team, so ad hoc is forbidden.
 ck_aft_check_signature() {
-  ck_aft_check_binary_signature "$1" "$2" "$CK_AFT_IDENTIFIER" any
+  ck_aft_check_binary_signature "$1" "$2" "$(ck_aft_expected_identifier "$1")" any
 }
 
 # A build may be ad hoc, but never relaxes the runtime or entitlement checks.
@@ -149,11 +199,17 @@ ck_aft_check_build_signature() {
   ck_aft_check_binary_signature "$1" "$2" aft none
 }
 
+# The release workflow's trial runs also make an app without a certificate, signed
+# ad hoc. Its identifier, runtime and entitlements must be those of a release.
+ck_aft_check_rehearsal_app_signature() {
+  ck_aft_check_binary_signature "$1" "$2" "$CK_AFT_APP_IDENTIFIER" none
+}
+
 # Published bytes: CortexKit's team is not enough, because its development
 # certificates carry the same team and Gatekeeper refuses their downloads.
 ck_aft_check_release_signature() {
   local binary="$1" prefix="$2" details
-  ck_aft_check_binary_signature "$binary" "$prefix" "$CK_AFT_IDENTIFIER" "$CK_AFT_TEAM" || return 1
+  ck_aft_check_binary_signature "$binary" "$prefix" "$(ck_aft_expected_identifier "$binary")" "$CK_AFT_TEAM" || return 1
   # Authorities and timestamps appear only at this verbosity.
   details="$(codesign -d --verbose=2 "$binary" 2>&1)" || {
     echo "$prefix: signature unreadable: codesign -d failed for $binary" >&2
@@ -167,6 +223,23 @@ ck_aft_check_release_signature() {
     echo "$prefix: signature has no secure timestamp" >&2
     return 1
   fi
+}
+
+# Debug symbols are found by the program's UUID, which signing must not change.
+# Usage: ck_aft_check_dsym <binary-or-app> <aft.dSYM>
+ck_aft_check_dsym() {
+  local binary_uuid dsym_uuid
+  binary_uuid="$(ck_aft_uuids "$(ck_aft_program "$1")")"
+  dsym_uuid="$(ck_aft_uuids "$2")"
+  if [ -z "$binary_uuid" ] || [ "$binary_uuid" != "$dsym_uuid" ]; then
+    echo "::error::the dSYM doesn't match the signed program: program ${binary_uuid:-has no UUID}, dSYM ${dsym_uuid:-has no UUID}" >&2
+    return 1
+  fi
+  echo "    dSYM matches the signed program: $binary_uuid"
+}
+
+ck_aft_uuids() {
+  xcrun dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | sort
 }
 
 # Keep the first cleanup failure fatal even if a retry can remove the directory.
@@ -205,7 +278,7 @@ ck_aft_cleanup_onnx_smoke() {
 # A flags-only check would pass a binary whose semantic search is dead.
 # Runs `warmup --only semantic` on a one-file project with an isolated HOME and
 # storage, pointing ORT_DYLIB_PATH at an installed runtime.
-# Usage: ck_aft_smoke_onnx <binary> <error-prefix>
+# Usage: ck_aft_smoke_onnx <binary-or-app> <error-prefix>
 ck_aft_smoke_onnx() {
   local binary="$1" prefix="$2"
   local ort="${CK_SMOKE_ORT_DYLIB:-$HOME/.local/share/cortexkit/aft/onnxruntime/1.24.4/libonnxruntime.dylib}"
@@ -230,8 +303,15 @@ ck_aft_smoke_onnx() {
   cp -Rc "$models" "$work/storage/semantic/models" 2>/dev/null || cp -R "$models" "$work/storage/semantic/models"
   # Keep test-launched executables visibly separate from fleet daemons in
   # Activity Monitor, even when the signed candidate itself is named ck-aft.
-  cp "$binary" "$work/ckdev-aft"
-  chmod 755 "$work/ckdev-aft"
+  if [ -d "$binary" ]; then
+    # macOS kills a copy of an app's program that lacks the app around it. The
+    # link stands for the one through which an installed app is started.
+    cp -R "$binary" "$work/ckdev-aft.app"
+    ln -s "$(ck_aft_program "$work/ckdev-aft.app")" "$work/ckdev-aft"
+  else
+    cp "$binary" "$work/ckdev-aft"
+    chmod 755 "$work/ckdev-aft"
+  fi
 
   status=0
   output="$(env -i PATH=/usr/bin:/bin HOME="$work/home" AFT_STORAGE_DIR="$work/storage" \
