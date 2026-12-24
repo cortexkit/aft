@@ -8,18 +8,17 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-macro_rules! file {
-    ($name:literal) => {
-        include_str!(concat!(
-            "../../tests/fixtures/secret/secret-use-fleet-v1-pretag/",
-            $name
-        ))
-    };
-}
-const SUMS: &str = file!("SHA256SUMS");
+const SUMS: &str =
+    include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/SHA256SUMS");
 const FILES: [(&str, &str); 2] = [
-    ("README.md", file!("README.md")),
-    ("samples.json", file!("samples.json")),
+    (
+        "README.md",
+        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/README.md"),
+    ),
+    (
+        "samples.json",
+        include_str!("../../tests/fixtures/secret/secret-use-fleet-v1-pretag/samples.json"),
+    ),
 ];
 
 #[test]
@@ -139,7 +138,10 @@ async fn request(vault: &Arc<Recorded>) -> End {
 
 #[tokio::test(start_paused = true)]
 async fn every_recorded_use_of_a_key_ends_as_the_vault_means_it() {
-    let cases: Vec<Value> = serde_json::from_str(file!("samples.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../tests/fixtures/secret/secret-use-fleet-v1-pretag/samples.json"
+    ))
+    .unwrap();
     let mut keys = 0;
     for case in &cases {
         let name = case["case"].as_str().unwrap();

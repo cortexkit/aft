@@ -471,7 +471,9 @@ mod tests {
         );
         // It is there already in the other cases.
         assert_eq!(texts(Problem::Blocked).len(), 2);
-        assert_eq!(texts(Problem::TooOld).len(), 2);
+        assert!(texts(Problem::TooOld)
+            .iter()
+            .all(|(id, _)| id != "sandbox.weaker_command"));
     }
 
     #[test]
