@@ -121,7 +121,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         ),
         Problem::TooOld => (
             "The program `bubblewrap` here is too old.",
-            Some("A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is."),
+            None,
             "bubblewrap_too_old",
         ),
     };
@@ -145,6 +145,19 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
             Vec::new(),
         ),
     ];
+    if problem == Problem::TooOld {
+        // Right after the cause, but on its own: a finding's text ends at 200
+        // characters, and together they are longer.
+        findings.insert(
+            1,
+            super::finding(
+                "sandbox.weaker_advice",
+                Severity::Warning,
+                "A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.",
+                Vec::new(),
+            ),
+        );
+    }
     if let Some(command) = command {
         findings.push(super::finding(
             "sandbox.weaker_command",
@@ -292,12 +305,17 @@ mod tests {
             (Problem::Missing, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing.", true),
             (Problem::Blocked, false, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", false),
             (Problem::Blocked, true, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", true),
-            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.", false),
-            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.", false),
+            (Problem::TooOld, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old.", false),
+            (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old.", false),
         ] {
+            let mut expected = expected(warning, commands);
+            if problem == Problem::TooOld {
+                let advice = "A later main version of this Linux system should bring a newer one. Until then, you can use CortexKit as it is.";
+                expected.insert(1, ("sandbox.weaker_advice".to_owned(), advice.to_owned()));
+            }
             assert_eq!(
                 found(problem, ubuntu(restricted)),
-                expected(warning, commands),
+                expected,
                 "{problem:?} ubuntu={restricted}"
             );
         }
