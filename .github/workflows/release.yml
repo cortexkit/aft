@@ -1247,6 +1247,11 @@ jobs:
           bun run --cwd packages/aft-bridge build
           bun run --filter '*' build
 
+      # The rehearsal version has no release notes file yet, so this leaves
+      # that version out. A tag run (publish-npm below) fails instead.
+      - name: Generate Pi extension changelog
+        run: node scripts/build-pi-changelog.mjs --allow-missing-version
+
       - name: Rehearse every npm package
         run: |
           # The Windows packages were dry-packed during validation above.
@@ -1372,6 +1377,11 @@ jobs:
 
       - name: Sync versions from tag
         run: node scripts/version-sync.mjs --from-tag
+
+      # Pi shows this file under "Extension Updates" after an upgrade. It is
+      # generated here, never committed, and packed into the tarball below.
+      - name: Generate Pi extension changelog
+        run: node scripts/build-pi-changelog.mjs
 
       - name: Validate packages
         run: node scripts/validate-packages.mjs --check-platform-packs

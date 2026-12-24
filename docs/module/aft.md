@@ -595,6 +595,16 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** to new sessions
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
+### `/bash/match_unreadable_text`
+
+**Check unreadable commands by text.** In OpenCode 2, check a shell command that AFT cannot read against your permission rules by its text instead of always asking you.
+
+- **Values:** `true` or `false`
+- **Default:** `false`
+- **Set in:** your user settings only
+- **Applies:** at once
+- **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
+
 ### `/bash/db_schema_hints`
 
 **Database schema hints.** Add a database schema hint when a command fails on a missing SQLite table or column. This doesn't work on Windows.
@@ -1806,6 +1816,10 @@ As `/bash/subagent_background`, for one coding app only.
 ### `/harnesses/bash/detach_on_user_message`
 
 As `/bash/detach_on_user_message`, for one coding app only.
+
+### `/harnesses/bash/match_unreadable_text`
+
+As `/bash/match_unreadable_text`, for one coding app only.
 
 ### `/harnesses/bash/db_schema_hints`
 
