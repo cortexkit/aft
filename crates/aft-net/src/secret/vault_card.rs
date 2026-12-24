@@ -22,8 +22,8 @@ pub const ASK_INTERVAL: Duration = Duration::from_secs(2);
 /// example because it restarts.
 const WAITING_FAULT_LIMIT: Duration = Duration::from_secs(60);
 
-/// How long AFT asks again for an error it doesn't know that the vault calls
-/// transient, when no card has been seen yet.
+/// How long AFT asks again while no card is open, for an error it doesn't know
+/// that the vault calls transient and for a card the vault couldn't save.
 const TRANSIENT_FAULT_LIMIT: Duration = Duration::from_secs(10);
 
 /// The allowed difference between the vault's clock and this one.
@@ -44,6 +44,9 @@ pub enum VaultFault {
         /// Why the vault files no card, when it says so.
         reason: Option<RefusalReason>,
     },
+    /// The use needs a person's yes, but the vault couldn't save a card, so
+    /// nobody will be asked.
+    NoCardSaved,
     /// The reply doesn't match the contract.
     UnreadableReply,
     /// AFT couldn't reach the vault at all.
@@ -77,6 +80,7 @@ impl VaultFault {
     pub fn code(&self) -> &str {
         match self {
             Self::Refused { code, .. } => code,
+            Self::NoCardSaved => "no_card_saved",
             Self::UnreadableReply => "unreadable_reply",
             Self::NoRoute => "no_route",
             Self::Transport => "transport",
@@ -86,12 +90,18 @@ impl VaultFault {
     fn may_pass(&self) -> bool {
         match self {
             Self::Refused { transient, .. } => *transient,
-            Self::UnreadableReply | Self::NoRoute | Self::Transport => true,
+            Self::NoCardSaved | Self::UnreadableReply | Self::NoRoute | Self::Transport => true,
         }
     }
 
-    fn unknown_transient(&self) -> bool {
-        matches!(self, Self::Refused { code, transient: true, .. } if code != "store_error")
+    fn may_pass_soon(&self) -> bool {
+        match self {
+            Self::NoCardSaved => true,
+            Self::Refused {
+                code, transient, ..
+            } => *transient && code != "store_error",
+            _ => false,
+        }
     }
 }
 
@@ -111,27 +121,25 @@ pub enum Step {
 /// What one request has seen while it repeats its question.
 #[derive(Debug, Default)]
 pub struct VaultCardWait {
-    seen: bool,
-    open: Option<(String, Option<u64>)>,
+    waiting: bool,
+    last_card: Option<(String, Option<u64>)>,
     failing_since: Option<Instant>,
 }
 
 impl VaultCardWait {
-    /// Whether the vault has reported an open card to this request.
+    /// Whether a card is open, so that a person can answer this request.
     pub fn waiting(&self) -> bool {
-        self.seen
+        self.waiting
     }
 
     /// The vault says that a card is open.
     pub fn card(&mut self, card: &FiledCard, now_ms: u64) -> Step {
-        self.seen = true;
+        self.waiting = true;
         self.failing_since = None;
-        // An older vault sends no id, and a newer one leaves it out when it
-        // couldn't save the card. Both cases are settled by asking again.
         let Some(id) = &card.request_id else {
             return Step::AskAgain;
         };
-        if let Some((open, expires)) = &self.open {
+        if let Some((open, expires)) = &self.last_card {
             // The first ask after a card's end files a new card. Before that
             // time a new id means that another command of the same chat used
             // up a one-time yes, so this request goes on with the new card.
@@ -142,28 +150,30 @@ impl VaultCardWait {
                 return Step::Expired;
             }
         }
-        self.open = Some((id.clone(), card.expires_at_ms));
+        self.last_card = Some((id.clone(), card.expires_at_ms));
         Step::AskAgain
     }
 
     /// The vault gave no release and no card.
     pub fn fault(&mut self, fault: &VaultFault) -> Step {
+        if self.waiting && *fault == VaultFault::NoCardSaved {
+            // The card this request waited for is gone.
+            self.waiting = false;
+            self.failing_since = None;
+        }
         if let VaultFault::Refused { code, reason, .. } = fault {
             if code == "pending_limit" {
                 return match reason {
                     Some(RefusalReason::Declined) => Step::Declined,
                     Some(RefusalReason::Expired) => Step::Expired,
-                    // A vault that sends no ids doesn't send reasons either:
-                    // after an open card, its refusal to file is the no. A
-                    // vault that sends ids would have named the reason.
-                    None if self.seen && self.open.is_none() => Step::Declined,
+                    // Too many cards are open.
                     None => Step::GiveUp,
                 };
             }
         }
-        let limit = if self.seen && fault.may_pass() {
+        let limit = if self.waiting && fault.may_pass() {
             WAITING_FAULT_LIMIT
-        } else if fault.unknown_transient() {
+        } else if fault.may_pass_soon() {
             TRANSIENT_FAULT_LIMIT
         } else {
             return Step::GiveUp;
@@ -199,9 +209,8 @@ mod tests {
     }
 
     #[test]
-    fn a_no_is_recognised_by_its_reason_or_by_a_card_without_ids_seen_before() {
+    fn only_its_reason_tells_a_no_from_too_many_open_cards() {
         let limit = |reason| refused("pending_limit", true, reason);
-        // Without a card seen before, only the reason can tell a no from "too many".
         assert_eq!(
             VaultCardWait::default().fault(&limit(Some(RefusalReason::Declined))),
             Step::Declined
@@ -212,17 +221,9 @@ mod tests {
         );
         assert_eq!(VaultCardWait::default().fault(&limit(None)), Step::GiveUp);
 
-        let mut older = VaultCardWait::default();
-        assert_eq!(older.card(&FiledCard::default(), 0), Step::AskAgain);
-        assert_eq!(older.fault(&limit(None)), Step::Declined);
-
-        let mut newer = VaultCardWait::default();
-        assert_eq!(newer.card(&card("a", HOUR), 0), Step::AskAgain);
-        assert_eq!(
-            newer.fault(&limit(None)),
-            Step::GiveUp,
-            "a vault that sends ids names a no, so this is too many open cards"
-        );
+        let mut wait = VaultCardWait::default();
+        assert_eq!(wait.card(&card("a", HOUR), 0), Step::AskAgain);
+        assert_eq!(wait.fault(&limit(None)), Step::GiveUp);
     }
 
     #[test]
@@ -251,12 +252,12 @@ mod tests {
             refused("grant_revocations_pending", true, None),
         ] {
             let mut wait = VaultCardWait::default();
-            wait.card(&FiledCard::default(), 0);
+            wait.card(&card("a", HOUR), 0);
             assert_eq!(wait.fault(&fault), Step::AskAgain);
             tokio::time::advance(Duration::from_secs(59)).await;
             assert_eq!(wait.fault(&fault), Step::AskAgain);
             // A good answer starts the minute again.
-            wait.card(&FiledCard::default(), 0);
+            wait.card(&card("a", HOUR), 0);
             tokio::time::advance(Duration::from_secs(30)).await;
             assert_eq!(wait.fault(&fault), Step::AskAgain);
             tokio::time::advance(Duration::from_secs(60)).await;
@@ -286,6 +287,32 @@ mod tests {
             VaultCardWait::default().fault(&refused("later_code", false, None)),
             Step::GiveUp
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_card_that_was_not_saved_ends_the_wait_after_ten_seconds() {
+        let gone = VaultFault::NoCardSaved;
+        for seen in [false, true] {
+            let mut wait = VaultCardWait::default();
+            if seen {
+                wait.card(&card("a", HOUR), 0);
+                // A restart just before must not shorten the ten seconds.
+                assert_eq!(wait.fault(&VaultFault::Transport), Step::AskAgain);
+                tokio::time::advance(Duration::from_secs(30)).await;
+                assert!(wait.waiting());
+            }
+            assert_eq!(wait.fault(&gone), Step::AskAgain);
+            assert!(!wait.waiting(), "nobody is asked");
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert_eq!(wait.fault(&gone), Step::AskAgain);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(wait.fault(&gone), Step::GiveUp);
+        }
+        // A card that is saved after all is waited for like any other.
+        let mut wait = VaultCardWait::default();
+        assert_eq!(wait.fault(&gone), Step::AskAgain);
+        assert_eq!(wait.card(&card("a", HOUR), 0), Step::AskAgain);
+        assert!(wait.waiting());
     }
 
     #[test]

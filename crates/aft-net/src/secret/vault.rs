@@ -75,7 +75,8 @@ pub enum UseAnswer {
     Released(ReleasedApiKey),
     /// The vault is waiting for the user's answer.
     ApprovalRequired(ApprovalRequest),
-    /// The vault filed the approval card itself: repeat the same request.
+    /// The vault filed the approval card itself, and it is open: repeat the
+    /// same request.
     CardFiled(FiledCard),
     /// The vault has no key for this use. Forwarding the literal placeholder
     /// reveals no key. A vault that gives no reason, or one that AFT doesn't
@@ -290,8 +291,11 @@ impl SecretVault for SubcSecretVault {
             Ok(SecretUseAnswer::Reply(SecretUseReply::ApprovalRequired(request))) => {
                 UseAnswer::ApprovalRequired(request)
             }
-            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card))) => {
+            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card))) if card.is_open() => {
                 UseAnswer::CardFiled(card)
+            }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(_))) => {
+                UseAnswer::Failed(VaultFault::NoCardSaved)
             }
             Ok(SecretUseAnswer::Reply(SecretUseReply::ReleasedLogin(_))) => {
                 UseAnswer::Failed(VaultFault::UnreadableReply)

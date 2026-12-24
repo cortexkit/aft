@@ -96,10 +96,12 @@ fn released() -> UseAnswer {
     ))
 }
 
-fn filed(card: Option<(&str, u64)>) -> UseAnswer {
+const CARD: &str = "card-a";
+
+fn filed(id: &str, expires_at_ms: u64) -> UseAnswer {
     UseAnswer::CardFiled(FiledCard {
-        request_id: card.map(|(id, _)| id.into()),
-        expires_at_ms: card.map(|(_, expires)| expires),
+        request_id: Some(id.into()),
+        expires_at_ms: Some(expires_at_ms),
     })
 }
 
@@ -125,8 +127,15 @@ async fn run(vault: &Arc<Vault>, reference: &str) -> Result<UseAnswer, UseError>
 
 #[tokio::test(start_paused = true)]
 async fn a_key_is_released_after_waiting_for_a_card_the_vault_filed() {
-    for card in [None, Some(("card-a", u64::MAX))] {
-        let vault = Vault::new(move |count, _| if count < 4 { filed(card) } else { released() });
+    // A card with an id is open, even if the vault doesn't say until when.
+    for expires_at_ms in [None, Some(u64::MAX)] {
+        let vault = Vault::new(move |count, _| match count {
+            1..=3 => UseAnswer::CardFiled(FiledCard {
+                request_id: Some(CARD.into()),
+                expires_at_ms,
+            }),
+            _ => released(),
+        });
         let secrets = secrets(&vault, "released");
         let seen = Mutex::new(Vec::new());
         let connections = Mutex::new(Vec::new());
@@ -150,7 +159,7 @@ async fn a_key_is_released_after_waiting_for_a_card_the_vault_filed() {
                         .any(|stamp| stamp.scope_ref == "released"));
                     async { Ok(()) }
                 },
-                |metadata: ApprovalMetadata| seen.lock().unwrap().push(metadata),
+                |metadata: Option<ApprovalMetadata>| seen.lock().unwrap().push(metadata),
             )
             .await
             .unwrap();
@@ -167,11 +176,10 @@ async fn a_key_is_released_after_waiting_for_a_card_the_vault_filed() {
             .any(|stamp| stamp.scope_ref == "released"));
         let seen = seen.into_inner().unwrap();
         assert_eq!(seen.len(), 2, "{seen:?}");
-        assert_eq!((seen[0].granted, seen[1].granted), (false, true));
-        for metadata in seen {
-            assert!(metadata.filed_by_vault);
-            assert_eq!(metadata.request_id.as_deref(), card.map(|(id, _)| id));
-        }
+        let metadata = seen[0].as_ref().unwrap();
+        assert!(metadata.filed_by_vault);
+        assert_eq!(metadata.request_id.as_deref(), Some(CARD));
+        assert!(seen[1].is_none(), "a released key names no open card");
     }
 }
 
@@ -180,18 +188,6 @@ async fn a_no_and_an_expired_card_end_the_wait_like_an_answer_to_a_card_of_aft()
     let now = now_ms();
     type Case = (Box<dyn Fn(usize) -> UseAnswer + Send + Sync>, bool, usize);
     let cases: Vec<Case> = vec![
-        // An older vault: the refusal to file another card is the no.
-        (
-            Box::new(|count| {
-                if count < 3 {
-                    filed(None)
-                } else {
-                    too_many(None)
-                }
-            }),
-            true,
-            3,
-        ),
         // The vault names the no, also when this request saw no card before.
         (
             Box::new(|_| too_many(Some(RefusalReason::Declined))),
@@ -206,8 +202,8 @@ async fn a_no_and_an_expired_card_end_the_wait_like_an_answer_to_a_card_of_aft()
         // A new card after the end of the old one: this request waited for the old one.
         (
             Box::new(move |count| match count {
-                1 => filed(Some(("card-a", now))),
-                _ => filed(Some(("card-b", now + 600_000))),
+                1 => filed("card-a", now),
+                _ => filed("card-b", now + 600_000),
             }),
             false,
             2,
@@ -228,7 +224,7 @@ async fn a_no_and_an_expired_card_end_the_wait_like_an_answer_to_a_card_of_aft()
 
 #[tokio::test(start_paused = true)]
 async fn too_many_open_cards_is_not_taken_for_a_no() {
-    for (first, asks) in [(None, 1), (Some(filed(Some(("card-a", u64::MAX)))), 2)] {
+    for (first, asks) in [(None, 1), (Some(filed("card-a", u64::MAX)), 2)] {
         let first = Mutex::new(first);
         let vault = Vault::new(move |_, _| first.lock().unwrap().take().unwrap_or(too_many(None)));
         let answer = run(&vault, "limit").await.unwrap();
@@ -243,8 +239,8 @@ async fn too_many_open_cards_is_not_taken_for_a_no() {
 #[tokio::test(start_paused = true)]
 async fn a_one_time_yes_used_by_another_command_leaves_this_request_waiting() {
     let vault = Vault::new(|count, _| match count {
-        1 | 2 => filed(Some(("card-a", u64::MAX))),
-        3 => filed(Some(("card-b", u64::MAX))),
+        1 | 2 => filed("card-a", u64::MAX),
+        3 => filed("card-b", u64::MAX),
         _ => released(),
     });
     let ids = Mutex::new(Vec::new());
@@ -255,8 +251,8 @@ async fn a_one_time_yes_used_by_another_command_leaves_this_request_waiting() {
             |_| Ok(()),
             |_| Ok(()),
             |_| async { Ok(()) },
-            |metadata: ApprovalMetadata| {
-                if !metadata.granted {
+            |metadata: Option<ApprovalMetadata>| {
+                if let Some(metadata) = metadata {
                     ids.lock().unwrap().push(metadata.request_id.unwrap());
                 }
             },
@@ -270,14 +266,14 @@ async fn a_one_time_yes_used_by_another_command_leaves_this_request_waiting() {
 #[tokio::test(start_paused = true)]
 async fn a_vault_that_is_gone_for_twenty_seconds_does_not_end_the_wait() {
     let vault = Vault::new(|_, since| match since.as_secs() {
-        0..=3 => filed(None),
+        0..=3 => filed(CARD, u64::MAX),
         4..=23 => UseAnswer::Failed(VaultFault::Transport),
         24..=29 => UseAnswer::Failed(VaultFault::Refused {
             code: "grant_revocations_pending".into(),
             transient: true,
             reason: None,
         }),
-        30..=39 => filed(None),
+        30..=39 => filed(CARD, u64::MAX),
         _ => released(),
     });
     assert!(matches!(
@@ -291,12 +287,50 @@ async fn a_vault_that_is_gone_for_twenty_seconds_does_not_end_the_wait() {
     );
 
     let vault = Vault::new(|count, _| match count {
-        1 => filed(None),
+        1 => filed(CARD, u64::MAX),
         _ => UseAnswer::Failed(VaultFault::Transport),
     });
     let answer = run(&vault, "gone").await.unwrap();
     assert!(matches!(answer, UseAnswer::Failed(VaultFault::Transport)));
     assert_eq!(vault.asks().last(), Some(&62));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_without_a_saved_card_is_never_shown_as_waiting_and_refuses_soon() {
+    for (answers, asks) in [
+        // No card at all, and a card that the vault lost after four seconds.
+        (vec![], 6),
+        (vec![filed(CARD, u64::MAX), filed(CARD, u64::MAX)], 8),
+    ] {
+        let cards = answers.len();
+        let answers = Mutex::new(answers);
+        let vault = Vault::new(move |_, _| {
+            let card = answers.lock().unwrap().pop();
+            card.unwrap_or(UseAnswer::Failed(VaultFault::NoCardSaved))
+        });
+        let secrets = secrets(&vault, "unsaved");
+        let answer = secrets
+            .use_planned_with_metadata(
+                "test",
+                &target(),
+                |_| Ok(()),
+                |_| Ok(()),
+                |_| {
+                    let waiting = vault.asks().len() <= cards;
+                    assert_eq!(secrets.waiting(), usize::from(waiting));
+                    assert_eq!(secrets.activity().snapshot().0, waiting);
+                    async { Ok(()) }
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&answer, UseAnswer::Failed(fault) if fault.code() == "no_card_saved"),
+            "{answer:?}"
+        );
+        assert_eq!(vault.asks().len(), asks);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -328,7 +362,7 @@ async fn an_unknown_transient_error_before_a_card_is_asked_again_for_ten_seconds
 
 #[tokio::test(start_paused = true)]
 async fn stopping_the_command_or_ending_its_scope_stops_the_asking() {
-    let vault = Vault::new(|_, _| filed(None));
+    let vault = Vault::new(|_, _| filed(CARD, u64::MAX));
     let stopped = Arc::new(AtomicBool::new(false));
     let check = stopped.clone();
     let secrets =
@@ -342,7 +376,7 @@ async fn stopping_the_command_or_ending_its_scope_stops_the_asking() {
     assert!(matches!(answer, Err(UseError::Unavailable)), "{answer:?}");
     assert_eq!(vault.asks(), [0, 2, 4]);
 
-    let vault = Vault::new(|_, _| filed(None));
+    let vault = Vault::new(|_, _| filed(CARD, u64::MAX));
     let (answer, ()) = tokio::join!(run(&vault, "revoked"), async {
         tokio::time::sleep(Duration::from_secs(5)).await;
         consent::revoke_scope(scope("another").stamp());
@@ -355,7 +389,7 @@ async fn stopping_the_command_or_ending_its_scope_stops_the_asking() {
 
 #[tokio::test(start_paused = true)]
 async fn a_dropped_wait_asks_no_more_and_leaves_no_status() {
-    let vault = Vault::new(|_, _| filed(None));
+    let vault = Vault::new(|_, _| filed(CARD, u64::MAX));
     let secrets = secrets(&vault, "dropped");
     let label = target();
     assert!(tokio::time::timeout(
@@ -373,7 +407,13 @@ async fn a_dropped_wait_asks_no_more_and_leaves_no_status() {
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_target_is_tried_again_and_never_risks_a_release() {
     // One failed attempt to connect.
-    let vault = Vault::new(|count, _| if count < 3 { filed(None) } else { released() });
+    let vault = Vault::new(|count, _| {
+        if count < 3 {
+            filed(CARD, u64::MAX)
+        } else {
+            released()
+        }
+    });
     let attempts = AtomicUsize::new(0);
     let answer = secrets(&vault, "target")
         .use_in_request("test", &target(), |_| {
@@ -392,7 +432,7 @@ async fn an_unreachable_target_is_tried_again_and_never_risks_a_release() {
 
     // A target that stays away, refusing at once or not answering at all.
     for hangs in [false, true] {
-        let vault = Vault::new(|_, _| filed(None));
+        let vault = Vault::new(|_, _| filed(CARD, u64::MAX));
         let started = Instant::now();
         let answer = secrets(&vault, "target")
             .use_in_request("test", &target(), |_| async move {
