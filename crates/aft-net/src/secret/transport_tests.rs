@@ -677,7 +677,12 @@ fn local_use_lane_preserves_tagged_sudo_bytes_and_refuses_proxy_targets() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);
     let _reply = transport
-        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .dispatch_typed(
+            SECRET_USE,
+            Value::Null,
+            Some(request),
+            Some(principal("aft")),
+        )
         .unwrap_or_else(|_| panic!("tagged local-use request must reach the transport"));
     let bytes = serde_json::to_vec(&daemon.state.lock().unwrap().params[0]).unwrap();
     assert_eq!(
@@ -701,7 +706,12 @@ fn local_use_lane_preserves_tagged_sudo_bytes_and_refuses_proxy_targets() {
     )
     .unwrap();
     assert!(transport
-        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .dispatch_typed(
+            SECRET_USE,
+            Value::Null,
+            Some(request),
+            Some(principal("aft"))
+        )
         .is_err());
     assert_eq!(daemon.state.lock().unwrap().calls, 1);
 }
