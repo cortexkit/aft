@@ -96,13 +96,17 @@ impl Computer {
         text.lines().map(str::to_string).collect()
     }
 
-    /// The requests that arrived for the bot since the last call.
-    fn posted(&self) -> Vec<Value> {
+    /// The requests that arrived for the bot since the last call, each with the
+    /// whole message in which the daemon gets it and the frozen arguments.
+    fn posted(&self) -> Vec<(Value, String)> {
         let mut frames = self.holder.captured.lock().unwrap();
         frames
             .drain(..)
             .filter(|frame| frame.on_route)
-            .map(|frame| serde_json::from_slice(&frame.body).unwrap())
+            .map(|frame| {
+                let message = String::from_utf8(frame.wire_body).unwrap();
+                (serde_json::from_slice(&frame.body).unwrap(), message)
+            })
             .collect()
     }
 }
@@ -150,13 +154,15 @@ fn the_bot_writes_to_a_renamed_or_transferred_repository() {
         let (code, error) = computer.gh(cwd, env, args);
         let posted = computer.posted();
         assert_eq!(posted.len(), 1, "{args:?}: {error}");
-        assert_eq!(posted[0]["repository"], json!(REPOSITORY), "{args:?}");
+        let (request, message) = &posted[0];
+        assert_eq!(request["repository"], json!(REPOSITORY), "{args:?}");
         if args[0] == "issue" {
             assert_eq!(code, Some(0), "{args:?}: {error}");
-            assert_eq!(posted[0]["body"]["body"], json!(link), "the text stays");
+            assert_eq!(request["body"]["body"], json!(link), "the text stays");
         }
-        let frozen = posted[0]["invocation"]["args"].to_string();
-        assert!(frozen.contains(REPOSITORY), "{frozen}");
+        for former in ["\"cortexkit/former\"", "\"Person/Moved\""] {
+            assert!(!message.contains(former), "{message}");
+        }
         assert_eq!(computer.lines("ran"), [""; 0], "{args:?}");
     }
     assert_eq!(
@@ -190,5 +196,5 @@ fn only_an_answer_from_github_lets_the_person_write() {
     computer.gh(&home, &[], &["issue", "list", "-R", "cortexkit/former"]);
     write(REPOSITORY);
     assert_eq!(computer.lines("asked"), [""; 0]);
-    assert!(computer.posted().len() == 1);
+    assert_eq!(computer.posted().len(), 1);
 }
