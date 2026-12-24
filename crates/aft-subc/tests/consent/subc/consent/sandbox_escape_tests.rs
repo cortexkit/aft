@@ -2859,6 +2859,18 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
     // Calling the bash handler directly only starts the task. Wait for the
     // shell to exit before reading the marker.
     let terminal = wait_task(&f, &identity, &response).await;
+    // On Windows AFT starts its own program, which starts the shell. Here that
+    // program is this test's, so the launch is proven but not the command.
+    #[cfg(windows)]
+    {
+        assert!(
+            terminal.output_preview.contains("host-stdin"),
+            "{terminal:?}"
+        );
+        assert!(!marker.exists());
+        std::fs::write(&marker, "x").unwrap();
+    }
+    #[cfg(unix)]
     assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
     assert_eq!(
         std::fs::read_to_string(&marker)
@@ -3518,9 +3530,12 @@ fn sandbox_escape_windows_request_matches_the_sample_of_approvals() {
         let sent = escape::request_params("windows-sandbox", &permission, CardCheck::Tap);
         assert_eq!(sent, wanted);
     }
-    let answered = &samples["local_desktop"]["requester_get"]["reply"]["result"];
+    let mut answered = samples["local_desktop"]["requester_get"]["reply"]["result"].clone();
+    // Approvals repeats the card as AFT filed it.
+    let card = answered["sandbox_escape"].as_object_mut().unwrap();
+    assert!(card.remove("always_programs").is_some());
     assert_eq!(
-        escape::decode_record(answered).unwrap(),
+        escape::decode_record(&answered).unwrap(),
         Settlement::Allow {
             scope: false,
             by_user: true

@@ -152,6 +152,8 @@ async fn filed(f: &Fixture, permission: Permission, corr: u64) -> Option<Value> 
         permission.file().map_or(Path::new("."), |file| &file.path),
     );
     call.identity = f.head.clone();
+    f.executor
+        .register_actor(f.head.root.clone(), Arc::clone(&f.ctx));
     call.corr = corr;
     call.request_id = format!("sample-{corr}");
     call.arguments = json!({"sample": corr});
@@ -231,6 +233,50 @@ async fn windows_requests_match_the_samples_of_approvals() {
             );
         }
     }
+}
+
+/// The pattern of a folder permission is the one Approvals explains to the
+/// person as "and everything in it". A saved card in the mixed form, which
+/// Approvals shows as it is, still means the same folder to AFT.
+#[test]
+fn windows_folder_patterns_match_the_samples_of_approvals() {
+    let samples = sample("covered-folders.json");
+    let folder = |path: &str| AccessGrant {
+        path: path.into(),
+        kind: GrantKind::Subtree,
+        operation: AccessOperation::Write,
+    };
+    for (name, path) in [("folder", r"c:\Users\zoe\garden"), ("whole_drive", r"C:\")] {
+        let wanted = &samples[name]["file"]["params"]["pattern"];
+        assert_eq!(pattern(&folder(path)), *wanted, "{name}");
+    }
+    let mut prep = open_prepared(asks::AskRecord {
+        key: AskKey {
+            scope: store::ScopeKey {
+                owner: "owner".into(),
+                scope_ref: "scope".into(),
+                epoch: 1,
+            },
+            args_hash: "example-hash".into(),
+        },
+        call_key: Some("mixed_form".into()),
+        elicitation_id: None,
+        selector: json!(selector(&stamp("scope", "head", None))),
+        request: Some(samples["mixed_form"]["file"]["params"].clone()),
+        pending: Some(Permission::File(AccessGrant {
+            path: r"C:\Users\zoe\garden\plan.txt".into(),
+            kind: GrantKind::File,
+            operation: AccessOperation::Write,
+        })),
+        approved: Vec::new(),
+        holder: None,
+    })
+    .unwrap()
+    .0;
+    let garden = folder(r"C:\Users\zoe\garden");
+    assert_eq!(advertised_scope(&prep), Some(garden.clone()));
+    prep.request = samples["folder"]["file"]["params"].clone();
+    assert_eq!(advertised_scope(&prep), Some(garden));
 }
 
 /// Every spelling Approvals refuses: AFT sends another spelling of the same

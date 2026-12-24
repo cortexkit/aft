@@ -2893,26 +2893,8 @@ fn worker_filesystem_root(f: &Fixture) -> &Path {
 }
 
 fn assert_worker_outside_read_denied(f: &Fixture, reply: &Value) {
-    #[cfg(not(windows))]
-    {
-        assert_eq!(code(reply), "access_pending", "{reply}");
-        assert_eq!(f.fake.calls("consent.request").len(), 1);
-    }
-    #[cfg(windows)]
-    {
-        // The consent wire contract accepts slash-rooted paths, not drive paths.
-        // Native Windows requests must fail closed before any ask is placed.
-        assert_eq!(code(reply), "access_not_placed", "{reply}");
-        assert_eq!(
-            reply["structuredContent"]["reason"],
-            "consent_path_unrepresentable"
-        );
-        for method in ["consent.request", "consent.await", "consent.withdraw"] {
-            assert!(f.fake.calls(method).is_empty(), "{method}");
-        }
-        assert!(f.asks().is_empty());
-        assert!(f.worker_grants().is_empty());
-    }
+    assert_eq!(code(reply), "access_pending", "{reply}");
+    assert_eq!(f.fake.calls("consent.request").len(), 1);
 }
 
 #[tokio::test]

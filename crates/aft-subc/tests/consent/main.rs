@@ -34,7 +34,6 @@ mod prelude {
         policy_path::policy_path,
         protocol::{RawRequest, Response},
     };
-    #[cfg(unix)]
     pub(crate) use aft_engine::db::access_asks::AskKey;
     pub(crate) use aft_engine::{
         access_policy::{
