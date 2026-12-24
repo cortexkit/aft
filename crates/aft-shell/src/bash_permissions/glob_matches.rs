@@ -318,7 +318,7 @@ fn tokens(pattern: &str) -> Vec<Token> {
     let chars: Vec<char> = pattern.chars().collect();
     let mut out = Vec::new();
     let mut index = 0;
-    while index < chars.len() {
+    while index < chars.len() && !super::scan_limit::expired() {
         match chars[index] {
             '*' => out.push(Token::Run),
             '?' => out.push(Token::One),
@@ -355,6 +355,9 @@ fn bracket_len(chars: &[char]) -> Option<usize> {
             ']' => return Some(index + 1),
             '\\' => index += 2,
             '[' if matches!(chars.get(index + 1), Some(':' | '=' | '.')) => {
+                if super::scan_limit::expired() {
+                    return None;
+                }
                 let kind = chars[index + 1];
                 let close = chars[index + 2..]
                     .windows(2)

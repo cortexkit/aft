@@ -7,7 +7,7 @@ use tree_sitter::{Node, Tree};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
-use super::{indirect::ShellSyntax, PermissionScanHost};
+use super::{indirect::ShellSyntax, scan_limit, PermissionScanHost};
 
 use super::{arity, Directories, PermissionAsk, PermissionKind};
 
@@ -542,12 +542,21 @@ fn scan_with_cdpath(
             )
         })
     };
-    #[cfg(unix)]
-    let written_out = expanded_line::scan(command, &cwd, syntax, cdpath, &scan);
-    #[cfg(not(unix))]
-    let written_out = None;
-    let asks = written_out.unwrap_or_else(|| scan(command));
-    name_directories(command, asks, &project_root, &cwd)
+    let (asks, stopped) = scan_limit::within(command, || {
+        #[cfg(unix)]
+        let written_out = expanded_line::scan(command, &cwd, syntax, cdpath, &scan);
+        #[cfg(not(unix))]
+        let written_out = None;
+        let asks = written_out.unwrap_or_else(|| scan(command));
+        name_directories(command, asks, &project_root, &cwd)
+    });
+    if stopped {
+        escape_arguments::mark_unplaced_relative();
+        #[cfg(unix)]
+        list_arguments::mark_unknown();
+        return vec![parse_failed_ask(true)];
+    }
+    asks
 }
 
 /// `path_syntax` is the shell whose builtin names run without a `PATH`
@@ -571,7 +580,7 @@ fn scan_at_depth(
     cdpath: bool,
     known_vars: unreadable_paths::KnownVars,
 ) -> Vec<PermissionAsk> {
-    if depth > super::indirect::MAX_DEPTH {
+    if depth > super::indirect::MAX_DEPTH || scan_limit::expired() {
         return vec![parse_failed_ask(true)];
     }
     // Code a launcher starts in a per-process folder has no folder the scan
@@ -939,6 +948,9 @@ fn scan_at_depth(
         }
     };
     for node in command_nodes {
+        if scan_limit::expired() {
+            break;
+        }
         line_order.record(std::mem::take(&mut changed_by_previous));
         while let Some((statement, subject)) =
             compound.next_if(|(_, subject)| subject.start_byte() <= node.start_byte())
@@ -2697,6 +2709,9 @@ fn walk_shell_commands_with_tracking(
         targets: &mut Targets<'_>,
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> bool {
+        if scan_limit::expired() {
+            return true;
+        }
         if matches!(node.kind(), "command_substitution" | "process_substitution") {
             let _ = evaluate(node, source, incoming.clone(), targets, known_directory);
             return true;
@@ -2863,7 +2878,7 @@ fn walk_shell_commands_with_tracking(
         targets: &mut Targets<'_>,
         known_directory: &dyn Fn(&Path) -> bool,
     ) -> Flow {
-        if incoming.is_empty() {
+        if incoming.is_empty() || scan_limit::expired() {
             return Flow::success(incoming);
         }
         if matches!(
@@ -3220,8 +3235,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
         // A bare `==` or `=~` argument and the `regex` token after it are
         // literal words to bash (see `readability`), so they stay in argv too.
         // So does every other argument, such as a process substitution.
-        if arguments.contains(&child)
-            || is_dynamic_node(child)
+        if is_dynamic_node(child)
             || matches!(
                 child.kind(),
                 "command_name"
@@ -3235,6 +3249,7 @@ fn command_parts(source: &str, node: Node<'_>) -> Vec<Part> {
                     | "=="
                     | "=~"
             )
+            || arguments.contains(&child)
         {
             out.push(child);
         }
@@ -3521,7 +3536,7 @@ pub(super) fn redirect_wrapper(command: Node<'_>) -> Option<(Node<'_>, Node<'_>)
     // carry this wrapper: only their last command owns the trailing
     // redirect, in the directory in effect for that command.
     let mut body = command;
-    while let Some(parent) = body.parent() {
+    while let Some(parent) = body.parent().filter(|_| !scan_limit::expired()) {
         match parent.kind() {
             "redirected_statement" if parent.child_by_field_name("body") == Some(body) => {
                 return Some((parent, body));
@@ -4689,7 +4704,7 @@ fn resolve_physical_using(
     path: &Path,
     resolve_on_disk: impl FnOnce(&Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
-    if super::msys_path::readings_differ(path) {
+    if scan_limit::expired() || super::msys_path::readings_differ(path) {
         return None;
     }
     if capturing_omitted_targets() || escape_arguments::active() {

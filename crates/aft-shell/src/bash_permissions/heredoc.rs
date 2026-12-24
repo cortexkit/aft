@@ -63,7 +63,7 @@
 //! leaves part of a word outside every token (see `super::parse_coverage`),
 //! after one reparse that repairs a dropped `-` argument before a redirect.
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 #[path = "heredoc_opener.rs"]
 pub(super) mod opener;
@@ -138,11 +138,7 @@ fn parse_patched(source: &str, dashes: &[usize]) -> Option<Tree> {
 }
 
 pub(super) fn parse(source: &str) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = super::scan_limit::parse(source, &tree_sitter_bash::LANGUAGE.into())?;
     within_depth(&tree).then_some(tree)
 }
 
@@ -500,7 +496,7 @@ fn tree_heredoc(node: Node<'_>) -> TreeHeredoc {
 fn enclosing_substitutions(node: Node<'_>) -> (bool, bool) {
     let (mut backticks, mut other) = (false, false);
     let mut ancestor = node.parent();
-    while let Some(current) = ancestor {
+    while let Some(current) = ancestor.filter(|_| !super::scan_limit::expired()) {
         match current.kind() {
             "command_substitution" if current.child(0).is_some_and(|open| open.kind() == "`") => {
                 backticks = true;
@@ -534,6 +530,9 @@ fn pair<'a>(
 ) -> Option<Vec<(&'a TreeHeredoc, ShellHeredoc)>> {
     let mut paired: Vec<(&TreeHeredoc, ShellHeredoc)> = Vec::new();
     for heredoc in heredocs {
+        if super::scan_limit::expired() {
+            return None;
+        }
         let previous = paired.last().map(|(_, shell)| shell);
         // Paired bodies are disjoint and in source order, so the only body
         // that can contain this operator is the last one starting before it.

@@ -20,7 +20,7 @@ pub(super) fn names<'a>(root: Node<'_>, source: &'a str) -> HashSet<&'a str> {
 pub(super) fn definitions<'a>(root: Node<'_>, source: &'a str) -> Vec<(&'a str, usize)> {
     let mut definitions = Vec::new();
     let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    while let Some(node) = stack.pop().filter(|_| !super::scan_limit::expired()) {
         if node.kind() == "function_definition" {
             if let Some(name) = node.child_by_field_name("name") {
                 definitions.push((&source[name.byte_range()], node.start_byte()));
