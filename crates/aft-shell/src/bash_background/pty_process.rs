@@ -55,8 +55,8 @@ impl SpawnedPtyChild {
         }
     }
 
-    /// Signals the child before closing any remaining terminal I/O and reaping it.
-    fn kill_and_reap(&mut self, close_io: impl FnOnce()) {
+    /// Signals the child before closing the terminal and reaping it.
+    fn kill_and_reap(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -64,15 +64,8 @@ impl SpawnedPtyChild {
         // ignore HUP. Setup still owns this child, so kill and reap it here.
         super::registry::log_bash_kill(&self.task_id, child.process_id(), None, "pty_setup_failed");
         #[cfg(unix)]
-        if let Some(pid) = child.process_id() {
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
-        }
+        kill_group(child.process_id());
         let _ = child.kill();
-        #[cfg(all(test, unix))]
-        release_write_failure_test::record_signal();
-        close_io();
         // On macOS a session leader's exit waits for its pending terminal
         // output to be read. Closing the master hangs up the terminal and
         // releases that drain before we wait for the child to exit.
@@ -86,8 +79,19 @@ impl SpawnedPtyChild {
 impl Drop for SpawnedPtyChild {
     fn drop(&mut self) {
         drop(self.master.take());
-        self.kill_and_reap(|| {});
+        self.kill_and_reap();
     }
+}
+
+#[cfg(unix)]
+fn kill_group(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        unsafe {
+            libc::killpg(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(test)]
+    release_write_failure_test::record_signal();
 }
 
 /// Reap a child that has already been sent SIGKILL, polling instead of
@@ -698,15 +702,7 @@ fn try_spawn_pty(
                 .write_all(&ready)
                 .map_err(|error| format!("memory cap launch gate failed: {error}"))
         });
-        if defer_bootstrap {
-            bootstrap_release = Some(release);
-        } else if let Err(error) = release() {
-            // The write may have sent the whole token without its newline.
-            // Stop the child before dropping the writer: its closing newline
-            // could otherwise complete the release line.
-            child.kill_and_reap(|| drop((writer, input, reader)));
-            return Err(error.into());
-        }
+        bootstrap_release = Some(release);
     }
 
     let reader_done = Arc::new(AtomicBool::new(false));
@@ -752,7 +748,7 @@ fn try_spawn_pty(
     )
     .map_err(|error| format!("failed to start PTY waiter: {error}"))?;
 
-    Ok(PtyRuntime {
+    let mut runtime = PtyRuntime {
         bootstrap_release,
         master: child.master.take(),
         input,
@@ -765,7 +761,23 @@ fn try_spawn_pty(
         coordinator,
         #[cfg(any(windows, test, feature = "test-support"))]
         output_drain: cfg!(windows).then(super::pty_runtime::PtyOutputDrain::default),
-    })
+    };
+    // Open the start gate only once nothing else can fail: a command must not
+    // run when its launch is then reported as failed.
+    if !defer_bootstrap {
+        if let Err(error) = runtime.release_bootstrap() {
+            // The write may have sent the whole token without its newline.
+            // Stop the child before the writer closes: its closing newline
+            // could otherwise complete the release line.
+            #[cfg(unix)]
+            if !runtime.exit_observed.load(Ordering::SeqCst) {
+                kill_group(runtime.child_pid);
+            }
+            runtime.abort_bootstrap();
+            return Err(error.into());
+        }
+    }
+    Ok(runtime)
 }
 
 #[cfg(test)]
@@ -866,12 +878,12 @@ mod release_write_failure_test {
         });
     }
 
-    #[test]
-    fn pty_launch_gate_signals_before_closing_writer_when_release_newline_fails() {
+    /// Launches a gated command whose writer fails the release newline, and
+    /// returns the launch error with what happened to the terminal and child.
+    fn failed_gated_launch(task_id: &str) -> (Option<String>, Vec<&'static str>) {
         use crate::bash_background::memory_limit::{MemoryPolicy, Monitor};
         use crate::bash_background::persistence::{create_task_layout, BgMode};
 
-        let task_id = "bash-0000000000000a04";
         let dir = tempfile::tempdir().unwrap();
         let layout = create_task_layout(dir.path(), "session", task_id).unwrap();
         let mut handles = TaskIoHandles::create(&layout, BgMode::Pty, false).unwrap();
@@ -915,14 +927,22 @@ mod release_write_failure_test {
             Some("0123456789abcdef0123456789abcdef"),
         );
         EVENTS.set(None);
+        assert!(!dir.path().join("ran").exists(), "the gated command ran");
+        let events = events.lock().unwrap().clone();
+        (result.err(), events)
+    }
+
+    #[test]
+    fn pty_launch_gate_signals_before_closing_writer_when_release_newline_fails() {
+        let (error, events) = failed_gated_launch("bash-0000000000000a04");
         assert_eq!(
-            result.err().as_deref(),
+            error.as_deref(),
             Some("memory cap launch gate failed: injected release newline failure")
         );
         // Check the order directly, so this does not depend on whether the
         // shell is scheduled between the writer closing and the signal.
         assert_eq!(
-            *events.lock().unwrap(),
+            events,
             [
                 "token written",
                 "newline failed",
@@ -930,7 +950,24 @@ mod release_write_failure_test {
                 "writer closed",
             ]
         );
-        assert!(!dir.path().join("ran").exists(), "the gated command ran");
+    }
+
+    #[test]
+    fn pty_launch_gate_stays_closed_when_a_later_setup_step_fails() {
+        use crate::bash_background::worker_thread::{with_refusal, Worker};
+        for (worker, task_id) in [
+            (Worker::PtyReader, "bash-0000000000000a05"),
+            (Worker::PtyWaiter, "bash-0000000000000a06"),
+        ] {
+            let (error, events) = with_refusal(worker, || failed_gated_launch(task_id));
+            let error = error.expect("a refused helper thread must fail the launch");
+            assert!(
+                error.contains("injected worker admission failure"),
+                "{error}"
+            );
+            assert!(events.contains(&"child signalled"), "{events:?}");
+            assert!(!events.contains(&"token written"), "{events:?}");
+        }
     }
 }
 

@@ -24,6 +24,9 @@ pub struct PendingNotices {
     pub terminal_watch: Option<Arc<dyn std::fmt::Debug + Send + Sync>>,
     /// The graph describes another checkout, not the session's watched root.
     pub side_copy_callgraph: bool,
+    /// A search is incomplete only because of files in languages that neither
+    /// the request nor a hit concerns, so its text doesn't call it partial.
+    pub search_gaps_unrelated: bool,
 }
 
 impl PendingNotices {

@@ -445,7 +445,7 @@ pub(crate) fn format_response_unbounded(
         "read" => format_read(data, ctx.agent_specified_range),
         "grep" => format_grep(data),
         "glob" => format_glob_response(data),
-        "search" => format_search(data),
+        "search" => format_search(data, response.notices.search_gaps_unrelated),
         "outline" => format_outline(response, executed_outline_mode(&response.data)),
         "zoom" => format_zoom(data, ctx),
         "inspect" => format_inspect(response),
@@ -2733,11 +2733,15 @@ fn js_template_string(value: &Value) -> String {
 
 #[cfg(test)]
 pub(crate) fn format_search_for_test(data: &Value) -> String {
-    format_search(data)
+    format_search(data, false)
 }
 
 // Mirrors packages/opencode-plugin/src/tools/semantic.ts semanticTools.
-fn format_search(data: &Value) -> String {
+//
+// `gaps_unrelated` is `PendingNotices::search_gaps_unrelated`. Steps that ran
+// after the search and found it incomplete for another reason list it in `gaps`.
+fn format_search(data: &Value, gaps_unrelated: bool) -> String {
+    let partial = data["complete"] == false && (!gaps_unrelated || data.get("gaps").is_some());
     let envelope = data
         .get("results_list_envelope")
         .and_then(|v| serde_json::from_value::<crate::list_envelope::ListEnvelope>(v.clone()).ok());
@@ -2745,16 +2749,16 @@ fn format_search(data: &Value) -> String {
     // The named skip disclosure already explains incomplete coverage and ends
     // with its own list trailer; do not append the same partial-status notice.
     let note = if data.get("skipped_files_list_envelope").is_some() {
-        semantic_honesty_note_with_partial(data, false)
-    } else if data["complete"] == false
+        semantic_honesty_note(data, false)
+    } else if partial
         && data["pattern_coverage_complete"] == true
         && data["skipped_folders"].as_u64().unwrap_or(0) == 0
     {
         Some("Search status: ranked results partial; pattern coverage complete.".into())
     } else if envelope.is_some() {
-        search_status_only_note(data)
+        search_status_only_note(data, partial)
     } else {
-        extra_honesty_note(data)
+        extra_honesty_note(data, partial)
     };
 
     let base = if let Some(text) = data
@@ -2778,7 +2782,7 @@ fn format_search(data: &Value) -> String {
             None => "No results.".to_string(),
         }
     } else {
-        semantic_honesty_note(data).unwrap_or_else(|| "No results.".to_string())
+        semantic_honesty_note(data, partial).unwrap_or_else(|| "No results.".to_string())
     };
 
     let base = crate::bounded_io::append_skipped_files_text(base, data);
@@ -2801,12 +2805,12 @@ fn format_search(data: &Value) -> String {
 /// directly because no index served it (the response's `fully_degraded`).
 pub(crate) const FILESYSTEM_SCAN_STATUS: &str = "answered by a filesystem scan";
 
-fn search_status_only_note(data: &Value) -> Option<String> {
+fn search_status_only_note(data: &Value, partial: bool) -> Option<String> {
     let mut notes = Vec::new();
     if data.get("fully_degraded").and_then(Value::as_bool) == Some(true) {
         notes.push(FILESYSTEM_SCAN_STATUS);
     }
-    if data.get("complete").and_then(Value::as_bool) == Some(false) {
+    if partial {
         notes.push("partial/incomplete");
     }
     if notes.is_empty() {
@@ -2816,11 +2820,7 @@ fn search_status_only_note(data: &Value) -> Option<String> {
     }
 }
 
-fn semantic_honesty_note(data: &Value) -> Option<String> {
-    semantic_honesty_note_with_partial(data, true)
-}
-
-fn semantic_honesty_note_with_partial(data: &Value, include_partial: bool) -> Option<String> {
+fn semantic_honesty_note(data: &Value, partial: bool) -> Option<String> {
     let mut notes = Vec::new();
     if data.get("more_available").and_then(Value::as_bool) == Some(true) {
         notes.push("more results available");
@@ -2831,7 +2831,7 @@ fn semantic_honesty_note_with_partial(data: &Value, include_partial: bool) -> Op
     if data.get("fully_degraded").and_then(Value::as_bool) == Some(true) {
         notes.push(FILESYSTEM_SCAN_STATUS);
     }
-    if include_partial && data.get("complete").and_then(Value::as_bool) == Some(false) {
+    if partial {
         notes.push("partial/incomplete");
     }
     if notes.is_empty() {
@@ -2841,12 +2841,12 @@ fn semantic_honesty_note_with_partial(data: &Value, include_partial: bool) -> Op
     }
 }
 
-fn extra_honesty_note(data: &Value) -> Option<String> {
+fn extra_honesty_note(data: &Value, partial: bool) -> Option<String> {
     let mut notes = Vec::new();
     if data.get("fully_degraded").and_then(Value::as_bool) == Some(true) {
         notes.push(FILESYSTEM_SCAN_STATUS);
     }
-    if data.get("complete").and_then(Value::as_bool) == Some(false) {
+    if partial {
         notes.push("partial/incomplete");
     }
     if notes.is_empty() {
