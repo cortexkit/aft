@@ -17,7 +17,7 @@ const REPLY: Duration = Duration::from_secs(20);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// The person and the card service. A card stays open until the test answers
-/// it or AFT withdraws it; the first of the two wins, like in Cingulate.
+/// it or AFT withdraws it; the first of the two wins.
 #[derive(Default)]
 struct Person {
     cards: StdMutex<Vec<Card>>,

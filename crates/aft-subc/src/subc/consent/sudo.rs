@@ -28,7 +28,8 @@ pub(in crate::subc) fn without_plan(mut response: Response) -> Response {
 }
 
 /// Whether a reply can still reach this call after the person answered. A
-/// program without held replies gets no card, like for every other permission.
+/// program that can't receive its result later than its request's first reply
+/// gets no card, like for every other permission.
 fn can_wait(call: &HeldCall) -> bool {
     call.identity.run_owner.is_none()
         || matches!(

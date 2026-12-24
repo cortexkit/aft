@@ -347,8 +347,9 @@ pub(super) fn submit(
         #[cfg(not(unix))]
         let sudo_card = false;
         let needs_permission = needs_permission || sudo_card;
-        // A consumer that doesn't know held replies would take one for the
-        // command's result. Its request stays open while the sudo card waits.
+        // The held reply tells the caller that the result comes later. A
+        // caller that never announced support for it would take it for the
+        // command's result, so its request stays open while the card waits.
         let reply_held = call_key.is_some() && (!sudo_card || identity.held_reply);
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
