@@ -51,6 +51,7 @@ mod captured_dispatch;
 pub mod command_list;
 mod enable_gate;
 mod environment_admin;
+pub(crate) mod former_names;
 pub(crate) mod governed_state;
 mod graphql_files;
 mod manifest_acceptance;
@@ -106,6 +107,7 @@ use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
+use prefrontal_route::select_route_holder;
 use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
@@ -118,17 +120,14 @@ pub(crate) use speech_policy::{
 };
 #[cfg(test)]
 use speech_policy::{capture_speech_policy_at, verified_speech_manifest_at};
-use write_names::{account_write_description, write_command};
-
-use prefrontal_route::select_route_holder;
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
-
 use unbound_safe::{help_requested, is_unbound_safe};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
     review_thread_mutation, takes_next_argument,
 };
+use write_names::{account_write_description, write_command};
 
 #[cfg(test)]
 #[path = "gh_shim/security_audit_tests.rs"]
@@ -835,10 +834,11 @@ fn run_with_native(
         );
     }
     let paths = StatePaths::from_process();
-    let _owner = match automatic::enter(args, &paths, &mut native_dispatch) {
-        Ok(owner) => owner,
+    let entered = match automatic::enter(args, &paths, &mut native_dispatch) {
+        Ok(entered) => entered,
         Err(status) => return status,
     };
+    let args = entered.args(args);
     if is_reserved_self_report(args) {
         print_self_report(&paths, status_audit_requested(args));
         return 0;

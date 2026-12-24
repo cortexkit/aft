@@ -513,7 +513,12 @@ fn capture(child: &mut std::process::Child, cap: u64) -> std::sync::mpsc::Receiv
     rx
 }
 
-fn read_gh(real_gh: &Path, args: &[String], deadline: Instant, cap: u64) -> Result<String, String> {
+pub(super) fn read_gh(
+    real_gh: &Path,
+    args: &[String],
+    deadline: Instant,
+    cap: u64,
+) -> Result<String, String> {
     ensure_time(deadline)?;
     read_gh_after_spawn(real_gh, args, cap, || Ok(()), || deadline)
 }
@@ -533,6 +538,9 @@ fn read_gh_after_spawn(
     let mut command = Command::new(real_gh);
     snapshot.configure(&mut command);
     command
+        // Debug output can be longer than what is read of an error.
+        .env_remove("GH_DEBUG")
+        .env_remove("DEBUG")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

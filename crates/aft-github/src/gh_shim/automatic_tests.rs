@@ -74,6 +74,7 @@ impl Automatic {
             None => "setting",
             Some(Route::Plain) => "plain",
             Some(Route::Refused(_)) => "refused",
+            Some(Route::Renamed(..)) => "renamed",
             Some(Route::Governed(_)) if owner_unread() => "unread",
             Some(Route::Governed(_)) => "governed",
         }

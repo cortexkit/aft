@@ -24,6 +24,7 @@ use crate::config::GithubConfig;
 mod aliases;
 mod credentials;
 mod named;
+mod renamed;
 mod target;
 
 /// Marks a shell that got the shim without a setting. A shell can set it too,
@@ -155,6 +156,8 @@ pub(super) enum Route {
     Plain,
     /// The repository has a bot: go on as with `github.shim: true`.
     Governed(Switched),
+    /// The same for a command that names the repository by a former name.
+    Renamed(Switched, renamed::Rewritten),
     /// The command may write to a repository with a bot, but the governed path
     /// would read another target or none.
     Refused(String),
@@ -171,7 +174,7 @@ pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option
     }
     let bots = known::Bots::read(&paths.root);
     let decision = if bots.any() {
-        decide(args, cwd, &bots, worker, 0)
+        decide(args, cwd, &bots, &paths.root, worker, 0)
     } else {
         Decision::Plain
     };
@@ -181,13 +184,23 @@ pub(super) fn route(args: &[OsString], paths: &StatePaths, cwd: &Path) -> Option
         Decision::Plain if worker => Route::Governed(Switched::on(&OWNER_UNREAD, false)),
         Decision::Plain => Route::Plain,
         Decision::Governed { unread } => Route::Governed(Switched::on(&OWNER_UNREAD, unread)),
+        Decision::Renamed { command, unread } => {
+            Route::Renamed(Switched::on(&OWNER_UNREAD, unread), command)
+        }
         Decision::Refused(text) => Route::Refused(text),
     })
 }
 
 enum Decision {
     Plain,
-    Governed { unread: bool },
+    Governed {
+        unread: bool,
+    },
+    /// As above, but with today's name in the command.
+    Renamed {
+        command: renamed::Rewritten,
+        unread: bool,
+    },
     Refused(String),
 }
 
@@ -225,18 +238,22 @@ fn decide(
     args: &[OsString],
     cwd: &Path,
     bots: &known::Bots,
+    root: &Path,
     worker: bool,
     depth: usize,
 ) -> Decision {
     match aliases::of(args) {
-        aliases::Alias::None => decide_command(args, cwd, bots, worker),
+        aliases::Alias::None => decide_command(args, cwd, bots, root, worker),
         aliases::Alias::Command(command) if depth < 8 => {
-            decide(&command, cwd, bots, worker, depth + 1)
+            match decide(&command, cwd, bots, root, worker, depth + 1) {
+                Decision::Renamed { unread, .. } => Decision::Governed { unread },
+                decision => decision,
+            }
         }
         // What the alias runs isn't known, but its text can still be searched
         // for a bot's repository.
         aliases::Alias::Text(text) if !bots.lost() && !named::in_text(&text, bots) => {
-            decide_command(args, cwd, bots, worker)
+            decide_command(args, cwd, bots, root, worker)
         }
         aliases::Alias::Text(_) => Decision::Governed { unread: false },
         // The governed path runs no alias, whatever stands behind it.
@@ -253,7 +270,39 @@ fn decide(
     }
 }
 
-fn decide_command(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: bool) -> Decision {
+/// The list has only today's name of each repository, so a write whose
+/// repository has no bot there may still name one with a bot.
+fn decide_command(
+    args: &[OsString],
+    cwd: &Path,
+    bots: &known::Bots,
+    root: &Path,
+    worker: bool,
+) -> Decision {
+    let decision = decide_by_list(args, cwd, bots, worker);
+    if worker || bots.lost() || is_unbound_safe(args) {
+        return decision;
+    }
+    match decision {
+        Decision::Plain => {
+            let targets = renamed::targets(args, cwd, bots);
+            renamed::decide(args, &targets, bots, root).unwrap_or(Decision::Plain)
+        }
+        // This runs nowhere as it is. Only the bot's repository behind a former
+        // name changes that.
+        decision => {
+            if named::bot(args, bots).is_some() || api_rules::command_is_hidden(args) {
+                return decision;
+            }
+            match renamed::decide(args, &renamed::spelled(args), bots, root) {
+                Some(renamed @ Decision::Renamed { .. }) => renamed,
+                _ => decision,
+            }
+        }
+    }
+}
+
+fn decide_by_list(args: &[OsString], cwd: &Path, bots: &known::Bots, worker: bool) -> Decision {
     let has_bot = |repository: &str| bots.has(repository);
     let read = is_unbound_safe(args);
     if read && !worker && !is_local_auth_status(args) {
@@ -356,6 +405,41 @@ fn refuse_unusable(args: &[OsString], paths: &StatePaths) -> Option<i32> {
     Some(refuse(RefusalCode::UnboundTarget, text))
 }
 
+/// Today's name for a write under a former one, where the shim is on by a
+/// setting. Without it, the write is refused although the repository has a bot.
+fn renamed_by_setting(
+    args: &[OsString],
+    paths: &StatePaths,
+) -> Result<Option<renamed::Rewritten>, i32> {
+    let live_owners::OwnerView::Live(Some(list)) = live_owners::view(paths) else {
+        return Ok(None);
+    };
+    let bots = known::Bots::of_list(&list);
+    if !bots.any()
+        || worker_marked()
+        || is_unbound_safe(args)
+        || api_rules::command_is_hidden(args)
+        || named::bot(args, &bots).is_some()
+    {
+        return Ok(None);
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let targets = renamed::governed_targets(args, &cwd);
+    // The daemon may have to say whether this session has a `gh` at all, so it
+    // is asked last.
+    if targets.is_empty()
+        || targets.iter().any(|target| target.has_a_bot(&bots))
+        || native_guard::permission_from_process().is_err()
+    {
+        return Ok(None);
+    }
+    match renamed::decide(args, &targets, &bots, &paths.root) {
+        Some(Decision::Renamed { command, .. }) => Ok(Some(command)),
+        Some(Decision::Refused(text)) => Err(refuse(RefusalCode::UnboundTarget, &text)),
+        _ => Ok(None),
+    }
+}
+
 type NativeDispatch<'a> = dyn FnMut(
         Option<&manifest_guard::ManifestGuard<'_>>,
         &[OsString],
@@ -363,18 +447,44 @@ type NativeDispatch<'a> = dyn FnMut(
     ) -> i32
     + 'a;
 
+/// How a command goes on. It must live while a governed command runs.
+#[derive(Default)]
+pub(super) struct Entered {
+    _owner: Option<Switched>,
+    renamed: Option<renamed::Rewritten>,
+}
+
+impl Entered {
+    /// The arguments to go on with, instead of the given ones.
+    pub(super) fn args<'a>(&'a self, given: &'a [OsString]) -> &'a [OsString] {
+        self.renamed.as_ref().map_or(given, |command| &command.args)
+    }
+}
+
 /// Take the route of a command that starts, or return how it already ended.
-/// The result must live while a governed command runs.
 pub(super) fn enter(
     args: &[OsString],
     paths: &StatePaths,
     native: &mut NativeDispatch<'_>,
-) -> Result<Option<Switched>, i32> {
+) -> Result<Entered, i32> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     match route(args, paths, &cwd) {
-        None if enable_gate::operator_disabled() => Ok(None),
-        None => refuse_unusable(args, paths).map_or(Ok(None), Err),
-        Some(Route::Governed(owner)) => Ok(Some(owner)),
+        None if enable_gate::operator_disabled() => Ok(Entered::default()),
+        None => match refuse_unusable(args, paths) {
+            Some(status) => Err(status),
+            None => Ok(Entered {
+                _owner: None,
+                renamed: renamed_by_setting(args, paths)?,
+            }),
+        },
+        Some(Route::Governed(owner)) => Ok(Entered {
+            _owner: Some(owner),
+            renamed: None,
+        }),
+        Some(Route::Renamed(owner, command)) => Ok(Entered {
+            _owner: Some(owner),
+            renamed: Some(command),
+        }),
         Some(Route::Refused(text)) => Err(refuse(RefusalCode::UnboundTarget, &text)),
         Some(Route::Plain) => Err(native(
             None,
@@ -393,6 +503,9 @@ pub(super) fn gh_not_found() -> i32 {
 #[cfg(test)]
 #[path = "automatic_record_tests.rs"]
 mod record_tests;
+#[cfg(test)]
+#[path = "automatic_renamed_tests.rs"]
+mod renamed_tests;
 #[cfg(test)]
 #[path = "automatic_target_tests.rs"]
 mod target_tests;

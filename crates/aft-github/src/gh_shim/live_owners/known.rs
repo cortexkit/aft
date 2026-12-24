@@ -87,6 +87,21 @@ impl Bots {
         }
     }
 
+    /// Only what this list says.
+    pub(in crate::gh_shim) fn of_list(list: &Arc<OwnerList>) -> Self {
+        Self {
+            view: OwnerView::Live(Some(Arc::clone(list))),
+            known: Known::Never,
+        }
+    }
+
+    /// Stands for the names of all repositories with a bot.
+    pub(in crate::gh_shim) fn fingerprint(&self) -> String {
+        let names: BTreeSet<_> = self.names().collect();
+        let names: Vec<_> = names.into_iter().collect();
+        format!("{:x}", Sha256::digest(names.join("\n")))
+    }
+
     /// Only the repositories whose bot can't be used.
     pub(in crate::gh_shim) fn of_unusable(list: &OwnerList) -> Self {
         Self {

@@ -53,6 +53,9 @@ mod plexus_contract_judge;
 #[cfg(windows)]
 #[path = "gh_shim/windows_shells.rs"]
 mod windows_shells;
+#[cfg(unix)]
+#[path = "gh_shim/renamed.rs"]
+mod renamed;
 
 /// Seed of the dev manifest-signing key compiled into debug builds; see
 /// `crates/aft/tests/fixtures/gh_shim/README.md`.
