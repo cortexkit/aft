@@ -96,6 +96,7 @@ pub fn submit_deferred_bash(
     let program = identity.filter(|identity| {
         escape
             || sudo
+            || program_approval::may_ask_about_returned_files(executor, identity, &root, &arguments)
             || (identity
                 .run_owner
                 .as_ref()
