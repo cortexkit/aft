@@ -21,21 +21,30 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
         let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
-    findings(settings.as_deref(), probe, ubuntu_restricts_namespaces)
+    findings(settings.as_deref(), probe, system)
 }
 
 fn findings(
     settings: Option<&str>,
     probe: impl FnOnce() -> Option<Problem>,
-    ubuntu_restricts: impl FnOnce() -> bool,
+    system: impl FnOnce() -> System,
 ) -> Vec<Finding> {
     if sandbox_is_off(settings) {
         return Vec::new();
     }
     match probe() {
-        Some(problem) => describe(problem, problem != Problem::TooOld && ubuntu_restricts()),
+        Some(problem) => describe(problem, system()),
         None => Vec::new(),
     }
+}
+
+/// What the advice depends on besides the problem itself.
+#[derive(Clone, Copy, Default)]
+struct System {
+    /// An Ubuntu whose own rule keeps bubblewrap from working.
+    restricted_ubuntu: bool,
+    /// How this Linux installs bubblewrap, if AFT knows its package manager.
+    install: Option<&'static str>,
 }
 
 fn sandbox_is_off(settings: Option<&str>) -> bool {
@@ -59,13 +68,19 @@ fn sandbox_is_off(settings: Option<&str>) -> bool {
 /// is split at its sentences, in reading order. All parts are warnings, because
 /// `ck doctor` only counts findings of a lower severity. It also ends each text
 /// with a full stop, which the backticks keep apart from a command.
-fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
+fn describe(problem: Problem, system: System) -> Vec<Finding> {
+    let command = match problem {
+        Problem::TooOld => None,
+        _ if system.restricted_ubuntu => Some(UBUNTU_COMMAND),
+        Problem::Missing => system.install,
+        Problem::Blocked => None,
+    };
     const WEAKER: &str = "Fonsos' commands are less protected on this computer.";
     let (cause, advice, code) = match problem {
         Problem::Missing => (
             "The program `bubblewrap` is missing.",
             // On such an Ubuntu the package alone doesn't help.
-            (!ubuntu_command)
+            (!system.restricted_ubuntu)
                 .then_some("Install the package `bubblewrap` and run `ck doctor` again."),
             "bubblewrap_missing",
         ),
@@ -100,11 +115,11 @@ fn describe(problem: Problem, ubuntu_command: bool) -> Vec<Finding> {
             Vec::new(),
         ),
     ];
-    if ubuntu_command {
+    if let Some(command) = command {
         findings.push(super::finding(
             "sandbox.weaker_command",
             Severity::Warning,
-            format!("Run this: `{UBUNTU_COMMAND}`"),
+            format!("Run this: `{command}`"),
             Vec::new(),
         ));
     }
@@ -143,12 +158,41 @@ fn parse_support(json: &str) -> Option<Problem> {
 }
 
 #[cfg(target_os = "linux")]
-fn ubuntu_restricts_namespaces() -> bool {
+fn system() -> System {
     let read = |path| std::fs::read_to_string(path).unwrap_or_default();
-    restricted_ubuntu(
-        &read("/etc/os-release"),
-        &read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
-    )
+    let os_release = read("/etc/os-release");
+    System {
+        restricted_ubuntu: restricted_ubuntu(
+            &os_release,
+            &read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+        ),
+        install: install_command(&os_release),
+    }
+}
+
+/// The command for this Linux or, for one that isn't in the list, for the first
+/// one that it names as its base.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn install_command(os_release: &str) -> Option<&'static str> {
+    let value = |key: &str| {
+        os_release
+            .lines()
+            .filter_map(|line| line.trim().split_once('='))
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| value.trim_matches(['"', '\'']))
+            .unwrap_or_default()
+    };
+    value("ID")
+        .split_whitespace()
+        .chain(value("ID_LIKE").split_whitespace())
+        .find_map(|id| match id {
+            "debian" | "ubuntu" => Some("sudo apt install bubblewrap"),
+            "fedora" | "rhel" | "centos" => Some("sudo dnf install bubblewrap"),
+            "suse" | "opensuse" => Some("sudo zypper install bubblewrap"),
+            "arch" => Some("sudo pacman -S bubblewrap"),
+            "alpine" => Some("sudo apk add bubblewrap"),
+            _ => None,
+        })
 }
 
 /// Whether this is an Ubuntu whose own rule keeps bubblewrap from working. Older
@@ -166,8 +210,15 @@ mod tests {
 
     const EFFECT: &str = "Keys and passwords in files stay closed, but a command can use your SSH or GPG agent, and a worker's command can change CortexKit's own files.";
 
-    fn found(problem: Problem, ubuntu: bool) -> Vec<(String, String)> {
-        findings(None, || Some(problem), || ubuntu)
+    fn ubuntu(restricted_ubuntu: bool) -> System {
+        System {
+            restricted_ubuntu,
+            install: None,
+        }
+    }
+
+    fn found(problem: Problem, system: System) -> Vec<(String, String)> {
+        findings(None, || Some(problem), || system)
             .iter()
             .map(|finding| {
                 assert_eq!(finding.severity(), Severity::Warning);
@@ -195,7 +246,7 @@ mod tests {
 
     #[test]
     fn each_case_has_its_approved_text() {
-        for (problem, ubuntu, warning, commands) in [
+        for (problem, restricted, warning, commands) in [
             (Problem::Missing, false, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing. Install the package `bubblewrap` and run `ck doctor` again.", false),
             (Problem::Missing, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing.", true),
             (Problem::Blocked, false, "Fonsos' commands are less protected on this computer. Linux doesn't let the program `bubblewrap` work here.", false),
@@ -204,12 +255,12 @@ mod tests {
             (Problem::TooOld, true, "Fonsos' commands are less protected on this computer. The program `bubblewrap` here is too old. A newer Linux version, for example Ubuntu 24.04, brings a newer `bubblewrap`.", false),
         ] {
             assert_eq!(
-                found(problem, ubuntu),
+                found(problem, ubuntu(restricted)),
                 expected(warning, commands),
-                "{problem:?} ubuntu={ubuntu}"
+                "{problem:?} ubuntu={restricted}"
             );
         }
-        assert!(findings(None, || None, || true).is_empty());
+        assert!(findings(None, || None, || ubuntu(true)).is_empty());
     }
 
     #[test]
@@ -219,7 +270,7 @@ mod tests {
             (Problem::Blocked, "user_namespaces_blocked"),
             (Problem::TooOld, "bubblewrap_too_old"),
         ] {
-            let findings = describe(problem, false);
+            let findings = describe(problem, System::default());
             assert_eq!(findings[0].evidence()[0].name(), "reason");
             assert_eq!(
                 findings[0].evidence()[0].value(),
@@ -245,7 +296,7 @@ mod tests {
             Some(r#"{"sandbox":{"profile":{"worker":"off","head":"credentials"}}}"#),
         ] {
             assert_eq!(
-                findings(on, || Some(Problem::Missing), || false).len(),
+                findings(on, || Some(Problem::Missing), System::default).len(),
                 2,
                 "{on:?}"
             );
@@ -266,6 +317,49 @@ mod tests {
         }
         assert_eq!(parse_support("not json"), None);
         assert_eq!(parse_support("{}"), None);
+    }
+
+    #[test]
+    fn a_missing_program_comes_with_the_command_of_this_linux() {
+        for (os_release, command) in [
+            ("ID=debian\n", Some("sudo apt install bubblewrap")),
+            (
+                "ID=linuxmint\nID_LIKE=\"ubuntu debian\"\n",
+                Some("sudo apt install bubblewrap"),
+            ),
+            (
+                "ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\n",
+                Some("sudo dnf install bubblewrap"),
+            ),
+            (
+                "ID=\"rhel\"\nID_LIKE=\"fedora\"\n",
+                Some("sudo dnf install bubblewrap"),
+            ),
+            (
+                "ID=\"opensuse-leap\"\nID_LIKE=\"suse opensuse\"\n",
+                Some("sudo zypper install bubblewrap"),
+            ),
+            ("ID=arch\n", Some("sudo pacman -S bubblewrap")),
+            ("ID=nixos\n", None),
+            ("", None),
+        ] {
+            assert_eq!(install_command(os_release), command, "{os_release}");
+        }
+        let system = System {
+            restricted_ubuntu: false,
+            install: Some("sudo dnf install bubblewrap"),
+        };
+        let texts = |problem| found(problem, system);
+        assert_eq!(
+            texts(Problem::Missing).last().unwrap(),
+            &(
+                "sandbox.weaker_command".to_owned(),
+                "Run this: `sudo dnf install bubblewrap`".to_owned()
+            )
+        );
+        // It is there already in the other cases.
+        assert_eq!(texts(Problem::Blocked).len(), 2);
+        assert_eq!(texts(Problem::TooOld).len(), 2);
     }
 
     #[test]
