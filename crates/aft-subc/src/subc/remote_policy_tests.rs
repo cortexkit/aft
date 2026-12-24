@@ -74,6 +74,10 @@ fn call(ctx: &AppContext, route: &RouteIdentity, name: &str, args: Value) -> Res
                 "grep" => crate::commands::grep::handle_grep(&request, ctx),
                 "glob" => crate::commands::glob::handle_glob(&request, ctx),
                 "outline" => crate::commands::outline::handle_outline(&request, ctx),
+                "zoom" => crate::commands::zoom::handle_zoom(&request, ctx),
+                "semantic_search" => {
+                    crate::commands::semantic_search::handle_semantic_search(&request, ctx)
+                }
                 _ => Response::success(&request.id, json!({"unexpected_dispatch": true})),
             },
             None,

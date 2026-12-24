@@ -63,6 +63,8 @@ pub mod config;
 pub mod config_fix;
 pub mod config_resolve;
 pub mod config_sources;
+#[doc(hidden)]
+pub mod confined_read;
 pub mod cross_volume;
 pub mod developer_tools;
 pub mod dir_identity;
