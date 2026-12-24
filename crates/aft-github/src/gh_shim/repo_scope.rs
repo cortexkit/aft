@@ -47,8 +47,8 @@ pub(super) fn address(value: &str) -> Address<'_> {
     }
 }
 
-/// Upstream ignores the user, the port, letter case and `www.`, and takes
-/// GitHub's SSH host for port 443 as github.com.
+/// `gh` ignores the user, the port and letter case, and takes every host
+/// below github.com for github.com, as the one for SSH through port 443.
 fn is_github(authority: &str) -> bool {
     let host = authority.rsplit('@').next().unwrap_or(authority);
     let host = match host.split_once(':') {
@@ -57,9 +57,8 @@ fn is_github(authority: &str) -> bool {
         None => host,
     };
     let host = host.trim_end_matches('.');
-    ["github.com", "www.github.com", "ssh.github.com"]
-        .iter()
-        .any(|known| host.eq_ignore_ascii_case(known))
+    let host = host.to_ascii_lowercase();
+    host == "github.com" || host.ends_with(".github.com")
 }
 
 /// Canonical `owner/name` of a github.com repository, or `None` for another
@@ -155,18 +154,19 @@ pub(super) fn redirected_stdin() -> bool {
     false
 }
 
+/// The value of the last `--repo` or `-R`, which is the one `gh` uses.
 pub(super) fn explicit_repo(args: &[OsString]) -> Option<String> {
     let mut args = args.iter();
+    let mut last = None;
     while let Some(arg) = args.next() {
         let value = arg.to_str()?;
         if value == "--repo" || value == "-R" {
-            return args.next()?.to_str().map(str::to_string);
-        }
-        if let Some(repository) = attached_repo_value(value) {
-            return Some(repository.to_string());
+            last = Some(args.next()?.to_str()?.to_string());
+        } else if let Some(repository) = attached_repo_value(value) {
+            last = Some(repository.to_string());
         }
     }
-    None
+    last
 }
 
 /// The value of `--repo=<r>`, or of the shorthand spelling upstream `gh`

@@ -128,3 +128,12 @@ pub(crate) fn belongs_to_another(repository: &str, owner: &str) -> String {
         "the bot of {repository} belongs to another Fonso ({owner}), so this one can't write there. Nothing was sent; reads still work. Ask that Fonso to write it, or tell the person."
     )
 }
+
+/// The refusal of a write to a repository whose bot AFT may not use. `reason` is
+/// the word of Service Connections, which can be a new one.
+pub(crate) fn unusable_bot(reason: &str) -> &'static str {
+    match reason {
+        "no_permission" => "This repository's GitHub bot can't be used: AFT's permission for it was removed with `ck plexus-admin revoke-grant`. `ck plexus-admin handle-grant` gives it back. Nothing was sent.",
+        _ => "This repository's GitHub bot can't be used right now. Nothing was sent.",
+    }
+}

@@ -64,12 +64,12 @@ impl Shell {
         (output.status.code().unwrap_or(-1), error)
     }
 
-    fn gh(&self, cwd: &str, extra: &[(&str, Option<&str>)], args: &[&str]) -> i32 {
+    pub(super) fn gh(&self, cwd: &str, extra: &[(&str, Option<&str>)], args: &[&str]) -> i32 {
         let args = [&["gh"], args].concat();
         self.code(cwd, extra, &args).0
     }
 
-    fn checkout(&self, name: &str, remotes: &[(&str, &[u8])]) {
+    pub(super) fn checkout(&self, name: &str, remotes: &[(&str, &[u8])]) {
         use std::os::unix::ffi::OsStrExt as _;
         let dir = self.root.path().join(name);
         fs::create_dir(&dir).unwrap();
@@ -228,6 +228,9 @@ fn what_has_nothing_to_do_with_a_bot_still_runs_as_the_person() {
             &["issue", "comment", "7", "-b", "x", "-R", "example/other"],
         ),
         ("bots", &[], &["discussion", "list"]),
+        ("bots", &[], &["pr", "checkout", "7"]),
+        ("bots", &[], &["pr", "create", "--help"]),
+        ("bots", &[], &["status"]),
         ("bots", &[], &["discussion", "view", "7"]),
     ] {
         assert_eq!(shell.gh(cwd, extra, args), PERSON, "in {cwd}: {args:?}");

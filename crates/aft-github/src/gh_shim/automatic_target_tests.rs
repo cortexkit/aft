@@ -65,6 +65,7 @@ fn addresses(repository: &str) -> Vec<String> {
         "www.github.com",
         "ssh.github.com",
         "github.com.",
+        "foo.github.com",
         "work",
     ] {
         for user in ["", "git@", "org-12@", "x-access-token:abc@"] {
@@ -332,7 +333,7 @@ fn an_alias_counts_as_the_command_it_stands_for() {
     let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
     fs::write(
         config.path().join("config.yml"),
-        "aliases:\n    say: issue comment --repo example/project\n    twice: say\n    \"issue say\": 'issue comment -R $1 7'\n    script: '!gh pr merge 7 -R example/project'\n    long: |-\n        issue comment\n    harmless: issue comment -R example/other\n    ask: api graphql -f query=mutation{a}\n",
+        "aliases:\n    say: issue comment --repo example/project\n    twice: say\n    \"issue say\": 'issue comment -R $1 7'\n    script: '!gh pr merge 7 -R example/project'\n    long: |-\n        issue comment\n        -R example/project\n    script2: |-\n        !gh pr view \"$1\" |\n        jq .\n    odd: &x pr list\n    odd2: &y pr merge -R example/project\n    harmless: issue comment -R example/other\n    ask: api graphql -f query=mutation{a}\n",
     )
     .unwrap();
     let route = |args: &[&str]| computer.route(&os(args), Path::new("/"));
@@ -343,6 +344,9 @@ fn an_alias_counts_as_the_command_it_stands_for() {
         (&["issue", "say", OTHER_REPO], "plain"),
         (&["script"], "governed"),
         (&["long", "7"], "governed"),
+        (&["script2", "7"], "plain"),
+        (&["odd"], "plain"),
+        (&["odd2"], "governed"),
         (&["harmless", "7"], "plain"),
         (&["ask"], "refused"),
         (&["no-alias"], "plain"),
@@ -415,4 +419,605 @@ fn an_endpoint_with_one_placeholder_shows_no_target() {
     }
     let command = os(&["api", "repos/{owner}/{repo}/issues", "-f", "title=x"]);
     assert_eq!(computer.route(&command, sibling.path()), "plain");
+    // `GH_REPO` fills it, too, so it doesn't prove another target.
+    let _repo = Env::set("GH_REPO", Some(OsStr::new(OTHER_REPO)));
+    let route = |endpoint: &str| {
+        let command = os(&["api", endpoint, "-f", "title=x"]);
+        computer.route(&command, Path::new("/"))
+    };
+    assert_eq!(route("repos/{owner}/project/issues"), "governed");
+    assert_eq!(route("repos/:owner/project/issues"), "governed");
+    assert_eq!(route("repos/{owner}/third/issues"), "plain");
+    assert_eq!(route("repos/{owner}/{repo}/issues"), "plain");
+}
+
+/// Reads whose name can be the value of a flag, and the write behind it.
+const HIDDEN: &[&[&str]] = &[
+    &["issue", "-b", "view", "comment", "7"],
+    &["issue", "--body", "list", "comment", "7"],
+    &["pr", "-b", "list", "merge", "7", "--squash"],
+    &["pr", "-t", "view", "create", "-b", "x"],
+    &["release", "-n", "view", "create", "v1"],
+    &["repo", "-d", "view", "edit", REPO],
+    &["label", "-d", "list", "create", "x"],
+    &["workflow", "-f", "list", "run", "ci.yml"],
+    &["run", "-j", "view", "rerun", "1"],
+    &["variable", "-b", "list", "set", "NAME"],
+    &["cache", "-k", "list", "delete", "1"],
+    &["extension", "-x", "list", "install", "a/gh-b"],
+    &["project", "--title", "list", "create"],
+    &["repo", "deploy-key", "-t", "list", "delete", "7"],
+    &["repo", "autolink", "-x", "view", "create", "A", "b"],
+    &["auth", "-u", "status", "token"],
+    &["config", "-h", "get", "set", "pager", "cat"],
+    &["issue", "--", "view", "comment", "7"],
+];
+
+/// The list built into AFT, as a command finds it.
+fn built_in(computer: &Automatic) -> Manifest {
+    let resolution = resolve_manifest(&computer.fixture.paths, unix_seconds());
+    resolution.manifest().unwrap().clone()
+}
+
+#[test]
+fn a_flag_in_front_of_the_subcommand_never_makes_a_read() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let refused = |args: &[OsString]| {
+        matches!(
+            classify(args, &manifest, "linux"),
+            Classification::Unclassified
+        )
+    };
+    for words in HIDDEN {
+        let nested = matches!(words[1], "deploy-key" | "autolink");
+        let mut spellings = vec![os(words)];
+        for flag in [
+            &["-R", REPO][..],
+            &["--repo=example/project"],
+            &["--hostname", "github.com"],
+        ] {
+            spellings.push(os(&[words, flag].concat()));
+            spellings.push(os(&[&words[..1], flag, &words[1..]].concat()));
+        }
+        for command in spellings {
+            assert!(!is_unbound_safe(&command), "{command:?}");
+            assert!(refused(&command), "{command:?}");
+            // A nested command is refused by its group alone.
+            let native = native_commands::refuse_native(&command);
+            assert!(nested || native.is_some(), "{command:?}");
+        }
+    }
+    let endpoint = "repos/example/project/issues";
+    assert!(refused(&os(&["-b", "help", "issue", "comment", "7"])));
+    assert!(refused(&os(&[
+        "-q", "issue", "api", endpoint, "-f", "title=x"
+    ])));
+}
+
+#[test]
+fn a_flag_in_front_of_the_subcommand_never_reaches_the_persons_gh() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let config = tempfile::tempdir().unwrap();
+    let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
+    let aliases = "aliases:\n    say: issue comment -R example/project\n    \"issue say\": issue comment -R example/project\n";
+    fs::write(config.path().join("config.yml"), aliases).unwrap();
+    for words in HIDDEN {
+        assert_ne!(computer.route(&os(words), own.path()), "plain", "{words:?}");
+        let named = os(&[words, &["-R", REPO][..]].concat());
+        let route = computer.route(&named, Path::new("/"));
+        assert_ne!(route, "plain", "{named:?}");
+    }
+    let endpoint = "repos/example/project/issues";
+    for command in [
+        &["-q", "issue", "api", endpoint, "-f", "title=x"][..],
+        &["issue", "-x", "y", "say", "7"],
+        &["-x", "y", "say", "7"],
+    ] {
+        let route = computer.route(&os(command), Path::new("/"));
+        assert_ne!(route, "plain", "{command:?}");
+    }
+}
+
+/// The usual places of a flag stay what they were.
+#[test]
+fn a_flag_behind_the_subcommand_changes_nothing() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let class = |args: &[&str]| match classify(&os(args), &manifest, "linux") {
+        Classification::Mechanical => "read",
+        Classification::Governed { .. } => "bot",
+        Classification::Admin { .. } => "person",
+        Classification::Unclassified | Classification::Destructive => "refused",
+    };
+    for (args, expected, safe) in [
+        (&["issue", "view", "-b", "comment", "7"][..], "read", true),
+        (&["issue", "-R", REPO, "view", "7"], "read", true),
+        (
+            &["issue", "--repo", REPO, "comment", "7", "-b", "view"],
+            "bot",
+            false,
+        ),
+        (
+            &["issue", "--repo=example/project", "list", "--web"],
+            "read",
+            true,
+        ),
+        (&["issue", "comment", "7", "-b", "view"], "bot", false),
+        (
+            &["pr", "merge", "7", "-b", "list", "--squash"],
+            "person",
+            false,
+        ),
+        (&["run", "-R", REPO, "rerun", "1"], "person", false),
+        (&["cache", "--ref=refs/heads/main", "list"], "read", true),
+        (&["completion", "-s", "zsh"], "refused", true),
+        (&["browse", "--no-browser", "7"], "refused", true),
+        (&["repo", "deploy-key", "list", "-w"], "refused", true),
+        (&["repo", "deploy-key", "-R", REPO, "list"], "refused", true),
+        (
+            &["repo", "deploy-key", "add", "-t", "list", "a"],
+            "refused",
+            false,
+        ),
+    ] {
+        let found = (class(args), is_unbound_safe(&os(args)));
+        assert_eq!(found, (expected, safe), "{args:?}");
+    }
+}
+
+/// `gh` accepts `-F` with the file joined to it. What follows is an argument of
+/// its own.
+#[test]
+fn a_joined_body_file_leaves_the_next_argument_alone() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let manifest = built_in(&computer);
+    let note = computer.root().join("a=note.md");
+    fs::write(&note, "text").unwrap();
+    let plain = computer.root().join("note.md");
+    fs::write(&plain, "text").unwrap();
+    let (note, plain) = (note.to_str().unwrap(), plain.to_str().unwrap());
+    let joined = [
+        format!("-F{plain}"),
+        format!("-F{note}"),
+        format!("-F={plain}"),
+        format!("--body-file={note}"),
+    ];
+    let request = |args: &[&str]| {
+        let args = os(args);
+        let class = classify(&args, &manifest, "linux");
+        let Classification::Governed { tuple, canonical } = class else {
+            panic!("{args:?}");
+        };
+        canonicalize_governed(&args, &tuple, &canonical, manifest.manifest_version)
+    };
+    let mut files = vec![vec!["-F", plain], vec!["--body-file", note]];
+    files.extend(joined.iter().map(|file| vec![file.as_str()]));
+    for file in &files {
+        let with = |before: &[&str], after: &[&str]| {
+            let args = [before, &["-R", REPO], file, after].concat();
+            request(&args).unwrap_or_else(|error| panic!("{args:?}: {error:?}"))
+        };
+        let review = with(&["pr", "review", "7"], &["--approve"]);
+        assert_eq!(review.body["event"], "APPROVE", "{file:?}");
+        assert_eq!(review.body["body"], "text");
+        let comment = with(&["issue", "comment", "7"], &["--edit-last"]);
+        assert!(comment.edit_last, "{file:?}");
+        for before in [
+            &["issue", "create"][..],
+            &["pr", "edit", "7"],
+            &["issue", "edit", "7"],
+        ] {
+            let body = with(before, &["--title", "t"]).body;
+            assert_eq!(
+                (&body["title"], &body["body"]),
+                (&json!("t"), &json!("text"))
+            );
+        }
+    }
+    // Other joined values are refused, so nothing is dropped behind them.
+    for args in [
+        &[
+            "pr",
+            "create",
+            "-B",
+            "main",
+            "-H",
+            "b",
+            "-R",
+            REPO,
+            &files[2][0],
+            "-t",
+            "t",
+        ][..],
+        &["issue", "comment", "7", "-R", REPO, "-bText", "--edit-last"],
+        &["pr", "review", "7", "-R", REPO, "-bText", "--approve"],
+        &[
+            "issue",
+            "close",
+            "7",
+            "-R",
+            REPO,
+            "-cText",
+            "--reason",
+            "completed",
+        ],
+        &["issue", "create", "-R", REPO, "-tTitle", "--body", "x"],
+        &["pr", "edit", "7", "-R", REPO, "-tTitle", "--body", "x"],
+    ] {
+        assert!(request(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn a_read_in_a_bots_checkout_runs_at_once() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let config = tempfile::tempdir().unwrap();
+    let _config = Env::set("GH_CONFIG_DIR", Some(config.path().as_os_str()));
+    let aliases = "aliases:\n    co: pr checkout\n    land: pr merge --squash\n";
+    fs::write(config.path().join("config.yml"), aliases).unwrap();
+    let route = |args: &[&str]| computer.route(&os(args), own.path());
+    for args in [
+        &["issue", "list"][..],
+        &["pr", "checkout", "7"],
+        &["co", "7"],
+        &["co", "--help"],
+        &["pr", "create", "--help"],
+        &["pr", "merge", "7", "-h"],
+        &["api", "--help"],
+        &["issue", "--help"],
+        &["status"],
+        &["browse", "-n"],
+        &["config", "get", "pager"],
+        &["alias", "list"],
+        &["repo", "set-default", "--view"],
+        &["project", "item-list", "1"],
+        &["api", "repos/example/project/pulls"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    for args in [
+        &["land", "7"][..],
+        &["issue", "comment", "7", "-b", "--help"],
+        &["issue", "comment", "7", "--body", "-h"],
+        &["pr", "merge", "7", "--squash", "-t", "--help"],
+        &["issue", "close", "7", "--comment", "--help"],
+        &["issue", "comment", "7", "-b", "x", "--", "--help"],
+        &["some-extension", "--help"],
+        &["repo", "set-default", "example/other"],
+        &["browse"],
+        &["auth", "token"],
+        &["auth", "status"],
+    ] {
+        assert_ne!(route(args), "plain", "{args:?}");
+    }
+    let _worker = Env::set(
+        crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
+        Some(OsStr::new("1")),
+    );
+    assert_ne!(
+        route(&["issue", "list"]),
+        "plain",
+        "a worker reads as the bot"
+    );
+}
+
+#[test]
+fn work_elsewhere_is_possible_from_a_bots_checkout() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let route = |args: &[&str]| computer.route(&os(args), own.path());
+    for args in [
+        &["issue", "create", "-t", "t", "-F", "-", "-R", "big/x"][..],
+        &[
+            "issue",
+            "create",
+            "-t",
+            "t",
+            "--body-file",
+            "-",
+            "--repo",
+            "big/x",
+        ],
+        &["run", "rerun", "1", "--failed", "-R", "big/x"],
+        &["run", "rerun", "1", "--debug", "-R", "big/x"],
+        &[
+            "pr",
+            "comment",
+            "7",
+            "-b",
+            "x",
+            "--edit-last",
+            "-R",
+            "big/x",
+        ],
+        &["pr", "review", "7", "-b", "x", "--comment", "-R", "big/x"],
+        &["pr", "merge", "7", "--disable-auto", "-R", "big/x"],
+        &["release", "create", "v1", "--latest", "-R", "big/x"],
+        &["release", "create", "v1", "--verify-tag", "-R", "big/x"],
+        &["pr", "create", "--fill-first", "-R", "big/x"],
+        &["cache", "delete", "--all", "-R", "big/x"],
+        &["issue", "comment", "7", "-Rbig/x", "-b", "x"],
+        &["discussion", "create", "-R", "big/x", "-t", "t", "-b", "b"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    let unclear: &[&[&str]] = &[
+        &["pr", "merge", "7", "--squash", "-d", "-R", "big/x"],
+        // Here, unlike in a review, it takes a value.
+        &["pr", "close", "--comment", "-R", "big/x"],
+        &["issue", "comment", "7", "-b", "-Really?"],
+        &["issue", "comment", "7", "-b", "-Rbig/x"],
+    ];
+    for args in unclear {
+        assert_eq!(route(args), "governed", "{args:?}");
+    }
+    // The approved words name the repository, and following them works.
+    let links: &[(&[&str], &str)] = &[
+        (
+            &[
+                "issue",
+                "comment",
+                "https://github.com/big/x/issues/7",
+                "-b",
+                "x",
+            ],
+            "issue comment",
+        ),
+        (
+            &[
+                "pr",
+                "comment",
+                "-w",
+                "https://github.com/big/x/pull/7",
+                "-b",
+                "x",
+            ],
+            "pr comment",
+        ),
+        (
+            &["api", "repos/big/x/issues/7/comments", "-f", "body=x"],
+            "api:POST:/repos/big/x/issues/7/comments",
+        ),
+    ];
+    for (args, command) in links {
+        let Some(Route::Refused(text)) =
+            super::route(&os(args), &computer.fixture.paths, own.path())
+        else {
+            panic!("{args:?}");
+        };
+        assert_eq!(text, format!("AFT can't tell which repository `{command}` would write to, and it may be one with a GitHub bot. Nothing was sent. Name the repository and run it again: GH_REPO=big/x."));
+    }
+    // A link that can be the value of a flag is no target: following such
+    // advice would write to #7 of the wrong repository.
+    for args in [
+        &[
+            "issue",
+            "close",
+            "7",
+            "--duplicate-of",
+            "https://github.com/big/x/issues/9",
+        ][..],
+        &[
+            "issue",
+            "create",
+            "-t",
+            "t",
+            "--parent",
+            "https://github.com/big/x/issues/9",
+        ],
+        &[
+            "pr",
+            "merge",
+            "7",
+            "-m",
+            "-t",
+            "https://github.com/big/x/pull/9",
+        ],
+    ] {
+        assert_eq!(route(args), "governed", "{args:?}");
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new("big/x")));
+    for args in unclear.iter().chain(links.iter().map(|(args, _)| args)) {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    assert_eq!(
+        route(&["discussion", "create", "-t", "t", "-b", "b"]),
+        "plain"
+    );
+}
+
+/// `gh` takes the original repository there, but these commands don't act on it.
+#[test]
+fn a_forks_checkout_names_the_repository_that_a_command_acts_on() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let fork = checkout("git@github.com:me/project.git");
+    let remotes = "[remote \"origin\"]\n\turl = git@github.com:me/project.git\n[remote \"upstream\"]\n\turl = git@github.com:example/project.git\n";
+    fs::write(fork.path().join(".git/config"), remotes).unwrap();
+    let text = |args: &[&str]| match route(&os(args), &computer.fixture.paths, fork.path()) {
+        Some(Route::Refused(text)) => text,
+        Some(Route::Governed(_)) => "governed".to_string(),
+        _ => "plain".to_string(),
+    };
+    for args in [
+        &["gist", "create", "a"][..],
+        &["repo", "create", "me/new", "--private"],
+        &["api", "user/repos", "-f", "name=x"],
+        &["auth", "refresh"],
+        &["some-extension"],
+    ] {
+        assert_eq!(text(args), "governed", "{args:?}");
+    }
+    let own: &[&[&str]] = &[
+        &["repo", "sync", "me/project"],
+        &["repo", "edit", "me/project", "--homepage", "x"],
+        &["repo", "delete", "--yes", "me/project"],
+        &["api", "repos/me/project/issues", "-f", "title=x"],
+    ];
+    for args in own {
+        let text = text(args);
+        assert!(
+            text.ends_with("run it again: GH_REPO=me/project."),
+            "{args:?}: {text}"
+        );
+    }
+    for args in [&["issue", "comment", "7", "-b", "x"][..], &["repo", "sync"]] {
+        let text = text(args);
+        assert!(
+            text.contains("would act on example/project, which has a bot"),
+            "{args:?}: {text}"
+        );
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new("me/project")));
+    for args in own {
+        assert_eq!(text(args), "plain", "{args:?}");
+    }
+}
+
+/// `gh` then takes the repository of the checkout, not the one before.
+#[test]
+fn an_empty_last_repository_flag_names_nothing() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let own = checkout("git@github.com:example/project.git");
+    let empties: &[&[&str]] = &[&["--repo="], &["-R="], &["-R", ""], &["--repo", ""]];
+    for empty in empties {
+        let command = [
+            &["issue", "comment", "7", "-R", OTHER_REPO],
+            *empty,
+            &["-b", "x"],
+        ]
+        .concat();
+        let route = || computer.route(&os(&command), own.path());
+        assert_eq!(route(), "refused", "{command:?}");
+        for (repository, expected) in [(OTHER_REPO, "plain"), (REPO, "governed")] {
+            let _repo = Env::set("GH_REPO", Some(OsStr::new(repository)));
+            assert_eq!(route(), expected, "{command:?}");
+        }
+    }
+}
+
+/// These flags take a repository without its owner, which another flag names.
+#[test]
+fn a_bots_repository_without_its_owner_is_noticed() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let other = checkout("git@github.com:example/other.git");
+    let route = |args: &[&str]| computer.route(&os(args), other.path());
+    for args in [
+        &[
+            "project", "link", "1", "--owner", "example", "--repo", "project",
+        ][..],
+        &[
+            "project",
+            "unlink",
+            "1",
+            "--owner",
+            "example",
+            "--repo=Project",
+        ],
+        &["project", "link", "1", "--owner", "example", "-Rproject"],
+        &[
+            "secret",
+            "set",
+            "K",
+            "--org",
+            "example",
+            "--repos",
+            "a,project",
+            "-b",
+            "v",
+        ],
+        &[
+            "secret", "set", "K", "--org", "example", "-r", "project", "-b", "v",
+        ],
+        &[
+            "variable",
+            "set",
+            "K",
+            "--org",
+            "example",
+            "--repos=project",
+            "-b",
+            "v",
+        ],
+    ] {
+        assert_ne!(route(args), "plain", "{args:?}");
+    }
+    for args in [
+        &[
+            "project", "link", "1", "--owner", "example", "--repo", "other",
+        ][..],
+        &["project", "create", "--title", "project"],
+        &["secret", "set", "project", "-b", "v"],
+        &[
+            "secret", "set", "K", "--org", "example", "--repos", "a,b", "-b", "v",
+        ],
+        &["issue", "create", "-t", "project", "-b", "project"],
+    ] {
+        assert_eq!(route(args), "plain", "{args:?}");
+    }
+    let _repo = Env::set("GH_REPO", Some(OsStr::new(REPO)));
+    assert_ne!(
+        route(&["project", "link", "1", "--owner", "example"]),
+        "plain"
+    );
+    assert_eq!(route(&["project", "create", "--title", "x"]), "plain");
+}
+
+#[test]
+fn a_long_address_is_read_at_its_beginning() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(1, &[REPO]));
+    let other = checkout("git@github.com:example/other.git");
+    let route = |args: &[&str]| computer.route(&os(args), other.path());
+    let long = "x".repeat(2_100);
+    let escapes = "%20".repeat(900);
+    for tail in [
+        format!("?a={long}"),
+        format!("/{long}"),
+        format!("/{escapes}"),
+    ] {
+        let link = format!("https://github.com/example/project/issues/7{tail}");
+        let joined = format!("-b{link}");
+        let endpoint = format!("repos/example/project/contents/a{tail}");
+        let free = format!("repos/example/other/contents/a{tail}");
+        assert_ne!(route(&["issue", "comment", &link, "-b", "x"]), "plain");
+        assert_ne!(route(&["issue", "comment", "7", &joined]), "plain");
+        assert_ne!(route(&["api", "-X", "PUT", &endpoint]), "plain");
+        assert_eq!(route(&["api", "-X", "PUT", &free]), "plain");
+    }
+    let text = "word ".repeat(1_000);
+    assert_eq!(route(&["issue", "comment", "7", "-b", &text]), "plain");
+    let switch = "--allow-escape-sequences";
+    let write = ["api", switch, "repos/example/other/issues", "-f", "title=x"];
+    assert_eq!(route(&write), "plain");
+}
+
+/// The audit line of the operator bypass names what `gh` acts on.
+#[test]
+fn the_last_repository_flag_counts() {
+    let last = |args: &[&str]| repo_scope::explicit_repo(&os(args));
+    assert_eq!(last(&["-R", "a/a", "x", "-R", "b/b"]).unwrap(), "b/b");
+    assert_eq!(last(&["--repo=a/a", "-R=b/b"]).unwrap(), "b/b");
+    assert_eq!(last(&["x"]), None);
 }

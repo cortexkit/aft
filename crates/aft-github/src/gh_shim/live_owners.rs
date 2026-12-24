@@ -32,11 +32,11 @@ mod files;
 pub(super) mod known;
 mod texts;
 mod unread;
-pub(crate) use texts::belongs_to_another;
 pub(super) use texts::{
     auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    other_remote, owner_unread, target_unread,
+    other_remote, owner_unread, target_unread, unusable_bot,
 };
+pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;
 
 /// Service Connections names this in `role.describe` when its list of bots is
@@ -70,6 +70,15 @@ pub(super) enum OwnerSource {
 pub(crate) struct OwnerList {
     generation: u64,
     owners: BTreeMap<String, String>,
+    /// Repositories with a bot that AFT may not use. They are in no other field.
+    unusable: BTreeMap<String, Unusable>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Unusable {
+    agent: String,
+    /// A word that this build may not know. It counts the same then.
+    reason: String,
 }
 
 impl OwnerList {
@@ -89,23 +98,51 @@ impl OwnerList {
             .ok_or("the list has no rows")?;
         let mut owners = BTreeMap::new();
         for row in rows {
-            let repository = row["repository"]
-                .as_str()
-                .map(str::to_ascii_lowercase)
-                .filter(|name| canonical_repository_key(name).as_deref() == Some(name.as_str()))
-                .ok_or("a row has no valid repository")?;
-            let agent = row["agent_id"]
-                .as_str()
-                .filter(|agent| valid_agent(agent))
-                .ok_or("a row has no valid agent id")?;
+            let (repository, agent) = repository_and_agent(row)?;
             if row["app_handle_id"].as_str().is_none_or(str::is_empty) {
                 return Err("a row has no app handle");
             }
-            if owners.insert(repository, agent.to_string()).is_some() {
+            if owners.insert(repository, agent).is_some() {
                 return Err("the list names a repository twice");
             }
         }
-        Ok(Self { generation, owners })
+        // An older Service Connections says nothing about such bots.
+        let mut unusable = BTreeMap::new();
+        if let Some(rows) = result.get("unusable") {
+            for row in rows.as_array().ok_or("the unusable bots are no list")? {
+                let (repository, agent) = repository_and_agent(row)?;
+                let reason = row["reason"].as_str().unwrap_or_default().to_string();
+                owners.remove(&repository);
+                unusable.insert(repository, Unusable { agent, reason });
+            }
+        }
+        Ok(Self {
+            generation,
+            owners,
+            unusable,
+        })
+    }
+
+    /// Why AFT may not use the bot of this repository, in a word of Service
+    /// Connections.
+    pub(crate) fn unusable(&self, repository: &str) -> Option<&str> {
+        self.unusable.get(repository).map(|row| row.reason.as_str())
+    }
+
+    pub(super) fn has_unusable(&self) -> bool {
+        !self.unusable.is_empty()
+    }
+
+    /// Every repository that has a bot, usable or not.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.owners
+            .keys()
+            .chain(self.unusable.keys())
+            .map(String::as_str)
+    }
+
+    fn has_bot(&self, repository: &str) -> bool {
+        self.owners.contains_key(repository) || self.unusable.contains_key(repository)
     }
 
     pub(crate) fn owner(&self, repository: &str) -> Option<&str> {
@@ -116,13 +153,28 @@ impl OwnerList {
         &self.owners
     }
 
-    fn rows_of(&self, agent: &str) -> BTreeSet<(String, String)> {
-        self.owners
-            .iter()
-            .filter(|(_, owner)| owner.as_str() == agent)
-            .map(|(repository, owner)| (repository.clone(), owner.clone()))
+    fn rows_of(&self, agent: &str) -> AgentRows {
+        let own = |owner: &str| owner == agent;
+        let usable = self.owners.iter().filter(|(_, owner)| own(owner));
+        let unusable = self.unusable.iter().filter(|(_, row)| own(&row.agent));
+        usable
+            .map(|(repository, owner)| (repository.clone(), owner.clone(), true))
+            .chain(unusable.map(|(name, row)| (name.clone(), row.agent.clone(), false)))
             .collect()
     }
+}
+
+fn repository_and_agent(row: &Value) -> Result<(String, String), &'static str> {
+    let repository = row["repository"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .filter(|name| canonical_repository_key(name).as_deref() == Some(name.as_str()))
+        .ok_or("a row has no valid repository")?;
+    let agent = row["agent_id"]
+        .as_str()
+        .filter(|agent| valid_agent(agent))
+        .ok_or("a row has no valid agent id")?;
+    Ok((repository, agent.to_string()))
 }
 
 fn valid_agent(agent: &str) -> bool {
@@ -178,10 +230,24 @@ impl OwnerView {
 
     fn encode(&self) -> Option<Vec<u8>> {
         let Self::Live(list) = self else { return None };
+        let repositories = list.as_ref().map(|list| {
+            let unusable = list.unusable.iter();
+            let unusable = unusable.map(|(name, row)| (name.clone(), row.agent.clone()));
+            list.owners.clone().into_iter().chain(unusable).collect()
+        });
+        let reasons = |list: &Arc<OwnerList>| {
+            let rows = list.unusable.iter();
+            rows.map(|(name, row)| (name.clone(), row.reason.clone()))
+                .collect()
+        };
         serde_json::to_vec(&FileRecord {
             format_version: FORMAT_VERSION,
             generation: list.as_ref().map(|list| list.generation),
-            repositories: list.as_ref().map(|list| list.owners.clone()),
+            repositories,
+            unusable: list
+                .as_ref()
+                .filter(|list| list.has_unusable())
+                .map(reasons),
         })
         .ok()
     }
@@ -200,15 +266,22 @@ impl OwnerView {
         let list = serde_json::from_value::<FileRecord>(value)
             .ok()
             .and_then(|record| {
-                Some(OwnerList {
-                    generation: record.generation?,
-                    owners: record.repositories?,
-                })
-            })
-            .filter(|list| {
-                list.owners.iter().all(|(repository, agent)| {
+                let mut owners = record.repositories?;
+                let valid = owners.iter().all(|(repository, agent)| {
                     canonical_repository_key(repository).as_deref() == Some(repository.as_str())
                         && valid_agent(agent)
+                });
+                let unusable = record.unusable.unwrap_or_default().into_iter();
+                let unusable = unusable
+                    .map(|(repository, reason)| {
+                        let agent = owners.remove(&repository)?;
+                        Some((repository, Unusable { agent, reason }))
+                    })
+                    .collect::<Option<_>>()?;
+                valid.then_some(OwnerList {
+                    generation: record.generation?,
+                    owners,
+                    unusable,
                 })
             });
         Self::Live(list.map(Arc::new))
@@ -235,8 +308,14 @@ struct FileRecord {
     format_version: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
+    /// Also those whose bot can't be used, with its agent. An AFT that doesn't
+    /// know the next field takes them for usual ones: it never runs a write
+    /// there as the person, and the daemon finds no binding and refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repositories: Option<BTreeMap<String, String>>,
+    /// The reason for each repository above whose bot can't be used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unusable: Option<BTreeMap<String, String>>,
 }
 
 /// The owners for whoever resolves the signed list under `paths`. The daemon
@@ -283,11 +362,15 @@ pub(super) fn cached_rung_holds(
     bound == (record.rung == Rung::R3)
 }
 
+/// The repositories of one agent's bots: name, agent, and whether AFT may use the
+/// bot. The generation doesn't move when only the last one changes.
+type AgentRows = BTreeSet<(String, String, bool)>;
+
 /// What a reply to `bindings.read_for_agent` says about one agent.
 pub(crate) struct Observed {
     agent: String,
     generation: u64,
-    rows: BTreeSet<(String, String)>,
+    rows: AgentRows,
 }
 
 impl Observed {
@@ -297,16 +380,22 @@ impl Observed {
             .get("result")
             .filter(|result| result.get("repo_binding_generation").is_some())
             .unwrap_or(&reply);
-        let rows = result["bindings"]
-            .as_array()?
-            .iter()
-            .map(|row| {
-                Some((
-                    row["repository"].as_str()?.to_ascii_lowercase(),
-                    row["agent_id"].as_str()?.to_string(),
-                ))
+        let read = |rows: &Value, usable: bool| {
+            let rows = rows.as_array()?.iter();
+            rows.map(|row| {
+                let repository = row["repository"].as_str()?.to_ascii_lowercase();
+                Some((repository, row["agent_id"].as_str()?.to_string(), usable))
             })
-            .collect::<Option<_>>()?;
+            .collect::<Option<AgentRows>>()
+        };
+        let mut rows = read(&result["bindings"], true)?;
+        if let Some(unusable) = result.get("unusable") {
+            for row in read(unusable, false)? {
+                // Like the list, a repository in both counts as unusable.
+                rows.remove(&(row.0.clone(), row.1.clone(), true));
+                rows.insert(row);
+            }
+        }
         Some(Self {
             agent: agent.to_string(),
             generation: result["repo_binding_generation"].as_u64()?,
@@ -321,6 +410,8 @@ struct State {
     known: known::Known,
     /// The answer of Service Connections while it is older than the last list.
     older: Option<known::Older>,
+    /// Another process recorded something else, so the list must be read again.
+    read_again: bool,
     disk: files::Disk,
     /// `role.describe` calls are numbered when they are sent, so an answer
     /// that arrives after a newer one cannot change the mode back.
@@ -337,7 +428,7 @@ struct State {
     /// re-read, and when that was. Service Connections keeps a disabled bot in
     /// one answer and leaves it out of the other, and that must not cost every
     /// shell start a second call. A new list, other rows or `SETTLED_FOR` end it.
-    settled: HashMap<String, (BTreeSet<(String, String)>, Instant)>,
+    settled: HashMap<String, (AgentRows, Instant)>,
 }
 
 /// The daemon's copy of the owners for one state directory.
@@ -431,7 +522,7 @@ impl LiveOwners {
     /// Whether this repository is known by its name to have a bot.
     pub(crate) fn names_bot_of(&self, repository: &str) -> bool {
         let state = self.state();
-        let names = |list: &OwnerList| list.owner(repository).is_some();
+        let names = |list: &OwnerList| list.has_bot(repository);
         matches!(&state.view, OwnerView::Live(Some(list)) if names(list))
             || matches!(&state.known, known::Known::List(list) if names(list))
     }
@@ -488,17 +579,26 @@ impl LiveOwners {
         self.describe_due(now, false)
     }
 
-    /// The same when nothing else asks: without a signed list, a shell start is
-    /// the first to need an answer, so none at all counts as unknown, too.
+    /// The same where nothing else asks: without a signed list, or in a session
+    /// that has no agent and so never reads that agent's bots. There, the state
+    /// also counts as unknown while nothing was answered since this process
+    /// started, whatever the stored list of an earlier process says, and while
+    /// the list never came.
     pub(crate) fn describe_first(&self, now: Instant) -> bool {
         self.describe_due(now, true)
     }
 
     fn describe_due(&self, now: Instant, first: bool) -> bool {
         let mut state = self.state();
-        let unknown = !state.view.is_live()
-            && (state.describe_failed > state.describe_applied
-                || (first && state.describe_applied == 0));
+        let failed = state.describe_failed > state.describe_applied;
+        let unknown = if first {
+            failed
+                || state.describe_applied == 0
+                || state.read_again
+                || state.view == OwnerView::Live(None)
+        } else {
+            failed && !state.view.is_live()
+        };
         let waited = state
             .described_again
             .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);
@@ -520,6 +620,7 @@ impl LiveOwners {
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
                 state.known == known::Known::Lost
+                    || state.read_again
                     || state.older_list_due(now)
                     || list.generation != observed.generation
                     || (list.rows_of(&observed.agent) != observed.rows
@@ -564,6 +665,7 @@ impl LiveOwners {
             Ok(list) => {
                 let list = Arc::new(list);
                 state.learn(&list, Instant::now());
+                state.disk.fresh = true;
                 if !matches!(&state.view, OwnerView::Live(Some(current)) if *current == list) {
                     crate::slog_info!(
                         "gh_shim: Service Connections decides who owns a repository: {} repositories, generation {}",

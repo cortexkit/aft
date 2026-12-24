@@ -83,7 +83,7 @@ fn prepare_briefly(context: &LaunchContext) -> PreparedLaunch {
         .unwrap_or_else(|_| late())
 }
 
-/// Ask who decides before the first command needs to know. Returns at once.
+/// Ask who decides if that isn't known, at most once a minute. Returns at once.
 pub fn learn_in_background(storage: &Path) {
     let Some(service) = lookup(storage) else {
         return;

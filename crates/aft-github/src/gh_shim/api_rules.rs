@@ -64,30 +64,80 @@ pub(super) fn contains_placeholder(value: &str) -> bool {
     })
 }
 
+/// Commands without subcommands. The word behind them is an argument.
+const WITHOUT_SUBCOMMANDS: &[&str] = &["browse", "completion", "help", "status", "version"];
+
+/// The command word, its subcommand and the index of the command word.
+///
+/// Until `gh` has found the subcommand it doesn't know that one's flags, and
+/// takes the word behind any of them for its value: `gh issue -b view comment 7`
+/// comments. Behind such a flag, the flag itself is returned as the subcommand.
+/// No command has that name, so nothing that knows commands accepts it.
 pub(super) fn command_head(args: &[OsString]) -> Option<(String, Option<String>, usize)> {
-    let mut positionals = Vec::new();
+    let mut words = command_words(args, 2)?.into_iter();
+    let (verb, index) = words.next()?;
+    Some((verb, words.next().map(|(word, _)| word), index))
+}
+
+/// The third word of a command (`add` in `gh repo deploy-key add key.pub`), or
+/// a flag that hides it.
+pub(super) fn nested_action(args: &[OsString]) -> Option<String> {
+    let word = command_words(args, 3)?.into_iter().nth(2);
+    word.map(|(word, _)| word)
+}
+
+/// The first words of a command with their indices.
+fn command_words(args: &[OsString], count: usize) -> Option<Vec<(String, usize)>> {
+    let mut words: Vec<(String, usize)> = Vec::new();
+    let mut hiding = None;
     let mut skip_next = false;
     for (index, raw) in args.iter().enumerate() {
         let value = raw.to_str()?;
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        if matches!(value, "--repo" | "-R" | "--hostname" | "--config-dir") {
-            skip_next = true;
+        if std::mem::take(&mut skip_next) {
             continue;
         }
         if value.starts_with('-') {
+            skip_next = matches!(value, "--repo" | "-R" | "--hostname" | "--config-dir");
+            if hides_the_next_word(value) && !words.is_empty() {
+                hiding.get_or_insert(value);
+            }
             continue;
         }
-        positionals.push((value.to_ascii_lowercase(), index));
-        if positionals.len() == 2 || positionals[0].0 == "api" {
+        let word = hiding
+            .take()
+            .filter(|_| !WITHOUT_SUBCOMMANDS.contains(&words[0].0.as_str()))
+            .map_or_else(
+                || value.to_ascii_lowercase(),
+                |flag| super::refused_flag_name(flag).to_string(),
+            );
+        words.push((word, index));
+        if words.len() == count || words[0].0 == "api" {
             break;
         }
     }
-    let (verb, index) = positionals.first()?.clone();
-    let subcommand = positionals.get(1).map(|(value, _)| value.clone());
-    Some((verb, subcommand, index))
+    Some(words)
+}
+
+/// Whether `gh` may take the next word for the value of this flag while it
+/// still looks for the command. `=` joins a value, and the value of a flag that
+/// names the repository is skipped here, too.
+fn hides_the_next_word(value: &str) -> bool {
+    value.starts_with('-')
+        && !value.contains('=')
+        && !value.starts_with("-R")
+        && !matches!(value, "--repo" | "--hostname")
+}
+
+/// Whether a flag stands where `gh` still looks for the command, so that the
+/// command it runs isn't known.
+pub(super) fn command_is_hidden(args: &[OsString]) -> bool {
+    let Some((_, subcommand, index)) = command_head(args) else {
+        return false;
+    };
+    subcommand.is_some_and(|word| word.starts_with('-'))
+        || args[..index]
+            .iter()
+            .any(|arg| arg.to_str().is_none_or(hides_the_next_word))
 }
 
 pub(super) fn api_rule_matches_path(rule: &ApiRule, path: &str) -> bool {
@@ -251,7 +301,13 @@ pub(super) fn inline_graphql_queries(args: &[OsString]) -> Option<Vec<&str>> {
             index += 1;
         } else if matches!(
             value,
-            "--paginate" | "--slurp" | "--silent" | "--include" | "-i" | "--verbose"
+            "--paginate"
+                | "--slurp"
+                | "--silent"
+                | "--include"
+                | "-i"
+                | "--verbose"
+                | "--allow-escape-sequences"
         ) || [
             "--method=",
             "-X",

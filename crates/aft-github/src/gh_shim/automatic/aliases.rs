@@ -11,7 +11,9 @@ pub(super) enum Alias {
     Command(Vec<OsString>),
     /// `gh` hands this text to a shell. A `gh` in it starts the shim again.
     Shell(String),
-    /// The command is an alias, or may be one, but it can't be read.
+    /// The command is an alias that isn't read here. This is its text in the file.
+    Text(String),
+    /// The command may be an alias, but the file or its name can't be read.
     Unreadable,
 }
 
@@ -37,6 +39,18 @@ pub(super) fn of(args: &[OsString]) -> Alias {
             Alias::Unreadable
         };
     };
+    if api_rules::command_is_hidden(args) {
+        // `gh` finds an alias behind the flag, too.
+        let given = |word: &String| args.iter().any(|arg| arg == word.as_str());
+        let named = aliases
+            .iter()
+            .any(|(name, _)| split(name).is_none_or(|name| name.last().is_some_and(given)));
+        return if named {
+            Alias::Unreadable
+        } else {
+            Alias::None
+        };
+    }
     let (before, words) = args.split_at(index);
     let matched = aliases
         .into_iter()
@@ -53,8 +67,8 @@ pub(super) fn of(args: &[OsString]) -> Alias {
         .max_by_key(|(length, _)| *length);
     match matched {
         None => Alias::None,
-        Some((_, None)) => Alias::Unreadable,
-        Some((length, Some(expansion))) => {
+        Some((_, Err(text))) => Alias::Text(text),
+        Some((length, Ok(expansion))) => {
             let given: Vec<_> = before.iter().chain(&words[length..]).cloned().collect();
             expand(&expansion, given)
         }
@@ -92,9 +106,9 @@ fn expand(expansion: &str, given: Vec<OsString>) -> Alias {
     }
 }
 
-/// The aliases with their commands. One in a form that isn't read here has no
-/// command, and `None` means that the whole file can't be read.
-fn parse(text: &str) -> Option<Vec<(String, Option<String>)>> {
+/// The aliases with their commands, or with their text in the file where that is
+/// in a form that isn't read here. `None` means that the whole file can't be.
+fn parse(text: &str) -> Option<Vec<(String, Result<String, String>)>> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_yaml::LANGUAGE.into())
@@ -124,11 +138,30 @@ fn parse(text: &str) -> Option<Vec<(String, Option<String>)>> {
         aliases
             .into_iter()
             .map(|(name, node)| {
-                let command = node.and_then(|node| rename_guard::yaml_scalar(node, text).ok());
+                let command = node.map_or_else(|| Err(String::new()), |node| command(node, text));
                 (name, command)
             })
             .collect(),
     )
+}
+
+/// `gh` writes a command with line breaks as a block. Only whether a line breaks
+/// or not differs between the forms, and here either separates words.
+fn command(node: tree_sitter::Node<'_>, text: &str) -> Result<String, String> {
+    if let Ok(command) = rename_guard::yaml_scalar(node, text) {
+        return Ok(command);
+    }
+    let raw = node.utf8_text(text.as_bytes()).unwrap_or_default().trim();
+    let lines = |raw: &str| raw.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+    match raw.chars().next() {
+        Some('|' | '>') => {
+            let (_, block) = raw.split_once('\n').unwrap_or_default();
+            Ok(lines(block).trim().to_string())
+        }
+        // A quote, an anchor and a tag have rules of their own.
+        Some(first) if !"\"'&*!%@`[{#".contains(first) && !raw.contains(" #") => Ok(lines(raw)),
+        _ => Err(raw.to_string()),
+    }
 }
 
 /// Split a command line into words as a shell does, without expanding
@@ -186,11 +219,20 @@ mod tests {
 
     #[test]
     fn the_file_is_read_in_the_forms_gh_writes() {
-        let text = "version: 1\naliases:\n    co: pr checkout\n    say: 'issue comment'\n    long: |-\n        !a\n        b\n";
+        let text = "version: 1\naliases:\n    co: pr checkout\n    say: 'issue comment'\n    long: |-\n        !gh pr view \"$1\" |\n        jq .\n    folded: >-\n        pr list\n        --limit 100\n    plain: pr list\n        --state all\n    base: &x pr list\n    same: *x\n    escape: \"!printf '\\e[1m'\"\n";
         let aliases = parse(text).unwrap();
-        assert_eq!(aliases[0], ("co".into(), Some("pr checkout".into())));
-        assert_eq!(aliases[1], ("say".into(), Some("issue comment".into())));
-        assert_eq!(aliases[2], ("long".into(), None));
+        let read = |name: &str| {
+            let alias = aliases.iter().find(|(own, _)| own == name);
+            alias.unwrap().1.clone()
+        };
+        assert_eq!(read("co").unwrap(), "pr checkout");
+        assert_eq!(read("say").unwrap(), "issue comment");
+        assert_eq!(read("long").unwrap(), "!gh pr view \"$1\" |\njq .");
+        assert_eq!(read("folded").unwrap(), "pr list\n--limit 100");
+        assert_eq!(read("plain").unwrap(), "pr list\n--state all");
+        assert_eq!(read("base").unwrap_err(), "&x pr list");
+        assert_eq!(read("same").unwrap_err(), "*x");
+        assert!(read("escape").unwrap_err().contains("printf"));
         assert_eq!(parse("aliases:\n"), Some(Vec::new()));
         assert_eq!(parse(""), Some(Vec::new()));
         assert_eq!(parse("aliases: [\n"), None);

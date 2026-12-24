@@ -124,6 +124,56 @@ pub(super) const FROM_ELSEWHERE: &[&[&str]] = &[
     &["repo", "archive", "project", "--yes"],
     &["bot-comment-alias", "7"],
     &["issue", "comment", "7", "-R", "not-a-repository", "-b", "x"],
+    // A flag in front of the subcommand takes the next word for its value.
+    &[
+        "issue",
+        "-b",
+        "view",
+        "comment",
+        "7",
+        "-R",
+        "example/project",
+    ],
+    &["repo", "-d", "view", "edit", "example/project"],
+    &["-q", "issue", "api", COMMENTS, "-f", "body=x"],
+    // Short flags can share one dash, and the last one takes a value.
+    &[
+        "api",
+        "-iX",
+        "DELETE",
+        "repos/example/project/git/refs/heads/x",
+    ],
+    &["api", "-iXDELETE", "repos/example/project/git/refs/heads/x"],
+    &["api", COMMENTS, "-if", "body=x"],
+    // `gh` fills the owner from the checkout, which has the same one.
+    &["api", "repos/{owner}/project/issues", "-f", "title=x"],
+    &["api", "repos/:owner/project/issues", "-f", "title=x"],
+    &[
+        "project", "link", "1", "--owner", "example", "--repo", "project",
+    ],
+    &[
+        "secret", "set", "K", "--org", "example", "--repos", "project", "-b", "v",
+    ],
+    &[
+        "variable",
+        "set",
+        "K",
+        "--org",
+        "example",
+        "-r",
+        "a,project",
+        "-b",
+        "v",
+    ],
+    &[
+        "issue",
+        "comment",
+        "https://foo.github.com/example/project/issues/7",
+        "-b",
+        "x",
+    ],
+    // Here `gh` takes the last word for the text.
+    &["issue", "comment", "-Rexample/project", "7", "-b", "--help"],
 ];
 
 /// Writes in the bot's own checkout.
@@ -163,4 +213,31 @@ pub(super) const IN_ITS_CHECKOUT: &[&[&str]] = &[
     &["repo", "delete", "--yes"],
     // It prints the person's token; only git may ask for it.
     &["auth", "git-credential", "get"],
+    &["issue", "-b", "view", "comment", "7"],
+    &["pr", "-b", "list", "merge", "7", "--squash"],
+    &["release", "-n", "view", "create", "v1"],
+    &["label", "-d", "list", "create", "x"],
+    &["workflow", "-f", "list", "run", "ci.yml"],
+    &["variable", "-b", "list", "set", "NAME"],
+    &["repo", "deploy-key", "-t", "list", "delete", "7"],
+    &["auth", "-u", "status", "token"],
+    &[
+        "api",
+        "-iX",
+        "DELETE",
+        "repos/example/project/git/refs/heads/x",
+    ],
+    &["issue", "comment", "7", "-b", "--help"],
+    // An empty last value names no repository, so `gh` takes the checkout's.
+    &[
+        "issue",
+        "comment",
+        "7",
+        "-R",
+        "example/other",
+        "--repo=",
+        "-b",
+        "x",
+    ],
+    &["issue", "comment", "7", "-F", "-", "-b", "-Rexample/other"],
 ];

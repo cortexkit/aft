@@ -5,7 +5,8 @@
 //! capability appears, when Service Connections comes back or its catalog entry
 //! changes, and when a binding read before a shell start or a write contradicts
 //! the last list. A shell start also asks for a description again when the last
-//! one failed. There is no timer.
+//! one failed, or when nothing is known since this process started. There is no
+//! timer.
 
 use super::*;
 use crate::gh_shim::live_owners::{LiveOwners, Observed, OwnerList, OwnerView, CAPABILITY};
@@ -241,8 +242,8 @@ impl GhRelay {
         self.describe_if(budget, LiveOwners::describe_again).await;
     }
 
-    /// The same where nothing else has asked yet, because no signed list made
-    /// AFT connect to Service Connections.
+    /// The same where nothing else asks: no signed list made AFT connect to
+    /// Service Connections, or the session has no agent.
     pub(crate) async fn describe_first(&self, budget: tokio::time::Instant) {
         self.describe_if(budget, LiveOwners::describe_first).await;
     }
@@ -299,8 +300,8 @@ impl GhRelay {
 }
 
 /// The reply for a refused bot write. When the refusal is about the bot, and
-/// Service Connections lists the bot of that repository for another agent, the
-/// message says so. The code and the reason stay.
+/// Service Connections lists the bot of that repository for another agent or as
+/// one that AFT may not use, the message says so. The code and the reason stay.
 pub(super) fn explain(
     redeemed: &crate::gh_shim_ticket::Redeemed,
     request: &Value,
@@ -316,13 +317,15 @@ pub(super) fn explain(
         .as_ref()
         .and_then(|launch| launch.agent().ok());
     let repository = request["repository"].as_str().map(str::to_ascii_lowercase);
-    if let (true, Some(agent), Some(repository), OwnerView::Live(Some(list))) = (
-        about_the_bot,
-        agent,
-        repository,
-        crate::gh_shim::live_owners::for_daemon().view(),
-    ) {
-        if let Some(owner) = list.owner(&repository).filter(|owner| *owner != agent) {
+    let view = crate::gh_shim::live_owners::for_daemon().view();
+    if let (true, Some(repository), OwnerView::Live(Some(list))) = (about_the_bot, repository, view)
+    {
+        let another = list
+            .owner(&repository)
+            .filter(|owner| Some(*owner) != agent);
+        if let Some(reason) = list.unusable(&repository) {
+            reply.data["message"] = json!(crate::gh_shim::live_owners::unusable_bot_text(reason));
+        } else if let (Some(owner), true) = (another, agent.is_some()) {
             reply.data["message"] = json!(crate::gh_shim::live_owners::belongs_to_another(
                 &repository,
                 owner
