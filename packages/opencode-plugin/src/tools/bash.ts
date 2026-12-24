@@ -850,7 +850,7 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           isSubagent ? "worker" : "primary",
         );
       }
-      return [text, data.timeout_cleanup_warning, data.timeout_extension]
+      return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
         .filter((line) => typeof line === "string" && line.length > 0)
         .join("\n");
     },

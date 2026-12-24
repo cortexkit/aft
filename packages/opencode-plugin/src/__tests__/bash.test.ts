@@ -2521,6 +2521,30 @@ describe("bash_status tool", () => {
     expect(result).not.toContain("don't report a result");
   });
 
+  test("a line about a folder that macOS guards reaches the status and the watch reply", async () => {
+    const line = "The command is still waiting for macOS to allow access to /Volumes/Backup.";
+    // AFT gives the line in one status reply only, here in the first poll.
+    const replies = () => {
+      let polls = 0;
+      return makeCtx(() => ({
+        success: true,
+        status: "running",
+        ...(polls++ === 0 ? { folder_wait_note: line } : {}),
+      }));
+    };
+    _resetSubagentCacheForTest();
+    const { statusTool } = replies();
+    const status = await statusTool.execute({ taskId: "bash-folder" }, createMockSdkContext());
+    expect(status.split("\n").at(-1)).toBe(line);
+    const { watchTool } = replies();
+    const watch = await watchTool.execute(
+      { taskId: "bash-folder", timeoutMs: 150 },
+      createMockSdkContext({ sessionID: "ses_watch_folder" }),
+    );
+    expect(watch).toContain("Still running after");
+    expect(watch.split(line)).toHaveLength(2);
+  });
+
   test("a primary's pattern watch says whether a build-server job has started", async () => {
     for (const [remote_not_started, state] of [
       [true, "hasn't started yet"],

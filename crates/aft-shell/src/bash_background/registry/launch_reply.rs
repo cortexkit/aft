@@ -51,7 +51,10 @@ impl LaunchReply {
             }
             LaunchKind::LocalFailure => matches!(
                 code,
-                "execution_failed" | "sandbox_unavailable" | "internal_error"
+                "execution_failed"
+                    | "sandbox_unavailable"
+                    | "internal_error"
+                    | crate::process_spawn::NO_FILE_HANDLES_CODE
             ),
         };
         if response.success || !is_failure {

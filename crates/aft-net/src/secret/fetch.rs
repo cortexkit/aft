@@ -223,7 +223,7 @@ pub(crate) fn use_current_secret_labels(
             if let Some(reason) = cancellation.reason() {
                 return Err((index, stop(reason)));
             }
-            if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
+            if matches!(answer, Ok(crate::secret::UseAnswer::NotFound(_))) {
                 refusing.store(true, Ordering::Release);
             }
             match answer {

@@ -522,6 +522,7 @@ fn run(
     // outlive its task's reported end while it waits for the
     // runner to confirm a cancel, and it holds its connection.
     let _live_worker = aft_base::registration::count_live("remote_worker_thread");
+    let fresh = initial.is_some();
     let release = ReleaseWorker {
         registry: &registry,
         task: &task,
@@ -584,8 +585,17 @@ fn run(
             task.remote_launch_ready.store(true, Ordering::Release);
             return;
         }
-        if let Err(error) = result {
-            finish_runner_error(&registry, &task, error);
+        match result {
+            // Without a runtime this worker never reached the runner.
+            Err(error)
+                if fresh
+                    && runtime.is_err()
+                    && crate::process_spawn::names_no_file_handles(&error) =>
+            {
+                let _ = registry.refuse_registered(&task, &error);
+            }
+            Err(error) => finish_runner_error(&registry, &task, error),
+            Ok(()) => {}
         }
         // Publish the terminal result before waiting for a cancel that the
         // original stream beat. Keep its runtime alive until the RPC finishes.

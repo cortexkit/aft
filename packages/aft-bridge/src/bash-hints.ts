@@ -484,6 +484,28 @@ export function runningTaskStatusHint(role: WatchCallerRole): string {
 }
 
 /**
+ * AFT gives the line about a folder that macOS hasn't opened yet in one
+ * bash_status reply only. A watch polls that status, so it carries the line on
+ * to the reply that says the task is still running.
+ */
+export function carryFolderWaitNote(
+  data: Record<string, unknown>,
+  previous: Record<string, unknown> | undefined,
+): void {
+  const note = previous?.folder_wait_note;
+  if (typeof note === "string" && data.folder_wait_note === undefined) {
+    data.folder_wait_note = note;
+  }
+}
+
+/** The carried line, below a watch reply that ended at its time limit. */
+export function folderWaitSuffix(data: Record<string, unknown>, stillRunning: boolean): string {
+  const note = data.folder_wait_note;
+  const reason = (data.waited as { reason?: string } | undefined)?.reason;
+  return stillRunning && reason === "timeout" && typeof note === "string" ? `\n${note}` : "";
+}
+
+/**
  * Tail of a sync bash_watch reply that ended because the bridge stayed busy,
  * so the task's state is unknown. Only a primary can rely on the completion
  * notification to wake it.

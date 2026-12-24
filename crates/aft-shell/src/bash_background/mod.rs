@@ -53,6 +53,7 @@ mod scope_start;
 pub mod scoped_tasks;
 #[doc(hidden)]
 pub mod shell_metadata;
+pub mod start_error;
 #[doc(hidden)]
 pub mod store_writes;
 pub(crate) mod task_scope;
@@ -1394,7 +1395,9 @@ pub fn spawn_with_secrets(
         .transpose()
     {
         Ok(shims) => shims,
-        Err(error) => return Response::error(request_id, "child_environment_unavailable", error),
+        Err(error) => {
+            return start_error::reply(request_id, "child_environment_unavailable", error)
+        }
     };
     // The ticket lets this command's `gh` shim relay bot writes for the
     // session that spawned it. Dropping it on any early return revokes it; a
@@ -1473,13 +1476,13 @@ pub fn spawn_with_secrets(
                 provider_failure = failure;
             }
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     } else if let Err(error) =
         crate::agent_child_env::maintain(config.as_ref(), &child_storage_root)
     {
-        return Response::error(request_id, "child_environment_unavailable", error);
+        return start_error::reply(request_id, "child_environment_unavailable", error);
     }
     ctx.bash_background().configure_task_scope_runtime(
         ctx.is_daemon_mode(),
@@ -1525,6 +1528,13 @@ pub fn spawn_with_secrets(
                 crate::slog_warn!(
                     "native sandbox failed to create the task artifact directory: {error}"
                 );
+                if crate::process_spawn::names_no_file_handles(&error.to_string()) {
+                    return start_error::reply(
+                        request_id,
+                        "sandbox_unavailable",
+                        error.to_string(),
+                    );
+                }
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
@@ -1558,7 +1568,11 @@ pub fn spawn_with_secrets(
                     }
                     Err(error) => {
                         let _ = persistence::delete_resolved_task(&task);
-                        return Response::error(request_id, "child_environment_unavailable", error);
+                        return start_error::reply(
+                            request_id,
+                            "child_environment_unavailable",
+                            error,
+                        );
                     }
                 }
             }
@@ -1605,7 +1619,7 @@ pub fn spawn_with_secrets(
                 }
                 Err(error) => {
                     let _ = persistence::delete_resolved_task(&task);
-                    return Response::error(
+                    return start_error::reply(
                         request_id,
                         "sandbox_unavailable",
                         format!("native sandbox failed to materialize task payload: {error}"),
@@ -1631,7 +1645,7 @@ pub fn spawn_with_secrets(
                     provider_failure = failure;
                 }
                 Err(error) => {
-                    return Response::error(request_id, "child_environment_unavailable", error)
+                    return start_error::reply(request_id, "child_environment_unavailable", error)
                 }
             }
         }
@@ -1690,7 +1704,7 @@ pub fn spawn_with_secrets(
         match inject_environment(&mut env) {
             Ok(view) => start_view = view,
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     } else if local_provider && spawn_plan.refusal_code().is_none() {
@@ -1700,7 +1714,7 @@ pub fn spawn_with_secrets(
                 provider_failure = failure;
             }
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     }
@@ -1719,7 +1733,7 @@ pub fn spawn_with_secrets(
                 message,
                 json!({ "mismatch_class": class }),
             ),
-            None => Response::error(request_id, code, message),
+            None => start_error::reply(request_id, code, message),
         };
     }
 
@@ -1893,7 +1907,12 @@ pub fn spawn_with_secrets(
         }
         Err(error) => {
             let startup_deadline = matches!(error, registry::RegistryError::StartupDeadline(_));
-            let message = error.to_string();
+            let may_have_run =
+                startup_deadline || matches!(error, registry::RegistryError::AfterStart(_));
+            let mut message = error.to_string();
+            if !may_have_run {
+                message = start_error::text(message, !slot.holds_slot());
+            }
             // A deadline may already have handed the starting task id to its
             // caller. Keep its terminal failure record available to status.
             if !spawn_receipt_committed() {
@@ -1908,6 +1927,8 @@ pub fn spawn_with_secrets(
             }
             if startup_deadline {
                 Response::error(request_id, "bash_start_deadline", message)
+            } else if message == crate::process_spawn::NO_FILE_HANDLES {
+                start_error::reply(request_id, "execution_failed", message)
             } else {
                 execution_error_response(
                     request_id,

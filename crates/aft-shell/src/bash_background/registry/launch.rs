@@ -612,6 +612,7 @@ impl BgTaskRegistry {
             Ok(child) => child,
             Err(error) => {
                 crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
+                let error = super::super::start_error::text(error, !slot.holds_slot());
                 if super::super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
@@ -1219,16 +1220,21 @@ impl BgTaskRegistry {
                     let _ = job.terminate();
                 }
                 crate::slog_warn!("failed to spawn PTY background bash task {task_id}: {error}");
+                let error = if spawned_pgid.is_none() {
+                    RegistryError::Operation(super::super::start_error::text(error, false))
+                } else {
+                    RegistryError::AfterStart(error)
+                };
                 if super::super::spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
                     metadata.pgid = spawned_pgid;
-                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));
+                    metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.to_string()));
                     let _ = self.persist_task(&paths, &metadata);
                     self.register_failed_local_launch(&metadata, &paths, canonical_project_root);
                 } else {
                     let _ = delete_task_bundle(&paths);
                 }
-                return Err(error.into());
+                return Err(error);
             }
         };
 
