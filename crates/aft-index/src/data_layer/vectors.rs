@@ -55,9 +55,12 @@ use crate::symbols::SymbolKind;
 mod compaction_log;
 mod left_out;
 mod merge_memory;
+mod stored;
 
 use aft_base::read_deny::{self, ReadDeny};
 use left_out::LeftOut;
+pub(super) use stored::memory as stored_vectors_memory;
+use stored::StoredVectors;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -528,22 +531,26 @@ fn survey(
 /// The newest generation of the family the plane has read vectors from.
 struct Loaded {
     generation: Generation,
-    /// The generation `shared`, `maps` and `open` were read from. Later ones
-    /// with the same vector segments keep them, and with them the members
-    /// prepared for them.
+    /// The generation `vectors` were read from. Later ones with the same
+    /// vector segments keep them, and with them the members prepared for
+    /// them.
     vectors_from: Generation,
     /// Keeps the generation's files on disk while the plane reads them.
     _snapshot: Option<Snapshot>,
-    /// The model's vectors in the generation's segments.
-    shared: Option<Arc<SharedVectorIndex>>,
-    /// Each chunk map's newest holder: a position in the index's segments.
-    maps: Arc<HashMap<ChunkMapKey, u32>>,
+    /// The model's vectors in the generation's segments, shared with every
+    /// plane that reads the same segments.
+    vectors: Arc<StoredVectors>,
     /// The generation's segments that hold no vectors of this model, so
     /// the next generation opens none of them again.
     other: HashSet<SegmentId>,
-    /// The generation's open segments of this model, by id, for the next
-    /// generation to keep.
-    open: HashMap<SegmentId, Arc<Segment>>,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = StoredVectors;
+
+    fn deref(&self) -> &StoredVectors {
+        &self.vectors
+    }
 }
 
 impl Loaded {
@@ -552,10 +559,8 @@ impl Loaded {
             generation: Generation::EMPTY,
             vectors_from: Generation::EMPTY,
             _snapshot: None,
-            shared: None,
-            maps: Arc::default(),
+            vectors: Arc::default(),
             other: HashSet::new(),
-            open: HashMap::new(),
         }
     }
 
@@ -607,42 +612,23 @@ impl Loaded {
                 generation: snapshot.generation(),
                 vectors_from: previous.vectors_from,
                 _snapshot: Some(snapshot),
-                shared: previous.shared.clone(),
-                maps: Arc::clone(&previous.maps),
+                vectors: Arc::clone(&previous.vectors),
                 other,
-                open: previous.open.clone(),
             });
         }
-        let shared = match &previous.shared {
-            Some(shared) => shared.rebuild(segments.iter().cloned()),
-            None => SharedVectorIndex::build(segments.iter().cloned(), model),
-        }
-        .map_err(store_error)?;
-        let kept: HashSet<SegmentId> = shared.segments().map(|segment| segment.id()).collect();
-        let mut open = HashMap::new();
-        for segment in segments {
-            if kept.contains(&segment.id()) {
-                open.insert(segment.id(), segment);
-            } else {
-                other.insert(segment.id());
-            }
-        }
-        let mut maps = HashMap::new();
-        for (position, segment) in shared.index().segments().iter().enumerate() {
-            let position = u32::try_from(position).map_err(store_error)?;
-            // Later segments are newer: their maps replace older ones.
-            for key in segment.chunk_map_keys().map_err(store_error)? {
-                maps.insert(key, position);
-            }
-        }
+        let vectors = StoredVectors::of(parts.family.dir(), model, &segments, &previous.vectors)?;
+        other.extend(
+            segments
+                .iter()
+                .map(|segment| segment.id())
+                .filter(|id| !vectors.open.contains_key(id)),
+        );
         Ok(Self {
             generation: snapshot.generation(),
             vectors_from: snapshot.generation(),
             _snapshot: Some(snapshot),
-            shared: (shared.vectors() > 0 || !maps.is_empty()).then(|| Arc::new(shared)),
-            maps: Arc::new(maps),
+            vectors,
             other,
-            open,
         })
     }
 
@@ -3304,15 +3290,22 @@ aft_store::heap_bytes_of_fields!(Coverage {
     chunks_embedded,
     chunks_failed,
 });
-aft_store::heap_bytes_of_fields!(Loaded {
-    generation,
-    vectors_from,
-    _snapshot,
-    shared,
-    maps,
-    other,
-    open,
-});
+impl aft_store::heap::HeapBytes for Loaded {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let Self {
+            generation,
+            vectors_from,
+            _snapshot,
+            // Counted once for the process ([`stored_vectors_memory`]).
+            vectors: _,
+            other,
+        } = self;
+        generation.heap_bytes(seen)
+            + vectors_from.heap_bytes(seen)
+            + _snapshot.heap_bytes(seen)
+            + other.heap_bytes(seen)
+    }
+}
 aft_store::heap_bytes_of_fields!(SearchFile {
     path,
     content,
@@ -3336,11 +3329,11 @@ aft_store::heap_bytes_of_fields!(Members {
 
 impl VectorPlane {
     /// What the plane holds in memory, measured as the [`aft_store::heap`]
-    /// module describes: the generation of vectors it loaded last (its
-    /// snapshot, the index of every vector's text digest, each chunk map's
-    /// holder and the segments it opened) and the members it built for the
-    /// view searched last. The vectors themselves are read through the
-    /// shared block cache, which the process counts once. The checkout the
+    /// module describes: the snapshot of the generation it loaded last and the
+    /// members it built for the view searched last. What it reads the
+    /// generation's vectors through is shared with other checkouts' planes and
+    /// counted once for the process ([`stored_vectors_memory`]), as is the
+    /// block cache that holds the vectors themselves. The checkout the
     /// plane belongs to is counted with the checkout, not here. The old
     /// meaning index, once a fill opened it, adds its index of files and
     /// rows.
@@ -3371,6 +3364,7 @@ impl VectorPlane {
 mod tests {
     mod compaction;
     mod list_size;
+    mod shared_vectors;
     mod survey_reuse;
 
     use std::collections::BTreeSet;
@@ -4012,8 +4006,9 @@ mod tests {
 
     /// The plane's memory is what it loaded and built: an unfilled plane
     /// holds its model's identity alone; a filled and searched one also
-    /// holds the index of every vector's text and the members of the view
-    /// it searched, each at least one entry per vector or member.
+    /// holds the members of the view it searched, at least one entry per file.
+    /// The index of every vector's text is the process's, at least one entry
+    /// per vector.
     #[test]
     fn the_plane_measures_what_it_loaded_and_built() {
         use aft_store::heap::{heap_bytes_of, Seen};
@@ -4033,9 +4028,10 @@ mod tests {
         let loaded = heap_bytes_of(&*plane.loaded.lock().unwrap());
         let members = heap_bytes_of(&*plane.members.lock().unwrap());
         let vectors = snapshot.loaded.shared.as_ref().unwrap().vectors();
+        let stored = snapshot.loaded.vectors.bytes();
         assert!(
-            loaded >= vectors * std::mem::size_of::<(TextDigest, aft_store::vector::UnitRef)>(),
-            "{loaded} bytes for {vectors} vectors"
+            stored >= vectors * std::mem::size_of::<(TextDigest, aft_store::vector::UnitRef)>(),
+            "{stored} bytes for {vectors} vectors"
         );
         let files = snapshot.members.files.len();
         assert!(
