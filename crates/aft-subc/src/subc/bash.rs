@@ -8893,6 +8893,7 @@ mod grant_path_tests {
             &["exec-remote/v1"]
         };
         let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(script, claims).await;
+        let outside = (case == "checkout boundary").then(|| tempfile::tempdir().unwrap());
         let command = match case {
             "tracked edit" => {
                 std::fs::write(dir.path().join("source.rs"), "original\n").unwrap();
@@ -8902,10 +8903,19 @@ mod grant_path_tests {
                     .status()
                     .unwrap()
                     .success());
-                "printf replacement > source.rs"
+                "printf replacement > source.rs".to_owned()
             }
-            "checkout boundary" => "cd / && printf must-not-run",
-            _ => "printf must-not-run",
+            "checkout boundary" => {
+                let path = outside.as_ref().unwrap().path();
+                assert!(crate::git_test_support::git_command()
+                    .args(["init", "--quiet"])
+                    .current_dir(path)
+                    .status()
+                    .unwrap()
+                    .success());
+                format!("cd '{}' && printf must-not-run", path.display())
+            }
+            _ => "printf must-not-run".to_owned(),
         };
         let timing = BashTimingForTest::new(Instant::now());
         let mut rx = with_bash_timing_for_test(Some(timing.clone()), || {

@@ -1,7 +1,4 @@
-use super::{
-    terminal_watch_ack::InlineWatch, BgTask, BgTaskRegistry, PersistedTask, RemoteRefusal,
-    TaskPaths,
-};
+use super::{terminal_watch_ack::InlineWatch, BgTask, BgTaskRegistry, PersistedTask, TaskPaths};
 use aft_base::{pending_notices::NoticeAcknowledgment, protocol::Response};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -15,6 +12,7 @@ enum ReplyState {
 #[derive(Clone, Copy)]
 pub(in crate::bash_background) enum LaunchKind {
     LocalFailure,
+    #[cfg(unix)]
     ExplicitRunon,
 }
 
@@ -46,8 +44,9 @@ impl LaunchReply {
         };
         let code = response.data["code"].as_str().unwrap_or_default();
         let is_failure = match kind {
+            #[cfg(unix)]
             LaunchKind::ExplicitRunon => {
-                RemoteRefusal::is_code(code)
+                super::RemoteRefusal::is_code(code)
                     && response.data["task_id"].as_str() == Some(hold.task.task_id.as_str())
             }
             LaunchKind::LocalFailure => matches!(
