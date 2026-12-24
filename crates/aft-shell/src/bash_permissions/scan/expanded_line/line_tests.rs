@@ -217,3 +217,13 @@ fn names_after_a_dash_count_as_changed() {
         "mkdir -- -n; ls -d *",
     ]);
 }
+
+#[test]
+fn a_redirect_may_give_a_variable_a_value() {
+    let project = Project::new(&["a"]);
+    project.stay(&[
+        ": {HOME}>log; cat \"$HOME\"/x",
+        ": {PWD}<a; cat \"$PWD\"/x",
+        "for f in a b; do : {f}>log; cat $f; done",
+    ]);
+}

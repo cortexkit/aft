@@ -290,7 +290,17 @@ fn preorder<'tree>(root: Node<'tree>) -> Vec<Node<'tree>> {
 /// Whether the line holds only syntax and commands that leave the shell's
 /// variables and settings alone.
 fn is_plain(nodes: &[Node<'_>], line: &Line<'_, '_>) -> bool {
-    nodes.iter().all(|node| {
+    // `{HOME}>file` puts the number of the open file into `HOME`.
+    let sets_variable = line.source.split_inclusive(['<', '>']).any(|before| {
+        let name = before
+            .strip_suffix(['<', '>'])
+            .and_then(|before| before.strip_suffix('}'))
+            .and_then(|before| Some(before.rsplit_once('{')?.1));
+        name.is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    });
+    !sets_variable && nodes.iter().all(|node| {
         !node.is_error()
             && !node.is_missing()
             && node.kind() != "(("
