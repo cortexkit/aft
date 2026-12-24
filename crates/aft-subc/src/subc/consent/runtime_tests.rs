@@ -84,6 +84,8 @@ struct Daemon {
     filing: watch::Sender<bool>,
     /// Whether a filed card has its answer.
     answered: watch::Sender<bool>,
+    /// The card whose answer is no.
+    declined: watch::Sender<Option<&'static str>>,
 }
 
 impl Daemon {
@@ -116,12 +118,14 @@ impl Daemon {
             disconnect: watch::channel(()).0,
             filing: watch::channel(true).0,
             answered: watch::channel(true).0,
+            declined: watch::channel(None).0,
         };
         let seen = Arc::clone(&daemon.seen);
         let accept = daemon.accept.subscribe();
         let disconnect = daemon.disconnect.clone();
         let filing = daemon.filing.clone();
         let answered = daemon.answered.clone();
+        let declined = daemon.declined.clone();
         long_lived_runtime().spawn(async move {
             let listener = TcpListener::from_std(listener).unwrap();
             loop {
@@ -143,6 +147,7 @@ impl Daemon {
                             disconnect: disconnect.subscribe(),
                             filing: filing.subscribe(),
                             answered: answered.subscribe(),
+                            declined: declined.subscribe(),
                         };
                         tokio::spawn(connection.serve(stream));
                     }
@@ -170,6 +175,7 @@ struct Connection {
     disconnect: watch::Receiver<()>,
     filing: watch::Receiver<bool>,
     answered: watch::Receiver<bool>,
+    declined: watch::Receiver<Option<&'static str>>,
 }
 
 impl Connection {
@@ -210,9 +216,14 @@ impl Connection {
                         let _ = self.filing.wait_for(|filing| *filing).await;
                         json!({"result":{"elicitation_id":format!("el_{number}")}})
                     }
-                    "consent.get" | "consent.await" if *self.answered.borrow() => json!({
-                        "result":{"kind":"consent","state":"answered","answered_choice_id":"once"}
-                    }),
+                    "consent.get" | "consent.await" if *self.answered.borrow() => {
+                        let card = body["params"]["elicitation_id"].as_str();
+                        let declined = card.is_some() && *self.declined.borrow() == card;
+                        json!({"result":{
+                            "kind":"consent","state":"answered",
+                            "answered_choice_id":if declined { "decline" } else { "once" }
+                        }})
+                    }
                     "consent.get" | "consent.await" => {
                         json!({"result":{"kind":"consent","state":"pending"}})
                     }
@@ -525,4 +536,115 @@ fn a_command_that_ends_takes_its_open_ssh_card_back() {
         assert!(Instant::now() < deadline, "a withdrawn card stayed saved");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The production approval route of one command.
+#[cfg(unix)]
+fn route_of(root: &Path) -> aft_engine::local_secret::approval::ConsentRoute {
+    approval::production_consent(&Context {
+        stamp: crate::local_secret::bash_ssh_tests::stamp(root),
+        project_root: root.to_owned(),
+        session: "session".into(),
+        task_id: None,
+        argv: Vec::new(),
+        workdir: String::new(),
+        purpose: String::new(),
+    })
+    .unwrap()
+}
+
+#[cfg(unix)]
+fn declined(program: crate::local_secret::refusal::Program) -> String {
+    crate::local_secret::refusal::Refusal::SecretNotApproved { program }.render()
+}
+
+/// Six bash calls in one AFT, one after another. Each one's client is a process of
+/// its own, and asks an agent that ends with the call.
+#[cfg(unix)]
+#[test]
+fn six_ssh_commands_in_a_row_each_get_their_own_answer() {
+    use crate::local_secret::bash_ssh_tests::{await_terminal, Wiring};
+    use crate::local_secret::finished_result_tests::preview;
+    if !in_own_process("six_ssh_commands_in_a_row_each_get_their_own_answer") {
+        return;
+    }
+    let installed = install();
+    installed.daemon.declined.send_replace(Some("el_3"));
+    let wiring = Wiring::new();
+    let root = wiring.root.path();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    for number in 1..=6 {
+        wiring.admitted_by(route_of(root), None, || {
+            let (task, result) = wiring.start(&format!("login-{number}"), &[]);
+            if number == 3 {
+                await_terminal(&wiring.ctx, root, &task);
+                assert!(!result.exists(), "a declined login got a signature");
+                let line = declined(crate::local_secret::refusal::Program::Ssh);
+                let output = preview(&wiring.ctx, &task);
+                assert!(output.contains(&line), "{output}");
+            } else {
+                assert_eq!(wiring.outcome(&task, &result), "verified", "{number}");
+                wiring.finish(&task, &result);
+            }
+        });
+        assert_eq!(installed.daemon.calls("consent.request"), number);
+    }
+    let signs = wiring
+        .upstream
+        .signs
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(signs, 5);
+    // A login that waited for a dead connection would have opened another one.
+    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn six_git_commands_in_a_row_each_get_their_own_answer() {
+    use crate::local_secret::bash_ssh_tests::await_terminal;
+    use crate::local_secret::finished_result_tests::{preview, GitCalls};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct SavedLogin(AtomicUsize);
+    impl CredentialHelper for SavedLogin {
+        fn configured(&self) -> bool {
+            true
+        }
+        fn fill<'a>(
+            &'a self,
+            _: &'a ProxyTarget,
+            _: &'a str,
+        ) -> ApprovalFuture<'a, Option<Credential>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                Ok(Some(Credential {
+                    username: zeroize::Zeroizing::new(b"alice".to_vec()),
+                    password: Material::new(b"invented-password".to_vec()),
+                }))
+            })
+        }
+    }
+
+    if !in_own_process("six_git_commands_in_a_row_each_get_their_own_answer") {
+        return;
+    }
+    let installed = install();
+    installed.daemon.declined.send_replace(Some("el_3"));
+    let git = GitCalls::new();
+    let root = git.root.path();
+    let logins = Arc::new(SavedLogin::default());
+    for number in 1..=6 {
+        git.admitted(|| {
+            let task = git.start(route_of(root), logins.clone(), "");
+            await_terminal(&git.ctx, root, &task);
+            let line = declined(crate::local_secret::refusal::Program::Git);
+            let output = preview(&git.ctx, &task);
+            assert_eq!(output.contains(&line), number == 3, "{number}: {output}");
+        });
+        assert_eq!(installed.daemon.calls("consent.request"), number);
+        let allowed = number - usize::from(number >= 3);
+        assert_eq!(logins.0.load(Ordering::SeqCst), allowed, "{number}");
+    }
+    assert_eq!(installed.daemon.seen.lock().unwrap().served, 1);
 }
