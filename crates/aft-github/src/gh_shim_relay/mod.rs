@@ -900,6 +900,10 @@ pub async fn read_validated_request<T: RelayTransport>(
             "-",
         );
     }
+    let arguments = serde_json::to_value(parsed).expect("a read request serializes");
+    if crate::gh_shim::vocabulary::denies_read(&arguments) {
+        return (RelayReply::relayed(unmatched_read_refusal()), "-");
+    }
     // The selector reopens the redeemed session's scope at the same epoch.
     // Plexus receives its own target-specific stamp, including worker delegation;
     // AFT neither reads nor reconstructs the bot identity in that stamp.
@@ -949,6 +953,15 @@ pub(crate) fn read_call(parsed: &crate::gh_shim::read_contract::Request, bulk: b
         output_refs: None,
     })
     .expect("a read tool call serializes to JSON")
+}
+
+/// The answer to a read that the vocabulary doesn't offer. Nothing is sent.
+fn unmatched_read_refusal() -> Value {
+    json!({"error": {
+        "code": ACTION_DIGEST_UNSUPPORTED,
+        "transmission": "not_sent",
+        "reason": REASON_NO_MATCHING_READ
+    }})
 }
 
 fn read_bulk_call(mut arguments: Value) -> Value {
@@ -2118,11 +2131,7 @@ async fn open_and_send(
                     capabilities::ActionDigestOutcome::Omitted { reason }
                         if *reason == capabilities::REASON_UNSUPPORTED_ACTION =>
                     {
-                        return Ok(json!({"error": {
-                            "code": ACTION_DIGEST_UNSUPPORTED,
-                            "transmission": "not_sent",
-                            "reason": REASON_NO_MATCHING_READ
-                        }}));
+                        return Ok(unmatched_read_refusal());
                     }
                     _ => {}
                 }

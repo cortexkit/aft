@@ -50,7 +50,7 @@ impl Vocabulary {
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         let allows_fallback = match document.kind.as_str() {
             "github-vocabulary/v1.1" => false,
-            "github-vocabulary/v1.3" => true,
+            "github-vocabulary/v1.3" | "github-vocabulary/v1.4" => true,
             _ => return Err("unexpected GitHub vocabulary format".into()),
         };
         check_fallback(&document.kinds, allows_fallback)?;
@@ -68,11 +68,15 @@ impl Vocabulary {
             let definition = action
                 .definition
                 .iter()
-                .map(|id| {
-                    kinds
-                        .get(id.as_str())
-                        .copied()
-                        .ok_or_else(|| format!("unknown kind {id}"))
+                .map(|id| match kinds.get(id.as_str()) {
+                    // A denied kind names what is never read, so no action can
+                    // offer it.
+                    Some(kind) if repo_get::is_denied(kind) => Err(format!(
+                        "action {} contains the denied kind {id}",
+                        action.id
+                    )),
+                    Some(kind) => Ok(*kind),
+                    None => Err(format!("unknown kind {id}")),
                 })
                 .collect::<Result<_, _>>()?;
             let canonical = serde_jcs::to_vec(&Definition {
@@ -100,6 +104,13 @@ impl Vocabulary {
 
     fn read_request_digest(&self, arguments: &Value) -> Result<Option<&str>, ()> {
         let id = arguments["action"].as_str().ok_or(())?;
+        if self
+            .kinds
+            .iter()
+            .any(|kind| kind["kind"] == id && repo_get::is_denied(kind))
+        {
+            return Err(());
+        }
         if id != "github.repo.get" || arguments["args"]["path"] == "" {
             return Ok(self.read_digest(id));
         }
@@ -168,6 +179,13 @@ pub(crate) fn available() -> bool {
 
 pub(crate) fn read_request_digest(arguments: &Value) -> Result<Option<&'static str>, ()> {
     loaded().ok_or(())?.read_request_digest(arguments)
+}
+
+/// Whether a denied kind covers this read. Such a read is refused here, whatever
+/// Service Connections supports: an older one gets reads without a digest and
+/// can't tell which kinds this vocabulary denies.
+pub(crate) fn denies_read(arguments: &Value) -> bool {
+    loaded().is_none_or(|vocabulary| repo_get::is_denied_read(&vocabulary.kinds, arguments))
 }
 
 pub(crate) fn write_digest(request: &Value) -> Option<&'static str> {
