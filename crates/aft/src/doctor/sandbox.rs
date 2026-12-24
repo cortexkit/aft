@@ -3,11 +3,25 @@
 //! stay closed.
 
 use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
-use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
+use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
 
 /// Makes bubblewrap work on Ubuntu 24.04 and newer. One line for bash, zsh and
 /// fish alike.
 const UBUNTU_COMMAND: &str = r#"sudo sh -c "apt install bubblewrap apparmor-profiles && cd /etc/apparmor.d && cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict . && apparmor_parser -r bwrap-userns-restrict""#;
+
+/// CortexKit's setup knows these names and offers each step with a title and
+/// commands of its own. It asks this check again afterwards, so a finding
+/// carries a name only where the step helps. This one installs bubblewrap, on
+/// the systems with `apt` or `dnf`.
+const BUBBLEWRAP_STEP: &str = "aft.bubblewrap";
+/// Does what [`PROTECT_COMMAND`] does.
+const SAVED_KEYS_STEP: &str = "aft.saved_keys";
+
+fn with_step(finding: Finding, step: &str) -> Finding {
+    finding
+        .with_setup_step(SetupStepId::new(step).expect("valid built-in setup step"))
+        .expect("valid built-in finding")
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Problem {
@@ -54,12 +68,16 @@ fn saved_keys_closed(memory: ProgramMemory) -> Vec<Finding> {
         ),
     };
     let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
-    let mut found = vec![super::finding(
+    let mut closed = super::finding(
         "sandbox.saved_keys_closed",
         Severity::Warning,
         format!("Fonsos can't use saved keys on this computer, {cause}"),
         reason.into_iter().collect(),
-    )];
+    );
+    if command.is_some() {
+        closed = with_step(closed, SAVED_KEYS_STEP);
+    }
+    let mut found = vec![closed];
     found.extend(command.map(|command| {
         super::finding(
             "sandbox.saved_keys_command",
@@ -169,13 +187,21 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         .collect::<Vec<_>>()
         .join(" ");
     let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
+    let mut weaker = super::finding(
+        "sandbox.weaker",
+        Severity::Warning,
+        summary,
+        reason.into_iter().collect(),
+    );
+    if command.is_some_and(|command| {
+        ["sudo apt ", "sudo dnf ", "sudo sh "]
+            .iter()
+            .any(|known| command.starts_with(known))
+    }) {
+        weaker = with_step(weaker, BUBBLEWRAP_STEP);
+    }
     let mut findings = vec![
-        super::finding(
-            "sandbox.weaker",
-            Severity::Warning,
-            summary,
-            reason.into_iter().collect(),
-        ),
+        weaker,
         super::finding(
             "sandbox.weaker_effect",
             Severity::Warning,
@@ -368,6 +394,14 @@ mod tests {
                 .map(|finding| finding.summary().to_owned())
                 .collect::<Vec<_>>()
         };
+        let steps = |memory| {
+            saved_keys_closed(memory)
+                .iter()
+                .filter_map(|finding| Some(finding.setup_step()?.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(steps(ProgramMemory::Open), ["aft.saved_keys"]);
+        assert!(steps(ProgramMemory::NoProtection).is_empty());
         assert!(texts(ProgramMemory::Protected).is_empty());
         assert_eq!(texts(ProgramMemory::Open), [
             "Fonsos can't use saved keys on this computer, because Linux lets programs read each other's memory here.",
@@ -376,6 +410,52 @@ mod tests {
         assert_eq!(texts(ProgramMemory::NoProtection), [
             "Fonsos can't use saved keys on this computer, because this Linux system can't keep programs from reading each other's memory.",
         ]);
+    }
+
+    #[test]
+    fn setup_offers_the_step_only_where_it_helps() {
+        let step = |problem, restricted_ubuntu, install| {
+            let system = System {
+                restricted_ubuntu,
+                install,
+            };
+            let found = findings(None, || probe_of(false, Some(problem)), || system);
+            let steps: Vec<_> = found.iter().filter_map(Finding::setup_step).collect();
+            assert!(steps
+                .iter()
+                .all(|step| step.to_string() == "aft.bubblewrap"));
+            assert_eq!(steps.is_empty(), found[0].setup_step().is_none());
+            !steps.is_empty()
+        };
+        let apt = Some("sudo apt install bubblewrap");
+        for (problem, ubuntu, install, offered) in [
+            (Problem::Missing, true, apt, true),
+            (Problem::Blocked, true, apt, true),
+            (Problem::Missing, false, apt, true),
+            (
+                Problem::Missing,
+                false,
+                Some("sudo dnf install bubblewrap"),
+                true,
+            ),
+            // Setup has no commands for these systems.
+            (
+                Problem::Missing,
+                false,
+                Some("sudo pacman -S bubblewrap"),
+                false,
+            ),
+            (Problem::Missing, false, None, false),
+            // Installing it doesn't help.
+            (Problem::Blocked, false, apt, false),
+            (Problem::TooOld, true, apt, false),
+        ] {
+            assert_eq!(
+                step(problem, ubuntu, install),
+                offered,
+                "{problem:?} {ubuntu} {install:?}"
+            );
+        }
     }
 
     #[test]

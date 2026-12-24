@@ -35,8 +35,18 @@ pub(crate) fn package_json_reads_on_this_thread() -> u64 {
 }
 
 /// The `serverInfo.name` the native TypeScript language server reports in its
-/// `initialize` response.
+/// `initialize` response. TypeScript 7.0 reports this one.
 pub(crate) const NATIVE_SERVER_INFO_NAME: &str = "typescript-go";
+/// The name that TypeScript 7.1.2 reports.
+const NATIVE_SERVER_INFO_NAME_7_1_2: &str = "typescript";
+
+/// Whether `reported` is a name of the native TypeScript language server.
+pub(crate) fn is_native_server_name(reported: Option<&str>) -> bool {
+    matches!(
+        reported,
+        Some(NATIVE_SERVER_INFO_NAME | NATIVE_SERVER_INFO_NAME_7_1_2)
+    )
+}
 
 /// Arguments that put the native compiler binary into language-server mode.
 /// The mode is not listed in `tsc --help`, but `tsc --lsp --help` documents it.
@@ -613,7 +623,7 @@ pub(crate) fn native_server_unavailable_reason(project: &ProjectTypeScript, caus
 }
 
 /// Named gap for a native server binary whose `initialize` response did not
-/// identify it as `typescript-go`. AFT shuts it down rather than trust
+/// identify it as TypeScript's own. AFT shuts it down rather than trust
 /// diagnostics from a program it cannot vouch for.
 pub(crate) fn native_server_misidentified_reason(
     project: Option<&ProjectTypeScript>,
@@ -665,6 +675,18 @@ mod tests {
             &package.join("package.json"),
             &serde_json::json!({"version": version, "dependencies": aliases}).to_string(),
         );
+    }
+
+    #[test]
+    fn both_names_of_the_native_server_count_and_no_other() {
+        for (reported, native) in [
+            (Some("typescript-go"), true),
+            (Some("typescript"), true),
+            (Some("typescript-language-server"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_native_server_name(reported), native, "{reported:?}");
+        }
     }
 
     #[test]
