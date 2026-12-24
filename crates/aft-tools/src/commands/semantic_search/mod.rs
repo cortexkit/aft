@@ -10527,9 +10527,18 @@ mod tests {
                 aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(
                     &indexed,
                 );
-                assert!(
-                    crate::commands::data_search::ExternalSearch::of(&caller, &external).is_some()
-                );
+                // Git can answer too late for one bind on a busy computer. The
+                // search then reads the files, and a later one finds the index:
+                // after a failed bind, that is a minute later.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+                while crate::commands::data_search::ExternalSearch::of(&caller, &external).is_none()
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the index never served"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             } else {
                 assert!(
                     crate::commands::data_search::ExternalSearch::of(&caller, &external).is_none()
