@@ -168,3 +168,7 @@ fn stopped(stop: Stop) -> Answer {
         Stop::Withdraw | Stop::Detach => Answer::Abandoned,
     }
 }
+
+#[cfg(test)]
+#[path = "sudo_tests.rs"]
+mod tests;
