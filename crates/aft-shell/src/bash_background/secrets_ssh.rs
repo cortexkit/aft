@@ -12,7 +12,7 @@ use crate::local_secret::{
     trusted_binary,
 };
 #[cfg(unix)]
-use crate::local_secret::{ssh_host_failure::HostFailure, ssh_starter::Starter};
+use crate::local_secret::{ssh_host_failure::HostFailure, ssh_key_copies, ssh_starter::Starter};
 use crate::sandbox_spawn::SpawnPlan;
 use std::{
     collections::HashMap,
@@ -86,6 +86,7 @@ impl Runtime {
     pub(super) fn prepare(
         plan: &mut SpawnPlan,
         call: &crate::local_secret::eligibility::EligibleCall,
+        command: &str,
         environment: &HashMap<String, String>,
         workdir: &Path,
         paths: &super::super::persistence::TaskPaths,
@@ -228,14 +229,19 @@ impl Runtime {
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
+        #[cfg(not(unix))]
+        let _ = command;
         #[cfg(unix)]
         let mut runtime = runtime;
+        #[cfg(unix)]
+        let mut keys = ssh_key_copies::named_in(command, &runtime.home, &trust_plan);
         #[cfg(all(unix, any(test, feature = "test-support")))]
         TEST_SETUP.with(|slot| {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.home = setup.home.clone();
                 let plan = setup.known_hosts_plan.as_ref().unwrap_or(&runtime.plan);
                 runtime.known_hosts = Arc::new(KnownHosts::read(&setup.home, plan));
+                keys = ssh_key_copies::named_in(command, &setup.home, plan);
                 if let Some((image, login)) = &setup.client {
                     runtime.ssh = Some(image.clone());
                     runtime.plan =
@@ -263,6 +269,7 @@ impl Runtime {
                 &runtime.known_hosts,
                 ssh,
                 &copying,
+                &keys,
             )
             .map(Arc::new);
             if let Some(starter) = &runtime.starter {

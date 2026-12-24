@@ -168,6 +168,8 @@ pub(super) struct Cards(
     pub(super) Mutex<Vec<serde_json::Value>>,
     /// Members that replace those of the approving answer.
     pub(super) Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// What the person types into a card that asks for a passphrase.
+    pub(super) Mutex<Vec<u8>>,
 );
 
 impl approval::Consent for Cards {
@@ -191,6 +193,18 @@ impl approval::Consent for Cards {
     ) -> approval::ApprovalFuture<'a, serde_json::Value> {
         Box::pin(async move {
             let mut record = json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":"once"});
+            let number = id
+                .strip_prefix("ssh-wire-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+            let input = self.0.lock().unwrap()[number - 1]["inputs"][0].clone();
+            if input.is_object() {
+                let typed = self.2.lock().unwrap();
+                record["answered_choice_id"] = json!("send");
+                record["answer_inputs"] =
+                    super::ssh_sources_tests::sealed_passphrase(&input, id, &typed);
+            }
             record
                 .as_object_mut()
                 .unwrap()

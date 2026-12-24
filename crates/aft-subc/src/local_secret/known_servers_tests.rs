@@ -132,6 +132,8 @@ struct Fixture {
     cards: Arc<Cards>,
     server: Server,
     user: String,
+    /// The public half of the key that the person's agent holds.
+    login_key: String,
     _upstream: Upstream,
     _launcher: Box<dyn std::any::Any>,
 }
@@ -152,6 +154,7 @@ impl Fixture {
         ctx.app().open_db(&storage.join("aft.db")).unwrap();
         let login = key();
         let server = Server::start(root, &login);
+        let login_key = login.public_key().to_openssh().unwrap();
         let upstream = Upstream::new(login);
         ctx.update_config(|config| {
             config.bash.env.insert(
@@ -170,6 +173,7 @@ impl Fixture {
             cards: Arc::default(),
             server,
             user: String::from_utf8(user).unwrap().trim().to_owned(),
+            login_key,
             _upstream: upstream,
         };
         fixture.know(&fixture.known_line());
@@ -506,6 +510,149 @@ fn a_command_cannot_make_its_own_server_known() {
         }
         assert_eq!(fixture.server.logins(), 0);
     });
+}
+
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
+)]
+#[test]
+fn a_named_key_logs_in_although_its_folder_is_closed() {
+    use super::refusal::Refusal;
+    with_home(
+        "a_named_key_logs_in_although_its_folder_is_closed",
+        |root| {
+            let fixture = Fixture::new(root);
+            let folder = fixture.home.join(".ssh");
+            let public = |key: &ssh_key::PrivateKey| key.public_key().to_openssh().unwrap();
+            let file_key = key();
+            super::ssh_sources_tests::encrypted(&folder.join("id_file"), &file_key);
+            std::fs::write(
+                folder.join("id_file.pub"),
+                format!("{} comment-of-the-person\n", public(&file_key)),
+            )
+            .unwrap();
+            // The server takes both keys. The person's agent holds only the first one.
+            let agent_key = fixture.login_key.clone();
+            std::fs::write(folder.join("id_agent.pub"), agent_key.clone() + "\n").unwrap();
+            let unnamed_key = public(&key());
+            std::fs::write(folder.join("id_unnamed.pub"), &unnamed_key).unwrap();
+            std::os::unix::fs::symlink(folder.join("id_agent.pub"), folder.join("id_link.pub"))
+                .unwrap();
+            std::fs::write(
+                root.join("authorized_keys"),
+                format!("{agent_key}\n{}\n", public(&file_key)),
+            )
+            .unwrap();
+            let (port, user, login) = (fixture.server.port, &fixture.user, fixture.login());
+            let only = "-o BatchMode=yes -o IdentitiesOnly=yes";
+            let home = fixture.home.display();
+            let card = |number: usize| fixture.cards.0.lock().unwrap()[number].to_string();
+            let shown = |number: usize| {
+                fixture.cards.0.lock().unwrap()[number]["facts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|fact| fact["label"] == "Command")
+                    .unwrap()["value"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let own = root.join("project/own_config");
+            std::fs::write(
+                &own,
+                format!(
+                    "UserKnownHostsFile {}\nIdentityFile {}\n",
+                    root.join("project/own_known").display(),
+                    root.join("project/own.pub").display()
+                ),
+            )
+            .unwrap();
+            std::fs::write(root.join("project/own_known"), fixture.known_line()).unwrap();
+            std::fs::write(root.join("project/own.pub"), &agent_key).unwrap();
+            for mode in LEVELS {
+                let (logins, cards) = (fixture.server.logins(), || {
+                    fixture.cards.0.lock().unwrap().len()
+                });
+                let first = cards();
+                *fixture.cards.2.lock().unwrap() = b"correct passphrase".to_vec();
+
+                let output = fixture.admitted(
+                    mode,
+                    &format!(
+                        "ssh -i ~/.ssh/id_agent {only} {login} true\n\
+                     keys=$(dirname \"$(dirname \"$(command -v ssh)\")\")/keys\n\
+                     cat \"$keys\"/id_agent.pub && echo COPY_READ; ls \"$keys\"\n\
+                     cat \"$keys\"/id_unn* ~/.ssh/id_unn* ~/.ssh/id_agent.pub"
+                    ),
+                );
+                assert_eq!(fixture.server.logins(), logins + 1, "{mode}: {output}");
+                assert_eq!(
+                    shown(first),
+                    format!("ssh -i {home}/.ssh/id_agent {only} {login} true"),
+                    "{mode}"
+                );
+                let closed = closes_folders(mode, &output);
+                assert!(output.contains("COPY_READ"), "{mode}: {output}");
+                if closed {
+                    assert!(!output.contains(&unnamed_key), "{mode}: {output}");
+                    assert_eq!(output.matches(&agent_key).count(), 1, "{mode}: {output}");
+                }
+
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
+                assert_eq!(fixture.server.logins(), logins + 2, "{mode}: {output}");
+                assert_eq!(
+                    shown(first + 1),
+                    format!("ssh -i {home}/.ssh/id_file {only} {login} true"),
+                    "{mode}"
+                );
+                let passphrase = format!("Passphrase for key {home}/.ssh/id_file");
+                assert!(card(first + 1).contains(&passphrase), "{mode}");
+
+                let output = fixture.admitted(
+                    mode,
+                    &format!(
+                        "GIT_SSH_COMMAND='ssh -i ~/.ssh/id_file {only}' \
+                     git ls-remote 'ssh://{user}@127.0.0.1:{port}/none'"
+                    ),
+                );
+                assert_eq!(fixture.server.logins(), logins + 3, "{mode}: {output}");
+                assert!(card(first + 2).contains(&passphrase), "{mode}");
+                assert!(
+                    shown(first + 2).starts_with(&format!("ssh -i {home}/.ssh/id_file {only} ")),
+                    "{mode}: {}",
+                    shown(first + 2)
+                );
+
+                // The key of the call's own configuration still works beside a named one.
+                let output = fixture.admitted(
+                    mode,
+                    &format!("ssh -F own_config -i ~/.ssh/id_unnamed {only} {login} true"),
+                );
+                assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
+
+                // The person mistypes the passphrase, and the reply says so once.
+                *fixture.cards.2.lock().unwrap() = b"wrong passphrase".to_vec();
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
+                let line = Refusal::SecretNotDelivered.render();
+                assert_eq!(output.matches(&line).count(), 1, "{mode}: {output}");
+                assert_eq!(cards(), first + 5, "{mode}");
+
+                if !closed {
+                    continue;
+                }
+                // AFT follows no link, so this key stays out of ssh's reach.
+                let output =
+                    fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_link {only} {login} true"));
+                assert!(output.contains("Permission denied"), "{mode}: {output}");
+                assert_eq!(cards(), first + 5, "{mode}");
+                assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
+            }
+        },
+    );
 }
 
 #[cfg_attr(

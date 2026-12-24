@@ -297,8 +297,15 @@ impl Agent {
         tokio::task::spawn_blocking(move || versions.check(identity, version))
             .await
             .map_err(|_| unverified())??;
+        #[cfg(unix)]
+        let configured = match &self.policy.starter {
+            Some(starter) => starter.with_key_files(argv.clone()),
+            None => argv.clone(),
+        };
+        #[cfg(windows)]
+        let configured = argv.clone();
         let configuration = std::iter::once("-G".to_owned())
-            .chain(argv.iter().skip(1).cloned())
+            .chain(configured.into_iter().skip(1))
             .collect::<Vec<_>>();
         let output = self.probe(ssh, &configuration, &cwd, &environment, false)?;
         let output = tokio::task::spawn_blocking(output)
