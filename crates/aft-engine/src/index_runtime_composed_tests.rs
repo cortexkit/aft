@@ -279,6 +279,11 @@ fn a_refresh_of_a_root_closed_in_the_queue_does_not_run() {
     checks::a_refresh_of_a_root_closed_in_the_queue_does_not_run(bindable_actor);
 }
 
+#[test]
+fn a_watcher_start_compares_an_open_root_once() {
+    checks::a_watcher_start_compares_an_open_root_once(bindable_actor);
+}
+
 fn wait_until(ready: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready() {

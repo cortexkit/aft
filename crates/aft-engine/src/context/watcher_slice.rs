@@ -169,6 +169,31 @@ impl AppContext {
         true
     }
 
+    /// Whether a watcher has attached and the index was not compared with the
+    /// files since. The daemon's frame loop asks, so this waits for no lock.
+    pub(super) fn watcher_attachment_waits(&self) -> bool {
+        self.watcher_thread.try_lock().is_some_and(|runtime| {
+            runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.attachment_to_compare().is_some())
+        })
+    }
+
+    /// When the watcher attached, once per watcher. An open gap in its
+    /// reports ends with a comparison of its own, which finds the same.
+    pub(super) fn take_watcher_attachment(&self, expected_generation: u64) -> Option<Instant> {
+        let _runtime = self.watcher_runtime_lock.lock();
+        if self.configure_generation() != expected_generation || self.subc_unbound_quiesced() {
+            return None;
+        }
+        let mut watcher = self.watcher_thread.lock();
+        let runtime = watcher.as_mut()?;
+        let attached_at = runtime.take_attachment_to_compare()?;
+        let gap = self.watcher_gap_pending()
+            || runtime.watch_repair_slot().pending_native_loss().is_some();
+        (!gap).then_some(attached_at)
+    }
+
     pub(crate) fn take_watcher_drain(
         &self,
     ) -> (WatcherDrainSource, Option<WatcherDrainSliceState>) {

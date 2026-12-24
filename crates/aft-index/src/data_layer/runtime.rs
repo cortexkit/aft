@@ -394,6 +394,7 @@ impl Runner {
         defer_admission: bool,
     ) {
         let turn = match pool {
+            Pool::Refresh if request_id == rebind::AFTER_WATCHER_START => Turn::AfterWatcherStart,
             Pool::Refresh => Turn::Checkout {
                 waiters: Arc::clone(&self.waiters),
                 refresh: request_id == REFRESH_REQUEST,
@@ -2043,6 +2044,7 @@ impl DataCheckout {
             ),
             OpenMode::SideCopy(family) => (Ok(family), None, false),
         };
+        let scanned = Instant::now();
         let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
             Checkout::bind_planes(shared, &family_dir, family, root, planes)
@@ -2121,7 +2123,7 @@ impl DataCheckout {
             retry: std::sync::Mutex::default(),
             busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
-            rebind: parking_lot::Mutex::default(),
+            rebind: parking_lot::Mutex::new(rebind::Rebind::scanned_at(scanned)),
             comparing_in_background: Arc::new(AtomicBool::new(false)),
             missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
@@ -2271,6 +2273,14 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
         self.work.request_gap_scan(Box::new(done));
+    }
+
+    /// Finds the changes made before the root's watcher began to report, at
+    /// `watching`, that the checkout's last scan came too early for. Returns
+    /// at once, and queries go on answering from the index as it is.
+    #[doc(hidden)]
+    pub fn compare_after_watcher_start(&self, watching: Instant) {
+        self.work.compare_after_watcher_start(watching);
     }
 
     /// Updates automatic maintenance when bound routes change. A non-worker
