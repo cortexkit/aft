@@ -9,7 +9,10 @@
     "readable": true,
     "commands": [
       {
-        "text": "make > /home/ada/archive/build.log"
+        "text": "make > /home/ada/archive/build.log",
+        "argv": [
+          "make"
+        ]
       }
     ],
     "outside": [

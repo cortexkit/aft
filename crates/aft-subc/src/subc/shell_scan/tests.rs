@@ -153,6 +153,19 @@ const ANSWERED: &[&str] = &[
     "protected-inside",
     "too-many-parts",
     "powershell",
+    "launcher",
+    "code-text",
+    "launcher-in-launcher",
+    "option-before-command",
+    "quoted-word",
+    "assignment-in-front",
+    "unknown-word",
+    "one-part-unreadable",
+    "known-start",
+    "known-start-write",
+    "known-start-process",
+    "known-start-link",
+    "known-start-protected",
 ];
 
 #[tokio::test]

@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::access_policy::AccessOperation;
 pub use crate::bash_permissions::scan_report::Shell;
-use crate::bash_permissions::scan_report::{self, Place, Reason, Report, Unreadable, MAX_ENTRIES};
+use crate::bash_permissions::scan_report::{
+    self, Command, Place, Reason, Report, Unreadable, MAX_ENTRIES,
+};
 
 pub const OPERATION: &str = "shell.scan";
 /// The capability in AFT's manifest and the `format` of each reply.
@@ -175,7 +177,7 @@ fn reply(report: &Report, protected: &dyn Fn(AccessOperation, &Path) -> bool) ->
         "commands": report
             .commands
             .iter()
-            .map(|text| json!({ "text": text }))
+            .map(command)
             .collect::<Vec<_>>(),
         "outside": outside,
         "unreadable": unreadable,
@@ -184,6 +186,14 @@ fn reply(report: &Report, protected: &dyn Fn(AccessOperation, &Path) -> bool) ->
         reply["inside"] = json!(inside);
     }
     reply
+}
+
+fn command(command: &Command) -> Value {
+    let mut entry = json!({ "text": command.text });
+    if let Some(argv) = &command.argv {
+        entry["argv"] = json!(argv);
+    }
+    entry
 }
 
 fn entry(place: &Place, protected: bool) -> Value {

@@ -6,10 +6,14 @@
     "shell": "posix",
     "project": "/home/ada/shop",
     "cwd": "/home/ada/shop",
-    "readable": true,
+    "readable": false,
     "commands": [
       {
-        "text": "cat /home/ada/archive/*.log"
+        "text": "cat /home/ada/archive/*.log",
+        "argv": [
+          "cat",
+          null
+        ]
       }
     ],
     "outside": [
@@ -19,6 +23,11 @@
         "of": "folder"
       }
     ],
-    "unreadable": []
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "/home/ada/archive/*.log"
+      }
+    ]
   }
 }

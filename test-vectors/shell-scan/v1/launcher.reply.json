@@ -1,0 +1,31 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "timeout 5 git stash",
+        "argv": [
+          "timeout",
+          "5",
+          "git",
+          "stash"
+        ]
+      },
+      {
+        "text": "git stash",
+        "argv": [
+          "git",
+          "stash"
+        ]
+      }
+    ],
+    "outside": [],
+    "unreadable": []
+  }
+}
