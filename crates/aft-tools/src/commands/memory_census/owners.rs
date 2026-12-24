@@ -12,9 +12,23 @@ const COUNTED_ON_ROOTS: [&str; 3] = [
     "live_generations",
 ];
 
+/// What an allocator adds to a block on average by rounding its size up to
+/// the next one it hands out. Measured over AFT's own allocations with macOS's
+/// sizes: 12 to 14 bytes with ten open checkouts or more.
+const ROUNDING_PER_BLOCK: u64 = 12;
+
+/// What rounding adds to the blocks in use, where the allocator says how many
+/// there are. Every other figure counts what was asked for, so this is part
+/// of no other owner.
+fn allocator_rounding(blocks_in_use: u64) -> MemoryEstimate {
+    MemoryEstimate::partial(blocks_in_use.saturating_mul(ROUNDING_PER_BLOCK))
+        .count_u64("blocks_in_use", blocks_in_use)
+        .gap("estimated_from_the_mean_of_a_measurement")
+}
+
 /// Every process-wide owner's estimate, and the bytes of those no root's
 /// planes count.
-pub(super) fn process_owners() -> (Value, u64) {
+pub(super) fn process_owners(blocks_in_use: Option<u64>) -> (Value, u64) {
     let mut attributed = 0u64;
     let mut owners = json!({
         "complete": false,
@@ -73,11 +87,18 @@ pub(super) fn process_owners() -> (Value, u64) {
             "runner_status_sessions",
             aft_base::runner_status_state::retained_memory(),
         ),
+        (
+            "inspect_file_metrics",
+            crate::inspect::scanners::metrics::retained_memory(),
+        ),
         ("live_checkouts", checkouts),
         ("live_checkout_engines", engines),
         ("live_generations", generations),
         ("detached_drop_queue", detached),
-    ] {
+    ]
+    .into_iter()
+    .chain(blocks_in_use.map(|blocks| ("allocator_rounding", allocator_rounding(blocks))))
+    {
         if !COUNTED_ON_ROOTS.contains(&name) {
             attributed = attributed.saturating_add(sample.estimated_bytes.unwrap_or(0));
         }
@@ -137,7 +158,7 @@ mod tests {
 
     #[test]
     fn owners_outside_the_root_planes_join_the_attributed_total() {
-        let (owners, attributed) = process_owners();
+        let (owners, attributed) = process_owners(Some(1_000));
         let listed = |counted: bool| {
             owners
                 .as_object()
@@ -153,10 +174,14 @@ mod tests {
         for name in COUNTED_ON_ROOTS {
             assert!(owners[name].is_object(), "no owner is named {name}");
         }
+        assert_eq!(owners["allocator_rounding"]["estimated_bytes"], 12_000);
+        let (without, _) = process_owners(None);
+        assert!(without.get("allocator_rounding").is_none());
         for name in [
             "path_names",
             "vector_indexes",
             "callgraph_files",
+            "inspect_file_metrics",
             "applicability_completed_snapshots",
             "shell_task_records",
             "detached_drop_queue",
