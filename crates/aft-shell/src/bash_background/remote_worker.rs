@@ -217,6 +217,14 @@ impl RemoteFinish {
             return None;
         }
         let (mut status, code, reason) = match self {
+            Self::Runner(verdict @ (Verdict::Cancelled | Verdict::CancelKilled)) => {
+                let (status, code, reason) = terminal_outcome(verdict, None);
+                (
+                    status,
+                    code,
+                    reason.map(|reason| cancel_reason(reason, metadata)),
+                )
+            }
             Self::Runner(verdict) => terminal_outcome(verdict, error),
             Self::PlatformMismatch {
                 job_id,
@@ -283,6 +291,25 @@ impl RemoteFinish {
 impl From<Verdict> for RemoteFinish {
     fn from(verdict: Verdict) -> Self {
         Self::Runner(verdict)
+    }
+}
+
+/// Adds the runner's words on who ended the build, unless this AFT asked for it.
+fn cancel_reason(reason: String, metadata: &PersistedTask) -> String {
+    let detail = metadata
+        .remote
+        .as_ref()
+        .filter(|remote| !remote.cancel_requested)
+        .and_then(|remote| remote.terminal.as_ref())
+        .filter(|terminal| {
+            matches!(terminal.outcome, Outcome::Cancelled) || terminal.killed.is_some()
+        })
+        .and_then(TerminalRecord::refusal_detail)
+        .and_then(|detail| detail.lines().next())
+        .filter(|detail| !detail.trim().is_empty());
+    match detail {
+        Some(detail) => format!("{reason}: {}", detail.chars().take(200).collect::<String>()),
+        None => reason,
     }
 }
 

@@ -942,6 +942,32 @@ async fn assert_upload_cancel(delivery: UploadCancel) {
         .any(|(_, body)| body["method"] == "exec.attach"));
 }
 
+#[test]
+fn a_build_that_somebody_else_cancelled_says_so() {
+    const WHO: &str = "ended with `ck motor cancel --any` on this computer";
+    for (detail, reason) in [
+        (Some(WHO), format!("remote cancel: {WHO}")),
+        (None, "remote cancel".to_owned()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, _) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "printf unused");
+        let task = registry.task(&task_id).unwrap();
+        let mut record = TerminalRecord::new(id(), Outcome::Cancelled, 0, 0, 0).with_ran(Ran::None);
+        if let Some(detail) = detail {
+            record = record.with_refusal_detail(detail);
+        }
+        {
+            let mut state = task.state.lock().unwrap();
+            state.metadata.remote.as_mut().unwrap().terminal = Some(record.clone());
+        }
+        registry.remote_terminal(&task, exec::grade(&record), None);
+        let done = registry.observed_status(&task_id, "session", 8192).unwrap();
+        assert_eq!(done.info.status, BgTaskStatus::Killed);
+        assert_eq!(done.info.status_reason, Some(reason));
+    }
+}
+
 #[tokio::test]
 async fn remote_cancel_during_upload_reports_killed_not_transfer_interrupted() {
     let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
