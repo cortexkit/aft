@@ -1,6 +1,6 @@
 {
-  "generation": "ad0270ed3823a9f2e51680a94fed97245b816c11fbfff065857a37c2f89e41b4",
-  "catalog_digest": "ad0270ed3823a9f2e51680a94fed97245b816c11fbfff065857a37c2f89e41b4",
+  "generation": "8971b838b2383538843fbad3cbd46e48645047442e969aefbdc35e77c32e8cca",
+  "catalog_digest": "8971b838b2383538843fbad3cbd46e48645047442e969aefbdc35e77c32e8cca",
   "tools": [
     {
       "read_only": true,
@@ -12,10 +12,6 @@
         "classic",
         "codemode",
         "flow"
-      ],
-      "result_ops": [
-        "prepend",
-        "append"
       ],
       "result_format": "tool-result/v1",
       "execution_mode": "pure",
