@@ -273,14 +273,17 @@ fn the_computers_certificate_list_counts_for_model_downloads() {
 
 fn check_download_over_tls(list: &Path, accepted: bool) {
     crate::platform_tls::install_default_provider();
-    let authority = || {
+    let authority = |name: &str| {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
         (params.self_signed(&key).unwrap(), key)
     };
-    let (issuer, issuer_key) = authority();
+    let (issuer, issuer_key) = authority("Company");
     let key = rcgen::KeyPair::generate().unwrap();
     let certificate = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
         .unwrap()
@@ -293,7 +296,11 @@ fn check_download_over_tls(list: &Path, accepted: bool) {
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )
         .unwrap();
-    let listed = if accepted { issuer } else { authority().0 };
+    let listed = if accepted {
+        issuer
+    } else {
+        authority("Another Company").0
+    };
     std::fs::write(list, listed.pem()).unwrap();
 
     let cache = Cache::new();

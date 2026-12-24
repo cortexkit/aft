@@ -37,6 +37,7 @@ use crate::search_state::rerank::onnx::{
     pinned_snapshot_dir, verify_pinned_files, AllowedModel, PinnedFile,
 };
 use crate::semantic_index::{format_embedding_init_error, pre_validate_onnx_runtime};
+use crate::slog_info;
 
 /// The all-MiniLM-L6-v2 files, from the Hugging Face repo fastembed used, kept
 /// in the same on-disk cache layout so already-downloaded models are picked up

@@ -76,7 +76,6 @@ ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray
 tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
 ndarray = "0.17.2"
 half = "2"
-hf-hub = { version = "0.4", default-features = false, features = ["tokio"] }
 htmd = "0.5.4"
 markup5ever_rcdom = "0.38"
 subc-protocol = "=0.40.0"

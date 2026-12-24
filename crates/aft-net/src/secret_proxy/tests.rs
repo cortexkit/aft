@@ -1514,12 +1514,6 @@ fn proxy_upstream_accepts_an_authority_only_if_the_computer_lists_it() {
 
 async fn request_through_proxy_with_list(list: &std::path::Path, listed: bool) {
     let server = Server::new("echo-request").await;
-    // Every server has an authority of its own, so another one's is a list
-    // that doesn't know this server.
-    let other = Server::new("echo-request").await;
-    let known = if listed { &server } else { &other };
-    std::fs::write(list, &known.root_pem).unwrap();
-
     // `start` takes the settings that commands get, not the test's own.
     let proxy = SecretProxy::start(config(
         Vault::new(),
@@ -1527,6 +1521,13 @@ async fn request_through_proxy_with_list(list: &std::path::Path, listed: bool) {
         &[("test", Location::Bearer)],
     ))
     .unwrap();
+    // The proxy's own authority is one that didn't sign the server's certificate.
+    let authority = if listed {
+        &server.root_pem
+    } else {
+        proxy.ca_pem()
+    };
+    std::fs::write(list, authority).unwrap();
     let mut client = Client::spawn(&proxy, &server);
     proxy.arm_command(client.process.id()).unwrap();
     client.connect(false);
