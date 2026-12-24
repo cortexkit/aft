@@ -872,12 +872,11 @@ pub fn check_cache_access(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(Some(access.root.path().to_path_buf()))
 }
 
-/// Prepare a folder that a third-party library will write into by pathname,
-/// such as the hf-hub model downloader. Those libraries create any missing
-/// folders themselves with a recursive mkdir, so if the cache volume vanished
-/// after configure and left a writable mount point behind, handing them the
-/// saved pathname would rebuild the cache path on the main disk. Call this
-/// immediately before the hand-off.
+/// Prepare a folder that other code will write into by pathname, such as
+/// sourcekit-lsp. Such code creates any missing folders itself with a recursive
+/// mkdir, so if the cache volume vanished after configure and left a writable
+/// mount point behind, handing it the saved pathname would rebuild the cache
+/// path on the main disk. Call this immediately before the hand-off.
 ///
 /// Under a configured cache root this applies the same admission AFT's own
 /// cache writes use: the root must still be the enrolled directory (same
