@@ -1,6 +1,7 @@
 //! Fetch and render worker reads without invoking credential-bearing `gh`.
 
 use super::*;
+use base64::Engine as _;
 // Stdio carries only JSON and filter output for local jq; it is never used to
 // start gh. The jq child below receives no operator credentials.
 use std::process::Stdio;

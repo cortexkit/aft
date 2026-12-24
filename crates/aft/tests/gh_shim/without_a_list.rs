@@ -1,9 +1,12 @@
+//! The shim that the person switched on, while no list of commands is in force:
+//! Service Connections isn't there, or it stopped deciding. Reads run, and no
+//! write does, also not with `GH_SHIM_BYPASS=operator`.
+
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Output;
 
-const UNAVAILABLE: &str = "gh-shim: gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid; without it the write would run as the operator's own account. Ask the operator to repair the manifest. Reads still work.\n";
-const UNPINNED: &str = "gh-shim: gh_shim_manifest_unavailable: GitHub writes are refused because this shell has no usable pinned policy root. Start a new shell. If the problem persists, ask the operator to check the daemon and run `ck policy-root set` if no root is pinned. Known safe commands still work.\n";
+const NO_LIST: &str = "gh-shim: gh_shim_manifest_unavailable: This GitHub write is refused because Service Connections hasn't said which repositories have a GitHub bot. Nothing was sent. Start the command again. If it repeats, ask the person to check that Service Connections is installed and running, or to turn off `github.shim`. Otherwise the write could go out under the person's own GitHub login where a bot should write. Reads still work.\n";
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -31,7 +34,12 @@ impl Fixture {
         let gh = bin.join("gh");
         fs::write(
             &gh,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_GH_RECORD\"\nprintf '%s\\n' \"$HOME\" \"$XDG_STATE_HOME\" \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"${GH_SHIM_BYPASS-unset}\" >> \"$FAKE_GH_RECORD\"\nexit 73\n",
+            [
+                "#!/bin/sh\n",
+                crate::test_helpers::GH_SAME_NAME,
+                "printf '%s\\n' \"$@\" > \"$FAKE_GH_RECORD\"\nprintf '%s\\n' \"$HOME\" \"$XDG_STATE_HOME\" \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"${GH_SHIM_BYPASS-unset}\" >> \"$FAKE_GH_RECORD\"\nexit 73\n",
+            ]
+            .concat(),
         )
         .unwrap();
         fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
@@ -57,10 +65,6 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", &self.config)
             .env("XDG_STATE_HOME", &self.state_home)
             .env("AFT_GH_SHIM_STATE_DIR", &self.state)
-            .env(
-                "AFT_GH_SHIM_TRUST_ANCHOR",
-                crate::test_helpers::gh_fixture_anchor(),
-            )
             .env("AFT_STORAGE_DIR", self._root.path().join("storage"))
             .env("PATH", &self.bin)
             .env("GH_REPO", "cortexkit/aft")
@@ -117,25 +121,11 @@ impl Fixture {
         );
     }
 
-    fn high_water(&self) {
-        fs::write(
-            self.state.join("manifest-version-high-water.json"),
-            r#"{"newest_accepted_version":12}"#,
-        )
-        .unwrap();
+    fn owners(&self) -> PathBuf {
+        self.state.join("gh-live-owners.json")
     }
 
-    fn activate(&self) {
-        write_fresh_v12_manifest(&self.state_home, unix_seconds());
-        self.assert_passthrough(&["issue", "view", "1"], false);
-        assert!(self.state.join("last-valid-manifest.json").is_file());
-        assert!(self
-            .state
-            .join("manifest-version-high-water.json")
-            .is_file());
-    }
-
-    fn assert_unavailable(&self) {
+    fn assert_no_write_runs(&self) {
         for bypass in [false, true] {
             for args in [
                 vec!["issue", "view", "1"],
@@ -158,7 +148,7 @@ impl Fixture {
                     vec!["unknown-extension", "write"],
                 ] {
                     let args = [args, vec!["-R", repository]].concat();
-                    self.assert_refused(&args, bypass, UNAVAILABLE);
+                    self.assert_refused(&args, bypass, NO_LIST);
                 }
             }
         }
@@ -166,77 +156,61 @@ impl Fixture {
 }
 
 #[test]
-fn gh_shim_manifest_unavailable_invalid_without_cache() {
-    let fixture = Fixture::new();
-    write_fresh_manifest(&fixture.state_home, unix_seconds());
-    fixture.high_water();
-    fs::write(fixture.state.join("gh-routing-manifest.json"), "{invalid").unwrap();
-    assert!(!fixture.state.join("last-valid-manifest.json").exists());
-    fixture.assert_unavailable();
+fn gh_shim_without_a_list_no_write_runs_and_every_read_does() {
+    Fixture::new().assert_no_write_runs();
 }
 
+/// The daemon's catalog says nothing about who decides, so the shim neither asks
+/// for it nor waits for it.
 #[test]
-fn gh_shim_manifest_unavailable_initially_dormant_provisioned() {
+fn gh_shim_without_a_list_a_running_daemon_changes_nothing() {
     let fixture = Fixture::new();
-    fixture.high_water();
-    fixture.assert_refused(
-        &["issue", "comment", "1", "--body", "offline"],
-        false,
-        UNPINNED,
-    );
+    let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
+        catalog_delay: Duration::from_secs(30),
+        ..SlowDaemonConfig::default()
+    });
+    fixture.connect_daemon(&daemon);
+    let write = ["issue", "comment", "1", "--body", "offline"];
+    for bypass in [false, true] {
+        fixture.assert_refused(&write, bypass, NO_LIST);
+        fixture.assert_passthrough(&["issue", "view", "1"], bypass);
+    }
+    assert_eq!(daemon.catalog_requests(), 0);
 }
 
+/// Switched off, the shim stands aside, whatever Service Connections said.
 #[test]
-fn gh_shim_launch_marker_blocks_writes_before_a_pin_is_available() {
+fn gh_shim_live_off_delegates_with_and_without_a_list() {
     let fixture = Fixture::new();
-    let write = ["issue", "comment", "1", "--body", "not native"];
-    let output = fixture
-        .command(&write, false)
-        .env("AFT_GH_SHIM_ENABLED", "1")
-        .env_remove("AFT_GH_SHIM_TRUST_ANCHOR")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert_eq!(output.stderr, UNPINNED.as_bytes());
-    assert!(!fixture.record.exists());
-    fixture.assert_passthrough(&write, false);
-}
-
-#[test]
-fn gh_shim_generation_record_alone_blocks_writes() {
-    let fixture = Fixture::new();
-    fs::write(
-        fixture.state.join("trust-root-generation.json"),
-        "untrusted history",
-    )
-    .unwrap();
-    fixture.assert_refused(
-        &["issue", "comment", "1", "--body", "not native"],
-        false,
-        UNPINNED,
-    );
-    fixture.assert_passthrough(&["issue", "view", "1"], false);
+    let write = ["issue", "comment", "1", "--body", "offline"];
+    fixture.assert_refused(&write, false, NO_LIST);
+    fixture.disable_shim();
+    for damaged in [None, Some(false), Some(true)] {
+        match damaged {
+            None => {}
+            Some(false) => connect_bot(&fixture.state_home),
+            Some(true) => fs::write(fixture.owners(), "{invalid").unwrap(),
+        }
+        for bypass in [false, true] {
+            for args in [&write[..], &["pr", "merge", "1"], &["auth", "status"]] {
+                fixture.assert_passthrough(args, bypass);
+            }
+        }
+    }
 }
 
 #[test]
 fn gh_shim_final_policy_check_runs_after_the_native_ticket_lookup() {
     let fixture = Fixture::new();
-    fixture.activate();
-    fs::remove_file(&fixture.record).unwrap();
-    let manifest = fixture.state.join("gh-routing-manifest.json");
-    let daemon = SlowTestDaemon::spawn_removing_during_session_lookup(manifest.clone());
+    connect_bot(&fixture.state_home);
+    let owners = fixture.owners();
+    let daemon = SlowTestDaemon::spawn_removing_during_session_lookup(owners.clone());
     fixture.connect_daemon(&daemon);
     let output = fixture
         .command(
-            &[
-                "issue",
-                "comment",
-                "1",
-                "--body",
-                "not native",
-                "-R",
-                "outside/unbound",
-            ],
+            // The person's command in a repository with a bot. One without a bot
+            // is looked up on GitHub first, which asks for the ticket earlier.
+            &["pr", "merge", "1", "--squash", "-R", "cortexkit/aft"],
             true,
         )
         .env("AFT_GH_SHIM_TICKET", "synthetic-head-ticket")
@@ -245,7 +219,7 @@ fn gh_shim_final_policy_check_runs_after_the_native_ticket_lookup() {
         .output()
         .unwrap();
     assert!(
-        !manifest.exists(),
+        !owners.exists(),
         "the fake daemon did not receive the lookup: {output:?}"
     );
     assert_eq!(output.status.code(), Some(86), "{output:?}");
@@ -253,288 +227,9 @@ fn gh_shim_final_policy_check_runs_after_the_native_ticket_lookup() {
     assert!(!fixture.record.exists());
 }
 
-fn assert_old_anchor_after_recorded_transition(current: Option<&str>) {
-    let fixture = Fixture::new();
-    fixture.activate();
-    let policy_marker = fixture.state.join("trust-root-generation.json");
-    let old_key = "21fe31dfa154a261";
-    let args = [
-        "issue",
-        "comment",
-        "1",
-        "--body",
-        "not native",
-        "-R",
-        "outside/unbound",
-    ];
-    let run = || {
-        fixture
-            .command(&args, true)
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .output()
-            .unwrap()
-    };
-    // The cached trust file and the shell anchor both carry generation 1.
-    // A benign rollback of the daemon generation does not retire its key.
-    fs::write(
-        &policy_marker,
-        serde_json::to_vec(
-            &json!({"generation": 2, "current_key_id": old_key, "previous_key_ids": []}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let allowed = run();
-    assert_eq!(allowed.status.code(), Some(73), "{allowed:?}");
-    fs::remove_file(&fixture.record).unwrap();
-
-    // Model a durable history update followed by a failed root-file update.
-    fs::write(
-        &policy_marker,
-        serde_json::to_vec(
-            &json!({"generation": 2, "current_key_id": current, "previous_key_ids": [old_key]}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let output = run();
-    assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert_eq!(output.stderr, UNPINNED.as_bytes());
-    assert!(!fixture.record.exists());
-}
-
-#[test]
-fn gh_shim_recorded_rotation_refuses_an_old_anchor_after_partial_publication() {
-    assert_old_anchor_after_recorded_transition(Some("0123456789abcdef"));
-}
-
-#[test]
-fn gh_shim_recorded_clear_refuses_an_old_anchor_after_partial_publication() {
-    assert_old_anchor_after_recorded_transition(None);
-}
-
-#[test]
-fn gh_shim_recorded_retirement_refuses_an_old_anchor_even_if_current_key_matches() {
-    assert_old_anchor_after_recorded_transition(Some("21fe31dfa154a261"));
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_pin_removed_after_acceptance_refuses_writes() {
-    let fixture = Fixture::new();
-    fixture.activate();
-    fs::remove_file(fixture.state.join("trust-root.json")).unwrap();
-    for bypass in [false, true] {
-        fixture.assert_refused(
-            &["issue", "comment", "1", "--body", "offline"],
-            bypass,
-            UNPINNED,
-        );
-        fixture.assert_passthrough(&["pr", "view", "1"], bypass);
-    }
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_unreadable() {
-    let fixture = Fixture::new();
-    fixture.activate();
-    let manifest = fixture.state.join("gh-routing-manifest.json");
-    fs::remove_file(&manifest).unwrap();
-    // A symlink loop makes the read fail even when the test runner is root.
-    std::os::unix::fs::symlink("gh-routing-manifest.json", &manifest).unwrap();
-    assert!(fs::read(manifest).is_err());
-    for bypass in [false, true] {
-        fixture.assert_refused(
-            &["issue", "comment", "1", "--body", "offline"],
-            bypass,
-            "gh-shim: gh_shim_manifest_regressed: the manifest artifact fails validation; issue comment is refused until the manifest is repaired\n",
-        );
-        fixture.assert_passthrough(&["pr", "view", "1"], bypass);
-    }
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_deleted_after_valid() {
-    let fixture = Fixture::new();
-    fixture.activate();
-    fs::remove_file(fixture.state.join("gh-routing-manifest.json")).unwrap();
-    fixture.assert_unavailable();
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_empty_override_cannot_hide_default() {
-    let mut fixture = Fixture::new();
-    fixture.activate();
-    fs::remove_file(fixture.state.join("gh-routing-manifest.json")).unwrap();
-    // Either durable record alone must identify this installation as previously
-    // provisioned, even when the override directory is empty.
-    for record in [
-        "last-valid-manifest.json",
-        "manifest-version-high-water.json",
-    ] {
-        let bytes = fs::read(fixture.state.join(record)).unwrap();
-        let other = if record == "last-valid-manifest.json" {
-            "manifest-version-high-water.json"
-        } else {
-            "last-valid-manifest.json"
-        };
-        let other_bytes = fs::read(fixture.state.join(other)).unwrap();
-        fs::remove_file(fixture.state.join(other)).unwrap();
-        let default = fixture.state.clone();
-        fixture.state = fixture._root.path().join("empty-override");
-        fs::create_dir_all(&fixture.state).unwrap();
-        fixture.assert_unavailable();
-        fixture.state = default;
-        assert_eq!(fs::read(fixture.state.join(record)).unwrap(), bytes);
-        fs::write(fixture.state.join(other), other_bytes).unwrap();
-    }
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_home_default_survives_empty_override() {
-    let mut fixture = Fixture::new();
-    let default = fixture.home.join(".local/state/cortexkit/aft/gh-shim");
-    fs::create_dir_all(&default).unwrap();
-    fs::write(
-        default.join("manifest-version-high-water.json"),
-        r#"{"newest_accepted_version":12}"#,
-    )
-    .unwrap();
-    fixture.state = fixture._root.path().join("empty-override");
-    let output = fixture
-        .command(&["pr", "close", "1"], true)
-        .env_remove("XDG_STATE_HOME")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert_eq!(output.stderr, UNAVAILABLE.as_bytes());
-    assert!(!fixture.record.exists());
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_uninspectable_provisioning_records() {
-    let mut fixture = Fixture::new();
-    let default = fixture.state.clone();
-    fs::remove_dir(&default).unwrap();
-    fs::write(&default, "not a directory").unwrap();
-    // A regular-file parent makes metadata lookup fail even as root, unlike
-    // permission bits that root can bypass.
-    for record in [
-        "last-valid-manifest.json",
-        "manifest-version-high-water.json",
-    ] {
-        let error = fs::symlink_metadata(default.join(record)).unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
-    }
-    fixture.state = fixture._root.path().join("empty-override");
-    fs::create_dir_all(&fixture.state).unwrap();
-    fixture.assert_unavailable();
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_standalone_passes_writes_only_without_artifacts() {
-    let fixture = Fixture::new();
-    assert!(!fixture.state.join("trust-root.json").exists());
-    let write = ["issue", "comment", "1", "--body", "offline"];
-    for bypass in [false, true] {
-        fixture.assert_passthrough(&write, bypass);
-    }
-    for artifact in ["gh-routing-manifest.json", "trust-root.json"] {
-        let artifact = fixture.state.join(artifact);
-        fs::write(&artifact, "{invalid").unwrap();
-        for bypass in [false, true] {
-            // A malformed pin is invalid rather than missing.
-            let refusal = if artifact.ends_with("trust-root.json") {
-                UNAVAILABLE
-            } else {
-                UNPINNED
-            };
-            fixture.assert_refused(&write, bypass, refusal);
-            fixture.assert_passthrough(&["pr", "view", "1"], bypass);
-        }
-        fs::remove_file(artifact).unwrap();
-    }
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_write_relay_does_not_replace_manifest_history() {
-    let fixture = Fixture::new();
-    let daemon = SlowTestDaemon::spawn(SlowDaemonConfig::default());
-    fixture.connect_daemon(&daemon);
-
-    let write = ["issue", "comment", "1", "--body", "offline"];
-    for bypass in [false, true] {
-        fixture.assert_passthrough(&write, bypass);
-    }
-
-    fixture.high_water();
-    for bypass in [false, true] {
-        fixture.assert_refused(&write, bypass, UNPINNED);
-        fixture.assert_passthrough(&["issue", "view", "1"], bypass);
-    }
-    assert_eq!(daemon.catalog_requests(), 0);
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_fresh_with_read_only_relay_passes_writes() {
-    let fixture = Fixture::new();
-    let daemon = SlowTestDaemon::spawn_with_catalog(SlowDaemonConfig::default(), None, false);
-    fixture.connect_daemon(&daemon);
-
-    for bypass in [false, true] {
-        fixture.assert_passthrough(&["issue", "comment", "1", "--body", "offline"], bypass);
-    }
-    assert_eq!(daemon.catalog_requests(), 0);
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_without_history_does_not_query_slow_catalog() {
-    let fixture = Fixture::new();
-    let daemon = SlowTestDaemon::spawn(SlowDaemonConfig {
-        catalog_delay: Duration::from_secs(30),
-        ..SlowDaemonConfig::default()
-    });
-    fixture.connect_daemon(&daemon);
-
-    fixture.assert_passthrough(&["issue", "comment", "1", "--body", "offline"], true);
-    assert_eq!(daemon.catalog_requests(), 0);
-}
-
-#[test]
-fn gh_shim_live_off_delegates_when_a_provisioned_manifest_is_missing_or_invalid() {
-    let fixture = Fixture::new();
-    fixture.high_water();
-    let write = ["issue", "comment", "1", "--body", "offline"];
-    fixture.assert_refused(&write, false, UNPINNED);
-
-    fixture.disable_shim();
-    for invalid in [false, true] {
-        if invalid {
-            fs::write(fixture.state.join("gh-routing-manifest.json"), "{invalid").unwrap();
-        }
-        for bypass in [false, true] {
-            fixture.assert_passthrough(&write, bypass);
-            fixture.assert_passthrough(&["auth", "status"], bypass);
-        }
-    }
-}
-
-#[test]
-fn gh_shim_live_off_delegates_when_the_manifest_has_regressed() {
-    let fixture = Fixture::new();
-    fixture.activate();
-    fs::write(fixture.state.join("gh-routing-manifest.json"), "{invalid").unwrap();
-    fixture.disable_shim();
-    for bypass in [false, true] {
-        fixture.assert_passthrough(&["issue", "comment", "1", "--body", "offline"], bypass);
-        fixture.assert_passthrough(&["pr", "merge", "1"], bypass);
-    }
-}
-
 #[test]
 fn gh_shim_live_off_skips_captured_and_worker_shim_policies() {
     let fixture = Fixture::new();
-    fixture.high_water();
     fixture.disable_shim();
     let write = ["issue", "comment", "1", "--body", "offline"];
     for policy in ["AFT_GH_SPEECH_PROVISIONED", "AFT_GH_WORKER_WRITE_POLICY"] {
@@ -551,7 +246,6 @@ fn gh_shim_live_off_skips_captured_and_worker_shim_policies() {
 #[test]
 fn gh_shim_live_off_still_refuses_worker_writes() {
     let fixture = Fixture::new();
-    fixture.high_water();
     fixture.disable_shim();
     let output = fixture
         .command(&["issue", "comment", "1", "--body", "offline"], false)
@@ -574,7 +268,6 @@ fn gh_shim_live_off_affects_new_children_but_not_an_already_launched_child() {
     use std::process::{Child, Stdio};
 
     let fixture = Fixture::new();
-    fixture.high_water();
     let storage = fixture._root.path().join("storage");
     let mut enabled = Config::default();
     enabled.github.shim = true;
@@ -625,7 +318,7 @@ fn gh_shim_live_off_affects_new_children_but_not_an_already_launched_child() {
     let old = finish(old_child);
     assert_eq!(old.status.code(), Some(86), "{old:?}");
     assert_eq!(old.stdout, b"1\n");
-    assert_eq!(old.stderr, UNPINNED.as_bytes());
+    assert_eq!(old.stderr, NO_LIST.as_bytes());
     assert!(!fixture.record.exists());
 }
 
@@ -664,7 +357,7 @@ fn gh_shim_managed_entry_stays_enabled_without_a_valid_marker() {
             );
             assert!(
                 String::from_utf8_lossy(&output.stderr)
-                    .contains("a valid signed manifest declaring run approval is required"),
+                    .contains("the approval is refused because Service Connections hasn't said"),
                 "{output:?}"
             );
             assert!(!fixture.record.exists(), "{output:?}");
@@ -789,26 +482,8 @@ read -r hold
 }
 
 #[test]
-fn gh_shim_manifest_unavailable_corrupt_after_valid_still_regressed() {
+fn gh_shim_without_a_list_safe_reads_keep_native_worker_guard() {
     let fixture = Fixture::new();
-    fixture.activate();
-    fs::write(fixture.state.join("gh-routing-manifest.json"), "{invalid").unwrap();
-    for bypass in [false, true] {
-        for args in [
-            vec!["issue", "comment", "1", "--body", "offline"],
-            vec!["pr", "merge", "1"],
-        ] {
-            let text = format!("gh-shim: gh_shim_manifest_regressed: the manifest artifact fails validation; {} {} is refused until the manifest is repaired\n", args[0], args[1]);
-            fixture.assert_refused(&args, bypass, &text);
-        }
-        fixture.assert_passthrough(&["issue", "view", "1"], bypass);
-    }
-}
-
-#[test]
-fn gh_shim_manifest_unavailable_safe_reads_keep_native_worker_guard() {
-    let fixture = Fixture::new();
-    fixture.high_water();
     let output = fixture
         .command(&["issue", "view", "1"], false)
         .env("AFT_GH_SHIM_WORKER", "1")
@@ -820,35 +495,9 @@ fn gh_shim_manifest_unavailable_safe_reads_keep_native_worker_guard() {
 }
 
 #[test]
-fn gh_shim_manifest_unavailable_captured_authority_and_operator_bypass() {
-    use sha2::Digest;
-
+fn gh_shim_without_a_list_a_saved_list_lets_no_write_run() {
     let fixture = Fixture::new();
-    fixture.activate();
-    let manifest = fixture.state.join("gh-routing-manifest.json");
-    let envelope = fs::read(&manifest).unwrap();
-    let ticket = (0..TEST_GH_SHIM_TICKET.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
-        .collect::<Vec<_>>();
-    let view = fixture._root.path().join("speech-start.json");
-    fs::write(
-        &view,
-        serde_json::to_vec(&json!({
-            "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
-            "policy": {
-                "artifact_id": "gh-routing-manifest",
-                "version": 12,
-                "digest": sha2::Sha256::digest(&envelope).to_vec(),
-                "signed_envelope": envelope,
-            },
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    fs::remove_file(manifest).unwrap();
-    fs::remove_file(&fixture.record).unwrap();
-
+    let view = write_speech_start_view(fixture._root.path());
     for bypass in [false, true] {
         for args in [
             vec!["issue", "comment", "1", "--body", "offline"],
@@ -862,7 +511,7 @@ fn gh_shim_manifest_unavailable_captured_authority_and_operator_bypass() {
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(86), "{output:?}");
-            assert_eq!(output.stderr, UNAVAILABLE.as_bytes());
+            assert_eq!(output.stderr, NO_LIST.as_bytes());
             assert!(!fixture.record.exists());
             assert!(!fixture.state.join("operator-bypass.jsonl").exists());
         }
@@ -870,9 +519,8 @@ fn gh_shim_manifest_unavailable_captured_authority_and_operator_bypass() {
 }
 
 #[test]
-fn gh_shim_manifest_unavailable_worker_refusal_keeps_priority_with_bypass() {
+fn gh_shim_without_a_list_worker_refusal_keeps_priority_with_bypass() {
     let fixture = Fixture::new();
-    fixture.high_water();
     let capability = fixture._root.path().join("capability");
     fs::write(&capability, "0123456789abcdef0123456789abcdef").unwrap();
     for policy_marker in [false, true] {
@@ -909,11 +557,11 @@ fn gh_shim_manifest_unavailable_worker_refusal_keeps_priority_with_bypass() {
 }
 
 #[test]
-fn gh_shim_manifest_unavailable_disappears_at_late_r3_recheck() {
+fn gh_shim_a_list_that_goes_while_the_route_is_checked_lets_no_write_run() {
     let fixture = Fixture::new();
-    write_fresh_v12_manifest(&fixture.state_home, unix_seconds());
-    let manifest = fixture.state.join("gh-routing-manifest.json");
-    let daemon = SlowTestDaemon::spawn_with_manifest_removal(
+    connect_bot(&fixture.state_home);
+    let owners = fixture.owners();
+    let daemon = SlowTestDaemon::spawn_with_owner_removal(
         SlowDaemonConfig {
             handshake_delay: Duration::ZERO,
             catalog_delay: Duration::ZERO,
@@ -921,7 +569,7 @@ fn gh_shim_manifest_unavailable_disappears_at_late_r3_recheck() {
             request_delay: Duration::ZERO,
             first_connection_only: false,
         },
-        Some(manifest.clone()),
+        Some(owners.clone()),
     );
     let connection = fixture._root.path().join("connection.json");
     daemon.write_connection_file(&connection);
@@ -933,12 +581,12 @@ fn gh_shim_manifest_unavailable_disappears_at_late_r3_recheck() {
         .env("AFT_GH_SHIM_TICKET", TEST_GH_SHIM_TICKET)
         .output()
         .unwrap();
-    assert!(!manifest.exists(), "discovery must remove the manifest");
+    assert!(!owners.exists(), "discovery must remove the owners");
     let rung: Value =
         serde_json::from_slice(&fs::read(fixture.state.join("rung-cache.json")).unwrap()).unwrap();
     assert_eq!(rung["rung"], "R3", "{rung}");
     assert_eq!(output.status.code(), Some(86), "{output:?}");
-    assert_eq!(output.stderr, UNAVAILABLE.as_bytes());
+    assert_eq!(output.stderr, NO_LIST.as_bytes());
     assert!(
         !fixture.record.exists(),
         "late refusal executed upstream gh"

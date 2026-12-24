@@ -272,13 +272,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     consent::install_subc_transport(connection_file_path, &shared_app);
     let _local_secret_runtime = crate::local_secret::approval::runtime_guard();
     let _expiry = consent::expiry::start(shared_app.clone(), storage_dir.join("aft.db"));
-    let a0 = gh_shim_session::with_refresh_worker(
-        a0,
-        connection_file_path,
-        control.clone(),
-        &shared_app,
-        storage_dir,
-    );
+    let a0 = gh_shim_session::attach(a0, connection_file_path, &shared_app, storage_dir);
     let (bus_worker, bus_health, _spend_reporter) = task_scope_runtime::start_publication_services(
         connection_file_path,
         &shared_app,
@@ -343,11 +337,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
     let mut database_waits = persistence::DatabaseWaits::default();
     let health_rollup_cache = Arc::new(
         HealthRollupCache::new()
-            .with_dependencies(dependencies.attach(
-                bus_health.clone(),
-                agent_commands.is_some(),
-                a0.manifest_sync(),
-            ))
+            .with_dependencies(dependencies.attach(bus_health.clone(), agent_commands.is_some()))
             .with_storage_disk(storage_dir, startup_ctx.as_deref(), bus_health),
     );
     let health_rollup_worker = HealthRollupWorker::start_for_session(

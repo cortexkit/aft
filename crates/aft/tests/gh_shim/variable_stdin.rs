@@ -15,17 +15,9 @@ fn variable_set_passes_real_pipe_to_native_gh() {
     fs::create_dir_all(&upstream).unwrap();
     test_helpers::executable_cache::write_executable(
         &upstream.join("gh"),
-        b"#!/bin/sh\n[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 70\nprintf '%s\\n' \"$@\" > \"$GH_SHIM_TEST_RECORD\"\nIFS= read -r value || exit 71\nprintf '%s\\n' \"$value\"\n",
+        format!("#!/bin/sh\n{}[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 70\nprintf '%s\\n' \"$@\" > \"$GH_SHIM_TEST_RECORD\"\nIFS= read -r value || exit 71\nprintf '%s\\n' \"$value\"\n", crate::test_helpers::GH_SAME_NAME).as_bytes(),
     ).unwrap();
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v10-manifest.json")).unwrap();
-    let additions: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v30-additions.json")).unwrap();
-    manifest["tiers"]["admin"]
-        .as_array_mut()
-        .unwrap()
-        .extend(additions["tiers"]["admin"].as_array().unwrap().clone());
-    write_manifest_value(&state, unix_seconds(), manifest, 30);
+    connect_bot(&state);
     write_user_config(&config, &write_dead_connection_file(temp.path()), None);
     let mut child = shim_command(
         &[

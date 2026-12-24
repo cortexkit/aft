@@ -24,7 +24,7 @@ use aft_edit::format;
 
 #[cfg(all(test, unix))]
 use aft_base::executable_cache;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use aft_base::test_env;
 #[cfg(test)]
 use aft_base::{subc_fake, test_support};

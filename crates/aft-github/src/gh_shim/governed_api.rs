@@ -6,7 +6,7 @@ use super::*;
 /// own-comment PATCH; from v22 the review-comment reply POST, the pull request
 /// PATCH (title and body) and the three stack writes; and from v33 cancelling
 /// and rerunning a workflow run and starting a workflow. Every other governed API rule stays
-/// undeclared, so a signed rule alone cannot widen raw API writes into bot
+/// undeclared, so a rule in the list alone cannot widen raw API writes into bot
 /// speech.
 pub(super) fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRule) -> bool {
     let is = |method: &str, glob: &str| {

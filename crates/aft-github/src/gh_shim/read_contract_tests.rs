@@ -141,8 +141,6 @@ fn plexus_read_bulk_refusals_retry_only_the_three_safe_read_vectors() {
         repo: "cortexkit/aft".into(),
         agent_id: "aft-bot".into(),
     };
-    let manifest: Manifest =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v20-manifest.json")).unwrap();
     let relay = RelayContext {
         worker_broker: None,
         connection_file: None,
@@ -152,7 +150,6 @@ fn plexus_read_bulk_refusals_retry_only_the_three_safe_read_vectors() {
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest: &manifest,
         relay: &relay,
     };
     for (name, _, bytes) in bulk_vectors()
@@ -833,33 +830,6 @@ fn read_draft_oversized_success_is_refused_and_error_content_is_never_decoded() 
 }
 
 #[test]
-fn read_draft_v19_stops_before_the_executor_transport() {
-    let binding = AgentBinding {
-        repo: "cortexkit/aft".into(),
-        agent_id: "not-sent".into(),
-    };
-    let manifest: Manifest =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v19-manifest.json")).unwrap();
-    let relay = RelayContext {
-        worker_broker: None,
-        connection_file: None,
-        ticket: None,
-        transient_delays: [Duration::ZERO; 2],
-        relay_budget: Duration::ZERO,
-    };
-    let context = ExecutionContext {
-        binding: &binding,
-        manifest: &manifest,
-        relay: &relay,
-    };
-    let error = execute_read_with(&context, &get(), &mut |_| {
-        panic!("v19 must never send a read")
-    })
-    .unwrap_err();
-    assert_eq!(error.status(), 86);
-}
-
-#[test]
 fn read_draft_executor_crosses_real_daemon_framing_without_identity_or_retries() {
     use std::sync::Arc;
     let daemon = relay_client::tests::FakeRelayDaemon::spawn(Arc::new(|body| {
@@ -877,8 +847,6 @@ fn read_draft_executor_crosses_real_daemon_framing_without_identity_or_retries()
         repo: "cortexkit/aft".into(),
         agent_id: "must-not-be-transmitted".into(),
     };
-    let manifest: Manifest =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v20-manifest.json")).unwrap();
     let relay = RelayContext {
         worker_broker: None,
         connection_file: Some(connection),
@@ -888,7 +856,6 @@ fn read_draft_executor_crosses_real_daemon_framing_without_identity_or_retries()
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest: &manifest,
         relay: &relay,
     };
     let reply = execute_read(&context, &get()).unwrap();

@@ -148,7 +148,7 @@ async fn without_the_mark_nothing_is_requested_or_written() {
     let fixture = Fixture::new(&provider).await;
     fixture.probe().await;
     fixture.refresh("agent-x", 99, &["o/new"]).await;
-    assert_eq!(fixture.view(), OwnerView::SignedList);
+    assert_eq!(fixture.view(), OwnerView::Undecided);
     assert_eq!(
         fixture.daemon.requests(),
         [json!({"name":"role.describe","arguments":{}})]
@@ -231,7 +231,7 @@ async fn the_mode_survives_a_restart_and_an_unreachable_service_until_a_describe
     provider.set(json!({"capabilities":[]}), recorded_list());
     fixture.restart().await;
     fixture.probe().await;
-    assert_eq!(fixture.view(), OwnerView::SignedList);
+    assert_eq!(fixture.view(), OwnerView::Undecided);
     assert!(!fixture.file().exists());
 }
 
@@ -261,7 +261,7 @@ async fn an_older_describe_answer_cannot_undo_a_newer_one() {
         started,
         Ok(OwnerList::from_reply(&recorded_list()).unwrap()),
     );
-    assert_eq!(fixture.view(), OwnerView::SignedList);
+    assert_eq!(fixture.view(), OwnerView::Undecided);
 }
 
 #[tokio::test]
@@ -334,7 +334,7 @@ async fn a_bot_granted_after_the_list_read_works_with_one_more_read() {
 }
 
 #[tokio::test]
-async fn an_unusable_list_keeps_the_last_good_one_and_never_the_signed_owners() {
+async fn an_unusable_list_keeps_the_last_good_one_and_never_loses_its_owners() {
     let duplicate = {
         let mut list = list_with_generation(7);
         list["result"]["bindings"][1]["repository"] = json!("O/A");
@@ -526,10 +526,8 @@ async fn a_shell_start_finds_live_ownership_after_a_failed_description() {
     let start = || {
         fixture
             .relay
-            .describe_again(tokio::time::Instant::now() + Duration::from_secs(6))
+            .describe_first(tokio::time::Instant::now() + Duration::from_secs(6))
     };
-    start().await;
-    assert_eq!(fixture.daemon.requests().len(), 0, "nothing failed yet");
     fixture.probe().await;
     provider.set(offered(), recorded_list());
     start().await;
@@ -555,9 +553,9 @@ async fn a_silent_description_at_a_shell_start_ends_inside_the_budget() {
         owners.describe_failed(owners.describe_started());
         let began = std::time::Instant::now();
         relay
-            .describe_again(tokio::time::Instant::now() + Duration::from_millis(budget))
+            .describe_first(tokio::time::Instant::now() + Duration::from_millis(budget))
             .await;
         assert!(began.elapsed() < Duration::from_millis(most), "{budget}");
-        assert_eq!(owners.view(), OwnerView::SignedList);
+        assert_eq!(owners.view(), OwnerView::Undecided);
     }
 }

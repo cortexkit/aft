@@ -432,10 +432,7 @@ fn a_bot_that_can_be_used_again_is_not_refused_for_good() {
     assert!(!refused(), "the answer that just came counts");
     two.restore_file();
     assert!(known::Bots::read(root).has(REPO));
-    assert!(
-        two.describe_first(std::time::Instant::now()),
-        "it asks again"
-    );
+    assert!(two.describe_due(std::time::Instant::now()), "it asks again");
     reads(&two, true);
     one.restore_file();
     assert!(!refused());

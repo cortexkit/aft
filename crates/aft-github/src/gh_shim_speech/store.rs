@@ -30,12 +30,6 @@ pub struct Store {
     anchor: Arc<OnceLock<Arc<Anchor>>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum WriteWait {
-    Default,
-    Mint,
-}
-
 type Anchor = DbMutex;
 
 #[derive(Eq, Hash, PartialEq)]
@@ -191,11 +185,10 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
 }
 
 /// The stored record of a row about to be revoked, re-encoded without its start
-/// policy. The policy holds a full copy of the signed routing manifest, most of
-/// the record's size, and only the send gate of a live row reads it. A revoked
-/// row is refused before any policy check, and the manifest itself stays in
-/// `gh_speech_policy_versions` (a built-in list stays in the program). Every field a refused lookup still verifies
-/// (identity columns, launch scopes, seal) is kept.
+/// policy. The policy holds a full copy of the list of commands, most of the
+/// record's size, and only the send gate of a live row reads it. A revoked row
+/// is refused before any policy check. Every field a refused lookup still
+/// verifies (identity columns, launch scopes, seal) is kept.
 ///
 /// `None` leaves the record as it is: the row is absent or already revoked, or
 /// its record has no policy or does not verify. Revocation must still succeed
@@ -273,14 +266,11 @@ impl Store {
 
     fn immediate_write<T>(
         &self,
-        wait: WriteWait,
         mut write: impl FnMut(&Transaction<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let mut attempt = |mut conn: TrackedConnection, deadline: Option<Instant>| {
-            if let Some(deadline) = deadline {
-                conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .map_err(db_error)?;
-            }
+        let mut attempt = |mut conn: TrackedConnection, deadline: Instant| {
+            conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(db_error)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
@@ -288,10 +278,6 @@ impl Store {
             tx.commit().map_err(db_error)?;
             Ok(result)
         };
-        if matches!(wait, WriteWait::Default) {
-            return attempt(self.connect()?, None);
-        }
-
         let deadline = Instant::now() + crate::db::TOOL_RETRY_BUSY_WAIT;
         loop {
             let result = self
@@ -301,7 +287,7 @@ impl Store {
                         deadline.saturating_duration_since(Instant::now()),
                     )
                 })
-                .and_then(|conn| attempt(conn, Some(deadline)));
+                .and_then(|conn| attempt(conn, deadline));
             let Err(error) = result else { return result };
             let remaining = deadline.saturating_duration_since(Instant::now());
             if error.reason != "storage_busy" || remaining.is_zero() {
@@ -424,7 +410,7 @@ impl Store {
             session_id: record.session_id.clone(),
             task_id: record.task_id.clone(),
         };
-        self.immediate_write(WriteWait::Mint, |tx| {
+        self.immediate_write(|tx| {
             check_scopes(tx, &record.launch)?;
             check_not_revoked(tx, &record.incarnation)?;
             rows::capture(tx, &record.incarnation, &row).map_err(db_error)
@@ -780,7 +766,6 @@ impl Store {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         send: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, GateError> {
@@ -788,7 +773,6 @@ impl Store {
             incarnation,
             nonce,
             expected_generation,
-            policy_generation,
             current_policy,
             false,
             send,
@@ -800,7 +784,6 @@ impl Store {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         send: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<T, GateError> {
@@ -808,7 +791,6 @@ impl Store {
             incarnation,
             nonce,
             expected_generation,
-            policy_generation,
             current_policy,
             true,
             send,
@@ -820,7 +802,6 @@ impl Store {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         allow_candidate: bool,
         send: impl FnOnce() -> Result<T, Refusal>,
@@ -835,7 +816,6 @@ impl Store {
             incarnation,
             nonce,
             expected_generation,
-            policy_generation,
             current_policy,
             allow_candidate,
         )
@@ -854,7 +834,6 @@ fn validate_gate(
     incarnation: &str,
     nonce: &str,
     expected_generation: i64,
-    expected_policy_generation: i64,
     current_policy: &PolicySnapshot,
     allow_candidate: bool,
 ) -> Result<(), Refusal> {
@@ -892,72 +871,13 @@ fn validate_gate(
             serde_json::json!({"incarnation": incarnation}),
         )
     })?;
-    if current_policy.is_built_in() {
-        if !current_policy.is_built_in_now()
-            || expected_policy_generation != BUILT_IN_POLICY_GENERATION
-        {
-            return Err(rollback());
-        }
+    // The caller compared the commands of both lists. The record that holds the
+    // first one was checked by its own digest when it was loaded.
+    if current_policy.is_built_in_now() && start.is_built_in() && policy_bytes_valid(start) {
+        Ok(())
     } else {
-        check_signed_policy_in_force(conn, start, expected_policy_generation, current_policy)?;
+        Err(Refusal::new(Code::PolicyDenied, "manifest_rollback"))
     }
-    if start.is_built_in() {
-        // The caller compared its commands with the list in force. The record
-        // that holds it was checked by its own digest when it was loaded.
-        return if policy_bytes_valid(start) {
-            Ok(())
-        } else {
-            Err(rollback())
-        };
-    }
-    let start_digest: Option<Vec<u8>> = conn
-        .query_row(
-            "SELECT digest FROM gh_speech_policy_versions WHERE artifact_id=?1 AND version=?2",
-            params![start.artifact_id, start.version.to_string()],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_error)?;
-    if start_digest.as_deref() != Some(start.digest.as_slice()) || !policy_bytes_valid(start) {
-        return Err(rollback());
-    }
-    Ok(())
-}
-
-/// The ledger of signed lists must still name this one as the newest.
-fn check_signed_policy_in_force(
-    conn: &rusqlite::Connection,
-    start: &PolicySnapshot,
-    expected_policy_generation: i64,
-    current_policy: &PolicySnapshot,
-) -> Result<(), Refusal> {
-    if !start.is_built_in()
-        && (current_policy.artifact_id != start.artifact_id
-            || current_policy.version < start.version)
-    {
-        return Err(rollback());
-    }
-    let generation = policy_generation(conn, current_policy)?;
-    let held: String = conn
-        .query_row(
-            "SELECT version FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
-            [&current_policy.artifact_id],
-            |row| row.get(0),
-        )
-        .map_err(db_error)?;
-    if generation != expected_policy_generation || held != current_policy.version.to_string() {
-        return Err(rollback());
-    }
-    Ok(())
-}
-
-/// A built-in list is not in the ledger of signed lists: another AFT may bring
-/// another list, and the ledger only lets numbers rise. An older AFT also reads
-/// the ledger and expects nothing but signed lists there.
-const BUILT_IN_POLICY_GENERATION: i64 = 0;
-
-fn rollback() -> Refusal {
-    Refusal::new(Code::PolicyDenied, "manifest_rollback")
 }
 
 fn policy_bytes_valid(policy: &PolicySnapshot) -> bool {
@@ -968,203 +888,8 @@ fn policy_bytes_valid(policy: &PolicySnapshot) -> bool {
         && policy.digest.as_slice() == sha2::Sha256::digest(&policy.signed_envelope).as_slice()
 }
 
-fn policy_generation(conn: &rusqlite::Connection, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-    if !policy_bytes_valid(policy) {
-        return Err(rollback());
-    }
-    let watermark: Option<(String,Vec<u8>,i64)> = conn.query_row(
-        "SELECT version,digest,generation FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
-        [&policy.artifact_id], |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-    ).optional().map_err(db_error)?;
-    let Some((version, digest, generation)) = watermark else {
-        return Err(rollback());
-    };
-    let held = version.parse::<u64>().map_err(|_| rollback())?;
-    if held.to_string() != version || policy.version < held {
-        return Err(rollback());
-    }
-    let mut stmt = conn
-        .prepare(
-            "SELECT version,digest,envelope FROM gh_speech_policy_versions WHERE artifact_id=?1",
-        )
-        .map_err(db_error)?;
-    let rows = stmt
-        .query_map([&policy.artifact_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Vec<u8>>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
-        })
-        .map_err(db_error)?;
-    let mut watermark_seen = false;
-    for row in rows {
-        use sha2::Digest;
-        let (version, hash, bytes) = row.map_err(db_error)?;
-        let value = version.parse::<u64>().map_err(|_| rollback())?;
-        if value.to_string() != version
-            || value > held
-            || hash.as_slice() != sha2::Sha256::digest(&bytes).as_slice()
-        {
-            return Err(rollback());
-        }
-        if value == held {
-            if hash != digest {
-                return Err(rollback());
-            }
-            watermark_seen = true;
-        }
-        if value == policy.version && hash != policy.digest {
-            return Err(rollback());
-        }
-    }
-    if !watermark_seen {
-        return Err(rollback());
-    }
-    Ok(generation)
-}
-
-impl Store {
-    pub(crate) fn register_policy(
-        &self,
-        policy: &PolicySnapshot,
-        strict_legacy_version: u64,
-        wait: WriteWait,
-    ) -> Result<(), Refusal> {
-        if policy.is_built_in() {
-            return Ok(());
-        }
-        self.initialize_policy_with_wait(policy, strict_legacy_version, wait)?;
-        self.advance_policy_with_wait(policy, wait)?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn initialize_policy(
-        &self,
-        policy: &PolicySnapshot,
-        strict_legacy_version: u64,
-    ) -> Result<i64, Refusal> {
-        self.initialize_policy_with_wait(policy, strict_legacy_version, WriteWait::Default)
-    }
-
-    /// Provision the ledger once during upgrade; never repair an initialized ledger here.
-    fn initialize_policy_with_wait(
-        &self,
-        policy: &PolicySnapshot,
-        strict_legacy_version: u64,
-        wait: WriteWait,
-    ) -> Result<i64, Refusal> {
-        if !policy_bytes_valid(policy)
-            || strict_legacy_version == 0
-            || policy.version < strict_legacy_version
-        {
-            return Err(rollback());
-        }
-        self.immediate_write(wait, |tx| Self::initialize_policy_in(tx, policy))
-    }
-
-    fn initialize_policy_in(tx: &Transaction<'_>, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-        let initialized: Option<bool> = tx
-            .query_row(
-                "SELECT initialized FROM gh_speech_initialization WHERE singleton=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_error)?;
-        if initialized == Some(false) {
-            let held: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM gh_speech_policy_versions)",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(db_error)?;
-            if held {
-                return Err(rollback());
-            }
-            tx.execute("INSERT INTO gh_speech_policy_versions(artifact_id,version,digest,envelope) VALUES(?1,?2,?3,?4)",
-                params![policy.artifact_id,policy.version.to_string(),policy.digest,policy.signed_envelope]).map_err(db_error)?;
-            tx.execute("INSERT INTO gh_speech_policy_watermarks(artifact_id,version,digest,generation) VALUES(?1,?2,?3,0)",
-                params![policy.artifact_id,policy.version.to_string(),policy.digest]).map_err(db_error)?;
-            tx.execute(
-                "UPDATE gh_speech_initialization SET initialized=1 WHERE singleton=1",
-                [],
-            )
-            .map_err(db_error)?;
-        } else if initialized != Some(true) {
-            return Err(rollback());
-        }
-        policy_generation(tx, policy)
-    }
-
-    pub(crate) fn advance_policy(&self, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-        if policy.is_built_in() {
-            return Ok(BUILT_IN_POLICY_GENERATION);
-        }
-        self.advance_policy_with_wait(policy, WriteWait::Default)
-    }
-
-    fn advance_policy_with_wait(
-        &self,
-        policy: &PolicySnapshot,
-        wait: WriteWait,
-    ) -> Result<i64, Refusal> {
-        self.immediate_write(wait, |tx| Self::advance_policy_in(tx, policy))
-    }
-
-    fn advance_policy_in(tx: &Transaction<'_>, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-        let old_generation = policy_generation(tx, policy)?;
-        let old: String = tx
-            .query_row(
-                "SELECT version FROM gh_speech_policy_watermarks WHERE artifact_id=?1",
-                [&policy.artifact_id],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        if old != policy.version.to_string() {
-            tx.execute("INSERT INTO gh_speech_policy_versions(artifact_id,version,digest,envelope) VALUES(?1,?2,?3,?4)",
-                params![policy.artifact_id,policy.version.to_string(),policy.digest,policy.signed_envelope]).map_err(db_error)?;
-            tx.execute("UPDATE gh_speech_policy_watermarks SET version=?2,digest=?3,generation=generation+1 WHERE artifact_id=?1",
-                params![policy.artifact_id,policy.version.to_string(),policy.digest]).map_err(db_error)?;
-        }
-        let generation = policy_generation(tx, policy)?;
-        if generation < old_generation {
-            return Err(rollback());
-        }
-        Ok(generation)
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-impl Store {
-    pub(crate) fn latest_policy(&self) -> Result<Option<PolicySnapshot>, Refusal> {
-        let conn = self.connect()?;
-        let mut stmt=conn.prepare("SELECT p.artifact_id,p.version,p.digest,p.envelope FROM gh_speech_policy_watermarks w JOIN gh_speech_policy_versions p ON p.artifact_id=w.artifact_id AND p.version=w.version WHERE p.digest=w.digest").map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
-        let Some(row) = rows.next().map_err(db_error)? else {
-            return Ok(None);
-        };
-        let policy = PolicySnapshot {
-            artifact_id: row.get(0).map_err(db_error)?,
-            version: row
-                .get::<_, String>(1)
-                .map_err(db_error)?
-                .parse()
-                .map_err(|_| rollback())?,
-            digest: row.get(2).map_err(db_error)?,
-            signed_envelope: row.get(3).map_err(db_error)?,
-        };
-        if rows.next().map_err(db_error)?.is_some() {
-            return Err(rollback());
-        }
-        policy_generation(&conn, &policy)?;
-        Ok(Some(policy))
-    }
-}
 
 impl Store {
     #[doc(hidden)]

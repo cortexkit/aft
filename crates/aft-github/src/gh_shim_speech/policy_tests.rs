@@ -1,34 +1,57 @@
 use super::*;
 use sha2::Digest;
 
+/// A shell that started before AFT was updated can hold a list that was
+/// downloaded and signed. Its writes are refused, and the log doesn't show it.
 #[test]
-fn invalid_signed_speech_manifest_warns_without_envelope_contents() {
-    let paths = StatePaths::from_process();
-    crate::gh_shim_speech::tests::assert_snapshot_warning(
-        || verified_speech_manifest_at(b"secret-invalid-envelope", &paths).unwrap_err(),
-        "gh_shim::verified_speech_manifest",
-        "envelope_json",
-        json!({"envelope_bytes": 23}),
-    );
-    let mut envelope = super::tests::signed(&super::tests::fixture_manifest(), unix_seconds());
-    envelope.envelope_version += 1;
-    let bytes = serde_json::to_vec(&envelope).unwrap();
-    crate::gh_shim_speech::tests::assert_snapshot_warning(
-        || verified_speech_manifest_at(&bytes, &paths).unwrap_err(),
-        "gh_shim::verified_speech_manifest",
-        "envelope_version",
-        json!({"envelope_bytes": bytes.len()}),
-    );
-}
-
-fn snapshot(manifest: &Manifest) -> crate::gh_shim_speech::model::PolicySnapshot {
-    let bytes = serde_json::to_vec(&super::tests::signed(manifest, unix_seconds())).unwrap();
-    crate::gh_shim_speech::model::PolicySnapshot {
-        artifact_id: manifest.artifact_id.clone(),
-        version: manifest.manifest_version,
+fn a_saved_signed_list_is_refused_and_its_content_stays_out_of_the_log() {
+    let bytes = b"secret-signed-envelope".to_vec();
+    let saved = crate::gh_shim_speech::model::PolicySnapshot {
+        artifact_id: "gh-routing-manifest".into(),
+        version: 20,
         digest: sha2::Sha256::digest(&bytes).to_vec(),
         signed_envelope: bytes,
-    }
+    };
+    crate::gh_shim_speech::tests::assert_snapshot_warning(
+        || speech_start_classification(&saved, &["version".into()]).unwrap_err(),
+        "gh_shim::saved_list",
+        "artifact_id",
+        json!({"list_bytes": 22}),
+    );
+    let (request, invocation) = comment();
+    let current = command_list::snapshot();
+    let refusal = validate_speech_policy(&saved, &current, &request, &invocation).unwrap_err();
+    assert_eq!(
+        refusal.agent_text(),
+        "task_gh_authority_unavailable: this command's bot-write permission cannot be verified (snapshot_invalid); start the command again from a live session, and tell the operator if it repeats."
+    );
+    validate_speech_policy(&current, &current, &request, &invocation).unwrap();
+}
+
+/// A comment as the shim sends it to the daemon.
+fn comment() -> (Value, crate::gh_shim_speech::invocation::Invocation) {
+    let list = super::tests::fixture_manifest();
+    let (repo, agent) = list.bindings.iter().next().unwrap();
+    let args = ["issue", "comment", "7", "--repo", repo, "--body", "body"].map(OsString::from);
+    let Classification::Governed { tuple, canonical } = classify(&args, &list, current_platform())
+    else {
+        panic!("fixture must govern comments")
+    };
+    let request = canonicalize_governed(&args, &tuple, &canonical, list.manifest_version).unwrap();
+    let invocation = request.invocation.clone().unwrap();
+    let rung = RungDetermination::r3(
+        0,
+        list.manifest_version,
+        &RungRecordProvenance {
+            image_path: "/aft".into(),
+            version: "test".into(),
+            repo_key: repo.clone(),
+        },
+    );
+    (
+        governed_wire_request(&rung.record, agent, request),
+        invocation,
+    )
 }
 
 fn comment_input(manifest: &Manifest, body: &Path) -> (Vec<OsString>, AgentBinding) {
@@ -51,11 +74,10 @@ fn comment_input(manifest: &Manifest, body: &Path) -> (Vec<OsString>, AgentBindi
 }
 
 #[test]
-fn frozen_body_is_replayed_under_both_signed_envelopes_without_reopening_the_file() {
+fn frozen_body_is_replayed_under_both_lists_without_reopening_the_file() {
     let _lock = crate::test_env::process_env_lock();
     let manifest = super::tests::fixture_manifest();
     let dir = tempfile::tempdir().unwrap();
-    super::tests::write_fixture_pin(&StatePaths::from_root(dir.path().to_path_buf()));
     let _state = Env::set(GH_SHIM_STATE_DIR_ENV, Some(dir.path().as_os_str()));
     let file = dir.path().join("body");
     std::fs::write(&file, "original frozen body").unwrap();
@@ -79,14 +101,12 @@ fn frozen_body_is_replayed_under_both_signed_envelopes_without_reopening_the_fil
     );
     let wire = governed_wire_request(&rung.record, &binding.agent_id, request);
     std::fs::write(&file, "changed file must never be read by the daemon").unwrap();
-    let start = snapshot(&manifest);
-    let mut newer = manifest.clone();
-    newer.manifest_version += 1;
-    validate_speech_policy(&start, &snapshot(&newer), &wire, &invocation).unwrap();
+    let list = command_list::snapshot();
+    validate_speech_policy(&list, &list, &wire, &invocation).unwrap();
     let mut missing = invocation.clone();
     missing.body_inputs.clear();
     assert_eq!(
-        validate_speech_policy(&start, &snapshot(&newer), &wire, &missing)
+        validate_speech_policy(&list, &list, &wire, &missing)
             .unwrap_err()
             .reason,
         "canonicalization_changed"
@@ -94,36 +114,20 @@ fn frozen_body_is_replayed_under_both_signed_envelopes_without_reopening_the_fil
 }
 
 #[test]
-fn a_current_only_classification_cannot_expand_the_start_envelope() {
+fn a_current_only_classification_cannot_expand_the_start_list() {
     let _lock = crate::test_env::process_env_lock();
-    let mut old = super::tests::fixture_manifest();
-    let dir = tempfile::tempdir().unwrap();
-    super::tests::write_fixture_pin(&StatePaths::from_root(dir.path().to_path_buf()));
-    let _state = Env::set(GH_SHIM_STATE_DIR_ENV, Some(dir.path().as_os_str()));
-    let file = dir.path().join("body");
-    std::fs::write(&file, "body").unwrap();
-    let (args, binding) = comment_input(&old, &file);
-    let Classification::Governed { tuple, canonical } = classify(&args, &old, current_platform())
-    else {
-        panic!("governed fixture")
+    let (request, invocation) = comment();
+    let start = {
+        let _older = command_list::OtherVersionForTest::with("issue comment", None);
+        command_list::snapshot()
     };
-    let request = canonicalize_governed(&args, &tuple, &canonical, old.manifest_version).unwrap();
-    let invocation = request.invocation.clone().unwrap();
-    let rung = RungDetermination::r3(
-        0,
-        old.manifest_version,
-        &RungRecordProvenance {
-            image_path: "/aft".into(),
-            version: "test".into(),
-            repo_key: binding.repo.clone(),
-        },
+    let current = command_list::snapshot();
+    assert_eq!(
+        validate_speech_policy(&start, &current, &request, &invocation)
+            .unwrap_err()
+            .reason,
+        "classification_changed"
     );
-    let wire = governed_wire_request(&rung.record, &binding.agent_id, request);
-    let current = snapshot(&old);
-    for rows in old.tiers.values_mut() {
-        rows.retain(|row| row.tuple() != "issue comment");
-    }
-    assert!(validate_speech_policy(&snapshot(&old), &current, &wire, &invocation).is_err());
 }
 
 #[test]
@@ -191,31 +195,25 @@ fn protected_manifest_and_operator_arms_delegate_only_on_operator_disable() {
         Some(OsStr::new(token)),
     );
     let view = dir.path().join("start.json");
-    std::fs::write(&view,serde_json::to_vec(&json!({"ticket_digest":crate::gh_shim_ticket::speech_digest(token).unwrap().to_vec(),"policy":snapshot(&manifest)})).unwrap()).unwrap();
+    std::fs::write(&view,serde_json::to_vec(&json!({"ticket_digest":crate::gh_shim_ticket::speech_digest(token).unwrap().to_vec(),"policy":command_list::snapshot()})).unwrap()).unwrap();
     let _view = Env::set(
         crate::gh_shim_speech::start_view::START_VIEW_ENV,
         Some(view.as_os_str()),
     );
     let paths = StatePaths::from_root(state.clone());
-    super::tests::write_fixture_pin(&paths);
-    write_version_high_water(&paths, manifest.manifest_version);
     let repo = manifest.bindings.keys().next().unwrap();
     let args: Vec<OsString> = ["issue", "comment", "7", "--repo", repo, "--body", "body"]
         .into_iter()
         .map(Into::into)
         .collect();
     for mode in [
-        "dormant",
-        "invalid",
-        "regressed",
+        "undecided",
         "operator-disable",
         "operator-credential",
         "unbound-write",
         "operator-bypass",
         "non-r3",
     ] {
-        let _ = std::fs::remove_file(&paths.manifest);
-        let _ = std::fs::remove_file(&paths.last_valid_manifest);
         let config = crate::subc_config::user_config_path_from(
             Some(xdg.as_os_str()),
             Some(home.as_os_str()),
@@ -231,21 +229,10 @@ fn protected_manifest_and_operator_arms_delegate_only_on_operator_disable() {
             },
         )
         .unwrap();
-        if matches!(mode, "invalid" | "regressed") {
-            std::fs::write(&paths.manifest, "invalid-json").unwrap();
-        }
-        if mode == "regressed" {
-            write_last_valid_manifest(&paths, &manifest, &[]);
-        }
-        if matches!(
-            mode,
-            "operator-disable"
-                | "operator-credential"
-                | "unbound-write"
-                | "operator-bypass"
-                | "non-r3"
-        ) {
-            super::tests::write_signed_manifest(&paths, manifest.clone(), unix_seconds());
+        if mode == "undecided" {
+            live_owners::decide_for_test(&paths.root, None);
+        } else {
+            super::tests::connect_bots(&paths, &manifest);
         }
         let _bypass = Env::set(
             "GH_SHIM_BYPASS",
@@ -314,7 +301,7 @@ fn protected_manifest_and_operator_arms_delegate_only_on_operator_disable() {
             "corrupt" => std::fs::write(&view, b"not JSON").unwrap(),
             "wrong-ticket" => std::fs::write(&view, serde_json::to_vec(&json!({
                 "ticket_digest": crate::gh_shim_ticket::speech_digest("22222222222222222222222222222222").unwrap().to_vec(),
-                "policy": snapshot(&manifest),
+                "policy": command_list::snapshot(),
             })).unwrap()).unwrap(),
             _ => unreachable!(),
         }
@@ -340,131 +327,6 @@ fn protected_manifest_and_operator_arms_delegate_only_on_operator_disable() {
     assert!(!crate::gh_shim_speech::start_view::protected(&[
         "--version".into()
     ]));
-}
-
-#[cfg(debug_assertions)]
-fn with_acceptance_store(test: impl FnOnce(&StatePaths, &crate::gh_shim_speech::service::Service)) {
-    let _lock = crate::test_env::process_env_lock();
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("shim-state");
-    fs::create_dir_all(&state).unwrap();
-    let _state = Env::set("AFT_GH_SHIM_STATE_DIR", Some(state.as_os_str()));
-    let root = dir.path().join("daemon-store");
-    fs::create_dir_all(&root).unwrap();
-    crate::db::open(&root.join("aft.db")).unwrap();
-    let service = crate::gh_shim_speech::service::record_service(&root);
-    test(&StatePaths::from_root(state), &service);
-}
-
-#[cfg(debug_assertions)]
-fn accept(paths: &StatePaths, manifest: &Manifest) {
-    super::tests::write_signed_manifest(paths, manifest.clone(), unix_seconds());
-    load_manifest(paths, unix_seconds()).unwrap();
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn shim_acceptance_registers_verified_policy_and_monotonic_upgrade() {
-    with_acceptance_store(|paths, service| {
-        let mut manifest = super::tests::fixture_manifest();
-        accept(paths, &manifest);
-        let (first, _) = service.register_accepted_policy().unwrap().unwrap();
-        assert_eq!(first.version, manifest.manifest_version);
-        assert_eq!(first.signed_envelope, fs::read(&paths.manifest).unwrap());
-        assert_eq!(service.store.latest_policy().unwrap(), Some(first.clone()));
-        manifest.manifest_version += 1;
-        accept(paths, &manifest);
-        let (next, _) = service.register_accepted_policy().unwrap().unwrap();
-        assert_eq!(next.version, first.version + 1);
-        assert_ne!(next.digest, first.digest);
-        assert_eq!(service.store.latest_policy().unwrap(), Some(next));
-    });
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn missing_shim_acceptance_cannot_initialize_speech_history() {
-    with_acceptance_store(|paths, service| {
-        let manifest = super::tests::fixture_manifest();
-        super::tests::write_signed_manifest(paths, manifest.clone(), unix_seconds());
-        write_version_high_water(paths, manifest.manifest_version);
-        assert!(service.register_accepted_policy().is_err());
-        assert_eq!(service.store.latest_policy().unwrap(), None);
-        accept(paths, &manifest);
-        service.register_accepted_policy().unwrap();
-        fs::remove_file(&paths.last_valid_manifest).unwrap();
-        assert!(service.register_accepted_policy().is_err());
-        assert_eq!(
-            service.store.latest_policy().unwrap().unwrap().version,
-            manifest.manifest_version
-        );
-    });
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn rolled_back_shim_acceptance_cannot_lower_daemon_watermark() {
-    with_acceptance_store(|paths, service| {
-        let mut manifest = super::tests::fixture_manifest();
-        accept(paths, &manifest);
-        let old_record = fs::read(&paths.last_valid_manifest).unwrap();
-        let old_envelope = fs::read(&paths.manifest).unwrap();
-        manifest.manifest_version += 1;
-        accept(paths, &manifest);
-        service.register_accepted_policy().unwrap();
-        fs::write(&paths.last_valid_manifest, old_record).unwrap();
-        fs::write(&paths.manifest, old_envelope).unwrap();
-        write_version_high_water(paths, manifest.manifest_version - 1);
-        assert_eq!(
-            service.register_accepted_policy().unwrap_err().reason,
-            "manifest_rollback"
-        );
-        assert_eq!(
-            service.store.latest_policy().unwrap().unwrap().version,
-            manifest.manifest_version
-        );
-    });
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn same_version_accepted_digest_conflict_does_not_replace_speech_history() {
-    with_acceptance_store(|paths, service| {
-        let mut manifest = super::tests::fixture_manifest();
-        accept(paths, &manifest);
-        let (first, _) = service.register_accepted_policy().unwrap().unwrap();
-        manifest.issued_at_unix_secs -= 1;
-        accept(paths, &manifest);
-        assert_eq!(
-            service.register_accepted_policy().unwrap_err().reason,
-            "manifest_rollback"
-        );
-        assert_eq!(service.store.latest_policy().unwrap(), Some(first));
-    });
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn tampered_accepted_envelope_cannot_provision_speech_history() {
-    with_acceptance_store(|paths, service| {
-        let manifest = super::tests::fixture_manifest();
-        accept(paths, &manifest);
-        let mut accepted: LastValidManifest =
-            serde_json::from_slice(&fs::read(&paths.last_valid_manifest).unwrap()).unwrap();
-        let mut envelope: serde_json::Value =
-            serde_json::from_slice(&accepted.signed_envelope).unwrap();
-        envelope["signature"] =
-            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode([0_u8; 64]));
-        accepted.signed_envelope = serde_json::to_vec(&envelope).unwrap();
-        fs::write(&paths.manifest, &accepted.signed_envelope).unwrap();
-        fs::write(
-            &paths.last_valid_manifest,
-            serde_json::to_vec(&accepted).unwrap(),
-        )
-        .unwrap();
-        assert!(service.register_accepted_policy().is_err());
-        assert_eq!(service.store.latest_policy().unwrap(), None);
-    });
 }
 
 pub(super) struct RunWithFixture {
@@ -509,14 +371,12 @@ impl RunWithFixture {
         .unwrap();
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(config, r#"{"github":{"shim":true}}"#).unwrap();
-        let manifest = &super::tests::on_this_system(manifest.clone());
-        super::tests::write_signed_manifest(&paths, manifest.clone(), unix_seconds());
-        load_manifest(&paths, unix_seconds()).unwrap();
+        super::tests::connect_bots(&paths, manifest);
         std::fs::write(
             &view,
             serde_json::to_vec(&json!({
                 "ticket_digest": crate::gh_shim_ticket::speech_digest(token).unwrap().to_vec(),
-                "policy": snapshot(manifest),
+                "policy": command_list::snapshot(),
             }))
             .unwrap(),
         )
@@ -629,7 +489,7 @@ fn protected_writes_refuse_during_restart_but_operator_disable_passes_through() 
             None,
             &RungRecordProvenance::for_target(&target, &cwd),
         );
-        write_rung_record_silently(&fixture.paths, &cached.record);
+        super::tests::write_rung_under_owners(&fixture.paths, &cached.record);
         let determination = determine_rung(&fixture.paths, &target, &cwd, now);
         if disabled {
             assert_eq!(determination.record.rung, Rung::R1);
@@ -675,28 +535,23 @@ fn protected_writes_refuse_during_restart_but_operator_disable_passes_through() 
 }
 
 #[test]
-fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
+fn provisioned_head_administration_names_the_audited_operator_bypass() {
     let _lock = crate::test_env::process_env_lock();
-    let mut manifest: Manifest = serde_json::from_str(include_str!(
-        "../../../aft/tests/fixtures/gh_shim/v10-manifest.json"
-    ))
-    .unwrap();
-    manifest.tiers.get_mut(&Tier::Admin).unwrap().push(
-        serde_json::from_value(json!({ "tuple": "run rerun", "platform": ["macos", "linux"] }))
-            .unwrap(),
-    );
-    let manifest = super::tests::on_this_system(manifest);
-    let _fixture = RunWithFixture::new(&manifest);
+    let fixture = RunWithFixture::new(&super::tests::fixture_manifest());
     let _provisioned = Env::set(
         crate::gh_shim_speech::start_view::PROVISIONED_ENV,
         Some(OsStr::new("1")),
     );
-    let args: Vec<OsString> = ["run", "rerun", "123", "--failed", "--repo", "cortexkit/aft"]
+    let args: Vec<OsString> = ["run", "delete", "123", "--repo", "cortexkit/aft"]
         .into_iter()
         .map(Into::into)
         .collect();
     assert!(matches!(
-        classify(&args, &manifest, current_platform()),
+        classify(
+            &args,
+            &list_in_force(&fixture.paths).unwrap(),
+            current_platform()
+        ),
         Classification::Admin { .. }
     ));
     let (_capture, lines) = capture_refusals_for_test();
@@ -706,10 +561,13 @@ fn provisioned_head_run_rerun_names_the_audited_operator_bypass() {
         |_, _, _, _| panic!("head refusal must not need a probe"),
     );
     assert_eq!(exit, REFUSAL_EXIT_STATUS);
-    assert_eq!(*lines.lock().unwrap(), vec!["gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed by the routing policy the command started under, or by the current one (not_governed); use a permitted operation, or ask the operator to update the policy and start the command again. This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.".to_string()]);
+    assert_eq!(
+        *lines.lock().unwrap(),
+        [exact_policy_refusal("not_governed")]
+    );
 }
 
-const UNDECLARED_POLICY_REFUSAL: &str = "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub command is not declared in the signed manifest (not_governed); ask the operator to update the manifest and start the command again.";
+const UNDECLARED_POLICY_REFUSAL: &str = "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub command is not in AFT's list of GitHub commands for bots (not_governed).";
 
 #[test]
 fn captured_head_policy_delegates_local_text_without_a_read_probe() {
@@ -753,7 +611,7 @@ fn captured_policy_undeclared_command_does_not_claim_to_be_a_write() {
     let _lock = crate::test_env::process_env_lock();
     let manifest: Manifest =
         serde_json::from_str(include_str!("../../fixtures/gh_shim/v10-manifest.json")).unwrap();
-    let _fixture = RunWithFixture::new(&manifest);
+    let fixture = RunWithFixture::new(&manifest);
     let _provisioned = Env::set(
         crate::gh_shim_speech::start_view::PROVISIONED_ENV,
         Some(OsStr::new("1")),
@@ -762,11 +620,15 @@ fn captured_policy_undeclared_command_does_not_claim_to_be_a_write() {
         &["config", "list"][..],
         &["alias", "list"][..],
         &["variable", "get", "REQUIRES_CORE", "-R", "cortexkit/aft"][..],
-        &["run", "rerun", "123", "--failed", "--repo", "cortexkit/aft"][..],
+        &["issue", "transfer", "7", "o/r", "--repo", "cortexkit/aft"][..],
     ] {
         let args = raw.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(matches!(
-            classify(&args, &manifest, current_platform()),
+            classify(
+                &args,
+                &list_in_force(&fixture.paths).unwrap(),
+                current_platform()
+            ),
             Classification::Unclassified
         ));
         let (_capture, lines) = capture_refusals_for_test();
@@ -821,12 +683,12 @@ fn provisioned_worker_run_rerun_never_suggests_the_operator_bypass() {
     }
 }
 
-fn operator_write_after_manifest_loss() -> (bool, Vec<String>) {
+fn operator_write_after_the_owners_are_gone() -> (bool, Vec<String>) {
     let _lock = crate::test_env::process_env_lock();
     let manifest = super::tests::fixture_manifest();
     let fixture = RunWithFixture::new(&manifest);
     // Unsupported platforms classify using the checkout's Git origin. Give the
-    // test an origin named in the signed manifest even in snapshots without .git.
+    // test an origin with a bot even in snapshots without .git.
     let checkout = tempfile::tempdir().unwrap();
     let git_dir = checkout.path().join(".git");
     let git_config = checkout.path().join("empty-gitconfig");
@@ -883,7 +745,7 @@ fn operator_write_after_manifest_loss() -> (bool, Vec<String>) {
         },
         |_, _, _, _| {
             lookups += 1;
-            std::fs::remove_file(&fixture.paths.manifest).unwrap();
+            std::fs::remove_file(fixture.paths.root.join(live_owners::FILE_NAME)).unwrap();
             Ok(None)
         },
     );
@@ -895,114 +757,72 @@ fn operator_write_after_manifest_loss() -> (bool, Vec<String>) {
 }
 
 #[test]
-fn audited_operator_write_rechecks_manifest_before_native_delegation() {
-    let (audited, lines) = operator_write_after_manifest_loss();
+fn audited_operator_write_rechecks_the_owners_before_native_delegation() {
+    let (audited, lines) = operator_write_after_the_owners_are_gone();
     assert!(audited);
     assert_eq!(lines, ["gh-shim: gh_shim_manifest_unavailable: GitHub routing policy changed before the command could run. Start the command again."]);
 }
 
 #[test]
-fn post_probe_policy_arms_recheck_protection_and_refuse_provisioned_writes() {
+fn owners_that_go_during_the_probe_leave_every_write_refused() {
     let _lock = crate::test_env::process_env_lock();
-    for mode in ["dormant", "invalid", "regressed"] {
-        for protected in [false, true] {
-            let manifest = super::tests::fixture_manifest();
-            let fixture = RunWithFixture::new(&manifest);
-            // Accepting the initial manifest leaves durable provisioning records.
-            // Losing the artifact during discovery cannot make this a public install.
-            let repo = manifest.bindings.keys().next().unwrap();
-            let args: Vec<OsString> = ["issue", "comment", "7", "--repo", repo, "--body", "body"]
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            assert!(!crate::gh_shim_speech::start_view::protected(&args));
-            let (_capture, lines) = capture_refusals_for_test();
-            let reads = std::cell::Cell::new(0);
-            let delegated = std::cell::Cell::new(0);
-            let exit = run_with(
-                &args,
-                |_| {
-                    delegated.set(delegated.get() + 1);
-                    71
-                },
-                |_, _, _, _| {
-                    reads.set(reads.get() + 1);
-                    if protected {
-                        unsafe {
-                            std::env::set_var(
-                                crate::gh_shim_speech::start_view::PROVISIONED_ENV,
-                                "1",
-                            )
-                        };
-                    }
-                    if mode == "dormant" {
-                        std::fs::remove_file(&fixture.paths.manifest).unwrap();
-                    } else {
-                        std::fs::write(&fixture.paths.manifest, b"invalid JSON").unwrap();
-                        if mode == "invalid" {
-                            std::fs::remove_file(&fixture.paths.last_valid_manifest).unwrap();
-                        }
-                    }
-                    Ok(None)
-                },
-            );
-            assert!(
-                reads.get() > 0,
-                "{mode}: production probe callback never ran"
-            );
-            assert!(
-                matches!(
-                    (mode, resolve_manifest(&fixture.paths, unix_seconds())),
-                    ("dormant", ManifestResolution::Dormant)
-                        | ("invalid", ManifestResolution::Invalid(_))
-                        | ("regressed", ManifestResolution::Regressed { .. })
-                ),
-                "{mode}: wrong post-probe arm"
-            );
-            let expected = match (mode, protected) {
-                ("regressed", true) => "gh-shim: gh_shim_seam_refusal: task_gh_authority_unavailable: this command's bot-write permission cannot be verified (current_manifest_unverifiable); start the command again from a live session, and tell the operator if it repeats.",
-                // Where the last valid manifest governs nothing (Windows), the
-                // command was never declared, so it refuses as unclassified.
-                ("regressed", false) if current_platform() == "unsupported" => "gh-shim: gh_shim_unclassified: no manifest declaration for this invocation (manifest artifact fails validation)",
-                ("regressed", false) => "gh-shim: gh_shim_manifest_regressed: the manifest artifact fails validation; issue comment is refused until the manifest is repaired",
-                _ => "gh-shim: gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid; without it the write would run as the operator's own account. Ask the operator to repair the manifest. Reads still work.",
-            };
-            assert_eq!(exit, 86, "{mode}, protected={protected}");
-            assert_eq!(delegated.get(), 0, "{mode}");
-            assert_eq!(*lines.lock().unwrap(), vec![expected.to_string()], "{mode}");
-        }
+    for protected in [false, true] {
+        let manifest = super::tests::fixture_manifest();
+        let fixture = RunWithFixture::new(&manifest);
+        let repo = manifest.bindings.keys().next().unwrap();
+        let args: Vec<OsString> = ["issue", "comment", "7", "--repo", repo, "--body", "body"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert!(!crate::gh_shim_speech::start_view::protected(&args));
+        let (_capture, lines) = capture_refusals_for_test();
+        let reads = std::cell::Cell::new(0);
+        let exit = run_with(
+            &args,
+            |_| panic!("the write ran as the person"),
+            |_, _, _, _| {
+                reads.set(reads.get() + 1);
+                if protected {
+                    unsafe {
+                        std::env::set_var(crate::gh_shim_speech::start_view::PROVISIONED_ENV, "1")
+                    };
+                }
+                std::fs::remove_file(fixture.paths.root.join(live_owners::FILE_NAME)).unwrap();
+                Ok(None)
+            },
+        );
+        assert_eq!(reads.get(), 1);
+        assert_eq!(exit, REFUSAL_EXIT_STATUS, "protected={protected}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [refusal_line(
+                RefusalCode::ManifestUnavailable,
+                command_list::texts::NO_LIST
+            )],
+            "protected={protected}"
+        );
     }
 }
 
 #[test]
-fn provisioned_admin_or_pr_labels_without_bypass_cannot_delegate() {
+fn provisioned_admin_or_labels_without_bypass_cannot_delegate() {
     let _lock = crate::test_env::process_env_lock();
-    let workflow: Manifest =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v10-manifest.json")).unwrap();
-    for (manifest, argv) in [
-        (workflow, vec!["workflow", "run", "ci.yml", "--ref", "main"]),
-        (
-            super::tests::v14_manifest(),
-            vec![
-                "pr",
-                "edit",
-                "9",
-                "--add-label",
-                "trivial",
-                "-R",
-                "cortexkit/aft",
-            ],
-        ),
+    for argv in [
+        ["run", "delete", "7", "-R", "cortexkit/aft"],
+        ["label", "create", "trivial", "-R", "cortexkit/aft"],
     ] {
-        let manifest = super::tests::on_this_system(manifest);
-        let _fixture = RunWithFixture::new(&manifest);
+        let fixture = RunWithFixture::new(&super::tests::fixture_manifest());
         let _provisioned = Env::set(
             crate::gh_shim_speech::start_view::PROVISIONED_ENV,
             Some(OsStr::new("1")),
         );
         let args: Vec<OsString> = argv.into_iter().map(Into::into).collect();
         assert!(matches!(
-            classify(&args, &manifest, current_platform()),
+            classify(
+                &args,
+                &list_in_force(&fixture.paths).unwrap(),
+                current_platform()
+            ),
             Classification::Admin { .. }
         ));
         let (_capture, lines) = capture_refusals_for_test();
@@ -1039,7 +859,7 @@ fn invalid_start_views_have_exact_run_with_refusals_without_delegation() {
             "corrupt" => std::fs::write(&fixture.view, b"invalid JSON").unwrap(),
             "wrong-ticket" => std::fs::write(&fixture.view, serde_json::to_vec(&json!({
                 "ticket_digest": crate::gh_shim_ticket::speech_digest("22222222222222222222222222222222").unwrap().to_vec(),
-                "policy": snapshot(&manifest),
+                "policy": command_list::snapshot(),
             })).unwrap()).unwrap(),
             _ => unreachable!(),
         }

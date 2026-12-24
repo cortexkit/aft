@@ -493,7 +493,7 @@ async fn gh_shim_broker_t4_real_listener_bounds_connections_and_read_deadlines()
 
 #[tokio::test]
 async fn gh_shim_broker_four_admitted_connections_queue_instead_of_eof() {
-    let _state = installed_worker_manifest();
+    let _state = one_connected_bot();
     let root = tempfile::tempdir().unwrap();
     for arguments in [
         vec!["init", "-q"],
@@ -1104,35 +1104,21 @@ async fn gh_shim_broker_audit_excludes_capability_file_and_query_secrets() {
     );
 }
 
-fn installed_worker_manifest() -> crate::test_env::GhShimStateGuard {
-    use base64::Engine;
-    use ring::signature::Ed25519KeyPair;
+/// A daemon to which Service Connections named one repository with a bot.
+fn one_connected_bot() -> crate::test_env::GhShimStateGuard {
     let state = crate::test_env::gh_shim_state_guard();
     let root = PathBuf::from(std::env::var_os(STATE_ENV).unwrap());
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v20-manifest.json")).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    manifest["issued_at_unix_secs"] = json!(now);
-    const SEED: [u8; 32] = [
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ];
-    let bytes = serde_json::to_vec(&manifest).unwrap();
-    let key = Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap();
-    crate::gh_shim::trust_root::seed_fixture(&root);
-    std::fs::write(root.join("gh-routing-manifest.json"),serde_json::to_vec(&json!({"artifact_id":"gh-routing-manifest","envelope_version":2,"key_id":"21fe31dfa154a261","fetched_at_unix_secs":now,"signature":base64::engine::general_purpose::STANDARD.encode(key.sign(&bytes).as_ref()),"manifest_bytes":String::from_utf8(bytes).unwrap()})).unwrap()).unwrap();
+    let owners =
+        json!({"format_version":1,"generation":1,"repositories":{"cortexkit/aft":"alfonso-aft"}});
+    crate::gh_shim::live_owners::decide_for_test(&root, Some(&owners));
     state
 }
 
 #[tokio::test]
-async fn gh_shim_broker_raw_request_uses_real_signed_manifest_binding() {
-    let _state = installed_worker_manifest();
-    struct SignedTransport(AtomicUsize);
-    impl RelayTransport for SignedTransport {
+async fn gh_shim_broker_raw_request_needs_a_bot_of_the_checkouts_repository() {
+    let _state = one_connected_bot();
+    struct CountingTransport(AtomicUsize);
+    impl RelayTransport for CountingTransport {
         fn opens_scoped_routes(&self) -> bool {
             true
         }
@@ -1144,11 +1130,11 @@ async fn gh_shim_broker_raw_request_uses_real_signed_manifest_binding() {
             _: Value,
         ) -> Result<Value, TransportError> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(json!({"sentinel":"signed-worker-read"}))
+            Ok(json!({"sentinel":"worker-read"}))
         }
     }
-    let transport = SignedTransport(AtomicUsize::new(0));
-    for repository in ["cortexkit/aft", "cortexkit/not-in-signed-manifest"] {
+    let transport = CountingTransport(AtomicUsize::new(0));
+    for repository in ["cortexkit/aft", "cortexkit/without-a-bot"] {
         let checkout = tempfile::tempdir().unwrap();
         for args in [
             vec!["init", "-q"],
@@ -1170,7 +1156,7 @@ async fn gh_shim_broker_raw_request_uses_real_signed_manifest_binding() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let task = format!("signed-{repository}");
+        let task = format!("read-{repository}");
         let socket = checkout.path().join("broker.sock");
         let ticket = PendingTicket::issue(&task, checkout.path().to_str().unwrap());
         ticket.reserve_task(&task);
@@ -1196,7 +1182,7 @@ async fn gh_shim_broker_raw_request_uses_real_signed_manifest_binding() {
             assert_eq!(
                 reply.ok,
                 repository == "cortexkit/aft" && target == repository,
-                "the real signed binding must govern raw requests: {reply:?}"
+                "the bots of Service Connections must govern raw requests: {reply:?}"
             );
         }
     }
@@ -1260,16 +1246,12 @@ async fn optional_worker_broker_live_service_is_still_provided() {
 #[tokio::test]
 async fn optional_worker_broker_failed_seed_rolls_back_without_spawn_authority() {
     let _state = crate::test_env::gh_shim_state_guard();
-    let source = PathBuf::from(std::env::var_os(STATE_ENV).unwrap());
-    std::fs::write(
-        source.join("gh-routing-manifest.json"),
-        vec![b'x'; 1_048_577],
-    )
-    .unwrap();
     let root = tempfile::tempdir().unwrap();
     let (service, _receiver) = optional_service(root.path());
     let temp = root.path().join("000000000001");
     std::fs::create_dir(&temp).unwrap();
+    // The folder for the worker's shim state can't be made where a file is.
+    std::fs::write(temp.join(".gh-shim"), "not ours").unwrap();
     let ticket = PendingTicket::issue("optional-rollback-session", "/server/project");
     let mut environment = std::collections::HashMap::from([
         (SOCKET_ENV.into(), "inherited-socket".into()),
@@ -1299,14 +1281,15 @@ async fn optional_worker_broker_failed_seed_rolls_back_without_spawn_authority()
         !temp.join(".gh-read-capability").exists(),
         "an aborted setup must not leave a bearer file"
     );
-    assert!(
-        !temp.join(".gh-shim").exists(),
-        "failed seeding must remove only its new state directory"
+    assert_eq!(
+        std::fs::read_to_string(temp.join(".gh-shim")).unwrap(),
+        "not ours",
+        "an aborted setup removes only what it made"
     );
     assert!(!temp.with_file_name("000000000001.gh-read.sock").exists());
     assert!(
         logs.iter()
-            .any(|line| line.contains("snapshot limit") && line.contains("command continues")),
+            .any(|line| line.contains("File exists") && line.contains("command continues")),
         "{logs:?}"
     );
     assert!(

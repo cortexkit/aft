@@ -1,10 +1,9 @@
 use super::api_rules::{starts_with_ignore_ascii_case, with_path_segments};
 use super::{
     admin_tier_refusal_text, api_rule_matches_path, api_tuple, command_list, current_platform,
-    dispatch_audited_bypass, operator_bypass_requested, platform_matches, refuse,
-    refuse_bypass_bot_credentials, rename_guard, resolve_manifest, unix_seconds,
-    valid_repository_component, ApiRequestShape, Classification, Manifest, ManifestResolution,
-    RefusalCode, StatePaths, Tier,
+    dispatch_audited_bypass, list_in_force, operator_bypass_requested, platform_matches, refuse,
+    refuse_bypass_bot_credentials, rename_guard, valid_repository_component, ApiRequestShape,
+    Classification, Manifest, RefusalCode, StatePaths, Tier,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -16,7 +15,7 @@ use tree_sitter::Node;
 
 mod api_input;
 mod checks;
-// Windows refuses fork run approval before any read.
+// The fake GitHub of these tests is not ported to Windows.
 #[cfg(all(test, not(windows)))]
 mod fetch_tests;
 mod history;
@@ -194,7 +193,7 @@ pub(super) fn dispatch(
         None => return refusal(BAD_ARGV),
     };
     let args = target.post_argv();
-    let (manifest, tuple) = match declared(&args, paths, now) {
+    let (manifest, tuple) = match declared(&args, paths) {
         Ok(declared) => declared,
         Err(status) => return status,
     };
@@ -215,7 +214,7 @@ pub(super) fn dispatch(
         &manifest.detectors,
         paths,
         now,
-        |args| match declared(args, paths, unix_seconds()) {
+        |args| match declared(args, paths) {
             Ok(_) => guard_native_with_approval(args, Some(&approved), delegate),
             Err(status) => status,
         },
@@ -253,17 +252,15 @@ mod seal_tests {
     }
 }
 
-fn declared(args: &[OsString], paths: &StatePaths, now: u64) -> Result<(Manifest, String), i32> {
-    let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-        return Err(refusal(
-            "a valid signed manifest declaring run approval is required",
-        ));
+fn declared(args: &[OsString], paths: &StatePaths) -> Result<(Manifest, String), i32> {
+    let Some(manifest) = list_in_force(paths) else {
+        return Err(refusal(command_list::texts::NO_LIST_FOR_RUN_APPROVAL));
     };
     match super::classify(args, &manifest, current_platform()) {
         Classification::Admin { tuple } => Ok((manifest, tuple)),
         _ => Err(refuse(
             RefusalCode::Unclassified,
-            &command_list::texts::undeclared(args, &manifest),
+            &command_list::texts::undeclared(args),
         )),
     }
 }

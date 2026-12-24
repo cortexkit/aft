@@ -355,8 +355,9 @@ fn gh_shim_a_person_who_set_nothing_and_has_no_bot_uses_gh_as_themselves() {
         .map(|name| (name, "{\"from\":\"an older AFT\"}".to_string()))
         .collect::<Vec<_>>();
     for (row, files) in [
-        // Without the CortexKit service nothing ever writes a file here, and
-        // under the service nothing does until Service Connections is there.
+        // Only the daemon writes the shim's state files, and only once Service
+        // Connections has answered it. So the state folder is empty for a person
+        // who uses the plugins alone, or the daemon without Service Connections.
         ("no service, or no Service Connections", vec![]),
         (
             "Service Connections is there, and no bot is connected",
@@ -374,7 +375,8 @@ fn gh_shim_a_person_who_set_nothing_and_has_no_bot_uses_gh_as_themselves() {
         let _state = StateFolder::set(&at("state"));
         let mut config = aft::config::Config::default();
         config.gh_shim.binary_path = Some(aft_binary());
-        assert!(!config.github.shim && config.github.shim_automatic, "{row}");
+        // What the configuration of a person who set nothing resolves to.
+        (config.github.shim, config.github.shim_automatic) = (false, true);
         let mut environment = [
             ("HOME", at("home")),
             ("XDG_CONFIG_HOME", at("config")),

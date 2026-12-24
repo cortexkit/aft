@@ -25,7 +25,7 @@ pub(super) fn list(generation: u64, repositories: &[&str]) -> OwnerList {
     OwnerList::from_reply(&json!({"result":{"generation":generation,"bindings":rows}})).unwrap()
 }
 
-/// A computer without a signed list and with an empty configuration, in a shell
+/// A computer with an empty configuration, in a shell
 /// that got the shim because a bot is connected.
 pub(super) struct Automatic {
     pub(super) fixture: RunWithFixture,
@@ -429,7 +429,7 @@ fn an_older_list_counts_after_a_minute() {
 }
 
 #[test]
-fn review_thread_operator_bypass_in_automatic_mode_works_like_the_signed_list() {
+fn review_thread_operator_bypass_in_automatic_mode_works_like_with_the_setting() {
     let _lock = crate::test_env::process_env_lock();
     let computer = Automatic::new();
     let _clean = [
@@ -444,10 +444,6 @@ fn review_thread_operator_bypass_in_automatic_mode_works_like_the_signed_list() 
     .map(|key| Env::set(key, None));
     computer.answers(list(1, &[REPO]));
     let paths = &computer.fixture.paths;
-    assert!(
-        !paths.manifest.exists(),
-        "automatic mode here has no signed list"
-    );
 
     let connection = computer.root().join("connection.json");
     fs::write(&connection, "{}").unwrap();
@@ -528,7 +524,6 @@ fn review_thread_operator_bypass_in_automatic_mode_works_like_the_signed_list() 
     assert_eq!(audit[0]["repository"], REPO);
     assert_eq!(audit[1]["tuple"], "graphql unresolvereviewthread");
     assert_eq!(audit[1]["repository"], REPO);
-    assert!(!paths.manifest.exists());
 
     // Without the bypass the same command never reaches the operator's gh.
     {
@@ -554,7 +549,6 @@ fn review_thread_operator_bypass_in_automatic_mode_works_like_the_signed_list() 
         r#"query=mutation { resolveReviewThread(input: {threadId: "PRRT_auto1"}) { thread { isResolved } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
     ]);
     let builtin_manifest = command_list::in_force(&owners).expect("built-in list in force");
-    assert!(builtin_manifest.is_built_in());
     {
         let _gh_repo = Env::set("GH_REPO", Some(OsStr::new(REPO)));
         {

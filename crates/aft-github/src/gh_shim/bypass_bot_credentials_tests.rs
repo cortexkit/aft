@@ -46,7 +46,7 @@ impl Fixture {
         env.push(Env::set("GH_SHIM_BYPASS", Some("operator")));
         let paths = StatePaths::from_process();
         let manifest = v23_tests::manifest();
-        tests::write_signed_manifest(&paths, manifest.clone(), unix_seconds());
+        tests::connect_bots(&paths, &manifest);
         Self {
             paths,
             home,
@@ -74,7 +74,7 @@ impl Fixture {
     }
 }
 
-// Derive the inventory from the signed fixture so a newly declared admin row
+// Derive the inventory from the fixture so a newly declared admin row
 // cannot silently escape the credential-refusal coverage.
 fn admin_rows(manifest: &Manifest) -> Vec<(String, Vec<OsString>)> {
     let mut rows = Vec::new();
@@ -165,11 +165,16 @@ fn assert_bot_refusal(fixture: &Fixture, args: &[OsString], presence: &str, full
 fn every_admin_row_refuses_bot_environment_before_audit_or_exec() {
     let fixture = Fixture::new();
     let rows = admin_rows(&fixture.manifest);
+    // The entry point takes the list that is in force, which lacks some rows of
+    // the fixture.
+    let own = command_list::from_snapshot(&command_list::snapshot()).unwrap();
+    let in_force =
+        |args: &[OsString]| !matches!(classify(args, &own, "linux"), Classification::Unclassified);
     for name in ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"] {
         // Even an empty token variable is ambient according to the shared detector.
         let _token = Env::set(name, Some(""));
         for (_, args) in &rows {
-            for full_dispatch in [true, false] {
+            for full_dispatch in [in_force(args), false] {
                 assert_bot_refusal(&fixture, args, &format!("{name} is present"), full_dispatch);
             }
         }
@@ -177,15 +182,14 @@ fn every_admin_row_refuses_bot_environment_before_audit_or_exec() {
     let bot_config = fixture.home.path().join("elsewhere/gh-alfonso-test");
     fs::create_dir_all(&bot_config).unwrap();
     let _config = Env::set("GH_CONFIG_DIR", bot_config.to_str());
+    // Only the list of the fixture knows this folder.
     for (_, args) in &rows {
-        for full_dispatch in [true, false] {
-            assert_bot_refusal(
-                &fixture,
-                args,
-                "GH_CONFIG_DIR points to bot credentials",
-                full_dispatch,
-            );
-        }
+        assert_bot_refusal(
+            &fixture,
+            args,
+            "GH_CONFIG_DIR points to bot credentials",
+            false,
+        );
     }
 }
 
