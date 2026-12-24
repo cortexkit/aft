@@ -93,9 +93,10 @@ fn catalog_majors_do_not_exceed_the_shipped_majors() {
 }
 
 /// A person's masking module can only hide a secret in a result when the tool
-/// accepts `replace`. A refused `replace` lets the full secret through on a
-/// subscription that passes when its module is unavailable. So every served
-/// tool, in every preset and schema variant, accepts all three operations.
+/// accepts `replace`. When a tool refuses it, the runner treats the module as
+/// unavailable, and a person who chose to let results through in that case
+/// (`on_unavailable: pass`) gets the full secret sent to the model. So every
+/// served tool, in every preset and schema variant, accepts all three operations.
 #[test]
 fn every_served_tool_variant_accepts_replace_from_a_result_hook() {
     let mut checked = std::collections::BTreeSet::new();
