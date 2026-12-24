@@ -62,7 +62,8 @@ fn a_path_with_a_known_start_names_its_folder() {
         ("cat $F ${F}/x $F/../archive/a.log", vec![]),
         ("cat $HOMEX/a/$F '$HOME'/a/$F", vec![]),
         ("cat /$F", vec![]),
-        ("cat /tmp/../$F", vec![]),
+        // Not `/tmp`, which is a link to another folder on macOS.
+        ("cat /usr/../$F", vec![]),
         ("cd $F && cat ../archive/$F", vec![]),
         ("cat <<< @/archive/$F", vec![]),
         // The start lies in the project.
