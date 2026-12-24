@@ -155,7 +155,7 @@ impl Fence {
 
     /// Whether a walk may yield `path` (a file, or a directory to descend
     /// into). For a confined walk the read policy is the one `read` applies
-    /// to a single path: inside the confined root and not denied by a floor
+    /// to a single path: inside the confined root and not blocked by a setting
     /// such as `sandbox.read_deny`. Any other walk leaves out only what
     /// `sandbox.read_deny` and `sandbox.close_cortexkit_data` name. A denied
     /// path is remembered so the reply can say how many paths were left out.

@@ -1790,8 +1790,8 @@ impl InspectManager {
     /// Latest project-wide TODO count, or `None` when no project-scoped todos
     /// scan has completed yet. Todos is a Tier-1 category whose result lives in
     /// the cache's in-memory aggregates rather than the Tier-2 table. Files the
-    /// caller may not read are not counted; `None` when the stored result is
-    /// too short to tell theirs apart.
+    /// caller may not read are not counted; `None` when the stored result
+    /// lists fewer TODOs than it counts, so theirs can't be subtracted.
     pub fn latest_project_todos_count(
         &self,
         inspect_dir: PathBuf,

@@ -189,8 +189,8 @@ fn a_text_queued_before_the_setting_changed_is_not_sent() {
     assert_eq!(f.times_sent(SECRET), 0);
 }
 
-/// A failed request is repeated by the code that sends it, which holds the
-/// texts already.
+/// The code that sends a request repeats a failed one with the texts it kept
+/// from the first try.
 #[test]
 fn a_repeated_request_leaves_out_a_file_denied_since_the_first_try() {
     let f = fixture(3, SECRET, false);
