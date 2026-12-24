@@ -213,7 +213,8 @@ fn an_unreadable_line_still_names_the_places_the_scanner_knows() {
     );
 }
 
-/// `docs/shell-scan.md` tells module authors about this limit.
+/// The scanner has no list of `grep`'s file words, so a path there stays out of
+/// the report. `docs/shell-scan.md` warns module authors about such programs.
 #[test]
 fn a_program_without_a_model_shows_no_places() {
     let world = world();

@@ -1519,7 +1519,7 @@ mod tests {
         assert_eq!(
             top.insert(
                 "capabilities".to_string(),
-                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
+                json!({"provides": ["call-keepalive/v1", "tool-provider/v1", "call-modes/v1", "tool-views/v1", "session-notices/v1", "scope-background-tasks/v1", "call-yield/v1", "stop-session/v1", "held-release/v1", "flow-scopes/v1", "worker-runs/v1", "scope-on-behalf-of/v1", "scope-workdir/v1", "page-collect/v1", "permissions/v1", "shell-scan/v1", "shells/v1", "operator-app/v1", "system-text-facts/v1", "notice-record-writer/v1"], "requires": [], "must_never_reach": []}),
             ),
             None
         );
