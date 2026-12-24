@@ -673,6 +673,10 @@ impl Writer<'_> {
             {
                 return None;
             }
+            // Without its redirect the `cd` doesn't happen.
+            if !redirect_args::owned(command).iter().all(|&redirect| always_opens(line, redirect)) {
+                return None;
+            }
             folder.push(target);
             let physical = std::fs::canonicalize(&folder).ok()?;
             if self.may_change(line, command, &physical) || !may_enter(&physical) {
@@ -907,6 +911,13 @@ fn changes_folder(line: &Line<'_, '_>, command: Node<'_>) -> bool {
         .is_none_or(|head| matches!(head.as_str(), "cd" | "pushd" | "popd"))
 }
 
+/// Whether opening `redirect` can't fail.
+fn always_opens(line: &Line<'_, '_>, redirect: Node<'_>) -> bool {
+    redirect
+        .child_by_field_name("destination")
+        .is_some_and(|target| node_text(line.source, target) == "/dev/null")
+}
+
 /// Whether the shell that runs `node` has always done the earlier `cd`
 /// `command` by then. `None` when it may or may not have.
 fn moves_before(command: Node<'_>, node: Node<'_>) -> Option<bool> {
@@ -922,7 +933,8 @@ fn moves_before(command: Node<'_>, node: Node<'_>) -> Option<bool> {
                     return None;
                 }
             }
-            "redirected_statement" => {}
+            // The same for the redirects of a group.
+            "redirected_statement" if inner.kind() == "command" => {}
             "program" | "compound_statement" if contains(outer, node) => return Some(true),
             "compound_statement" => {}
             "subshell" => return Some(contains(outer, node)),

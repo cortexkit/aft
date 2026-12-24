@@ -174,3 +174,18 @@ fn anything_may_stand_for_an_unknown_part_of_a_word_with_a_wildcard() {
         assert_eq!(possible(&project, before, raw), expected, "{before}{raw}");
     }
 }
+
+#[test]
+fn a_cd_whose_redirect_may_fail_leaves_the_folder_unknown() {
+    let project = Project::new(&["a.md", "sub/x.md"]);
+    project.stay(&[
+        "cd sub < missing; cat *",
+        "cd sub 2>&9; cat *",
+        "< missing cd sub; cat *",
+        "{ cd sub; } < missing; cat *",
+    ]);
+    project.gives(&[(
+        "cd sub 2>/dev/null && cat *",
+        "cd sub 2>/dev/null && cat x.md",
+    )]);
+}
