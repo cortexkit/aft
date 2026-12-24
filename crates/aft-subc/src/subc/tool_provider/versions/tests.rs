@@ -92,6 +92,27 @@ fn catalog_majors_do_not_exceed_the_shipped_majors() {
     }
 }
 
+/// A person's masking module can only hide a secret in a result when the tool
+/// accepts `replace`. When a tool refuses it, the runner treats the module as
+/// unavailable, and a person who chose to let results through in that case
+/// (`on_unavailable: pass`) gets the full secret sent to the model. So every
+/// served tool, in every preset and schema variant, accepts all three operations.
+#[test]
+fn every_served_tool_variant_accepts_replace_from_a_result_hook() {
+    let mut checked = std::collections::BTreeSet::new();
+    for tool in current_pin_tools() {
+        assert_eq!(
+            tool.effective_result_ops(),
+            cortexkit_role_tool_provider::catalog::RESULT_OPS_ALL,
+            "{}",
+            tool.name
+        );
+        checked.insert(tool.name.as_str());
+    }
+    assert!(checked.contains("read") && checked.contains("bash"));
+    assert_eq!(checked.len(), VERSIONS.len());
+}
+
 fn bash_call(schema_pin: Option<String>, arguments: Value) -> ToolCallRequest {
     let mut call = ToolCallRequest::new("bash", arguments);
     call.preset = Some("head".into());

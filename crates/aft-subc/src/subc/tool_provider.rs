@@ -232,31 +232,33 @@ pub fn check_program_scope(
 /// asynchronous pattern watches on runner-hosted sessions.
 pub(crate) const SESSION_NOTICES: &str = cortexkit_role_tool_provider::SESSION_NOTICES_V1;
 
-// Each tool has explicit tags and result permissions: read and bash prohibit
-// replacement of line-addressed output, while powershell permits replacement.
-pub(super) const METADATA: &[(&str, &str, bool)] = &[
-    ("bash", "shell.exec/v1", true),
-    ("powershell", "shell.exec/v1", false),
-    ("read", "code.read/v1", true),
-    ("write", "code.edit/v1", false),
-    ("edit", "code.edit/v1", false),
-    ("patch", "code.edit/v1", false),
-    ("grep", "code.search/v1", false),
-    ("glob", "code.files/v1", false),
-    ("search", "code.search/v1", false),
-    ("outline", "code.outline/v1", false),
-    ("zoom", "code.outline/v1", false),
-    ("inspect", "code.diagnostics/v1", false),
-    ("callgraph", "code.callgraph/v1", false),
-    ("conflicts", "aft:git.conflicts/v1", false),
-    ("ast_search", "aft:code.ast_grep/v1", false),
-    ("ast_replace", "code.edit/v1", false),
-    ("delete", "code.edit/v1", false),
-    ("move", "code.edit/v1", false),
-    ("safety", "code.edit/v1", false),
-    ("bash_status", "shell.exec/v1", false),
-    ("bash_kill", "shell.exec/v1", false),
-    ("bash_write", "shell.exec/v1", false),
+/// Each tool's name and capability tag. No tool limits what a person's hook may
+/// do with its result: AFT leaves `result_ops` out of every entry, which accepts
+/// `prepend`, `append` and `replace`. A `replace` still needs the person's grant
+/// for that module and tool, which the runner checks.
+pub(super) const METADATA: &[(&str, &str)] = &[
+    ("bash", "shell.exec/v1"),
+    ("powershell", "shell.exec/v1"),
+    ("read", "code.read/v1"),
+    ("write", "code.edit/v1"),
+    ("edit", "code.edit/v1"),
+    ("patch", "code.edit/v1"),
+    ("grep", "code.search/v1"),
+    ("glob", "code.files/v1"),
+    ("search", "code.search/v1"),
+    ("outline", "code.outline/v1"),
+    ("zoom", "code.outline/v1"),
+    ("inspect", "code.diagnostics/v1"),
+    ("callgraph", "code.callgraph/v1"),
+    ("conflicts", "aft:git.conflicts/v1"),
+    ("ast_search", "aft:code.ast_grep/v1"),
+    ("ast_replace", "code.edit/v1"),
+    ("delete", "code.edit/v1"),
+    ("move", "code.edit/v1"),
+    ("safety", "code.edit/v1"),
+    ("bash_status", "shell.exec/v1"),
+    ("bash_kill", "shell.exec/v1"),
+    ("bash_write", "shell.exec/v1"),
 ];
 
 #[cfg(test)]
@@ -365,8 +367,7 @@ impl HeadSettings {
 /// Metadata for tools only a non-head preset serves. They are not in the
 /// module manifest (the HELLO surface and every legacy consumer stay as they
 /// were), so they are listed apart from [`METADATA`].
-pub(super) const PRESET_ONLY_METADATA: &[(&str, &str, bool)] =
-    &[("bash_watch", "shell.exec/v1", false)];
+pub(super) const PRESET_ONLY_METADATA: &[(&str, &str)] = &[("bash_watch", "shell.exec/v1")];
 
 mod confined;
 mod local_secrets;
@@ -632,10 +633,10 @@ fn catalog_entry(
     mut schema: Value,
     description: Option<String>,
 ) -> CatalogTool {
-    let (_, tag, restrict_replace) = METADATA
+    let (_, tag) = METADATA
         .iter()
         .chain(PRESET_ONLY_METADATA)
-        .find(|(known, _, _)| *known == name)
+        .find(|(known, _)| *known == name)
         .expect("every served tool has v1 metadata");
     schema
         .as_object_mut()
@@ -659,9 +660,6 @@ fn catalog_entry(
         entry.capabilities.push((*tag).into());
     }
     entry.description = description;
-    if *restrict_replace {
-        entry.result_ops = Some(vec!["prepend".into(), "append".into()]);
-    }
     if super::fork_call::READ_ONLY_TOOLS.contains(&name) {
         entry = entry.with_read_only();
     }
@@ -992,7 +990,7 @@ fn starts_word(text: &str, at: usize) -> bool {
 /// plugin spelling or a bare name in one of [`BARE_TOOL_REFERENCE_FORMS`].
 fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
     let mut found = Vec::new();
-    for (name, _, _) in METADATA.iter().chain(PRESET_ONLY_METADATA) {
+    for (name, _) in METADATA.iter().chain(PRESET_ONLY_METADATA) {
         for (before, after) in BARE_TOOL_REFERENCE_FORMS {
             for (at, _) in text.match_indices(&format!("{before}{name}{after}")) {
                 if !starts_word(text, at) {
@@ -1051,7 +1049,7 @@ fn tool_references(text: &str, served: &[String]) -> Vec<ToolReference> {
         if !METADATA
             .iter()
             .chain(PRESET_ONLY_METADATA)
-            .any(|(known, _, _)| *known == name)
+            .any(|(known, _)| *known == name)
         {
             continue;
         }
@@ -4573,7 +4571,7 @@ pub(super) fn admit_role_name(
         && !METADATA
             .iter()
             .chain(PRESET_ONLY_METADATA)
-            .any(|(tool, _, _)| *tool == name)
+            .any(|(tool, _)| *tool == name)
     {
         return Err(errors::unknown_tool(name));
     }
@@ -4809,7 +4807,7 @@ pub(super) fn resolve_caller_role(
 fn head_catalog_name(name: &str) -> Option<&'static str> {
     METADATA
         .iter()
-        .map(|(bare, _, _)| *bare)
+        .map(|(bare, _)| *bare)
         .find(|bare| legacy_head_tool_alias(bare) == Some(name))
 }
 
@@ -5167,7 +5165,7 @@ mod tests {
         // The commons checker accepts the role's defined unprefixed tags and
         // syntactically valid `<namespace>:<name>/v<N>` tags; AFT's own tags
         // must sit in the `aft` namespace.
-        for (name, tag, _) in METADATA {
+        for (name, tag) in METADATA {
             if tag.is_empty() {
                 continue;
             }
@@ -5367,7 +5365,7 @@ mod tests {
         for available in [false, true] {
             names.extend(tools(&[], available).into_iter().map(|tool| tool.name));
         }
-        names.extend(METADATA.iter().map(|(name, _, _)| name.to_string()));
+        names.extend(METADATA.iter().map(|(name, _)| name.to_string()));
         names.extend(crate::feature_config::CANONICAL_TOOLS.map(String::from));
         for (alias, canonical) in crate::feature_config::LEGACY_TOOL_ALIASES {
             names.insert(alias.to_string());
@@ -5419,7 +5417,7 @@ mod tests {
 
     #[test]
     fn metadata_is_a_bijection_with_host_manifest_and_disable_keys() {
-        let expected: BTreeSet<_> = METADATA.iter().map(|(name, _, _)| *name).collect();
+        let expected: BTreeSet<_> = METADATA.iter().map(|(name, _)| *name).collect();
         assert_eq!(expected.len(), 22);
         for available in [false, true] {
             let inventory = tools(&[], available);
@@ -5428,11 +5426,6 @@ mod tests {
                 assert!(expected.contains(tool.name.as_str()));
                 assert_eq!(tool.semantics, if tool.name == "bash" { 3 } else { 1 });
                 assert!(!tool.capabilities.is_empty());
-                assert_eq!(
-                    tool.result_ops,
-                    matches!(tool.name.as_str(), "read" | "bash")
-                        .then(|| vec!["prepend".into(), "append".into()])
-                );
                 assert!(tool.description.is_some());
                 assert!(tool.input_schema.get("description").is_none());
                 assert!(check_flat_schema(&tool.input_schema).is_ok());
@@ -6914,7 +6907,7 @@ mod tests {
                     }
                     for alias in METADATA
                         .iter()
-                        .filter_map(|(name, _, _)| legacy_head_tool_alias(name))
+                        .filter_map(|(name, _)| legacy_head_tool_alias(name))
                     {
                         assert!(
                             !text.contains(alias),
@@ -8697,7 +8690,7 @@ pub(in crate::subc) mod route_tests {
         let (_dir, root) = test_support::test_root("occipital-denied");
         let mut names: Vec<_> = METADATA
             .iter()
-            .map(|(name, _, _)| *name)
+            .map(|(name, _)| *name)
             .filter(|name| {
                 !matches!(
                     *name,
@@ -10310,7 +10303,7 @@ pub(in crate::subc) mod route_tests {
     fn renamed_head_tools() -> Vec<(&'static str, &'static str, Value)> {
         let renamed: Vec<_> = METADATA
             .iter()
-            .filter_map(|(bare, _, _)| Some((*bare, legacy_head_tool_alias(bare)?)))
+            .filter_map(|(bare, _)| Some((*bare, legacy_head_tool_alias(bare)?)))
             .collect();
         let arguments = |bare: &str| match bare {
             "callgraph" => json!({"op": "callers", "path": "a.rs", "symbol": "f"}),
