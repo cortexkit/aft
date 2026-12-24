@@ -30,7 +30,7 @@
                 "value": "Runs a command"
               },
               {
-                "label": "Paths",
+                "label": "Folder",
                 "value": "C:\\Users\\zoe\\garden"
               },
               {
@@ -134,7 +134,7 @@
               "value": "Runs a command"
             },
             {
-              "label": "Paths",
+              "label": "Folder",
               "value": "C:\\Users\\zoe\\garden"
             },
             {
@@ -258,7 +258,7 @@
                 "value": "Runs a command"
               },
               {
-                "label": "Paths",
+                "label": "Folder",
                 "value": "C:\\Users\\zoe\\garden"
               },
               {
@@ -362,7 +362,7 @@
               "value": "Runs a command"
             },
             {
-              "label": "Paths",
+              "label": "Folder",
               "value": "C:\\Users\\zoe\\garden"
             },
             {
