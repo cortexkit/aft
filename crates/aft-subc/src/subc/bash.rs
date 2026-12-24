@@ -2500,6 +2500,12 @@ fn submit_admitted_bash(
             startup_started_at,
         )
         .with_reply_clock(reply_budget)
+        .with_launch_reply(["background", "pty"].iter().any(|key| {
+            raw_args
+                .get(*key)
+                .and_then(crate::subc_translate::model_boolean)
+                == Some(true)
+        }))
         .with_log_route(route.channel, route.epoch, corr),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
@@ -3199,13 +3205,14 @@ fn submit_admitted_bash(
                             crate::slog_warn!("bash startup reply deadline channel={} corr={corr} elapsed_ms={} admitted={} code={} steps={}", route.channel, received_at.elapsed().as_millis(), admitted.load(Ordering::Relaxed), response.data.get("code").and_then(Value::as_str).unwrap_or("promoted"), startup_steps.format_steps());
                         });
                         let caller_waits = !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task();
-                        let result = if caller_waits {
+                        let mut result = if caller_waits {
                             let result = bash_result_from_response(response, &format_context);
                             let awaited = awaited_promotion.as_ref().filter(|_| !cancel.drain.is_active());
                             Some(finalize_timed_promotion_reply(result, spawn_ctx.bash_background(), awaited, None, reply_budget).await)
                         } else {
                             None
                         };
+                        receipt.select_launch_reply(result.as_mut().map(|r| &mut r.response));
                         send_bash_fast_handoff(&completion_tx, &task_metrics, route, corr, flags, ver, root_for_task.clone(), request_id.clone(), result, spawn_ctx.bash_background()).await;
                         answered_startup = true;
                         (&mut spawn_future).await
@@ -3354,7 +3361,7 @@ fn submit_admitted_bash(
                         .unwrap_or(worker_session),
                     format_context.bash_hint_names,
                 );
-                let result = if claim.try_claim_for_wait_task() {
+                let mut result = if claim.try_claim_for_wait_task() {
                     let result = bash_result_from_response(response, &format_context);
                     let awaited = awaited_promotion.as_ref().filter(|_| promoted);
                     Some(
@@ -3370,6 +3377,7 @@ fn submit_admitted_bash(
                 } else {
                     None
                 };
+                receipt.select_launch_reply(result.as_mut().map(|r| &mut r.response));
                 send_bash_fast_handoff(
                     &completion_tx,
                     &task_metrics,
@@ -3473,6 +3481,8 @@ fn submit_admitted_bash(
                     response: spawn_response,
                 };
                 let fatal = response_is_fatal_panic(&result.response);
+                let mut result = claim.try_claim_for_wait_task().then_some(result);
+                receipt.select_launch_reply(result.as_mut().map(|r| &mut r.response));
                 send_bash_deferred_completion(
                     &completion_tx,
                     &task_metrics,
@@ -3482,7 +3492,7 @@ fn submit_admitted_bash(
                     ver,
                     root_for_task,
                     request_id,
-                    claim.try_claim_for_wait_task().then_some(result),
+                    result,
                     fatal,
                 )
                 .await;
@@ -8864,6 +8874,160 @@ mod grant_path_tests {
             .status_reason
             .as_deref()
             .is_some_and(|reason| reason.to_ascii_lowercase().contains("unreachable")));
+    }
+
+    #[cfg(unix)]
+    async fn assert_background_runon_launch_failure(case: &str, worker: bool, written: bool) {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        let script = if case == "capacity" {
+            Script::GatedPreStartRefusal {
+                reason: "runner_full",
+                detail: Some("hosted_host_full"),
+            }
+        } else {
+            Script::Plain
+        };
+        let claims: &[&str] = if case == "capability" {
+            &["unrelated/v1"]
+        } else {
+            &["exec-remote/v1"]
+        };
+        let (daemon, dir, root, executor, ctx) = capture_fixture_with_claims(script, claims).await;
+        let command = match case {
+            "tracked edit" => {
+                std::fs::write(dir.path().join("source.rs"), "original\n").unwrap();
+                assert!(crate::git_test_support::git_command()
+                    .args(["add", "source.rs"])
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap()
+                    .success());
+                "printf replacement > source.rs"
+            }
+            "checkout boundary" => "cd / && printf must-not-run",
+            _ => "printf must-not-run",
+        };
+        let timing = BashTimingForTest::new(Instant::now());
+        let mut rx = with_bash_timing_for_test(Some(timing.clone()), || {
+            deadline_test_call_controlled(
+                &executor,
+                &root,
+                held_remote_runon_stub,
+                json!({"command":command, "runon":"linux", "background":true}),
+                Instant::now(),
+                worker,
+                worker,
+                Arc::new(DispatchPathMetrics::new()),
+                capture_cancel(),
+            )
+        });
+        tokio::time::timeout(Duration::from_secs(30), timing.committed.notified())
+            .await
+            .unwrap();
+        let task = timing.task_id.lock().unwrap().clone().unwrap();
+        if case == "capacity" {
+            daemon.wait_for_requests("exec.run", 1).await;
+            daemon.acceptance_gate().notify_one();
+        }
+        let session = "deadline-session";
+        wait_for_task_state(&ctx, "refusal recorded", |registry| {
+            registry
+                .runon_launch_state(&task, session)
+                .is_some_and(|s| s.terminal.is_some())
+                && registry.runon_launch_pending(&task, session) == Some(false)
+        })
+        .await;
+        BashTimingForTest::release(&timing.result);
+        let done = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = done.response_for_test();
+        let code = match case {
+            "tracked edit" => "runon_edits_checkout",
+            "checkout boundary" => "runon_cd_outside_checkout",
+            _ => "remote_unavailable",
+        };
+        assert_eq!(response.data["code"], code, "{response:?}");
+        assert_eq!(response.data["task_id"], task);
+        let mut policy = super::super::wire::ToolResponsePolicy::from(BindTrust::FirstParty);
+        policy.model_only = worker;
+        policy.tool_result_body = worker;
+        let mut frame = done.reply_frame_for_test(policy);
+        frame.prepare_client_delivery().unwrap();
+        drop(done);
+        let registry = ctx.bash_background();
+        assert!(
+            !registry.has_completions_for_session(Some(session)),
+            "the unwritten reply still owns the refusal"
+        );
+        assert!(
+            !registry
+                .notice_metadata(&task)
+                .unwrap()
+                .completion_delivered
+        );
+        if written {
+            frame
+                .finish_launch_failure(true)
+                .expect("the written refusal must acknowledge its task")
+                .await
+                .unwrap();
+            assert!(
+                registry
+                    .notice_metadata(&task)
+                    .unwrap()
+                    .completion_delivered
+            );
+            assert!(!registry.has_completions_for_session(Some(session)));
+            let status = admission_status(&ctx, &task);
+            assert_eq!(status.data["code"], code, "{status:?}");
+        } else {
+            frame.finish_ack_write(false);
+            wait_for_task_state(&ctx, "undelivered refusal queued", |registry| {
+                registry.has_completions_for_session(Some(session))
+            })
+            .await;
+            let pending = registry.drain_completions_for_session(Some(session));
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].task_id, task);
+            assert!(
+                !registry
+                    .notice_metadata(&task)
+                    .unwrap()
+                    .completion_delivered
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_checkout_edit_refusal_is_delivered_once() {
+        assert_background_runon_launch_failure("tracked edit", false, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_checkout_boundary_refusal_is_delivered_once() {
+        assert_background_runon_launch_failure("checkout boundary", false, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_capacity_refusal_is_delivered_once_for_worker() {
+        assert_background_runon_launch_failure("capacity", true, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_missing_capability_refusal_is_delivered_once() {
+        assert_background_runon_launch_failure("capability", false, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_runon_lost_refusal_reply_leaves_completion_pending() {
+        assert_background_runon_launch_failure("tracked edit", false, false).await;
     }
 
     /// The runner refuses a background job while the launch reply is on its way

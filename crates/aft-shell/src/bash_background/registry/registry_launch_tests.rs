@@ -562,6 +562,50 @@ fn failed_spawn_immediately_pushes_completion_to_its_session() {
 
 #[cfg(unix)]
 #[test]
+fn written_background_spawn_failure_suppresses_completion_but_keeps_status() {
+    use crate::bash_background::{with_spawn_receipt, SpawnReceipt, StartupOutcome};
+
+    let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
+    let session = "failed-spawn-reply";
+    let project = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let receipt = Arc::new(SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true));
+    let error = with_spawn_receipt(receipt.clone(), || {
+        registry.spawn_with_shell_in_slot(
+            crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            "printf should-not-run",
+            crate::bash_background::BashShell::Bash,
+            crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash).unwrap(),
+            session.into(),
+            project.path().join("missing-workdir"),
+            HashMap::new(),
+            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            None,
+            storage.path().to_path_buf(),
+            crate::bash_background::TaskSlot::Background { max: 1 },
+            true,
+            false,
+            Some(project.path().to_path_buf()),
+        )
+    }).unwrap_err();
+    let StartupOutcome::Task(task) = receipt.expire() else { panic!("the failed launch committed its task") };
+    assert!(error.contains("working directory does not exist"), "{error}");
+    let mut reply = crate::protocol::Response::error("launch", "execution_failed", &error);
+    receipt.select_launch_reply(Some(&mut reply));
+    assert!(!registry.has_completions_for_session(Some(session)));
+    assert!(!registry.notice_metadata(&task).unwrap().completion_delivered);
+    reply.notices.launch_failure.take().unwrap().commit_written_text(&error);
+    registry.flush_released_watch_notices();
+    let metadata = registry.notice_metadata(&task).unwrap();
+    assert!(metadata.completion_delivered);
+    assert_eq!(metadata.status, BgTaskStatus::Failed);
+    assert_eq!(metadata.status_reason.as_deref(), Some(error.as_str()));
+    assert!(!registry.has_completions_for_session(Some(session)));
+    registry.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
 fn rehydrating_sandboxed_task_never_respawns_persisted_command() {
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();

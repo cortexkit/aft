@@ -598,7 +598,14 @@ impl BgTaskRegistry {
         detached: bool,
         canonical_project_root: PathBuf,
     ) -> Result<(), String> {
-        self.insert_registered_task(metadata, paths, detached, None, canonical_project_root)
+        self.insert_registered_task(
+            metadata,
+            paths,
+            detached,
+            None,
+            canonical_project_root,
+            None,
+        )
     }
 
     pub(super) fn insert_registered_task(
@@ -608,6 +615,7 @@ impl BgTaskRegistry {
         detached: bool,
         changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
         canonical_project_root: PathBuf,
+        launch_reply: Option<super::launch_reply::LaunchKind>,
     ) -> Result<(), String> {
         let task_id = metadata.task_id.clone();
         let session_id = metadata.session_id.clone();
@@ -664,6 +672,15 @@ impl BgTaskRegistry {
             task.drain_reply
                 .publish_metadata(&state.metadata, renewable);
             let task = Arc::new(task);
+            if let Some(kind) = launch_reply {
+                super::super::CURRENT_SPAWN_RECEIPT.with(|slot| {
+                    if let Some(reply) =
+                        slot.borrow().as_ref().and_then(|r| r.launch_reply.as_ref())
+                    {
+                        reply.hold(self, Arc::clone(&task), kind);
+                    }
+                });
+            }
             tasks.insert(task_id.clone(), Arc::clone(&task));
             task
         };

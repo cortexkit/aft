@@ -1096,6 +1096,7 @@ pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]
 mod poll_artifacts;
 pub use poll_artifacts::WaitCaptureStamp;
+pub(super) mod launch_reply;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]

@@ -296,6 +296,7 @@ pub(super) fn scope_task_store_fixture() -> (
             false,
             None,
             storage.path().into(),
+            None,
         )
         .unwrap();
     let task = registry.task(&layout.paths.task_id).unwrap();

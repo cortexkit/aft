@@ -15,9 +15,9 @@ pub(super) struct DeferredWatchAcks {
     released_notices: Mutex<Vec<(Arc<BgTask>, bool, CompletionTokenPolicy)>>,
 }
 
-struct InlineWatch {
-    registry: BgTaskRegistry,
-    task: Arc<BgTask>,
+pub(super) struct InlineWatch {
+    pub(super) registry: BgTaskRegistry,
+    pub(super) task: Arc<BgTask>,
 }
 
 impl std::fmt::Debug for InlineWatch {
@@ -77,11 +77,15 @@ impl BgTaskRegistry {
         session_id: &str,
     ) -> Option<Arc<dyn std::fmt::Debug + Send + Sync>> {
         let task = self.task_for_session(task_id, session_id)?;
+        Some(Arc::new(self.hold_inline_result(task)?))
+    }
+
+    pub(super) fn hold_inline_result(&self, task: Arc<BgTask>) -> Option<InlineWatch> {
         task.terminal_notification.lock().ok()?.inline_watchers += 1;
-        Some(Arc::new(InlineWatch {
+        Some(InlineWatch {
             registry: self.clone(),
             task,
-        }))
+        })
     }
 
     pub(in crate::bash_background) fn flush_released_watch_notices(&self) {

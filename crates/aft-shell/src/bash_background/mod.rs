@@ -104,6 +104,7 @@ mod slot_limit_tests;
 #[doc(hidden)]
 pub struct SpawnReceipt {
     changed_files_deadline: std::sync::OnceLock<crate::bash_changed_files::SharedCallDeadline>,
+    launch_reply: Option<registry::launch_reply::LaunchReply>,
     state: std::sync::Mutex<SpawnReceiptState>,
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
@@ -366,6 +367,7 @@ impl SpawnReceipt {
     ) -> Self {
         Self {
             state: std::sync::Mutex::new(SpawnReceiptState::Pending),
+            launch_reply: None,
             changed_files_deadline: std::sync::OnceLock::new(),
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
@@ -381,6 +383,19 @@ impl SpawnReceipt {
                 Ok("expired") => Some(StartupClockForTest::Expired),
                 _ => None,
             },
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_launch_reply(mut self, track: bool) -> Self {
+        self.launch_reply = track.then(Default::default);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn select_launch_reply(&self, response: Option<&mut Response>) {
+        if let Some(reply) = &self.launch_reply {
+            reply.select(response);
         }
     }
 
