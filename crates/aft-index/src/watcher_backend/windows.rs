@@ -571,8 +571,14 @@ fn run_completion_loop(
 /// matters (`None` for all of them), and whether its subtree is included.
 type WatchTarget = (PathBuf, Option<PathBuf>, bool);
 
-/// The project root recursively, plus each extra path non-recursively: a
-/// directory itself, or a file through its parent directory.
+/// The project root recursively, plus each extra path outside it
+/// non-recursively: a directory itself, or a file through its parent directory.
+///
+/// The read on the root already reports everything below it, ignored or not,
+/// so a second handle there would add nothing. It would do harm: Windows
+/// refuses to rename a folder while anyone has a folder below it open, even
+/// with delete sharing. With a handle in `.git/refs`, `.git` could not be moved
+/// away for as long as the project was watched.
 fn project_watch_targets(root: &Path, extra_watch_paths: Vec<PathBuf>) -> Vec<WatchTarget> {
     let mut targets = vec![(root.to_path_buf(), None, true)];
     let mut seen = BTreeSet::new();
@@ -591,6 +597,11 @@ fn project_watch_targets(root: &Path, extra_watch_paths: Vec<PathBuf>) -> Vec<Wa
             };
             (parent.to_path_buf(), Some(path), false)
         };
+        // Both are resolved, so a link that leads out of the root, which the
+        // recursive read does not follow, keeps a watch of its own.
+        if directory.starts_with(root) {
+            continue;
+        }
         if seen.insert((directory.clone(), exact_file.clone())) {
             targets.push((directory, exact_file, recursive));
         }
@@ -961,6 +972,78 @@ mod tests {
             assert_eq!(notification(action, "file.rs").info(), None);
         }
         assert!(!notification(FILE_ACTION_MODIFIED, "incoming").need_rescan());
+    }
+
+    /// The project's watch is asked to cover Git's `HEAD`, refs and exclude
+    /// file and the project's config folder. It must report their changes
+    /// without a handle in those folders, which would keep them from moving.
+    #[test]
+    fn extra_paths_below_the_root_are_reported_without_holding_their_folders() {
+        let _lock = native_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let (root, outside) = (base.join("project"), base.join("outside"));
+        let git = root.join(".git");
+        let config = root.join(".cortexkit");
+        for folder in [
+            &git.join("refs/heads"),
+            &git.join("info"),
+            &config,
+            &outside,
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let files = [
+            git.join("HEAD"),
+            git.join("refs").join("heads").join("main"),
+            git.join("info").join("exclude"),
+            config.join("aft.jsonc"),
+            outside.join("ignore"),
+        ];
+        for file in &files {
+            std::fs::write(file, b"before").unwrap();
+        }
+        let mut extra = files.to_vec();
+        extra.extend([git.join("refs"), config.clone()]);
+        let (tx, rx) = mpsc::channel();
+        let watcher = ProjectWatcher::create(
+            root.clone(),
+            extra,
+            tx,
+            Arc::new(RwLock::new(None)),
+            Arc::new(AtomicU64::new(1)),
+        )
+        .expect("watcher startup");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for file in &files {
+            let mut seen = false;
+            while !seen {
+                assert!(Instant::now() < deadline, "no event for {}", file.display());
+                // The small buffer of test builds can lose an event, so the
+                // file changes until one arrives.
+                std::fs::write(file, b"after").unwrap();
+                let pause = Instant::now() + Duration::from_millis(200);
+                while let Ok(event) =
+                    rx.recv_timeout(pause.saturating_duration_since(Instant::now()))
+                {
+                    seen |= event.is_ok_and(|event: Event| event.paths.contains(file));
+                }
+            }
+        }
+        for folder in [&git, &config, &root] {
+            let aside = folder.with_extension("aside");
+            // A virus scanner can have a file that was just written open.
+            while let Err(error) = std::fs::rename(folder, &aside) {
+                assert!(
+                    Instant::now() < deadline,
+                    "{} is held: {error}",
+                    folder.display()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        drop(watcher);
     }
 
     #[test]
