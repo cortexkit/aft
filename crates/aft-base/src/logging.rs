@@ -3431,6 +3431,7 @@ pub mod tests {
         assert!(health.snapshot()["failing_since"].is_null());
     }
 
+    #[cfg(test)]
     #[inline(never)]
     fn panic_at_a_known_address() {
         panic!("durable panic diagnostic probe");
@@ -3508,6 +3509,7 @@ pub mod tests {
 
     /// The child runs this same binary at another load address, so only an
     /// offset into the image can match this process's copy of the function.
+    #[cfg(test)]
     fn assert_known_address(log: &str) {
         let line = log
             .lines()
