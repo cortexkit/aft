@@ -127,10 +127,18 @@ fn without_a_bot_gh_behaves_as_if_the_shim_were_not_there() {
 fn a_read_in_a_bots_checkout_waits_for_no_daemon() {
     let shell = Shell::new();
     shell.checkout("bots", &[("origin", b"git@github.com:example/project.git")]);
-    let began = std::time::Instant::now();
-    assert_eq!(shell.gh("bots", &[], &["issue", "list"]), 73);
-    let took = began.elapsed();
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    // A wait for the daemon would come every time, a busy computer's only now
+    // and then.
+    let mut took = Vec::new();
+    for _ in 0..5 {
+        let began = std::time::Instant::now();
+        assert_eq!(shell.gh("bots", &[], &["issue", "list"]), 73);
+        took.push(began.elapsed());
+        if took[took.len() - 1] < Duration::from_millis(1_500) {
+            return;
+        }
+    }
+    panic!("{took:?}");
 }
 
 #[test]
