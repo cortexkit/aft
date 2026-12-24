@@ -537,7 +537,10 @@ fn take_asks(asks: Vec<PermissionAsk>) {
         let incomplete = asks
             .iter()
             .any(|ask| ask.unreadable || ask.reason.is_some());
-        if incomplete && report.unreadable.is_empty() {
+        // A limit that ended the scan before it read the commands is the reason,
+        // and the report names it itself.
+        let stopped = report.limited && report.commands.is_none();
+        if incomplete && !stopped && report.unreadable.is_empty() {
             let reason = if report.commands.is_none() {
                 Reason::UnsupportedSyntax
             } else {
