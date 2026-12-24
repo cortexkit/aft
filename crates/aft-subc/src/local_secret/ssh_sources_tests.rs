@@ -210,6 +210,7 @@ fn fixture(agent_keys: Vec<ssh_key::PrivateKey>, enrolled: Vec<(SshTarget, Vault
     let root = scratch();
     super::approval::install_shell_provider();
     let stamp: ScopeStamp = serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal-core"},"kind":"worker","ref":root.path().to_str().unwrap(),"scope_epoch":7,"owner_authorized":true})).unwrap();
+    crate::local_secret::authorization::isolate_from_runtime_end(&stamp);
     let context = Context {
         stamp: stamp.clone(),
         project_root: root.path().to_owned(),

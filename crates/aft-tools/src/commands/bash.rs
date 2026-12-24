@@ -1231,6 +1231,10 @@ fn handle_with_preflight(
     response
 }
 
+/// Check a sudo command and either start it with the person's approval or ask
+/// for that approval. The caller waits for the person outside the command's
+/// startup and dispatches the command again with the grant it got, so every
+/// check here runs again right before the start.
 #[cfg(unix)]
 fn handle_sudo(
     req: &RawRequest,
@@ -1239,7 +1243,7 @@ fn handle_sudo(
     command: crate::local_secret::sudo_shape::SudoCommand,
     eligible: &crate::local_secret::eligibility::EligibleCall,
 ) -> Response {
-    use crate::local_secret::{approval, refusal::Refusal, statement, sudo};
+    use crate::local_secret::{refusal::Refusal, statement, sudo, sudo_approval};
     let fail = |refusal: Refusal<'_>| Response::error(&req.id, refusal.code(), refusal.render());
     if let Err(error) = crate::local_secret::env_names::check_request(&params.env) {
         return fail(error);
@@ -1253,74 +1257,71 @@ fn handle_sudo(
         Ok(text) => text,
         Err(e) => return fail(e),
     };
-    let context = approval::Context {
-        stamp: eligible.scopes.authorization.stamp().clone(),
+    let plan = sudo_approval::SudoPlan {
+        authorization: eligible.scopes.authorization.stamp().clone(),
+        lifetime: eligible.scopes.lifetime.stamp().clone(),
         project_root: ctx
             .config()
             .project_root
             .clone()
             .unwrap_or_else(|| workdir.clone()),
         session: req.session().into(),
-        task_id: None,
-        argv: command.argv.clone(),
+        argv: command.argv,
+        account: command.account,
         workdir: workdir.to_string_lossy().into_owned(),
+        folder: sudo_approval::Folder::of(&workdir),
         purpose: fields.purpose.clone(),
+        expects: fields.expects.clone(),
+        undoable: fields.undoable,
     };
     if let Err(e) = statement::Request::sudo_password(
-        &context.stamp,
+        &plan.authorization,
         statement::Command {
-            argv: &context.argv,
-            workdir: &context.workdir,
+            argv: &plan.argv,
+            workdir: &plan.workdir,
         },
         statement::SudoTarget {
-            user: command.account.clone(),
+            user: plan.account.clone(),
         },
         statement::SudoDetails {
-            purpose: &fields.purpose,
-            expects: &fields.expects,
-            undoable: fields.undoable,
+            purpose: &plan.purpose,
+            expects: &plan.expects,
+            undoable: plan.undoable,
         },
     ) {
         return fail(e);
     }
-    if let Err(path) = sudo::verify_binary() {
+    if let Err(path) = sudo_approval::verify_binary(req.session()) {
         return fail(Refusal::SudoBinaryUntrusted {
             path: &path.to_string_lossy(),
         });
     }
-    let Some(db) = ctx.db() else {
+    if ctx.db().is_none() {
         return fail(Refusal::SecretApprovalUnavailable);
-    };
-    let Some(authorization) = crate::local_secret::authorization::for_call(
-        &context.stamp,
-        eligible.scopes.lifetime.stamp(),
-    ) else {
+    }
+    if crate::local_secret::authorization::for_call(&plan.authorization, &plan.lifetime).is_none() {
         return fail(Refusal::SecretNotApproved {
             program: crate::local_secret::refusal::Program::Sudo,
         });
+    }
+    let Some(grant) = params
+        .permissions_granted
+        .iter()
+        .find(|permission| sudo_approval::is_grant(permission))
+    else {
+        return plan.approval_required(&req.id);
     };
-    let broker = match approval::Broker::production_sudo(context, db, authorization) {
-        Ok(b) => b,
-        Err(e) => return fail(e),
-    };
-    let (invoking_user, computer) = sudo::invoking_identity();
-    let approved = match sudo::run_async(broker.sudo(approval::SudoRequest {
-        target_user: command.account,
-        invoking_user,
-        computer,
-        expects: fields.expects.clone(),
-        undoable: fields.undoable,
-    })) {
-        Ok(a) => a,
+    let approved = match sudo_approval::take(grant, &plan) {
+        Ok(approved) => approved,
         Err(e) => return fail(e),
     };
     ctx.bash_background().set_local_secret_scrubbing(true);
     let handoff = sudo::Handoff {
-        argv: command.argv,
+        argv: plan.argv,
         approved,
         registry: ctx.bash_background().clone(),
-        session: req.session().into(),
-        mask_scope: eligible.scopes.authorization.stamp().clone(),
+        session: plan.session,
+        mask_scope: plan.authorization,
     };
     match sudo::with_handoff(handoff, || {
         crate::bash_background::spawn_with_secrets(

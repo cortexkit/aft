@@ -529,20 +529,64 @@ mod execution {
         }
     }
 
-    pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
+    fn runtime() -> &'static tokio::runtime::Runtime {
         static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        let runtime = RUNTIME.get_or_init(|| {
+        RUNTIME.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
                 .expect("sudo runtime")
-        });
+        })
+    }
+
+    pub fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        let runtime = runtime();
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| runtime.block_on(future))
         } else {
             runtime.block_on(future)
         }
+    }
+
+    /// Wait for the person on the sudo runtime, so that neither the caller's
+    /// thread nor its runtime is held while they decide. Dropping the returned
+    /// wait ends it, and with it the card and everything the card released.
+    pub fn wait_for_person<T: Send + 'static>(
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> PersonWait<T> {
+        PersonWait(Some(runtime().spawn(future)))
+    }
+
+    pub struct PersonWait<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> std::future::Future for PersonWait<T> {
+        type Output = std::result::Result<T, tokio::task::JoinError>;
+
+        fn poll(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Self::Output> {
+            let task = self.0.as_mut().expect("only dropping takes the task");
+            std::pin::Pin::new(task).poll(cx)
+        }
+    }
+
+    impl<T> Drop for PersonWait<T> {
+        fn drop(&mut self) {
+            if let Some(task) = self.0.take() {
+                task.abort();
+                // An answer that came just before the abort is dropped here.
+                discard(task);
+            }
+        }
+    }
+
+    /// Drop approved material that will not be used. Dropping it withdraws its
+    /// card, which needs a runtime; the threads that start commands have none.
+    pub fn discard<T>(unused: T) {
+        let _runtime = runtime().enter();
+        drop(unused);
     }
 
     pub struct Handoff {
@@ -599,7 +643,7 @@ mod execution {
         struct Cleanup;
         impl Drop for Cleanup {
             fn drop(&mut self) {
-                HANDOFF.with(|slot| drop(slot.borrow_mut().take()));
+                HANDOFF.with(|slot| discard(slot.borrow_mut().take()));
             }
         }
         let log = handoff.approved.card_log();
@@ -664,6 +708,15 @@ mod execution {
         let (executable, observer) = TEST_PROCESS
             .with(|slot| slot.borrow().clone())
             .unwrap_or((executable, observer));
+        #[cfg(any(test, feature = "test-support"))]
+        let (executable, observer) =
+            match crate::local_secret::sudo_approval::test_support::executable(&handoff.session) {
+                Some(executable) => (
+                    executable,
+                    Arc::new(super::RootSudoForTest) as Arc<dyn ProcessObserver>,
+                ),
+                None => (executable, observer),
+            };
         let mut cmd = Command::new(executable);
         cmd.args(&handoff.argv[1..])
             .current_dir(workdir)
@@ -976,11 +1029,35 @@ mod execution {
 }
 
 #[cfg(unix)]
+pub use execution::{discard, run_async, wait_for_person, with_handoff, Handoff, PersonWait};
+#[cfg(unix)]
 pub(crate) use execution::{
     finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
 };
-#[cfg(unix)]
-pub use execution::{run_async, with_handoff, Handoff};
+
+/// Reports a stand-in program as sudo holding root, so tests can deliver an
+/// invented password without running sudo.
+#[cfg(all(unix, any(test, feature = "test-support")))]
+struct RootSudoForTest;
+
+#[cfg(all(unix, any(test, feature = "test-support")))]
+impl ProcessObserver for RootSudoForTest {
+    fn observe(&self, pid: u32) -> Option<Observation> {
+        Some(Observation {
+            start: 1,
+            session: pid,
+            real_uid: 0,
+            effective_uid: 0,
+            saved_uid: 0,
+            name: "sudo".into(),
+            children: false,
+            reaped_child_faults: 0,
+        })
+    }
+    fn root_processes(&self, _: u32) -> Vec<u32> {
+        Vec::new()
+    }
+}
 
 #[cfg(unix)]
 pub fn invoking_identity() -> (String, String) {

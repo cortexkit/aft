@@ -151,14 +151,33 @@ impl Registry {
     }
 
     fn clear(&mut self) {
-        for entry in self.entries.drain(..) {
+        self.entries.retain(|entry| {
+            #[cfg(any(test, feature = "test-support"))]
+            if ISOLATED.lock().unwrap().contains(&entry.authorization) {
+                return true;
+            }
             entry.fence.revoke();
-        }
+            false
+        });
         self.ended.clear();
     }
 }
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+
+#[cfg(any(test, feature = "test-support"))]
+static ISOLATED: Mutex<Vec<AuthorizationStamp>> = Mutex::new(Vec::new());
+
+/// Keep a test's scope when another test in the same process ends its daemon
+/// runtime. `revoke` still ends it.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn isolate_from_runtime_end(stamp: &ScopeStamp) {
+    ISOLATED
+        .lock()
+        .unwrap()
+        .push(AuthorizationStamp::from(stamp));
+}
 
 pub fn for_call(authorization: &ScopeStamp, lifetime: &ScopeStamp) -> Option<Arc<Authorization>> {
     REGISTRY

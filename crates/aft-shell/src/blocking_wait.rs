@@ -214,10 +214,8 @@ impl ReplyBudget {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_suspend_clock(
-        mut self,
-        clock: &'static std::sync::atomic::AtomicU64,
-    ) -> Self {
+    #[doc(hidden)]
+    pub fn with_suspend_clock(mut self, clock: &'static std::sync::atomic::AtomicU64) -> Self {
         self.clock.suspend = Some(clock);
         self
     }
