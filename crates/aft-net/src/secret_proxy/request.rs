@@ -330,11 +330,10 @@ async fn prepare_and_send(
                             let mut entries = approval_metadata
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if metadata.granted {
-                                entries.remove(label);
-                            } else {
-                                entries.insert(label.clone(), metadata);
-                            }
+                            match metadata {
+                                Some(metadata) => entries.insert(label.clone(), metadata),
+                                None => entries.remove(label),
+                            };
                         },
                     )
                     .await

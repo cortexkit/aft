@@ -259,15 +259,22 @@ pub enum SecretUseReply {
     CardFiled(FiledCard),
 }
 
-/// The approval card a vault filed itself. Both members are optional: an older
-/// vault never sends them, and a newer one leaves them out when it couldn't
-/// save the card.
+/// The approval card a vault filed itself. The vault sends both members or
+/// neither. Neither means that it couldn't save a card, so nobody will be
+/// asked: see [`FiledCard::is_open`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FiledCard {
     /// The vault's identifier for the open card, a 26-character ULID.
     pub request_id: Option<String>,
     /// When the open card lapses, in milliseconds since the epoch.
     pub expires_at_ms: Option<u64>,
+}
+
+impl FiledCard {
+    /// Whether the vault has a card that a person can answer.
+    pub fn is_open(&self) -> bool {
+        self.request_id.is_some() || self.expires_at_ms.is_some()
+    }
 }
 
 /// The vault's pending approval (§15 "Signed statement and envelope").

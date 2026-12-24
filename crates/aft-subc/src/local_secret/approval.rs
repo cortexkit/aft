@@ -564,6 +564,9 @@ impl Broker {
             let answer = statement::decode_answer(&request, &reply)
                 .and_then(|answer| crate::secret::vault::local_secret_outcome(&request, answer));
             Ok(match answer {
+                Ok(Answer::CardFiled(card)) if !card.is_open() => {
+                    VaultReply::Failed(unavailable(), VaultFault::NoCardSaved)
+                }
                 Ok(answer) => VaultReply::Answer(answer),
                 Err(refusal) => VaultReply::Failed(refusal, statement::fault(&reply)),
             })

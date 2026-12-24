@@ -473,7 +473,8 @@ pub enum Grant {
 #[derive(Debug)]
 pub enum Answer {
     ApprovalRequired(ApprovalRequest),
-    /// The vault filed the approval card itself: repeat the same request.
+    /// The vault files the approval card itself. If the card is open, repeat
+    /// the same request.
     CardFiled(FiledCard),
     Granted(Grant),
     NotFound,
@@ -842,10 +843,10 @@ pub mod fake {
             Ok(())
         }
 
-        /// Behave like a vault that files its cards itself: say only that a
-        /// card is open, with or without the card's id and expiry.
-        pub fn files_cards(&self, with_ids: bool) {
-            self.0.lock().unwrap().files_cards = Some(with_ids);
+        /// Behave like a vault that files its cards itself. One that can't
+        /// save a card leaves out the card's id and expiry.
+        pub fn files_cards(&self, saves_them: bool) {
+            self.0.lock().unwrap().files_cards = Some(saves_them);
         }
 
         /// The ids of the requests that wait for a person.

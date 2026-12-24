@@ -8,13 +8,9 @@ const CARD: &str = "01HF7YAT000000000000000009";
 const WAITING: &str =
     "secret test: waiting for your approval for localhost (requests wait up to 10 minutes)";
 
-fn open_card(ids: bool) -> Value {
-    if ids {
-        json!({"status":"approval_required", "request_id":CARD,
-            "expires_at_ms":crate::secret::now_ms() + 600_000})
-    } else {
-        json!({"status":"approval_required"})
-    }
+fn open_card() -> Value {
+    json!({"status":"approval_required", "request_id":CARD,
+        "expires_at_ms":crate::secret::now_ms() + 600_000})
 }
 
 fn refusal(code: &str, class: &str, reason: Option<&str>) -> Value {
@@ -35,14 +31,14 @@ struct Wait {
 }
 
 /// Start one request whose key waits for a card the vault filed.
-async fn waiting(ids: bool, second_key: bool) -> Wait {
+async fn waiting(second_key: bool) -> Wait {
     let daemon = FakeClaustrum::start();
     let mut second = record("header:x-second");
     second.name = "second".into();
     {
         let mut state = daemon.state.lock().unwrap();
         state.records = vec![record("authorization_bearer"), second];
-        state.filed_card = Some(open_card(ids));
+        state.filed_card = Some(open_card());
     }
     let phone = PhoneGuard::install();
     let server = Server::new("echo-request").await;
@@ -96,7 +92,7 @@ impl Wait {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_goes_out_once_after_the_person_allows_the_vaults_card() {
-    let wait = waiting(true, false).await;
+    let wait = waiting(false).await;
     assert_eq!(wait.proxy.approval_status(), [WAITING]);
     wait.daemon.state.lock().unwrap().allow_filed("test");
     let reply = wait.worker.join().unwrap();
@@ -116,25 +112,18 @@ async fn a_request_goes_out_once_after_the_person_allows_the_vaults_card() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_to_the_vaults_card_reads_like_every_no_and_the_log_names_the_vault() {
-    for (ids, reason) in [(true, Some("declined")), (false, None)] {
-        let wait = waiting(ids, false).await;
-        wait.daemon.state.lock().unwrap().request_error =
-            Some(refusal("pending_limit", "transient", reason));
-        let line = wait.refused("The approval was declined.");
-        assert!(line.contains("reason=approval_declined"), "{line}");
-        assert!(line.contains("filed_by=vault outcome=declined"), "{line}");
-        assert_eq!(
-            line.contains(&format!("request_id={CARD:?}")),
-            ids,
-            "{line}"
-        );
-        assert_eq!(line.contains("request_id="), ids, "{line}");
-    }
+    let wait = waiting(false).await;
+    wait.daemon.state.lock().unwrap().request_error =
+        Some(refusal("pending_limit", "transient", Some("declined")));
+    let line = wait.refused("The approval was declined.");
+    assert!(line.contains("reason=approval_declined"), "{line}");
+    assert!(line.contains(&format!("request_id={CARD:?}")), "{line}");
+    assert!(line.contains("filed_by=vault outcome=declined"), "{line}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_requests_own_deadline_ends_a_wait_for_the_vaults_card() {
-    let wait = waiting(true, false).await;
+    let wait = waiting(false).await;
     wait.clock.advance(600_000);
     let line = wait.refused("No answer to the approval arrived in time.");
     assert!(
@@ -146,7 +135,7 @@ async fn the_requests_own_deadline_ends_a_wait_for_the_vaults_card() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_with_two_keys_goes_out_only_when_both_are_released() {
-    let wait = waiting(false, true).await;
+    let wait = waiting(true).await;
     wait.daemon.state.lock().unwrap().allow_filed("second");
     condition(|| wait.proxy.approval_status().len() == 1).await;
     assert_eq!(wait.proxy.approval_status(), [WAITING]);
@@ -159,7 +148,7 @@ async fn a_request_with_two_keys_goes_out_only_when_both_are_released() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_the_command_ends_a_wait_for_the_vaults_card() {
-    let mut wait = waiting(true, false).await;
+    let mut wait = waiting(false).await;
     wait.proxy.stop();
     let calls = wait.daemon.state.lock().unwrap().calls;
     // Longer than the pause between two asks.

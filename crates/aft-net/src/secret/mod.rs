@@ -65,5 +65,9 @@ mod tests;
 mod vault_card_request_tests;
 
 #[cfg(test)]
+#[path = "vault_card_samples_tests.rs"]
+mod vault_card_samples_tests;
+
+#[cfg(test)]
 #[path = "wire_tests.rs"]
 mod wire_tests;
