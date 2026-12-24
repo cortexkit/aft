@@ -279,13 +279,16 @@ impl AppContext {
                 serde_json::json!({"asks": [ask]}),
             ));
         }
+        let path = original.display();
+        let message = if super::path_access::current_call_is_worker(self) {
+            format!("path '{path}' is outside this worker's worktree and needs permission")
+        } else {
+            format!("path '{path}' needs outside-access permission")
+        };
         Err(Response::error_with_data(
             req_id,
             access_policy::ACCESS_ASK_REQUIRED,
-            format!(
-                "path '{}' is outside this worker's worktree and needs permission",
-                original.display()
-            ),
+            message,
             serde_json::json!({"ask": grant}),
         ))
     }

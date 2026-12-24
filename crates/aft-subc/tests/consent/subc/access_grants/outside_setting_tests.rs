@@ -279,6 +279,40 @@ fn sessions_that_cannot_ask_refuse_at_once_under_ask() {
 }
 
 #[test]
+fn only_a_worker_is_told_about_its_worktree() {
+    let (dir, ctx, head, worker) = default_fixture();
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
+    let outside = policy_path(dir.path()).join("outside.txt");
+    std::fs::write(&outside, "fixture").unwrap();
+    set_outside(&ctx, OutsideProject::Ask);
+    for (route, reason) in [
+        (&head, "needs outside-access permission"),
+        (
+            &worker,
+            "is outside this worker's worktree and needs permission",
+        ),
+    ] {
+        let _io = crate::fixture_io::enter();
+        let refused = call_policy::with_tool_call_policy(
+            &ctx,
+            route,
+            "outside-setting",
+            ask_route(route),
+            route.trust,
+            "read",
+            json!({}),
+            |_| ctx.validate_read_path("outside-setting", &route.session, &outside),
+            |outer| outer.and_then(|inner| inner),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.data["message"],
+            format!("path '{}' {reason}", outside.display())
+        );
+    }
+}
+
+#[test]
 fn a_head_under_ask_keeps_what_other_rules_open_to_it() {
     let (dir, ctx, head, _) = default_fixture();
     let base = policy_path(dir.path());
