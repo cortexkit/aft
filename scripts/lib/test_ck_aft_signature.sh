@@ -79,4 +79,38 @@ ck_aft_sign_binary "$work/aft" - wrong
 reject 'build identifier must be aft' 'signature identifier is not aft' ck_aft_check_build_signature "$work/aft" test
 codesign --remove-signature "$work/aft"
 reject 'unsigned binary is forbidden' 'signature invalid' ck_aft_check_build_signature "$work/aft" test
+
+# An app folder is signed and checked whole, under its own identifier.
+app="$work/Code Tools.app"
+new_app() {
+  rm -rf "$app"
+  mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+  cp "$work/original" "$app/Contents/MacOS/${1:-ck-aft}"
+  echo notices > "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string ${1:-ck-aft}" -c 'Add :CFBundlePackageType string APPL' \
+    -c "Add :CFBundleIdentifier string ${2:-$CK_AFT_APP_IDENTIFIER}" "$app/Contents/Info.plist" >/dev/null
+  codesign --force --sign - -o runtime --entitlements "$CK_AFT_ENTITLEMENTS" "$app" 2>/dev/null
+}
+
+new_app
+accept 'ad-hoc app of a rehearsal' ck_aft_check_rehearsal_app_signature "$app" test
+accept 'signed app starts' "$app/Contents/MacOS/ck-aft"
+reject 'release rejects an ad-hoc app' 'signed ad hoc (no TeamIdentifier)' ck_aft_check_release_signature "$app" test
+reject 'daemon rejects an ad-hoc app' 'signed ad hoc (no TeamIdentifier)' ck_aft_check_signature "$app" test
+mkdir -p "$work/bin"
+ln -sf "$app/Contents/MacOS/ck-aft" "$work/bin/ck-aft"
+for placed in "$app" "$work/bin/ck-aft"; do
+  reject "placed app is checked as an app: ${placed##*/}" 'signed ad hoc (no TeamIdentifier)' bash "$ROOT/scripts/verify-placed-card.sh" "$placed"
+done
+echo changed > "$app/Contents/Resources/THIRD-PARTY-NOTICES.md"
+reject 'changed file in the app' 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
+new_app
+touch "$app/Contents/Resources/extra"
+reject 'file added to the app' 'signature invalid' ck_aft_check_rehearsal_app_signature "$app" test
+new_app ck-aft ck-aft
+reject 'app with the bare program identifier' "signature identifier is not $CK_AFT_APP_IDENTIFIER" ck_aft_check_rehearsal_app_signature "$app" test
+new_app other
+reject 'app with another program' "the app's program is not Contents/MacOS/ck-aft" ck_aft_check_rehearsal_app_signature "$app" test
+CK_AFT_ENTITLEMENTS="$work/extra.plist" new_app
+reject 'app with an extra entitlement' 'unexpected entitlement' ck_aft_check_rehearsal_app_signature "$app" test
 echo "signature tests: $passed passed"
