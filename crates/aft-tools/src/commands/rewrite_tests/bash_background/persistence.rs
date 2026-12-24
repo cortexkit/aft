@@ -23,6 +23,7 @@ mod tests {
             "composition.rs",
             "database.rs",
             "display_finish.rs",
+            "folder_wait.rs",
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",

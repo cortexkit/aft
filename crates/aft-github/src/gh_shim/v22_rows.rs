@@ -158,7 +158,7 @@ pub(super) fn takes_next_argument(flag: &str) -> bool {
 
 /// The repository a governed request names, through the same resolver the
 /// binding was chosen with: `--repo`, a URL, `GH_REPO`, then the origin.
-fn resolve_request_repository(
+pub(super) fn resolve_request_repository(
     target: TargetRepository,
 ) -> Result<Option<String>, CanonicalizeError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -293,7 +293,7 @@ fn canonicalize_pull_edit<R: Read>(
 }
 
 /// The arguments from `api` on, wherever global flags put the verb.
-fn api_args(args: &[OsString]) -> Option<&[OsString]> {
+pub(super) fn api_args(args: &[OsString]) -> Option<&[OsString]> {
     let (verb, _, head_index) = command_head(args)?;
     (verb == "api").then(|| &args[head_index..])
 }
@@ -327,7 +327,7 @@ fn is_decimal_id(value: &str) -> bool {
 }
 
 /// One payload item of a governed API write, in argv order.
-enum PayloadItem {
+pub(super) enum PayloadItem {
     /// A `name=value` field after gh's typed-field conversions.
     Field { name: String, value: Value },
     /// The JSON document behind `--input`.
@@ -375,7 +375,7 @@ fn api_field_value<R: Read>(
 /// their JSON types. Every other flag is refused by name,
 /// and the method and endpoint (already matched during classification) are
 /// skipped; a second positional is refused.
-fn api_payload_items<R: Read>(
+pub(super) fn api_payload_items<R: Read>(
     args: &[OsString],
     row: &str,
     stdin: &mut R,

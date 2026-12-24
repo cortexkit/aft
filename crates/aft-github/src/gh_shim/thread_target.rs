@@ -4,6 +4,7 @@ use super::{canonical_repository_key, valid_repository_component, CanonicalizeEr
 
 /// A governed CLI call cannot look up a branch on GitHub to discover its PR.
 /// Require a positive thread number, optionally named by a URL of the right kind.
+/// A workflow run is named the same way, with `actions/runs` as its kind.
 pub(super) fn governed_thread_target<'a>(
     target: &'a str,
     segment: &str,
@@ -42,10 +43,11 @@ fn thread_url_parts(path: &str) -> Option<(&str, &str, &str, &str)> {
     let mut segments = path.split('/');
     let owner = segments.next()?;
     let name = segments.next()?;
-    let kind = segments.next()?;
-    if !matches!(kind, "issues" | "pull") {
-        return None;
-    }
+    let kind = match segments.next()? {
+        kind @ ("issues" | "pull") => kind,
+        "actions" if segments.next()? == "runs" => "actions/runs",
+        _ => return None,
+    };
     let digits = segments.next()?.split(['#', '?']).next()?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

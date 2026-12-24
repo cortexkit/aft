@@ -1,0 +1,52 @@
+{
+  "expect": {
+    "refused": "request_field_forbidden{field: inputs}"
+  },
+  "name": "refused-inputs-count-workflow-run",
+  "request": {
+    "action": "workflow run",
+    "body": {
+      "inputs": {
+        "input-00": "x",
+        "input-01": "x",
+        "input-02": "x",
+        "input-03": "x",
+        "input-04": "x",
+        "input-05": "x",
+        "input-06": "x",
+        "input-07": "x",
+        "input-08": "x",
+        "input-09": "x",
+        "input-10": "x",
+        "input-11": "x",
+        "input-12": "x",
+        "input-13": "x",
+        "input-14": "x",
+        "input-15": "x",
+        "input-16": "x",
+        "input-17": "x",
+        "input-18": "x",
+        "input-19": "x",
+        "input-20": "x",
+        "input-21": "x",
+        "input-22": "x",
+        "input-23": "x",
+        "input-24": "x",
+        "input-25": "x"
+      },
+      "ref": "main"
+    },
+    "gh_route_schema": 1,
+    "manifest_version": 23,
+    "metadata": {
+      "agent_id": "alfonso-aft",
+      "pid": 4242
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1793066213,
+    "target": {
+      "workflow": "ci.yml"
+    }
+  }
+}

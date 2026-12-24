@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 fn pinned_vocabulary_matches_all_definition_digests() {
     assert_eq!(
         format!("{:x}", Sha256::digest(BYTES)),
-        "59fdba177984d491abb04f9218ac8c6e9e2f0ee7472b1cc21a189180b467c3c1"
+        "c7d66ee57b8e8a2442488c9ecc4c2025ba543d3e3d8293e6a3f229ca86a2cc32"
     );
     assert!(available());
     let mut broken: Value = serde_json::from_slice(BYTES).unwrap();
@@ -16,6 +16,16 @@ fn pinned_vocabulary_matches_all_definition_digests() {
         matches!(Vocabulary::load(&serde_json::to_vec(&broken).unwrap()), Err(error) if error.starts_with("definition digest differs"))
     );
 }
+
+/// Service Connections has these requests, but the vendored vocabulary doesn't
+/// define them yet. They go out without a digest until a newer one is vendored.
+pub(super) const WITHOUT_DEFINITION: [&str; 5] = [
+    "github.actions.job.rerun",
+    "github.actions.run.cancel",
+    "github.actions.run.rerun",
+    "github.actions.run.rerun_failed",
+    "github.actions.workflow.dispatch",
+];
 
 #[test]
 fn every_shim_write_uses_a_vendored_action_with_the_expected_effect() {
@@ -27,6 +37,12 @@ fn every_shim_write_uses_a_vendored_action_with_the_expected_effect() {
     {
         let id = write_action::from_request(&vector.request)
             .unwrap_or_else(|| panic!("{} has no action", vector.name));
+        if WITHOUT_DEFINITION.contains(&id) {
+            assert!(!vocabulary.actions.contains_key(id), "{id}");
+            assert_eq!(write_digest(&vector.request), None, "{id}");
+            seen.insert(id);
+            continue;
+        }
         let action = &vocabulary.actions[id];
         let expected = match id {
             "pr_dequeue" | "pr_draft" | "pr_enqueue" | "resolve_thread" | "unresolve_thread"

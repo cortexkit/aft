@@ -1,0 +1,22 @@
+{
+  "expect": {
+    "refused": "request_field_forbidden{field: body}"
+  },
+  "name": "refused-body-type-run-rerun",
+  "request": {
+    "action": "run rerun",
+    "body": "failed",
+    "gh_route_schema": 1,
+    "manifest_version": 23,
+    "metadata": {
+      "agent_id": "alfonso-aft",
+      "pid": 4242
+    },
+    "operation": "gh.route",
+    "repository": "org/repo",
+    "rung_as_of_unix_secs": 1793066213,
+    "target": {
+      "run_id": 123
+    }
+  }
+}

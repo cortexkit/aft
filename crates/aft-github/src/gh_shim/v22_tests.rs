@@ -1229,6 +1229,35 @@ fn plexus_contract_accepts_every_governed_wire_request_the_shim_builds() {
         assert_eq!(plexus_contract_judge::judge(&wire), Ok(kind));
         judged.push((kind, kind.to_string()));
     }
+    let built_in = command_list::from_snapshot(&command_list::snapshot()).unwrap();
+    for (raw, kind) in [
+        (vec!["run", "cancel", "123"], "github.actions.run.cancel"),
+        (vec!["run", "rerun", "123"], "github.actions.run.rerun"),
+        (
+            vec!["run", "rerun", "123", "--failed"],
+            "github.actions.run.rerun_failed",
+        ),
+        (
+            vec!["run", "rerun", "--job", "456"],
+            "github.actions.job.rerun",
+        ),
+        (
+            vec!["workflow", "run", "ci.yml", "--ref", "main"],
+            "github.actions.workflow.dispatch",
+        ),
+    ] {
+        let argv = args(&raw);
+        let Classification::Governed { tuple, canonical } = classify(&argv, &built_in, "linux")
+        else {
+            panic!("{kind}: must be governed by the built-in list");
+        };
+        let version = built_in.manifest_version;
+        let request =
+            canonicalize_governed_from(&argv, &tuple, &canonical, version, &mut Cursor::new(""))
+                .unwrap();
+        assert_eq!(plexus_contract_judge::judge(&wire_of(request)), Ok(kind));
+        judged.push((kind, kind.to_string()));
+    }
     // Every routed kind the shim can emit is judged here: the shim's
     // `issue reaction` tuple covers Plexus's `reaction` kind (whose other
     // action, `pr reaction`, has no shim tuple), and every other kind has

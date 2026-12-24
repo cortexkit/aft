@@ -479,9 +479,11 @@ built-in list has every row, except those refused as destructive.
 | **`api` PATCH `/repos/*/*/issues/comments/*`** | **SPEECH-AS-BOT** | **v14** |
 | **`pr create`** (same-repository head, `--base` required) | **SPEECH-AS-BOT** | **v16** |
 | `pr ready` (including `--undo`) | SPEECH-AS-BOT | v19 |
+| `run cancel` (including `--force`), `run rerun`, `workflow run` (`--ref` required) | SPEECH-AS-BOT | v33 |
+| `api` POST `/repos/*/*/actions/runs/*/cancel`, `force-cancel`, `rerun` and `rerun-failed-jobs`, `/repos/*/*/actions/jobs/*/rerun`, `/repos/*/*/actions/workflows/*/dispatches` | SPEECH-AS-BOT | v33 |
 | `pr merge`, `release create` | ADMINISTRATION | v1 |
 | `repo edit`, `run delete` | ADMINISTRATION | v9 |
-| `workflow run`, `run rerun` | ADMINISTRATION | v10 |
+| `workflow run`, `run rerun` | ADMINISTRATION (until v32) | v10 |
 | `api` POST `/repos/*/*/actions/runs/*/approve` | ADMINISTRATION (fork-run safety check) | v30 |
 | `secret list` (repository scope, names and update dates only) | ADMINISTRATION (operator read) | v30 |
 | `api` PUT `/repos/*/*/environments/*` | ADMINISTRATION | v30 |
@@ -489,7 +491,7 @@ built-in list has every row, except those refused as destructive.
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
-| `run cancel` (including `--force`) | ADMINISTRATION-AS-OPERATOR | v15 |
+| `run cancel` (including `--force`) | ADMINISTRATION-AS-OPERATOR (until v32) | v15 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `workflow disable`, `workflow enable` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `api` PUT and DELETE `/repos/*/*/private-vulnerability-reporting` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -506,6 +508,8 @@ built-in list has every row, except those refused as destructive.
 | **`graphql resolvereviewthread`, `graphql unresolvereviewthread` under `GH_SHIM_BYPASS=operator`** (same single-mutation form) | **ADMINISTRATION (audited operator bypass of a bot-speech row)** | **v22** |
 | `release delete`, `release delete-asset`, and any `release` verb with a `--delete-*` flag | refused as destructive | — |
 
+In the built-in list and from v33 on, `run cancel`, `run rerun` and `workflow
+run` belong to the bot; see [the v33 rows](#the-v33-rows-workflow-runs). In older signed lists
 `run cancel` uses the same operator gate as `run rerun`: without
 `GH_SHIM_BYPASS=operator` it returns `gh_shim_admin_tier`; with the bypass
 it appends and syncs the audit before upstream execution. Hung CI runs can
@@ -796,8 +800,7 @@ operator-attributed audit line before upstream `gh` runs. The real flags are the
 workflow name or id positional and `--repo`/`-R`; the shim models no flags for
 these rows, exactly as for `run cancel`, so a flag these verbs do not have is
 forwarded unchanged and refused by upstream `gh`'s own argument parser before it
-makes any request. `workflow run` keeps its v10 administration row and
-`workflow view`/`workflow list` stay mechanical reads.
+makes any request. `workflow view`/`workflow list` stay mechanical reads.
 
 Older manifests refuse both verbs as `gh_shim_unclassified`, whatever the
 bypass says: the declaration and the code-side review are each version-gated at
@@ -820,6 +823,36 @@ version 2 carries the complete payload verbatim as a JSON string in
 `manifest_bytes` and the base64-encoded Ed25519 signature in `signature`. Do not
 re-serialize after signing. No signed envelope, production identity, or activation
 artifact is part of this change.
+
+## The v33 rows: workflow runs
+
+A repository's bot can cancel a workflow run, run it again, and start a
+workflow, without the operator bypass. The raw endpoints
+`.../actions/runs/ID/cancel`, `force-cancel`, `rerun` and `rerun-failed-jobs`,
+`.../actions/jobs/ID/rerun` and `.../actions/workflows/FILE_OR_ID/dispatches`
+build the same requests as the commands.
+
+- `gh run cancel` takes one run ID or a run URL
+  (`https://github.com/OWNER/REPO/actions/runs/123`), and `--force`.
+- `gh run rerun` takes a run the same way, or `--job` with a job ID, and
+  `--debug`. `--failed` goes with a run only.
+- A bot can't rerun a run whose code comes from a fork. Service Connections
+  checks that right before it sends, and the shim shows `run_from_a_fork`. The
+  shim's own check, described above, covers only reruns as the person.
+- `gh workflow run` takes a workflow's file name or number, `--ref`, and inputs
+  from `-f`/`--raw-field`, `-F`/`--field` or `--json` on standard input. `--ref`
+  is required because the shim can't look up the default branch, and the name in
+  a workflow file isn't accepted because the shim can't look that up either.
+  Service Connections takes at most 25 inputs with 65,535 bytes.
+- A command without a run or a workflow, for which `gh` would ask in a terminal,
+  is refused.
+- Success prints what `gh` prints. Outside a terminal `gh run rerun` prints
+  nothing, and `gh workflow run` the URL of the run, or nothing when GitHub
+  names none.
+
+With `GH_SHIM_BYPASS=operator` the commands run as the person with an audit
+line, as before. In a repository with a bot the bypass doesn't apply to the raw
+endpoints, as before.
 
 ## Operator label rows (v14)
 
