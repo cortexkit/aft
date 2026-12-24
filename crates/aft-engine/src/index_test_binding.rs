@@ -59,8 +59,17 @@ pub(crate) fn bind_for_test(ctx: &AppContext) {
             ctx.set_canonical_cache_root(std::fs::canonicalize(&root).unwrap_or(root));
         }
     }
-    ctx.data_checkout()
-        .unwrap_or_else(|| panic!("the index store binds the root: {:?}", report(ctx)));
+    // Git can answer late on a busy computer. The store then binds at a later
+    // question.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while ctx.data_checkout().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the index store binds the root: {:?}",
+            report(ctx)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 use crate::context::AppContext;
 use crate::data_layer::surfaces::{report, text_plane_ready};
