@@ -34,9 +34,10 @@
 //! - `consent.request {kind, call_key, tool, operation, paths, reason,
 //!   args_hash, pattern, head_policy?, require_presence?, everyday?}` returns `{elicitation_id}`; repeating a
 //!   call key returns the same id. `head_policy` is sent on worker-scope asks
-//!   only. AFT sends `require_presence: true` only when the daemon's catalog
-//!   lists `card-presence/v1` for Cingulate, and `everyday: true` only while it
-//!   lists `card-check-setting/v1` (see [`presence`]).
+//!   only. `everyday: true` is sent only while the daemon's catalog lists
+//!   `card-check-setting/v1` for Cingulate. Only a saved card of an earlier
+//!   version still has `require_presence: true`, which is sent only while the
+//!   catalog lists `card-presence/v1` (see [`presence`]).
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
