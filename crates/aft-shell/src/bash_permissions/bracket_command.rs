@@ -76,6 +76,9 @@ fn isolated(bytes: &[u8], at: usize) -> bool {
 }
 
 fn is_plain_head(tree: &Tree, at: usize) -> bool {
+    if super::scan_limit::expired() {
+        return false;
+    }
     let range = at..at + 1;
     let Some(word) = tree.root_node().descendant_for_byte_range(at, at + 1) else {
         return false;

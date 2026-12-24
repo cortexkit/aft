@@ -178,6 +178,14 @@ const BIND_PROMOTION_AGE: Duration = Duration::from_millis(500);
 }
 #[rustfmt::skip]
 test_support_visibility! {
+/// How long other route binds may start ahead of one that waits for exclusive
+/// use of its root, counted from the first one that did. Together with the
+/// rule that they start only while a reader or maintenance job holds the root
+/// anyway, this bounds what a steady stream of binds can cost the waiting one.
+const BIND_PASS_LIMIT: Duration = Duration::from_secs(5);
+}
+#[rustfmt::skip]
+test_support_visibility! {
 /// Worker threads reserved for route-bind configures, on top of `pool_size`.
 /// General interactive and maintenance jobs never occupy them, so a bind never
 /// waits for another session's long read, bash call, or maintenance tail to
@@ -1227,10 +1235,11 @@ pub fn current_bind_gate_is_shared() -> bool {
 /// writer. Returns false (and does nothing) for every other job.
 ///
 /// The caller must return at once, without changing actor state: the executor
-/// discards the response, frees the worker, and queues the same job at the
-/// head of the actor's binds, where it counts as a waiting writer (so a
+/// discards the response, frees the worker, and queues the same job ahead of
+/// every bind that arrived after it, where it counts as a waiting writer (so a
 /// running configure tail steps aside at its next unit) and is admitted once
-/// no reader or maintenance job holds the gate. The rerun starts from
+/// no reader or maintenance job holds the gate. Until then later binds may
+/// still try with a shared hold (see `BIND_PASS_LIMIT`). The rerun starts from
 /// scratch and observes whatever changed meanwhile. No worker ever waits for
 /// the actor on the bind's behalf.
 pub fn request_exclusive_rerun() -> bool {
@@ -2070,8 +2079,8 @@ impl<C: ExecutorContext> ActorState<C> {
         job
     }
 
-    fn pop_first_bind_job(&mut self) -> Option<QueuedJob<C>> {
-        let job = self.interactive.remove_first_bind_job();
+    fn pop_bind_job(&mut self, position: usize) -> Option<QueuedJob<C>> {
+        let job = self.interactive.remove_bind_job(position);
         self.sync_waiting_writers();
         job
     }
@@ -2208,15 +2217,71 @@ impl<C: ExecutorContext> ClassQueues<C> {
         self.queue_mut(lane).push_front(job);
     }
 
-    /// The route bind the bind pass would admit next.
-    fn first_bind_job(&self) -> Option<&QueuedJob<C>> {
+    /// Position in the Mutating lane of the route bind whose turn it is.
+    fn first_bind_position(&self) -> Option<usize> {
         self.mutating
             .iter()
-            .find(|job| is_configure_request(&job.request_id))
+            .position(|job| is_configure_request(&job.request_id))
     }
 
     fn first_bind_is_forced_exclusive(&self) -> bool {
-        self.first_bind_job().is_some_and(|job| job.force_exclusive)
+        self.first_bind_position()
+            .is_some_and(|position| self.mutating[position].force_exclusive)
+    }
+
+    /// Position of the first route bind that may try with a shared hold, when
+    /// every bind ahead of it waits for exclusive use and may still be passed.
+    ///
+    /// A rebind of an unchanged root reads the configuration in force and
+    /// needs nothing from the waiting bind, so it need not share that bind's
+    /// wait. Only binds are looked at: other mutating jobs neither pass a bind
+    /// nor count as passed here (the bind pass has always admitted binds
+    /// ahead of them).
+    fn passing_bind_position(&self, now: Instant) -> Option<usize> {
+        for (position, job) in self.mutating.iter().enumerate() {
+            if !is_configure_request(&job.request_id) {
+                continue;
+            }
+            if job.may_share_gate() {
+                return Some(position);
+            }
+            if job
+                .passed_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= BIND_PASS_LIMIT)
+            {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Queue a bind again after an attempt that could not finish. It goes ahead
+    /// of every bind that arrived after it, so the order among binds that need
+    /// exclusive use is their arrival order whichever tried first, and ahead of
+    /// the other mutating jobs behind those binds.
+    fn requeue_bind_job(&mut self, job: QueuedJob<C>) {
+        // Every bind already waiting for exclusive use has had its first
+        // attempt, and first attempts start in arrival order. So equal times
+        // still sort a first attempt behind them.
+        let earlier = |queued: &QueuedJob<C>| {
+            is_configure_request(&queued.request_id)
+                && (queued.queued_at < job.queued_at
+                    || (queued.queued_at == job.queued_at && queued.force_exclusive))
+        };
+        let Some(previous) = self.mutating.iter().rposition(earlier) else {
+            self.push_front_job(Lane::Mutating, job);
+            return;
+        };
+        let order_position = self
+            .order
+            .iter()
+            .enumerate()
+            .filter(|(_, lane)| **lane == Lane::Mutating)
+            .map(|(position, _)| position)
+            .nth(previous)
+            .map_or(self.order.len(), |position| position + 1);
+        self.order.insert(order_position, Lane::Mutating);
+        self.mutating.insert(previous + 1, job);
     }
 
     #[rustfmt::skip]
@@ -2385,14 +2450,17 @@ impl<C: ExecutorContext> ClassQueues<C> {
         self.mutating.iter().any(|job| job.request_id == request_id)
     }
 
-    /// Remove the oldest queued route-bind configure from the Mutating lane,
-    /// even when other mutating jobs are ahead of it. Keeps `order` paired
-    /// with the lane queue the same way `remove_cancellable` does.
-    fn remove_first_bind_job(&mut self) -> Option<QueuedJob<C>> {
-        let position = self
-            .mutating
-            .iter()
-            .position(|job| is_configure_request(&job.request_id))?;
+    /// Remove the route-bind configure at `position` in the Mutating lane,
+    /// even when other mutating jobs are ahead of it. Every bind it passes
+    /// starts its [`BIND_PASS_LIMIT`]. Keeps `order` paired with the lane
+    /// queue the same way `remove_cancellable` does.
+    fn remove_bind_job(&mut self, position: usize) -> Option<QueuedJob<C>> {
+        let now = Instant::now();
+        for passed in self.mutating.iter_mut().take(position) {
+            if is_configure_request(&passed.request_id) {
+                passed.passed_since.get_or_insert(now);
+            }
+        }
         let removed = self.mutating.remove(position);
         let mut occurrence = 0usize;
         if let Some(order_position) = self.order.iter().position(|entry| {
@@ -2551,6 +2619,14 @@ struct QueuedJob<C: ExecutorContext> {
     /// How many times this bind found the gate held by a detached writer.
     exclusive_attempts: u32,
     #[cfg(any(test, feature = "test-support"))]
+    /// When another bind first started ahead of this one while it waited for
+    /// exclusive use (see `BIND_PASS_LIMIT`).
+    pub passed_since: Option<Instant>,
+    #[cfg(not(any(test, feature = "test-support")))]
+    /// When another bind first started ahead of this one while it waited for
+    /// exclusive use (see `BIND_PASS_LIMIT`).
+    passed_since: Option<Instant>,
+    #[cfg(any(test, feature = "test-support"))]
     /// Checked before metadata starts, so unbind or reconfiguration rejects
     /// queued or dispatched work from an older configure generation.
     pub provider_generation: Option<u64>,
@@ -2559,6 +2635,15 @@ struct QueuedJob<C: ExecutorContext> {
     /// queued or dispatched work from an older configure generation.
     provider_generation: Option<u64>,
 }
+}
+
+impl<C: ExecutorContext> QueuedJob<C> {
+    /// Only a repeatable bind that has not already been sent back may start
+    /// with a shared hold: a run that finds it must change the root has to be
+    /// able to hand its worker back and run again.
+    fn may_share_gate(&self) -> bool {
+        self.rerun.is_some() && !self.force_exclusive
+    }
 }
 
 fn lane_index(lane: Lane) -> usize {
@@ -2711,6 +2796,7 @@ struct RunJob<C: ExecutorContext> {
     /// promotion over new readers is not reset.
     queued_at: Instant,
     exclusive_attempts: u32,
+    passed_since: Option<Instant>,
     provider_generation: Option<u64>,
 }
 }
@@ -2735,8 +2821,8 @@ struct CompletionEvent<C: ExecutorContext> {
     outcome: JobCompletionOutcome,
     ownership: Arc<JobCompletionOwnership>,
     /// A shared-hold bind that must run again as an exclusive writer. The
-    /// scheduler queues it at the head of the actor's binds in the same step
-    /// that releases the finished run's reservation.
+    /// scheduler queues it ahead of the binds that arrived after it in the
+    /// same step that releases the finished run's reservation.
     requeue: Option<QueuedJob<C>>,
 }
 }
@@ -3026,7 +3112,7 @@ fn complete_job<C: ExecutorContext>(
                 // wait instead of leaving the phase the discarded run reached.
                 actor.ctx.begin_configure_ack_phase("requeued_exclusive");
                 let has_retry_time = queued.not_before.is_some();
-                actor.interactive.push_front_job(Lane::Mutating, queued);
+                actor.interactive.requeue_bind_job(queued);
                 actor.sync_waiting_writers();
                 state.bind_retry_pending |= has_retry_time;
             }
@@ -3231,9 +3317,10 @@ fn dispatch_runnable_class<C: ExecutorContext>(
 }
 
 /// Admit every queued route-bind configure whose actor can take a writer now,
-/// oldest bind first. Binds skip the DRR deficit and the per-actor interactive
-/// cap: a configure is short, and waiting a round-robin turn behind dozens of
-/// busy roots is what pushed binds past the daemon's relay deadline.
+/// oldest bind first; [`ClassQueues::passing_bind_position`] names the one
+/// exception within a root. Binds skip the round-robin pass and the per-actor
+/// interactive cap: a configure is short, and waiting a round-robin turn behind
+/// dozens of busy roots is what pushed binds past the daemon's relay deadline.
 fn dispatch_queued_binds<C: ExecutorContext>(
     state: &mut SchedulerState<C>,
     heavy: &Arc<HeavySemaphore>,
@@ -3581,31 +3668,40 @@ fn try_admit_actor<C: ExecutorContext>(
             return None;
         }
     }
-    // A bind backing off from a detached writer waits out its retry time.
-    if lane == Lane::Mutating {
-        let head = if bind_pass {
-            actor.interactive.first_bind_job()
-        } else {
-            actor.class_queues(job_class).queue(Lane::Mutating).front()
-        };
-        if head
-            .and_then(|job| job.not_before)
-            .is_some_and(|not_before| Instant::now() < not_before)
-        {
-            return None;
-        }
-    }
-
     let has_epoch_reader =
         actor.read_inflight > 0 || actor.lsp_inflight || actor.maintenance_commit_inflight;
-    // Only a repeatable bind that has not already been sent back may start
-    // with a shared hold: a run that finds it must change the root has to be
-    // able to hand its worker back and run again.
-    let bind_may_share = bind_pass
-        && actor
-            .interactive
-            .first_bind_job()
-            .is_some_and(|job| job.rerun.is_some() && !job.force_exclusive);
+    // Which queued mutating job is up. While a reader or maintenance job keeps
+    // the bind whose turn it is from exclusive use, the first bind that has
+    // not tried yet may do so beside that reader. As soon as nothing holds the
+    // root, the waiting bind goes first again, so it waits for at most the one
+    // bind that is running then. A running writer returned above, so no bind
+    // ever starts beside one. A parked detached writer makes every attempt at
+    // a shared hold fail, and a failed attempt needs exclusive use from then
+    // on, so nothing is tried meanwhile.
+    let mutating_position = if bind_pass {
+        let passing = (has_epoch_reader && actor.detached_writers.load(Ordering::Acquire) == 0)
+            .then(|| actor.interactive.passing_bind_position(Instant::now()))
+            .flatten();
+        passing.or_else(|| actor.interactive.first_bind_position())?
+    } else {
+        0
+    };
+    let mutating_job = (lane == Lane::Mutating)
+        .then(|| {
+            actor
+                .class_queues(job_class)
+                .queue(Lane::Mutating)
+                .get(mutating_position)
+        })
+        .flatten();
+    // A bind backing off from a detached writer waits out its retry time.
+    if mutating_job
+        .and_then(|job| job.not_before)
+        .is_some_and(|not_before| Instant::now() < not_before)
+    {
+        return None;
+    }
+    let bind_may_share = bind_pass && mutating_job.is_some_and(QueuedJob::may_share_gate);
     // MaintenanceCommit and callgraph acquisition use global maintenance capacity and
     // must not consume the per-actor slots reserved for interactive work. This
     // matters when a two-worker executor has actor_cap=1: the global reserve
@@ -3691,7 +3787,7 @@ fn try_admit_actor<C: ExecutorContext>(
     }
 
     let queued = if bind_pass {
-        actor.pop_first_bind_job()?
+        actor.pop_bind_job(mutating_position)?
     } else {
         actor.pop_front_job(job_class, lane)?
     };
@@ -3765,6 +3861,7 @@ fn try_admit_actor<C: ExecutorContext>(
         rerun: queued.rerun,
         queued_at: queued.queued_at,
         exclusive_attempts: queued.exclusive_attempts,
+        passed_since: queued.passed_since,
         provider_generation: queued.provider_generation,
     })
 }
@@ -3880,6 +3977,7 @@ fn requeue_as_exclusive<C: ExecutorContext>(
         force_exclusive: true,
         not_before: retry_after.map(|delay| Instant::now() + delay),
         exclusive_attempts: run_job.exclusive_attempts + u32::from(retry_after.is_some()),
+        passed_since: run_job.passed_since,
         provider_generation: None,
     })
 }

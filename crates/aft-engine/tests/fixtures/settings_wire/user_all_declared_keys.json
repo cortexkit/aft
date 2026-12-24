@@ -46,7 +46,7 @@
     "match_unreadable_text": true,
     "long_running_reminder_enabled": true, "long_running_reminder_interval_ms": 1000,
     "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
-    "linux_scope": true, "linux_scope_max_runtime_secs": 60, "memory_limit_mib": 1024,
+    "priority": "low", "linux_scope": true, "linux_scope_max_runtime_secs": 60, "memory_limit_mib": 1024,
     "disclaim_privacy": false, "powershell_tool": false,
     "env": {"EXAMPLE": "example"}, "runon_env": ["EXAMPLE"]
   },
@@ -106,7 +106,7 @@
         "background": true, "host_fallback": false, "subagent_background": true,
         "detach_on_user_message": false, "db_schema_hints": true, "match_unreadable_text": true,
         "foreground_wait_window_ms": 1000, "watch_sync_max_ms": 1000, "worker_wait_max_ms": 1000,
-        "linux_scope": true, "linux_scope_max_runtime_secs": 60,
+        "priority": "low", "linux_scope": true, "linux_scope_max_runtime_secs": 60,
         "memory_limit_mib": 1024, "disclaim_privacy": false,
         "env": {"EXAMPLE": "example"}, "runon_env": ["EXAMPLE"]
       },

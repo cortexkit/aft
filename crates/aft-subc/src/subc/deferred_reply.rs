@@ -330,7 +330,8 @@ fn finish(
                 &entry.session_id,
                 &entry.bare_name,
                 entry.bind_trust.allows_bash_observation()
-                    && identity.allows_inline_bg_completions(),
+                    && identity.allows_inline_bg_completions()
+                    && remote_policy::confinement_from_memory(ctx, identity) != Some(Ok(true)),
             );
         }
     };

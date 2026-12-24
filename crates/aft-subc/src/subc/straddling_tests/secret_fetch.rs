@@ -254,26 +254,36 @@ fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
     let port_reason = |site: &str| {
         format!("The saved key `test` wasn't filled in for {site}: AFT fills keys in only on HTTPS port 443. The request wasn't sent.")
     };
-    for (url, vault_calls, expected) in [
+    let other_destination = Some(crate::secret::NotFoundReason::OtherDestination);
+    for (url, reason, vault_calls, expected) in [
         (
             format!("https://api.secret.test:{port}/v1/doc.md?key={PLACEHOLDER}"),
+            None,
             1,
             unfilled("api.secret.test"),
         ),
         (
             format!("https://api.secret.test/{PLACEHOLDER}/doc.md"),
+            None,
             1,
             unfilled("api.secret.test"),
         ),
         (
+            format!("https://api.secret.test/{PLACEHOLDER}/doc.md"),
+            other_destination,
+            1,
+            "The saved key `test` wasn't filled in for api.secret.test: the key isn't allowed for this site. The request wasn't sent. Ask the person to add the site to the key.".into(),
+        ),
+        (
             format!("http://api.secret.test/doc.md?key={PLACEHOLDER}"),
+            other_destination,
             0,
             port_reason("api.secret.test:80"),
         ),
     ] {
         for command in ["outline", "zoom"] {
             let vault = FakeVault::new();
-            vault.set_answer("test", FakeReply::NotFound);
+            vault.set_answer("test", FakeReply::NotFound(reason));
             let req = request(command, &url, serde_json::json!({"symbol": "Page"}));
             let (run, lines) =
                 aft_base::logging::capture_log_lines(|| run(&fixture, &vault, &routes, &req, true));
@@ -869,7 +879,7 @@ fn ineligible_unavailable_and_not_found_fetch_nothing() {
     assert_eq!(vault.use_calls(), 0);
 
     let denied = FakeVault::new();
-    denied.set_answer("test", FakeReply::NotFound);
+    denied.set_answer("test", FakeReply::NotFound(None));
     let run_denied = run(&fixture, &denied, &routes, &req, true);
     assert_eq!(run_denied.code(), Some(crate::secret::SECRET_REFUSED));
     assert_eq!(denied.material_calls(), 0);

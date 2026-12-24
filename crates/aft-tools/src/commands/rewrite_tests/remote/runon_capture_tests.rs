@@ -240,7 +240,7 @@ async fn runon_capture_does_not_wait_or_warn_after_fallback_spawn_failure() {
     assert!(
         failed
             .output_preview
-            .contains("failed to spawn background bash command"),
+            .contains("failed to spawn bash command"),
         "{failed:?}"
     );
 

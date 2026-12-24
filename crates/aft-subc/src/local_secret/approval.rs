@@ -2055,15 +2055,17 @@ mod tests {
         let approved = f.broker.ssh_sign(ssh()).await.unwrap();
         drop(approved);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while f.cards.withdrawals.lock().unwrap().is_empty() {
+            // The record goes after the withdrawal has been answered.
+            while f.cards.withdrawals.lock().unwrap().is_empty()
+                || !cards::pending(&f.broker.db.lock().unwrap())
+                    .unwrap()
+                    .is_empty()
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
-        assert!(cards::pending(&f.broker.db.lock().unwrap())
-            .unwrap()
-            .is_empty());
         *f.cards.mode.lock().unwrap() = "hold".into();
         {
             let operation = f.broker.ssh_sign(ssh());

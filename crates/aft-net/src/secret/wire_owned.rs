@@ -93,6 +93,16 @@ struct Envelope {
 struct Failure {
     code: Text,
     class: Option<Text>,
+    #[serde(default, deserialize_with = "not_found_reason")]
+    reason: Option<NotFoundReason>,
+}
+/// Any other value, of any type, reads as no reason and never as a broken reply.
+fn not_found_reason<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NotFoundReason>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(d)?.get();
+    Ok(raw
+        .strip_prefix('"')
+        .and_then(|raw| raw.strip_suffix('"'))
+        .and_then(NotFoundReason::from_wire))
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +177,7 @@ impl ResultBody {
                     Some("context_overflow") => Some("context_overflow".into()),
                     _ => return Err(malformed()),
                 },
+                reason: error.reason,
             }));
         }
         fn text(v: &Option<Text>) -> Result<&str, ReplyError> {
@@ -307,15 +318,36 @@ mod classified_error_tests {
     use super::*;
     #[test]
     fn a_refusal_with_a_member_aft_does_not_know_keeps_its_code() {
-        for reason in ["unknown_name", "other_destination", "no_fonso", "later"] {
+        for (members, reason) in [
+            (
+                r#","reason":"unknown_name""#,
+                Some(NotFoundReason::UnknownName),
+            ),
+            (
+                r#","reason":"other_destination""#,
+                Some(NotFoundReason::OtherDestination),
+            ),
+            (r#","reason":"no_fonso""#, Some(NotFoundReason::NoFonso)),
+            ("", None),
+            (r#","reason":"later""#, None),
+            (r#","reason":null"#, None),
+            (r#","reason":7"#, None),
+            (r#","reason":{"a":["no_fonso"]}"#, None),
+            (r#","later":"no_fonso""#, None),
+        ] {
             let body = format!(
-                r#"{{"result":{{"error":{{"class":"permanent","code":"not_found","reason":"{reason}"}}}}}}"#
+                r#"{{"result":{{"error":{{"class":"permanent","code":"not_found"{members}}}}}}}"#
             );
-            let SecretUseAnswer::Refused(error) = parse(body.as_bytes()).unwrap() else {
-                panic!("{reason} is a refusal");
-            };
-            assert_eq!(error.code, "not_found");
-            assert_eq!(error.class.as_deref(), Some("permanent"));
+            let owned = parse(body.as_bytes()).unwrap();
+            let shown = parse_answer(&serde_json::from_str(&body).unwrap()).unwrap();
+            for answer in [owned, shown] {
+                let SecretUseAnswer::Refused(error) = answer else {
+                    panic!("{members} is a refusal");
+                };
+                assert_eq!(error.code, "not_found");
+                assert_eq!(error.class.as_deref(), Some("permanent"));
+                assert_eq!(error.reason, reason, "{members}");
+            }
         }
     }
 

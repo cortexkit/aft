@@ -128,32 +128,6 @@ fn family_of(root: &Path) -> Result<FamilyId, DataError> {
     Ok(FamilyId::from_digest(Digest128::of(identity.as_bytes())))
 }
 
-/// A family verified for one side-copy root, using the same identity as a normal bind.
-#[doc(hidden)]
-pub struct SideCopyFamily {
-    root: PathBuf,
-    id: FamilyId,
-}
-
-impl SideCopyFamily {
-    /// Both roots have already been resolved. Run on a bounded lane: Git may stall.
-    pub fn probe(session: &Path, side: &Path) -> Result<Option<Self>, DataError> {
-        let family = family_of(side)?;
-        Ok((family_of(session)? == family).then(|| Self {
-            root: side.to_path_buf(),
-            id: family,
-        }))
-    }
-
-    pub fn id(&self) -> FamilyId {
-        self.id
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
 /// How long a checkout goes without a recorded change before its call
 /// graph is refreshed unasked. Edits a few seconds apart, as an agent makes
 /// them, never refresh in between.
@@ -394,6 +368,7 @@ impl Runner {
         defer_admission: bool,
     ) {
         let turn = match pool {
+            Pool::Refresh if request_id == rebind::AFTER_WATCHER_START => Turn::AfterWatcherStart,
             Pool::Refresh => Turn::Checkout {
                 waiters: Arc::clone(&self.waiters),
                 refresh: request_id == REFRESH_REQUEST,
@@ -2043,6 +2018,7 @@ impl DataCheckout {
             ),
             OpenMode::SideCopy(family) => (Ok(family), None, false),
         };
+        let scanned = Instant::now();
         let bound = family.and_then(|family| {
             let family_dir = storage.join("data").join(family.digest().to_string());
             Checkout::bind_planes(shared, &family_dir, family, root, planes)
@@ -2121,7 +2097,7 @@ impl DataCheckout {
             retry: std::sync::Mutex::default(),
             busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
-            rebind: parking_lot::Mutex::default(),
+            rebind: parking_lot::Mutex::new(rebind::Rebind::scanned_at(scanned)),
             comparing_in_background: Arc::new(AtomicBool::new(false)),
             missing_sources: parking_lot::Mutex::default(),
             status_listener: std::sync::Mutex::new(None),
@@ -2271,6 +2247,14 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn rescan_watcher_gap(&self, done: impl FnOnce(bool) + Send + 'static) {
         self.work.request_gap_scan(Box::new(done));
+    }
+
+    /// Finds the changes made before the root's watcher began to report, at
+    /// `watching`, that the checkout's last scan came too early for. Returns
+    /// at once, and queries go on answering from the index as it is.
+    #[doc(hidden)]
+    pub fn compare_after_watcher_start(&self, watching: Instant) {
+        self.work.compare_after_watcher_start(watching);
     }
 
     /// Updates automatic maintenance when bound routes change. A non-worker
@@ -3275,8 +3259,11 @@ mod gap_retry;
 mod pool;
 mod rebind;
 mod resolved_publication;
+mod side_copy;
 pub(in crate::data_layer) use pool::{Pool, Turn};
 pub use rebind::{rebind_configured, root_bound};
+#[doc(hidden)]
+pub use side_copy::SideCopyFamily;
 
 #[cfg(test)]
 mod idle_readers;

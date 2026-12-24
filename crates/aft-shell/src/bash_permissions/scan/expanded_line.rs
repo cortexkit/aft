@@ -24,9 +24,16 @@ use tree_sitter::Node;
 use super::super::{indirect::quote, redirect_args};
 use super::{collect_commands, home_words, node_text, parse_tree, resolve_on_disk, ShellSyntax};
 use super::{PermissionAsk, PermissionKind};
+use crate::access_policy::{AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
 
+mod braces;
+#[cfg(test)]
+mod line_tests;
+mod possible;
+mod values;
 mod words;
+pub(super) use values::Values;
 use words::{Budget, Found, Match, Pattern, Reading, Setting};
 
 /// Rounds of replacement, each of which may bring up words inside a loop.
@@ -66,7 +73,11 @@ pub(super) fn scan(
     if !super::capturing_omitted_targets() || super::list_arguments::active() {
         return None;
     }
-    let (line, matched) = written_out(command, cwd, syntax, cdpath)?;
+    record_possible(command, cwd);
+    let (line, matched) = match written_out(command, cwd, syntax, cdpath) {
+        Ok(line) => line?,
+        Err(TooDeep) => return Some(vec![super::parse_failed_ask(true)]),
+    };
     // The commands as typed, for the rules that name them. What this scan
     // found out about paths is replaced by the scan of the new line.
     let (typed, _) = super::capture_omitted_targets(|| scan(command));
@@ -86,20 +97,25 @@ pub(super) fn scan(
     Some(merged)
 }
 
-/// The new line, and the places of the names its wildcards matched.
+/// A word holds more braces than the scan reads.
+#[derive(Debug, PartialEq, Eq)]
+struct TooDeep;
+
+/// The new line, and the places of the names its wildcards matched. `None`
+/// when nothing in `command` needs writing out.
 fn written_out(
     command: &str,
     cwd: &Path,
     syntax: ShellSyntax,
     cdpath: bool,
-) -> Option<(String, Vec<PathBuf>)> {
+) -> Result<Option<(String, Vec<PathBuf>)>, TooDeep> {
     if !matches!(syntax, ShellSyntax::Bash | ShellSyntax::Posix)
         || !(command.contains(['*', '?', '[', '{', '~', '$']))
         || SHELL_SETTINGS
             .iter()
             .any(|name| std::env::var_os(name).is_some())
     {
-        return None;
+        return Ok(None);
     }
     let home = std::env::var("HOME").ok();
     let mut writer = Writer {
@@ -116,32 +132,72 @@ fn written_out(
     };
     let mut line = command.to_owned();
     for _ in 0..MAX_ROUNDS {
-        let Some(next) = writer.round(&line) else {
+        let next = writer.round(&line);
+        if writer.budget.too_deep {
+            return Err(TooDeep);
+        }
+        let Some(next) = next else {
             break;
         };
         if next.len() > MAX_BYTES {
-            return None;
+            return Ok(None);
         }
         line = next;
     }
-    (line != command).then_some((line, writer.matched))
+    Ok((line != command).then_some((line, writer.matched)))
 }
 
-/// The paths that `raw`, a word with a wildcard, may stand for. Empty when it
-/// has none, or too many.
-pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>) -> Vec<String> {
-    if !raw.contains(['*', '?', '[']) {
+/// The paths that `raw`, a word with a wildcard or braces, may stand for.
+pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>, values: &Values) -> Vec<String> {
+    if !raw.contains(['*', '?', '[', '{']) {
         return Vec::new();
     }
-    let home = std::env::var("HOME").ok();
-    let setting = Setting {
-        cwd,
-        home: home.as_deref().map(|home| home.trim_end_matches('/')),
-        pwd: cwd.and_then(Path::to_str),
-        braces: true,
-        reading: Reading::Possible,
+    let readings = values.readings(raw);
+    let paths = readings
+        .iter()
+        .flat_map(|known| possible::paths(raw, cwd, known));
+    let mut paths: Vec<_> = paths.collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Record the files that the words of known commands may name when a part of a
+/// word isn't known, for the comparison with the protected files.
+fn record_possible(command: &str, cwd: &Path) {
+    if !command.contains(['*', '?', '[', '{']) || !command.contains(['$', '`']) {
+        return;
+    }
+    let Some(tree) = parse_tree(command) else {
+        return;
     };
-    words::expand(raw, &setting, &mut Budget::new()).map_or_else(Vec::new, |found| found.words)
+    let mut commands = Vec::new();
+    collect_commands(tree.root_node(), &mut commands);
+    let values = Values::of(tree.root_node(), command);
+    for node in commands {
+        let known = node
+            .child_by_field_name("name")
+            .and_then(|name| decode_literal_word(node_text(command, name)))
+            .is_some_and(|head| Program::named(&head).is_some());
+        let words = redirect_args::arguments(node, command).filter(|_| known);
+        for word in words.unwrap_or_default() {
+            let raw = node_text(command, word);
+            // The values of `$HOME` and `$PWD` are known.
+            let spelled = raw.replace("$HOME", "").replace("$PWD", "");
+            if !spelled.contains(['$', '`']) {
+                continue;
+            }
+            for path in possible_paths(raw, Some(cwd), &values) {
+                let path = resolve_on_disk(&cwd.join(path));
+                let kind = if path.is_dir() {
+                    GrantKind::Subtree
+                } else {
+                    GrantKind::File
+                };
+                super::record_omitted_target(&path, AccessOperation::Read, kind);
+            }
+        }
+    }
 }
 
 struct Writer<'a> {
@@ -167,6 +223,24 @@ struct Line<'tree, 'a> {
     /// changes names.
     folders: RefCell<HashMap<usize, Option<PathBuf>>>,
     places: RefCell<HashMap<usize, Option<Rc<Vec<Place>>>>>,
+}
+
+/// The answer for `node`, from `known` or else from `find`. A question about
+/// `node` that comes up while `find` looks for the answer gets "not known".
+/// In a pipeline each command may run before the others, so finding where
+/// one runs can lead back to itself.
+fn once<T: Clone>(
+    known: &RefCell<HashMap<usize, Option<T>>>,
+    node: Node<'_>,
+    find: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(known) = known.borrow().get(&node.id()) {
+        return known.clone();
+    }
+    known.borrow_mut().insert(node.id(), None);
+    let found = find();
+    known.borrow_mut().insert(node.id(), found.clone());
+    found
 }
 
 impl<'tree> Line<'tree, '_> {
@@ -218,17 +292,29 @@ fn preorder<'tree>(root: Node<'tree>) -> Vec<Node<'tree>> {
 /// Whether the line holds only syntax and commands that leave the shell's
 /// variables and settings alone.
 fn is_plain(nodes: &[Node<'_>], line: &Line<'_, '_>) -> bool {
-    nodes.iter().all(|node| {
-        !node.is_error()
-            && !node.is_missing()
-            && node.kind() != "(("
-            && (!node.is_named()
-                || home_words::PLAIN_SYNTAX.contains(&node.kind())
-                || MORE_SYNTAX.contains(&node.kind()))
-    }) && line.commands.iter().all(|&command| {
-        line.head(command)
-            .is_some_and(|head| !home_words::MAY_CHANGE_HOME.contains(&head.as_str()))
-    })
+    // `{HOME}>file` puts the number of the open file into `HOME`.
+    let sets_variable = line.source.split_inclusive(['<', '>']).any(|before| {
+        let name = before
+            .strip_suffix(['<', '>'])
+            .and_then(|before| before.strip_suffix('}'))
+            .and_then(|before| Some(before.rsplit_once('{')?.1));
+        name.is_some_and(|name| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+    });
+    !sets_variable
+        && nodes.iter().all(|node| {
+            !node.is_error()
+                && !node.is_missing()
+                && node.kind() != "(("
+                && (!node.is_named()
+                    || home_words::PLAIN_SYNTAX.contains(&node.kind())
+                    || MORE_SYNTAX.contains(&node.kind()))
+        })
+        && line.commands.iter().all(|&command| {
+            line.head(command)
+                .is_some_and(|head| !home_words::MAY_CHANGE_HOME.contains(&head.as_str()))
+        })
 }
 
 impl Writer<'_> {
@@ -281,9 +367,15 @@ impl Writer<'_> {
         Some(out)
     }
 
-    /// The words of `raw`, when nothing that runs before `node` can change
+    /// The words of `word`, when nothing that runs before `node` can change
     /// them.
-    fn expand(&mut self, line: &Line<'_, '_>, node: Node<'_>, raw: &str) -> Option<Found> {
+    fn expand(&mut self, line: &Line<'_, '_>, node: Node<'_>, word: Node<'_>) -> Option<Found> {
+        // The grammar leaves the `$` of `$""a` out of the word. Quoting the
+        // rest would give `$'a'`, another kind of quote.
+        if line.source[..word.start_byte()].ends_with('$') {
+            return None;
+        }
+        let raw = node_text(line.source, word);
         if let Some(text) = decode_literal_word(raw) {
             return Some(Found {
                 words: vec![text],
@@ -336,7 +428,7 @@ impl Writer<'_> {
                     .any(|&word| node_text(line.source, word) == "-exec");
             let found: Vec<_> = arguments
                 .iter()
-                .map(|&word| self.expand(line, command, node_text(line.source, word)))
+                .map(|&word| self.expand(line, command, word))
                 .collect();
             for (index, node) in arguments.iter().enumerate() {
                 let Some(words) = &found[index] else { continue };
@@ -394,6 +486,9 @@ impl Writer<'_> {
         {
             return None;
         }
+        if let Some(spread) = self.spread(line, node, variable) {
+            return spread;
+        }
         // Each place in the body where bash puts the variable's value.
         let mut places = Vec::new();
         for name in nodes.iter().filter(|name| {
@@ -410,6 +505,13 @@ impl Writer<'_> {
                 return None;
             }
             let in_string = ancestors(parent).any(|node| node.kind() == "string");
+            // The braces of a redirect's target are not spread above.
+            if !in_string
+                && !whole.ends_with('}')
+                && line.source[parent.end_byte()..].starts_with(['{', '}', ','])
+            {
+                return None;
+            }
             places.push((parent.byte_range(), in_string));
         }
         let mut turns = Vec::new();
@@ -418,7 +520,7 @@ impl Writer<'_> {
         let mut cursor = node.walk();
         let values: Vec<_> = node.children_by_field_name("value", &mut cursor).collect();
         for value in values {
-            let found = self.expand(line, node, node_text(line.source, value))?;
+            let found = self.expand(line, node, value)?;
             unordered |= found.unordered;
             matched.extend(found.matched);
             turns.extend(found.words);
@@ -451,6 +553,41 @@ impl Writer<'_> {
         Some(line)
     }
 
+    /// The loop at `node` with the braces beside its variable spread, since
+    /// the shell does that first: `$f{a,b}` is `$fa $fb`. `None` when it has
+    /// none, and `Some(None)` when what they give isn't known.
+    fn spread(
+        &mut self,
+        line: &Line<'_, '_>,
+        node: Node<'_>,
+        variable: &str,
+    ) -> Option<Option<String>> {
+        let mut edits = Vec::new();
+        for &command in line.commands.iter().filter(|_| self.braces) {
+            if !contains(node, command) {
+                continue;
+            }
+            for word in line.arguments(command).unwrap_or_default() {
+                let raw = node_text(line.source, word);
+                if raw.contains(&format!("${variable}")) && braces::any(raw) {
+                    let Some(words) = braces::spread_beside(raw, variable, &mut self.budget) else {
+                        return Some(None);
+                    };
+                    edits.push((word.byte_range(), words));
+                }
+            }
+        }
+        if edits.is_empty() {
+            return None;
+        }
+        let mut out = line.source[node.byte_range()].to_owned();
+        for (range, words) in edits.into_iter().rev() {
+            let from = node.start_byte();
+            out.replace_range(range.start - from..range.end - from, &words);
+        }
+        Some(Some(out))
+    }
+
     /// `find … -exec` as the search without it and the commands it runs.
     fn found(&mut self, line: &Line<'_, '_>, node: Node<'_>) -> Option<String> {
         if line.head(node)? != "find" || ancestors(node).any(|node| node.kind() == "for_statement")
@@ -472,7 +609,11 @@ impl Writer<'_> {
                 return None;
             }
             let physical = std::fs::canonicalize(&place).ok()?;
-            if words::own_place(&physical) || self.may_change(line, node, &physical) {
+            if words::own_place(&physical)
+                || self.may_change(line, node, &physical)
+                || self.may_lead_elsewhere(line, node, &place)
+                || self.adds_below(line, node, search.command, &physical)
+            {
                 return None;
             }
             let mut pending = vec![(root.to_owned(), physical, 0)];
@@ -529,14 +670,36 @@ impl Writer<'_> {
         sequence(commands, unordered)
     }
 
+    /// Whether `command`, which `find` runs, may add names below `root`.
+    /// `find` comes to those as well.
+    fn adds_below(
+        &self,
+        line: &Line<'_, '_>,
+        node: Node<'_>,
+        command: &[String],
+        root: &Path,
+    ) -> bool {
+        const ADDS: &[&str] = &[
+            "cp", "install", "ln", "mkdir", "mv", "rsync", "tar", "touch", "zip",
+        ];
+        ADDS.contains(&command[0].as_str())
+            && command[1..].iter().any(|word| {
+                if word.contains("{}") {
+                    return word != "{}";
+                }
+                // An option may hold the folder: `--target-directory=sub`.
+                if word.starts_with('-') {
+                    return word.contains('=') || (word.len() > 2 && word.contains('t'));
+                }
+                self.place(line, node, word).is_none_or(|place| {
+                    place.physical.starts_with(root) || root.starts_with(&place.physical)
+                })
+            })
+    }
+
     /// The folder that `node` runs in; `None` when the scan can't tell.
     fn folder_at(&self, line: &Line<'_, '_>, node: Node<'_>) -> Option<PathBuf> {
-        if let Some(known) = line.folders.borrow().get(&node.id()) {
-            return known.clone();
-        }
-        let folder = self.followed_folder(line, node);
-        line.folders.borrow_mut().insert(node.id(), folder.clone());
-        folder
+        once(&line.folders, node, || self.followed_folder(line, node))
     }
 
     fn followed_folder(&self, line: &Line<'_, '_>, node: Node<'_>) -> Option<PathBuf> {
@@ -564,9 +727,19 @@ impl Writer<'_> {
             {
                 return None;
             }
+            // When a redirect fails, the shell doesn't run the `cd`.
+            if !redirect_args::owned(command)
+                .iter()
+                .all(|&redirect| always_opens(line, redirect))
+            {
+                return None;
+            }
             folder.push(target);
             let physical = std::fs::canonicalize(&folder).ok()?;
-            if self.may_change(line, command, &physical) || !may_enter(&physical) {
+            if self.may_change(line, command, &physical)
+                || self.may_lead_elsewhere(line, command, &folder)
+                || !may_enter(&physical)
+            {
                 return None;
             }
         }
@@ -588,10 +761,11 @@ impl Writer<'_> {
                     .is_none_or(|places| places.iter().any(|place| place.touches(folder)))
         }) || line.outputs.iter().any(|(redirect, target)| {
             // Bash opens a command's own redirects after its words are known,
-            // but those of a group around it before.
-            let own = redirect_args::owned(node)
-                .iter()
-                .any(|own| own.id() == redirect.id());
+            // but those of a group or a loop before.
+            let own = node.kind() == "command"
+                && redirect_args::owned(node)
+                    .iter()
+                    .any(|own| own.id() == redirect.id());
             let first = !own
                 && (line.jobs
                     || redirect.start_byte() < node.start_byte()
@@ -601,9 +775,16 @@ impl Writer<'_> {
             first
                 && target
                     .as_deref()
-                    .and_then(|target| self.place(line, node, target))
+                    .and_then(|target| self.place(line, *redirect, target))
                     .is_none_or(|place| place.touches(folder))
         })
+    }
+
+    /// Whether such a command may change a link that `path` runs through.
+    fn may_lead_elsewhere(&self, line: &Line<'_, '_>, node: Node<'_>, path: &Path) -> bool {
+        words::links_on_the_way(path)
+            .iter()
+            .any(|link| self.may_change(line, node, link))
     }
 
     /// The words of `command`, when none of them depends on what is on disk.
@@ -631,14 +812,9 @@ impl Writer<'_> {
 
     /// Where `command` changes names; `None` for anywhere.
     fn changed_places(&self, line: &Line<'_, '_>, command: Node<'_>) -> Option<Rc<Vec<Place>>> {
-        if let Some(known) = line.places.borrow().get(&command.id()) {
-            return known.clone();
-        }
-        let places = self.read_places(line, command).map(Rc::new);
-        line.places
-            .borrow_mut()
-            .insert(command.id(), places.clone());
-        places
+        once(&line.places, command, || {
+            self.read_places(line, command).map(Rc::new)
+        })
     }
 
     fn read_places(&self, line: &Line<'_, '_>, command: Node<'_>) -> Option<Vec<Place>> {
@@ -655,6 +831,13 @@ impl Writer<'_> {
             return Some(Vec::new());
         }
         let words = self.known_words(line, command)?;
+        // Names after `--` may begin with a dash, and `mv` also takes the
+        // folder it writes to inside an option: `-tsub`, `--target-dir=sub`.
+        if words.iter().any(|word| {
+            word == "--" || (head == "mv" && word.starts_with('-') && word.contains('t'))
+        }) {
+            return None;
+        }
         let words: Vec<Option<String>> = words.into_iter().map(Some).collect();
         let named = |words: &[Option<String>]| {
             words
@@ -729,6 +912,10 @@ impl Writer<'_> {
             // this one doesn't depend on `node`'s own.
             self.folder_at(line, node)?.join(word)
         };
+        // Writing to a link that leads to nothing makes a file elsewhere.
+        if written.is_symlink() && !written.exists() {
+            return None;
+        }
         Some(Place {
             // The folder in which the first missing name appears.
             holder: written
@@ -786,7 +973,27 @@ fn without_links(path: &Path) -> bool {
 
 impl Place {
     fn touches(&self, folder: &Path) -> bool {
-        if !folder.is_dir() {
+        let exists = folder.is_dir();
+        if cfg!(target_os = "macos") {
+            // Letter case and the way an accent is stored don't make another
+            // name there.
+            let fold = |path: &Path| {
+                let text = path.to_string_lossy().to_lowercase();
+                PathBuf::from(text.replace(|c: char| !c.is_ascii(), ""))
+            };
+            let place = Self {
+                written: fold(&self.written),
+                physical: fold(&self.physical),
+                holder: self.holder.as_deref().map(fold),
+                below: self.below,
+            };
+            return place.holds(&fold(folder), exists);
+        }
+        self.holds(folder, exists)
+    }
+
+    fn holds(&self, folder: &Path, exists: bool) -> bool {
+        if !exists {
             // The command may make the folder, or part of the way to it.
             return [&self.physical, &self.written]
                 .iter()
@@ -798,9 +1005,17 @@ impl Place {
     }
 }
 
+/// `time` is no program to the shell: `time cd sub` changes its folder.
 fn changes_folder(line: &Line<'_, '_>, command: Node<'_>) -> bool {
     line.head(command)
-        .is_none_or(|head| matches!(head.as_str(), "cd" | "pushd" | "popd"))
+        .is_none_or(|head| matches!(head.as_str(), "cd" | "pushd" | "popd" | "time"))
+}
+
+/// Whether opening `redirect` can't fail.
+fn always_opens(line: &Line<'_, '_>, redirect: Node<'_>) -> bool {
+    redirect
+        .child_by_field_name("destination")
+        .is_some_and(|target| node_text(line.source, target) == "/dev/null")
 }
 
 /// Whether the shell that runs `node` has always done the earlier `cd`
@@ -818,7 +1033,8 @@ fn moves_before(command: Node<'_>, node: Node<'_>) -> Option<bool> {
                     return None;
                 }
             }
-            "redirected_statement" => {}
+            // The same for the redirects of a group.
+            "redirected_statement" if inner.kind() == "command" => {}
             "program" | "compound_statement" if contains(outer, node) => return Some(true),
             "compound_statement" => {}
             "subshell" => return Some(contains(outer, node)),
@@ -931,6 +1147,10 @@ impl Program {
     /// Whether the names of the word at `index` may come in any order.
     fn takes_any_order(&self, words: &[Option<Found>], index: usize) -> bool {
         let known = |index: usize| words[index].as_ref();
+        // An option among the names may take the name after it as its value.
+        if known(index).is_none_or(|word| word.words.iter().any(|name| name.starts_with('-'))) {
+            return false;
+        }
         let (values, first) = match self {
             Self::Alike { values } | Self::Last { values } => (*values, 0),
             Self::First { values } => (*values, 1),
@@ -1070,7 +1290,18 @@ impl<'a> Search<'a> {
         search.command = command;
         search.together = match end.as_str() {
             ";" => false,
-            "+" if command.last()? == "{}" => true,
+            "+" if command.last()? == "{}" => {
+                // `find` gives the files in an order of its own, so which one
+                // is the first or the last isn't known.
+                let operands = command[1..].iter().filter(|word| !word.starts_with('-'));
+                match Program::named(command.first()?)? {
+                    Program::Alike { .. } => {}
+                    Program::First { .. } if operands.count() > 1 => {}
+                    Program::Last { .. } if command.iter().any(|word| word == "-t") => {}
+                    _ => return None,
+                }
+                true
+            }
             _ => return None,
         };
         // A `;` or `+` further ahead ends the command there.

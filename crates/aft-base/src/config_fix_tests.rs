@@ -1978,3 +1978,71 @@ fn config_migration_failure_reason_names_the_settings_file() {
     );
     assert!(!notice.contains(" at /:"), "{notice}");
 }
+
+#[test]
+fn settings_approval_keeps_the_user_file_and_translates_its_old_names_in_memory() {
+    use crate::settings_approval::with_approval_for_test;
+
+    // `search_index` is refused on load, `views.idle_checkout_hours` only since 0.65.
+    let _release = feature_config::override_running_release_for_test((0, 65));
+    const OLD: &str =
+        "{\n  // Mine.\n  \"search_index\": false,\n  \"views\": {\"idle_checkout_hours\": 7}\n}\n";
+    let load = |dir: &Path, user: &Path| {
+        with_backup_dir_for_test(&dir.join("data"), || {
+            crate::subc_config::read_local_cortexkit_config_tiers_with_migration(
+                Some(user),
+                &dir.join("project"),
+            )
+        })
+    };
+    for on in [Some(true), None] {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("aft.jsonc");
+        fs::write(&user, OLD).unwrap();
+        let (tiers, migration) = with_approval_for_test(on, || load(dir.path(), &user));
+        assert_eq!(migration, None, "{on:?}: nothing was changed or reported");
+        assert_eq!(fs::read_to_string(&user).unwrap(), OLD, "{on:?}");
+        assert!(!dir.path().join("data").exists(), "{on:?}: no copy either");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "{on:?}");
+
+        let resolved = crate::config_resolve::resolve_config(&tiers);
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        assert!(!resolved.config.indexes.trigram);
+        let catalog =
+            with_approval_for_test(on, || crate::subc_config::catalog_user_config(Some(&user)));
+        assert!(!catalog.unwrap().indexes.trigram, "{on:?}");
+
+        // The same text as after a rewrite, once approval is off.
+        let (rewritten, migration) =
+            with_approval_for_test(Some(false), || load(dir.path(), &user));
+        assert!(matches!(
+            migration,
+            Some(UserConfigMigration::Migrated { .. })
+        ));
+        assert_eq!(rewritten[0].doc, tiers[0].doc, "{on:?}");
+        assert_eq!(fs::read_to_string(&user).unwrap(), tiers[0].doc, "{on:?}");
+    }
+}
+
+#[test]
+fn settings_approval_keeps_a_settings_file_at_its_old_place() {
+    use crate::settings_approval::with_approval_for_test;
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old/aft.jsonc");
+    let new = dir.path().join("new/aft.jsonc");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, TRANSLATED_USER_FILE).unwrap();
+    let relocate = || {
+        with_backup_dir_for_test(&dir.path().join("data"), || {
+            migrate_user_config_to(&old, &new, 1024 * 1024, |path| fs::remove_file(path)).unwrap()
+        })
+    };
+    for on in [Some(true), None] {
+        assert_eq!(with_approval_for_test(on, relocate), None, "{on:?}");
+        assert_eq!(fs::read_to_string(&old).unwrap(), TRANSLATED_USER_FILE);
+        assert!(!new.parent().unwrap().exists(), "{on:?}");
+    }
+    with_approval_for_test(Some(false), relocate).expect("moved");
+    assert!(new.is_file() && !old.exists());
+}

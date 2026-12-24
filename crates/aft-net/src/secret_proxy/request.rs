@@ -10,7 +10,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use secret_rules::location::{
     evaluate_request_with_connect, HeaderField, LabelOutcome, Location, RequestView,
 };
-use secret_rules::material::{check_admissible, encode_for_location};
+use secret_rules::material::{check_admissible, encode_for_location, MaterialRefusal};
 use secret_rules::target::{authority_matches_connect, normalize_request_target, ConnectAuthority};
 use zeroize::Zeroizing;
 
@@ -69,9 +69,8 @@ pub(super) async fn forward(
             &error.label
         };
         if !error.unfilled.is_empty() {
-            let cause = unfilled_cause(&state, &authority);
-            for label in &error.unfilled {
-                state.key_unfilled(label, &authority.host, cause, false);
+            for (label, cause) in &error.unfilled {
+                state.key_unfilled(label, &authority.host, *cause, false);
             }
         } else if let Some(outcome) = error.outcome {
             log_approval_refusal(
@@ -304,7 +303,7 @@ async fn prepare_and_send(
                         |key| {
                             state
                                 .install(label, key)
-                                .map_err(|_| crate::secret::requests::UseError::KeyNotUsable)
+                                .map_err(|_| key_not_installed(label, key))
                         },
                         || async {
                             let connection = connect_upstream(authority, state, ws)
@@ -327,7 +326,7 @@ async fn prepare_and_send(
                     )
                     .await
             } else {
-                Ok(crate::secret::UseAnswer::NotFound)
+                Ok(crate::secret::UseAnswer::NotFound(None))
             };
             (label, answer)
         });
@@ -363,8 +362,13 @@ async fn prepare_and_send(
                 if refusing.load(Ordering::Acquire) => continue,
         };
         unsettled.retain(|name| name != label);
-        if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
-            unfilled.push(label.clone());
+        if let Ok(crate::secret::UseAnswer::NotFound(reason)) = answer {
+            let cause = if state.is_https_port(authority.port) {
+                Cause::NoKey(reason)
+            } else {
+                Cause::Port(authority.port)
+            };
+            unfilled.push((label.clone(), cause));
             if named_in_head(&target, &parts.headers, label) {
                 refusing.store(true, Ordering::Release);
             }
@@ -410,6 +414,9 @@ async fn prepare_and_send(
             }
             Err(crate::secret::requests::UseError::KeyNotUsable) => {
                 return Err(Refusal::for_label(Reason::MaterialInvalid, label))
+            }
+            Err(crate::secret::requests::UseError::KeyTooShort) => {
+                return Err(Refusal::for_label(Reason::MaterialTooShort, label))
             }
             Err(crate::secret::requests::UseError::HostNotReached) => {
                 return Err(Refusal::for_label(Reason::UpstreamConnect, label))
@@ -469,7 +476,7 @@ async fn prepare_and_send(
                     return Err(Refusal::for_label(Reason::LocationMismatch, label));
                 }
                 check_admissible(material.expose(), label, &rule.location)
-                    .map_err(|_| Refusal::for_label(Reason::MaterialInvalid, label))?;
+                    .map_err(|refusal| Refusal::for_label(material_reason(refusal), label))?;
                 state
                     .install(label, material.expose())
                     .map_err(|_| Refusal::for_label(Reason::MaterialInstall, label))?;
@@ -480,12 +487,9 @@ async fn prepare_and_send(
         }
     }
     if refusing.load(Ordering::Acquire) {
-        unfilled.sort_by_key(|label| labels.iter().position(|known| known == label));
-        let reason = match unfilled_cause(state, authority) {
-            Cause::NoKey => Reason::KeyNotFilled,
-            Cause::Port(_) => Reason::HttpsPortOnly,
-        };
-        let mut refusal = Refusal::for_label(reason, &unfilled[0]);
+        unfilled.sort_by_key(|(label, _)| labels.iter().position(|known| known == label));
+        let (label, cause) = &unfilled[0];
+        let mut refusal = Refusal::for_label(cause.reason(), label);
         refusal.unfilled = unfilled;
         return Err(refusal);
     }
@@ -537,8 +541,9 @@ async fn prepare_and_send(
                     .as_ref()
                     .ok_or_else(|| Refusal::new(Reason::MaterialInvalid))?;
                 let encoded = Zeroizing::new(
-                    encode_for_location(material.expose(), &rule.label, &rule.location)
-                        .map_err(|_| Refusal::for_label(Reason::MaterialInvalid, &rule.label))?,
+                    encode_for_location(material.expose(), &rule.label, &rule.location).map_err(
+                        |refusal| Refusal::for_label(material_reason(refusal), &rule.label),
+                    )?,
                 );
                 match &rule.location {
                     Location::Query(_) => query_edits.push((*byte_start, *byte_end, encoded)),
@@ -656,20 +661,31 @@ async fn prepare_and_send(
             state.key_filled(&rule.label, &authority.host);
         }
     }
-    let cause = unfilled_cause(state, authority);
-    for label in &unfilled {
-        state.key_unfilled(label, &authority.host, cause, true);
+    for (label, cause) in &unfilled {
+        state.key_unfilled(label, &authority.host, *cause, true);
     }
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| Refusal::new(Reason::ResponseInvalid))
 }
 
-fn unfilled_cause(state: &State, authority: &ConnectAuthority) -> Cause {
-    if state.is_https_port(authority.port) {
-        Cause::NoKey
-    } else {
-        Cause::Port(authority.port)
+/// Only the length rule has its own reason: it is the one that the person can
+/// act on, with a longer key.
+fn material_reason(refusal: MaterialRefusal) -> Reason {
+    match refusal {
+        MaterialRefusal::TooShort => Reason::MaterialTooShort,
+        MaterialRefusal::Empty
+        | MaterialRefusal::SubstringOfPlaceholder
+        | MaterialRefusal::NonVisibleHeaderByte => Reason::MaterialInvalid,
+    }
+}
+
+/// Why the proxy couldn't prepare to hide this key. Asks the rules that apply
+/// to every location, because a key is hidden before its location is known.
+fn key_not_installed(label: &str, key: &[u8]) -> crate::secret::requests::UseError {
+    match check_admissible(key, label, &Location::Query(String::new())) {
+        Err(MaterialRefusal::TooShort) => crate::secret::requests::UseError::KeyTooShort,
+        _ => crate::secret::requests::UseError::KeyNotUsable,
     }
 }
 

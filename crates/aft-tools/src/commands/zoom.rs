@@ -458,6 +458,36 @@ fn zoom_target_fields(
     Ok((file, symbols, label.unwrap_or(file)))
 }
 
+/// In a confined call, refuse a target the call may not read before anything
+/// resolves, fetches or parses it. `label` is the caller's own spelling.
+fn refuse_unreadable_target(
+    req: &RawRequest,
+    ctx: &AppContext,
+    file: &str,
+    label: &str,
+) -> Result<(), Response> {
+    use crate::context::confinement;
+    if !confinement::active() {
+        return Ok(());
+    }
+    confinement::check_input(ctx, &req.id, req.session(), file).map_err(|response| {
+        if response.data["code"] == "path_outside_confined_root" {
+            confinement::refusal(&req.id, Path::new(label))
+        } else {
+            response
+        }
+    })
+}
+
+/// A lookup of one target answers with these refusals themselves, not with a
+/// batch that holds them.
+fn refuses_whole_lookup(response: &Response) -> bool {
+    matches!(
+        response.data["code"].as_str(),
+        Some("denied_floor" | "path_outside_confined_root")
+    )
+}
+
 fn zoom_target_symbol_names(
     req: &RawRequest,
     ctx: &AppContext,
@@ -534,7 +564,9 @@ fn handle_zoom_targets(
         match zoom_target_fields(target, index) {
             Ok((file, symbols, target_label)) => {
                 any_usable = true;
-                match zoom_target_symbol_names(req, ctx, file, symbols, &mut memo) {
+                let names = refuse_unreadable_target(req, ctx, file, target_label)
+                    .and_then(|()| zoom_target_symbol_names(req, ctx, file, symbols, &mut memo));
+                match names {
                     Ok(names) => {
                         capture::parsed(file, &names);
                         crate::run_tool_call::read_trace::note_symbols(names.len());
@@ -565,7 +597,7 @@ fn handle_zoom_targets(
                             // would see it.
                             // One explicit file also keeps its direct floor refusal.
                             if crate::access_policy::is_access_request(&response)
-                                || (targets.len() == 1 && response.data["code"] == "denied_floor")
+                                || (targets.len() == 1 && refuses_whole_lookup(&response))
                             {
                                 return response;
                             }
@@ -587,7 +619,7 @@ fn handle_zoom_targets(
                             gaps.push(gap);
                         }
                         if crate::access_policy::is_access_request(&response)
-                            || (targets.len() == 1 && response.data["code"] == "denied_floor")
+                            || (targets.len() == 1 && refuses_whole_lookup(&response))
                         {
                             return response;
                         }
@@ -928,6 +960,9 @@ fn zoom_at(req: &RawRequest, ctx: &AppContext, revision: Option<&RevisionSession
         }
     };
     capture::single_target(file);
+    if let Err(refusal) = refuse_unreadable_target(req, ctx, file, file) {
+        return refusal;
+    }
 
     if is_github_read_target(file) {
         if revision.is_some() {

@@ -821,7 +821,7 @@ fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
     // allow rule, and an "always" approval stores the ask's `always` patterns.
     // Users write option values as `git --git-dir=repo *`, so the canonical
     // pattern must spell `--git-dir=repo` the same way, or an allow rule (and
-    // an earlier "always" approval) stops matching and the host asks again.
+    // an earlier "always" approval) stops matching that text.
     let cwd = Path::new(".");
     let scan = |command: &str| {
         scan_with_syntax(
@@ -834,8 +834,14 @@ fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
     };
     let asks = scan("git --git-dir=repo status");
     assert_eq!(asks.len(), 1, "{asks:?}");
-    assert_eq!(asks[0].patterns, ["git --git-dir=repo status"]);
-    assert_eq!(asks[0].always, ["git --git-dir=repo *"]);
+    assert_eq!(
+        asks[0].patterns,
+        ["git --git-dir=repo status", "git status"]
+    );
+    assert_eq!(
+        asks[0].always,
+        ["git status *", "git --git-dir=repo status *"]
+    );
     let asks = scan("git \"--git-dir=repo\" status");
     assert!(
         asks.iter().any(|ask| ask
@@ -849,7 +855,7 @@ fn rule_patterns_keep_equals_signs_in_arguments_unquoted() {
     let asks = scan("nice -n 10 git --git-dir=repo status");
     assert!(
         asks.iter()
-            .any(|ask| ask.patterns == ["git --git-dir=repo status"]),
+            .any(|ask| ask.patterns == ["git --git-dir=repo status", "git status"]),
         "{asks:?}"
     );
     assert!(

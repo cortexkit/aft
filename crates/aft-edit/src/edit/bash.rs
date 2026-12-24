@@ -137,7 +137,7 @@ pub fn find_bash() -> Result<Option<PathBuf>, String> {
     if cfg!(windows) {
         return Ok(None);
     }
-    match which::which("bash") {
+    match crate::effective_path::which("bash") {
         Ok(path) if path.is_absolute() => Ok(Some(path)),
         Ok(_) => Err("bash lookup returned a relative path".into()),
         Err(which::Error::CannotFindBinaryPath) => Ok(None),

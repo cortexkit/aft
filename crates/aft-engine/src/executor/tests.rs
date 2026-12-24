@@ -2104,6 +2104,7 @@ fn starved_bind_promotes_over_pure_reads() {
         force_exclusive: false,
         not_before: None,
         exclusive_attempts: 0,
+        passed_since: None,
         provider_generation: None,
     };
     let read_job = QueuedJob {
@@ -2118,6 +2119,7 @@ fn starved_bind_promotes_over_pure_reads() {
         force_exclusive: false,
         not_before: None,
         exclusive_attempts: 0,
+        passed_since: None,
         provider_generation: None,
     };
     // Read arrived FIRST in arrival order; the starved bind must still win.
@@ -2156,6 +2158,7 @@ fn fresh_bind_does_not_preempt_pure_reads() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2174,6 +2177,7 @@ fn fresh_bind_does_not_preempt_pure_reads() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2209,6 +2213,7 @@ fn maintenance_defers_to_queued_interactive_mutating_anywhere_in_queue() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2227,6 +2232,7 @@ fn maintenance_defers_to_queued_interactive_mutating_anywhere_in_queue() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2522,6 +2528,7 @@ fn remove_cancellable_removes_matching_lane_order_occurrence_not_first() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2540,6 +2547,7 @@ fn remove_cancellable_removes_matching_lane_order_occurrence_not_first() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -2558,6 +2566,7 @@ fn remove_cancellable_removes_matching_lane_order_occurrence_not_first() {
             force_exclusive: false,
             not_before: None,
             exclusive_attempts: 0,
+            passed_since: None,
             provider_generation: None,
         },
     );
@@ -4651,6 +4660,7 @@ fn binds_first_dispatch_preserves_the_general_worker_pool() {
                 force_exclusive: false,
                 not_before: None,
                 exclusive_attempts: 0,
+                passed_since: None,
                 provider_generation: None,
             },
         );

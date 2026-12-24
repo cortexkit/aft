@@ -1,4 +1,5 @@
 use super::*;
+use aft_base::settings_approval::SettingsApproval;
 
 #[derive(Default)]
 pub(super) struct WatcherGap {
@@ -10,7 +11,27 @@ pub(super) struct WatcherGap {
     cleared: tokio::sync::Notify,
 }
 
+/// What this process knows about its connection to the CortexKit service.
+#[derive(Default)]
+pub(super) struct SubcConnection {
+    file: parking_lot::RwLock<Option<PathBuf>>,
+    settings_approval: parking_lot::RwLock<Option<Arc<dyn SettingsApproval>>>,
+}
+
 impl App {
+    /// Set by the module connection for as long as it lasts.
+    #[doc(hidden)]
+    pub fn set_settings_approval(&self, approval: Option<Arc<dyn SettingsApproval>>) {
+        *self.subc_connection.settings_approval.write() = approval;
+    }
+
+    /// The service's answer to whether settings approval is on. `None` without
+    /// a connection to a service that can tell.
+    #[doc(hidden)]
+    pub fn settings_approval(&self) -> Option<Arc<dyn SettingsApproval>> {
+        self.subc_connection.settings_approval.read().clone()
+    }
+
     #[doc(hidden)]
     pub fn install_provider_vault(&self, vault: aft_base::provider_vault::ProviderVault) {
         let _ = self.provider_vault.set(vault);
@@ -18,12 +39,12 @@ impl App {
 
     #[doc(hidden)]
     pub fn set_subc_connection_file(&self, path: PathBuf) {
-        *self.subc_connection_file.write() = Some(path);
+        *self.subc_connection.file.write() = Some(path);
     }
 
     #[doc(hidden)]
     pub fn subc_connection_file(&self) -> Option<PathBuf> {
-        self.subc_connection_file.read().clone()
+        self.subc_connection.file.read().clone()
     }
 }
 
@@ -323,6 +344,16 @@ impl AppContext {
         // already live, so it does not need the attachment scan.
         for checkout in self.watcher_gap_checkouts() {
             checkout.rescan_watcher_gap(|_| {});
+        }
+    }
+
+    /// Has the bound checkouts look, in the background, for changes made
+    /// after they were scanned and before the watcher attached.
+    pub(crate) fn compare_after_watcher_attachment(&self, expected_generation: u64) {
+        if let Some(attached_at) = self.take_watcher_attachment(expected_generation) {
+            for checkout in self.watcher_gap_checkouts() {
+                checkout.compare_after_watcher_start(attached_at);
+            }
         }
     }
 

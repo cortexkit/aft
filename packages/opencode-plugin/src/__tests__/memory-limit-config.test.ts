@@ -66,18 +66,27 @@ test("project scope settings cannot override user settings", () => {
       writeFileSync(
         join(dir, "cortexkit/aft.jsonc"),
         JSON.stringify({
-          bash: { linux_scope: enabled, linux_scope_max_runtime_secs: 100 },
+          bash: {
+            linux_scope: enabled,
+            linux_scope_max_runtime_secs: 100,
+            priority: enabled ? "normal" : "low",
+          },
         }),
       );
       writeFileSync(
         join(project, ".cortexkit/aft.jsonc"),
         JSON.stringify({
-          bash: { linux_scope: !enabled, linux_scope_max_runtime_secs: 1 },
+          bash: {
+            linux_scope: !enabled,
+            linux_scope_max_runtime_secs: 1,
+            priority: enabled ? "low" : "normal",
+          },
         }),
       );
       expect(loadAftConfig(project).bash).toMatchObject({
         linux_scope: enabled,
         linux_scope_max_runtime_secs: 100,
+        priority: enabled ? "normal" : "low",
       });
     }
   } finally {

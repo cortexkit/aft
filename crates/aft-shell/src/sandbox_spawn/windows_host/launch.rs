@@ -104,7 +104,7 @@ struct Payload {
     exit: PathBuf,
 }
 
-pub(crate) fn spawn_supervisor(handles: &TaskIoHandles) -> io::Result<Child> {
+pub(crate) fn spawn_supervisor(handles: &TaskIoHandles, extra_flags: u32) -> io::Result<Child> {
     let executable = std::env::current_exe()?;
     // The verified invocation goes over the supervisor's private inherited
     // pipe, never through a path the shell could reopen after verification.
@@ -120,7 +120,7 @@ pub(crate) fn spawn_supervisor(handles: &TaskIoHandles) -> io::Result<Child> {
             .stderr(Stdio::from(handles.clone_file(TaskArtifact::Stderr)?))
             .spawn_locked()
     };
-    let flags = NO_WINDOW | NEW_PROCESS_GROUP;
+    let flags = NO_WINDOW | NEW_PROCESS_GROUP | extra_flags;
     start(flags | BREAKAWAY_FROM_JOB).or_else(|error| {
         if error.raw_os_error() == Some(5) {
             start(flags)

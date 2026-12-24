@@ -2425,6 +2425,7 @@ async fn consent_head_revocation_during_resolution_is_judged_by_the_new_policy()
         &grant,
         &grant,
         None,
+        false,
     )
     .unwrap() else {
         panic!("expected a fresh ask");

@@ -304,6 +304,13 @@ mod sealed_text_transport_tests {
         release_fails: bool,
     }
     impl super::super::consent::ConsentTransport for StrictCards {
+        fn owns_card_check_setting(
+            &self,
+            _: Duration,
+        ) -> super::super::consent::presence::CapabilityFuture {
+            Box::pin(async { true })
+        }
+
         fn call(
             &self,
             call: super::super::consent::ConsentCall,
@@ -570,6 +577,7 @@ mod sealed_text_transport_tests {
                 ]
             );
             assert_eq!(calls[0].params["inputs"], json!([key.input()]));
+            assert!(calls[0].params.get("everyday").is_none());
             assert_eq!(calls[2].params, json!({"elicitation_id": "el_1"}));
             for call in calls.iter() {
                 assert_eq!(call.scope.scope_epoch, Some(7));

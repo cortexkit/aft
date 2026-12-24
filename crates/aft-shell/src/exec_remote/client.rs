@@ -95,6 +95,9 @@ pub struct ExecRemoteClient {
     consumer: Arc<SubcConsumer>,
     identity: BindIdentity,
     route: Arc<SharedRoute>,
+    /// This job's place, if the connection serves other jobs too.
+    #[cfg(unix)]
+    _place: Option<Arc<connections::Place>>,
 }
 
 struct SharedRoute {
@@ -217,6 +220,29 @@ impl ExecRemoteClient {
         Self::from_consumer(Arc::new(consumer), identity).await
     }
 
+    /// Like [`Self::connect`], on a connection that serves other jobs too. Only
+    /// for the workers that run on [`connections::runtime`].
+    #[cfg(unix)]
+    pub(crate) async fn connect_shared(
+        connection_file: &Path,
+        identity: BindIdentity,
+    ) -> Result<Self, Error> {
+        let (place, consumer) = connections::place(connection_file)
+            .await
+            .map_err(Error::Connection)?;
+        match Self::from_consumer(consumer, identity).await {
+            Ok(client) => Ok(Self {
+                _place: Some(Arc::new(place)),
+                ..client
+            }),
+            Err(error) => {
+                // The caller tries again and must not meet a dead connection.
+                place.retire();
+                Err(error)
+            }
+        }
+    }
+
     /// Reuse AFT's existing authenticated connection and daemon route machinery.
     pub async fn from_consumer(
         consumer: Arc<SubcConsumer>,
@@ -232,6 +258,8 @@ impl ExecRemoteClient {
                 current: RwLock::new(Arc::new(route)),
                 reopening: Mutex::new(()),
             }),
+            #[cfg(unix)]
+            _place: None,
         })
     }
 

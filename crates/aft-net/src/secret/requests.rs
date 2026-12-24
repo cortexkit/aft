@@ -43,9 +43,11 @@ pub(crate) enum UseError {
     Unavailable,
     Indeterminate,
     InvalidPlan(&'static str),
-    /// The vault released the key, but AFT can't hide this key in the
-    /// command's output, for example because it's too short.
+    /// The vault released the key, but AFT can't use it, for example because
+    /// AFT couldn't hide it in the command's output.
     KeyNotUsable,
+    /// The released key is shorter than AFT can hide in the command's output.
+    KeyTooShort,
     /// The host didn't answer when AFT connected again after the approval.
     HostNotReached,
     /// The vault asked for the same approval again after the person allowed it.

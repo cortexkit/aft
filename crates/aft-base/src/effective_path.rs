@@ -3,11 +3,17 @@
 //! Daemon launches can inherit a system-only PATH that misses the user's package
 //! managers and version-manager shims. AFT initializes this module before any
 //! helper threads start so later subprocesses inherit the same PATH a login
-//! terminal would provide.
+//! terminal would provide. The serving process reads the path again after the
+//! person changed it (see `reread`). It can't export the new one, because
+//! other threads may be reading the environment, so code that needs the search
+//! path asks this module and not the process environment.
 
 #[cfg(unix)]
 use crate::process_spawn::CommandExt as _;
 use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 #[cfg(unix)]
@@ -17,7 +23,7 @@ use std::fs::File;
 #[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(unix)]
 use std::process::{Child, Command, Stdio};
 #[cfg(unix)]
@@ -35,8 +41,13 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
+mod reread;
+
 #[cfg(not(unix))]
-static EFFECTIVE_PATH: OnceLock<OsString> = OnceLock::new();
+static EFFECTIVE_PATH: std::sync::Mutex<Option<&'static OsStr>> = std::sync::Mutex::new(None);
+
+/// How often the path has changed since AFT started.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 #[derive(Clone, Debug)]
@@ -46,6 +57,9 @@ struct PathState {
     shell: String,
     elapsed: Duration,
     cache_path: PathBuf,
+    start_files: reread::StartFiles,
+    /// The start files when this path was read from them.
+    seen: Vec<reread::StampedFile>,
     refresh_started: bool,
     log_emitted: bool,
 }
@@ -101,10 +115,107 @@ fn initialize_path(_refresh_cached_path: bool) -> &'static OsStr {
         }
         if _refresh_cached_path {
             spawn_cached_path_refresh(inherited.as_deref());
+            watch_start_files(inherited.unwrap_or_default());
         }
+    }
+    #[cfg(windows)]
+    if _refresh_cached_path {
+        reread::start_from_registry(path);
     }
 
     path
+}
+
+#[cfg(unix)]
+fn watch_start_files(inherited: OsString) {
+    let guard = EFFECTIVE_PATH_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(state) = guard.as_ref() else {
+        return;
+    };
+    let source = reread::Source {
+        files: state.start_files.clone(),
+        seen: state.seen.clone(),
+        inherited,
+        cache_path: state.cache_path.clone(),
+    };
+    drop(guard);
+    reread::start(source);
+}
+
+/// Take over a path that was read again.
+fn publish(path: OsString) {
+    let folders = |path: &OsStr| std::env::split_paths(path).count();
+    let new = folders(&path);
+    let old = {
+        #[cfg(unix)]
+        let mut guard = EFFECTIVE_PATH_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(unix)]
+        let current = guard.as_mut().map(|state| &mut state.path);
+        #[cfg(not(unix))]
+        let mut guard = EFFECTIVE_PATH
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        #[cfg(not(unix))]
+        let current = guard.as_mut();
+        let Some(current) = current.filter(|current| **current != path) else {
+            return;
+        };
+        let old = folders(current);
+        // Callers keep the text for as long as they like. It changes only
+        // when the person edits it, so the old texts don't add up.
+        *current = Box::leak(path.into_boxed_os_str());
+        GENERATION.fetch_add(1, Ordering::Release);
+        old
+    };
+    log::info!("search path read again after a change: {new} folders, before {old}");
+}
+
+/// How often the search path has changed since AFT started. A cache that
+/// remembers a program it did not find is out of date once this changes.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// The search path if it changed since AFT started, for a child that would
+/// otherwise inherit the old one from AFT's own environment.
+pub fn changed_path() -> Option<&'static OsStr> {
+    reread::check();
+    (generation() != 0).then(effective_path)
+}
+
+/// The search path for finding programs: AFT's own `PATH`, or the one that
+/// was read again since.
+pub fn search_path() -> Option<OsString> {
+    changed_path()
+        .map(OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"))
+}
+
+/// AFT's own environment with [`search_path`] in it, as a child would get it.
+pub fn environment() -> impl Iterator<Item = (OsString, OsString)> {
+    let changed = changed_path();
+    // Windows spells it `Path` and ignores case.
+    let is_path =
+        |name: &OsStr| name == "PATH" || cfg!(windows) && name.eq_ignore_ascii_case("PATH");
+    std::env::vars_os()
+        .filter(move |(name, _)| changed.is_none() || !is_path(name))
+        .chain(changed.map(|path| ("PATH".into(), path.to_os_string())))
+}
+
+/// [`which::which`] with [`search_path`].
+pub fn which(program: impl AsRef<OsStr>) -> which::Result<PathBuf> {
+    match changed_path() {
+        Some(path) => which::which_in(
+            program,
+            Some(path),
+            std::env::current_dir().unwrap_or_default(),
+        ),
+        None => which::which(program),
+    }
 }
 
 /// Emit the single startup record after logging has been initialized.
@@ -140,6 +251,7 @@ pub fn log_startup_probe_result() {
 /// Configure the child environment before resolving its executable with [`CommandBuilder::build`].
 #[cfg(unix)]
 pub fn new_command<S: AsRef<OsStr>>(program: S) -> CommandBuilder {
+    reread::check();
     command_with_path(program.as_ref(), effective_path())
 }
 
@@ -327,21 +439,27 @@ fn script_interpreter_is_available(script: &Path) -> bool {
 }
 
 /// On Windows the process PATH is already correct (registry-backed
-/// environment block); pass through without touching the child env.
+/// environment block), so the child env is touched only once the registry has
+/// a different one.
 #[cfg(not(unix))]
 pub fn new_command<S: AsRef<OsStr>>(program: S) -> CommandBuilder {
-    CommandBuilder::new(program.as_ref())
+    let mut builder = CommandBuilder::new(program.as_ref());
+    if let Some(path) = changed_path() {
+        builder.env("PATH", path);
+    }
+    builder
 }
 
 /// Return the cached PATH that subprocesses should inherit.
 ///
-/// On Windows this is the process PATH unchanged: Windows daemon environments
-/// already receive PATH from the registry-backed environment block.
+/// On Windows this is the process PATH until the registry changes: Windows
+/// daemon environments receive PATH from the registry-backed environment block.
 #[cfg(not(unix))]
 pub fn effective_path() -> &'static OsStr {
     EFFECTIVE_PATH
-        .get_or_init(compute_effective_path)
-        .as_os_str()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_or_insert_with(|| Box::leak(compute_effective_path().into_boxed_os_str()))
 }
 
 #[rustfmt::skip]
@@ -379,16 +497,27 @@ pub fn effective_path() -> &'static OsStr {
 
     let started = Instant::now();
     let current = std::env::var_os("PATH").unwrap_or_default();
-    let home = crate::environment::non_empty_os_var("HOME");
     // Use the normal process-state resolver. It is available before the app is
     // constructed, so no early XDG-only fallback can split this cache from AFT's
     // configured storage root.
     let cache_path = effective_path_cache_path();
     let candidates = login_shell_candidates();
+    let start_files = reread::StartFiles::of(
+        candidates
+            .first()
+            .map_or(Path::new("/bin/sh"), PathBuf::as_path),
+    );
+    // Before the shell reads the files, so that a later change isn't missed.
+    let mut seen = start_files.stamp();
 
     let (login_path, source, shell) = read_effective_path_cache(&cache_path)
         .filter(|cache| cache_matches_current_shell(cache, &candidates))
-        .map(|cache| {
+        .map(|mut cache| {
+            // The cache is accepted without comparing every start file. A
+            // difference in the others makes the first check read them.
+            if !cache.start_files.is_empty() {
+                seen = std::mem::take(&mut cache.start_files);
+            }
             (
                 cache
                     .path
@@ -405,6 +534,7 @@ pub fn effective_path() -> &'static OsStr {
                 path: result.path.as_deref().and_then(cacheable_login_path),
                 probed_at_unix: unix_timestamp_secs(),
                 inputs: shell_startup_inputs(&result.shell),
+                start_files: seen.clone(),
             };
             let _ = write_effective_path_cache(&cache_path, &cache);
             let source = if result.path.is_some() {
@@ -415,11 +545,7 @@ pub fn effective_path() -> &'static OsStr {
             (result.path, source, cache.shell)
         });
 
-    let merged = login_path
-        .as_deref()
-        .map(|path| merge_current_and_login_path(&current, path))
-        .unwrap_or_else(|| current.clone());
-    let enriched = append_missing_standard_dirs(&merged, home.as_deref(), |dir| dir.is_dir());
+    let enriched = complete_path(&current, login_path.as_deref());
     let path = Box::leak(enriched.into_boxed_os_str());
     *guard = Some(PathState {
         path,
@@ -427,10 +553,24 @@ pub fn effective_path() -> &'static OsStr {
         shell,
         elapsed: started.elapsed(),
         cache_path,
+        start_files,
+        seen,
         refresh_started: false,
         log_emitted: false,
     });
     path
+}
+
+/// The path AFT was started with, the login shell's folders that it lacks, and
+/// the usual tool folders that exist.
+#[cfg(unix)]
+fn complete_path(current: &OsStr, login: Option<&OsStr>) -> OsString {
+    let merged = login.map_or_else(
+        || current.to_os_string(),
+        |login| merge_current_and_login_path(current, login),
+    );
+    let home = crate::environment::non_empty_os_var("HOME");
+    append_missing_standard_dirs(&merged, home.as_deref(), |dir| dir.is_dir())
 }
 
 #[cfg(windows)]
@@ -517,6 +657,17 @@ fn probe_login_shell_path_with_budgets(
     probe_timeout: Duration,
     total_budget: Duration,
 ) -> LoginPathProbe {
+    probe_login_shells(None, probe_timeout, total_budget)
+}
+
+/// Ask the login shell, or the usual ones after it, for its path. `base` is the
+/// path the shell itself starts with; without it, the shell inherits AFT's.
+#[cfg(unix)]
+fn probe_login_shells(
+    base: Option<&OsStr>,
+    probe_timeout: Duration,
+    total_budget: Duration,
+) -> LoginPathProbe {
     let candidates = login_shell_candidates();
     let fallback_shell = candidates
         .first()
@@ -530,8 +681,8 @@ fn probe_login_shell_path_with_budgets(
             break;
         }
         let timeout = probe_timeout.min(deadline.saturating_duration_since(now));
-        if let Some(path) =
-            probe_login_shell_path_once(&shell, timeout).and_then(|path| filter_login_path(&path))
+        if let Some(path) = probe_login_shell_path_once(&shell, base, timeout)
+            .and_then(|path| filter_login_path(&path))
         {
             // Cache against the requested shell, not a fallback that happened
             // to answer this probe. Otherwise a hanging $SHELL would pay its
@@ -592,8 +743,15 @@ fn set_nonblocking<F: AsRawFd>(file: &F) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn probe_login_shell_path_once(shell: &Path, timeout: Duration) -> Option<OsString> {
+fn probe_login_shell_path_once(
+    shell: &Path,
+    base: Option<&OsStr>,
+    timeout: Duration,
+) -> Option<OsString> {
     let mut command = Command::new(shell);
+    if let Some(base) = base {
+        command.env("PATH", base);
+    }
 
     command
         .arg(probe_shell_flags(shell))
@@ -856,7 +1014,12 @@ struct EffectivePathCache {
     shell: String,
     path: Option<String>,
     probed_at_unix: u64,
+    /// The files whose change makes the next start ask the shell again.
     inputs: Vec<EffectivePathInput>,
+    /// Every start file, for the comparisons while AFT runs. Older caches
+    /// don't have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    start_files: Vec<EffectivePathInput>,
 }
 
 #[cfg(unix)]
@@ -941,24 +1104,19 @@ fn shell_startup_inputs(shell: &Path) -> Vec<EffectivePathInput> {
         };
         files.extend(names.iter().map(|name| home.join(name)));
     }
-    files
-        .into_iter()
-        .map(|file| match std::fs::metadata(&file) {
-            Ok(metadata) => EffectivePathInput {
-                file: file.to_string_lossy().into_owned(),
-                mtime_ns: Some(
-                    i128::from(metadata.mtime()) * 1_000_000_000
-                        + i128::from(metadata.mtime_nsec()),
-                ),
-                size: Some(metadata.len()),
-            },
-            Err(_) => EffectivePathInput {
-                file: file.to_string_lossy().into_owned(),
-                mtime_ns: None,
-                size: None,
-            },
-        })
-        .collect()
+    files.into_iter().map(stamp_file).collect()
+}
+
+#[cfg(unix)]
+fn stamp_file(file: PathBuf) -> EffectivePathInput {
+    let metadata = std::fs::metadata(&file).ok();
+    EffectivePathInput {
+        file: file.to_string_lossy().into_owned(),
+        mtime_ns: metadata.as_ref().map(|metadata| {
+            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec())
+        }),
+        size: metadata.map(|metadata| metadata.len()),
+    }
 }
 
 #[cfg(unix)]
@@ -972,6 +1130,11 @@ fn unix_timestamp_secs() -> u64 {
 /// Refresh a cache from the helper process without mutating its environment.
 #[cfg(unix)]
 pub fn refresh_login_shell_path_cache(cache_path: &Path) -> Result<(), String> {
+    let candidates = login_shell_candidates();
+    let start_files = candidates
+        .first()
+        .map(|shell| reread::StartFiles::of(shell).stamp())
+        .unwrap_or_default();
     let result = probe_login_shell_path();
     let cache = EffectivePathCache {
         schema: EFFECTIVE_PATH_CACHE_SCHEMA,
@@ -979,6 +1142,7 @@ pub fn refresh_login_shell_path_cache(cache_path: &Path) -> Result<(), String> {
         path: result.path.as_deref().and_then(cacheable_login_path),
         probed_at_unix: unix_timestamp_secs(),
         inputs: shell_startup_inputs(&result.shell),
+        start_files,
     };
     write_effective_path_cache(cache_path, &cache)
         .map_err(|error| format!("write {}: {error}", cache_path.display()))
@@ -1349,13 +1513,13 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    struct EnvVarGuard {
+    pub(super) struct EnvVarGuard {
         key: &'static str,
         old_value: Option<OsString>,
     }
 
     impl EnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
+        pub(super) fn set(key: &'static str, value: &str) -> Self {
             let old_value = std::env::var_os(key);
             std::env::set_var(key, value);
             Self { key, old_value }
@@ -1372,7 +1536,7 @@ mod tests {
         }
     }
 
-    fn write_executable_shim(path: &Path, body: &str) {
+    pub(super) fn write_executable_shim(path: &Path, body: &str) {
         crate::executable_cache::write_executable(path, body.as_bytes()).unwrap();
     }
 
@@ -1454,7 +1618,7 @@ eval "$2"
         // Success-asserting probe tests use a generous budget: the production
         // 3s timeout is a startup-cost bound, and a loaded machine can push a
         // real shim spawn past it, which reads as a false test failure.
-        let probed = probe_login_shell_path_once(&shell, TEST_PROBE_SUCCESS_TIMEOUT);
+        let probed = probe_login_shell_path_once(&shell, None, TEST_PROBE_SUCCESS_TIMEOUT);
 
         assert_eq!(
             probed,
@@ -1580,7 +1744,7 @@ eval "$2"
                         read_byte(closed_read);
                     }
                 },
-                || probe_login_shell_path_once(&shell, Duration::from_secs(10)),
+                || probe_login_shell_path_once(&shell, None, Duration::from_secs(10)),
             );
             if busy_retries.get() == 0 {
                 // The probe never saw the file busy, so the child was never
@@ -1621,6 +1785,7 @@ eval "$2"
             path: None,
             probed_at_unix: unix_timestamp_secs(),
             inputs: shell_startup_inputs(&shell),
+            start_files: Vec::new(),
         };
         assert!(!cache_matches_current_shell(&cache, &[shell]));
     }
@@ -1659,7 +1824,7 @@ eval "$2"
         );
 
         let started = Instant::now();
-        let probed = probe_login_shell_path_once(&shell, LOGIN_SHELL_PATH_PROBE_TIMEOUT);
+        let probed = probe_login_shell_path_once(&shell, None, LOGIN_SHELL_PATH_PROBE_TIMEOUT);
 
         assert!(probed.is_none());
         // Upper bound proves the 3s timeout fired instead of waiting out the
@@ -1695,6 +1860,7 @@ eval "$2"
             path: Some("/custom/bin:/usr/bin:/bin".to_string()),
             probed_at_unix: unix_timestamp_secs(),
             inputs: shell_startup_inputs(&shell),
+            start_files: Vec::new(),
         };
 
         write_effective_path_cache(&cache_path, &cache).unwrap();
@@ -1711,7 +1877,9 @@ eval "$2"
         let current = OsStr::new("/usr/bin:/bin");
         let missing_shell = Path::new("/nonexistent/shell");
 
-        assert!(probe_login_shell_path_once(missing_shell, Duration::from_millis(10)).is_none());
+        assert!(
+            probe_login_shell_path_once(missing_shell, None, Duration::from_millis(10)).is_none()
+        );
 
         let enriched = append_missing_standard_dirs(current, Some(home.as_os_str()), |dir| {
             dir == Path::new("/home/alice/.bun/bin")

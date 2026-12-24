@@ -705,7 +705,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn older_landlock_signal_scope_is_reported_not_enforced() {
-        for effective_abi in [landlock::ABI::V3, landlock::ABI::V4, landlock::ABI::V5] {
+        for effective_abi in [landlock::ABI::V1, landlock::ABI::V2, landlock::ABI::V5] {
             let status = linux_support_status(
                 &bubblewrap_probe::Bubblewrap::Missing,
                 cortexkit_sandbox::landlock::AppliedLandlock {

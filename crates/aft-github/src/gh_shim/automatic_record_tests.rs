@@ -230,7 +230,177 @@ fn a_bot_survives_two_processes_that_write_at_the_same_moment() {
                 });
             }
         });
+        // On a slow disk, one may still wait for the other's lock. Until then
+        // the bot is new, and only the process that read its list knows it.
+        assert!(one.names_bot_of(REPO), "round {round}");
+        written(&one);
         assert!(known::Bots::read(root).has(REPO), "round {round}");
+        written(&two);
+        assert!(known::Bots::read(root).has(REPO), "round {round}");
+    }
+}
+
+type Owners = super::super::live_owners::LiveOwners;
+
+fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !holds() {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn written(owners: &Owners) {
+    eventually("the files are written", || owners.is_written_for_test());
+}
+
+/// Another process that keeps the lock while its disk is slow.
+fn other_process_locks(root: &Path) -> fs::File {
+    let lock = fs::File::open(root.join("gh-live-owners.lock")).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+/// It has looked at the files and is about to write. An older list that is
+/// written now would go over its newer one, or the other way round.
+#[test]
+fn a_process_that_doesnt_get_the_lock_writes_only_after_it() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    let path = root.join(FILE_NAME);
+    let (one, two) = (process(root), process(root));
+    reads(&one, 3, &[]);
+    reads(&two, 3, &[]);
+    let before = fs::read(&path).unwrap();
+    let held = other_process_locks(root);
+    reads(&two, 4, &[OTHER_REPO]);
+    two.restore_file();
+    assert_eq!(fs::read(&path).unwrap(), before, "nothing without the lock");
+    assert!(two.names_bot_of(OTHER_REPO), "it uses its own list itself");
+    let newer =
+        r#"{"format_version":1,"generation":5,"repositories":{"example/project":"agent-one"}}"#;
+    fs::write(&path, newer).unwrap();
+    drop(held);
+    written(&two);
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
+    assert!(two.names_bot_of(REPO), "it takes the newer list over");
+    // Without a newer one, its own list is written by itself.
+    let held = other_process_locks(root);
+    reads(&two, 6, &[OTHER_REPO]);
+    assert!(!known::Bots::read(root).has(OTHER_REPO));
+    drop(held);
+    eventually("the new list", || known::Bots::read(root).has(OTHER_REPO));
+}
+
+#[test]
+fn a_shell_knows_the_bots_that_its_daemon_couldnt_write_yet() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(3, &[OTHER_REPO]));
+    let unwritten = || {
+        let variables = shell_environment();
+        let value = variables.iter().find(|(name, _)| *name == UNWRITTEN_ENV);
+        value.map(|(_, value)| value.clone())
+    };
+    assert_eq!(unwritten(), None);
+    let held = other_process_locks(computer.root());
+    computer.answers(list(5, &[REPO, OTHER_REPO]));
+    assert_eq!(unwritten().as_deref(), Some("5 example/project"));
+    assert_eq!(run_command(&comment_on(REPO)), untouched());
+    let _shell = Env::set(UNWRITTEN_ENV, unwritten().as_deref().map(OsStr::new));
+    unread(
+        &computer,
+        "only the daemon that started this shell knows the bot",
+    );
+    assert_eq!(run_command(&comment_on("example/none")), untouched());
+    drop(held);
+    written(&for_root(computer.root()));
+    assert_eq!(unwritten(), None);
+    refused(&comment_on(REPO));
+    // A long-running shell follows the next list.
+    computer.answers(list(6, &[OTHER_REPO]));
+    assert_eq!(run_command(&comment_on(REPO)), untouched());
+    // Any other value is no reason to let a write through.
+    let _damaged = Env::set(UNWRITTEN_ENV, Some(OsStr::new("x")));
+    unread(&computer, "damaged");
+}
+
+/// The bot is always in one of the two files, but not always in the same.
+#[test]
+fn a_shell_never_misses_a_bot_that_moves_between_the_files() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    computer.answers(list(1, &[REPO]));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        if !known::Bots::read(root).has(REPO) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+            })
+            .collect();
+        for round in 1..60 {
+            // The older list waits for its confirmation, then a newer one comes.
+            computer.answers(list(round - 1, &[]));
+            assert!(root.join(KNOWN_FILE).exists());
+            computer.answers(list(round + 1, &[REPO]));
+            assert!(!root.join(KNOWN_FILE).exists());
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            assert!(reader.join().unwrap(), "a shell saw no bot");
+        }
+    });
+}
+
+/// Service Connections is behind after a start and gives both processes an old
+/// list. One of them never saw the newer list.
+#[test]
+fn an_older_answer_doesnt_drop_a_bot_that_only_the_other_process_knew() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    let root = computer.root();
+    let has = || known::Bots::read(root).has(REPO);
+    let (one, two) = (process(root), process(root));
+    reads(&two, 3, &[]);
+    reads(&one, 5, &[REPO]);
+    reads(&one, 4, &[]);
+    assert!(has());
+    reads(&two, 4, &[]);
+    assert!(has(), "the older list isn't confirmed yet");
+    let later = std::time::Instant::now() + Duration::from_secs(61);
+    two.answered_at(&std::sync::Arc::new(list(4, &[])), later);
+    two.restore_file();
+    assert!(!has());
+}
+
+/// A link that leads nowhere can't be read, whoever runs the test.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cant_be_read_may_hold_any_bot_until_the_next_answer() {
+    let _lock = crate::test_env::process_env_lock();
+    for name in [FILE_NAME, KNOWN_FILE] {
+        let computer = Automatic::new();
+        let root = computer.root();
+        let owners = process(root);
+        reads(&owners, 3, &[]);
+        let _ = fs::remove_file(root.join(name));
+        std::os::unix::fs::symlink("nowhere", root.join(name)).unwrap();
+        for _ in 0..2 {
+            unread(&computer, name);
+            owners.restore_file();
+        }
+        assert!(owners.knows_a_bot());
+        reads(&owners, 3, &[]);
+        assert_eq!(run_command(&comment_on(REPO)), untouched(), "{name}");
     }
 }
 

@@ -368,8 +368,18 @@ fn a_bind_during_a_git_retry_is_answered_from_the_last_bind() {
                         "another repository",
                     ],
                 );
-                fs::rename(project.root.join(".git"), project.root.join("old-git")).unwrap();
-                fs::rename(other.root.join(".git"), project.root.join(".git")).unwrap();
+                // Windows refuses the move while a Git process of the retry, or a
+                // virus scanner, has a file in the folder open.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let move_folder = |from: &Path, to: &Path| {
+                    while let Err(error) = fs::rename(from, to) {
+                        assert!(cfg!(windows) && Instant::now() < deadline, "{error}");
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                let git_folder = project.root.join(".git");
+                move_folder(&git_folder, &project.root.join("old-git"));
+                move_folder(&other.root.join(".git"), &git_folder);
                 project.configure("third");
             }
 

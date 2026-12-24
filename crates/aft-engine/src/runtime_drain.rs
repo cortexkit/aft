@@ -1741,6 +1741,7 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
     }
     ctx.record_checkout_pending_watcher_gap();
     ctx.rescan_after_standalone_watcher_attachment(configure_generation);
+    ctx.compare_after_watcher_attachment(configure_generation);
     // Off-loop queries run concurrently with maintenance. An empty pass moves
     // no events, so it must not mark their answer incomplete. Leave later
     // arrivals in the channel for the next guarded pass.

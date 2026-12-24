@@ -645,3 +645,456 @@ fn the_operator_bypass_with_bot_credentials_present_is_refused_with_nothing_sent
     assert!(!rig.paths.bypass_audit.exists());
     assert!(*rig.daemon.connections.lock().unwrap() == 0);
 }
+
+const BYPASS_NOW: u64 = 1_700_000_000;
+
+fn assert_no_repo_flag(argv: &[OsString]) {
+    for arg in argv {
+        let value = arg.to_str().unwrap();
+        assert!(
+            !matches!(value, "--repo" | "-R")
+                && !value.starts_with("--repo=")
+                && !value.starts_with("-R="),
+            "shim-only repository flag reached upstream gh: {argv:?}"
+        );
+    }
+}
+
+fn assert_bypass_audit_records(paths: &StatePaths, expected: &[(u64, &str, &str)]) {
+    let (records, error) = read_bypass_audit(paths);
+    assert!(error.is_none(), "{error:?}");
+    let records = records.expect("readable bypass audit");
+    assert_eq!(records.len(), expected.len());
+    let want: Vec<Value> = expected
+        .iter()
+        .map(|(at, tuple, repository)| {
+            json!({
+                "as_of_unix_secs": at,
+                "tuple": tuple,
+                "repository": repository,
+            })
+        })
+        .collect();
+    let got: Vec<Value> = records
+        .iter()
+        .map(super::tests::audit_action_fields)
+        .collect();
+    assert_eq!(got, want);
+}
+
+#[test]
+fn operator_bypass_runs_review_thread_mutations_as_operator_with_audit() {
+    let rig = Rig::new();
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    let cases = [
+        (
+            os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]),
+            os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]),
+            REVIEW_THREAD_RESOLVE_TUPLE,
+            Some("cortexkit/aft"),
+        ),
+        (
+            os_args(&[
+                "api",
+                "graphql",
+                "-X",
+                "POST",
+                "-f",
+                UNRESOLVE_VARIABLE,
+                "-f",
+                &format!("id={OWN_THREAD}"),
+                "--repo",
+                "cortexkit/aft",
+            ]),
+            os_args(&[
+                "api",
+                "graphql",
+                "-X",
+                "POST",
+                "-f",
+                UNRESOLVE_VARIABLE,
+                "-f",
+                &format!("id={OWN_THREAD}"),
+            ]),
+            REVIEW_THREAD_UNRESOLVE_TUPLE,
+            None,
+        ),
+        (
+            os_args(&[
+                "api",
+                "graphql",
+                "-f",
+                UNRESOLVE_VARIABLE,
+                "-F",
+                &format!("id={OWN_THREAD}"),
+                "--repo=cortexkit/aft",
+                "--jq",
+                ".data",
+            ]),
+            os_args(&[
+                "api",
+                "graphql",
+                "-f",
+                UNRESOLVE_VARIABLE,
+                "-F",
+                &format!("id={OWN_THREAD}"),
+                "--jq",
+                ".data",
+            ]),
+            REVIEW_THREAD_UNRESOLVE_TUPLE,
+            None,
+        ),
+    ];
+    let mut audited = Vec::new();
+    for (index, (raw, expected_forwarded, expected_tuple, gh_repo)) in cases.into_iter().enumerate()
+    {
+        let _gh_repo = Env::set("GH_REPO", gh_repo);
+        let classification = classify(&raw, &rig.manifest, "linux");
+        assert!(
+            matches!(&classification, Classification::Governed { tuple, .. } if tuple == expected_tuple),
+            "{raw:?}"
+        );
+        let status = dispatch_r3(
+            &raw,
+            classification,
+            &rig.manifest,
+            &rig.paths,
+            &rung(),
+            &binding(),
+            BYPASS_NOW,
+            |forwarded| {
+                assert_eq!(forwarded, expected_forwarded.as_slice(), "{raw:?}");
+                assert_no_repo_flag(forwarded);
+                audited.push((BYPASS_NOW, expected_tuple, "cortexkit/aft"));
+                // The audit line is durable before upstream gh starts.
+                assert_bypass_audit_records(&rig.paths, &audited);
+                73
+            },
+        );
+        assert_eq!(
+            status, 73,
+            "case {index}: review-thread bypass did not run upstream"
+        );
+    }
+    assert_eq!(audited.len(), 3);
+    assert!(
+        rig.bot_requests().is_empty(),
+        "no bot write is relayed under bypass"
+    );
+    assert_eq!(rig.writes.lock().unwrap().len(), 0);
+    assert_eq!(*rig.daemon.connections.lock().unwrap(), 0);
+}
+
+#[test]
+fn operator_bypass_full_entry_reaches_native_gh_on_a_bound_repository() {
+    use super::speech_policy_tests::RunWithFixture;
+
+    let _lock = crate::test_env::process_env_lock();
+    let manifest = super::tests::on_this_system(v22_tests::manifest());
+    let fixture = RunWithFixture::new(&manifest);
+    let _clean = [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "AFT_GH_SHIM_WORKER",
+        "AFT_GH_READ_SOCKET",
+        "AFT_GH_READ_CAPABILITY_FILE",
+    ]
+    .map(|key| Env::set(key, None));
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    let _repo = Env::set("GH_REPO", None);
+
+    let connection = fixture.paths.root.join("subc-connection.json");
+    fs::write(&connection, "{}").unwrap();
+    let config = crate::subc_config::cortexkit_user_config_path().unwrap();
+    fs::write(
+        &config,
+        serde_json::to_vec(&json!({
+            "github": { "shim": true },
+            "subc": { "connection_file": connection },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let args = os_args(&[
+        "api",
+        "graphql",
+        "-f",
+        LIVE_RESOLVE_QUERY,
+        "--repo",
+        "cortexkit/aft",
+    ]);
+    let target = TargetRepository::from_invocation(&args);
+    let cwd = std::env::current_dir().unwrap();
+    let provenance = RungRecordProvenance::for_target(&target, &cwd);
+    let record =
+        RungDetermination::r3(unix_seconds(), manifest.manifest_version, &provenance).record;
+    write_rung_record_silently(&fixture.paths, &record);
+
+    let mut native_calls = 0;
+    let status = run_with(
+        &args,
+        |forwarded| {
+            native_calls += 1;
+            assert_eq!(
+                forwarded,
+                os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]).as_slice()
+            );
+            assert!(
+                fixture.paths.bypass_audit.exists(),
+                "the audit line must be written before native gh runs"
+            );
+            71
+        },
+        |_, _, _, _| Ok(None),
+    );
+    assert_eq!(status, 71, "upstream operator gh's exit code is returned");
+    assert_eq!(native_calls, 1);
+    let (records, error) = read_bypass_audit(&fixture.paths);
+    assert!(error.is_none(), "{error:?}");
+    let records = records.unwrap();
+    assert_eq!(records.len(), 1);
+    let mut action = super::tests::audit_action_fields(&records[0]);
+    let stamped = action["as_of_unix_secs"].as_u64().unwrap_or(0);
+    assert!(stamped >= record.as_of_unix_secs, "{stamped}");
+    action["as_of_unix_secs"] = json!(0);
+    assert_eq!(
+        action,
+        json!({
+            "as_of_unix_secs": 0,
+            "tuple": REVIEW_THREAD_RESOLVE_TUPLE,
+            "repository": "cortexkit/aft",
+        })
+    );
+}
+
+#[test]
+fn operator_bypass_keeps_lookalikes_and_undeclared_lists_refused() {
+    let rig = Rig::new();
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    let query = |document: &str| format!("query={document}");
+    let r = |document: &str| os_args(&["api", "graphql", "-f", &query(document)]);
+    let two_fields = r(
+        r#"mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+    );
+    let two_thread_fields = r(
+        r#"mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } unresolveReviewThread(input: {threadId: "PRRT_b"}) { thread { id } } }"#,
+    );
+    let variable_doc =
+        r#"mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }"#;
+    let extra_variable = os_args(&[
+        "api",
+        "graphql",
+        "-f",
+        &query(variable_doc),
+        "-f",
+        "id=PRRT_a",
+        "-f",
+        "other=1",
+    ]);
+    let missing_variable = r(variable_doc);
+    let vectors = vec![
+        two_fields,
+        two_thread_fields,
+        r(
+            r#"mutation { resolveReviewThread(input: {threadId: "PRRT_a", clientMutationId: "c"}) { thread { id } } }"#,
+        ),
+        r(r#"mutation { x: resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }"#),
+        r(
+            r#"mutation { ...F } fragment F on Mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }"#,
+        ),
+        r(
+            r#"mutation A { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } } mutation B { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }"#,
+        ),
+        r(
+            r#"query Q { viewer { login } } mutation M { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }"#,
+        ),
+        extra_variable,
+        missing_variable,
+        r(
+            r#"mutation { resolveReviewThread(input: {threadId: "not a node id"}) { thread { id } } }"#,
+        ),
+        r(r#"mutation { addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#),
+        os_args(&["api", "graphql", "-F", "query=@mutation.graphql"]),
+        os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY, "-H", "X: y"]),
+    ];
+
+    for argv in &vectors {
+        let classification = classify(argv, &rig.manifest, "linux");
+        assert!(
+            matches!(classification, Classification::Unclassified),
+            "{argv:?} must stay unclassified"
+        );
+        let (_sink, lines) = capture_refusals_for_test();
+        let status = dispatch_r3(
+            argv,
+            classification,
+            &rig.manifest,
+            &rig.paths,
+            &rung(),
+            &binding(),
+            BYPASS_NOW,
+            |_| panic!("an undeclared document reached upstream gh under bypass: {argv:?}"),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{argv:?}");
+        assert!(
+            lines.lock().unwrap()[0].starts_with("gh-shim: gh_shim_unclassified: "),
+            "{argv:?}: {:?}",
+            lines.lock().unwrap()
+        );
+        assert!(
+            !rig.paths.bypass_audit.exists(),
+            "{argv:?} wrote an audit line"
+        );
+    }
+
+    // An older list that never declared the row also refuses under the bypass.
+    let mut older = rig.manifest.clone();
+    older.manifest_version = 21;
+    let exact = os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]);
+    let classification = classify(&exact, &older, "linux");
+    assert!(matches!(classification, Classification::Unclassified));
+    assert_eq!(
+        dispatch_r3(
+            &exact,
+            classification,
+            &older,
+            &rig.paths,
+            &rung(),
+            &binding(),
+            BYPASS_NOW,
+            |_| panic!("an undeclared list row reached upstream gh under bypass"),
+        ),
+        REFUSAL_EXIT_STATUS
+    );
+    assert!(!rig.paths.bypass_audit.exists());
+
+    // Even a hand-built governed classification cannot bypass for a lookalike.
+    let lookalike = os_args(&[
+        "api",
+        "graphql",
+        "-f",
+        r#"query=mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+    ]);
+    let hand_built = Classification::Governed {
+        tuple: REVIEW_THREAD_RESOLVE_TUPLE.to_string(),
+        canonical: rig.manifest.canonicalization[REVIEW_THREAD_RESOLVE_TUPLE].clone(),
+    };
+    let (_sink, lines) = capture_refusals_for_test();
+    assert_eq!(
+        dispatch_r3(
+            &lookalike,
+            hand_built,
+            &rig.manifest,
+            &rig.paths,
+            &rung(),
+            &binding(),
+            BYPASS_NOW,
+            |_| panic!("lookalike bypassed the governed review-thread reader"),
+        ),
+        REFUSAL_EXIT_STATUS
+    );
+    assert!(lines.lock().unwrap()[0].starts_with("gh-shim: gh_shim_unclassified: "));
+    assert!(!rig.paths.bypass_audit.exists());
+}
+
+#[test]
+fn operator_bypass_for_review_thread_refuses_workers_and_stops_when_audit_fails() {
+    let rig = Rig::new();
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    let args = os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]);
+
+    let socket = rig.temp.path().join("broker.sock");
+    let capability = rig.temp.path().join("capability");
+    for worker_env in [
+        vec![
+            Env::set("AFT_GH_SHIM_WORKER", Some("1")),
+            Env::set("AFT_GH_READ_SOCKET", socket.to_str()),
+            Env::set("AFT_GH_READ_CAPABILITY_FILE", capability.to_str()),
+        ],
+        vec![Env::set(
+            crate::gh_shim_speech::start_view::WORKER_POLICY_ENV,
+            Some("1"),
+        )],
+    ] {
+        let _workers = worker_env;
+        let (_sink, lines) = capture_refusals_for_test();
+        let status = run_with(
+            &args,
+            |_| panic!("a worker bypass reached native gh"),
+            |_, _, _, _| Ok(None),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS);
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![refusal_line(
+                RefusalCode::WorkerWriteRefused,
+                WORKER_WRITE_REFUSED_TEXT
+            )]
+        );
+        assert!(!rig.paths.bypass_audit.exists());
+    }
+
+    // Make the audit path unwritable as a file: upstream gh must not start.
+    fs::create_dir(&rig.paths.bypass_audit).unwrap();
+    let (_sink, lines) = capture_refusals_for_test();
+    let status = dispatch_r3(
+        &args,
+        classify(&args, &rig.manifest, "linux"),
+        &rig.manifest,
+        &rig.paths,
+        &rung(),
+        &binding(),
+        BYPASS_NOW,
+        |_| panic!("upstream gh ran even though the bypass audit could not be written"),
+    );
+    assert_eq!(status, REFUSAL_EXIT_STATUS);
+    assert_eq!(lines.lock().unwrap().len(), 1);
+    assert!(
+        lines.lock().unwrap()[0].contains("operator bypass audit could not be appended"),
+        "{:?}",
+        lines.lock().unwrap()
+    );
+    assert!(rig.bot_requests().is_empty());
+}
+
+#[test]
+fn without_bypass_a_foreign_review_thread_refusal_names_the_operator_bypass() {
+    let rig = Rig::new();
+    let query = format!(
+        r#"query=mutation{{resolveReviewThread(input:{{threadId:"{FOREIGN_THREAD}"}}){{thread{{isResolved}}}}}}"#
+    );
+    let outcome = rig.dispatch("foreign-thread-way-out", &["api", "graphql", "-f", &query]);
+    assert_refused_by_holder(&outcome, "foreign thread", "review_thread_not_own");
+    assert_eq!(
+        outcome.lines[0],
+        "gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request."
+    );
+    assert!(!rig.paths.bypass_audit.exists());
+}
+
+#[test]
+fn unread_owners_do_not_block_an_admitted_review_thread_operator_bypass() {
+    let mut manifest = manifest();
+    manifest.owner_source = live_owners::OwnerSource::Unreadable;
+    manifest.bindings.clear();
+    let target = TargetRepository::default();
+    let cwd = std::env::current_dir().unwrap();
+
+    let admitted = os_args(&["api", "graphql", "-f", LIVE_RESOLVE_QUERY]);
+    let write = unbound_write(&admitted, &manifest, "linux", &target, &cwd)
+        .expect("with no known binding a review-thread mutation is an unbound write");
+    assert!(!write.owner_required);
+
+    let other = os_args(&[
+        "api",
+        "graphql",
+        "-f",
+        r#"query=mutation { addComment(input: {subjectId: "X", body: "y"}) { clientMutationId } }"#,
+    ]);
+    let other_write = unbound_write(&other, &manifest, "linux", &target, &cwd)
+        .expect("addComment is an unbound write too");
+    assert!(other_write.owner_required);
+}

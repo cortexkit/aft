@@ -1,4 +1,36 @@
-use super::{retry_duration, Platform, RemoteTask};
+use super::{retry_duration, Platform, Ran, RemoteTask};
+use serde::{Deserialize, Serialize};
+
+/// Why AFT ended a build-server run before it asked the runner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "code")]
+pub(crate) enum RemotePreStartRefusal {
+    #[serde(rename = "runon_cd_outside_checkout")]
+    CdOutsideCheckout { message: String, ran: Ran },
+    #[serde(rename = "runon_edits_checkout")]
+    EditsCheckout { message: String, ran: Ran },
+    #[serde(rename = "spawn_no_file_handles")]
+    NoFileHandles { message: String, ran: Ran },
+}
+
+impl RemotePreStartRefusal {
+    pub(super) fn as_response(&self) -> super::super::RemoteRefusal {
+        match self {
+            Self::CdOutsideCheckout { message, .. } => super::super::RemoteRefusal {
+                code: "runon_cd_outside_checkout",
+                message: message.clone(),
+            },
+            Self::EditsCheckout { message, .. } => super::super::RemoteRefusal {
+                code: "runon_edits_checkout",
+                message: message.clone(),
+            },
+            Self::NoFileHandles { message, .. } => super::super::RemoteRefusal {
+                code: crate::process_spawn::NO_FILE_HANDLES_CODE,
+                message: message.clone(),
+            },
+        }
+    }
+}
 
 /// Derive the error from persisted remote metadata, never from command output.
 /// Keeping it in snapshots lets foreground and restarted/background readers

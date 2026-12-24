@@ -14,12 +14,14 @@ use aft_base::network_share::{
 };
 use aft_db::read_fence::{allow_network_shares, NetworkShareGuard};
 
-use super::scan;
-use super::PermissionAsk;
+use super::{scan, scan_limit, scan_report, PermissionAsk};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
 /// How deep a command line quoted inside another one is read.
 const MAX_QUOTED_LINES: usize = 4;
+/// Bytes of all the folders found in one line. Each path in an odd text such as
+/// `=//?=//?=//?` can reach to the end of that text.
+const MAX_FOUND: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dialect {
@@ -31,7 +33,8 @@ pub(super) enum Dialect {
 /// is on, and that the current call may not touch. Pass no `command` to check
 /// the working folder alone. `powershell` tells that PowerShell runs the
 /// command; otherwise the shell of the bash tool does, or with
-/// `use_mxc_shell` the one the Windows sandbox starts.
+/// `use_mxc_shell` the one the Windows sandbox starts. A line that takes too
+/// much work to read gets the question for an unreadable line as well.
 pub fn network_share_asks(
     command: Option<&str>,
     cwd: &Path,
@@ -70,8 +73,13 @@ pub(super) fn asks(cwd: &Path, command: Option<(&str, Dialect)>) -> Vec<Permissi
         return Vec::new();
     }
     let mut folders = vec![as_written(cwd)];
+    let mut stopped = false;
     if let Some((command, dialect)) = command {
-        folders.extend(named_folders(command, cwd, dialect));
+        let (named, limit_reached) = scan_limit::within(command, || {
+            scan_report::quietly(|| named_folders(command, cwd, dialect))
+        });
+        folders.extend(named);
+        stopped = limit_reached;
     }
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
@@ -85,6 +93,10 @@ pub(super) fn asks(cwd: &Path, command: Option<(&str, Dialect)>) -> Vec<Permissi
         };
         scan::push_external_grant(&mut asks, &mut seen, &grant.clone(), grant);
     }
+    if stopped {
+        // The rest of the line may name a folder that this pass didn't reach.
+        asks.push(scan::stopped_ask());
+    }
     asks
 }
 
@@ -95,8 +107,9 @@ fn named_folders(command: &str, cwd: &Path, dialect: Dialect) -> Vec<PathBuf> {
         Dialect::PowerShell => powershell_words(command, &mut words),
     }
     let mut folders = Vec::new();
+    let mut found = 0;
     for word in &words {
-        for path in shares_in(word) {
+        for path in shares_in(word, &mut found) {
             folders.push(path.clone());
             // Windows never leaves a share through `..`, but Git Bash does.
             folders.extend(without_parents(&path));
@@ -133,6 +146,10 @@ fn posix_words(command: &str, cwd: &Path, depth: usize, words: &mut Vec<String>)
         });
     let mut nodes = vec![(tree.root_node(), false)];
     while let Some((node, inside_word)) = nodes.pop() {
+        scan_report::checkpoint();
+        if scan_limit::expired() {
+            return;
+        }
         let word = matches!(
             node.kind(),
             "word" | "concatenation" | "string" | "raw_string" | "ansi_c_string"
@@ -220,8 +237,8 @@ fn powershell_words(line: &str, words: &mut Vec<String>) {
 /// The paths on a share in `text`, each up to its first wildcard. A path
 /// counts at the start, and where an option, a list or a quoted line can hold
 /// one: after a space, a quote or one of the signs in `starts_after`. Web
-/// addresses don't count.
-fn shares_in(text: &str) -> Vec<String> {
+/// addresses don't count. `total` is the length of all the paths of the line.
+fn shares_in(text: &str, total: &mut usize) -> Vec<String> {
     let is_separator = |c: char| matches!(c, '/' | '\\');
     let mut found = Vec::new();
     for (at, ch) in text.char_indices() {
@@ -233,6 +250,13 @@ fn shares_in(text: &str) -> Vec<String> {
         let before = &text[..at];
         if !(before.is_empty() || starts_after(before)) {
             continue;
+        }
+        if *total > MAX_FOUND {
+            scan_limit::give_up();
+        }
+        scan_report::checkpoint();
+        if scan_limit::expired() {
+            break;
         }
         // The question mark of `\\?\` is no wildcard, and a drive may follow.
         let device = rest.get(1..4).is_some_and(|start| start.contains('?'));
@@ -254,6 +278,7 @@ fn shares_in(text: &str) -> Vec<String> {
         };
         // `//word` alone names no share; `//server/*` names all of them.
         if share.is_readable() && (!share.is_whole_server() || fixed.len() < path.len()) {
+            *total += fixed.len();
             found.push(fixed.to_owned());
         }
     }
@@ -406,6 +431,33 @@ mod tests {
         ] {
             assert_eq!(folders(command, Dialect::PowerShell), [""; 0], "{command}");
         }
+    }
+
+    #[test]
+    fn a_line_that_is_too_much_work_is_asked_about_as_unreadable() {
+        let _rule = allow_network_shares(Allowance::for_test([]));
+        let cwd = Path::new("/project");
+        // Each of these paths reaches to the end of the word.
+        let growing = format!("echo 'x{}'", "=//server/share".repeat(500));
+        let pipeline = format!("true{}; cat //server/share/a", " | true".repeat(10_001));
+        let deep = format!("cat {}; cat //server/share/a", "a/".repeat(5_000));
+        for line in [&growing, &pipeline, &deep] {
+            for dialect in [Dialect::Posix, Dialect::PowerShell] {
+                let asks = asks(cwd, Some((line, dialect)));
+                let last = asks.last().expect("a stopped line needs an answer");
+                assert!(last.unreadable, "{}", &line[..40]);
+                assert_eq!(last.patterns, ["*"]);
+            }
+        }
+        let long = format!("{}cat //server/share/a", "echo a; ".repeat(2_000));
+        let usual = asks(cwd, Some((&long, Dialect::Posix)));
+        assert_eq!(usual.len(), 1);
+        assert_eq!(
+            usual[0].targets[0].path,
+            as_written(Path::new("//server/share/a"))
+        );
+        let stopped = scan_limit::without_patience(|| asks(cwd, Some((&long, Dialect::Posix))));
+        assert!(stopped.last().is_some_and(|ask| ask.unreadable));
     }
 
     #[test]

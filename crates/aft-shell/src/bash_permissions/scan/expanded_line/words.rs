@@ -3,10 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use super::braces;
+
 /// Names read from folders for one line.
 const MAX_ENTRIES: usize = 20_000;
 /// Words made for one line.
-const MAX_WORDS: usize = 4_000;
+pub(super) const MAX_WORDS: usize = 4_000;
 
 /// What to do where the scan can't tell what bash will do.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,8 @@ pub(super) struct Found {
 pub(super) struct Budget {
     entries: usize,
     words: usize,
+    /// Whether a word holds more braces than the scan reads.
+    pub(super) too_deep: bool,
 }
 
 impl Budget {
@@ -53,6 +57,7 @@ impl Budget {
         Self {
             entries: MAX_ENTRIES,
             words: MAX_WORDS,
+            too_deep: false,
         }
     }
 
@@ -70,44 +75,47 @@ impl Budget {
 }
 
 #[derive(Clone, Copy)]
-struct Ch {
-    c: char,
-    quoted: bool,
+pub(super) struct Ch {
+    pub(super) c: char,
+    pub(super) quoted: bool,
 }
+
+/// An unquoted character that stands for any text, also for none. No word
+/// holds it itself.
+pub(super) const ANY: char = '\0';
 
 impl Ch {
     /// Whether this is `c` with its special meaning.
-    fn is(self, c: char) -> bool {
+    pub(super) fn is(self, c: char) -> bool {
         self.c == c && !self.quoted
     }
 
-    fn wild(self) -> bool {
-        !self.quoted && matches!(self.c, '*' | '?' | '[')
+    pub(super) fn wild(self) -> bool {
+        !self.quoted && matches!(self.c, '*' | '?' | '[' | ANY)
     }
 }
 
-fn quoted(text: &str) -> impl Iterator<Item = Ch> + '_ {
+pub(super) fn quoted(text: &str) -> impl Iterator<Item = Ch> + '_ {
     text.chars().map(|c| Ch { c, quoted: true })
 }
 
-fn text(word: &[Ch]) -> String {
+pub(super) fn text(word: &[Ch]) -> String {
     word.iter().map(|ch| ch.c).collect()
 }
 
 /// The words bash makes of `raw`; `None` when the scan can't tell.
 pub(super) fn expand(raw: &str, setting: &Setting<'_>, budget: &mut Budget) -> Option<Found> {
-    let word = unquote(raw, setting)?;
-    let words = if setting.braces {
-        braces(&word)?
-    } else if word.iter().any(|ch| ch.is('{')) {
+    let raws = if setting.braces {
+        braces::spread(raw, budget)?
+    } else if braces::any(raw) {
         // Shells disagree about braces here.
         return None;
     } else {
-        vec![word]
+        vec![raw.to_owned()]
     };
     let mut found = Found::default();
-    for word in words {
-        let word = tilde(word, setting)?;
+    for raw in raws {
+        let word = tilde(&raw, unquote(&raw, setting)?, setting)?;
         if word.iter().any(|ch| ch.wild()) {
             matches(&word, setting, budget, &mut found)?;
         } else {
@@ -201,108 +209,10 @@ fn variable<'a>(
     }
 }
 
-/// Bash's brace expansion, for lists (`{a,b}`) and simple ranges (`{1..3}`).
-fn braces(word: &[Ch]) -> Option<Vec<Vec<Ch>>> {
-    let Some(open) = word.iter().position(|ch| ch.is('{')) else {
-        return Some(vec![word.to_vec()]);
-    };
-    let mut depth = 0;
-    let mut commas = vec![open];
-    let mut close = None;
-    for (index, ch) in word.iter().enumerate().skip(open) {
-        if ch.is('{') {
-            depth += 1;
-        } else if ch.is('}') {
-            depth -= 1;
-            if depth == 0 {
-                close = Some(index);
-                break;
-            }
-        } else if ch.is(',') && depth == 1 {
-            commas.push(index);
-        }
-    }
-    let close = close?;
-    let inner = &word[open + 1..close];
-    let parts = if commas.len() > 1 {
-        commas.push(close);
-        let mut parts = Vec::new();
-        for pair in commas.windows(2) {
-            parts.extend(braces(&word[pair[0] + 1..pair[1]])?);
-        }
-        parts
-    } else if inner.is_empty() {
-        // `{}` is itself.
-        vec![quoted("{}").collect()]
-    } else {
-        sequence(inner)?
-    };
-    let tails = braces(&word[close + 1..])?;
-    if parts.len().checked_mul(tails.len())? > MAX_WORDS {
-        return None;
-    }
-    let mut out = Vec::new();
-    for part in &parts {
-        for tail in &tails {
-            let made = [&word[..open], part, tail].concat();
-            // Bash drops an unquoted word that ends up empty.
-            if made.is_empty() {
-                return None;
-            }
-            out.push(made);
-        }
-    }
-    Some(out)
-}
-
-fn sequence(inner: &[Ch]) -> Option<Vec<Vec<Ch>>> {
-    if inner.iter().any(|ch| ch.quoted) {
-        return None;
-    }
-    let inner = text(inner);
-    let (from, to) = inner.split_once("..")?;
-    let number = |text: &str| {
-        // A leading zero pads every number.
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        (digits.len() <= 6
-            && !digits.is_empty()
-            && digits.bytes().all(|b| b.is_ascii_digit())
-            && (digits == "0" || !digits.starts_with('0')))
-        .then(|| text.parse::<i64>().ok())?
-    };
-    let words: Vec<String> = if let (Some(from), Some(to)) = (number(from), number(to)) {
-        if from.abs_diff(to) >= MAX_WORDS as u64 {
-            return None;
-        }
-        let range = from.min(to)..=from.max(to);
-        if from <= to {
-            range.map(|number| number.to_string()).collect()
-        } else {
-            range.rev().map(|number| number.to_string()).collect()
-        }
-    } else {
-        let (&[from], &[to]) = (from.as_bytes(), to.as_bytes()) else {
-            return None;
-        };
-        let same_case = (from.is_ascii_lowercase() && to.is_ascii_lowercase())
-            || (from.is_ascii_uppercase() && to.is_ascii_uppercase());
-        if !same_case {
-            return None;
-        }
-        let range = from.min(to)..=from.max(to);
-        let mut words: Vec<_> = range.map(|byte| char::from(byte).to_string()).collect();
-        if from > to {
-            words.reverse();
-        }
-        words
-    };
-    Some(words.iter().map(|word| quoted(word).collect()).collect())
-}
-
 /// Replace a leading `~` or `~/`. `None` for another user's folder, for the
 /// folders of the directory stack, and for a `~` after `=` or `:`, which
 /// shells treat differently.
-fn tilde(word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
+fn tilde(raw: &str, word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
     if word
         .windows(2)
         .any(|pair| matches!(pair[0].c, '=' | ':') && pair[1].is('~'))
@@ -310,6 +220,11 @@ fn tilde(word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
         return None;
     }
     if !word.first().is_some_and(|ch| ch.is('~')) {
+        return Some(word);
+    }
+    // Any quote beside the `~` keeps it, also one around nothing.
+    let after = raw.trim_start_matches("\\\n").strip_prefix('~');
+    if after.is_none_or(|after| after.starts_with(['"', '\''])) {
         return Some(word);
     }
     if !word.get(1).is_none_or(|ch| ch.is('/')) {
@@ -321,7 +236,7 @@ fn tilde(word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
 
 /// Add the names that the pattern `word` matches, or the pattern itself when
 /// it matches none.
-fn matches(
+pub(super) fn matches(
     word: &[Ch],
     setting: &Setting<'_>,
     budget: &mut Budget,
@@ -335,6 +250,12 @@ fn matches(
         let last = index + 1 == parts.len();
         if part.iter().any(|ch| ch.wild()) {
             listed = true;
+            // Bash reads `[^a]` as `[!a]`, but dash doesn't. A setting without
+            // braces stands for `sh`, which may be either.
+            let negates = |pair: &[Ch]| pair[0].is('[') && pair[1].is('^');
+            if exact && !setting.braces && part.windows(2).any(negates) {
+                return None;
+            }
             let pattern = Pattern::new(part);
             // Bash before 5.2 also gives `.` and `..`.
             if exact
@@ -404,6 +325,38 @@ fn absolute(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// The physical places of the links that `path` runs through. Moving one of
+/// them, or a folder above it, changes where `path` leads.
+pub(super) fn links_on_the_way(path: &Path) -> Vec<PathBuf> {
+    /// More links than the system follows in one path.
+    const MAX_LINKS: usize = 40;
+    let names = |path: &Path| -> Vec<_> {
+        path.components()
+            .rev()
+            .map(|name| name.as_os_str().to_owned())
+            .collect()
+    };
+    let mut links = Vec::new();
+    let mut at = PathBuf::new();
+    let mut pending = names(path);
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            at.pop();
+            continue;
+        }
+        at.push(name);
+        if links.len() == MAX_LINKS {
+            break;
+        }
+        if let Ok(target) = std::fs::read_link(&at) {
+            links.push(at.clone());
+            at.pop();
+            pending.extend(names(&target));
+        }
+    }
+    links
+}
+
 /// Whether `path` leads to a folder that is another one for each process, or
 /// goes by a file's number, where names may not show up in their folder.
 pub(super) fn own_place(path: &Path) -> bool {
@@ -431,6 +384,7 @@ fn names(
     if own_place(&folder) {
         return unknown();
     }
+    found.folders.extend(links_on_the_way(&folder));
     let folder = match std::fs::canonicalize(&folder) {
         Ok(folder) => folder,
         Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {
@@ -520,7 +474,7 @@ impl Pattern {
     fn new(part: &[Ch]) -> Self {
         Self {
             tokens: tokens(part),
-            guards_dot: true,
+            guards_dot: !part.first().is_some_and(|ch| ch.is(ANY)),
         }
     }
 
@@ -543,6 +497,15 @@ impl Pattern {
                 _ => return Match::No,
             }
         }
+        // Some builds of bash for macOS take `e` and an accent for `é`.
+        let one_letter = |token: &Token| match token {
+            Token::Char(c) => !c.is_ascii(),
+            Token::One | Token::Set(_) => true,
+            Token::Run => false,
+        };
+        if cfg!(target_os = "macos") && !name.is_ascii() && tokens.iter().any(one_letter) {
+            return Match::Unsure;
+        }
         let name: Vec<char> = name.chars().collect();
         match (walk(tokens, &name, false), walk(tokens, &name, true)) {
             (true, _) => Match::Yes,
@@ -562,7 +525,7 @@ fn tokens(part: &[Ch]) -> Option<Vec<Token>> {
             continue;
         }
         if ch.c != '[' {
-            out.push(if ch.c == '*' { Token::Run } else { Token::One });
+            out.push(if ch.c == '?' { Token::One } else { Token::Run });
             continue;
         }
         let mut set = Set::default();
@@ -577,7 +540,8 @@ fn tokens(part: &[Ch]) -> Option<Vec<Token>> {
             if ch.is(']') && index > first + 1 {
                 break;
             }
-            if ch.is('[') && part.get(index).is_some_and(|ch| ":=.".contains(ch.c)) {
+            let class = ch.is('[') && part.get(index).is_some_and(|ch| ":=.".contains(ch.c));
+            if class || ch.is(ANY) {
                 set.unsure = true;
             }
             let end = part.get(index + 1).filter(|end| !end.is(']'));

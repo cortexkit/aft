@@ -572,35 +572,7 @@ pub fn provision_model_files_in(
         return Ok(local);
     }
 
-    crate::local_embed::run_hf_download(async {
-        // The context's cache lease only proves the cache context is alive, not
-        // that `cache_dir` still names its enrolled root. hf-hub creates missing
-        // folders with a recursive mkdir, so re-prove the root right before the
-        // hand-off; a vanished cache volume refuses instead of downloading onto
-        // the main disk.
-        aft_db::root_cache::prepare_third_party_cache_dir(cache_dir)?;
-        crate::slog_info!(
-            "downloading rerank model {} ({}@{}) to {}",
-            model.name,
-            model.repo,
-            model.commit,
-            cache_dir.display()
-        );
-        let api = crate::local_embed::hf_download_builder(cache_dir)
-            .build()
-            .map_err(|error| format!("init model download: {error}"))?;
-        let repo = api.repo(hf_hub::Repo::with_revision(
-            model.repo.to_string(),
-            hf_hub::RepoType::Model,
-            model.commit.to_string(),
-        ));
-        for file in pinned_files(model) {
-            repo.get(file.path)
-                .await
-                .map_err(|error| format!("download {}: {error}", file.path))?;
-        }
-        Ok(())
-    })?;
+    crate::model_download::download_pinned_files(model, cache_dir, None)?;
     verify_pinned_files(&snapshot, model)?;
     Ok(local)
 }
@@ -640,7 +612,8 @@ pub(crate) fn pinned_files(model: &AllowedModel) -> Vec<PinnedFile> {
     files
 }
 
-/// hf-hub keeps a repo at `<cache>/models--<org>--<repo>/snapshots/<commit>/`.
+/// The cache keeps a repo at `<cache>/models--<org>--<repo>/snapshots/<commit>/`,
+/// the layout of the `hf-hub` crate.
 pub fn pinned_snapshot_dir(cache_dir: &Path, model: &AllowedModel) -> PathBuf {
     cache_dir
         .join(format!("models--{}", model.repo.replace('/', "--")))
@@ -663,7 +636,7 @@ fn files_in_snapshot(snapshot: &Path, model: &AllowedModel) -> ModelFiles {
 /// Check every file of the snapshot against its pinned sha256. Every
 /// mismatching file is deleted (the snapshot entry and, when it is a link into
 /// hf-hub's blob store, the blob it points to), so no later load can use it and
-/// a single download pass refetches all of them: hf-hub reuses any file still
+/// a single download pass refetches all of them: it skips any file still
 /// present. A missing file has nothing to delete. Returns the first problem in
 /// file order.
 pub fn verify_pinned_files(snapshot: &Path, model: &AllowedModel) -> Result<(), String> {
@@ -689,7 +662,7 @@ pub fn verify_pinned_files(snapshot: &Path, model: &AllowedModel) -> Result<(), 
     first_error.map_or(Ok(()), Err)
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);

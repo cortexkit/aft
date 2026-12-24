@@ -67,6 +67,47 @@ fn remote_connection_refusal_log_includes_masked_agent_reason() {
     );
 }
 
+#[test]
+fn a_remote_run_without_a_file_handle_gets_the_line_and_the_code() {
+    for (error, code) in [
+        (
+            "remote execution connection: Too many open files (os error 24)",
+            "spawn_no_file_handles",
+        ),
+        (
+            "remote execution connection: Connection refused (os error 111)",
+            "remote_unavailable",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, task_id, _) =
+            persist_accepted_with_snapshot(dir.path(), dir.path().join("unused"), "true");
+        let task = registry.task(&task_id).unwrap();
+        {
+            let mut state = task.state.lock().unwrap();
+            let remote = state.metadata.remote.as_mut().unwrap();
+            remote.explicit_runon = true;
+            remote.accepted = false;
+            remote.job_id = None;
+        }
+        registry
+            .refuse_remote_before_dispatch(&task, error)
+            .unwrap();
+        // A restarted AFT reads the same refusal from the saved record.
+        let saved = serde_json::to_string(&task.state.lock().unwrap().metadata).unwrap();
+        let metadata: PersistedTask = serde_json::from_str(&saved).unwrap();
+        assert_eq!(metadata.status, BgTaskStatus::Failed);
+        let refusal = remote_refusal(&metadata).unwrap();
+        assert_eq!(refusal.code, code, "{error}");
+        assert!(super::super::super::RemoteRefusal::is_code(refusal.code));
+        if code == "spawn_no_file_handles" {
+            let line = crate::process_spawn::NO_FILE_HANDLES;
+            assert_eq!(refusal.message, line);
+            assert_eq!(metadata.status_reason.as_deref(), Some(line));
+        }
+    }
+}
+
 #[tokio::test]
 async fn runon_queued_draining_refusal_uses_fresh_admission() {
     for keyed in [false, true] {

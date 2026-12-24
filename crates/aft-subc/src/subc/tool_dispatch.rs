@@ -732,7 +732,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .and_then(Value::as_str)
         .is_some_and(|name| matches!(name, "bash" | "powershell"))
     {
-        reply_budget = reply_budget.after_launch_restore(phase_trace.launch_restore_wait());
+        reply_budget = reply_budget
+            .after_admission_wait(phase_trace.launch_restore_wait() + phase_trace.step_wait());
     }
     if flow_read::intercept(&identity, &envelope) {
         return flow_read::dispatch(
@@ -1766,15 +1767,42 @@ pub(super) async fn handle_tool_call_with_capabilities(
             // preflight and the deferred worker share one snapshot.
             let _config_pin = ctx.pin_config();
             let _read_deny = ctx.read_deny_guard();
-            let response = log_ctx::with_session(Some(identity_for_run.session.clone()), || {
-                let run = || match prepare_tool_call(
-                    &bare_name_for_run,
-                    arguments,
-                    &format_context_for_run,
-                    &tool_call_context,
+            // A search is the only call of a confined session that is deferred.
+            // It gets the same path checks as a call that is not.
+            let admission = if bare_name_for_run == "search" {
+                remote_policy::with_call_policy(
                     ctx,
-                    Some(&mut phase_trace),
-                ) {
+                    &identity_for_run,
+                    &request_id_for_force,
+                    &bare_name_for_run,
+                    arguments.clone(),
+                    |_| (),
+                )
+            } else {
+                Ok(())
+            };
+            let confined = bare_name_for_run == "search"
+                && remote_policy::confined(ctx, &identity_for_run) != Ok(false);
+            let response = log_ctx::with_session(Some(identity_for_run.session.clone()), || {
+                let run = || match admission
+                    .map_err(|response| ToolCallResult {
+                        text: crate::subc_format::format_response_with_context(
+                            &bare_name_for_run,
+                            &response,
+                            &format_context_for_run,
+                        ),
+                        response,
+                    })
+                    .and_then(|()| {
+                        prepare_tool_call(
+                            &bare_name_for_run,
+                            arguments,
+                            &format_context_for_run,
+                            &tool_call_context,
+                            ctx,
+                            Some(&mut phase_trace),
+                        )
+                    }) {
                     Err(mut result) => {
                         result.response = crate::bounded_io::finish_response(result.response);
                         tool_provider::note_native_outcome(
@@ -1882,7 +1910,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                         &identity_for_run.session,
                                         &bare_name_for_run,
                                         bind_trust.allows_bash_observation()
-                                            && identity_for_run.allows_inline_bg_completions(),
+                                            && identity_for_run.allows_inline_bg_completions()
+                                            && !crate::context::confinement::active(),
                                     );
                                 };
                                 let result = finish_tool_call_response(
@@ -1907,6 +1936,16 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 response
                             }
                         }
+                    }
+                };
+                let run = || {
+                    if confined {
+                        crate::context::confinement::with_root(ctx, &request_id_for_force, || {
+                            Ok(run())
+                        })
+                        .unwrap_or_else(|refusal| refusal)
+                    } else {
+                        run()
                     }
                 };
                 // Deferred calls use the caller's task identity, even when routes share a root.
@@ -2321,11 +2360,11 @@ pub(super) async fn handle_tool_call_with_capabilities(
 /// capability refusals run first and never need a database lookup.
 ///
 /// A call cannot escape a saved worker fence by claiming another preset or by
-/// sending a tool that was absent from its catalog. A confined call using
-/// `aft_outline` from an older catalog is still accepted as `outline`, the
-/// name used for call-mode admission and dispatch. `confinement` is the saved
-/// policy read off the frame loop for this call, if memory could not answer
-/// (see `DecodedFrame::confinement`).
+/// sending a tool that was absent from its catalog. A confined call using an
+/// older catalog's spelling, such as `aft_outline`, is still accepted under
+/// the current name, which call-mode admission and dispatch use.
+/// `confinement` is the saved policy read off the frame loop for this call,
+/// if memory could not answer (see `DecodedFrame::confinement`).
 pub(super) fn admit_confined_call_name(
     executor: &Executor,
     identity: &RouteIdentity,
@@ -2340,10 +2379,10 @@ pub(super) fn admit_confined_call_name(
         );
         subc_protocol::ErrorBody::new("confine_policy_unavailable", "session context unavailable")
     })?;
-    if remote_policy::admit_confined_on_frame_loop(&ctx, identity, name, confinement)?
-        && name == "aft_outline"
-    {
-        *name = "outline".into();
+    if remote_policy::admit_confined_on_frame_loop(&ctx, identity, name, confinement)? {
+        if let Some(current) = remote_policy::confined_tool(name) {
+            *name = current.into();
+        }
     }
     Ok(())
 }

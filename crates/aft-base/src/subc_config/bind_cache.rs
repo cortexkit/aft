@@ -144,7 +144,7 @@ impl BindConfigCache {
             let Some(after) = read_file(path)? else {
                 return Ok((None, migration));
             };
-            doc = after;
+            doc = crate::config_fix::loaded_user_text(after);
             migration
         } else {
             None

@@ -1019,7 +1019,7 @@ async fn consent_scope_write_cards_keep_the_original_capability() {
          folder_pattern(&f.head_root)),
     ] {
         let grant = AccessGrant { path: path.clone(), kind, operation: AccessOperation::Write };
-        let Prep::Ask(prep) = prepare(&db, &f.ctx, &f.worker, "write", &json!({"path":path}), &grant, &grant, None).unwrap() else {
+        let Prep::Ask(prep) = prepare(&db, &f.ctx, &f.worker, "write", &json!({"path":path}), &grant, &grant, None, false).unwrap() else {
             panic!("expected a fresh write card");
         };
         assert_eq!(prep.request["pattern"], expected_pattern);
@@ -1363,6 +1363,7 @@ fn consent_scope_four_concurrent_cards_share_directory_probe() {
             &grant,
             &scope,
             None,
+            false,
         )
         .unwrap() else {
             panic!("expected a read card");
@@ -1830,6 +1831,7 @@ async fn consent_scope_old_root_card_is_refused() {
         &grant,
         &grant,
         None,
+        false,
     )
     .unwrap() else {
         panic!("expected a file-only scope card");
@@ -1865,6 +1867,7 @@ async fn consent_scope_reconstruction_checks_kind_and_operation() {
         &grant,
         &directory,
         None,
+        false,
     )
     .unwrap() else {
         panic!("expected a directory scope card");

@@ -20,6 +20,7 @@ pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
 /// Force the directory to record the requested spelling, even if a direct
 /// case-only rename would be a no-op on this filesystem.
 pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
+    aft_base::settings_approval::before_write(destination)?;
     let temporary =
         source.with_file_name(format!(".aft-case-rename-{}", crate::backup::new_op_id()));
     fs::create_dir(&temporary)?;

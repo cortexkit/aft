@@ -32,10 +32,11 @@
 //! `{"method", "params"}` and each reply `{"result"}`; refusals arrive as
 //! module error frames carrying a code and message.
 //! - `consent.request {kind, call_key, tool, operation, paths, reason,
-//!   args_hash, pattern, head_policy?, require_presence?}` returns `{elicitation_id}`; repeating a
+//!   args_hash, pattern, head_policy?, require_presence?, everyday?}` returns `{elicitation_id}`; repeating a
 //!   call key returns the same id. `head_policy` is sent on worker-scope asks
 //!   only. AFT sends `require_presence: true` only when the daemon's catalog
-//!   lists `card-presence/v1` for Cingulate.
+//!   lists `card-presence/v1` for Cingulate, and `everyday: true` only while it
+//!   lists `card-check-setting/v1` (see [`presence`]).
 //! - `consent.await {elicitation_id, timeout_ms}` returns the ask's record once
 //!   it leaves its pending states or the timeout (at most 120 s) passes.
 //! - `consent.withdraw {elicitation_id}` settles a pending ask as
@@ -61,6 +62,8 @@ pub(super) mod expiry;
 pub(super) mod presence;
 #[path = "sandbox_escape.rs"]
 pub(super) mod sandbox_escape;
+#[cfg(unix)]
+pub(super) mod sudo;
 
 pub(super) const CINGULATE_MODULE_ID: &str = "cingulate";
 
@@ -288,6 +291,11 @@ pub trait ConsentTransport: Send + Sync {
     fn call(&self, call: ConsentCall) -> ConsentFuture;
 
     fn supports_card_presence(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
+    /// Whether Cingulate itself decides which everyday cards need a check.
+    fn owns_card_check_setting(&self, _timeout: Duration) -> presence::CapabilityFuture {
         Box::pin(async { false })
     }
 
@@ -881,6 +889,20 @@ impl ConsentTransport for SharedSubcConsent {
         })
     }
 
+    fn owns_card_check_setting(&self, timeout: Duration) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            if let Some(listed) = presence::watched_setting() {
+                return listed;
+            }
+            let catalog = tokio::time::timeout(timeout, transport.catalog())
+                .await
+                .ok()
+                .flatten();
+            presence::unwatched_setting(catalog.as_ref().map(|catalog| &catalog.modules[..]))
+        })
+    }
+
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send_with_receipt(call, Some(receipt)))
     }
@@ -1458,7 +1480,7 @@ pub enum Hold {
     Answer(Response),
     /// An overlapping call owns the one-time approval; reuse its result only.
     Shared((Response, Option<String>)),
-    /// A reused file-access approval was withdrawn; ask again with a fresh key.
+    /// The card can't be used or sent as it was saved; ask again with a fresh key.
     Refile(Permission),
     /// Nobody waits for this call any more (cancelled, route closed, transport
     /// gone); the caller sends nothing.
@@ -1735,12 +1757,19 @@ impl Drop for ClaimedAsk {
 pub async fn run_with_consent<F, Fut>(
     call: HeldCall,
     first: (Response, String),
-    rerun: F,
+    mut rerun: F,
 ) -> Option<(Response, Option<String>)>
 where
     F: FnMut(AskRoute, Vec<String>) -> Fut,
     Fut: Future<Output = Option<(Response, String)>>,
 {
+    #[cfg(unix)]
+    if let Some(plan) = sudo::plan(&first.0) {
+        return sudo::run(&call, plan, &mut rerun).await;
+    }
+    let Some(grant) = requested_permission(&call, &first.0) else {
+        return Some((first.0, Some(first.1)));
+    };
     if !matches!(
         access_grants::ask_route(&call.identity),
         AskRoute::Consent { .. }
@@ -1754,9 +1783,6 @@ where
             None,
         ));
     }
-    let Some(grant) = requested_permission(&call, &first.0) else {
-        return Some((first.0, Some(first.1)));
-    };
     if call.identity.run_owner.is_some() && run_permission_budget(&call).is_none() {
         return Some((
             unavailable_answer(&call, &grant, "no consent transport is connected"),
@@ -1774,10 +1800,56 @@ where
         ));
     }
     let owner = SettlementOwner::new(&call);
-    let result = run_held(&call, grant, rerun, &owner.0).await;
+    let result = run_held(&call, grant, &mut rerun, &owner.0).await;
     owner.complete(&result);
     sandbox_escape::complete(&call, result.as_ref()).await;
+    // A command whose shell permission was just approved can still need the
+    // person's sudo approval. It has not started, so its call waits again.
+    #[cfg(unix)]
+    if let Some(plan) = result.as_ref().and_then(|(first, _)| sudo::plan(first)) {
+        if persist_permission_hold(&call).await.is_err() {
+            return sudo::unavailable(&call);
+        }
+        return sudo::run(&call, plan, &mut rerun).await;
+    }
     result
+}
+
+/// The route of a dispatch that carries the person's approval.
+fn approved_route(call: &HeldCall, once: Vec<AccessGrant>) -> AskRoute {
+    AskRoute::Consent {
+        once,
+        launch: super::access_grants::launch_key(&call.identity, "worker"),
+    }
+}
+
+/// Wait for an approved run. `None` means nobody waits for its result: the run
+/// answered elsewhere, or the consumer closed the route and the run was stopped.
+async fn finish_approved_run(
+    call: &HeldCall,
+    route_hold: &RouteHold,
+    running: impl Future<Output = Option<(Response, String)>>,
+) -> Option<(Response, String)> {
+    tokio::pin!(running);
+    loop {
+        tokio::select! {
+            done = &mut running => return done,
+            _ = tokio::time::sleep(SIGNAL_POLL) => {
+                // The consumer closed the route while the approved run was in
+                // flight: stop the run, which is the call's active job.
+                if route_hold.closed() {
+                    cancel_active_tool_call(
+                        &call.active,
+                        &call.executor,
+                        call.route,
+                        call.corr,
+                        "route closed during an approved rerun",
+                    );
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 async fn run_held<F, Fut>(
@@ -1851,44 +1923,14 @@ where
                         Permission::Shell { .. } | Permission::SandboxEscape { .. } => None,
                     })
                     .collect();
-                let running = rerun(
-                    AskRoute::Consent {
-                        once,
-                        launch: super::access_grants::launch_key(&call.identity, "worker"),
-                    },
-                    shell,
-                );
-                tokio::pin!(running);
-                let (response, text) = loop {
-                    tokio::select! {
-                        done = &mut running => {
-                            match done {
-                                Some(done) => break done,
-                                None => {
-                                    if let Some(claim) = holder.take() { claim.clear().await; }
-                                    return None;
-                                }
-                            }
-                        },
-                        _ = tokio::time::sleep(SIGNAL_POLL) => {
-                            // The consumer closed the route while the approved
-                            // run was in flight: stop the run (it is the call's
-                            // active job) and drop what was approved for it.
-                            if route_hold.closed() {
-                                cancel_active_tool_call(
-                                    &call.active,
-                                    &call.executor,
-                                    call.route,
-                                    call.corr,
-                                    "route closed during an approved rerun",
-                                );
-                                if let Some(claim) = holder.take() {
-                                    claim.clear().await;
-                                }
-                                return None;
-                            }
-                        }
+                let running = rerun(approved_route(call, once), shell);
+                let Some((response, text)) = finish_approved_run(call, &route_hold, running).await
+                else {
+                    // Drop what was approved for a run that nobody waits for.
+                    if let Some(claim) = holder.take() {
+                        claim.clear().await;
                     }
+                    return None;
                 };
                 match requested_permission(call, &response) {
                     Some(next) => {
@@ -2129,6 +2171,7 @@ pub fn prepare(
     grant: &AccessGrant,
     directory_scope: &AccessGrant,
     own_holder: Option<&str>,
+    everyday: bool,
 ) -> Result<Prep, String> {
     if let Some(reason) = access_grants::scope_grants_denial(identity) {
         return Err(format!("saved scope grants unavailable: {reason:?}"));
@@ -2154,6 +2197,7 @@ pub fn prepare(
                 directory_scope,
                 own_holder,
                 ctx.config_unpinned().approvals.card_check,
+                everyday,
             )
         },
     )
@@ -2172,6 +2216,7 @@ fn prepare_locked(
     directory_scope: &AccessGrant,
     own_holder: Option<&str>,
     card_check: CardCheck,
+    everyday: bool,
 ) -> rusqlite::Result<Prep> {
     let stamp = identity
         .scope
@@ -2188,7 +2233,8 @@ fn prepare_locked(
             record
                 .request
                 .clone()
-                .filter(|request| presence::matches(request, card_check)),
+                .filter(|request| presence::matches(request, card_check))
+                .filter(|request| everyday || !presence::is_everyday(request)),
             record.pending.clone(),
         ) {
             // Re-send the ask under the call key it was first sent with, so
@@ -2245,6 +2291,7 @@ fn prepare_locked(
         head.map(head_policy_name),
     );
     presence::set(&mut request, card_check);
+    presence::mark_everyday(&mut request, everyday);
     asks::open(
         conn,
         &key,
@@ -2266,6 +2313,7 @@ fn prepare_locked(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_shell(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
@@ -2274,6 +2322,7 @@ fn prepare_shell(
     permission: &Permission,
     own_holder: Option<&str>,
     card_check: CardCheck,
+    everyday: bool,
 ) -> rusqlite::Result<Prep> {
     let stamp = identity
         .scope
@@ -2290,7 +2339,8 @@ fn prepare_shell(
             record
                 .request
                 .clone()
-                .filter(|request| presence::matches(request, card_check)),
+                .filter(|request| presence::matches(request, card_check))
+                .filter(|request| everyday || !presence::is_everyday(request)),
             record.pending.clone(),
         ) {
             return Ok(Prep::Ask(Prepared {
@@ -2327,6 +2377,7 @@ fn prepare_shell(
     );
     request["command"] = json!(command);
     presence::set(&mut request, card_check);
+    presence::mark_everyday(&mut request, everyday);
     asks::open_permission(
         conn,
         &key,
@@ -2912,6 +2963,15 @@ async fn discard(call: &HeldCall, prep: &Prepared) {
     .await;
 }
 
+/// The transport that files the card for `grant`.
+fn card_transport(grant: &Permission) -> Option<Arc<dyn ConsentTransport>> {
+    if sandbox_escape::is_escape(grant) {
+        sandbox_escape::card_transport()
+    } else {
+        transport()
+    }
+}
+
 pub async fn hold(
     call: &HeldCall,
     grant: Permission,
@@ -2954,6 +3014,10 @@ pub async fn hold(
         ),
         None => None,
     };
+    let everyday = match card_transport(&grant) {
+        Some(transport) => transport.owns_card_check_setting(UNARY_TIMEOUT).await,
+        None => false,
+    };
     #[cfg(unix)]
     let advertised_always = if sandbox_escape::is_escape(&asked) {
         if let Some(transport) = sandbox_escape::card_transport() {
@@ -2978,6 +3042,7 @@ pub async fn hold(
             grant,
             directory_scope.as_ref().expect("file scope was probed"),
             own_holder.as_deref(),
+            everyday,
         ),
         Permission::SandboxEscape { .. } => sandbox_escape::prepare(
             db,
@@ -2987,6 +3052,7 @@ pub async fn hold(
             &asked,
             own_holder.as_deref(),
             ctx.config_unpinned().approvals.card_check,
+            everyday,
             Some((ctx, advertised_always)),
         ),
         Permission::Shell { .. } => {
@@ -2999,12 +3065,13 @@ pub async fn hold(
                 &asked,
                 own_holder.as_deref(),
                 ctx.config_unpinned().approvals.card_check,
+                everyday,
             )
             .map_err(|error| error.to_string())
         }
     })
     .await;
-    let prep = match prepared {
+    let mut prep = match prepared {
         Ok(Prep::Ask(prep)) => prep,
         #[cfg(unix)]
         Ok(Prep::LostEscape) => {
@@ -3034,16 +3101,12 @@ pub async fn hold(
     }
     sandbox_escape::track(call, &prep);
     // A worker's escape may go to its head before the person's card.
-    if let Some(answered) = sandbox_escape::head_route::ask(call, &prep, deadline, route_hold).await
+    if let Some(answered) =
+        sandbox_escape::head_route::ask(call, &mut prep, deadline, route_hold).await
     {
         return answered;
     }
-    let transport = if sandbox_escape::is_escape(&prep.grant) {
-        sandbox_escape::card_transport()
-    } else {
-        transport()
-    };
-    let Some(transport) = transport else {
+    let Some(transport) = card_transport(&prep.grant) else {
         if presence::required(&prep.request) {
             return Hold::Answer(answer(
                 call,
@@ -3074,6 +3137,10 @@ pub async fn hold(
     .await;
     let elicitation = match reply {
         Ok(elicitation) => elicitation,
+        // Preparing the ask again drops the mark and takes a new call key.
+        Err(ConsentError::Refused { code, .. }) if code == presence::EVERYDAY_NOT_TAKEN => {
+            return Hold::Refile(prep.grant.clone());
+        }
         Err(error) if presence::required(&prep.request) => {
             // Keep the body on an uncertain filing so a retry uses the same key.
             if matches!(error, ConsentError::Refused { code, .. } if code != "access_unavailable") {

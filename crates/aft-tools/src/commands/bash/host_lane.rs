@@ -527,6 +527,9 @@ fn analyze_project(
             crate::config::open_config_file(path)
                 .and_then(|file| crate::subc_config::read_bounded_config(file, 1024 * 1024))
         }) {
+            Some(Ok(text)) if source.tier == "user" => {
+                Some(crate::config_fix::loaded_user_text(text))
+            }
             Some(Ok(text)) => Some(text),
             Some(Err(error))
                 if error.kind() == std::io::ErrorKind::NotFound && source.from_file =>

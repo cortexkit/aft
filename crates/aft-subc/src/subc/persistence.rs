@@ -801,8 +801,8 @@ impl DatabaseWaits {
         {
             return Err(decoded);
         }
-        let deadline =
-            keyed_wait_deadline(&decoded).min(decoded.phase_trace.received_at() + WAIT_BUDGET);
+        let deadline = keyed_wait_deadline(&decoded)
+            .min(decoded.phase_trace.wait_budget_start() + WAIT_BUDGET);
         self.queue_confinement(decoded, identity, ctx, deadline, Some(cancel))
     }
 
@@ -1149,7 +1149,7 @@ fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
         .and_then(|body| body.get("deadline_ms"))
         .and_then(Value::as_u64)
     else {
-        return received_at + WAIT_BUDGET;
+        return decoded.phase_trace.wait_budget_start() + WAIT_BUDGET;
     };
     let remaining = unix_ms.saturating_sub(decoded.phase_trace.received_at_unix_ms());
     received_at
@@ -1158,7 +1158,7 @@ fn keyed_wait_deadline(decoded: &DecodedFrame) -> Instant {
 }
 
 fn wait_deadline(decoded: &DecodedFrame, deadline_ms: Option<u64>) -> Instant {
-    let mut deadline = decoded.phase_trace.received_at() + WAIT_BUDGET;
+    let mut deadline = decoded.phase_trace.wait_budget_start() + WAIT_BUDGET;
     if let Some(epoch_ms) = deadline_ms {
         let remaining = Duration::from_millis(
             epoch_ms.saturating_sub(
@@ -1204,6 +1204,33 @@ mod tests {
         tokio::time::advance(Duration::from_secs(3)).await;
         assert_eq!(keyed_wait_deadline(&decoded), deadline);
         assert!(tokio::time::Instant::from_std(deadline) < tokio::time::Instant::now());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_budgets_start_after_a_build_job_was_held_for_its_step() {
+        let received_at = tokio::time::Instant::now().into_std();
+        let held = Duration::from_secs(60);
+        let mut decoded = DecodedFrame {
+            parsed_body: Default::default(),
+            confinement: None,
+            launch_restore: None,
+            codemode_policies: None,
+            frame: Frame::build(
+                FrameType::Request,
+                control_flags(),
+                41,
+                1,
+                7,
+                b"{}".to_vec(),
+            )
+            .unwrap(),
+            phase_trace: PhaseTrace::new(received_at),
+        };
+        for start in [received_at, received_at + held] {
+            assert_eq!(keyed_wait_deadline(&decoded), start + WAIT_BUDGET);
+            assert_eq!(wait_deadline(&decoded, None), start + WAIT_BUDGET);
+            decoded.phase_trace.note_step_wait(held);
+        }
     }
 
     #[tokio::test]

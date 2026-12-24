@@ -455,7 +455,7 @@ mod tests {
     fn the_meaning_off_line_is_shown_once_per_session_and_again_for_a_new_reason() {
         let take = |session| move |off| take_meaning_off_notice(session, off);
         let (first, other) = (take("ses-off-first"), take("ses-off-other"));
-        assert_eq!(first(MeaningOff::EngineNotInstalled), Some("Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names."));
+        assert_eq!(first(MeaningOff::EngineNotInstalled), Some("Search by meaning is off, because the Local AI Engine isn't installed. These results come from text and names. The person can add it with `ck setup synapse`."));
         assert_eq!(first(MeaningOff::EngineNotInstalled), None);
         assert_eq!(first(MeaningOff::NoModel), Some("Search by meaning is off, because this computer has no model for it yet. These results come from text and names. The person can turn it on with `ck synapse models download qwen3-embedding-0.6b` (1.2 GB)."));
         assert_eq!(first(MeaningOff::NoModel), None);

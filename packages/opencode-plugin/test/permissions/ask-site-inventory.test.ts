@@ -14,6 +14,7 @@ import { v2HostToolName } from "../../src/v2-host-tool-names.js";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const ASK_SITE_FIXTURE = {
+  "src/permissions/terminal-text.ts": ["context.ask(", "context.ask("],
   "src/tools/bash.ts": [
     "runtime.ask(", // The folders of an unreadable command whose text is matched against the rules.
     "runtime.ask(",
@@ -60,6 +61,7 @@ describe("OpenCode V2 permission inventory", () => {
       "aft_move",
       "bash:withPermissionLoop",
       "bash:host-fallback",
+      "bash_write",
     ]);
   });
 

@@ -1306,7 +1306,7 @@ mod tests {
         assert_eq!(trust_for_bind("basal", &basal), BindTrust::Untrusted);
         let bind = |channel, principal, scope| flow_bind(&root, channel, principal, scope);
 
-        let mut invalid_scopes = vec![None, Some(scope(ScopeKind::Head))];
+        let mut invalid_scopes = vec![Some(scope(ScopeKind::Head))];
         for mutation in [
             |s: &mut ScopeStamp| s.owner_authorized = false,
             |s: &mut ScopeStamp| s.attributes.flow_id = Some(String::new()),
@@ -1348,6 +1348,27 @@ mod tests {
             assert_eq!(executor.actor_count(), 0);
             assert_eq!(app.watcher_count(), 0);
         }
+
+        // Without a scope the module gets a route for shell.scan alone.
+        let ack = request(
+            &mut daemon,
+            0,
+            49,
+            serde_json::to_value(bind(49, basal.clone(), None)).unwrap(),
+        )
+        .await;
+        assert_eq!(ack.header.ty, FrameType::Response, "{ack:?}");
+        let refused = request(
+            &mut daemon,
+            49,
+            48,
+            json!({"method": OPERATION, "params": {}}),
+        )
+        .await;
+        assert_eq!(refused.header.ty, FrameType::Error, "{refused:?}");
+        let refused: ErrorBody = serde_json::from_slice(&refused.body).unwrap();
+        assert_eq!(refused.code, "route_not_admitted");
+        assert!(!root.exists());
 
         let mut flow_read = flow.clone();
         flow_read.scope_ref = "flow-read/call".into();

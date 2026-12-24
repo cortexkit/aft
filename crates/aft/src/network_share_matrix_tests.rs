@@ -740,3 +740,103 @@ fn a_powershell_command_asks_for_its_network_folder_before_anything_looks_at_it(
         assert!(!share.visited(), "{command}");
     }
 }
+
+/// `shell.scan` asks nobody, so it reports the folder and leaves it alone.
+#[test]
+fn a_shell_scan_reports_a_network_folder_without_looking_at_it() {
+    use aft::commands::shell_scan::Request;
+
+    let project = tempfile::tempdir().unwrap();
+    let project = project.path().canonicalize().unwrap();
+    let base = Allowance::for_test([project.clone()]);
+    let _rule = allow_network_shares(base.clone());
+    let share = Share::new();
+    let path = share.path(true);
+    let scan = |params: Value| {
+        let request = Request::parse(params).unwrap();
+        let time = std::time::Duration::from_secs(60);
+        let shell = request.shell().unwrap();
+        request.reply(shell, &project, time, |_, _| false).unwrap()
+    };
+    let posix = COMMANDS.iter().map(|command| (*command, "posix"));
+    let powershell = ["Get-Content {s}/a.rs", "'x' > '{s}/new.txt'"].map(|it| (it, "powershell"));
+    for (command, shell) in posix.chain(powershell) {
+        let command = command.replace("{s}", &path);
+        let reply = scan(json!({"command": command, "shell": shell}));
+        let place = &reply["outside"][0];
+        assert!(
+            place["path"]
+                .as_str()
+                .is_some_and(|it| it.starts_with(&path)),
+            "{command}: {reply}"
+        );
+        assert_eq!(place["of"], "folder", "{command}");
+        assert_eq!(place["access"], "write", "{command}");
+        // The scan stops there, so it may have missed something.
+        assert_eq!(reply["readable"], false, "{command}: {reply}");
+        assert_eq!(
+            reply["unreadable"],
+            json!([{"reason": "other"}]),
+            "{command}"
+        );
+        assert_ne!(reply["commands"], json!([]), "{command}");
+        assert!(!share.visited(), "{command}");
+        assert_eq!(base.take_touched(), Vec::<PathBuf>::new(), "{command}");
+    }
+    let reply = scan(json!({"command": "cat a.rs", "cwd": path}));
+    assert_eq!(reply["cwd"], path.as_str());
+    assert_eq!(reply["outside"][0]["path"], path.as_str(), "{reply}");
+    assert!(!share.visited());
+
+    // The operation also checks the places it reports for protected paths.
+    let fixture = fixture();
+    let policy = fixture.ctx.access_policy("shell-scan").unwrap();
+    let request = Request::parse(json!({"command": format!("cat {path}/a.rs")})).unwrap();
+    let time = std::time::Duration::from_secs(60);
+    let reply = request
+        .reply(
+            request.shell().unwrap(),
+            &project,
+            time,
+            |operation, path| {
+                policy
+                    .capability_floor(operation, aft::access_policy::GrantKind::File, path)
+                    .is_some()
+            },
+        )
+        .unwrap();
+    assert_eq!(reply["outside"][0]["path"], format!("{path}/a.rs"));
+    assert!(!share.visited());
+
+    // Words that the scan can read stay readable beside the check for shares.
+    let reply = scan(json!({"command": "echo \"$HOME\" && ls src"}));
+    assert_eq!(reply["readable"], true, "{reply}");
+}
+
+#[test]
+fn a_command_too_long_to_read_is_asked_about_before_anything_looks_at_its_folders() {
+    let fixture = fixture();
+    let base = Allowance::for_test([fixture.root.clone()]);
+    let _rule = allow_network_shares(base.clone());
+    let share = Share::new();
+    let command = format!(
+        "true{}; cat {}/a.rs",
+        " | true".repeat(10_001),
+        share.path(true)
+    );
+    let response = dispatch(
+        RawRequest {
+            id: "network-share-long".into(),
+            command: "bash".into(),
+            params: shell_arguments(&command, &json!({})),
+            session_id: Some("network-share".into()),
+            lsp_hints: None,
+        },
+        &fixture.ctx,
+    )
+    .data;
+    assert_eq!(response["code"], "permission_required", "{response}");
+    assert_eq!(response["asks"][0]["patterns"], json!(["*"]));
+    assert!(!share.visited());
+    assert_eq!(base.take_touched(), Vec::<PathBuf>::new());
+}

@@ -1,0 +1,21 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "ls src"
+      },
+      {
+        "text": "sort notes.txt"
+      }
+    ],
+    "outside": [],
+    "unreadable": []
+  }
+}

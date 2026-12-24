@@ -75,13 +75,21 @@ pub(in crate::commands) fn resolve(
         .map_err(|error| probe_error(&req.id, error))?
         .ok_or_else(refuse)?;
     let session = project_root.to_path_buf();
-    // Both probes are read-only. A stalled lane can finish after the request
-    // without opening an index or caching a refusal.
+    // A checkout of another repository uses that repository's own store, as a
+    // session there does. A folder that no session indexes is refused, also
+    // when it is a checkout of the session's repository. The probes are
+    // read-only. A stalled lane can finish after the request without opening
+    // an index or caching a refusal.
     let marker = root.join(".git");
     let side = GIT_PROBES
         .run_probe(&marker, move |marker| {
             let root = marker.parent().expect(".git is inside the checkout");
-            SideCopyFamily::probe(&session, root).map_err(io::Error::other)
+            if aft_base::git_root_resolution::root_is_never_indexed(root) {
+                return Ok(None);
+            }
+            SideCopyFamily::probe(&session, root)
+                .map(Some)
+                .map_err(io::Error::other)
         })
         .map_err(|error| probe_error(&req.id, error))?
         .ok_or_else(refuse)?;

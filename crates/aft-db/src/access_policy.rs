@@ -8,9 +8,11 @@ pub mod project_controls;
 
 use aft_base::cortexkit_data::{self, Floor as DataFloor};
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, OutsideProject};
+use crate::login_files::{LoginFloor, LOGINS_CLOSED_TO_ESCAPES};
 use crate::sandbox_profile::{SandboxDataPolicy, SandboxProfile, SandboxProfileError};
 
 thread_local! {
@@ -581,7 +583,13 @@ pub struct PolicyFloor {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FloorView {
+    /// A file tool opens the path itself: every floor counts.
     FileTools,
+    /// A question about a path, a saved permission, or a command's target.
+    /// Commands reach the person's logins under the sandbox's own rules, so
+    /// only the logins in [`LOGINS_CLOSED_TO_ESCAPES`] count.
+    Capability,
+    /// The grants of a sandboxed command.
     Shell,
 }
 
@@ -631,6 +639,8 @@ pub struct AccessPolicy {
     pub mode: ApprovalMode,
     pub outside: AccessDecision,
     pub absolute_floor: Vec<PathBuf>,
+    /// Every listed login of the person, for file tools only.
+    logins: LoginFloor,
     floor_rules: Vec<PolicyFloor>,
     close_cortexkit_data: bool,
     /// Built-in protected paths only. User read_deny retains the native shell's
@@ -700,23 +710,18 @@ impl AccessPolicy {
                 aft_base::path_aliases::fold(crate::path_identity::normalize_path(&root))
             })
             .collect::<Vec<_>>();
-        let shell_write_floor = [
-            (".ssh", FloorRule::CredentialPath),
-            (".aws", FloorRule::CredentialPath),
-            (".gnupg", FloorRule::CredentialPath),
-            (".config/gcloud", FloorRule::CredentialPath),
-            (".azure", FloorRule::CredentialPath),
-        ]
-        .into_iter()
-        .map(|(path, rule)| {
-            let path = policy_path(&home.join(path));
-            floor_rules.push(PolicyFloor {
-                path: path.clone(),
-                rule,
-            });
-            path
-        })
-        .collect::<Vec<_>>();
+        let logins = LoginFloor::load(home, &roots);
+        let shell_write_floor = LOGINS_CLOSED_TO_ESCAPES
+            .into_iter()
+            .map(|path| {
+                let path = policy_path(&home.join(path));
+                floor_rules.push(PolicyFloor {
+                    path: path.clone(),
+                    rule: FloorRule::CredentialPath,
+                });
+                path
+            })
+            .collect::<Vec<_>>();
         #[cfg(target_os = "linux")]
         let shell_write_floor = shell_write_floor
             .into_iter()
@@ -810,7 +815,8 @@ impl AccessPolicy {
                             | FloorRule::SubcConnection
                     )
                 })
-                .map(|floor| floor.path.clone()),
+                .map(|floor| floor.path.clone())
+                .chain(logins.files()),
             floor_rules
                 .iter()
                 .filter(|floor| matches!(floor.rule, FloorRule::CortexkitModuleData))
@@ -853,6 +859,7 @@ impl AccessPolicy {
             roots,
             outside: OutsideRoots::from_config(config).decision(config.project_root.is_some()),
             absolute_floor,
+            logins,
             floor_rules,
             close_cortexkit_data: config.sandbox.close_cortexkit_data,
             shell_write_floor,
@@ -967,6 +974,20 @@ impl AccessPolicy {
         )
     }
 
+    /// The decision for a target of a shell command, at its resolved location.
+    /// Unlike a file tool's path, it can be a login that the command's sandbox
+    /// closes or the person opens for one command.
+    pub fn decide_command_target(&self, operation: AccessOperation, path: &Path) -> AccessDecision {
+        self.decide_inner(
+            operation,
+            path,
+            false,
+            PathCheck::Resolved,
+            self.linked_worktrees.as_ref(),
+            FloorView::Capability,
+        )
+    }
+
     /// Check a link entry itself after resolving its parent directory. Scope
     /// and ownership are decided at the target, but neither a grant nor an
     /// allowed target lets a read reach into a protected directory for a link.
@@ -975,7 +996,7 @@ impl AccessPolicy {
             AccessOperation::Read,
             location,
             false,
-            floor_contains_resolved,
+            true,
             FloorView::FileTools,
         )
         .is_some()
@@ -1029,12 +1050,8 @@ impl AccessPolicy {
         linked_worktrees: Option<&linked_worktree::Project>,
         view: FloorView,
     ) -> AccessDecision {
-        let contains = if matches!(check, PathCheck::Resolved | PathCheck::StaticMember) {
-            floor_contains_resolved
-        } else {
-            floor_contains
-        };
-        let floor = self.floor_for_path_using(operation, path, owned_artifact, contains, view);
+        let resolved = matches!(check, PathCheck::Resolved | PathCheck::StaticMember);
+        let floor = self.floor_for_path_using(operation, path, owned_artifact, resolved, view);
         if floor.is_some() {
             return AccessDecision::Deny(AccessDenial::Floor);
         }
@@ -1207,13 +1224,7 @@ impl AccessPolicy {
         path: &Path,
         owned_artifact: bool,
     ) -> Option<PolicyFloor> {
-        self.floor_for_path_using(
-            operation,
-            path,
-            owned_artifact,
-            floor_contains,
-            FloorView::FileTools,
-        )
+        self.floor_for_path_using(operation, path, owned_artifact, false, FloorView::FileTools)
     }
 
     fn floor_for_path_using(
@@ -1221,9 +1232,14 @@ impl AccessPolicy {
         operation: AccessOperation,
         path: &Path,
         owned_artifact: bool,
-        contains: fn(&Path, &Path) -> bool,
+        resolved: bool,
         view: FloorView,
     ) -> Option<PolicyFloor> {
+        let contains = if resolved {
+            floor_contains_resolved
+        } else {
+            floor_contains
+        };
         if crate::task_temp_reads::is_task_environment(path) {
             return Some(PolicyFloor {
                 path: path.to_path_buf(),
@@ -1236,6 +1252,16 @@ impl AccessPolicy {
             .find(|floor| contains(path, floor))
         {
             return Some(self.describe_floor(floor));
+        }
+        if view == FloorView::FileTools {
+            let location = if resolved {
+                Cow::Borrowed(path)
+            } else {
+                floor_location(path)
+            };
+            if let Some(login) = self.logins.holding(&location) {
+                return Some(login_floor(login));
+            }
         }
         // Project roots and capability grants cannot admit AFT's SQLite files:
         // closing a second descriptor releases the process's SQLite locks.
@@ -1264,7 +1290,7 @@ impl AccessPolicy {
             .private_store_carveouts
             .iter()
             .any(|carveout| path.starts_with(carveout));
-        if view == FloorView::FileTools && !in_worktree {
+        if view != FloorView::Shell && !in_worktree {
             if !(operation == AccessOperation::Read && owned_artifact) {
                 if let Some(floor) = self.closed_cortexkit_data_floor(path, contains) {
                     return Some(floor);
@@ -1291,7 +1317,7 @@ impl AccessPolicy {
                 // shells, keep the staging prefix unresolved so a staging
                 // symlink cannot exempt its target from the broad floor.
                 if matches!(matched.rule, FloorRule::CortexkitModuleData)
-                    && (view == FloorView::FileTools || path.starts_with(&floor.join("staging")))
+                    && (view != FloorView::Shell || path.starts_with(&floor.join("staging")))
                 {
                     return self
                         .floor_rules
@@ -1387,7 +1413,13 @@ impl AccessPolicy {
         kind: GrantKind,
         path: &Path,
     ) -> Option<PolicyFloor> {
-        self.capability_floor_using(operation, kind, path, FloorView::FileTools)
+        self.capability_floor_using(operation, kind, path, FloorView::Capability)
+    }
+
+    /// The floor that keeps file tools away from the file at `path`, for a
+    /// tool that opens it before the other access checks.
+    pub fn file_floor(&self, operation: AccessOperation, path: &Path) -> Option<PolicyFloor> {
+        self.floor_for_path(operation, path, false)
     }
 
     fn capability_floor_using(
@@ -1398,17 +1430,22 @@ impl AccessPolicy {
         view: FloorView,
     ) -> Option<PolicyFloor> {
         if kind == GrantKind::Subtree {
+            if view == FloorView::FileTools {
+                if let Some(login) = self.logins.below(&floor_location(path)) {
+                    return Some(login_floor(login));
+                }
+            }
             for floor in self.absolute_floor.iter().chain(&self.private_stores.deny) {
                 if floor_contains(floor, path) {
                     if let Some(matched) =
-                        self.floor_for_path_using(operation, floor, false, floor_contains, view)
+                        self.floor_for_path_using(operation, floor, false, false, view)
                     {
                         return Some(matched);
                     }
                 }
             }
         }
-        self.floor_for_path_using(operation, path, false, floor_contains, view)
+        self.floor_for_path_using(operation, path, false, false, view)
     }
 
     /// A tree replacement/unlink must not indirectly remove a denied descendant.
@@ -1424,8 +1461,23 @@ impl AccessPolicy {
     /// Check a file tool's spelling as well as the resolved identity it will
     /// touch. The worker restriction never participates in shell grant admission.
     pub fn decide_file_write(&self, spelled: &Path, identity: &Path, tree: bool) -> AccessDecision {
+        self.decide_file_write_using(spelled, identity, tree, FloorView::FileTools)
+    }
+
+    /// [`Self::decide_file_write`] for a folder that a command may change.
+    pub fn decide_command_tree_write(&self, spelled: &Path, identity: &Path) -> AccessDecision {
+        self.decide_file_write_using(spelled, identity, true, FloorView::Capability)
+    }
+
+    fn decide_file_write_using(
+        &self,
+        spelled: &Path,
+        identity: &Path,
+        tree: bool,
+        view: FloorView,
+    ) -> AccessDecision {
         let decision = if tree {
-            self.decide_tree_write(identity)
+            self.decide_tree_write_using(identity, view)
         } else {
             self.decide(AccessOperation::Write, identity, false)
         };
@@ -1532,7 +1584,7 @@ impl AccessPolicy {
         kind: GrantKind,
         path: &Path,
     ) -> AccessDecision {
-        self.decide_capability_using(operation, kind, path, FloorView::FileTools)
+        self.decide_capability_using(operation, kind, path, FloorView::Capability)
     }
 
     /// True only when a saved grant covers the request and policy still allows it.
@@ -1664,6 +1716,13 @@ impl AccessPolicy {
     }
 }
 
+fn login_floor(login: &Path) -> PolicyFloor {
+    PolicyFloor {
+        path: login.to_path_buf(),
+        rule: FloorRule::CredentialPath,
+    }
+}
+
 fn cortexkit_data_denial_message(rule: FloorRule, path: &Path) -> Option<String> {
     let path = path.display();
     Some(match rule {
@@ -1751,25 +1810,35 @@ pub(crate) fn floor_contains(path: &Path, prefix: &Path) -> bool {
     path.starts_with(prefix)
 }
 
+/// `path` as [`floor_contains`] compares it with a protected location.
+#[cfg(not(windows))]
+fn floor_location(path: &Path) -> Cow<'_, Path> {
+    Cow::Borrowed(path)
+}
+
 #[cfg(windows)]
-pub(crate) fn floor_contains(path: &Path, prefix: &Path) -> bool {
+fn floor_location(path: &Path) -> Cow<'_, Path> {
     // Resolve short-name aliases and missing descendants through their nearest
     // existing ancestor. Preserve a final symlink's location for unlink checks.
-    let path = if aft_base::network_share::withheld(path) {
-        policy_path(path)
-    } else if path
-        .symlink_metadata()
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
-    {
-        match (path.parent(), path.file_name()) {
-            (Some(parent), Some(name)) => policy_path(parent).join(name),
-            _ => policy_path(path),
-        }
-    } else {
-        policy_path(path)
-    };
-    let prefix = policy_path(prefix);
-    floor_contains_resolved(&path, &prefix)
+    Cow::Owned(
+        if !aft_base::network_share::withheld(path)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => policy_path(parent).join(name),
+                _ => policy_path(path),
+            }
+        } else {
+            policy_path(path)
+        },
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn floor_contains(path: &Path, prefix: &Path) -> bool {
+    floor_contains_resolved(&floor_location(path), &policy_path(prefix))
 }
 
 pub(crate) use aft_base::policy_path::contains_resolved as floor_contains_resolved;

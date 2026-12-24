@@ -20,6 +20,7 @@ pub(super) enum Reason {
     VaultUnavailable,
     LocationMismatch,
     MaterialInvalid,
+    MaterialTooShort,
     MaterialInstall,
     AuditFailed,
     UpstreamSend,
@@ -38,7 +39,7 @@ pub(super) enum Reason {
     ApprovalWithdrawn,
     ApprovalNotGranted,
     ApprovalPendingAtDeadline,
-    KeyNotFilled,
+    KeyNotFilled(Option<crate::secret::NotFoundReason>),
     HttpsPortOnly,
 }
 
@@ -59,6 +60,7 @@ impl Reason {
             Self::VaultUnavailable => "vault_unavailable",
             Self::LocationMismatch => "location_mismatch",
             Self::MaterialInvalid => "material_invalid",
+            Self::MaterialTooShort => "material_too_short",
             Self::MaterialInstall => "material_install",
             Self::AuditFailed => "audit_failed",
             Self::UpstreamSend => "upstream_send",
@@ -77,13 +79,14 @@ impl Reason {
             Self::ApprovalWithdrawn => "approval_withdrawn",
             Self::ApprovalNotGranted => "approval_not_granted",
             Self::ApprovalPendingAtDeadline => "approval_pending_at_deadline",
-            Self::KeyNotFilled => "key_not_filled",
+            Self::KeyNotFilled(_) => "key_not_filled",
             Self::HttpsPortOnly => "https_port_only",
         }
     }
 }
 
 pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
+    let sentence;
     let explanation = match reason {
         Reason::RequestLimit | Reason::ConnectionLimit => "Too many requests at once. Try again shortly.",
         Reason::Stopped => "The proxy for this command has stopped.",
@@ -102,6 +105,13 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::VaultUnavailable => "The vault did not release the secret.",
         Reason::LocationMismatch => "The placeholder is not in a place where this secret may go.",
         Reason::MaterialInvalid => "The saved secret cannot be used in this place.",
+        Reason::MaterialTooShort => {
+            sentence = format!(
+                "The saved key `{label}` is shorter than {} characters. AFT can't hide so short a key in a command's output, so it doesn't use it.",
+                secret_rules::material::MIN_KEY_LEN
+            );
+            &sentence
+        }
         Reason::MaterialInstall | Reason::AuditFailed | Reason::ScrubFailed | Reason::TlsConfiguration => {
             "AFT's proxy had an internal error. Nothing was sent."
         }
@@ -114,10 +124,18 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
         Reason::ApprovalWithdrawn => "The approval request was withdrawn.",
         Reason::ApprovalNotGranted => "The approval was not granted.",
         Reason::ApprovalPendingAtDeadline => "No answer to the approval arrived in time.",
-        Reason::KeyNotFilled => "The vault has no key with this name that you may use there.",
+        Reason::KeyNotFilled(reason) => {
+            sentence = sentence_start(super::unfilled::no_key_sentence(reason));
+            &sentence
+        }
         Reason::HttpsPortOnly => "AFT fills keys in only on HTTPS port 443.",
     };
     format!("AFT's secret proxy refused the request: {label} ({host}). {explanation}")
+}
+
+fn sentence_start(text: &str) -> String {
+    let (first, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
+    first.to_uppercase() + rest
 }
 
 pub(super) fn scrubbed_refusal_body(
@@ -137,7 +155,7 @@ pub(super) struct Refusal {
     pub(super) approval: Option<crate::secret::requests::ApprovalMetadata>,
     pub(super) outcome: Option<&'static str>,
     /// Every key of the request that wasn't filled in, when that is the reason.
-    pub(super) unfilled: Vec<String>,
+    pub(super) unfilled: Vec<(String, super::unfilled::Cause)>,
 }
 
 impl Refusal {

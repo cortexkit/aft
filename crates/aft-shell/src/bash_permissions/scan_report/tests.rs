@@ -1,0 +1,393 @@
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::super::scan::scan_with_project_root;
+use super::{scan, Active, Place, Reason, Report, Shell, MAX_ENTRIES};
+use crate::access_policy::AccessOperation::{self, Read, Write};
+
+const TIME: Duration = Duration::from_secs(60);
+
+struct World {
+    _dir: tempfile::TempDir,
+    base: PathBuf,
+    project: PathBuf,
+}
+
+/// `shop` is the project; `archive` and `drafts` lie beside it.
+fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let base = super::shown(&dir.path().canonicalize().unwrap());
+    let project = base.join("shop");
+    for folder in ["shop/src", "archive/old", "drafts"] {
+        std::fs::create_dir_all(base.join(folder)).unwrap();
+    }
+    for file in ["shop/notes.txt", "archive/a.log", "drafts/plan.txt"] {
+        std::fs::write(base.join(file), "text").unwrap();
+    }
+    World {
+        _dir: dir,
+        base,
+        project,
+    }
+}
+
+impl World {
+    /// `line` with `@` for the folder that holds the project. Bash drops the
+    /// backslashes of a Windows path, so the line has slashes instead.
+    fn line(&self, line: &str) -> String {
+        line.replace('@', &slashes(&self.base))
+    }
+
+    fn report(&self, line: &str) -> Report {
+        scan(
+            &self.line(line),
+            &self.project,
+            &self.project,
+            Shell::Posix,
+            TIME,
+        )
+        .unwrap()
+    }
+
+    fn outside(&self, line: &str) -> Vec<(String, AccessOperation, bool)> {
+        self.places(&self.report(line).outside)
+    }
+
+    fn places(&self, places: &[Place]) -> Vec<(String, AccessOperation, bool)> {
+        places
+            .iter()
+            .map(|place| (self.short(&place.path), place.operation, place.folder))
+            .collect()
+    }
+
+    fn short(&self, path: &Path) -> String {
+        slashes(path).replace(&slashes(&self.base), "@")
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    let path = path.to_str().unwrap();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn reasons(report: &Report) -> Vec<Reason> {
+    report.unreadable.iter().map(|part| part.reason).collect()
+}
+
+const LINES: &[&str] = &[
+    "",
+    "ls -la src",
+    "ls src && cat notes.txt | sort",
+    "tar -cf @/archive/a.tar src",
+    "make > @/archive/log 2>&1",
+    "> @/archive/new",
+    "FOO=bar",
+    "cd @/archive && ls && cat a.log",
+    "cd @/archive || cat ../drafts/plan.txt",
+    "eval \"$CMD\"",
+    "eval \"$CMD\"; cat @/drafts/plan.txt ../archive/*",
+    "cat \"$FILE\"",
+    "cat < \"$FILE\"",
+    "echo hi > \"$FILE\"",
+    "bash -c 'cat @/drafts/plan.txt'",
+    "bash -c \"$CMD\"",
+    "env -C @/archive git status",
+    "cat @/archive/*.log",
+    "cp -r @/archive src",
+    "ln -s @/archive link && cat link/a.log",
+    "cat <<EOF > @/archive/x\n$HOME\nEOF",
+    "f() { rm @/archive/a.log; }; f",
+    "for f in a b; do rm \"$f\"; done",
+    "if [ -f x ]; then",
+    "$(cat x) y",
+    "PATH=. cat x",
+    "export A=1; [[ -f x ]]",
+    "git -C @/archive reset --hard",
+];
+
+#[test]
+fn a_report_changes_no_decision() {
+    let world = world();
+    for line in LINES {
+        let line = world.line(line);
+        let asks = || {
+            let asks = scan_with_project_root(&line, &world.project, &world.project);
+            format!("{asks:?}")
+        };
+        let before = asks();
+        let active = Active::start(world.project.clone(), Instant::now() + TIME);
+        let reported = asks();
+        assert!(active.finish().is_some());
+        assert_eq!(reported, before, "{line}");
+        assert_eq!(asks(), before, "{line}");
+    }
+}
+
+#[test]
+fn commands_are_the_parts_of_the_line_as_written() {
+    let world = world();
+    for (line, commands) in [
+        ("", vec![]),
+        ("ls -la  src", vec!["ls -la  src"]),
+        (
+            "cd src && make 2>&1 | tee x; export A=1",
+            vec!["cd src", "make 2>&1", "tee x", "export A=1"],
+        ),
+        (
+            "echo $(git log) > out",
+            vec!["echo $(git log) > out", "git log"],
+        ),
+        ("> out", vec!["> out"]),
+        ("A=1", vec!["A=1"]),
+        ("A=1 make", vec!["A=1 make"]),
+        ("bash -c 'ls; rm x'", vec!["bash -c 'ls; rm x'"]),
+        ("eval \"$CMD\"; ls", vec!["eval \"$CMD\"", "ls"]),
+    ] {
+        assert_eq!(world.report(line).commands, commands, "{line}");
+    }
+}
+
+#[test]
+fn outside_names_each_place_once_with_its_access() {
+    let world = world();
+    let at = |path: &str, access, folder| (path.to_owned(), access, folder);
+    for (line, outside) in [
+        ("cat notes.txt", vec![]),
+        (
+            "cat @/archive/a.log",
+            vec![at("@/archive/a.log", Read, false)],
+        ),
+        (
+            "tar -cf @/archive/new.tar src",
+            vec![at("@/archive/new.tar", Write, false)],
+        ),
+        (
+            "make > ../archive/log",
+            vec![at("@/archive/log", Write, false)],
+        ),
+        (
+            "cat @/archive/a.log; rm @/archive/a.log",
+            vec![at("@/archive/a.log", Write, false)],
+        ),
+        ("cd @/archive && ls", vec![at("@/archive", Read, true)]),
+        (
+            "rm -r @/archive/old",
+            vec![at("@/archive/old", Write, true)],
+        ),
+    ] {
+        assert_eq!(world.outside(line), outside, "{line}");
+        assert_eq!(reasons(&world.report(line)), vec![], "{line}");
+    }
+}
+
+#[test]
+fn reasons_name_what_the_scanner_could_not_read() {
+    let world = world();
+    let deep = format!("{}ls{}", "(".repeat(300), ")".repeat(300));
+    for (line, reason, text) in [
+        ("eval \"$CMD\"", Reason::Dynamic, Some("eval \"$CMD\"")),
+        ("$TOOL x", Reason::Dynamic, Some("$TOOL x")),
+        ("ls; cat \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
+        ("echo x > \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
+        ("cat < \"$FILE\"", Reason::Dynamic, Some("\"$FILE\"")),
+        ("cat {a,b}", Reason::UnsupportedSyntax, Some("{a,b}")),
+        ("if ls; then", Reason::UnsupportedSyntax, None),
+        (
+            "ls; bash -c \"$CMD\"",
+            Reason::StartsOtherShell,
+            Some("bash -c \"$CMD\""),
+        ),
+        ("alias x=y", Reason::Other, Some("alias x=y")),
+        (&deep, Reason::TooComplex, None),
+    ] {
+        let report = world.report(line);
+        let first = report.unreadable.first();
+        let first = first.map(|part| (part.reason, part.text.as_deref()));
+        assert_eq!(first, Some((reason, text)), "{line}");
+    }
+}
+
+#[test]
+fn an_unreadable_line_still_names_the_places_the_scanner_knows() {
+    let world = world();
+    let report = world.report("eval \"$CMD\"; rm @/archive/a.log");
+    assert_eq!(reasons(&report), [Reason::Dynamic]);
+    assert_eq!(
+        world.places(&report.outside),
+        [("@/archive/a.log".to_owned(), Write, false)]
+    );
+}
+
+/// The scanner has no list of `grep`'s file words, so a path there stays out of
+/// the report. `docs/shell-scan.md` warns module authors about such programs.
+#[test]
+fn a_program_without_a_model_shows_no_places() {
+    let world = world();
+    let report = world.report("grep key @/archive/a.log");
+    assert_eq!((report.outside, report.unreadable), (vec![], vec![]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_shows_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let world = world();
+    symlink(world.base.join("drafts"), world.project.join("shared")).unwrap();
+    let report = world.report("cat shared/plan.txt");
+    let [place] = report.outside.as_slice() else {
+        panic!("{report:?}");
+    };
+    assert_eq!(world.short(&place.path), "@/shop/shared/plan.txt");
+    assert_eq!(world.short(&place.leads_to), "@/drafts/plan.txt");
+    // A path without a link leads to itself, also when `..` spells it.
+    let report = world.report("cat ../drafts/plan.txt");
+    assert_eq!(report.outside[0].path, report.outside[0].leads_to);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_report_does_not_tell_what_a_folder_outside_holds() {
+    use std::os::unix::fs::symlink;
+    let world = world();
+    symlink(
+        world.base.join("drafts/plan.txt"),
+        world.base.join("archive/hidden-name.log"),
+    )
+    .unwrap();
+    for line in [
+        "cat @/archive/*",
+        "cat @/archive/h*",
+        "cp -a @/archive src",
+        "eval x; cat @/archive/*",
+    ] {
+        let report = world.report(line);
+        let text = format!("{report:?}");
+        assert!(!text.contains("hidden-name"), "{line}: {text}");
+        assert!(!text.contains("plan.txt"), "{line}: {text}");
+        assert!(!report.unreadable.is_empty(), "{line}: {text}");
+        assert!(
+            world
+                .places(&report.outside)
+                .iter()
+                .any(|(path, _, folder)| path == "@/archive" && *folder),
+            "{line}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_full_report_says_so() {
+    let world = world();
+    let report = world.report(&"true;".repeat(MAX_ENTRIES + 1));
+    assert_eq!(report.commands.len(), MAX_ENTRIES);
+    assert_eq!(reasons(&report), [Reason::Limit]);
+    let paths: String = (0..=MAX_ENTRIES)
+        .map(|file| format!(" @/archive/{file}"))
+        .collect();
+    let report = world.report(&format!("rm{paths}"));
+    assert_eq!(report.outside.len(), MAX_ENTRIES);
+    assert_eq!(reasons(&report), [Reason::Limit]);
+    // A nested command repeats the text of the commands inside it.
+    let long = "x".repeat(60_000);
+    let nested = (0..6).fold(format!("echo {long}"), |line, _| format!("echo $({line})"));
+    let report = world.report(&nested);
+    assert!(
+        reasons(&report).contains(&Reason::Limit),
+        "{:?}",
+        reasons(&report)
+    );
+    let endless = world.report(&format!("rm /{}", "a/".repeat(30_000)));
+    assert_eq!(reasons(&endless), [Reason::Limit]);
+    let kept: usize = report.commands.iter().map(String::len).sum();
+    assert!(kept <= super::MAX_TEXT);
+}
+
+/// Lines of 64 KiB in the shapes that keep each part of the scanner busy.
+fn long_lines() -> Vec<(&'static str, String)> {
+    let fill = |part: &str| part.repeat(65_536 / part.len());
+    vec![
+        ("commands", fill("a;")),
+        ("places", fill("rm ../q;")),
+        ("words", format!("rm {}", fill("../q "))),
+        ("changes of folder", fill("cd ..;cat x;")),
+        ("assignments", fill("A=$B;")),
+        ("quotes", fill("a 'b' \"c\";")),
+        ("open quotes", fill("\"$(")),
+        ("open braces", fill("${a:-")),
+        ("groups", fill("(a)|")),
+        ("heredocs", fill("a <<E\nb\nE\n")),
+        ("links", fill("ln -s x y;")),
+        ("wildcards", fill("cat ../*;")),
+        ("redirects", fill("a>b;")),
+        ("paths", format!("rm /{}", fill("a/"))),
+        ("functions", fill("f(){ a;};")),
+        ("launchers", fill("env a b;")),
+        ("one word", fill("x")),
+        ("unreadable", format!("eval \"$X\";{}", fill("rm /q/r;"))),
+    ]
+}
+
+#[test]
+fn the_time_limit_stops_the_scan_itself() {
+    let world = world();
+    // An unoptimized build is much slower between two looks at the clock, and
+    // slower still on a busy Windows computer.
+    let slack = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+    let mut late = Vec::new();
+    for shell in [Shell::Posix, Shell::PowerShell] {
+        for (shape, line) in long_lines() {
+            for time in [Duration::ZERO, Duration::from_millis(200)] {
+                let started = Instant::now();
+                let report = scan(&line, &world.project, &world.project, shell, time).unwrap();
+                let took = started.elapsed();
+                if took >= time + slack {
+                    late.push(format!("{shell:?} {shape} {time:?}: {took:?}"));
+                }
+                if time.is_zero() {
+                    let last = reasons(&report).pop();
+                    assert_eq!(last, Some(Reason::Limit), "{shell:?} {shape}");
+                }
+            }
+        }
+    }
+    assert!(late.is_empty(), "{late:#?}");
+    // The next scan on this thread is not limited by the ones before.
+    assert_eq!(reasons(&world.report("ls")), []);
+}
+
+#[test]
+fn powershell_lines_are_read_as_powershell() {
+    let world = world();
+    let read = |line: &str| {
+        let line = world.line(line);
+        scan(
+            &line,
+            &world.project,
+            &world.project,
+            Shell::PowerShell,
+            TIME,
+        )
+        .unwrap()
+    };
+    let report = read("Get-Content @/archive/a.log; Get-Date");
+    assert_eq!(report.shell, Shell::PowerShell);
+    assert_eq!(
+        report.commands,
+        [
+            world.line("Get-Content @/archive/a.log"),
+            "Get-Date".to_owned()
+        ]
+    );
+    assert_eq!(
+        world.places(&report.outside),
+        [("@/archive/a.log".to_owned(), Read, false)]
+    );
+    assert_eq!(reasons(&report), []);
+    assert_eq!(reasons(&read("Get-Content $file")), [Reason::Dynamic]);
+    assert_eq!(reasons(&read("Get-Content @/archive/*")), [Reason::Dynamic]);
+    assert_eq!(reasons(&read("bash -c 'ls'")), [Reason::StartsOtherShell]);
+}

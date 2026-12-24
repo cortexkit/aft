@@ -41,8 +41,8 @@ pub use vault::{
 };
 pub use wire::{
     parse_answer, parse_reply, ApiKeyTarget, ApprovalRequest, Coverage, LoginTarget,
-    ReleasedApiKey, ReleasedLogin, ReplyError, SecretUseAnswer, SecretUseRefusal, SecretUseReply,
-    SecretUseRequest, Target, VaultError, VaultTransportError,
+    NotFoundReason, ReleasedApiKey, ReleasedLogin, ReplyError, SecretUseAnswer, SecretUseRefusal,
+    SecretUseReply, SecretUseRequest, Target, VaultError, VaultTransportError,
 };
 
 #[cfg(any(any(test, feature = "test-support"), feature = "secret-test-fake"))]

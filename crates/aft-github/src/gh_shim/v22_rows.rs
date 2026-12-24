@@ -158,7 +158,7 @@ pub(super) fn takes_next_argument(flag: &str) -> bool {
 
 /// The repository a governed request names, through the same resolver the
 /// binding was chosen with: `--repo`, a URL, `GH_REPO`, then the origin.
-fn resolve_request_repository(
+pub(super) fn resolve_request_repository(
     target: TargetRepository,
 ) -> Result<Option<String>, CanonicalizeError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -293,7 +293,7 @@ fn canonicalize_pull_edit<R: Read>(
 }
 
 /// The arguments from `api` on, wherever global flags put the verb.
-fn api_args(args: &[OsString]) -> Option<&[OsString]> {
+pub(super) fn api_args(args: &[OsString]) -> Option<&[OsString]> {
     let (verb, _, head_index) = command_head(args)?;
     (verb == "api").then(|| &args[head_index..])
 }
@@ -327,7 +327,7 @@ fn is_decimal_id(value: &str) -> bool {
 }
 
 /// One payload item of a governed API write, in argv order.
-enum PayloadItem {
+pub(super) enum PayloadItem {
     /// A `name=value` field after gh's typed-field conversions.
     Field { name: String, value: Value },
     /// The JSON document behind `--input`.
@@ -375,7 +375,7 @@ fn api_field_value<R: Read>(
 /// their JSON types. Every other flag is refused by name,
 /// and the method and endpoint (already matched during classification) are
 /// skipped; a second positional is refused.
-fn api_payload_items<R: Read>(
+pub(super) fn api_payload_items<R: Read>(
     args: &[OsString],
     row: &str,
     stdin: &mut R,
@@ -926,6 +926,76 @@ pub(super) fn review_thread_mutation(args: &[OsString]) -> Result<ReviewThreadMu
         thread_id,
         output_filter,
     })
+}
+
+/// Run a review-thread mutation as the operator when `GH_SHIM_BYPASS=operator`
+/// is set and `args` is the one admitted review-thread document, through the
+/// same audited bypass as `pr enqueue`: the audit line is synced before
+/// upstream `gh` runs under the operator's login. Returns `None` without
+/// touching audit or upstream otherwise, so the caller applies its normal
+/// handling. Takes the delegate out of `upstream` only when it handles the call.
+pub(super) fn review_thread_bypass<F>(
+    args: &[OsString],
+    manifest: &Manifest,
+    paths: &StatePaths,
+    now: u64,
+    upstream: &mut Option<F>,
+) -> Option<i32>
+where
+    F: FnOnce(&[OsString]) -> i32,
+{
+    if !super::operator_bypass_requested() {
+        return None;
+    }
+    let mutation = review_thread_mutation(args).ok()?;
+    let repository = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| TargetRepository::from_invocation(args).resolve(&cwd));
+    let forwarded = review_thread_upstream_args(args);
+    let upstream = upstream
+        .take()
+        .expect("the operator-bypass upstream delegate is used at most once");
+    Some(dispatch_audited_bypass(
+        &forwarded,
+        mutation.tuple,
+        repository.as_deref(),
+        &manifest.detectors,
+        paths,
+        now,
+        upstream,
+    ))
+}
+
+/// The argv upstream `gh` receives for a bypassed review-thread mutation.
+/// `--repo`/`-R` is admitted by `review_thread_mutation` so the shim can pick a
+/// repository; `gh api` itself has no `--repo` flag and would reject it, so
+/// leave it and its value out. Only called for argv `review_thread_mutation`
+/// accepted, where every other flag and field is one upstream `gh` knows.
+pub(super) fn review_thread_upstream_args(args: &[OsString]) -> Vec<OsString> {
+    let mut forwarded = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let value = args[index].to_str().unwrap_or_default();
+        if matches!(value, "--repo" | "-R") {
+            index += 2;
+            continue;
+        }
+        if attached_repo_value(value).is_some() {
+            index += 1;
+            continue;
+        }
+        let takes_value = matches!(
+            value,
+            "-f" | "-F" | "--field" | "--raw-field" | "-X" | "--method"
+        ) || is_separate_api_output_filter(value);
+        forwarded.push(args[index].clone());
+        index += 1;
+        if takes_value && index < args.len() {
+            forwarded.push(args[index].clone());
+            index += 1;
+        }
+    }
+    forwarded
 }
 
 fn is_graphql_name(value: &str) -> bool {

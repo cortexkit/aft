@@ -55,7 +55,7 @@ mod tests {
         let receipt = Instant::now() - Duration::from_secs(20);
         let budget = ReplyBudget::new(receipt, Some(receipt + Duration::from_secs(2)));
         assert!(budget.deadline < Instant::now());
-        let shifted = budget.after_launch_restore(Duration::from_secs(20));
+        let shifted = budget.after_admission_wait(Duration::from_secs(20));
         assert!(shifted.deadline < Instant::now());
         assert_eq!(
             shifted.received_at - budget.received_at,
@@ -63,7 +63,7 @@ mod tests {
         );
         assert_eq!(shifted.deadline, budget.deadline);
         assert_eq!(
-            budget.after_launch_restore(Duration::ZERO).deadline,
+            budget.after_admission_wait(Duration::ZERO).deadline,
             budget.deadline
         );
     }

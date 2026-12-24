@@ -2609,8 +2609,8 @@ fn cache_root_onnx_backends_do_not_share_across_cache_paths() {
 
 /// The reranker's cache lease only proves the cache context is alive. When
 /// the cache volume disappears and leaves a writable empty folder at its path,
-/// the model download must still refuse rather than let hf-hub recreate the
-/// folders and put the model on the main disk.
+/// the model download must still refuse rather than recreate the folders
+/// and put the model on the main disk.
 #[test]
 fn cache_root_rerank_model_download_refuses_a_replaced_cache_root() {
     let temp = tempfile::tempdir().unwrap();

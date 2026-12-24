@@ -72,8 +72,8 @@ struct Tally {
 /// way a read of its contents would be checked: by the search read policy,
 /// then by opening it, which refuses a second name of a protected file.
 /// `graph_member` is set when the call graph holds facts parsed from the
-/// file: the device and file id it had then. A name that no longer opens
-/// that file is hidden until the change is applied.
+/// file: the device and file id of the file that holds the parsed text. A
+/// name that no longer opens that file is hidden until the change is applied.
 /// Returns only a verdict; refusals and I/O errors can name the file.
 pub(super) fn live_decision(
     ctx: &AppContext,
@@ -199,14 +199,7 @@ impl ResultPolicy<'_> {
             return *decision;
         }
         let graph_has_file = self.folder_check.is_none() && self.view.callgraph_has_file(path);
-        let graph_member = graph_has_file
-            .then(|| {
-                self.view
-                    .callgraph_state()
-                    .get(path.as_bytes())
-                    .map(file_identity)
-            })
-            .flatten();
+        let graph_member = graph_has_file.then(|| self.graph_identity(path)).flatten();
         let decision = if graph_has_file && graph_member.is_none() {
             Decision {
                 admitted: false,
@@ -227,6 +220,20 @@ impl ResultPolicy<'_> {
         }
         self.live.borrow_mut().insert(path.to_owned(), decision);
         decision
+    }
+
+    /// The file `path` must open for its graph facts to be shown. A file saved
+    /// again under a new identity with the text those facts were parsed from
+    /// needs no refresh, so the graph's own record keeps the old identity. The
+    /// checkout's current record then names the file that holds that text.
+    fn graph_identity(&self, path: &str) -> Option<(u64, u64)> {
+        let resolved = self.view.callgraph_state().get(path.as_bytes())?;
+        let current = self
+            .view
+            .current_state()
+            .get(path.as_bytes())
+            .filter(|current| current.kind == resolved.kind && current.content == resolved.content);
+        Some(file_identity(current.unwrap_or(resolved)))
     }
 
     /// The normal tally checks every current path. A graph with unapplied

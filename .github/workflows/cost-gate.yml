@@ -63,7 +63,9 @@ jobs:
       - uses: ./.github/actions/windows-ci-pagefile
         if: runner.os == 'Windows'
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
@@ -176,7 +178,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
 
       - name: Check CMake for wasm-grammars
         shell: bash

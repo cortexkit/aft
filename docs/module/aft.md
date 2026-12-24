@@ -191,6 +191,7 @@ AFT outlines these languages: TypeScript, JavaScript, Python, Rust, Go, C, C++, 
 - You can limit the memory of each command with `/bash/memory_limit_mib`.
 - AFT can load each project's own tool versions with mise, direnv or your own program.
 - AFT refuses commands that would end far more programs than meant, such as "end every program of this user". This check works on macOS and Linux.
+- A module of your own can ask AFT which files and folders a command would touch, before an agent runs it. The page for module authors is [`shell.scan`](https://github.com/cortexkit/aft/blob/main/docs/shell-scan.md).
 
 ### Code health
 
@@ -222,9 +223,9 @@ AFT runs in your user account, so AFT itself can open every file that you can op
 
 - **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts (working copies) of its own Git project without a question. Workers can't.
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
-- **File tools always refuse some saved logins:** the SSH, GPG, AWS, Google Cloud and Azure folders. For the others, such as the GitHub, Docker, npm, Python, Kubernetes and Cargo logins, they ask you, as for any place outside the project. If you chose `allow` for `/file_access/outside_project`, they open them without a question. To close such a file always, add it to `/sandbox/read_deny`.
+- **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.
 - **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
-- **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change waits for you. Never keep a secret there; use Credential Vault.
+- **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change to the settings of a CortexKit module waits for you. Never keep a secret there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** Their file tools stay inside the project. They have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree. On macOS, such a command can still read most of your files, but not your saved logins.
 
@@ -366,7 +367,6 @@ The Settings page in the Alfonso apps shows these settings in the same order:
 
 - **File access:** `/file_access`
 - **Command sandbox:** `/sandbox`
-- **Approvals:** `/approvals`
 - **Shell commands:** `/bash`
 - **Edits:** `/edit_mode`, `/format_on_edit`, `/formatter`, `/formatter_timeout_secs`, `/validate_on_edit`, `/checker`, `/type_checker_timeout_secs`
 - **Undo backups:** `/backup`
@@ -393,11 +393,9 @@ A CortexKit safety level sets these AFT settings:
 | Setting | Open | Balanced | Careful | Locked |
 | --- | --- | --- | --- | --- |
 | `/file_access/outside_project` | `allow` | `ask` | `ask` | `refuse` |
-| `/github/shim` | `false` | `true` | `true` | `true` |
 | `/sandbox/profile/worker` | `credentials` | `standard` | `standard` | `strict` |
 | `/sandbox/profile/head` | `off` | `credentials` | `credentials` | `strict` |
 | `/sandbox/escape` | `allow` | `ask` | `ask` | `ask` |
-| `/approvals/card_check` | `tap` | `tap` | `tap_and_check` | `tap_and_check` |
 | `/bash/project_filters` | `always` | `trusted_only` | `trusted_only` | `trusted_only` |
 
 ### `/file_access`
@@ -492,19 +490,6 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** `person` (Ask you), `head` (Ask the worker's Fonso)
 - **Default:** `person`
 - **Set in:** user or project settings; a project can only choose a stricter value
-- **Applies:** at once
-
-### `/approvals`
-
-**Approvals.** Settings for AFT approval cards.
-
-### `/approvals/card_check`
-
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
-
-- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
-- **Default:** `tap`
-- **Set in:** your user settings only
 - **Applies:** at once
 
 ### `/bash`
@@ -658,6 +643,15 @@ A CortexKit safety level sets these AFT settings:
 - **Values:** a whole number, 60000 or more
 - **Default:** `1800000`
 - **Set in:** user or project settings
+- **Applies:** at once
+
+### `/bash/priority`
+
+**Priority of commands.** Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.
+
+- **Values:** `low` (Give way to your apps), `normal`
+- **Default:** `low`
+- **Set in:** your user settings only
 - **Applies:** at once
 
 ### `/bash/linux_scope`
@@ -1601,6 +1595,19 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** when the coding app next starts, at the latest
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
+### `/approvals`
+
+**Approvals.** Settings for AFT approval cards.
+
+### `/approvals/card_check`
+
+**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
+
+- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
+- **Default:** `tap`
+- **Set in:** your user settings only
+- **Applies:** at once
+
 ### `/auto_update`
 
 **Automatic updates.** In OpenCode, update the AFT plugin automatically when a newer version is published. It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.
@@ -1836,6 +1843,10 @@ As `/bash/watch_sync_max_ms`, for one coding app only.
 ### `/harnesses/bash/worker_wait_max_ms`
 
 As `/bash/worker_wait_max_ms`, for one coding app only.
+
+### `/harnesses/bash/priority`
+
+As `/bash/priority`, for one coding app only.
 
 ### `/harnesses/bash/linux_scope`
 

@@ -53,43 +53,72 @@ pub fn network_share_of(path: &Path) -> Option<NetworkShare> {
     share_in_text(&path.to_string_lossy())
 }
 
-/// [`network_share_of`] for a text, on every system. It knows
+/// [`network_share_of`] for a text, on every system.
+pub fn share_in_text(text: &str) -> Option<NetworkShare> {
+    match place_in_text(text) {
+        Place::Share(share) => Some(share),
+        Place::Local | Place::Device(_) => None,
+    }
+}
+
+/// What kind of place a path names, as far as its text tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A local drive, or a path that is relative to one.
+    Local,
+    Share(NetworkShare),
+    /// Another Windows device, in lower case, such as `pipe` in
+    /// `\\.\pipe\name`. AFT doesn't know whether it leads to a server.
+    Device(String),
+}
+
+/// The one rule for what a network path is, on every system. It knows
 /// `\\server\share`, the verbatim and device spellings (`\\?\UNC\...`,
 /// `\\.\UNC\...`, `\??\UNC\...`) and either slash. The names under which
 /// Windows serves the files of its own Linux systems are local.
-pub fn share_in_text(text: &str) -> Option<NetworkShare> {
+pub fn place_in_text(text: &str) -> Place {
     let is_separator = |c: char| matches!(c, '/' | '\\');
-    let rest = text.strip_prefix(is_separator)?;
+    let Some(rest) = text.strip_prefix(is_separator) else {
+        return Place::Local;
+    };
     let (rest, device) = match rest.strip_prefix(is_separator) {
         Some(rest) => (rest, false),
         // `\??\` is the spelling the Windows kernel uses for `\\?\`.
-        None => (rest.strip_prefix("??")?.strip_prefix(is_separator)?, true),
+        None => match rest.strip_prefix("??") {
+            Some(rest) if rest.starts_with(is_separator) => (rest, true),
+            _ => return Place::Local,
+        },
     };
     let mut names = rest
         .split(is_separator)
         .filter(|name| !name.is_empty())
         .peekable();
     if device || names.next_if(|name| matches!(*name, "?" | ".")).is_some() {
-        return share_behind_device(names);
+        return place_behind_device(names);
     }
-    let server = names.next()?;
-    let share = names.next().unwrap_or_default();
+    let Some(server) = names.next() else {
+        return Place::Local;
+    };
+    place_on_server(server, names.next().unwrap_or_default())
+}
+
+fn place_on_server(server: &str, share: &str) -> Place {
     let linux_system = ["wsl$", "wsl.localhost"]
         .iter()
         .any(|name| server.eq_ignore_ascii_case(name));
     // A dot name in the place of the share could lead to another server.
     if linux_system && !matches!(share, "." | "..") {
-        return None;
+        return Place::Local;
     }
-    Some(NetworkShare {
+    Place::Share(NetworkShare {
         server: server.to_lowercase(),
         share: share.to_lowercase(),
     })
 }
 
-/// The share named by a path into the system's device folder, whose names
+/// The place named by a path into the system's device folder, whose names
 /// after `\\?\` or `\\.\` are `names`.
-fn share_behind_device<'a>(names: impl Iterator<Item = &'a str>) -> Option<NetworkShare> {
+fn place_behind_device<'a>(names: impl Iterator<Item = &'a str>) -> Place {
     let mut path = Vec::new();
     for name in names {
         match name {
@@ -113,17 +142,20 @@ fn share_behind_device<'a>(names: impl Iterator<Item = &'a str>) -> Option<Netwo
         .iter()
         .any(|folder| name.eq_ignore_ascii_case(folder))
     });
-    let device = names.next()?;
+    let device = names.next().unwrap_or_default();
+    if matches!(device.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
+        return Place::Local;
+    }
     if !["unc", "mup", "lanmanredirector", "webdavredirector"]
         .iter()
         .any(|network| device.eq_ignore_ascii_case(network))
     {
-        return None;
+        return Place::Device(device.to_lowercase());
     }
     // A redirector's path may name the connected drive first: `;Z:0000`.
     let mut names = names.filter(|name| !name.starts_with(';'));
     let server = names.next().unwrap_or_default();
-    share_in_text(&format!(r"\\{server}\{}", names.next().unwrap_or_default()))
+    place_on_server(server, names.next().unwrap_or_default())
 }
 
 /// `path`, as somebody wrote it, in the spelling that permission questions

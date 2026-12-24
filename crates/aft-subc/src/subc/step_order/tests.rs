@@ -5,18 +5,18 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-fn identity(session: &str) -> RouteIdentity {
+pub(super) fn identity(session: &str) -> RouteIdentity {
     let (_, root) = test_support::test_root("step-order");
     let mut identity = test_support::route_identity(&root, session);
     Arc::get_mut(&mut identity.0).unwrap().role = RouteRole::ToolProviderV1;
     identity
 }
 
-fn body(name: &str, args: Value, step: &CallStep) -> Value {
+pub(super) fn body(name: &str, args: Value, step: &CallStep) -> Value {
     call::step_body(json!({"name": name, "arguments": args}), step).unwrap()
 }
 
-fn frame(corr: u64, body: Value) -> DecodedFrame {
+pub(super) fn frame(corr: u64, body: Value) -> DecodedFrame {
     frame_on(1, corr, body)
 }
 
@@ -39,7 +39,7 @@ fn frame_on(channel: u16, corr: u64, body: Value) -> DecodedFrame {
     }
 }
 
-fn admit(
+pub(super) fn admit(
     order: &StepOrder,
     owner: &RouteIdentity,
     corr: u64,
@@ -50,7 +50,7 @@ fn admit(
     order.admit(frame(corr, body(name, args, &step)), Some(owner))
 }
 
-fn poll_ready(order: &StepOrder) -> Poll<u64> {
+pub(super) fn poll_ready(order: &StepOrder) -> Poll<u64> {
     pin!(order.next_ready())
         .poll(&mut Context::from_waker(Waker::noop()))
         .map(|decoded| decoded.frame.header.corr)
@@ -79,6 +79,8 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             tool: Tool::from_body(&json!({"name": "edit"})),
             writes: true,
             background_shell: false,
+            job: false,
+            local_task: None,
             handoff: Handoff::default(),
             gate_checked: true,
         },
@@ -98,7 +100,13 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
         Waiter {
             frame: frame(3, json!({"a": 1})),
             earlier: vec![1],
-            until: now,
+            limits: Limits {
+                other: now,
+                writers: now,
+            },
+            since: now,
+            keepalive_at: now,
+            job: false,
             owner: owner.clone(),
             ledger: None,
             log: None,
@@ -111,10 +119,15 @@ fn owner_census_step_order_counts_active_maps_and_custody_payload() {
             owner: owner.clone(),
             ledger,
             until: now,
+            job: false,
             outcome: Arc::default(),
         },
     );
-    let charge = WaitCharge { session, bytes: 42 };
+    let charge = WaitCharge {
+        session,
+        bytes: 42,
+        job: false,
+    };
     r.replays.push_back(Withdrawal {
         digest: "digest".into(),
         request: frame(5, json!({"c": 3})),
@@ -1312,7 +1325,7 @@ async fn a_timed_out_wait_reports_an_unchecked_keyed_call_as_queued_not_missing(
     );
 }
 
-fn only_wait_log() -> String {
+pub(super) fn only_wait_log() -> String {
     let lines = wait_log::take_logs();
     let [line] = lines.as_slice() else {
         panic!("expected one wait log, got {lines:?}")

@@ -970,6 +970,15 @@ struct SecretCards {
 }
 
 impl aft_subc::testing::consent::ConsentTransport for SecretCards {
+    // Every secret card in these tests is filed while Approvals decides about
+    // the check on everyday cards.
+    fn owns_card_check_setting(
+        &self,
+        _: Duration,
+    ) -> aft_subc::testing::consent::presence::CapabilityFuture {
+        Box::pin(async { true })
+    }
+
     fn call(
         &self,
         call: aft_subc::testing::consent::ConsentCall,
@@ -1090,6 +1099,7 @@ fn a_refiled_secret_launch_recovers_the_same_card_and_exact_statement() {
     );
     for call in calls.iter().filter(|call| call.method == "consent.request") {
         assert_eq!(call.params, filer_vector("request")["params"]);
+        assert!(call.params.get("everyday").is_none());
         assert_eq!(
             aft_subc::testing::consent::encode(call.method, &call.params).unwrap(),
             expected.as_bytes()

@@ -11,7 +11,9 @@ use aft_base::network_share::{outside_allowance, rule_applies};
 
 use super::BashParams;
 use crate::access_policy::AskRoute;
-use crate::bash_permissions::{network_share_asks, permission_required, PermissionAsk};
+use crate::bash_permissions::{
+    network_share_asks, no_shell_permission_responder, permission_required, PermissionAsk,
+};
 use crate::context::{confinement::NetworkShareGuard, AppContext};
 use crate::protocol::{RawRequest, Response};
 use crate::sandbox_spawn::{self, AuthenticatedPrincipal};
@@ -70,10 +72,23 @@ pub(super) fn check(
         confined,
     );
     ctx.filter_network_share_asks(&req.id, &mut asks, !shell.remote && !requires_strict)?;
-    let Some(first) = asks.first().and_then(|ask| ask.targets.first()) else {
+    if asks.is_empty() {
         return Ok(Checked {
             _shares: shares,
             instead_of_scan: None,
+        });
+    }
+    let Some(first) = asks.iter().flat_map(|ask| &ask.targets).next() else {
+        // The line was too much work to read to its end, so it is unreadable.
+        let answered = shell.host_requested
+            && !no_shell_permission_responder()
+            && super::permissions_granted_cover(&asks, &params.permissions_granted);
+        if shell.host_requested && !answered {
+            return Err(permission_required(&req.id, &params.command, asks));
+        }
+        return Ok(Checked {
+            _shares: shares,
+            instead_of_scan: (!shell.host_requested).then_some(asks),
         });
     };
     if strict && !outside_allowance(shell.workdir) {

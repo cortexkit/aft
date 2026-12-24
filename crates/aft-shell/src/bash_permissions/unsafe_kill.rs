@@ -45,7 +45,7 @@ pub fn refusal(source: &str, platform: Platform) -> Option<String> {
         return None;
     }
     let mut problems = Vec::new();
-    judge_script(source, platform, 0, &mut problems);
+    super::scan_limit::within(source, || judge_script(source, platform, 0, &mut problems));
     problems
         .into_iter()
         .min_by_key(Problem::rank)

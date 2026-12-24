@@ -10,7 +10,7 @@ pub(in crate::bash_permissions) enum LaunchSyntax {
 
 /// Select the grammar, and keep path resolution in the same interpreter for
 /// the duration of the scan.
-pub(super) fn with_launch_shell<T>(
+pub(in crate::bash_permissions) fn with_launch_shell<T>(
     use_mxc_shell: bool,
     scan: impl FnOnce(Option<LaunchSyntax>) -> T,
 ) -> T {

@@ -35,6 +35,7 @@ pub(super) fn assert_advertised_operations(roles: &[subc_protocol::manifest::Pro
             "permissions.list",
             "permissions.revoke",
             "scope.background_tasks",
+            "shell.scan",
             "aft.status",
             "shells.list",
             "shells.watch",

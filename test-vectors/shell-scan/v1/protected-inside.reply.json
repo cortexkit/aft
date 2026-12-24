@@ -1,0 +1,26 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "cat private/token.txt"
+      }
+    ],
+    "outside": [],
+    "unreadable": [],
+    "inside": [
+      {
+        "path": "/home/ada/shop/private/token.txt",
+        "access": "read",
+        "of": "path",
+        "protected": true
+      }
+    ]
+  }
+}

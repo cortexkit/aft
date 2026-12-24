@@ -188,6 +188,14 @@ impl AppContext {
                 return Ok(());
             }
         }
+        // While settings approval is on, the person approves the change of a
+        // settings file itself, so no card asks about writing it.
+        if matches!(route, AskRoute::Consent { .. })
+            && operation == AccessOperation::Write
+            && aft_base::settings_approval::admit(identity)
+        {
+            return Ok(());
+        }
         if matches!(route, AskRoute::Consent { .. }) {
             let requested = self.resolve_relative_path(original);
             if let Some(refusal) = worker_checkout_refusal(req_id, &requested, policy) {

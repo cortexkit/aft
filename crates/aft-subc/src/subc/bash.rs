@@ -2539,7 +2539,8 @@ fn submit_admitted_bash(
                 .and_then(crate::subc_translate::model_boolean)
                 == Some(true)
         }))
-        .with_log_route(route.channel, route.epoch, corr),
+        .with_log_route(route.channel, route.epoch, corr)
+        .with_earlier_step_calls(metrics.step_order.overtaken_calls(route, corr)),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files
@@ -3817,7 +3818,6 @@ mod runon_refusal_log_tests {
 #[cfg(test)]
 mod suspend_deadline_tests {
     use super::*;
-    use aft_engine::test_bridge::bash_remote::ReplyBudgetTestExt as _;
     use futures_util::FutureExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11619,6 +11619,9 @@ mod grant_path_tests {
         let ctx = super::super::test_support::test_ctx();
         ctx.update_config(|config| {
             config.project_root = Some(root.as_path().into());
+            // The checks list this session's task records, and other tests
+            // that run at the same time use the same session name.
+            config.storage_dir = Some(dir.path().join("storage"));
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
         });
         let executor = Arc::new(Executor::new());

@@ -290,7 +290,7 @@ impl BgTaskRegistry {
                 );
                 if let Err(error) = client.reopen_route().await {
                     let path = remote.connection_file.as_ref().ok_or(error)?;
-                    *client = ExecRemoteClient::connect(path, identity).await?;
+                    *client = ExecRemoteClient::connect_shared(path, identity).await?;
                 }
                 timings.enter("supports_submission_key");
                 if !client.supports_submission_key().await? {

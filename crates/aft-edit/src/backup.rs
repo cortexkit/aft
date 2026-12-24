@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::db::DbGuard;
-use crate::db::DbMutex;
 use crate::db::TrackedConnection;
+use crate::db::{DbGuard, DbMutex};
+use aft_base::settings_approval::{before_link, before_remove};
 use rusqlite::Connection;
 
 use crate::db::backups::BackupRow;
@@ -36,9 +36,7 @@ mod post_state;
 pub mod purge;
 pub mod retention;
 mod skipped_undo;
-mod status_inventory;
-#[cfg(test)]
-mod status_inventory_tests;
+mod stack_discovery;
 
 use capture_reads::read_captured_content;
 #[cfg(any(test, feature = "test-support"))]
@@ -46,8 +44,6 @@ pub use capture_reads::{capture_read_count, reset_capture_read_count};
 use keys::canonicalize_key;
 pub use post_state::{external_change_warning, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
-#[doc(hidden)]
-pub use status_inventory::StatusInventory;
 #[cfg(test)]
 use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
 
@@ -988,9 +984,6 @@ pub struct BackupStore {
     discovery_entries_examined: Arc<AtomicU64>,
     #[cfg(any(test, feature = "test-support"))]
     discovery_deadline_override: Option<Instant>,
-    /// Parsed `meta.json` fields kept between status pushes; see
-    /// `status_inventory`.
-    status_meta_caches: Arc<status_inventory::StatusMetaCaches>,
     #[cfg(test)]
     discard_outcome_for_tests: Option<Result<(), String>>,
     /// When the last operation discard's cleanup allowance began, so tests can
@@ -1089,7 +1082,6 @@ impl BackupStore {
             discovery_entries_examined: Arc::new(AtomicU64::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             discovery_deadline_override: None,
-            status_meta_caches: Arc::default(),
             #[cfg(test)]
             discard_outcome_for_tests: None,
             #[cfg(test)]
@@ -1130,7 +1122,6 @@ impl BackupStore {
     /// Forget reconstructible stacks, not undo history or unfinished mutation
     /// annotations. An in-flight request can reload its stack before stamping.
     pub fn release_session_memory(&mut self, session: &str) {
-        self.status_meta_caches.release_session(session);
         if self.storage_dir.is_none() {
             return;
         }
@@ -1145,7 +1136,6 @@ impl BackupStore {
 
     /// Release all durable stack metadata; later undo reloads it from disk.
     pub fn release_memory(&mut self) {
-        self.status_meta_caches.release_all();
         if self.storage_dir.is_none() {
             return;
         }
@@ -1259,7 +1249,6 @@ impl BackupStore {
         self.disk_index.clear();
         self.session_meta.clear();
         self.clear_db_mirror_sync();
-        self.status_meta_caches.release_all();
     }
 
     /// Retry moving root backups from `<storage>/backups` into
@@ -1474,12 +1463,6 @@ impl BackupStore {
     #[doc(hidden)]
     pub fn status_discovery_entries_for_test(&self) -> u64 {
         self.discovery_entries_examined.load(Ordering::Relaxed)
-    }
-
-    /// How many `meta.json` files status inventories have parsed so far.
-    #[cfg(test)]
-    pub(crate) fn status_meta_parses_for_test(&self) -> u64 {
-        self.status_meta_caches.parses()
     }
 
     #[cfg(test)]
@@ -4525,14 +4508,10 @@ impl BackupStore {
         let Some(session_dir) = self.session_dir(session) else {
             return Ok(HashMap::new());
         };
-        status_inventory::discover_session_stacks(
-            &session_dir,
-            &self.discovery_limits(budget),
-            None,
-        )
+        stack_discovery::discover_session_stacks(&session_dir, &self.discovery_limits(budget))
     }
 
-    fn discovery_limits(&self, budget: BackupIoBudget) -> status_inventory::DiscoveryLimits {
+    fn discovery_limits(&self, budget: BackupIoBudget) -> stack_discovery::DiscoveryLimits {
         #[cfg(any(test, feature = "test-support"))]
         let budget = BackupIoBudget {
             deadline: self
@@ -4544,25 +4523,11 @@ impl BackupStore {
         let entry_limit = MAX_SESSION_DISCOVERY_ENTRIES;
         #[cfg(any(test, feature = "test-support"))]
         let entry_limit = self.discovery_entry_limit;
-        status_inventory::DiscoveryLimits {
+        stack_discovery::DiscoveryLimits {
             budget,
             entry_limit,
             #[cfg(any(test, feature = "test-support"))]
             examined: Arc::clone(&self.discovery_entries_examined),
-        }
-    }
-
-    /// Copy what a status push needs to count `session`'s tracked files, so the
-    /// directory pass can run after the caller drops this store's mutex. The
-    /// count equals `tracked_files(session).len()`; see `StatusInventory`.
-    #[doc(hidden)]
-    pub fn status_inventory(&self, session: &str) -> StatusInventory {
-        StatusInventory {
-            session: session.to_string(),
-            resident: self.cached_tracked_files(session),
-            session_dir: self.session_dir(session),
-            limits: self.discovery_limits(BackupIoBudget::request()),
-            caches: Arc::clone(&self.status_meta_caches),
         }
     }
 
@@ -5833,7 +5798,7 @@ fn restore_hard_link(path: &Path, source: &Path) -> std::io::Result<()> {
         }
     }
     remove_file_or_symlink_if_present(path)?;
-    std::fs::hard_link(source, path)
+    before_link(path).and_then(|()| std::fs::hard_link(source, path))
 }
 
 fn restore_path_state(path: &Path, state: &RestorePathState) -> bool {
@@ -5861,7 +5826,7 @@ fn restore_regular_file(
         .map(|metadata| metadata.file_type().is_symlink())
         .unwrap_or(false)
     {
-        std::fs::remove_file(path)?;
+        before_remove(path).and_then(|()| std::fs::remove_file(path))?;
     }
     let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
     for warning in write.warnings {
@@ -5882,7 +5847,7 @@ fn restore_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
         }
     }
     remove_file_or_symlink_if_present(path)?;
-    create_symlink(target, path)
+    before_link(path).and_then(|()| create_symlink(target, path))
 }
 
 #[cfg(unix)]
@@ -5902,7 +5867,7 @@ fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
 fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            std::fs::remove_file(path)
+            before_remove(path).and_then(|()| std::fs::remove_file(path))
         }
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,
@@ -5916,7 +5881,7 @@ fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
 fn remove_file_or_symlink_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            std::fs::remove_file(path)
+            before_remove(path).and_then(|()| std::fs::remove_file(path))
         }
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::IsADirectory,

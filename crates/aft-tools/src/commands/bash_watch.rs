@@ -1279,7 +1279,19 @@ impl WatchJob {
             self.registry
                 .apply_terminal_watch_preview(&self.session, &mut snapshot);
         }
-        let text = self.render(&snapshot, waited);
+        let mut text = self.render(&snapshot, waited);
+        if matches!(waited.reason, WaitReason::Timeout)
+            && !snapshot.info.status.is_terminal()
+            && !self.observation_only
+        {
+            let line = self
+                .registry
+                .take_folder_wait_line(&self.task_id, &self.session);
+            if let Some(line) = line {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
         let mut data = json!(snapshot);
         data["waited"] = json!({
             "reason": match waited.reason {

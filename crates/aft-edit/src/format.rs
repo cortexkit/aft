@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -438,6 +439,15 @@ pub fn clear_tool_cache() {
     }
 }
 
+/// Forget every answer, above all "not found", once the search path changed.
+fn forget_tools_of_old_path() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let path = crate::effective_path::generation();
+    if SEEN.swap(path, Ordering::AcqRel) != path {
+        clear_tool_cache();
+    }
+}
+
 /// Invalidate only the tool-cache entries scoped to `project_root`.
 ///
 /// The resolution and availability caches are both keyed by project root, and a
@@ -467,6 +477,7 @@ pub fn clear_tool_cache_for_root(project_root: Option<&Path>) {
 /// Resolve a tool by checking node_modules/.bin relative to project_root, then PATH.
 /// Returns the full path to the tool if found, otherwise None.
 fn resolve_tool(command: &str, project_root: Option<&Path>) -> Option<String> {
+    forget_tools_of_old_path();
     let key = tool_cache_key(command, project_root);
     if let Ok(cache) = TOOL_RESOLUTION_CACHE.lock() {
         if let Some((resolved, checked_at)) = cache.get(&key) {
@@ -701,6 +712,7 @@ fn ruff_format_availability_with_probe(
     project_root: Option<&Path>,
     probe: impl FnOnce() -> RuffAvailability,
 ) -> RuffAvailability {
+    forget_tools_of_old_path();
     let key = availability_cache_key("ruff-format", project_root);
     if let Ok(cache) = TOOL_AVAILABILITY_CACHE.lock() {
         if let Some((availability, checked_at)) = cache.get(&key) {
@@ -3140,7 +3152,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn call_keepalive_silent_formatter_supervision_preserves_result_and_timeout() {
-        use std::sync::atomic::{AtomicU64, Ordering};
         use std::sync::Arc;
         for time_out in [false, true] {
             let dir = tempfile::tempdir().unwrap();

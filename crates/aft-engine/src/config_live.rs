@@ -430,7 +430,11 @@ fn read_tier(recorded: &TierSource) -> TierRead {
         .and_then(|file| crate::subc_config::read_bounded_config(file, CONFIG_READ_LIMIT));
     match read {
         Ok(text) => TierRead::Use(TierSource {
-            text: Some(text),
+            text: Some(if recorded.tier == "user" {
+                crate::config_fix::loaded_user_text(text)
+            } else {
+                text
+            }),
             from_file: true,
             ..recorded.clone()
         }),
@@ -1189,6 +1193,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
     live!("bash.rewrite", experimental_bash_rewrite);
+    live!("bash.priority", bash.priority);
     live!("bash.linux_scope", bash.linux_scope);
     live!(
         "bash.linux_scope_max_runtime_secs",
@@ -1363,6 +1368,7 @@ fn classification_is_exhaustive(config: &Config) {
         db_schema_hints: _,
         watch_sync_max_ms: _,
         worker_wait_max_ms: _,
+        priority: _,
         linux_scope: _,
         linux_scope_max_runtime_secs: _,
         memory_limit_mib: _,

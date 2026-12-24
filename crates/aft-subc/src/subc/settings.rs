@@ -10,11 +10,13 @@ use crate::{
 };
 use subc_client_rs::config::*;
 
+mod approval;
 mod projects;
 mod review;
 mod startup;
 #[cfg(test)]
 mod tests;
+pub(super) use approval::ApprovalWatch;
 pub(super) use projects::{BindWaits, Project, ProjectBind};
 pub(super) type BindSettings<'a> = (&'a Session, Option<ProjectBind>);
 
@@ -299,6 +301,12 @@ impl Session {
 
     pub(super) fn user(&self) -> &ApprovedUser {
         &self.user
+    }
+    /// The settings of the project `id` as far as AFT has them, else the
+    /// person's own.
+    pub(super) fn settings_for(&self, id: Option<&str>) -> ApprovedUser {
+        id.and_then(|id| self.projects.existing(id))
+            .map_or_else(|| self.user.clone(), |project| project.settings.clone())
     }
     pub(super) fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)

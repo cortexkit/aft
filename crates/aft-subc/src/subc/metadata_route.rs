@@ -70,6 +70,7 @@ pub(super) fn log_management_refusal(
         ManagementAdmission::FirstParty => "FirstParty",
         ManagementAdmission::FlowOnly => "FlowOnly",
         ManagementAdmission::PermissionsOnly => "PermissionsOnly",
+        ManagementAdmission::ShellScanOnly => "ShellScanOnly",
         ManagementAdmission::ShellsOnly => "ShellsOnly",
         ManagementAdmission::DisplayOnly => "DisplayOnly",
         ManagementAdmission::Occipital => "Occipital",
@@ -117,6 +118,12 @@ fn metadata_catalog(
             access_grants::validate(paths, None, None)?;
         }
     }
+    let head = tool_provider::HeadSettings {
+        // A hashline catalog needs a session record to decode later edits, and
+        // a route without a project has none.
+        hashline: false,
+        ..overrides.user_head()
+    };
     tool_provider::catalog_for_route_with_override(
         request,
         preset,
@@ -125,7 +132,7 @@ fn metadata_catalog(
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
         (false, false),
-        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        head,
         selected.as_ref(),
     )
     .map(|rendered| rendered.answer)
@@ -297,6 +304,52 @@ mod tests {
                 json!({"param":"allow_paths", "index":0, "path":path, "reason":"head_policy_unknown"})
             ),
         );
+    }
+
+    #[test]
+    fn project_free_catalog_follows_the_persons_own_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_dir, root) = test_root("project-free-user-settings");
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "project-free-user-settings");
+        let fetch = |body: Value, overrides: &_| {
+            metadata_catalog(body, &project_free_admission(), overrides).unwrap()
+        };
+        let model = json!({"params":{"model":{"provider":"example","model":"example-model"}}});
+        let watch = json!("bash_watch");
+        for (settings, background) in [
+            (json!({}), true),
+            (json!({"bash":{"background":true}}), true),
+            (json!({"bash":{"background":false}}), false),
+            (json!({"edit_mode":"hashline"}), true),
+        ] {
+            let file = dir.path().join("aft.jsonc");
+            std::fs::write(&file, settings.to_string()).unwrap();
+            let user = crate::subc_config::catalog_user_config(Some(&file)).unwrap();
+            let overrides = Arc::new(tool_provider::text_overrides::Registry::default());
+            overrides.configure(&user);
+            ctx.update_config(|config| {
+                config.experimental_bash_background = user.experimental_bash_background;
+                config.experimental_bash_rewrite = user.experimental_bash_rewrite;
+            });
+
+            for answer in [
+                fetch(model.clone(), &overrides),
+                remote_policy::catalog(model.clone(), &bind, &ctx).unwrap(),
+            ] {
+                let names = catalog_tool_names(&answer);
+                let offered = names.as_array().unwrap().contains(&watch);
+                assert_eq!(offered, background, "{settings}: {names}");
+            }
+            for preset in ["head", "worker", "reader"] {
+                let body = json!({"preset":preset});
+                assert_eq!(
+                    fetch(body.clone(), &overrides),
+                    fetch(body, &Default::default()),
+                    "{settings} {preset}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
