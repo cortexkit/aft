@@ -19,6 +19,7 @@ mod arithmetic_review_tests;
 mod bracket_command;
 #[cfg(test)]
 mod bracket_command_tests;
+mod command_ask;
 mod comparison_word;
 #[cfg(test)]
 mod comparison_word_tests;
@@ -30,6 +31,9 @@ mod executable_case;
 mod folder_options;
 mod function_scope;
 mod git_repository;
+mod git_subcommand;
+#[cfg(test)]
+mod git_subcommand_tests;
 mod glob_matches;
 mod heredoc;
 mod heredoc_args;

@@ -5,6 +5,7 @@
 
 use super::{
     executable_case::{basename, program_name, ExecutableNames},
+    git_subcommand,
     indirect_word::Word,
 };
 use crate::bash_parse::{decode_escape_argument_word, decode_literal_word};
@@ -1488,39 +1489,12 @@ fn git(mut args: Words<'_>, result: &mut Delegation) -> Known<()> {
                 git_config_value(&mut args, attached.map(|value| (value, literal)))?;
             git_inert_or_alias(pair)?;
             inspect_git_alias(pair, literal, true, &mut aliases, result)?;
-        } else if literal
-            && (next == "-C"
-                || ["--git-dir", "--work-tree", "--namespace", "--super-prefix"].contains(&next))
-        {
+        } else if literal && git_subcommand::VALUE_OPTIONS.contains(&next) {
             option_value(&mut args, None, true)?;
         } else if !(literal
-            && [
-                "--help",
-                "--version",
-                "-v",
-                "-p",
-                "-P",
-                "--paginate",
-                "--no-pager",
-                "--bare",
-                "--no-replace-objects",
-                "--no-optional-locks",
-                "--no-advice",
-                "--literal-pathspecs",
-                "--glob-pathspecs",
-                "--noglob-pathspecs",
-                "--icase-pathspecs",
-            ]
-            .contains(&next))
-            && ![
-                "--git-dir=",
-                "--work-tree=",
-                "--namespace=",
-                "--super-prefix=",
-                "--exec-path=",
-            ]
-            .iter()
-            .any(|prefix| next.starts_with(prefix))
+            && (git_subcommand::FLAGS.contains(&next)
+                || ["--help", "--version", "-v"].contains(&next)))
+            && !git_subcommand::attached_value(next)
         {
             // These are informational Git invocations, not subcommands.
             if literal

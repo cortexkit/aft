@@ -640,6 +640,10 @@ File-touching commands (`rm`, `cp`, `mv`, etc.) also fire
 `ctx.ask({ permission: "external_directory" })` for paths outside the project root. Pi has no
 permission system; bash runs without prompts.
 
+For a Git command with options before the subcommand, such as `git -C sub reset --hard`, AFT also
+sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
+saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.
+
 For a file outside the project, OpenCode's "always" rule and Cingulate's folder option stay
 file-only for your home folder and the folders above it, drive and volume roots, root-level
 folders, and system folders such as `/usr`, `/etc`, `/System`, `C:\Windows` and

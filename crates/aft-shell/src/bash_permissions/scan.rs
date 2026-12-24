@@ -9,7 +9,9 @@ use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
 use super::{indirect::ShellSyntax, PermissionScanHost};
 
-use super::{arity, Directories, PermissionAsk, PermissionKind};
+use super::command_ask::{push_bash_ask, stable_always};
+use super::git_subcommand::GitCommand;
+use super::{Directories, PermissionAsk, PermissionKind};
 
 type OmittedTargets = Vec<AccessGrant>;
 
@@ -1513,6 +1515,12 @@ fn scan_at_depth(
             }
         }
         let canonical = super::indirect::normalized_words(&typed);
+        let git = (head == "git" && !function_call)
+            .then(|| GitCommand::bash(&typed, &canonical))
+            .flatten();
+        let always = git
+            .as_ref()
+            .map_or_else(|| stable_always(&canonical), |git| git.always(head));
         let first = node
             .child_by_field_name("name")
             .map(|name| node_text(source, name));
@@ -1531,14 +1539,17 @@ fn scan_at_depth(
             extra.retain(|pattern| *pattern != normalized);
             if !patterns.contains(&normalized) {
                 if patterns.len() == 1 {
-                    push_bash_ask(&mut asks, &mut seen, vec![normalized], &canonical);
+                    push_bash_ask(&mut asks, &mut seen, vec![normalized], always.clone());
                 } else {
                     patterns.insert(1, normalized);
                 }
             }
         }
         patterns.extend(extra);
-        push_bash_ask(&mut asks, &mut seen, patterns, &canonical);
+        if let Some(git) = &git {
+            git.add_patterns(head, &mut patterns);
+        }
+        push_bash_ask(&mut asks, &mut seen, patterns, always);
 
         // After the line changes `PATH`, a bare name may run a file in any
         // folder it added: ask for the program by each such place inside
@@ -1580,7 +1591,7 @@ fn scan_at_depth(
                             &mut asks,
                             &mut seen,
                             host_patterns(&argv, Some(0..head_len), names),
-                            &candidate,
+                            stable_always(&candidate),
                         );
                     }
                 }
@@ -1706,7 +1717,12 @@ fn scan_at_depth(
             let enclosed = format!("{} {suffix}", patterns[0]);
             patterns.push(enclosed);
         }
-        push_bash_ask(&mut asks, &mut seen, patterns, &[head.to_owned()]);
+        push_bash_ask(
+            &mut asks,
+            &mut seen,
+            patterns,
+            stable_always(&[head.to_owned()]),
+        );
     }
 
     if signal_trap && (unknown_cwd || asks.iter().any(|ask| ask.reason.is_some())) {
@@ -4708,32 +4724,6 @@ fn resolve_physical_using(
 
 fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-fn push_bash_ask(
-    asks: &mut Vec<PermissionAsk>,
-    seen: &mut HashSet<String>,
-    patterns: Vec<String>,
-    tokens: &[String],
-) {
-    let stable = arity::prefix(tokens).join(" ");
-    if stable.is_empty() {
-        return;
-    }
-    push_ask(
-        asks,
-        seen,
-        PermissionAsk {
-            kind: PermissionKind::Bash,
-            patterns,
-            always: vec![format!("{stable} *")],
-            reason: None,
-            unreadable: false,
-            directories: None,
-            copy_budget_only: false,
-            targets: Vec::new(),
-        },
-    );
 }
 
 /// Match POSIX device-file paths on the RAW string the agent typed (not a
