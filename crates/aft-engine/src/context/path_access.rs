@@ -663,7 +663,8 @@ pub(super) fn decide(
     owned_artifact: bool,
 ) -> AccessDecision {
     // A link can lead to a place that the spelling didn't show. So can the
-    // drive letter a project was opened under, which must not close it.
+    // drive letter a project was opened under; the project's own files stay
+    // readable and writable then.
     let in_project = policy
         .roots
         .iter()
