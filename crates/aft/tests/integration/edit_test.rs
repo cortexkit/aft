@@ -1415,7 +1415,27 @@ fn edit_tool_asks_for_a_bracketed_path_outside_the_project() {
     });
     let ask = edit_tool_call(&mut aft, "outside-ask", arguments.clone());
     assert_eq!(ask["code"], "permission_required", "{ask:?}");
+    let asked = |answer: &serde_json::Value| {
+        answer["asks"]
+            .as_array()
+            .expect("asks")
+            .iter()
+            .map(|ask| PathBuf::from(ask["path"].as_str().expect("path")))
+            .collect::<Vec<_>>()
+    };
+    let canonical = crate::helpers::canonicalize_like_product(&page);
+    assert!(!asked(&ask).is_empty(), "{ask:?}");
+    for path in asked(&ask) {
+        assert_eq!(path, canonical, "{ask:?}");
+    }
     assert_eq!(fs::read_to_string(&page).unwrap(), original);
+
+    // The answer before the approval does not tell if the file exists.
+    let mut missing = arguments.clone();
+    missing["path"] = serde_json::json!(route.join("none.tsx"));
+    let missing = edit_tool_call(&mut aft, "outside-missing", missing);
+    assert_eq!(missing["code"], "permission_required", "{missing:?}");
+    assert_eq!(asked(&missing).len(), asked(&ask).len(), "{missing:?}");
 
     arguments["permissions_granted"] = ask["asks"]
         .as_array()
@@ -1431,20 +1451,82 @@ fn edit_tool_asks_for_a_bracketed_path_outside_the_project() {
     );
 
     // A spelling that is almost never a file name does not ask first.
-    let glob = edit_tool_call(
-        &mut aft,
-        "outside-glob",
-        serde_json::json!({
-            "path": route.join("*.tsx"),
-            "edits": [
-                { "oldString": "first", "newString": "a" },
-                { "oldString": "second", "newString": "b" },
-            ],
-        }),
-    );
-    assert_eq!(glob["code"], "invalid_request", "{glob:?}");
+    for name in ["*.tsx", "pag?.tsx"] {
+        let glob = edit_tool_call(
+            &mut aft,
+            "outside-glob",
+            serde_json::json!({
+                "path": route.join(name),
+                "edits": [
+                    { "oldString": "first", "newString": "a" },
+                    { "oldString": "second", "newString": "b" },
+                ],
+            }),
+        );
+        assert_eq!(glob["code"], "invalid_request", "{name}: {glob:?}");
+    }
 
     assert!(aft.shutdown().success());
+}
+
+// Where a rule denies the folder, the edit gives the refusal of that rule, as
+// for a file without brackets, and nobody is asked.
+#[test]
+fn edit_tool_gives_the_refusal_for_a_denied_bracketed_path() {
+    for (case, code) in [
+        ("refuse", "path_outside_root"),
+        ("read_deny", "denied_floor"),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let original = "const first = 1;\nconst second = 2;\n";
+        let pages = ["plain", "[id]"].map(|name| {
+            let route = outside.path().join(name);
+            fs::create_dir_all(&route).unwrap();
+            fs::write(route.join("page.tsx"), original).unwrap();
+            route.join("page.tsx")
+        });
+
+        let mut aft = AftProcess::spawn();
+        let config = if case == "refuse" {
+            serde_json::json!({ "file_access": { "outside_project": "refuse" } })
+        } else {
+            serde_json::json!({ "sandbox": { "read_deny": [outside.path()] } })
+        };
+        let configured = aft.send(
+            &serde_json::json!({
+                "id": "cfg-denied-brackets",
+                "command": "configure",
+                "harness": "opencode",
+                "project_root": project.path(),
+                "config": user_config(config),
+            })
+            .to_string(),
+        );
+        assert_eq!(configured["success"], true, "{case}: {configured:?}");
+
+        for page in &pages {
+            let refused = edit_tool_call(
+                &mut aft,
+                "denied-brackets",
+                serde_json::json!({
+                    "path": page,
+                    "edits": [
+                        { "oldString": "first = 1", "newString": "first = 10" },
+                        { "oldString": "second = 2", "newString": "second = 20" },
+                    ],
+                }),
+            );
+            assert_eq!(
+                refused["code"],
+                code,
+                "{case} {}: {refused:?}",
+                page.display()
+            );
+            assert_eq!(fs::read_to_string(page).unwrap(), original);
+        }
+        assert!(aft.shutdown().success());
+    }
 }
 
 // The other side of the #486 fix above: when nothing exists at the literal
