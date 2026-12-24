@@ -452,6 +452,7 @@ jobs:
         run: |
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
@@ -490,13 +491,6 @@ jobs:
       # ships as ragged short lines (v0.57.1 did). Catch it at train time.
       - name: Validate release-notes rendering
         run: node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
-
-      # Same reasoning one step down again: the Pi extension's CHANGELOG.md is
-      # generated from the release notes and ships inside the npm tarball. A
-      # release note that lands without regenerating it would leave Pi's
-      # "Extension Updates" stale.
-      - name: Validate Pi extension changelog
-        run: node scripts/build-pi-changelog.mjs --check
 
       - name: Build aft-bridge dist (workspace consumers depend on it)
         run: bun run --cwd packages/aft-bridge build

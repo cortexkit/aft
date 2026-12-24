@@ -238,6 +238,7 @@ jobs:
           python3 scripts/test-ci-rust-quality.py
           bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
@@ -264,7 +265,6 @@ jobs:
         run: |
           node scripts/validate-packages.mjs
           node scripts/check-release-notes.mjs .alfonso/release-notes/v*.md
-          node scripts/build-pi-changelog.mjs --check
 
   # ---------------------------------------------------------------------------
   # All unit-level coverage (Linux, macOS, Windows cargo, Windows bash e2e),
