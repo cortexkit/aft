@@ -284,6 +284,10 @@ impl Fixture {
     }
 
     fn submit(&self, arguments: Value) -> Call {
+        self.submit_keyed(arguments, None)
+    }
+
+    fn submit_keyed(&self, arguments: Value, call_key: Option<String>) -> Call {
         let number = NEXT.fetch_add(1, Ordering::SeqCst);
         // A route of its own, because closing a route is process-wide state.
         let route = route_key(u16::try_from(20_000 + number % 40_000).unwrap(), 1);
@@ -324,7 +328,7 @@ impl Fixture {
             BindTrust::FirstParty,
             self.identity.spawn_principal.clone(),
             None,
-            None,
+            call_key,
             None,
             None,
             None,
@@ -497,6 +501,80 @@ async fn a_closed_route_withdraws_the_card_and_the_call_that_comes_back_asks_aga
     let reply = again.reply().await;
     assert!(reply.success, "{reply:?}");
     assert_eq!(f.starts(), started_once());
+}
+
+/// A route with reply custody can close and come back while the call goes on.
+/// The call that comes back carries the same key: the ledger attaches it to the
+/// waiting one, so it neither files a second card nor starts a second process.
+#[tokio::test]
+async fn a_held_call_keeps_its_one_card_while_its_route_is_gone() {
+    use crate::db::call_ledger::{admit, Admission, State};
+    let mut f = Fixture::new("custody");
+    f.identity = f.identity.clone().with_reply_custody(true);
+    let key = crate::subc::tool_provider::LedgerEdge::key(&f.identity, "sudo-key");
+    let db = f.ctx.db().unwrap();
+    let resend = || {
+        admit(
+            &db.lock().unwrap(),
+            &key,
+            "digest",
+            None,
+            State::DispatchStarted,
+        )
+    };
+    assert!(matches!(resend().unwrap(), Admission::New));
+    let mut call = f.submit_keyed(Fixture::arguments(), Some("sudo-key".into()));
+    f.person.wait_filed(1).await;
+    // The held reply that tells the runner to keep waiting.
+    call.ended_silently().await;
+    note_route_closed(call.route);
+    assert!(matches!(resend().unwrap(), Admission::Repeat(_)));
+    tokio::time::sleep(SIGNAL_POLL * 3).await;
+    assert!(!f.person.state(|card| card.withdrawn));
+    assert!(f.person.approve());
+    let reply = call.reply().await;
+    assert!(reply.success, "{reply:?}");
+    assert_eq!(f.starts(), started_once());
+    assert_eq!(f.person.filed_count(), 1);
+}
+
+#[tokio::test]
+async fn a_cancel_between_the_answer_and_the_start_starts_nothing() {
+    let f = Fixture::new("queued");
+    let mut call = f.ask().await;
+    // Another change of the project runs, so the approved command must queue.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let _busy = f.executor.submit_async(
+        f.identity.root.clone(),
+        Lane::Mutating,
+        "busy".into(),
+        Box::new(move |_| {
+            let _ = entered_tx.send(());
+            let _ = released.recv_timeout(REPLY);
+            Response::success("busy", json!({}))
+        }),
+    );
+    within(entered).await.unwrap();
+    assert!(f.person.approve());
+    within(async {
+        while unused_approvals(&f.identity.session) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(f
+        .metrics
+        .held_bash_calls
+        .request_cancel(call.route, call.corr));
+    // The cancel must win while the command is still queued.
+    tokio::time::sleep(SIGNAL_POLL * 2).await;
+    release.send(()).unwrap();
+    within(call.replies.recv()).await.expect("the call ended");
+    f.person.wait_withdrawn().await;
+    tokio::time::sleep(SIGNAL_POLL * 2).await;
+    assert!(f.starts().is_empty());
+    assert_eq!(unused_approvals(&f.identity.session), 0);
 }
 
 #[tokio::test]
