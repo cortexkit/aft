@@ -22,7 +22,7 @@ use diagnostics::{Failure, Stage};
 
 const UNAVAILABLE: &str = "secret.use transport unavailable";
 /// The call never reached the vault: no identity, connection or route.
-const NO_ROUTE: &str = "secret.use route unavailable";
+pub(super) const NO_ROUTE: &str = "secret.use route unavailable";
 // One command's proxy admits at most 32 concurrent requests. Allow one such
 // burst to wait for the serial connection, not an accumulating backlog.
 const QUEUED_WORK_CAPACITY: usize = 32;
@@ -512,17 +512,6 @@ impl SubcSecretUseTransport {
         if let Some(consumer) = consumer {
             let _ = tokio::time::timeout(Duration::from_secs(1), consumer.close()).await;
         }
-    }
-}
-
-/// Tell an unreachable vault from a call that failed on its way. A transport's
-/// error text is only compared, never kept.
-pub(super) fn fault(detail: &str) -> super::vault_card::VaultFault {
-    use super::vault_card::VaultFault;
-    if detail == NO_ROUTE {
-        VaultFault::NoRoute
-    } else {
-        VaultFault::Transport
     }
 }
 

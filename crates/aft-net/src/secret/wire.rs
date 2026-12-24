@@ -487,15 +487,21 @@ pub(super) fn is_ulid(text: &str) -> bool {
 /// Only the two members that belong to this answer are copied, so a reply that
 /// releases something leaves no trace here.
 pub(crate) fn filed_card(body: &[u8]) -> Option<FiledCard> {
-    use serde::de::IgnoredAny;
-    use serde_json::value::RawValue;
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body<'a> {
         #[serde(borrow)]
-        result: Card<'a>,
+        result: &'a serde_json::value::RawValue,
     }
+    let body: Body = serde_json::from_slice(body).ok()?;
+    filed_card_result(body.result.get().as_bytes())
+}
+
+/// Like [`filed_card`], for a result without its reply envelope.
+pub(crate) fn filed_card_result(result: &[u8]) -> Option<FiledCard> {
+    use serde::de::IgnoredAny;
+    use serde_json::value::RawValue;
+
     // Only a release, a statement or an error carries the members after
     // `expires_at_ms`. Beside this status they contradict it. All other
     // members are ignored.
@@ -530,7 +536,7 @@ pub(crate) fn filed_card(body: &[u8]) -> Option<FiledCard> {
         #[serde(default, deserialize_with = "present_option")]
         error: Option<IgnoredAny>,
     }
-    let card = serde_json::from_slice::<Body>(body).ok()?.result;
+    let card = serde_json::from_slice::<Card>(result).ok()?;
     let contradicted = [
         &card.statement_b64url,
         &card.kind,

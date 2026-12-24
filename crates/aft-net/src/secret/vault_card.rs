@@ -58,6 +58,16 @@ impl From<&VaultError> for VaultFault {
 }
 
 impl VaultFault {
+    /// Tell an unreachable vault from a call that failed on its way. The
+    /// transport's error text is only compared, never kept.
+    pub fn from_transport(detail: &str) -> Self {
+        if detail == super::transport::NO_ROUTE {
+            Self::NoRoute
+        } else {
+            Self::Transport
+        }
+    }
+
     /// The word a log line carries for this fault.
     pub fn code(&self) -> &str {
         match self {

@@ -19,6 +19,7 @@ use super::statement::{
     Undoable,
 };
 use crate::secret::vault::{Material, SecretUseTransport};
+use crate::secret::vault_card::{Step, VaultCardWait, VaultFault, ASK_INTERVAL};
 use crate::secret::wire::ApprovalRequest;
 use crate::secret::{SecretConsentRequest, SecretScope};
 
@@ -30,6 +31,12 @@ use aft_net::local_secret::operations::{
     Consent, Context, CredentialHelper, GitRequest, SshKey, SshPassphraseRequest, SshSignRequest,
     SshSigner, SudoRequest,
 };
+
+/// The vault's answer to one ask, or the refusal it stands for and why.
+enum VaultReply {
+    Answer(Answer),
+    Failed(Refusal<'static>, VaultFault),
+}
 
 struct PendingCleanup {
     card: Option<PendingCard>,
@@ -206,26 +213,15 @@ impl Broker {
             },
         )?;
         self.check(Program::Sudo)?;
-        let vault = self.vault.clone();
-        let first_wire = wire.clone();
-        let answer = tokio::task::spawn_blocking(move || {
-            let reply = vault
-                .secret_local_use(&first_wire)
-                .map_err(|_| unavailable())?;
-            crate::secret::vault::local_secret_outcome(
-                &first_wire,
-                statement::decode_answer(&first_wire, &reply)?,
-            )
-        })
-        .await
-        .map_err(|_| unavailable())??;
-        self.check(Program::Sudo)?;
+        let answer = self.ask_vault(&wire, Program::Sudo).await?;
         let (value, card) = match answer {
             Answer::Granted(Grant::SudoPassword(value)) => {
                 // A one-time grant left unconsumed by an earlier command can
                 // return material on the initial call for the identical request.
-                // Keep it only in wiping custody until the prompt; ordinary
-                // approvals defer the material-returning call below.
+                // So does the ask that follows a yes to a card the vault filed
+                // itself, because only the release reports that answer. Keep it
+                // only in wiping custody until the prompt; approvals of a card
+                // AFT filed defer the material-returning call below.
                 (value, None)
             }
             Answer::ApprovalRequired(approval) => {
@@ -473,30 +469,13 @@ impl Broker {
         };
         for _ in 0..2 {
             self.check_card(program, approved.as_ref()).await?;
-            let vault = self.vault.clone();
-            let request = wire.clone();
-            let authorization = self.authorization.clone();
-            let stamp = self.context.stamp.clone();
-            let answer = tokio::task::spawn_blocking(move || {
-                if !authorization.is_current(&stamp) {
-                    return Err(not_approved(program));
+            let answer = match self.ask_vault(&wire, program).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let _ = self.check_card(program, approved.as_ref()).await;
+                    return Err(error);
                 }
-                let reply = if program == Program::Git {
-                    vault.secret_use(request.to_params())
-                } else {
-                    vault.secret_local_use(&request)
-                }
-                .map_err(|_| unavailable())?;
-                let answer = statement::decode_answer(&request, &reply)?;
-                crate::secret::vault::local_secret_outcome(&request, answer)
-            })
-            .await
-            .map_err(|_| unavailable())??;
-            if let Err(error) = self.check(program) {
-                drop(answer);
-                let _ = self.check_card(program, approved.as_ref()).await;
-                return Err(error);
-            }
+            };
             match answer {
                 Answer::Granted(grant) => {
                     cleanup.card.take();
@@ -524,6 +503,99 @@ impl Broker {
             }
         }
         Err(not_approved(program))
+    }
+
+    async fn ask_vault_once(&self, wire: &Request, program: Program) -> Result<VaultReply> {
+        let vault = self.vault.clone();
+        let request = wire.clone();
+        let authorization = self.authorization.clone();
+        let stamp = self.context.stamp.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            if !authorization.is_current(&stamp) {
+                return Err(not_approved(program));
+            }
+            let reply = if program == Program::Git {
+                vault.secret_use(request.to_params())
+            } else {
+                vault.secret_local_use(&request)
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(detail) => {
+                    return Ok(VaultReply::Failed(
+                        unavailable(),
+                        VaultFault::from_transport(&detail),
+                    ))
+                }
+            };
+            let answer = statement::decode_answer(&request, &reply)
+                .and_then(|answer| crate::secret::vault::local_secret_outcome(&request, answer));
+            Ok(match answer {
+                Ok(answer) => VaultReply::Answer(answer),
+                Err(refusal) => VaultReply::Failed(refusal, statement::fault(&reply)),
+            })
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        // An answer that arrives after the authorization ended is dropped here.
+        self.check(program)?;
+        Ok(reply)
+    }
+
+    /// Ask the vault, and repeat the same request while a card that the vault
+    /// filed itself is open. AFT holds no card for such a wait, so there is
+    /// nothing to withdraw when it ends early.
+    async fn ask_vault(&self, wire: &Request, program: Program) -> Result<Answer> {
+        let mut wait = VaultCardWait::default();
+        let mut deadline = None;
+        let mut card_id = None;
+        loop {
+            let reply = self.ask_vault_once(wire, program).await?;
+            let step = match &reply {
+                VaultReply::Answer(Answer::CardFiled(card)) => {
+                    if deadline.is_none()
+                        || (card.request_id.is_some() && card.request_id != card_id)
+                    {
+                        card_id.clone_from(&card.request_id);
+                        let named = card_id
+                            .as_ref()
+                            .map_or(String::new(), |id| format!(" request_id={id:?}"));
+                        crate::slog_info!(
+                            "local secret card filed by the vault: program={program:?}{named}"
+                        );
+                    }
+                    deadline.get_or_insert_with(|| now_ms() + 600_000);
+                    wait.card(card, now_ms().max(0) as u64)
+                }
+                VaultReply::Answer(_) => Step::GiveUp,
+                VaultReply::Failed(_, fault) => wait.fault(fault),
+            };
+            match step {
+                Step::AskAgain => {}
+                Step::Declined => return Err(not_approved(program)),
+                Step::Expired => return Err(expired(program)),
+                Step::GiveUp => {
+                    return match reply {
+                        VaultReply::Answer(answer) => Ok(answer),
+                        VaultReply::Failed(refusal, fault) => {
+                            crate::slog_warn!(
+                                "local secret not released by the vault: program={program:?} code={}",
+                                fault.code()
+                            );
+                            Err(refusal)
+                        }
+                    }
+                }
+            }
+            let next = tokio::time::Instant::now() + ASK_INTERVAL;
+            while tokio::time::Instant::now() < next {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                self.check(program)?;
+                if deadline.is_some_and(|deadline| now_ms() >= deadline) {
+                    return Err(expired(program));
+                }
+            }
+        }
     }
 
     fn settle(&self, card: &PendingCard) -> Result<()> {
@@ -1128,6 +1200,8 @@ mod tests {
     use super::super::statement::fake::{Duration as VaultDuration, Record, StrictVault};
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+
+    mod vault_filed_cards;
 
     type Scope = Authorization;
 

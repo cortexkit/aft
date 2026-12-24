@@ -248,7 +248,7 @@ impl SubcSecretVault {
         let body = self
             .transport
             .secret_use(request.to_params())
-            .map_err(|detail| super::transport::fault(&detail))?;
+            .map_err(|detail| VaultFault::from_transport(&detail))?;
         super::wire_owned::parse(&body).map_err(|_| VaultFault::UnreadableReply)
     }
 }
