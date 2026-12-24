@@ -84,7 +84,6 @@ grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 --- direct fallback ---
 handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
@@ -95,7 +94,6 @@ grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 === strict/worker ===
 --- bubblewrap inner ---
@@ -107,7 +105,6 @@ grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Tru
 grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 scope Signal
 --- direct fallback ---
@@ -119,7 +116,6 @@ grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Tru
 grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 scope Signal
 === strict/head+secret-proxy ===
@@ -132,7 +128,6 @@ grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 --- direct fallback ---
 handle BitFlags<AccessFs>(0b111111111111111, Execute | WriteFile | ReadFile | ReadDir | RemoveDir | RemoveFile | MakeChar | MakeDir | MakeReg | MakeSock | MakeFifo | MakeBlock | MakeSym | Refer | Truncate)
@@ -143,7 +138,6 @@ grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/checkout/.mcp.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 === strict/worker+secret-proxy ===
 --- bubblewrap inner ---
@@ -155,7 +149,6 @@ grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Tru
 grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 scope Signal
 --- direct fallback ---
@@ -167,6 +160,5 @@ grant BitFlags<AccessFs>(0b100000000000111, Execute | WriteFile | ReadFile | Tru
 grant BitFlags<AccessFs>(0b100000000000010, WriteFile | Truncate) /dev/null
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/pinned/aft
 grant BitFlags<AccessFs>(0b1101, Execute | ReadFile | ReadDir) /fixture/store/public
-grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/control/metadata.json
 grant BitFlags<AccessFs>(0b101, Execute | ReadFile) /fixture/store/session/bash-0123456789abcdef/io/stdout
 scope Signal

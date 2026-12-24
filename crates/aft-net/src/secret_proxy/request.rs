@@ -304,12 +304,12 @@ async fn prepare_and_send(
                         |key| {
                             state
                                 .install(label, key)
-                                .map_err(|_| crate::secret::requests::UseError::Unavailable)
+                                .map_err(|_| crate::secret::requests::UseError::KeyNotUsable)
                         },
                         || async {
                             let connection = connect_upstream(authority, state, ws)
                                 .await
-                                .map_err(|_| crate::secret::requests::UseError::Unavailable)?;
+                                .map_err(|_| crate::secret::requests::UseError::HostNotReached)?;
                             state.approvals.activity().record_activity();
                             reconnected.lock().await.push(connection);
                             Ok(())
@@ -407,6 +407,15 @@ async fn prepare_and_send(
             }
             Err(crate::secret::requests::UseError::InvalidPlan(_)) => {
                 return Err(Refusal::for_label(Reason::LocationMismatch, label))
+            }
+            Err(crate::secret::requests::UseError::KeyNotUsable) => {
+                return Err(Refusal::for_label(Reason::MaterialInvalid, label))
+            }
+            Err(crate::secret::requests::UseError::HostNotReached) => {
+                return Err(Refusal::for_label(Reason::UpstreamConnect, label))
+            }
+            Err(crate::secret::requests::UseError::NotReleased) => {
+                return Err(Refusal::for_label(Reason::VaultUnavailable, label))
             }
             Err(_) => {
                 let metadata = approval_metadata
@@ -701,17 +710,17 @@ fn plan_location(
 ) -> Result<(), crate::secret::requests::UseError> {
     use crate::secret::requests::UseError;
 
-    let location =
-        secret_rules::location::parse_vault_location(token).ok_or(UseError::Unavailable)?;
+    let location = secret_rules::location::parse_vault_location(token)
+        .ok_or(UseError::InvalidPlan("unknown location"))?;
     if let Location::Json(pointer) = &location {
         let body = body.ok_or(UseError::InvalidPlan("opaque request body"))?;
         let value: serde_json::Value =
-            serde_json::from_slice(body).map_err(|_| UseError::Unavailable)?;
+            serde_json::from_slice(body).map_err(|_| UseError::InvalidPlan("body is not JSON"))?;
         if value
             .pointer(pointer)
             .is_some_and(|value| !value.is_string())
         {
-            return Err(UseError::Unavailable);
+            return Err(UseError::InvalidPlan("JSON value is not a string"));
         }
     }
     let rule = secret_rules::location::LabelRule {
@@ -731,7 +740,9 @@ fn plan_location(
         .refusal
         .is_some()
     {
-        Err(UseError::Unavailable)
+        Err(UseError::InvalidPlan(
+            "placeholder is not in the key's place",
+        ))
     } else {
         Ok(())
     }

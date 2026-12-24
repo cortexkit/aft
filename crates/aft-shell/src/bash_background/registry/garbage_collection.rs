@@ -696,8 +696,8 @@ impl BgTaskRegistry {
                             {
                                 continue;
                             }
-                            // A metadata file replaced under the open, eight times
-                            // in a row, is a writer that never paused — proof the
+                            // A metadata file replaced under the open again and
+                            // again is a writer that never paused — proof the
                             // task is alive, not a layout to quarantine. Skip this
                             // pass; the next one reads whatever the writer left.
                             if concurrently_replaced(&error) {

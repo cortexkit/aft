@@ -1044,6 +1044,69 @@ async fn approval_log_unknown_secret_shaped() {
     .await;
 }
 
+/// The person said yes, and the request still can't go out. The refusal must
+/// not say that the approval is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failure_after_an_allowed_card_names_its_own_reason() {
+    for (short_key, reason, explanation) in [
+        (
+            true,
+            "material_invalid",
+            "The saved secret cannot be used in this place.",
+        ),
+        (
+            false,
+            "vault_unavailable",
+            "The vault did not release the secret.",
+        ),
+    ] {
+        let daemon = FakeClaustrum::start();
+        let mut stored = record("authorization_bearer");
+        if short_key {
+            stored.key = b"short-key-12".to_vec();
+        }
+        daemon.state.lock().unwrap().record = Some(stored);
+        let phone = PhoneGuard::install();
+        let server = Server::new("echo-request").await;
+        let proxy = SecretProxy::start_with_tls(
+            live_config(&daemon, server.address.port(), Clock::new()),
+            server.client_tls.clone(),
+        )
+        .unwrap();
+        let mut client = Client::spawn(&proxy, &server);
+        proxy.arm_command(client.process.id()).unwrap();
+        client.connect(false);
+        let worker = request_in_thread(client, false);
+        let card = phone.phone.card(1).await;
+        if short_key {
+            phone.phone.decide(&daemon, 1, ConsentOutcome::Answered);
+        } else {
+            // The card is allowed, but the vault never hears of it and asks
+            // for the same approval again.
+            let mut state = phone.phone.state.lock().unwrap();
+            state
+                .answers
+                .insert(card.request_id, ConsentOutcome::Answered);
+            phone.phone.answer.notify_all();
+        }
+        let (reply, _client) = worker.join().unwrap();
+        assert_eq!(reply["status"], 403);
+        assert_eq!(
+            reply["body"],
+            format!("AFT's secret proxy refused the request: test (localhost). {explanation}")
+        );
+        let lines = proxy.state.test_refusals.lock();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("reason={reason} ")),
+            "{}",
+            lines[0]
+        );
+        assert!(!lines[0].contains("short-key-12"), "{}", lines[0]);
+        assert!(server.seen.lock().is_empty());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_log_concurrent_decline_and_deadline_have_distinct_ids() {
     let daemon = FakeClaustrum::start();
