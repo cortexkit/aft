@@ -672,6 +672,7 @@ impl BgTaskRegistry {
             task.drain_reply
                 .publish_metadata(&state.metadata, renewable);
             let task = Arc::new(task);
+            // A task can publish a completion as soon as it is visible to the watchdog.
             if let Some(kind) = launch_reply {
                 super::super::CURRENT_SPAWN_RECEIPT.with(|slot| {
                     if let Some(reply) =

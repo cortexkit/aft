@@ -1,4 +1,7 @@
-use super::{terminal_watch_ack::InlineWatch, BgTask, BgTaskRegistry, RemoteRefusal};
+use super::{
+    terminal_watch_ack::InlineWatch, BgTask, BgTaskRegistry, PersistedTask, RemoteRefusal,
+    TaskPaths,
+};
 use aft_base::{pending_notices::NoticeAcknowledgment, protocol::Response};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -41,13 +44,18 @@ impl LaunchReply {
         let (ReplyState::Holding(hold, kind), Some(response)) = (state, response) else {
             return;
         };
-        if response.success
-            || matches!(kind, LaunchKind::ExplicitRunon)
-                && (response.data["task_id"].as_str() != Some(&hold.task.task_id)
-                    || !response.data["code"]
-                        .as_str()
-                        .is_some_and(RemoteRefusal::is_code))
-        {
+        let code = response.data["code"].as_str().unwrap_or_default();
+        let is_failure = match kind {
+            LaunchKind::ExplicitRunon => {
+                RemoteRefusal::is_code(code)
+                    && response.data["task_id"].as_str() == Some(hold.task.task_id.as_str())
+            }
+            LaunchKind::LocalFailure => matches!(
+                code,
+                "execution_failed" | "sandbox_unavailable" | "internal_error"
+            ),
+        };
+        if response.success || !is_failure {
             return;
         }
         if let Some(message) = response.data["message"].as_str().filter(|s| !s.is_empty()) {
@@ -56,6 +64,26 @@ impl LaunchReply {
                 message: message.to_owned(),
             }));
         }
+    }
+}
+
+impl BgTaskRegistry {
+    pub(super) fn register_failed_local_launch(
+        &self,
+        metadata: &PersistedTask,
+        paths: &TaskPaths,
+        canonical_project_root: std::path::PathBuf,
+    ) {
+        let _ = self.insert_registered_task(
+            metadata.clone(),
+            paths.clone(),
+            true,
+            None,
+            canonical_project_root,
+            Some(LaunchKind::LocalFailure),
+        );
+        self.record_live_delivery_session(&metadata.session_id);
+        self.enqueue_completion_if_needed(metadata, Some(paths), true);
     }
 }
 

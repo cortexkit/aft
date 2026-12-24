@@ -563,23 +563,61 @@ fn failed_spawn_immediately_pushes_completion_to_its_session() {
 #[cfg(unix)]
 #[test]
 fn written_background_spawn_failure_suppresses_completion_but_keeps_status() {
+    assert_written_spawn_failure(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn written_pty_spawn_failure_suppresses_completion_but_keeps_status() {
+    assert_written_spawn_failure(true);
+}
+
+#[cfg(unix)]
+fn assert_written_spawn_failure(pty: bool) {
     use crate::bash_background::{with_spawn_receipt, SpawnReceipt, StartupOutcome};
 
     let registry = BgTaskRegistry::new(Arc::new(Mutex::new(None)));
     let session = "failed-spawn-reply";
     let project = tempfile::tempdir().unwrap();
     let storage = tempfile::tempdir().unwrap();
-    let receipt = Arc::new(SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true));
+    let receipt = Arc::new(
+        SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true),
+    );
     let error = with_spawn_receipt(receipt.clone(), || {
+        let plan = crate::sandbox_spawn::SpawnPlan::Unsandboxed;
+        let shell = crate::bash_background::BashShell::Bash;
+        let shell_path = crate::bash_background::resolve_shell_path(false, shell).unwrap();
+        let workdir = project.path().join("missing-workdir");
+        let limit = crate::bash_background::HardKill::After(Duration::from_secs(30));
+        if pty {
+            return registry.spawn_pty_with_shell(
+                plan,
+                "printf should-not-run",
+                shell,
+                shell_path,
+                session.into(),
+                workdir,
+                HashMap::new(),
+                limit,
+                None,
+                storage.path().to_path_buf(),
+                1,
+                true,
+                false,
+                Some(project.path().to_path_buf()),
+                24,
+                80,
+            );
+        }
         registry.spawn_with_shell_in_slot(
-            crate::sandbox_spawn::SpawnPlan::Unsandboxed,
+            plan,
             "printf should-not-run",
-            crate::bash_background::BashShell::Bash,
-            crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash).unwrap(),
+            shell,
+            shell_path,
             session.into(),
-            project.path().join("missing-workdir"),
+            workdir,
             HashMap::new(),
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
+            limit,
             None,
             storage.path().to_path_buf(),
             crate::bash_background::TaskSlot::Background { max: 1 },
@@ -587,21 +625,68 @@ fn written_background_spawn_failure_suppresses_completion_but_keeps_status() {
             false,
             Some(project.path().to_path_buf()),
         )
-    }).unwrap_err();
-    let StartupOutcome::Task(task) = receipt.expire() else { panic!("the failed launch committed its task") };
-    assert!(error.contains("working directory does not exist"), "{error}");
-    let mut reply = crate::protocol::Response::error("launch", "execution_failed", &error);
+    })
+    .unwrap_err();
+    let StartupOutcome::Task(task) = receipt.expire() else {
+        panic!("the failed launch committed its task: {error}");
+    };
+    assert_written_failure(&registry, &receipt, session, &task, &error);
+    registry.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn written_memory_setup_failure_suppresses_completion_but_keeps_status() {
+    use crate::bash_background::{with_spawn_receipt, SpawnReceipt};
+
+    let registry = BgTaskRegistry::default();
+    let storage = tempfile::tempdir().unwrap();
+    let session = "memory-setup-failure";
+    let task = random_slug();
+    let paths = task_paths(storage.path(), session, &task).unwrap();
+    fs::create_dir_all(&paths.dir).unwrap();
+    let mut metadata = PersistedTask::starting(
+        task.clone(),
+        session.into(),
+        "printf should-not-run".into(),
+        storage.path().into(),
+        None,
+        Some(30_000),
+        true,
+        false,
+    );
+    write_task(&paths.json, &metadata).unwrap();
+    let receipt = Arc::new(
+        SpawnReceipt::new(Instant::now() + Duration::from_secs(30)).with_launch_reply(true),
+    );
+    let error = "memory scope setup failed";
+    with_spawn_receipt(receipt.clone(), || {
+        crate::bash_background::commit_spawn_receipt(&task).unwrap();
+        registry.fail_memory_spawn(&mut metadata, &paths, error, storage.path().into());
+    });
+    assert_written_failure(&registry, &receipt, session, &task, error);
+    registry.shutdown();
+}
+
+#[cfg(unix)]
+fn assert_written_failure(
+    registry: &BgTaskRegistry,
+    receipt: &crate::bash_background::SpawnReceipt,
+    session: &str,
+    task: &str,
+    error: &str,
+) {
+    let mut reply = crate::protocol::Response::error("launch", "execution_failed", error);
     receipt.select_launch_reply(Some(&mut reply));
     assert!(!registry.has_completions_for_session(Some(session)));
-    assert!(!registry.notice_metadata(&task).unwrap().completion_delivered);
-    reply.notices.launch_failure.take().unwrap().commit_written_text(&error);
+    assert!(!registry.notice_metadata(task).unwrap().completion_delivered);
+    reply.notices.launch_failure.take().unwrap().commit_written_text(error);
     registry.flush_released_watch_notices();
-    let metadata = registry.notice_metadata(&task).unwrap();
+    let metadata = registry.notice_metadata(task).unwrap();
     assert!(metadata.completion_delivered);
     assert_eq!(metadata.status, BgTaskStatus::Failed);
-    assert_eq!(metadata.status_reason.as_deref(), Some(error.as_str()));
+    assert_eq!(metadata.status_reason.as_deref(), Some(error));
     assert!(!registry.has_completions_for_session(Some(session)));
-    registry.shutdown();
 }
 
 #[cfg(unix)]

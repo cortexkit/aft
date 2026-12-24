@@ -8950,12 +8950,6 @@ mod grant_path_tests {
         };
         assert_eq!(response.data["code"], code, "{response:?}");
         assert_eq!(response.data["task_id"], task);
-        let mut policy = super::super::wire::ToolResponsePolicy::from(BindTrust::FirstParty);
-        policy.model_only = worker;
-        policy.tool_result_body = worker;
-        let mut frame = done.reply_frame_for_test(policy);
-        frame.prepare_client_delivery().unwrap();
-        drop(done);
         let registry = ctx.bash_background();
         assert!(
             !registry.has_completions_for_session(Some(session)),
@@ -8968,22 +8962,40 @@ mod grant_path_tests {
                 .completion_delivered
         );
         if written {
-            frame
-                .finish_launch_failure(true)
-                .expect("the written refusal must acknowledge its task")
-                .await
-                .unwrap();
-            assert!(
+            let mut policy = super::super::wire::ToolResponsePolicy::from(BindTrust::FirstParty);
+            policy.model_only = worker;
+            policy.tool_result_body = worker;
+            let mut frame = done.reply_frame_for_test(policy);
+            frame.prepare_client_delivery().unwrap();
+            drop(done);
+            frame.finish_ack_write(true);
+            wait_for_task_state(&ctx, "written refusal acknowledged", |registry| {
                 registry
                     .notice_metadata(&task)
                     .unwrap()
                     .completion_delivered
-            );
+            })
+            .await;
             assert!(!registry.has_completions_for_session(Some(session)));
             let status = admission_status(&ctx, &task);
             assert_eq!(status.data["code"], code, "{status:?}");
         } else {
-            frame.finish_ack_write(false);
+            let (writer, mut frames) = mpsc::channel(1);
+            handle_bash_deferred_completion(
+                &writer,
+                done,
+                (&HashMap::new(), None),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &Arc::new(Notify::new()),
+                &DispatchPathMetrics::new(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                frames.try_recv().is_err(),
+                "the closed route cannot accept the reply"
+            );
             wait_for_task_state(&ctx, "undelivered refusal queued", |registry| {
                 registry.has_completions_for_session(Some(session))
             })
@@ -9028,6 +9040,88 @@ mod grant_path_tests {
     #[tokio::test]
     async fn background_runon_lost_refusal_reply_leaves_completion_pending() {
         assert_background_runon_launch_failure("tracked edit", false, false).await;
+    }
+
+    #[cfg(unix)]
+    fn failing_local_background_stub(req: RawRequest, ctx: &AppContext) -> Response {
+        crate::bash_background::spawn_with_secrets(
+            &req.id,
+            req.session(),
+            req.worker_session(),
+            "printf must-not-run",
+            crate::bash_background::BashShell::default(),
+            "/bin/bash".into(),
+            Some(
+                ctx.config()
+                    .project_root
+                    .as_ref()
+                    .unwrap()
+                    .join("missing-workdir"),
+            ),
+            None,
+            crate::bash_background::HardKill::Default,
+            ctx,
+            true,
+            true,
+            false,
+            false,
+            24,
+            80,
+            vec![],
+            false,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_local_spawn_failure_is_not_pushed_to_the_plugin_again() {
+        let (_dir, root) = super::super::test_support::test_root("local-spawn-refusal");
+        let ctx = super::super::test_support::test_ctx();
+        ctx.update_config(|config| {
+            config.project_root = Some(root.as_path().into());
+            config.sandbox.profile.head = crate::config::SandboxMode::Off;
+            config.experimental_bash_background = true;
+        });
+        let executor = Arc::new(Executor::new());
+        executor.register_actor(root.clone(), ctx.clone());
+        let mut replies = deadline_test_call(
+            &executor,
+            &root,
+            failing_local_background_stub,
+            json!({"command":"printf must-not-run", "background":true}),
+        );
+        let done = tokio::time::timeout(Duration::from_secs(30), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let response = done.response_for_test();
+        assert_eq!(response.data["code"], "execution_failed", "{response:?}");
+        assert!(response.data.get("task_id").is_none());
+        assert!(
+            response.data.get("bg_completions").is_none(),
+            "{response:?}"
+        );
+        let mut frame = done.reply_frame_for_test(BindTrust::FirstParty.into());
+        drop(done);
+        frame.prepare_client_delivery().unwrap();
+        // The failure did not expose a task ID. Check the registry's task,
+        // not an ID inferred from the refusal text.
+        let tasks = ctx.bash_background().list(0);
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0].info.task_id;
+        frame.finish_ack_write(true);
+        wait_for_task_state(&ctx, "local failure acknowledged", |registry| {
+            registry
+                .notice_metadata(task)
+                .is_some_and(|meta| meta.completion_delivered)
+        })
+        .await;
+        assert!(!ctx
+            .bash_background()
+            .has_completions_for_session(Some("deadline-session")));
     }
 
     /// The runner refuses a background job while the launch reply is on its way

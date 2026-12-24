@@ -305,10 +305,7 @@ impl WriterFrame {
         drop(self.finish_launch_failure(written));
     }
 
-    pub(super) fn finish_launch_failure(
-        &mut self,
-        written: bool,
-    ) -> Option<tokio::task::JoinHandle<()>> {
+    fn finish_launch_failure(&mut self, written: bool) -> Option<tokio::task::JoinHandle<()>> {
         let failure = self.launch_failure.take();
         if written && self.frame.header.ty == FrameType::Response {
             return failure?.commit_written_frame(self.body());
