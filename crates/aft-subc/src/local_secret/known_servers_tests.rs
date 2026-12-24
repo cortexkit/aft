@@ -381,10 +381,8 @@ fn unknown_server_lines(output: &str) -> Vec<&str> {
         .collect()
 }
 
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
-)]
+// Its many real logins take five minutes on a Mac. The Linux sandbox job runs it.
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
 #[test]
 fn a_login_to_an_unknown_server_says_why_it_got_no_signature() {
     use super::refusal::Refusal;
@@ -448,10 +446,8 @@ fn a_login_to_an_unknown_server_says_why_it_got_no_signature() {
     );
 }
 
-#[cfg_attr(
-    target_os = "linux",
-    ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"
-)]
+// Its many real logins take five minutes on a Mac. The Linux sandbox job runs it.
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
 #[test]
 fn a_command_cannot_make_its_own_server_known() {
     with_home("a_command_cannot_make_its_own_server_known", |root| {
