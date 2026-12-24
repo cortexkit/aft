@@ -13,6 +13,11 @@ use subc_protocol::scope::ScopeStamp;
 /// The transport deletes stored sealed ciphertext via `consent.release_inputs`
 /// immediately after reading `answer_inputs` and before returning it.
 pub trait Consent: Send + Sync {
+    /// The runtime for work that must outlive the command that asked, such as
+    /// withdrawing its card. Without one, that work stays on the caller's runtime.
+    fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        None
+    }
     fn request<'a>(
         &'a self,
         params: Value,
