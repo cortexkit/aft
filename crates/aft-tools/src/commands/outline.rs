@@ -1800,7 +1800,7 @@ fn handle_outline_files_mode(
         for file in std::mem::take(&mut discovery.files) {
             match ctx.validate_discovered_outline_path(&req.id, req.session(), Path::new(&file)) {
                 Ok(_) => admitted_files.push(file),
-                Err(response) if response.data["code"] == "denied_floor" => {
+                Err(response) if crate::access_policy::closes_path(&response) => {
                     capture::files_problem(false);
                     skipped_files.push(SkippedFile::new(file, "denied_floor"));
                     discovery.ignored_entries += 1;
@@ -3098,6 +3098,12 @@ fn outline_many_files(
     mut budget: MultiFileBudget,
 ) -> Result<(RenderedOutline, Vec<SkippedFile>), Response> {
     capture::batch_start(files.len());
+    // For a single folder, `files` holds what the walk found, not names from
+    // the request. A question can only be about a file that the request names.
+    let discovered = req
+        .params
+        .get("directory")
+        .is_some_and(serde_json::Value::is_string);
     let mut paths = Vec::new();
     let mut admitted_files = Vec::new();
     // Keep request indices so denied leaves and parse failures share one list.
@@ -3114,7 +3120,10 @@ fn outline_many_files(
                 paths.push(path.clone());
                 admitted_files.push((index, file, Some(path)));
             }
-            Err(response) if response.data["code"] == "denied_floor" => {
+            Err(response)
+                if response.data["code"] == "denied_floor"
+                    || (discovered && crate::access_policy::closes_path(&response)) =>
+            {
                 capture::batch_problem(index, None, false);
                 skipped_files.push(((index, 0), SkippedFile::new(file, "denied_floor")));
             }
@@ -3170,7 +3179,7 @@ fn outline_many_files(
                         match ctx.validate_read_path(&req.id, req.session(), Path::new(&discovered))
                         {
                             Ok(path) => admitted.push((file_index, discovered, path)),
-                            Err(response) if response.data["code"] == "denied_floor" => {
+                            Err(response) if crate::access_policy::closes_path(&response) => {
                                 capture::batch_problem(index, None, false);
                                 skipped_files.push((
                                     (index, file_index),

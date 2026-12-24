@@ -35,6 +35,8 @@ fn call(ctx: &AppContext, route: &RouteIdentity, command: &str, mut params: Valu
         |_| match command {
             "read" => commands::read::handle_read(&req, ctx),
             "grep" => commands::grep::handle_grep(&req, ctx),
+            "glob" => commands::glob::handle_glob(&req, ctx),
+            "outline" => commands::outline::handle_outline(&req, ctx),
             "ast_search" => commands::ast_search::handle_ast_search(&req, ctx),
             "ast_replace" => commands::ast_replace::handle_ast_replace(&req, ctx),
             "inspect" => commands::inspect::handle_inspect_warm_for_test(&req, ctx),
@@ -157,4 +159,80 @@ fn inspect_leaves_out_files_that_the_temp_guards_close() {
         let reply = call(&ctx, &head, "inspect", scope);
         assert_eq!(reply.data["scope_files"], count, "{setting:?} {reply:?}");
     }
+}
+
+/// Every way to list a folder.
+fn listings(ctx: &AppContext, route: &RouteIdentity, folder: &Path, glob: &str) -> [Response; 4] {
+    [
+        ("glob", json!({"pattern":glob,"path":folder})),
+        ("outline", json!({"directory":folder})),
+        ("outline", json!({"files":[folder]})),
+        ("outline", json!({"files":true,"target":folder})),
+    ]
+    .map(|(tool, params)| call(ctx, route, tool, params))
+}
+
+/// The files that the reply names as left out, by their file names.
+fn left_out(reply: &Response) -> Vec<&str> {
+    let mut names: Vec<_> = reply.data["skipped_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|file| file["reason"] == "denied_floor")
+        .map(|file| file["file"].as_str().unwrap().rsplit('/').next().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn listings_count_a_guarded_file_instead_of_failing() {
+    let (_dir, ctx, head, _) = default_fixture();
+    let files = temp_files("cccccccccccc");
+    set_outside(&ctx, OutsideProject::Allow);
+    for reply in listings(&ctx, &head, &files.folder, "*.py") {
+        assert!(reply.success, "{reply:?}");
+        assert!(left_out(&reply).is_empty(), "{reply:?}");
+    }
+    set_outside(&ctx, OutsideProject::Ask);
+    for reply in listings(&ctx, &head, &files.folder, "*.py") {
+        assert!(reply.success, "{reply:?}");
+        assert!(left_out(&reply).contains(&"found_linked.py"), "{reply:?}");
+        assert_eq!(reply.data["complete"], false, "{reply:?}");
+        let text = reply.data["text"].as_str().unwrap();
+        assert!(text.contains("found_plain.py"), "{reply:?}");
+    }
+    // A file that the request names still gets its own answer.
+    let named = call(&ctx, &head, "outline", json!({"files":[files.linked]}));
+    assert_eq!(code(&named), "unsafe_temp_path");
+}
+
+#[test]
+fn listings_do_not_ask_about_files_of_another_account() {
+    let (_dir, ctx, head, _) = default_fixture();
+    set_outside(&ctx, OutsideProject::Ask);
+    let folder = PathBuf::from("/usr/include/linux/can");
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if !folder.is_dir() || unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: no files of another account here");
+        return;
+    }
+    let mut headers: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".h"))
+        .collect();
+    headers.sort();
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(vec![folder.clone()]);
+    for reply in listings(&ctx, &head, &folder, "*.h") {
+        assert!(reply.success, "{reply:?}");
+        assert_eq!(left_out(&reply), headers, "{reply:?}");
+    }
+    let named = call(
+        &ctx,
+        &head,
+        "outline",
+        json!({"files":[folder.join(&headers[0])]}),
+    );
+    assert_eq!(code(&named), ACCESS_ASK_REQUIRED);
 }
