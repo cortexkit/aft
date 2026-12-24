@@ -29,6 +29,7 @@
 //! | `<harness>/checkpoints` | `aft/checkpoints-<label>` | excluded filetree |
 //! | `<harness>/bash-tasks` | `aft/bash-tasks-<label>` | excluded filetree |
 //! | `<name>` from [`EXCLUDED_ROOT_DIRS`] | `aft/excluded-<name>` | excluded filetree |
+//! | `saved-task-scan.bin` | `aft/excluded-saved-task-scan` | excluded filetree (one file) |
 //!
 //! `aft.db` is declared as one entry: ENGRAM's page-db capture reads its
 //! `-wal`/`-shm` sidecars through SQLite, so they are never declared alone.
@@ -99,6 +100,9 @@ const BASH_TASKS_DIR: &str = "bash-tasks";
 const DB_FILE: &str = "aft.db";
 /// The user's list of projects trusted for output filters.
 const TRUSTED_FILTER_PROJECTS_FILE: &str = "trusted-filter-projects.json";
+/// What the scan of saved background tasks learned. It names task files of this
+/// machine and is written again from them.
+const SAVED_TASK_SCAN_FILE: &str = "saved-task-scan.bin";
 
 /// Class of every undo-backup entry (`<harness>/backups` and parked copies).
 /// Undo history is not backed up: the entries are declared excluded under
@@ -300,6 +304,18 @@ fn collect_candidates(storage_root: &Path) -> io::Result<Vec<Candidate>> {
                     TRUSTED_FILTER_PROJECTS_FILE,
                     "device-local",
                     "filetree",
+                ));
+            }
+            continue;
+        }
+        if name == SAVED_TASK_SCAN_FILE {
+            if is_real_file(&path) {
+                let id = "aft/excluded-saved-task-scan".to_string();
+                candidates.push(Candidate::excluded(
+                    id.clone(),
+                    id,
+                    name,
+                    "rebuildable index",
                 ));
             }
             continue;
@@ -871,6 +887,7 @@ pub mod tests {
             "aft.db-wal",
             "aft.db-shm",
             "trusted-filter-projects.json",
+            "saved-task-scan.bin",
             "last-update-check.json",
             // They describe the files of this storage root, so a copy in
             // another root would be wrong.
@@ -995,6 +1012,12 @@ pub mod tests {
                 "filetree",
                 "rust-completed-checks",
             ),
+            (
+                "aft/excluded-saved-task-scan",
+                "excluded",
+                "filetree",
+                "saved-task-scan.bin",
+            ),
             ("aft/excluded-semantic", "excluded", "filetree", "semantic"),
             ("aft/excluded-shims", "excluded", "filetree", "shims"),
             ("aft/excluded-symbols", "excluded", "filetree", "symbols"),
@@ -1057,6 +1080,7 @@ pub mod tests {
         fs::write(root.join("logs"), b"").unwrap();
         mkdir(&root, "aft.db");
         mkdir(&root, "trusted-filter-projects.json");
+        mkdir(&root, "saved-task-scan.bin");
         mkdir(&root, "opencode");
         fs::write(root.join("opencode/checkpoints"), b"").unwrap();
         fs::write(root.join("pi"), b"").unwrap();
