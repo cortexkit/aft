@@ -319,7 +319,7 @@ With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` 
 | Indexes, copies for undo, command output and logs | `~/.local/share/cortexkit/aft` | `%LOCALAPPDATA%\cortexkit\aft` |
 | Downloaded language servers | `~/.cache/aft` | `%LOCALAPPDATA%\aft` |
 
-`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result. It also deletes data that nobody needs any more: indexes that nobody used for a week, web pages after a day, and the undo steps and check results of deleted folders. The next use of a checkout builds its index again.
+`XDG_DATA_HOME` and `XDG_CACHE_HOME` move these folders. On macOS and Linux, only your account can open the storage folder. The files aren't encrypted. Copies for undo and command output can contain secrets that were in your files. AFT deletes the output of a command 24 hours after the command has ended and the agent has its result. It also deletes data that nobody needs any more: web pages after a day, and the undo steps and check results of deleted folders. In CortexKit, it deletes indexes that nobody used for a week, too. The next use of a checkout builds its index again.
 
 ### What leaves your computer
 
