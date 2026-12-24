@@ -10,9 +10,14 @@
 
 use tree_sitter::Tree;
 
-use super::{comparison_word, heredoc};
+use super::{comparison_word, heredoc, negated_compound};
 
 pub(super) fn parse_checked(source: &str) -> Option<Tree> {
+    // A `[` behind `! if` is a command name only once that `!` is gone.
+    negated_compound::repair(source, parse_brackets).or_else(|| parse_brackets(source))
+}
+
+fn parse_brackets(source: &str) -> Option<Tree> {
     repair(source).or_else(|| parse_words(source))
 }
 
