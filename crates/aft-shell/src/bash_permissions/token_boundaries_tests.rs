@@ -501,3 +501,52 @@ fn token_boundaries_refuse_heredoc_bodies_bash_3_2_counts_differently() {
         assert_unreadable(&format!("git commit -m \"$(cat <<'EOF'\n{body}\nEOF\n)\""));
     }
 }
+
+/// The grammar ends a word at the closing quote or brace when a backslash
+/// follows. The shell reads on, so the parts are one word.
+#[test]
+fn token_boundaries_join_a_word_the_grammar_cuts_in_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().canonicalize().unwrap();
+    let key = project.with_file_name("aft-fixture-key");
+    let folder = project.parent().unwrap().display();
+    for line in [
+        format!(r"cat '{folder}/aft-fixture-ke'\y"),
+        format!("cat \"{folder}/aft-fixture-ke\"\\y"),
+        format!(r"cat '{folder}/aft-fixture-'\k'e'\y x"),
+        format!(r"cat < '{folder}/aft-fixture-ke'\y"),
+        format!(r"cat x > out '{folder}/aft-fixture-ke'\y"),
+        format!(r"'ca'\t {folder}/aft-fixture-key"),
+    ] {
+        // Only single quotes keep the backslashes of a Windows folder.
+        if cfg!(windows) && !line.contains(&format!("'{folder}")) {
+            continue;
+        }
+        let (_, targets) = super::scan::capture_escape_argument_targets(|| {
+            super::scan::scan_with_project_root(&line, &project, &project)
+        });
+        let redirect = line.contains('<') || line.contains('>');
+        assert!(
+            redirect || targets.iter().any(|target| target.path == key),
+            "{line}: {targets:?}"
+        );
+        // An ask also shows a program's name as it is typed.
+        if !line.starts_with('\'') {
+            assert_programs(&line, BOTH, &["cat"]);
+        }
+    }
+    for line in [
+        r"cat a.m\d",
+        r"cat 'a.m'd",
+        r#"cat 'a.m'"d" "a"'b'c"#,
+        r"cat 'it'\''s'",
+        r"cat 'a.m' \d",
+        r#"cat "$HOME"/a"#,
+        r"cat *.md[ab]",
+        r"cat [a]\d*",
+        r"for f in 'a.m'\d x; do cat x; done",
+    ] {
+        assert_programs(line, BOTH, &["cat"]);
+    }
+    assert_unreadable("cat 'a.m'\\\nd");
+}

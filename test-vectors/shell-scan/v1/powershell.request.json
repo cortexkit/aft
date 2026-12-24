@@ -1,0 +1,7 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "Get-Content /home/ada/archive/old.log; Get-Date",
+    "shell": "powershell"
+  }
+}

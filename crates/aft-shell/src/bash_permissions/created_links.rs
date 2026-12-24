@@ -147,6 +147,7 @@ pub(super) fn scan_line<T>(
         earlier = Some(result);
         assumed = found;
     }
+    super::scan_report::note(super::scan_report::Reason::TooComplex, None);
     unknown()
 }
 
@@ -326,6 +327,7 @@ pub(super) fn record(
 /// `position` of the line, or, with `None`, paths whose moment it can't
 /// place (see [`Order::From`]).
 pub(super) fn at(position: Option<usize>) {
+    super::scan_report::checkpoint();
     STATE.with(|state| {
         if let Some(state) = state.borrow_mut().as_mut() {
             state.position = position;

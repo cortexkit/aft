@@ -130,6 +130,57 @@ fn wait_pid(path: &Path) -> u32 {
     }
 }
 
+#[test]
+fn windows_commands_and_their_children_give_way_only_at_low_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS,
+    };
+    // SAFETY: `GetPriorityClass` only reads from an open process handle.
+    let own = || unsafe { GetPriorityClass(GetCurrentProcess()) };
+    let before = own();
+    let registry = BgTaskRegistry::default();
+    let mut config = crate::config::Config::default();
+    let command = "powershell -NoProfile -Command '(Get-Process -Id $PID).PriorityClass' \
+        > child.tmp; mv child.tmp child-priority; \
+        while [ ! -f release ]; do sleep 0.1; done";
+    for pty in [false, true] {
+        for give_way in [true, false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            config.bash.priority = if give_way {
+                crate::config::CommandPriority::Low
+            } else {
+                crate::config::CommandPriority::Normal
+            };
+            let mut env = HashMap::new();
+            crate::agent_child_env::inject(&config, dir.path(), &mut env, None).unwrap();
+            let id = spawn_with_memory(&registry, dir.path(), command, pty, None, env).unwrap();
+            let task = registry.task(&id).unwrap();
+            let pid = task.lock_state().unwrap().metadata.child_pid.unwrap();
+            let process = Process::open(pid);
+            let class = unsafe { GetPriorityClass(process.raw()) };
+            assert_eq!(
+                class == BELOW_NORMAL_PRIORITY_CLASS,
+                give_way,
+                "pty={pty} give_way={give_way}: class {class:#x}"
+            );
+            let child = dir.path().join("child-priority");
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !child.exists() {
+                assert!(Instant::now() < deadline, "the child reported no priority");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let child = std::fs::read_to_string(child).unwrap();
+            assert_eq!(
+                child.trim() == "BelowNormal",
+                give_way,
+                "pty={pty} give_way={give_way}: child {child:?}"
+            );
+            registry.kill(&id, SESSION).unwrap();
+        }
+    }
+    assert_eq!(own(), before, "AFT keeps its own priority");
+}
+
 const DESCENDANT: &str = "sleep 50 </dev/null >/dev/null 2>&1 & child=$!; \
     sleep 0.3; cat \"/proc/$child/winpid\" > child.tmp; mv child.tmp child-pid";
 

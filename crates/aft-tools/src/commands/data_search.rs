@@ -27,7 +27,10 @@ pub(crate) use meaning::{DataMeaning, DataSemantic};
 
 use aft_store::text::{plan_pattern, PathText, Query, Scope};
 
-use crate::context::confinement::read_deny::{self, DeniedBelow};
+use crate::context::confinement::{
+    read_deny::{self, DeniedBelow},
+    ReadCheck,
+};
 
 use crate::commands::semantic_search::exact_lane::{self, ExactEvidenceScope};
 use crate::commands::semantic_search::waits::{self, SearchWait};
@@ -44,6 +47,8 @@ pub(crate) struct DataText {
     /// What `sandbox.read_deny` keeps out of this answer; `None` when it
     /// names nothing in the checkout.
     denied: Option<Arc<DeniedBelow>>,
+    /// The root confinement of the call this answers.
+    fence: ReadCheck,
     /// The absolute folder the view's relative paths are joined to.
     root: PathBuf,
     /// The largest file the exact pass reads, as the legacy index's limit.
@@ -86,6 +91,7 @@ impl DataText {
             denied: crate::data_layer::text_scope::denied_below(&view, |_| true),
             view,
             close_cortexkit_data: crate::project_content::closes_cortexkit_data(),
+            fence: ReadCheck::current(),
             root,
             max_file_size,
         }
@@ -156,7 +162,7 @@ impl DataText {
             .text_candidates(query, Scope::All)
             .map_err(store_error)?
             .into_iter()
-            .filter(|path| self.admits(path))
+            .filter(|path| self.admits(path) && !self.fence.refuses(&self.absolute(path)))
             .collect())
     }
 
@@ -1123,7 +1129,10 @@ pub(crate) enum MeaningIndex<'a> {
 
 impl MeaningIndex<'_> {
     pub(crate) fn best_file_score(&self, query: &[f32], path: &Path) -> Option<f32> {
-        if crate::project_content::is_in_closed_cortexkit_data(path) || read_deny::holds(path) {
+        if crate::project_content::is_in_closed_cortexkit_data(path)
+            || read_deny::holds(path)
+            || crate::context::confinement::refuses(path)
+        {
             return None;
         }
         match self {
@@ -1155,11 +1164,13 @@ impl MeaningIndex<'_> {
     ) -> io::Result<Vec<SemanticResult>> {
         let close_data = crate::project_content::closes_cortexkit_data();
         let deny = read_deny::current();
+        let fence = ReadCheck::current();
         let include = &|path: &Path| {
             !deny.as_ref().is_some_and(|deny| deny.holds(path))
                 && (!close_data
                     || !crate::project_content::is_cortexkit_data_outside_carveouts(path))
                 && include(path)
+                && !fence.refuses(path)
         };
         match self {
             Self::Snapshot(index) => Ok(waits::timed(SearchWait::VectorSearch, || {

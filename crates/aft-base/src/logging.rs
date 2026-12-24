@@ -962,6 +962,7 @@ fn init_with_stderr_mode(subc: bool) {
             )
         })
         .init();
+    crate::platform_tls::log_certificate_events();
 
     install_panic_hook(file_path);
 

@@ -317,6 +317,8 @@
     "applies": "when the coding app next starts"
   },
   "/subc/client_reaper": { "applies": "when the coding app next starts" },
+  "/approvals": { "plugins_only": false },
+  "/approvals/card_check": { "plugins_only": false },
   "/secrets": { "only": "Settings for a feature that isn't ready for use." },
   "/secrets/local": { "only": "Settings for a feature that isn't ready for use." },
   "/secrets/local/enabled": { "only": "For a feature that isn't ready for use. Leave it out." },

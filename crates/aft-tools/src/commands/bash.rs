@@ -689,7 +689,11 @@ fn handle_with_preflight(
             ) {
                 Ok(environment) => environment,
                 Err(error) => {
-                    return Response::error(&req.id, "child_environment_unavailable", error)
+                    return crate::bash_background::start_error::reply(
+                        &req.id,
+                        "child_environment_unavailable",
+                        error,
+                    )
                 }
             }
         };
@@ -826,7 +830,11 @@ fn handle_with_preflight(
                         &child_storage,
                         &mut overrides,
                     ) {
-                        return Response::error(&req.id, "child_environment_unavailable", error);
+                        return crate::bash_background::start_error::reply(
+                            &req.id,
+                            "child_environment_unavailable",
+                            error,
+                        );
                     }
                 }
                 crate::sandbox_spawn::approved_payload_environment(
@@ -854,7 +862,11 @@ fn handle_with_preflight(
             ) {
                 Ok(prepared) => prepared,
                 Err(error) => {
-                    return Response::error(&req.id, "child_environment_unavailable", error)
+                    return crate::bash_background::start_error::reply(
+                        &req.id,
+                        "child_environment_unavailable",
+                        error,
+                    )
                 }
             };
             let task_storage = crate::bash_background::task_storage_dir(ctx);

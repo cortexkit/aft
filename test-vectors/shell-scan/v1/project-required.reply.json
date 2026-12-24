@@ -1,0 +1,8 @@
+{
+  "op": "shell.scan",
+  "status": "error",
+  "data": {
+    "code": "project_required",
+    "message": "this connection has no project folder, so shell.scan can't tell inside from outside"
+  }
+}

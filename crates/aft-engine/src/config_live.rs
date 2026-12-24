@@ -1193,6 +1193,7 @@ pub fn apply_live_config(published: &Config, candidate: &Config, connected: &Con
     // Bash runtime.
     live!("bash.enabled", bash.enabled);
     live!("bash.rewrite", experimental_bash_rewrite);
+    live!("bash.priority", bash.priority);
     live!("bash.linux_scope", bash.linux_scope);
     live!(
         "bash.linux_scope_max_runtime_secs",
@@ -1367,6 +1368,7 @@ fn classification_is_exhaustive(config: &Config) {
         db_schema_hints: _,
         watch_sync_max_ms: _,
         worker_wait_max_ms: _,
+        priority: _,
         linux_scope: _,
         linux_scope_max_runtime_secs: _,
         memory_limit_mib: _,

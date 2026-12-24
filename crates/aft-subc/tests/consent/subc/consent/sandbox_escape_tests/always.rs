@@ -115,7 +115,7 @@ fn sandbox_escape_always_accepts_local_desktop_provenance() {
 }
 
 #[cfg(unix)]
-fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
+pub(super) fn analyzed_plan(f: &Fixture, identity: &RouteIdentity) -> (Response, Value, String) {
     use aft_engine::bash_background::BashShell;
     use aft_engine::bash_permissions::host_lane_analyzer::analyze;
     use aft_engine::sandbox_spawn::{self, sandbox_escape as host};
@@ -190,6 +190,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &permission,
             None,
             CardCheck::Tap,
+            false,
             Some((&f.ctx, advertised)),
         )
         .unwrap() else {
@@ -219,6 +220,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &grant,
             None,
             CardCheck::Tap,
+            false,
             Some((&f.ctx, true)),
         )
         .unwrap() else {
@@ -260,6 +262,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
             permission,
             None,
             CardCheck::Tap,
+            false,
             Some((&f.ctx, advertised)),
         )
         .unwrap()
@@ -326,6 +329,7 @@ fn offer_with_change(
                 &permission,
                 None,
                 CardCheck::Tap,
+                false,
                 Some((&f.ctx, true)),
             )
             .unwrap()
@@ -437,6 +441,7 @@ async fn sandbox_escape_always_offers_nothing_once_its_proof_is_stale() {
         &permission,
         None,
         CardCheck::Tap,
+        false,
         Some((&f.ctx, true)),
     )
     .unwrap() else {

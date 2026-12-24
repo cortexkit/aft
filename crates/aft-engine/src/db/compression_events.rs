@@ -33,6 +33,10 @@ mod tests {
         let db = std::sync::Arc::new(crate::db::DbMutex::new(conn));
         let mut held = Some(db.lock().unwrap());
         let mut opening_attempts = 0usize;
+        // Whether it tries again is the question here, not how soon: on a busy
+        // computer the first pause alone can use up the real budget of 10 ms.
+        RETENTION_COUNT_LOCK_RETRY_BUDGET_OVERRIDE
+            .with(|budget| budget.set(Some(std::time::Duration::from_secs(30))));
 
         let outcome = prune_retention_sweep_observed(
             &db,

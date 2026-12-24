@@ -31,6 +31,7 @@ pub use launch_names::{bash_launch_environment_names, bash_launch_locale_is_safe
 mod hook_resolver_tests;
 #[cfg(unix)]
 mod host_path;
+pub(crate) mod terminal_history;
 #[cfg(any(windows, test))]
 mod windows_gh_entry;
 #[cfg(unix)]
@@ -1025,6 +1026,12 @@ pub(crate) fn is_subc_credential_env_key(key: &str) -> bool {
     }
 }
 
+/// Settings that travel to the launcher in a command's environment. The
+/// launcher acts on them, and the command itself never sees them.
+pub(crate) fn is_launch_control(key: &str) -> bool {
+    key == crate::privacy_spawn::CONTROL_ENV || key == crate::give_way::CONTROL_ENV
+}
+
 /// Apply request overrides to a non-PTY child and remove subc credentials from
 /// both the inherited process environment and explicit command overrides.
 #[doc(hidden)]
@@ -1049,6 +1056,7 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
         command.env_remove(name);
     }
     command.env_remove(crate::privacy_spawn::CONTROL_ENV);
+    command.env_remove(crate::give_way::CONTROL_ENV);
 
     let mut credential_keys = std::env::vars_os()
         .map(|(key, _)| key)
@@ -1070,6 +1078,7 @@ pub fn apply_to_command(command: &mut Command, environment: &HashMap<String, Str
 /// so filtering the builder covers Unix exec and Windows CreateProcess alike.
 pub(crate) fn scrub_pty_command(command: &mut portable_pty::CommandBuilder) {
     command.env_remove(crate::privacy_spawn::CONTROL_ENV);
+    command.env_remove(crate::give_way::CONTROL_ENV);
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
         command.env_remove(key);
     }
@@ -1119,8 +1128,19 @@ pub fn inject(
     if cfg!(windows) {
         use_one_path_name(environment);
     }
+    // Without a path of its own, the child would inherit the one that AFT was
+    // started with, even after the person changed it.
+    if let Some(path) = crate::effective_path::changed_path() {
+        environment
+            .entry("PATH".to_string())
+            .or_insert_with(|| path.to_string_lossy().into_owned());
+    }
     remove_dead_pin_paths(environment);
-    // This control belongs to the pinned config, never a caller or outer daemon.
+    // These controls belong to the pinned config, never a caller or outer daemon.
+    crate::give_way::set_requested(
+        environment,
+        config.bash.priority == crate::config::CommandPriority::Low,
+    );
     environment.remove(crate::privacy_spawn::CONTROL_ENV);
     if config.bash.disclaim_privacy {
         environment.insert(crate::privacy_spawn::CONTROL_ENV.to_owned(), "1".to_owned());
@@ -2795,6 +2815,30 @@ mod tests {
     }
 
     #[test]
+    fn give_way_control_comes_only_from_config_and_never_reaches_the_child() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let key = crate::give_way::CONTROL_ENV;
+        let mut environment = HashMap::from([(key.to_owned(), "1".to_owned())]);
+        inject(&config, root.path(), &mut environment, None).unwrap();
+        assert!(crate::give_way::requested(&environment));
+        config.bash.priority = crate::config::CommandPriority::Normal;
+        inject(&config, root.path(), &mut environment, None).unwrap();
+        assert!(!crate::give_way::requested(&environment));
+        let mut command = Command::new("sh");
+        apply_to_command(&mut command, &environment);
+        assert!(command
+            .get_envs()
+            .any(|(name, value)| name == key && value.is_none()));
+        let mut pty = portable_pty::CommandBuilder::new("sh");
+        pty.env(key, "1");
+        scrub_pty_command(&mut pty);
+        assert!(pty.get_env(key).is_none());
+        let base = crate::sandbox_spawn::sandboxed_child_environment(&environment, root.path());
+        assert!(!base.contains_key(std::ffi::OsStr::new(key)));
+    }
+
+    #[test]
     fn gh_shim_ticket_is_set_only_from_the_argument_and_never_inherited() {
         let storage = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -2921,6 +2965,7 @@ mod tests {
             "composition.rs",
             "database.rs",
             "display_finish.rs",
+            "folder_wait.rs",
             "foreground_wait.rs",
             "garbage_collection.rs",
             "git_blob.rs",
@@ -2938,6 +2983,7 @@ mod tests {
             "recovery.rs",
             "replay_memo.rs",
             "saved_delivery.rs",
+            "saved_task_file.rs",
             "saved_task_scan.rs",
             "scope_control.rs",
             "session_cleanup.rs",

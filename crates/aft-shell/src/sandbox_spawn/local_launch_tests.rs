@@ -84,6 +84,7 @@ fn legacy_relaxed_local_launch_runs_with_its_saved_launcher() {
         false,
         None,
         default_scope_max_runtime_secs(),
+        true,
     )
     .unwrap();
     // The pre-upgrade writer had the same JSON fields; the newer linux_mounts

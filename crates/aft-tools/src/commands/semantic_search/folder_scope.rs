@@ -8,7 +8,7 @@ use super::{
     GenerationToken, STALE_CLI_SNAPSHOT_WARNING,
 };
 use crate::commands::data_search::ExternalSearch;
-use crate::context::confinement::read_deny;
+use crate::context::confinement::{self, read_deny};
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::file_kind::{is_checksum_manifest, is_test_file, is_test_support_file};
 use crate::git_root_resolution::{self, GitRootResolutionError, SearchPath};
@@ -36,7 +36,11 @@ pub(super) fn begin(
     let mut held_root = None;
     if let Some(raw) = requested_path {
         let requested = project_root.join(git_root_resolution::expand_tilde(raw));
-        if let Some((root, reader)) = ctx.held_project_folder(req.session(), &requested) {
+        // The held folder can be a checkout around the confined root.
+        if let Some((root, reader)) = ctx
+            .held_project_folder(req.session(), &requested)
+            .filter(|(root, _)| !confinement::refuses(root))
+        {
             let canonical = crate::policy_path::policy_path(&requested);
             let local = crate::policy_path::policy_path(project_root);
             if canonical.starts_with(&root)
@@ -240,7 +244,14 @@ fn resolve(
             if root == project_root {
                 return Ok(path);
             }
-            if ctx.request_outside_roots(&req.id) == crate::access_policy::OutsideRoots::Deny {
+            if confinement::active() {
+                // A repository inside the confined root may be searched; one
+                // that merely contains the named path is not named.
+                if confinement::refuses(root) {
+                    return Err(confinement::refusal(&req.id, Path::new(raw)));
+                }
+            } else if ctx.request_outside_roots(&req.id) == crate::access_policy::OutsideRoots::Deny
+            {
                 return Err(outside_root(root));
             }
             // Permission to read one path does not authorize reading its containing root.
@@ -357,6 +368,7 @@ pub(super) fn contains(folder: &Path, path: &Path) -> bool {
 pub(super) fn predicate() -> impl Fn(&Path) -> bool {
     let scope = SCOPE.with_borrow(Clone::clone);
     let denied = read_deny::current();
+    let fence = confinement::ReadCheck::current();
     move |path| {
         let in_scope = match &scope {
             None => true,
@@ -367,8 +379,28 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
                 path == file.as_ref()
             }
         };
-        in_scope && !denied.as_ref().is_some_and(|denied| denied.holds(path))
+        in_scope
+            && !denied.as_ref().is_some_and(|denied| denied.holds(path))
+            && !fence.refuses(path)
     }
+}
+
+/// Which files of the checkout at `root`, named relative to it, the call may
+/// read; `None` when it may read them all.
+pub(super) fn member_admission(root: &Path) -> Option<impl Fn(&str) -> bool> {
+    let denied = read_deny::current()
+        .map(|deny| deny.below(root))
+        .filter(|denied| !denied.is_empty());
+    let fence = confinement::active().then(confinement::ReadCheck::current);
+    let root = root.to_path_buf();
+    (denied.is_some() || fence.is_some()).then_some(move |path: &str| {
+        denied
+            .as_ref()
+            .is_none_or(|denied| denied.entry_of_member(path.as_bytes()).is_none())
+            && fence
+                .as_ref()
+                .is_none_or(|fence| !fence.refuses(&root.join(path)))
+    })
 }
 
 /// Count for the reply the denied paths whose files meaning search left out,
@@ -410,6 +442,12 @@ pub(super) fn candidates(project_root: &Path, include_tests: bool) -> impl Fn(&P
 }
 
 pub(super) fn memo_generation(generation: GenerationToken) -> GenerationToken {
+    // A list kept for an unconfined call was not checked against the fence.
+    let generation = if confinement::active() {
+        GenerationToken::new_with_str(&format!("{}|confined", generation.as_str()))
+    } else {
+        generation
+    };
     // A list kept for one `sandbox.read_deny` must not answer for another.
     let generation = match read_deny::current() {
         Some(denied) => {

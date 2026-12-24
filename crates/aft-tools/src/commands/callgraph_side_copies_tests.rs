@@ -58,11 +58,23 @@ impl Fixture {
         ctx
     }
 
-    fn live_side(&self) -> Option<Arc<crate::data_layer::runtime::DataCheckout>> {
-        aft_engine::data_layer::bound_checkouts::bound_checkout_roots()
-            .into_iter()
-            .find_map(|(root, checkout)| (root == self.side).then_some(checkout))
+    /// A repository beside the fixture's, with its own history.
+    fn other_repository(&self, name: &str) -> PathBuf {
+        let root = self.main.with_file_name(name);
+        init_repo(&root, &format!("{name}_caller"));
+        root
     }
+
+    fn live_side(&self) -> Option<Arc<crate::data_layer::runtime::DataCheckout>> {
+        live(&self.side)
+    }
+}
+
+/// The checkout of `root` that a context holds in memory.
+fn live(root: &Path) -> Option<Arc<crate::data_layer::runtime::DataCheckout>> {
+    aft_engine::data_layer::bound_checkouts::bound_checkout_roots()
+        .into_iter()
+        .find_map(|(bound, checkout)| (bound == root).then_some(checkout))
 }
 
 pub(super) fn git(root: &Path, args: &[&str]) {
@@ -122,9 +134,16 @@ pub(super) fn callers(ctx: &AppContext, path: &Path) -> Response {
 }
 
 /// The graph is being built, or the disk was slower than the time a tool call
-/// allows for one file access.
+/// allows for one file access, or the other tests of this process used all
+/// filesystem helpers, so the call did not start.
 fn must_ask_again(response: &Response) -> bool {
-    response.data["code"] == "callgraph_building" || response.data["code"] == "read_blocked"
+    [
+        "callgraph_building",
+        "read_blocked",
+        "read_io_queue_timeout",
+    ]
+    .iter()
+    .any(|code| response.data["code"] == *code)
 }
 
 pub(super) fn settled(ask: impl Fn() -> Response) -> Response {
@@ -161,9 +180,10 @@ fn assert_outside(response: &Response, path: &Path, project_root: &Path) {
 fn side_copies_same_family_answers_and_unrelated_keeps_refusal() {
     let f = Fixture::new();
     let ctx = f.context();
-    let unrelated = f.side.with_file_name("unrelated");
-    init_repo(&unrelated, "unrelated_caller");
-    let outside_file = unrelated.join(TARGET);
+    // A folder without Git.
+    let outside_file = f.side.with_file_name("unrelated").join(TARGET);
+    std::fs::create_dir_all(outside_file.parent().unwrap()).unwrap();
+    std::fs::write(&outside_file, "pub fn callee() {}\n").unwrap();
     assert_outside(
         &settled(|| callers(&ctx, &outside_file)),
         &outside_file,
@@ -194,6 +214,321 @@ fn side_copies_same_family_answers_and_unrelated_keeps_refusal() {
     assert!(
         !answer.data.to_string().contains("main_caller"),
         "{answer:?}"
+    );
+}
+
+#[test]
+fn other_repository_answers_from_its_own_graph() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let other = f.other_repository("other");
+    let target = other.join(TARGET);
+    assert_caller(&settled(|| callers(&ctx, &target)), "other_caller");
+    write_caller(&other, "caller_after_edit");
+    assert_caller(&settled(|| callers(&ctx, &target)), "caller_after_edit");
+    // The session's own graph does not get the files of the other repository.
+    assert_caller(
+        &settled(|| callers(&ctx, &f.main.join(TARGET))),
+        "main_caller",
+    );
+}
+
+#[test]
+fn other_repository_without_approval_asks_and_makes_no_store() {
+    use crate::access_policy::{
+        ask_route_guard, plugin, AccessGrant, AccessOperation, AskRoute, GrantKind,
+    };
+
+    let f = Fixture::in_dir(tempfile::tempdir_in(crate::test_support::manifest_dir()).unwrap());
+    let ctx = f.context();
+    let other = f.other_repository("other");
+    let target = other.join(TARGET);
+    let owner = Arc::new(());
+    let grant = |path: &Path, kind| AccessGrant {
+        path: path.to_path_buf(),
+        kind,
+        operation: AccessOperation::Read,
+    };
+    let ask = |once| {
+        let _route = ask_route_guard(Some(AskRoute::Plugin {
+            scope: plugin::Scope::new(&owner, "side-copy-session"),
+            once,
+        }));
+        callers(&ctx, &target)
+    };
+
+    // Git looks for the root of the checkout before the question about it.
+    // The kernel reports each open of a source file.
+    #[cfg(target_os = "linux")]
+    let mut opens = watch_opens(&[other.join(SOURCE), target.clone()]);
+    // The approval of one file does not cover the folder that is indexed.
+    for once in [vec![], vec![grant(&target, GrantKind::File)]] {
+        let approved_file = !once.is_empty();
+        let refused = settled(|| ask(once.clone()));
+        assert!(!refused.success, "{refused:?}");
+        assert_eq!(refused.data["code"], "permission_required", "{refused:?}");
+        if approved_file {
+            assert_eq!(
+                refused.data["asks"][0]["patterns"],
+                json!([other.join("*")]),
+                "{refused:?}"
+            );
+        }
+        assert!(live(&other).is_none());
+        assert!(!f.storage.join("data").exists(), "a store was made");
+        #[cfg(target_os = "linux")]
+        assert!(!opened_any(&mut opens), "a source file was read");
+    }
+
+    let folder = || vec![grant(&other, GrantKind::Subtree)];
+    assert_caller(&settled(|| ask(folder())), "other_caller");
+    // The watch itself works: the build reads the files.
+    #[cfg(target_os = "linux")]
+    assert!(opened_any(&mut opens));
+}
+
+#[cfg(target_os = "linux")]
+fn watch_opens(files: &[PathBuf]) -> std::fs::File {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: the new descriptor is owned by the returned file only, and each
+    // path is a C string.
+    unsafe {
+        let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        for file in files {
+            let file = std::ffi::CString::new(file.as_os_str().as_bytes()).unwrap();
+            let watch = libc::inotify_add_watch(fd, file.as_ptr(), libc::IN_OPEN);
+            assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+        }
+        std::fs::File::from_raw_fd(fd)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn opened_any(opens: &mut std::fs::File) -> bool {
+    use std::io::Read;
+
+    match opens.read(&mut [0_u8; 4096]) {
+        Ok(read) => read > 0,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[test]
+fn other_repository_does_not_name_a_denied_file() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let (public, private) = read_deny_graph(&f.other_repository("other"));
+    ctx.update_config(|config| config.sandbox.read_deny.push(private.clone()));
+    assert_eq!(
+        settled(|| callers(&ctx, &private)).data["code"],
+        "denied_floor"
+    );
+    for (op, response) in read_deny_queries(&ctx, &public) {
+        assert!(!leaked_private(op, &response), "{op}: {response:?}");
+        assert_eq!(response.data["skipped_denied"], 1, "{op}: {response:?}");
+    }
+}
+
+const REPOSITORIES: [&str; 5] = ["first", "second", "third", "fourth", "fifth"];
+
+/// Opens the graph of `root` as a call does, but starts no build. All tests of
+/// this process share two build workers.
+fn open_graph(
+    f: &Fixture,
+    ctx: &AppContext,
+    root: &Path,
+) -> std::sync::Weak<crate::data_layer::runtime::DataCheckout> {
+    let family =
+        aft_engine::data_layer::runtime::SideCopyFamily::probe(&f.main, root).expect("Git answers");
+    let (side, _) = ctx.side_copy_callgraph(&family).expect("the graph opens");
+    Arc::downgrade(&side.checkout)
+}
+
+/// Waits until the graph of `root` is released, not only forgotten.
+fn assert_released(root: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while live(root).is_some() {
+        assert!(Instant::now() < deadline, "{} is kept", root.display());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn other_repositories_keep_only_the_four_used_last() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let roots = REPOSITORIES.map(|name| f.other_repository(name));
+    let open = |root: &Path| open_graph(&f, &ctx, root);
+
+    // A worktree of the session's repository does not count.
+    let side = open(&f.side);
+    let warm = [0, 1, 2, 3].map(|index| open(&roots[index]));
+    assert_caller(
+        &settled(|| callers(&ctx, &roots[4].join(TARGET))),
+        "fifth_caller",
+    );
+    assert_released(&roots[0]);
+    for (name, checkout) in REPOSITORIES.iter().zip(&warm).skip(1) {
+        assert!(checkout.upgrade().is_some(), "{name} is cold");
+    }
+
+    // The next one replaces the repository that was used longest ago, not
+    // the one that was opened first.
+    open(&roots[1]);
+    open(&roots[0]);
+    assert_released(&roots[2]);
+    for index in [0, 1, 3, 4] {
+        assert!(live(&roots[index]).is_some(), "{}", REPOSITORIES[index]);
+    }
+    assert!(warm[1].upgrade().is_some(), "second was opened again");
+    assert!(side.upgrade().is_some(), "the worktree was replaced");
+}
+
+#[test]
+fn other_repositories_count_once_with_all_their_worktrees() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let roots = REPOSITORIES.map(|name| f.other_repository(name));
+    let open = |root: &Path| open_graph(&f, &ctx, root);
+    let warm = [0, 1, 2, 3].map(|index| open(&roots[index]));
+
+    // A second checkout of the fourth repository is not a fifth repository.
+    let copy = f.main.with_file_name("fourth-copy");
+    git(
+        &roots[3],
+        &["worktree", "add", "--quiet", "--detach", "../fourth-copy"],
+    );
+    let copied = open(&copy);
+    for (name, checkout) in REPOSITORIES.iter().zip(&warm) {
+        assert!(checkout.upgrade().is_some(), "{name} was replaced");
+    }
+
+    open(&roots[4]);
+    assert_released(&roots[0]);
+    for (name, checkout) in REPOSITORIES.iter().zip(&warm).skip(1) {
+        assert!(checkout.upgrade().is_some(), "{name} was replaced");
+    }
+    assert!(copied.upgrade().is_some(), "the copy was replaced");
+
+    // The fourth repository is now the oldest. It goes with both checkouts.
+    for index in [1, 2, 0] {
+        open(&roots[index]);
+    }
+    assert_released(&roots[3]);
+    assert_released(&copy);
+    for index in [0, 1, 2, 4] {
+        assert!(live(&roots[index]).is_some(), "{}", REPOSITORIES[index]);
+    }
+}
+
+#[test]
+fn other_repository_that_builds_is_not_replaced() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let roots = REPOSITORIES.map(|name| f.other_repository(name));
+    let open = |root: &Path| open_graph(&f, &ctx, root);
+
+    // The held build uses one of the shared workers. Nothing here waits for
+    // another build before it is released.
+    let hold =
+        aft_engine::test_bridge::display_data::data_layer::runtime::hold_builds_for_test(&roots[0]);
+    let building = open(&roots[0]);
+    building.upgrade().unwrap().request_refresh();
+    for root in &roots[1..] {
+        open(root);
+    }
+    // No request uses the first repository now, only its build.
+    let kept = building.upgrade().is_some();
+    drop(hold);
+    assert!(kept, "the build was replaced");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while building
+        .upgrade()
+        .is_some_and(|checkout| checkout.has_running_work())
+    {
+        assert!(Instant::now() < deadline, "the build did not end");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    open(&roots[4]);
+    assert_released(&roots[0]);
+    for root in &roots[1..] {
+        assert!(live(root).is_some(), "{} was replaced", root.display());
+    }
+}
+
+/// Git reports the disk's root for a repository with this setting.
+#[cfg(unix)]
+#[test]
+fn other_repository_at_the_disk_root_keeps_refusal() {
+    let f = Fixture::new();
+    let ctx = f.context();
+    let other = f.other_repository("other");
+    git(&other, &["config", "core.worktree", "/"]);
+    let target = other.join(TARGET);
+    assert_outside(&settled(|| callers(&ctx, &target)), &target, &f.main);
+    assert!(live(Path::new("/")).is_none());
+}
+
+/// Runs the test `name` again in a process with its own home folder, and gives
+/// that folder there.
+fn isolated_home(name: &str) -> Option<PathBuf> {
+    let home_of = |dir: &Path| dir.join("home");
+    let dir = crate::upper_test_context::isolated_test_fixture(name, |dir, command| {
+        let home = home_of(dir);
+        std::fs::create_dir(&home).unwrap();
+        command.env("HOME", &home).env("USERPROFILE", &home);
+    })?;
+    Some(canonicalize_normalized(&home_of(&dir)))
+}
+
+/// The home folder is a checkout of the session's own repository.
+#[test]
+fn side_copies_at_the_home_folder_are_refused() {
+    let Some(home) = isolated_home(concat!(
+        module_path!(),
+        "::side_copies_at_the_home_folder_are_refused"
+    )) else {
+        return;
+    };
+    let f = Fixture::new();
+    init_repo(&home, "home_caller");
+    let session = home.with_file_name("session");
+    git(
+        &home,
+        &["worktree", "add", "--quiet", "--detach", "../session"],
+    );
+    let ctx = f.context_of(&session);
+    let target = home.join(TARGET);
+    assert_outside(&callers(&ctx, &target), &target, &session);
+    assert!(live(&home).is_none());
+}
+
+#[test]
+fn other_repository_at_the_home_folder_keeps_refusal() {
+    let Some(home) = isolated_home(concat!(
+        module_path!(),
+        "::other_repository_at_the_home_folder_keeps_refusal"
+    )) else {
+        return;
+    };
+    let f = Fixture::new();
+    let ctx = f.context();
+    init_repo(&home, "home_caller");
+    let target = home.join(TARGET);
+    assert_outside(&callers(&ctx, &target), &target, &f.main);
+    assert!(live(&home).is_none());
+
+    // A repository below the home folder is an ordinary one.
+    let project = home.join("project");
+    init_repo(&project, "project_caller");
+    assert_caller(
+        &settled(|| callers(&ctx, &project.join(TARGET))),
+        "project_caller",
     );
 }
 

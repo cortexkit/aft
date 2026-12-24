@@ -35,6 +35,7 @@ struct Vault {
     denied: AtomicBool,
     rotate: AtomicBool,
     refused_label: Mutex<Option<String>>,
+    not_found: Mutex<Option<crate::secret::NotFoundReason>>,
     special: AtomicBool,
     audits: Mutex<Vec<secret_rules::audit::AuditRecordV1>>,
     block_material: AtomicBool,
@@ -51,6 +52,7 @@ impl Vault {
             denied: AtomicBool::new(false),
             rotate: AtomicBool::new(false),
             refused_label: Mutex::new(None),
+            not_found: Mutex::new(None),
             special: AtomicBool::new(false),
             audits: Mutex::new(Vec::new()),
             block_material: AtomicBool::new(false),
@@ -66,13 +68,13 @@ impl SecretVault for Vault {
         assert_eq!(scope.reference(), "head");
         let count = self.calls.fetch_add(1, Ordering::SeqCst);
         let Some(rule) = self.rules.lock().get(label).cloned() else {
-            return UseAnswer::NotFound;
+            return UseAnswer::NotFound(*self.not_found.lock());
         };
         if rule.host != target.host
             || !(target.path == rule.path_prefix
                 || target.path.starts_with(&format!("{}/", rule.path_prefix)))
         {
-            return UseAnswer::NotFound;
+            return UseAnswer::NotFound(*self.not_found.lock());
         }
         let location = crate::secret::vault::fake::location_text(&rule.location);
         if self.block_material.load(Ordering::Acquire) {
@@ -1474,6 +1476,74 @@ async fn proxy_upstream_tls_refuses_wrong_name_expiry_and_untrusted_root() {
         assert_eq!(response["status"], 403, "{mode}: {response}");
         assert!(server.seen.lock().is_empty());
     }
+}
+
+/// The file in `SSL_CERT_FILE` stands in for the computer's certificate list,
+/// which a process reads once. So each case runs in a process of its own.
+#[test]
+fn proxy_upstream_accepts_an_authority_only_if_the_computer_lists_it() {
+    const CHILD: &str = "AFT_TEST_PROXY_UPSTREAM_LIST_CHILD";
+    if let Some(case) = std::env::var_os(CHILD) {
+        let list = std::env::var_os("SSL_CERT_FILE").unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(request_through_proxy_with_list(
+                std::path::Path::new(&list),
+                case == "listed",
+            ));
+        return;
+    }
+    for case in ["listed", "not listed"] {
+        let folder = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "secret_proxy::tests::proxy_upstream_accepts_an_authority_only_if_the_computer_lists_it",
+            ])
+            .env(CHILD, case)
+            .env("SSL_CERT_FILE", folder.path().join("authorities.pem"))
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{case}\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+async fn request_through_proxy_with_list(list: &std::path::Path, listed: bool) {
+    let server = Server::new("echo-request").await;
+    // `start` takes the settings that commands get, not the test's own.
+    let proxy = SecretProxy::start(config(
+        Vault::new(),
+        server.address.port(),
+        &[("test", Location::Bearer)],
+    ))
+    .unwrap();
+    // The proxy's own authority is one that didn't sign the server's certificate.
+    let authority = if listed {
+        &server.root_pem
+    } else {
+        proxy.ca_pem()
+    };
+    std::fs::write(list, authority).unwrap();
+    let mut client = Client::spawn(&proxy, &server);
+    proxy.arm_command(client.process.id()).unwrap();
+    client.connect(false);
+    let response = client.request(
+        "/approved",
+        json!({"authorization":format!("Bearer {MARKER}")}),
+        "",
+    );
+    assert_eq!(
+        response["status"],
+        if listed { 200 } else { 403 },
+        "{response}"
+    );
+    assert_eq!(server.seen.lock().len(), usize::from(listed));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

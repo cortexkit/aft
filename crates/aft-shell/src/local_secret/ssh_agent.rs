@@ -161,7 +161,7 @@ impl Agent {
             connection.read_exact(&mut packet).await?;
             // Recheck the peer's call-session (or Job) membership and the root
             // shell's pid/start time before even decoding the agent operation.
-            let (operation, ssh) = admit_request(
+            let admitted = admit_request(
                 &packet,
                 || {
                     connection
@@ -169,7 +169,18 @@ impl Agent {
                         .recheck(&self.policy.session, Program::Ssh)
                 },
                 || self.verified_ssh(connection.caller()),
-            )?;
+            );
+            let (operation, ssh) = match admitted {
+                // Another program of the call, such as `ssh-add -l`, only looked
+                // for keys. It gets none, but no secret was asked for either.
+                Err(Refusal::SecretProgramNotServed { .. })
+                    if matches!(classify(&packet), Ok(Operation::List)) =>
+                {
+                    crate::slog_debug!("ssh agent: another program asked for the list of keys");
+                    return Ok(());
+                }
+                admitted => admitted?,
+            };
             if login.is_none() {
                 let caller = connection.caller().clone();
                 login = Some(self.resolve(&caller, &ssh).await?);

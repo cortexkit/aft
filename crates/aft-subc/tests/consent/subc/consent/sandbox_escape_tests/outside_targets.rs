@@ -341,6 +341,7 @@ fn answered_card_of_a_lost_call(
         &permission,
         None,
         CardCheck::Tap,
+        false,
         Some((&*f.ctx, false)),
     )
     .unwrap() else {

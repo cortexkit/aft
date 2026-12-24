@@ -17,6 +17,7 @@ export const V2_PERMISSION_ASK_INVENTORY = [
   "aft_move",
   "bash:withPermissionLoop",
   "bash:host-fallback",
+  "bash_write",
 ] as const;
 
 function domainMethod(host: object, domain: string, method: string): boolean {

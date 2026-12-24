@@ -30,6 +30,7 @@ pub mod local_embed;
 #[doc(hidden)]
 pub mod luau;
 pub mod memory_census;
+mod model_download;
 pub mod ort_pin;
 pub mod query_shape;
 pub mod search_b2;

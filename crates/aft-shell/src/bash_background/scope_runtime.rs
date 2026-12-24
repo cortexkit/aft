@@ -291,6 +291,17 @@ impl BgTaskRegistry {
         }
     }
 
+    /// Set how much processor time the group of all command scopes gets beside
+    /// the person's other programs. Runs once a command is in its scope and
+    /// still waits at its launch gate.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn weigh_task_scopes(&self, task_id: &str, env: &HashMap<String, String>) {
+        let scope = self.inner.task_scopes.get(task_id);
+        if let Some(group) = scope.as_ref().and_then(|scope| scope.cgroup().parent()) {
+            crate::give_way::weigh_command_group(group, crate::give_way::requested(env));
+        }
+    }
+
     /// Confirm that a PTY launched through `systemd-run --scope` was placed
     /// in its task scope, before its launch gate is released. Registers the
     /// scope and returns the memory monitor reading it, if a cap applies. When

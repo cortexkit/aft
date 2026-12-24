@@ -31,7 +31,7 @@ pub struct FakeVaultScript {
 pub enum FakeReply {
     Rule(LabelRule),
     ApprovalRequired(ApprovalRequest),
-    NotFound,
+    NotFound(Option<crate::secret::NotFoundReason>),
     Unavailable,
 }
 
@@ -199,7 +199,7 @@ impl SecretVault for FakeVault {
                     })
                     .is_err()
                 {
-                    return UseAnswer::NotFound;
+                    return UseAnswer::NotFound(None);
                 }
                 self.material_count.fetch_add(1, Ordering::SeqCst);
                 match self.next_material(label) {
@@ -211,7 +211,7 @@ impl SecretVault for FakeVault {
                 }
             }
             FakeReply::ApprovalRequired(pending) => UseAnswer::ApprovalRequired(pending),
-            FakeReply::NotFound => UseAnswer::NotFound,
+            FakeReply::NotFound(reason) => UseAnswer::NotFound(reason),
             FakeReply::Unavailable => UseAnswer::Unavailable,
         }
     }

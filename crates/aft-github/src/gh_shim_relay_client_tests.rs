@@ -390,7 +390,11 @@ fn refusal_explanation_review_thread_not_own_preserves_not_sent_detail() {
             "message": "'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator.",
         },
     });
-    assert_eq!(refusal_explanation(json!({"result": refusal})), "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator. Nothing reached GitHub. The agent must change the request.");
+    assert_eq!(refusal_explanation(json!({"result": refusal})), "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (<bot>); #<n> was opened by <author>. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.");
+    assert_eq!(refusal_explanation(json!({"result": {
+        "status": "refused", "refusal_code": "review_thread_not_own", "retry_same_nonce": false,
+    }})), "Plexus refused the bot write: review_thread_not_own. The pull request was not opened by this bot. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. GitHub received only reads; nothing was written. The agent must change the request.");
+    assert_eq!(refusal_text("AFT", "review_thread_not_own", &RefusalFacts::default(), None), "AFT refused the bot write: review_thread_not_own. The pull request was not opened by this bot. GitHub received only reads; nothing was written. The agent must change the request.");
 }
 
 #[test]
@@ -405,10 +409,6 @@ fn refusal_explanation_read_only_gates_do_not_warn_unless_steps_were_sent() {
     for (code, explanation) in [
         (
             "pr_edit_not_own",
-            "The pull request was not opened by this bot.",
-        ),
-        (
-            "review_thread_not_own",
             "The pull request was not opened by this bot.",
         ),
         (
@@ -860,6 +860,9 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
     const UNSENT_TRANSIENT: &str = " Nothing reached GitHub. Rerunning the command is safe.";
     const READS_AGENT: &str =
         " GitHub received only reads; nothing was written. The agent must change the request.";
+    // Review-thread refusals also name the operator bypass after the explanation.
+    const READS_REVIEW_THREAD_AGENT: &str =
+        " Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. GitHub received only reads; nothing was written. The agent must change the request.";
     const MAYBE_AGENT: &str = " Earlier reads or writes may have reached GitHub. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
     const MAYBE_OPERATOR: &str = " Earlier reads or writes may have reached GitHub. An operator must fix the setup, grants, or policy. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
     const MAYBE_TRANSIENT: &str = " Earlier reads or writes may have reached GitHub. Check GitHub before rerunning; a rerun may repeat the steps that were sent.";
@@ -914,7 +917,7 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
         ("Plexus", "pre_dispatch_read_incomplete{reason: invalid_response}", "The GitHub read response could not be used.", MAYBE_TRANSIENT),
         ("Plexus", "pre_dispatch_read_incomplete", "The GitHub read did not finish.", MAYBE_TRANSIENT),
         ("Plexus", "pr_edit_not_own", "The pull request was not opened by this bot.", READS_AGENT),
-        ("Plexus", "review_thread_not_own", "The pull request was not opened by this bot.", READS_AGENT),
+        ("Plexus", "review_thread_not_own", "The pull request was not opened by this bot.", READS_REVIEW_THREAD_AGENT),
         ("Plexus", "issue_edit_not_own", "The issue was not opened by this bot.", READS_AGENT),
         ("Plexus", "pr_head_cross_repository", "The pull request head is outside the bound repository.", UNSENT_AGENT),
         ("Plexus", "pull_request_head_moved", "The pull request's head changed after the commit given with --match-head-commit; read its current head and enqueue again with that commit.", READS_AGENT),
@@ -925,6 +928,7 @@ fn approved_refusal_table_wording_is_pinned_byte_for_byte() {
         ("Plexus", "request_field_forbidden", "The request contains a forbidden field.", UNSENT_AGENT),
         ("Plexus", "request_kind_unmapped", "This request action or shape is not supported.", UNSENT_AGENT),
         ("Plexus", "route_not_bound", "The route is not bound to GitHub.", UNSENT_OPERATOR),
+        ("Plexus", "run_from_a_fork", "This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub.", " GitHub received only reads; nothing was written."),
         ("Plexus", "run_scope_not_child", "The run scope is not a live child of the route scope.", MAYBE_AGENT),
         ("Plexus", "scope_ended", "The agent's route scope has ended.", MAYBE_OPERATOR),
         ("Plexus", "delegation_withdrawn", "Permission to act as this agent was withdrawn.", MAYBE_OPERATOR),
@@ -1172,7 +1176,7 @@ fn vendored_reply_contract_handles_every_native_plexus_outcome() {
                 panic!("expected refusal");
             };
             assert_eq!(plexus_refusal_text(code, &facts),
-                "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Nothing reached GitHub. The agent must change the request.");
+                "Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.");
         }
     }
 }
@@ -2248,6 +2252,240 @@ fn unknown_result_status_is_outcome_undetermined_and_never_resent() {
         super::super::governed_outcome_status(&harness.paths, &binding, TEST_NOW, outcome),
         OUTCOME_UNKNOWN_EXIT_STATUS
     );
+}
+
+/// Send one command through the relay to a daemon that gives this reply, and
+/// return the outcome and every request that arrived.
+fn route_run_command(raw: &[&str], reply: &Value) -> (RouteOutcome, Vec<Value>) {
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-runs", "call-runs", "/p");
+    let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": reply});
+    let harness = harness(ticket_gated(vec![answer; 3]));
+    let list = super::super::command_list::snapshot();
+    let manifest = super::super::command_list::from_snapshot(&list).unwrap();
+    let args: Vec<OsString> = raw.iter().map(OsString::from).collect();
+    let Classification::Governed { tuple, canonical } = classify(&args, &manifest, "linux") else {
+        panic!("{raw:?} is not the bot's");
+    };
+    let request =
+        super::super::canonicalize_governed(&args, &tuple, &canonical, manifest.manifest_version)
+            .unwrap();
+    let outcome = route(
+        &harness.paths,
+        &super::super::v22_tests::rung(),
+        &AgentBinding {
+            repo: "org/repo".into(),
+            agent_id: "alfonso-aft".into(),
+        },
+        request,
+        TEST_NOW,
+        &manifest,
+        &RelayContext {
+            worker_broker: None,
+            connection_file: Some(harness.connection_file.clone()),
+            ticket: live.value().map(str::to_string),
+            transient_delays: [Duration::from_millis(1); 2],
+            relay_budget: Duration::from_secs(5),
+        },
+    );
+    (outcome, harness.daemon.bot_requests())
+}
+
+const UNSUPPORTED_REQUEST: &str = "Plexus refused the bot write: action_digest_unsupported. This request action or shape is not supported. Nothing reached GitHub. An operator must fix the setup, grants, or policy.";
+
+/// The command line of a recorded request on a workflow run.
+fn run_command_line(request: &Value) -> Vec<String> {
+    let text = |value: &Value| {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string)
+    };
+    let action = request["action"].as_str().unwrap();
+    let mut raw: Vec<String> = action.split(' ').map(str::to_string).collect();
+    match action {
+        "run cancel" | "run rerun" => {
+            match request["target"].get("job_id") {
+                Some(job) => raw.push(format!("--job={job}")),
+                None => raw.push(text(&request["target"]["run_id"])),
+            }
+            for (name, _) in request["body"].as_object().into_iter().flatten() {
+                raw.push(format!("--{name}"));
+            }
+        }
+        "workflow run" => {
+            raw.push(text(&request["target"]["workflow"]));
+            raw.extend(["--ref".into(), text(&request["body"]["ref"])]);
+            for (name, value) in request["body"]["inputs"].as_object().into_iter().flatten() {
+                raw.extend(["-f".into(), format!("{name}={}", text(value))]);
+            }
+        }
+        other => panic!("no command line for {other}"),
+    }
+    raw.extend(["-R".into(), "org/repo".into()]);
+    raw
+}
+
+/// Every recorded answer to a request that the shim sends, from the command
+/// line to the output. Nothing is sent twice.
+#[test]
+fn recorded_answers_on_workflow_runs_become_the_output() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
+    ))
+    .unwrap();
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for sample in samples["samples"].as_array().unwrap() {
+        let name = sample["name"].as_str().unwrap();
+        let request = &sample["request"];
+        let result = &sample["reply"]["result"];
+        let code = result["refusal_code"].as_str().unwrap_or_default();
+        // The shim refuses malformed requests itself (see `actions_runs`).
+        if code.starts_with("request_field_forbidden") {
+            continue;
+        }
+        let raw = run_command_line(request);
+        let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
+        let (outcome, sent) = route_run_command(&raw, &sample["reply"]);
+        // Only a read that failed before the write is tried once more.
+        let attempts = 1 + usize::from(name == "run-rerun-read-failed");
+        assert_eq!(sent.len(), attempts, "{name}");
+        for field in ["action", "repository", "target", "body"] {
+            assert_eq!(
+                sent[0]["params"]["request"].get(field),
+                request.get(field),
+                "{name}: {field}"
+            );
+        }
+        let kind = match outcome {
+            RouteOutcome::Result(text) => {
+                match request["action"].as_str().unwrap() {
+                    "run cancel" => {
+                        let force = if name == "run-cancel-force" {
+                            "force "
+                        } else {
+                            ""
+                        };
+                        assert_eq!(
+                            text,
+                            format!("✓ Request to {force}cancel workflow 123 submitted.\n")
+                        );
+                    }
+                    _ => {
+                        let url = result["result"]["html_url"].as_str().unwrap_or_default();
+                        assert!(text.contains(url), "{name}: {text}");
+                    }
+                }
+                "done"
+            }
+            RouteOutcome::RelayRefusal { code: shown, text } => {
+                assert_eq!(shown, code, "{name}");
+                let expected = if code == "action_digest_unsupported" {
+                    UNSUPPORTED_REQUEST.to_string()
+                } else if code == "run_from_a_fork" {
+                    "Plexus refused the bot write: run_from_a_fork. This run's code comes from a fork, so a bot can't repeat it. A person has to repeat it on GitHub. Nothing reached GitHub.".to_string()
+                } else if name == "run-rerun-read-failed" {
+                    format!("Plexus refused the bot write: {code}. The GitHub read did not finish. Nothing reached GitHub. Rerunning the command is safe.")
+                } else {
+                    format!("Plexus refused the bot write: {code}. GitHub rejected the request. GitHub received a request. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent.")
+                };
+                assert_eq!(text, expected, "{name}");
+                "refused"
+            }
+            RouteOutcome::OutcomeUndetermined(_) => {
+                assert_eq!(result["status"], "outcome_unknown", "{name}");
+                "unknown"
+            }
+            other => panic!("{name}: {other:?}"),
+        };
+        *kinds.entry(kind).or_default() += 1;
+    }
+    assert_eq!(
+        kinds.into_iter().collect::<Vec<_>>(),
+        [("done", 10), ("refused", 16), ("unknown", 1)]
+    );
+}
+
+/// Until Service Connections and the vault have rules for these requests, each
+/// command ends in one refusal. It is not sent again and never runs under the
+/// person's login.
+#[test]
+fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
+    let samples: Value = serde_json::from_str(include_str!(
+        "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
+    ))
+    .unwrap();
+    let samples = samples["samples"].as_array().unwrap();
+    let unknown = samples
+        .iter()
+        .find(|sample| sample["name"] == "not-supported-yet")
+        .unwrap();
+    let accepted = samples
+        .iter()
+        .filter(|sample| sample["reply"]["result"]["status"] == "completed");
+    let mut commands = 0;
+    for sample in accepted {
+        commands += 1;
+        let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-unknown", "call-unknown", "/p");
+        let answer = json!({"op": BOT_REQUEST_OPERATION, "status": "ok", "data": unknown["reply"]});
+        let harness = harness(ticket_gated(vec![answer; 3]));
+        let list = super::super::command_list::snapshot();
+        let manifest = super::super::command_list::from_snapshot(&list).unwrap();
+        let args: Vec<OsString> = run_command_line(&sample["request"])
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let (_capture, lines) = super::super::capture_refusals_for_test();
+        let status = dispatch_r3_with_relay_at(
+            &args,
+            classify(&args, &manifest, "linux"),
+            &manifest,
+            &harness.paths,
+            &super::super::v22_tests::rung(),
+            &AgentBinding {
+                repo: "org/repo".into(),
+                agent_id: "alfonso-aft".into(),
+            },
+            TEST_NOW,
+            |_| panic!("{args:?} reached the real gh"),
+            &RelayContext {
+                worker_broker: None,
+                connection_file: Some(harness.connection_file.clone()),
+                ticket: live.value().map(str::to_string),
+                transient_delays: [Duration::from_millis(1); 2],
+                relay_budget: Duration::from_secs(5),
+            },
+            &harness._temp.path().join("storage"),
+        );
+        assert_eq!(status, REFUSAL_EXIT_STATUS, "{args:?}");
+        assert_eq!(nonces(&harness).len(), 1, "{args:?}");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [format!(
+                "gh-shim: gh_shim_seam_refusal: {UNSUPPORTED_REQUEST}"
+            )]
+        );
+    }
+    assert_eq!(commands, 10);
+}
+
+/// A later Service Connections may name a reason this shim has never seen. It
+/// is shown like the known ones.
+#[test]
+fn an_unknown_reason_of_github_is_shown_as_it_came() {
+    for status in [403, 409, 422] {
+        let code = format!(
+            "vendor_rejected{{status: {status}, errors: [{{\"code\":\"custom\",\"reason\":\"moon_not_full\",\"resource\":\"WorkflowRun\"}}]}}"
+        );
+        let reply = json!({"repo_binding_generation": 1, "result": {
+            "status": "refused", "refusal_code": code, "retry_same_nonce": false,
+        }});
+        let (outcome, sent) =
+            route_run_command(&["run", "cancel", "123", "-R", "org/repo"], &reply);
+        assert_eq!(sent.len(), 1);
+        let RouteOutcome::RelayRefusal { text, .. } = outcome else {
+            panic!("not a refusal: {outcome:?}");
+        };
+        assert_eq!(text, format!("Plexus refused the bot write: {code}. GitHub rejected the request. GitHub received a request. The agent must change the request. Check GitHub before rerunning; a rerun may repeat the steps that were sent."));
+    }
 }
 
 #[test]

@@ -332,6 +332,7 @@ impl BgTaskRegistry {
             Ok(child) => child,
             Err(error) => {
                 crate::slog_warn!("failed to spawn background bash task {task_id}: {error}");
+                let error = super::super::start_error::text(error, !slot.holds_slot());
                 if spawn_receipt_committed() {
                     metadata.notify_on_completion = true;
                     metadata.mark_terminal(BgTaskStatus::Failed, None, Some(error.clone()));

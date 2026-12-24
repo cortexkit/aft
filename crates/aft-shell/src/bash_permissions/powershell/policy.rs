@@ -6,15 +6,17 @@ use std::{
 use super::{
     aliases, cmdlets,
     heads::{self, Head},
-    native, paths, scan_with_effects, Command,
+    native, paths, scan_with_effects, Command, Opaque,
 };
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
     arity,
+    git_subcommand::GitCommand,
     scan::{
         escape_arguments, parse_failed_ask, push_ask, push_external_path, resolve_on_disk,
         ReadExemption, READ_ONLY_FILE_COMMANDS,
     },
+    scan_report::{self, Reason},
     PermissionAsk, PermissionKind,
 };
 
@@ -25,9 +27,18 @@ pub(in crate::bash_permissions) fn permission_asks(
     legacy: bool,
     read_exemption: Option<ReadExemption<'_>>,
 ) -> Vec<PermissionAsk> {
-    let Ok(scan) = scan_with_effects(source) else {
-        return vec![parse_failed_ask(true)];
+    let scan = match scan_with_effects(source) {
+        Ok(scan) => scan,
+        Err(opaque) => {
+            let reason = match opaque {
+                Opaque::DynamicCommandName => Reason::Dynamic,
+                _ => Reason::UnsupportedSyntax,
+            };
+            scan_report::note(reason, None);
+            return vec![parse_failed_ask(true)];
+        }
     };
+    scan_report::commands(scan.commands.iter().map(|command| &*command.resource));
     if escape_arguments::active() {
         super::escape_arguments::collect(&scan, cwd, Some(project_root), legacy);
     }
@@ -40,6 +51,7 @@ pub(in crate::bash_permissions) fn permission_asks(
         .map(super::ScannedCommand::into_text)
         .collect::<Option<Vec<_>>>()
     else {
+        scan_report::note(Reason::UnsupportedSyntax, None);
         return vec![parse_failed_ask(true)];
     };
     if commands.is_empty() {
@@ -68,6 +80,14 @@ pub(in crate::bash_permissions) fn permission_asks(
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
     for (command, (canonical, model)) in commands.iter().zip(names) {
+        scan_report::checkpoint();
+        let unreadable = || {
+            scan_report::note(
+                unreadable_reason(command, canonical),
+                Some(&command.resource),
+            );
+            vec![parse_failed_ask(true)]
+        };
         // A transfer can put a link at or below its destination. The reader
         // sees only the old filesystem and flattens nested commands, so it
         // cannot trust other path lookups in the same line.
@@ -78,7 +98,7 @@ pub(in crate::bash_permissions) fn permission_asks(
                     .iter()
                     .any(|redirect| !redirect.raw.eq_ignore_ascii_case("$null")))
         {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         }
         let literal_block = command.invocation && is_block(&command.raw_words[0]);
         if command.method
@@ -89,7 +109,7 @@ pub(in crate::bash_permissions) fn permission_asks(
                 unknown_head(command)
             }
         {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         }
         // Nested commands are reported with their enclosing command, not in
         // execution order. A directory change can invalidate relative paths
@@ -102,12 +122,12 @@ pub(in crate::bash_permissions) fn permission_asks(
             (Vec::new(), AccessOperation::Write)
         } else {
             let Some(paths) = file_operands(command, canonical, legacy, path_cwd) else {
-                return vec![parse_failed_ask(true)];
+                return unreadable();
             };
             paths
         };
         let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         };
         for (path, operation) in targets
             .into_iter()
@@ -150,6 +170,20 @@ pub(in crate::bash_permissions) fn permission_asks(
         asks.push(parse_failed_ask(false));
     }
     asks
+}
+
+/// Why the scan can't tell what `command` touches, for a report of the scan.
+fn unreadable_reason(command: &Command, canonical: &str) -> Reason {
+    let redirects = command.redirects.iter().map(|redirect| &redirect.raw);
+    if shell_name(canonical) {
+        Reason::StartsOtherShell
+    } else if command.raw_words.iter().chain(redirects).any(|raw| {
+        raw.contains('$') && !raw.eq_ignore_ascii_case("$null") && !raw.starts_with('\'')
+    }) {
+        Reason::Dynamic
+    } else {
+        Reason::Other
+    }
 }
 
 pub(super) fn basename(head: &str) -> &str {
@@ -338,6 +372,7 @@ fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
 fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let mut patterns = Vec::new();
     let mut always = Vec::new();
+    let mut heads = Vec::new();
     let mut push = |pattern: String| {
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
@@ -360,6 +395,9 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let folded = literal.to_ascii_lowercase();
     let folded_canonical = canonical.to_ascii_lowercase();
     let executable = program(literal);
+    let git = (program(canonical) == "git")
+        .then(|| GitCommand::powershell(&command.raw_words, &command.words))
+        .flatten();
     // Alias spellings name the cmdlet only when PowerShell looks the head up.
     let alternates = heads::bare(literal)
         .then(|| aliases::alternates(canonical, legacy))
@@ -379,9 +417,23 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
         let mut decoded = command.words.clone();
         decoded[0] = candidate.to_owned();
         push(decoded.join(" "));
+        if let Some(git) = &git {
+            for saved in git.always(candidate) {
+                if !always.contains(&saved) {
+                    always.push(saved);
+                }
+            }
+            heads.push(candidate);
+            continue;
+        }
         let prefix = format!("{} *", arity::prefix(&decoded).join(" "));
         if !always.contains(&prefix) {
             always.push(prefix);
+        }
+    }
+    if let Some(git) = &git {
+        for head in heads {
+            git.add_patterns(head, &mut patterns);
         }
     }
     PermissionAsk {

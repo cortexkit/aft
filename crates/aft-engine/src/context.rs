@@ -3767,7 +3767,7 @@ impl AppContext {
     /// use `try_lock` and treat contention as pending work. The verification
     /// registry lock must never cover per-view locks or I/O.
     pub fn watcher_drain_has_work(&self) -> bool {
-        self.watcher_drain_has_work_inner(false)
+        self.watcher_drain_has_work_inner(false) || self.watcher_attachment_waits()
     }
 
     /// Query capture and drain admission inspect metadata instead of treating

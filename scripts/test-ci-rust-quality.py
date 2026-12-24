@@ -47,7 +47,7 @@ class RustWorkflowQualityTests(unittest.TestCase):
             self.required_command(job, command)
         toolchain = next(
             step for step in job["steps"]
-            if step.get("uses") == "dtolnay/rust-toolchain@stable"
+            if step.get("uses") == "dtolnay/rust-toolchain@1.100.1"
         )
         components = toolchain.get("with", {}).get("components", "")
         self.assertEqual({part.strip() for part in components.split(",")}, {"rustfmt"})

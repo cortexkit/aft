@@ -29,6 +29,7 @@ async fn consent_head_policy_resolves_with_database_unlocked() {
         &grant,
         &grant,
         None,
+        false,
     )
     .unwrap() else {
         panic!("expected a fresh ask");

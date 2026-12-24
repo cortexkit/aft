@@ -113,7 +113,9 @@ mod tests {
     #[test]
     #[ignore = "writes the rules file into the source tree"]
     fn write_rules() {
-        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scope");
+        let package =
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets the package folder");
+        let folder = std::path::Path::new(&package).join("src/scope");
         let list = std::fs::read_to_string(folder.join("public_suffix_list.dat")).unwrap();
         std::fs::write(folder.join("public_suffix_rules.txt"), rules_of(&list)).unwrap();
     }

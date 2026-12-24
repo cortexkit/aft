@@ -63,6 +63,8 @@ pub mod config;
 pub mod config_fix;
 pub mod config_resolve;
 pub mod config_sources;
+#[doc(hidden)]
+pub mod confined_read;
 pub mod cross_volume;
 pub mod developer_tools;
 pub mod dir_identity;
@@ -88,6 +90,7 @@ pub mod git_probe;
 pub mod git_revision;
 pub mod git_root_resolution;
 pub mod github_address;
+pub mod give_way;
 pub mod grammar_state;
 pub mod harness;
 pub mod harness_partition_guard;

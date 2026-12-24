@@ -682,7 +682,12 @@ fn assert_written_failure(
     receipt.select_launch_reply(Some(&mut reply));
     assert!(!registry.has_completions_for_session(Some(session)));
     assert!(!registry.notice_metadata(task).unwrap().completion_delivered);
-    reply.notices.launch_failure.take().unwrap().commit_written_text(error);
+    reply
+        .notices
+        .launch_failure
+        .take()
+        .unwrap()
+        .commit_written_text(error);
     registry.flush_released_watch_notices();
     let metadata = registry.notice_metadata(task).unwrap();
     assert!(metadata.completion_delivered);
@@ -894,9 +899,7 @@ fn windows_probe_diagnostics(
 }
 
 #[cfg(windows)]
-fn spawn_windows_registry_command(
-    command: &str,
-) -> (BgTaskRegistry, tempfile::TempDir, String) {
+fn spawn_windows_registry_command(command: &str) -> (BgTaskRegistry, tempfile::TempDir, String) {
     spawn_windows_registry_command_with_plan(
         SpawnPlan::Unsandboxed,
         crate::bash_background::BashShell::Bash,
@@ -1102,11 +1105,15 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                     entries.extend(path.parent().map(Path::to_path_buf));
                 }
             }
-            entries.extend((0..160).map(|i| {
-                system.join(format!("unused tool directory with long name {i:03}"))
-            }));
+            entries.extend(
+                (0..160)
+                    .map(|i| system.join(format!("unused tool directory with long name {i:03}"))),
+            );
             entries.push(last);
-            let path = std::env::join_paths(entries).unwrap().into_string().unwrap();
+            let path = std::env::join_paths(entries)
+                .unwrap()
+                .into_string()
+                .unwrap();
             assert!(path.encode_utf16().count() > 8191 && path.contains(";;"));
             command.env("PATH", path);
             fixture
@@ -1167,7 +1174,10 @@ fn windows_relaxed_unenforced_pipe_spawn_strips_daemon_environment() {
                         .filter(|entry| !entry.as_os_str().is_empty())
                         .map(|entry| {
                             PathBuf::from(
-                                entry.to_string_lossy().replace('/', "\\").to_ascii_lowercase(),
+                                entry
+                                    .to_string_lossy()
+                                    .replace('/', "\\")
+                                    .to_ascii_lowercase(),
                             )
                         })
                         .collect()

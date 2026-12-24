@@ -901,8 +901,8 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       expect(ask).toHaveBeenCalledTimes(1);
       expect(ask.mock.calls[0][0]).toMatchObject({
         permission: "bash",
-        patterns: ["git --git-dir=missing-repository status"],
-        always: ["git --git-dir=missing-repository *"],
+        patterns: ["git --git-dir=missing-repository status", "git status"],
+        always: ["git status *", "git --git-dir=missing-repository status *"],
       });
       expect(nonConfigureCommands(bridgeCalls)).toEqual(["bash", "bash"]);
     },
@@ -1149,8 +1149,8 @@ maybeDescribe("e2e bash command (OpenCode adapter + bridge + Rust)", () => {
       });
       expect(gitResponse).toMatchObject({ success: false, code: "permission_required" });
       const gitAsk = {
-        patterns: [gitCommand],
-        always: ["git --git-dir=missing-repository *"],
+        patterns: [gitCommand, "git status"],
+        always: ["git status *", "git --git-dir=missing-repository status *"],
       };
       expect(gitResponse.asks).toEqual([{ kind: "bash", ...gitAsk }]);
 

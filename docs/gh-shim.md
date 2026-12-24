@@ -241,8 +241,72 @@ gh-shim: gh_shim_bypass_bot_credentials: GH_CONFIG_DIR points to bot credentials
 ```
 
 This applies to every administration row and the audited unbound-write,
-credential and label-only bypasses below. Workers still cannot write to GitHub,
-even with the bypass set.
+credential, label-only and review-thread bypasses. Workers still cannot write
+to GitHub, even with the bypass set.
+
+## Review-thread mutations
+
+An inline `gh api graphql` document is bot speech only when it is exactly one
+`mutation` operation selecting exactly one `resolveReviewThread` or
+`unresolveReviewThread` field: no alias, fragment spread, directive or second
+field, an `input` carrying only `threadId`, and `threadId` given either as a
+node-id string literal or as the one variable the operation declares and one
+`-f name=value` passes. Admitted argv is `graphql` (or `/graphql`), an optional
+`-X POST`/`--method POST`, those fields (plus output filters, which only the
+bot route refuses), and at most one `--repo`/`-R` after `api graphql`. The list
+in force must also declare `graphql resolvereviewthread` or `graphql
+unresolvereviewthread` as governed on this system (v22 and later on a signed
+list; both are in the built-in list).
+
+On this admitted shape, bot speech is unchanged without the bypass. The shim
+sends only `thread_id` and the repository to the route holder; Plexus checks
+that the thread belongs to that repository and that the pull request was
+opened by the calling bot. On a contributor's pull request Plexus refuses
+with `review_thread_not_own`, and the refusal names the operator way out:
+
+```text
+gh-shim: gh_shim_seam_refusal: Plexus refused the bot write: review_thread_not_own. 'resolveReviewThread' works only on pull requests this repository's bot opened (app-fixture[bot]); #7 was opened by octocat. Reply to the finding as the bot, then resolve the thread as the operator. Re-run with GH_SHIM_BYPASS=operator; the shim records an operator-attributed audit line. Nothing reached GitHub. The agent must change the request.
+```
+
+**With `GH_SHIM_BYPASS=operator`.** This exact single-mutation form runs on
+your own `gh` under your login through `dispatch_audited_bypass`, the same
+audited bypass `pr enqueue` uses on a bot-bound repository. The shim appends
+and syncs `{as_of_unix_secs, tuple, repository}` to `operator-bypass.jsonl`
+before upstream `gh` starts, with `tuple` set to `"graphql resolvereviewthread"`
+or `"graphql unresolvereviewthread"` and `repository` resolved from
+`--repo`/`-R`, then `GH_REPO`, then the checkout's `origin` (`null` when none
+is found). It sends nothing to the bot relay, so the pull request's author
+does not matter. Upstream `gh` handles its own output flags (such as `--jq`)
+on this path. Because upstream `gh api` has no `--repo` flag, on this
+governed-path bypass `--repo`/`-R` is used to resolve `repository` and is
+left out of the argv given to real `gh`.
+
+The same bypass works while the built-in list decides (no signed command list),
+including in automatic mode (`github.shim` unset): when the target repository
+is known in Service Connections to have a bot — named by `--repo` or `GH_REPO`,
+or the checkout's own repository — the shim governs the call and the bypass
+runs it under your login with the same audit line. In automatic mode on a
+repository with no bot, the shim leaves `gh` to run directly under your own
+login, as for other writes there. While the list of bots from Service
+Connections is unread, an admitted review-thread mutation counts like `pr
+enqueue` among commands that run as the operator everywhere, so the
+unread-owner guard does not refuse it.
+
+**Anything else keeps today's rule.** A document outside the admitted shape
+(a second field or operation, a fragment, alias or directive, an extra input
+field or variable, a `threadId` that is not a node id, or a `query` read from a
+file with `-F`) never takes this review-thread path. Directly on the governed
+dispatch it is unclassified (`gh_shim_unclassified`, and the refusal says
+`GH_SHIM_BYPASS` does not apply to undeclared invocations). Through the full
+command entry point it falls under the unbound-write rules below, because a
+GraphQL document outside the admitted form is read as an endpoint outside
+`/repos/<owner>/<repo>`: without the bypass it refuses as `gh_shim_unbound_target`
+(which already names the operator bypass), and with the bypass it runs through
+the existing unbound audited bypass recorded as `api:POST:/graphql`, exactly
+as before. A list that does not declare the row (such as a signed manifest
+older than v22) likewise keeps its existing rule. Workers can never use this
+bypass, and a shell holding bot credentials is refused before audit or
+execution as described above.
 
 ## Commands on repositories no bot is bound to
 
@@ -343,7 +407,10 @@ owner/name`), a `/repos/<owner>/<name>` endpoint, `GH_REPO`, then the working
 directory's `origin`. When that target is bound, the governed path applies
 unchanged, and the bypass there still reaches only manifest-declared
 administration. A command that is not bot speech, run from inside a bound
-checkout, also stays on the governed path whatever it names, as before.
+checkout, also stays on the governed path whatever it names, as before. On a
+bound target the bypass reaches manifest-declared administration and the
+operator-bypass exceptions named above (`pr merge`/`pr enqueue`, label-only
+edits and review-thread mutations).
 
 **Account writes** never have a binding, so they need the bypass even from a
 bound checkout: `repo create` (a new repository cannot be bound yet),
@@ -412,9 +479,11 @@ built-in list has every row, except those refused as destructive.
 | **`api` PATCH `/repos/*/*/issues/comments/*`** | **SPEECH-AS-BOT** | **v14** |
 | **`pr create`** (same-repository head, `--base` required) | **SPEECH-AS-BOT** | **v16** |
 | `pr ready` (including `--undo`) | SPEECH-AS-BOT | v19 |
+| `run cancel` (including `--force`), `run rerun`, `workflow run` (`--ref` required) | SPEECH-AS-BOT | v33 |
+| `api` POST `/repos/*/*/actions/runs/*/cancel`, `force-cancel`, `rerun` and `rerun-failed-jobs`, `/repos/*/*/actions/jobs/*/rerun`, `/repos/*/*/actions/workflows/*/dispatches` | SPEECH-AS-BOT | v33 |
 | `pr merge`, `release create` | ADMINISTRATION | v1 |
 | `repo edit`, `run delete` | ADMINISTRATION | v9 |
-| `workflow run`, `run rerun` | ADMINISTRATION | v10 |
+| `workflow run`, `run rerun` | ADMINISTRATION (until v32) | v10 |
 | `api` POST `/repos/*/*/actions/runs/*/approve` | ADMINISTRATION (fork-run safety check) | v30 |
 | `secret list` (repository scope, names and update dates only) | ADMINISTRATION (operator read) | v30 |
 | `api` PUT `/repos/*/*/environments/*` | ADMINISTRATION | v30 |
@@ -422,7 +491,7 @@ built-in list has every row, except those refused as destructive.
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
-| `run cancel` (including `--force`) | ADMINISTRATION-AS-OPERATOR | v15 |
+| `run cancel` (including `--force`) | ADMINISTRATION-AS-OPERATOR (until v32) | v15 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `workflow disable`, `workflow enable` | ADMINISTRATION-AS-OPERATOR | v19 |
 | `api` PUT and DELETE `/repos/*/*/private-vulnerability-reporting` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -435,8 +504,12 @@ built-in list has every row, except those refused as destructive.
 | **`issue edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
 | **`pr edit`, label flags only, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
 | **`label create`, under `GH_SHIM_BYPASS=operator`** | **ADMINISTRATION (operator label row)** | **v14** |
+| `graphql resolvereviewthread`, `graphql unresolvereviewthread` (single-mutation `gh api graphql` form) | SPEECH-AS-BOT | v22 |
+| **`graphql resolvereviewthread`, `graphql unresolvereviewthread` under `GH_SHIM_BYPASS=operator`** (same single-mutation form) | **ADMINISTRATION (audited operator bypass of a bot-speech row)** | **v22** |
 | `release delete`, `release delete-asset`, and any `release` verb with a `--delete-*` flag | refused as destructive | — |
 
+In the built-in list and from v33 on, `run cancel`, `run rerun` and `workflow
+run` belong to the bot; see [the v33 rows](#the-v33-rows-workflow-runs). In older signed lists
 `run cancel` uses the same operator gate as `run rerun`: without
 `GH_SHIM_BYPASS=operator` it returns `gh_shim_admin_tier`; with the bypass
 it appends and syncs the audit before upstream execution. Hung CI runs can
@@ -727,8 +800,7 @@ operator-attributed audit line before upstream `gh` runs. The real flags are the
 workflow name or id positional and `--repo`/`-R`; the shim models no flags for
 these rows, exactly as for `run cancel`, so a flag these verbs do not have is
 forwarded unchanged and refused by upstream `gh`'s own argument parser before it
-makes any request. `workflow run` keeps its v10 administration row and
-`workflow view`/`workflow list` stay mechanical reads.
+makes any request. `workflow view`/`workflow list` stay mechanical reads.
 
 Older manifests refuse both verbs as `gh_shim_unclassified`, whatever the
 bypass says: the declaration and the code-side review are each version-gated at
@@ -751,6 +823,36 @@ version 2 carries the complete payload verbatim as a JSON string in
 `manifest_bytes` and the base64-encoded Ed25519 signature in `signature`. Do not
 re-serialize after signing. No signed envelope, production identity, or activation
 artifact is part of this change.
+
+## The v33 rows: workflow runs
+
+A repository's bot can cancel a workflow run, run it again, and start a
+workflow, without the operator bypass. The raw endpoints
+`.../actions/runs/ID/cancel`, `force-cancel`, `rerun` and `rerun-failed-jobs`,
+`.../actions/jobs/ID/rerun` and `.../actions/workflows/FILE_OR_ID/dispatches`
+build the same requests as the commands.
+
+- `gh run cancel` takes one run ID or a run URL
+  (`https://github.com/OWNER/REPO/actions/runs/123`), and `--force`.
+- `gh run rerun` takes a run the same way, or `--job` with a job ID, and
+  `--debug`. `--failed` goes with a run only.
+- A bot can't rerun a run whose code comes from a fork. Service Connections
+  checks that right before it sends, and the shim shows `run_from_a_fork`. The
+  shim's own check, described above, covers only reruns as the person.
+- `gh workflow run` takes a workflow's file name or number, `--ref`, and inputs
+  from `-f`/`--raw-field`, `-F`/`--field` or `--json` on standard input. `--ref`
+  is required because the shim can't look up the default branch, and the name in
+  a workflow file isn't accepted because the shim can't look that up either.
+  Service Connections takes at most 25 inputs with 65,535 bytes.
+- A command without a run or a workflow, for which `gh` would ask in a terminal,
+  is refused.
+- Success prints what `gh` prints. Outside a terminal `gh run rerun` prints
+  nothing, and `gh workflow run` the URL of the run, or nothing when GitHub
+  names none.
+
+With `GH_SHIM_BYPASS=operator` the commands run as the person with an audit
+line, as before. In a repository with a bot the bypass doesn't apply to the raw
+endpoints, as before.
 
 ## Operator label rows (v14)
 

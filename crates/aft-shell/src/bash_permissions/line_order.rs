@@ -133,11 +133,13 @@ impl LineOrder {
             return false;
         }
         let own = (node.start_byte(), node.end_byte());
+        let again = runs_again(node);
+        let jobs = self.jobs(node);
         let later_runs_first = self.changers.iter().any(|&(start, end)| {
             if (start, end) == own {
-                return runs_again(node);
+                return again;
             }
-            start > node.start_byte() && (runs_again(node) || self.delayed(node, start, end))
+            start > own.0 && (again || delayed(&jobs, start, end))
         });
         !later_runs_first
             && !self
@@ -150,9 +152,10 @@ impl LineOrder {
     /// a job or a pipeline stage that runs at the same time as that
     /// command.
     pub(super) fn later_may_run_before(&self, node: Node<'_>, later: &[Node<'_>]) -> bool {
+        let jobs = self.jobs(node);
         later.iter().any(|other| {
             other.start_byte() >= node.end_byte()
-                && self.delayed(node, other.start_byte(), other.end_byte())
+                && delayed(&jobs, other.start_byte(), other.end_byte())
         })
     }
 
@@ -160,24 +163,25 @@ impl LineOrder {
     pub(super) fn earlier_may_run_after(&self, node: Node<'_>, earlier: &[Node<'_>]) -> bool {
         earlier.iter().any(|other| {
             other.start_byte() < node.start_byte()
-                && self.delayed(*other, node.start_byte(), node.end_byte())
+                && delayed(&self.jobs(*other), node.start_byte(), node.end_byte())
         })
     }
 
-    /// Whether `node` sits in a job or pipeline stage that runs at the same
-    /// time as later code and doesn't hold the bytes `start..end`.
-    fn delayed(&self, node: Node<'_>, start: usize, end: usize) -> bool {
-        let mut current = Some(node);
-        while let Some(at) = current {
-            if self.concurrent.contains(&at.id())
-                && !(at.start_byte() <= start && end <= at.end_byte())
-            {
-                return true;
-            }
-            current = at.parent();
-        }
-        false
+    /// The bytes of the jobs and pipeline stages around `node` that run at
+    /// the same time as later code.
+    fn jobs(&self, node: Node<'_>) -> Vec<(usize, usize)> {
+        let around = (!self.concurrent.is_empty()).then_some(node);
+        std::iter::successors(around, Node::parent)
+            .filter(|at| self.concurrent.contains(&at.id()))
+            .map(|at| (at.start_byte(), at.end_byte()))
+            .collect()
     }
+}
+
+/// Whether one of the `jobs` around a command doesn't hold the bytes
+/// `start..end`, so that the command may run after the code there.
+fn delayed(jobs: &[(usize, usize)], start: usize, end: usize) -> bool {
+    jobs.iter().any(|job| !(job.0 <= start && end <= job.1))
 }
 
 /// Whether a command may run again after commands written after it: it

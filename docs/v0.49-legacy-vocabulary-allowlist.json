@@ -293,17 +293,6 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-db/src/read_fence.rs",
-      "line": 358,
-      "column": 26,
-      "token": "filePath",
-      "text": "for key in [\"path\", \"filePath\", \"target\", \"directory\", \"files\", \"url\"] {",
-      "location": "line 358, column 26",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
       "path": "crates/aft-edit/src/hashline/integration/mod.rs",
       "line": 86,
       "column": 48,
@@ -7190,7 +7179,7 @@
       "line": 709,
       "column": 92,
       "token": "filePath",
-      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building \u2014 ${CALLGRAPH_BUILDING_MESSAGE}` },",
+      "text": "{ name: \"callgraph_building_error\", tool_name: \"callgraph\", agent_args: { op: \"callers\", filePath: \"src/main.ts\", symbol: \"run\" }, native_response_json: { id: \"1\", success: false, code: \"callgraph_building\", message: CALLGRAPH_BUILDING_MESSAGE }, server_text: `callers: callgraph_building — ${CALLGRAPH_BUILDING_MESSAGE}` },",
       "location": "line 709, column 92",
       "ordinal": 1,
       "class": "audit-implementation",
@@ -8044,17 +8033,6 @@
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     },
     {
-      "path": "crates/aft-db/src/read_fence.rs",
-      "line": 358,
-      "column": 26,
-      "token": "filePath",
-      "text": "for key in [\"path\", \"filePath\", \"target\", \"directory\", \"files\", \"url\"] {",
-      "location": "line 358, column 26",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "The read preflight validates both canonical and legacy path keys before dispatch; this spelling is internal confinement logic, not a new agent argument."
-    },
-    {
       "path": "crates/aft-subc/src/subc/confine_tests.rs",
       "line": 134,
       "column": 27,
@@ -8306,6 +8284,39 @@
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "A test drives read through the legacy wire spelling that the record must still accept."
+    },
+    {
+      "path": "crates/aft-db/src/read_fence.rs",
+      "line": 665,
+      "column": 44,
+      "token": "filePath",
+      "text": "const LOCATION_KEYS: [&str; 6] = [\"path\", \"filePath\", \"target\", \"directory\", \"files\", \"url\"];",
+      "location": "line 665, column 44",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/confine_reader_tests.rs",
+      "line": 212,
+      "column": 17,
+      "token": "filePath",
+      "text": "json!({\"filePath\": outside, \"symbol\": \"outside_secret\"}),",
+      "location": "line 212, column 17",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "A test sends the legacy spelling to prove that a reader confined to one folder cannot reach another one with it; this is test input, not a new agent argument."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/confine_reader_tests.rs",
+      "line": 215,
+      "column": 30,
+      "token": "filePath",
+      "text": "json!({\"targets\": [{\"filePath\": outside, \"symbol\": \"outside_secret\"}]}),",
+      "location": "line 215, column 30",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "A test sends the legacy spelling to prove that a reader confined to one folder cannot reach another one with it; this is test input, not a new agent argument."
     }
   ]
 }

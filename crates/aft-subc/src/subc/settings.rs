@@ -302,6 +302,12 @@ impl Session {
     pub(super) fn user(&self) -> &ApprovedUser {
         &self.user
     }
+    /// The settings of the project `id` as far as AFT has them, else the
+    /// person's own.
+    pub(super) fn settings_for(&self, id: Option<&str>) -> ApprovedUser {
+        id.and_then(|id| self.projects.existing(id))
+            .map_or_else(|| self.user.clone(), |project| project.settings.clone())
+    }
     pub(super) fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }

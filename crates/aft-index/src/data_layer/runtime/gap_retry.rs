@@ -456,6 +456,7 @@ impl GapAttempt {
             return;
         }
         let building = work.checkout.is_building();
+        let started = Instant::now();
         let proof = work.begin_proof();
         self.cover(work.gap_retry.lock().request);
         // Left in place if the scan panics.
@@ -467,6 +468,7 @@ impl GapAttempt {
             }
             Ok(_) => {
                 if !building {
+                    work.note_scanned(started);
                     work.end_proof(proof);
                 }
                 GapOutcome::Compared {

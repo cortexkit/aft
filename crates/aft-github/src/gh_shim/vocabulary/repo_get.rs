@@ -1,12 +1,38 @@
 use serde_json::Value;
 
-/// The ID of the read kind that covers this repository read. The fallback kind
-/// is considered only when no other read kind fits both path and query.
-pub(super) fn selected_kind<'a>(kinds: &'a [Value], arguments: &Value) -> Option<&'a str> {
+/// Whether the vocabulary names this kind only to refuse it. It belongs to no
+/// action on purpose.
+pub(super) fn is_denied(kind: &Value) -> bool {
+    kind["class"] == "denied"
+}
+
+/// Whether a denied kind has the path of this read. The query doesn't matter.
+pub(super) fn is_denied_read(kinds: &[Value], arguments: &Value) -> bool {
+    arguments["action"] == "github.repo.get"
+        && path_segments(arguments).is_some_and(|segments| denied_path(kinds, &segments))
+}
+
+fn denied_path(kinds: &[Value], segments: &[String]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| is_denied(kind) && get_rules(kind, segments).next().is_some())
+}
+
+fn path_segments(arguments: &Value) -> Option<Vec<String>> {
     let (owner, repo) = arguments["repository"].as_str()?.split_once('/')?;
     let suffix = arguments["args"]["path"].as_str()?;
     let path = format!("repos/{owner}/{repo}/{suffix}");
-    let segments = path.split('/').map(decode).collect::<Option<Vec<_>>>()?;
+    path.split('/').map(decode).collect()
+}
+
+/// The ID of the read kind that covers this repository read. The fallback kind
+/// is considered only when no other read kind fits both path and query. A path
+/// of a denied kind has none.
+pub(super) fn selected_kind<'a>(kinds: &'a [Value], arguments: &Value) -> Option<&'a str> {
+    let segments = path_segments(arguments)?;
+    if denied_path(kinds, &segments) {
+        return None;
+    }
     let query = &arguments["args"]["query"];
     let fits = |kind: &Value| {
         kind["class"] == "read"

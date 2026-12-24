@@ -30,8 +30,8 @@
 //! Windows lists a file's names directly (`FindFirstFileNameW`), so it keeps
 //! no index and judges each name by location.
 //!
-//! Only the small credential floors are covered: the home credential folders,
-//! Linux's runtime credential folders, configured read denies, the subc
+//! Only the small credential floors are covered: the person's login files and
+//! folders, Linux's runtime credential folders, configured read denies, the subc
 //! connection file, and the closed folders and credential-named files of the
 //! CortexKit data folder. AFT's storage and the rest of the CortexKit data
 //! folder hold far too many entries to walk; their live databases are guarded

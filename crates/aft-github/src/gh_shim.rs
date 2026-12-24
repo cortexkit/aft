@@ -41,6 +41,7 @@ pub use user_config::configured_connection_file;
 use user_config::configured_connection_file_from;
 use user_config::{connection_file_for_route, read_user_config_doc};
 
+mod actions_runs;
 mod api_rules;
 #[doc(hidden)]
 pub mod automatic;
@@ -52,6 +53,7 @@ pub mod command_list;
 mod enable_gate;
 mod environment_admin;
 pub(crate) mod former_names;
+mod governed_api;
 pub(crate) mod governed_state;
 mod graphql_files;
 mod manifest_acceptance;
@@ -107,6 +109,7 @@ use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
+use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
 use prefrontal_route::select_route_holder;
 use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
@@ -1006,7 +1009,7 @@ fn run_with_native(
             && match classify(args, manifest, current_platform()) {
                 Classification::Admin { .. } => true,
                 Classification::Governed { tuple, .. } => {
-                    tuple == "pr enqueue"
+                    actions_runs::operator_twin(&tuple).is_some()
                         || is_review_thread_tuple(&tuple)
                         || is_reviewed_operator_label_tuple(manifest.manifest_version, &tuple)
                 }
@@ -1283,14 +1286,22 @@ where
             // queue rows: an operator may queue any pull request, including
             // ones the bot did not open. `pr enqueue` is only ever classified
             // from a `pr merge` invocation, so the operator's argv is passed
-            // to the real gh unchanged.
-            if operator_bypass_requested() && tuple == "pr enqueue" {
+            // to the real gh unchanged. The commands on workflow runs keep
+            // their operator form the same way, but not the raw endpoints:
+            // the bypass never ran those on a repository with a bot.
+            if operator_bypass_requested() && actions_runs::is_api(&tuple) {
+                let text = command_list::texts::undeclared(args, manifest);
+                return refuse(RefusalCode::Unclassified, &text);
+            }
+            if let Some(command) =
+                actions_runs::operator_twin(&tuple).filter(|_| operator_bypass_requested())
+            {
                 let repository = std::env::current_dir()
                     .ok()
                     .and_then(|cwd| TargetRepository::from_invocation(args).resolve(&cwd));
                 return dispatch_audited_bypass(
                     args,
-                    "pr merge",
+                    command,
                     repository.as_deref(),
                     &manifest.detectors,
                     paths,
@@ -1298,14 +1309,13 @@ where
                     delegate_to_upstream,
                 );
             }
-            // A review-thread mutation has no operator row: it is only ever
-            // the bot's speech. Asking for the operator bypass from a shell
-            // that holds bot credentials is refused like every other bypass
-            // there, before anything is sent.
-            if operator_bypass_requested() && is_review_thread_tuple(&tuple) {
-                if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
-                    return status;
-                }
+            // An exact review-thread mutation under the operator bypass runs
+            // on the operator's own gh, audited, like `pr enqueue` above.
+            let mut upstream = Some(delegate_to_upstream);
+            if let Some(status) =
+                v22_rows::review_thread_bypass(args, &manifest, paths, now, &mut upstream)
+            {
+                return status;
             }
             // The classification already proves the manifest declares this
             // tuple at a version that reviewed it; the label row adds its own
@@ -1325,7 +1335,7 @@ where
                     &manifest.detectors,
                     paths,
                     now,
-                    delegate_to_upstream,
+                    upstream.take().unwrap(),
                 );
             }
             if !vocabulary::available() {
@@ -4093,6 +4103,7 @@ fn is_reviewed_governed_tuple(manifest_version: u64, tuple: &str) -> bool {
         || (manifest_version >= 19 && V19_GOVERNED_TUPLES.contains(&tuple))
         || (manifest_version >= 22 && V22_GOVERNED_TUPLES.contains(&tuple))
         || (manifest_version >= 23 && V23_GOVERNED_TUPLES.contains(&tuple))
+        || (manifest_version >= actions_runs::VERSION && actions_runs::TUPLES.contains(&tuple))
 }
 
 /// True for a governed tuple whose label-only form the operator bypass may run
@@ -4107,71 +4118,6 @@ fn is_reviewed_operator_label_tuple(manifest_version: u64, tuple: &str) -> bool 
 /// bypass. Only reached for a tuple the manifest already declares admin.
 fn is_reviewed_operator_row_admin_tuple(manifest_version: u64, tuple: &str) -> bool {
     manifest_version >= 14 && V14_OPERATOR_ROW_ADMIN_TUPLES.contains(&tuple)
-}
-
-/// True for the API rules that may be governed rather than admin: the v14
-/// own-comment PATCH, and from v22 the review-comment reply POST, the pull
-/// request PATCH (title and body), and the three stack writes. Every other
-/// governed API rule stays undeclared, so a signed rule alone cannot widen raw
-/// API writes into bot speech.
-fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRule) -> bool {
-    let is = |method: &str, glob: &str| {
-        rule.method.eq_ignore_ascii_case(method) && rule.path_glob == glob
-    };
-    (manifest_version >= 14 && is(OWN_COMMENT_PATCH_METHOD, OWN_COMMENT_PATCH_PATH_GLOB))
-        || (manifest_version >= 22
-            && (is(REVIEW_REPLY_METHOD, REVIEW_REPLY_PATH_GLOB)
-                || is(PULL_EDIT_METHOD, PULL_EDIT_PATH_GLOB)
-                || is(STACK_WRITE_METHOD, STACK_CREATE_PATH_GLOB)
-                || is(STACK_WRITE_METHOD, STACK_ADD_PATH_GLOB)
-                || is(STACK_WRITE_METHOD, STACK_UNSTACK_PATH_GLOB)))
-}
-
-/// The fixed canonicalization of a reviewed governed API rule. API rules carry
-/// none of their own (manifest canonicalization keys name argv tuples), so the
-/// shape is fixed here, next to the reader that produces it.
-fn governed_api_canonicalization(rule: &ApiRule) -> Canonicalization {
-    let strings = |values: &[&str]| values.iter().map(|value| value.to_string()).collect();
-    match rule.path_glob.as_str() {
-        REVIEW_REPLY_PATH_GLOB => Canonicalization {
-            argv_forms: strings(&[BODY_ONLY_FORM]),
-            target_fields: strings(&["number", "comment_id"]),
-            body_fields: strings(&["body"]),
-        },
-        PULL_EDIT_PATH_GLOB => Canonicalization {
-            argv_forms: strings(&["target-and-fields"]),
-            target_fields: strings(&["number"]),
-            body_fields: strings(PR_EDIT_BODY_FIELDS),
-        },
-        STACK_CREATE_PATH_GLOB => Canonicalization {
-            argv_forms: strings(&[FIELDS_ONLY_FORM]),
-            target_fields: Vec::new(),
-            body_fields: strings(&["pull_requests"]),
-        },
-        STACK_ADD_PATH_GLOB => Canonicalization {
-            argv_forms: strings(&["target-and-fields"]),
-            target_fields: strings(&["stack_number"]),
-            body_fields: strings(&["pull_requests"]),
-        },
-        STACK_UNSTACK_PATH_GLOB => Canonicalization {
-            argv_forms: strings(&["target-only"]),
-            target_fields: strings(&["stack_number"]),
-            body_fields: Vec::new(),
-        },
-        _ => own_comment_patch_canonicalization(),
-    }
-}
-
-/// The own-comment PATCH is declared by an API rule, which carries no
-/// canonicalization of its own (manifest canonicalization keys must name a
-/// governed argv tuple). Its shape is fixed here instead: the comment id comes
-/// from the endpoint path and the body is the only admitted field.
-fn own_comment_patch_canonicalization() -> Canonicalization {
-    Canonicalization {
-        argv_forms: vec![BODY_ONLY_FORM.to_string()],
-        target_fields: vec!["comment_id".to_string()],
-        body_fields: vec!["body".to_string()],
-    }
 }
 
 fn is_fields_only(canonical: &Canonicalization) -> bool {
@@ -4567,7 +4513,7 @@ fn wire_mutation_semantics(request: &Value) -> Option<Value> {
     } else {
         let body = match object.get("body") {
             Some(body) => body.clone(),
-            None if action == "pr dequeue" => json!({}),
+            None if actions_runs::omits_empty_body(action) => json!({}),
             None => return None,
         };
         (object.get("target")?.clone(), body)
@@ -4677,6 +4623,16 @@ fn canonicalize_governed_from<R: Read>(
     };
     if V23_GOVERNED_TUPLES.contains(&tuple) {
         return v23_queue::canonicalize(args, tuple, canonical, manifest_version, subcommand_index);
+    }
+    if actions_runs::TUPLES.contains(&tuple) {
+        return actions_runs::canonicalize(
+            args,
+            tuple,
+            canonical,
+            manifest_version,
+            subcommand_index,
+            stdin,
+        );
     }
     if tuple == "pr create" {
         return canonicalize_pr_create_from(
@@ -5246,6 +5202,9 @@ fn canonicalize_governed_api_from<R: Read>(
 ) -> Result<GovernedRequest, CanonicalizeError> {
     if let Some(request) = canonicalize_v22_api_from(args, tuple, manifest_version, stdin) {
         return request;
+    }
+    if actions_runs::is_api(tuple) {
+        return actions_runs::canonicalize_api(args, tuple, manifest_version, stdin);
     }
     let target_field = canonical
         .target_fields
@@ -6326,8 +6285,11 @@ fn governed_wire_request(
         "rung_as_of_unix_secs": determination.as_of_unix_secs,
         "metadata": metadata,
     });
-    if wire["action"] == "pr dequeue" {
-        // Plexus deliberately rejects even an empty body on dequeue.
+    if wire["body"] == json!({})
+        && wire["action"]
+            .as_str()
+            .is_some_and(actions_runs::omits_empty_body)
+    {
         wire.as_object_mut().expect("wire object").remove("body");
     }
     if let Some(author_scope) = author_scope {

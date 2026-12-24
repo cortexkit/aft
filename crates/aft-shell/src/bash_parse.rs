@@ -411,6 +411,15 @@ fn tokenize_literal_word(
                 '&' if matches!(chars.peek(), Some((_, '&'))) => {
                     return prefix.then_some((token, idx))
                 }
+                // A quote beside the tilde keeps it as the name it is, also a
+                // quote around nothing.
+                '~' if escape_argument
+                    && token.is_empty()
+                    && (input[..idx].ends_with(['"', '\''])
+                        || matches!(chars.peek(), Some((_, '"' | '\'')))) =>
+                {
+                    token.push(ch)
+                }
                 // Tilde expansion starts a word or an assignment value.
                 // Elsewhere, as in a Git revision, it is a literal byte.
                 '~' if escape_argument && !token.is_empty() && !token.ends_with(['=', ':']) => {
@@ -611,6 +620,25 @@ pub(super) mod tests {
     use super::parse;
 
     use super::LITERAL_APPEND_CASES;
+
+    #[test]
+    fn a_tilde_beside_quotes_is_read_as_a_name() {
+        for (raw, word) in [
+            (r#"""~/key"#, "~/key"),
+            ("''~/key", "~/key"),
+            (r#"~""/key"#, "~/key"),
+            ("~''", "~"),
+        ] {
+            assert_eq!(
+                super::decode_escape_argument_word(raw),
+                Ok(Some(word.into())),
+                "{raw}"
+            );
+        }
+        for raw in ["~/key", "~", "\\\n~/key", "a=~/key"] {
+            assert_eq!(super::decode_escape_argument_word(raw), Ok(None), "{raw:?}");
+        }
+    }
 
     #[test]
     fn literal_prefix_retains_shell_quoting_without_resolving_expansions() {

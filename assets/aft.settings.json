@@ -24,7 +24,7 @@
       "x-ck-apply": "live",
       "x-ck-required": false,
       "x-ck-level": "expert",
-      "x-ck-order": 130
+      "x-ck-order": 120
     },
     "durability": {
       "description": "Set how AFT makes sure its own files reach the disk.",
@@ -52,7 +52,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-level": "expert",
-      "x-ck-order": 121
+      "x-ck-order": 111
     },
     "storage": {
       "description": "Set where AFT keeps its data on this machine.",
@@ -135,7 +135,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 120
+      "x-ck-order": 110
     },
     "$schema": {
       "type": "string",
@@ -172,7 +172,7 @@
         }
       ],
       "x-ck-level": "advanced",
-      "x-ck-order": 50,
+      "x-ck-order": 40,
       "x-ck-section": "Edits"
     },
     "format_on_edit": {
@@ -187,7 +187,7 @@
       "x-ck-apply": "live",
       "default": false,
       "x-ck-level": "simple",
-      "x-ck-order": 51,
+      "x-ck-order": 41,
       "x-ck-section": "Edits"
     },
     "revision_reads": {
@@ -202,7 +202,7 @@
       "x-ck-apply": "live",
       "default": false,
       "x-ck-level": "expert",
-      "x-ck-order": 100,
+      "x-ck-order": 90,
       "x-ck-section": "Tools"
     },
     "formatter_timeout_secs": {
@@ -217,7 +217,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-level": "advanced",
-      "x-ck-order": 53,
+      "x-ck-order": 43,
       "x-ck-section": "Edits"
     },
     "type_checker_timeout_secs": {
@@ -232,7 +232,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-level": "advanced",
-      "x-ck-order": 56,
+      "x-ck-order": 46,
       "x-ck-section": "Edits"
     },
     "validate_on_edit": {
@@ -257,7 +257,7 @@
       "x-ck-apply": "live",
       "x-ck-required": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 54,
+      "x-ck-order": 44,
       "x-ck-section": "Edits"
     },
     "formatter": {
@@ -299,7 +299,7 @@
       "x-ck-apply": "live",
       "default": {},
       "x-ck-level": "advanced",
-      "x-ck-order": 52,
+      "x-ck-order": 42,
       "x-ck-section": "Edits"
     },
     "checker": {
@@ -339,7 +339,7 @@
         }
       },
       "x-ck-level": "advanced",
-      "x-ck-order": 55,
+      "x-ck-order": 45,
       "x-ck-section": "Edits"
     },
     "configure_warnings_delivery": {
@@ -525,7 +525,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "simple",
-      "x-ck-order": 80
+      "x-ck-order": 70
     },
     "index": {
       "description": "Keep search indexes for folders that you choose, even when no session is open in them.",
@@ -597,7 +597,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 112
+      "x-ck-order": 102
     },
     "inspect": {
       "description": "Set up code health checks for the project.",
@@ -865,7 +865,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 90
+      "x-ck-order": 80
     },
     "idle": {
       "description": "Set how long AFT keeps index data for folders and checkouts that no session is using.",
@@ -907,7 +907,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "expert",
-      "x-ck-order": 122
+      "x-ck-order": 112
     },
     "backup": {
       "description": "Set how AFT keeps undo backups of the files that agents change.",
@@ -960,7 +960,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "simple",
-      "x-ck-order": 60
+      "x-ck-order": 50
     },
     "github": {
       "description": "Choose what agents can do on GitHub.",
@@ -973,29 +973,6 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-bound": "raise_only",
-          "x-ck-ordering": [
-            false,
-            true
-          ],
-          "x-ck-safety": {
-            "open": {
-              "value": false,
-              "line": "Agents use GitHub with your own sign-in"
-            },
-            "balanced": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            },
-            "careful": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            },
-            "locked": {
-              "value": true,
-              "line": "Agents post on GitHub as their own bot"
-            }
-          },
           "x-ck-apply": "live",
           "x-ck-required": false,
           "x-ck-level": "advanced"
@@ -1034,11 +1011,10 @@
         "feature": "github",
         "order": 10,
         "recommended": {
-          "/github/read": true,
-          "/github/shim": false
+          "/github/read": true
         }
       },
-      "x-ck-order": 70
+      "x-ck-order": 60
     },
     "gh_shim": {
       "description": "Choose which program runs AFT's managed gh command.",
@@ -1063,7 +1039,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 113
+      "x-ck-order": 103
     },
     "git": {
       "description": "Choose how commits that agents make name a co-author.",
@@ -1092,7 +1068,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "simple",
-      "x-ck-order": 71
+      "x-ck-order": 61
     },
     "pi": {
       "description": "Settings that apply only to the Pi and OMP agent apps.",
@@ -1448,29 +1424,6 @@
           "x-ck-layers": [
             "user"
           ],
-          "x-ck-bound": "raise_only",
-          "x-ck-ordering": [
-            "tap",
-            "tap_and_check"
-          ],
-          "x-ck-safety": {
-            "open": {
-              "value": "tap",
-              "line": "AFT's approval cards need a tap"
-            },
-            "balanced": {
-              "value": "tap",
-              "line": "AFT's approval cards need a tap"
-            },
-            "careful": {
-              "value": "tap_and_check",
-              "line": "Cards need you to verify it's you"
-            },
-            "locked": {
-              "value": "tap_and_check",
-              "line": "Cards need you to verify it's you"
-            }
-          },
           "x-ck-apply": "live",
           "oneOf": [
             {
@@ -1482,7 +1435,7 @@
               "title": "Verify it's you to approve"
             }
           ],
-          "x-ck-level": "advanced"
+          "x-ck-hidden": true
         }
       },
       "unevaluatedProperties": false,
@@ -1491,8 +1444,7 @@
         "user"
       ],
       "x-ck-apply": "live",
-      "x-ck-level": "advanced",
-      "x-ck-order": 30
+      "x-ck-hidden": true
     },
     "bash": {
       "description": "Control how agents run shell commands and how AFT handles their output.",
@@ -1753,6 +1705,27 @@
           "x-ck-apply": "live",
           "x-ck-level": "expert"
         },
+        "priority": {
+          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "type": "string",
+          "default": "low",
+          "title": "Priority of commands",
+          "x-ck-layers": [
+            "user"
+          ],
+          "x-ck-apply": "live",
+          "oneOf": [
+            {
+              "const": "low",
+              "title": "Give way to your apps"
+            },
+            {
+              "const": "normal",
+              "title": "Normal"
+            }
+          ],
+          "x-ck-level": "advanced"
+        },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
           "type": "boolean",
@@ -1894,7 +1867,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "simple",
-      "x-ck-order": 40
+      "x-ck-order": 30
     },
     "shell": {
       "description": "Set up the environment that shell commands start with.",
@@ -2004,7 +1977,7 @@
       ],
       "x-ck-apply": "live",
       "x-ck-level": "advanced",
-      "x-ck-order": 111
+      "x-ck-order": 101
     },
     "experimental": {
       "description": "Turn on features that are still experimental and may change between releases.",
@@ -2033,7 +2006,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 123
+      "x-ck-order": 113
     },
     "lsp": {
       "description": "Set up the language servers that check code for errors.",
@@ -2351,7 +2324,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 91
+      "x-ck-order": 81
     },
     "url_fetch_allow_private": {
       "description": "Let agents fetch web pages from private network, loopback and link-local addresses.",
@@ -2363,7 +2336,7 @@
       "x-ck-apply": "live",
       "default": false,
       "x-ck-level": "expert",
-      "x-ck-order": 101,
+      "x-ck-order": 91,
       "x-ck-section": "Tools"
     },
     "semantic": {
@@ -2534,7 +2507,7 @@
         "order": 30,
         "recommended": {}
       },
-      "x-ck-order": 82
+      "x-ck-order": 72
     },
     "search": {
       "description": "Settings for AFT's code search.",
@@ -2657,7 +2630,7 @@
       "x-ck-apply": "live",
       "unevaluatedProperties": false,
       "x-ck-level": "advanced",
-      "x-ck-order": 81
+      "x-ck-order": 71
     },
     "auto_update": {
       "description": "In OpenCode, update the AFT plugin automatically when a newer version is published.",
@@ -2826,7 +2799,7 @@
           "/remote_exec/enabled": true
         }
       },
-      "x-ck-order": 110
+      "x-ck-order": 100
     },
     "harnesses": {
       "description": "Override settings for one agent app only, such as OpenCode or Pi.",
@@ -3559,6 +3532,20 @@
                     "project"
                   ],
                   "x-ck-apply": "live"
+                },
+                "priority": {
+                  "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "normal"
+                  ],
+                  "title": "Priority of commands",
+                  "x-ck-layers": [
+                    "user"
+                  ],
+                  "x-ck-apply": "live",
+                  "x-ck-required": false
                 },
                 "linux_scope": {
                   "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",

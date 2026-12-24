@@ -12,6 +12,8 @@ pub mod capture_cut;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;
+mod earlier_step_call;
+pub use earlier_step_call::EarlierStepCall;
 mod exit_observer;
 mod gc_cursor;
 mod gc_memo;
@@ -53,6 +55,7 @@ mod scope_start;
 pub mod scoped_tasks;
 #[doc(hidden)]
 pub mod shell_metadata;
+pub mod start_error;
 #[doc(hidden)]
 pub mod store_writes;
 pub(crate) mod task_scope;
@@ -109,6 +112,9 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     log_route: Option<(u16, u32, u64)>,
+    // Only the Unix-only code that watches a job's copy of its folder reads it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    earlier_step_calls: Vec<std::sync::Arc<EarlierStepCall>>,
     startup_steps: std::sync::Mutex<StartupSteps>,
     // Sample successful profile helper spawns without taking either receipt lock.
     #[cfg(unix)]
@@ -342,6 +348,14 @@ impl SpawnReceipt {
         self
     }
 
+    /// Name the earlier calls of this command's model step that may still
+    /// change files, so a build-server job can warn about its copy.
+    #[doc(hidden)]
+    pub fn with_earlier_step_calls(mut self, calls: Vec<std::sync::Arc<EarlierStepCall>>) -> Self {
+        self.earlier_step_calls = calls;
+        self
+    }
+
     #[doc(hidden)]
     pub fn bind_changed_files_deadline(
         &self,
@@ -372,6 +386,7 @@ impl SpawnReceipt {
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             log_route: None,
+            earlier_step_calls: Vec::new(),
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
             #[cfg(unix)]
             profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
@@ -1186,13 +1201,13 @@ pub fn powershell_missing_message(shell_tool: &str) -> String {
 ///
 /// Tool admission asks on every call, on the subc runtime thread, and the
 /// lookup stats each `PATH` directory. So the answer is kept for as long as
-/// this process's `PATH` is unchanged; a changed `PATH` (for example after
-/// startup fills it from the login shell) looks again.
+/// the search path is unchanged; a changed one (for example after startup
+/// fills it from the login shell) looks again.
 #[doc(hidden)]
 pub fn powershell_available() -> bool {
     static LAST: std::sync::Mutex<Option<(Option<std::ffi::OsString>, bool)>> =
         std::sync::Mutex::new(None);
-    let path = std::env::var_os("PATH");
+    let path = crate::effective_path::search_path();
     let mut last = LAST
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1201,7 +1216,9 @@ pub fn powershell_available() -> bool {
             return *available;
         }
     }
-    let available = resolve_powershell_path_with(|candidate| which::which(candidate).ok()).is_ok();
+    let available =
+        resolve_powershell_path_with(|candidate| crate::effective_path::which(candidate).ok())
+            .is_ok();
     *last = Some((path, available));
     available
 }
@@ -1209,7 +1226,9 @@ pub fn powershell_available() -> bool {
 #[doc(hidden)]
 pub fn resolve_shell_path(pty: bool, shell: BashShell) -> Result<PathBuf, String> {
     if shell.is_powershell() {
-        return resolve_powershell_path_with(|candidate| which::which(candidate).ok());
+        return resolve_powershell_path_with(|candidate| {
+            crate::effective_path::which(candidate).ok()
+        });
     }
 
     #[cfg(unix)]
@@ -1390,6 +1409,16 @@ pub fn spawn_with_secrets(
         .transpose()
     {
         Ok(shims) => shims,
+        Err(error) => {
+            return start_error::reply(request_id, "child_environment_unavailable", error)
+        }
+    };
+    #[cfg(unix)]
+    let zsh_startup = match pty
+        .then(|| crate::agent_child_env::terminal_history::ZshStartup::install(&child_storage_root))
+        .transpose()
+    {
+        Ok(startup) => startup,
         Err(error) => return Response::error(request_id, "child_environment_unavailable", error),
     };
     // The ticket lets this command's `gh` shim relay bot writes for the
@@ -1469,13 +1498,13 @@ pub fn spawn_with_secrets(
                 provider_failure = failure;
             }
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     } else if let Err(error) =
         crate::agent_child_env::maintain(config.as_ref(), &child_storage_root)
     {
-        return Response::error(request_id, "child_environment_unavailable", error);
+        return start_error::reply(request_id, "child_environment_unavailable", error);
     }
     ctx.bash_background().configure_task_scope_runtime(
         ctx.is_daemon_mode(),
@@ -1521,6 +1550,13 @@ pub fn spawn_with_secrets(
                 crate::slog_warn!(
                     "native sandbox failed to create the task artifact directory: {error}"
                 );
+                if crate::process_spawn::names_no_file_handles(&error.to_string()) {
+                    return start_error::reply(
+                        request_id,
+                        "sandbox_unavailable",
+                        error.to_string(),
+                    );
+                }
                 return Response::error(
                     request_id,
                     "sandbox_unavailable",
@@ -1554,16 +1590,26 @@ pub fn spawn_with_secrets(
                     }
                     Err(error) => {
                         let _ = persistence::delete_resolved_task(&task);
-                        return Response::error(request_id, "child_environment_unavailable", error);
+                        return start_error::reply(
+                            request_id,
+                            "child_environment_unavailable",
+                            error,
+                        );
                     }
                 }
             }
-            if let Some(shims) = worker_shims.as_ref() {
-                if let Err(error) = shims.grant_execution(&mut plan) {
-                    plan.cleanup_unspawned();
-                    let _ = persistence::delete_resolved_task(&task);
-                    return Response::error(request_id, "sandbox_unavailable", error);
-                }
+            let granted = worker_shims
+                .as_ref()
+                .map_or(Ok(()), |shims| shims.grant_execution(&mut plan))
+                .and_then(|()| {
+                    zsh_startup
+                        .as_ref()
+                        .map_or(Ok(()), |startup| startup.grant_read(&mut plan))
+                });
+            if let Err(error) = granted {
+                plan.cleanup_unspawned();
+                let _ = persistence::delete_resolved_task(&task);
+                return Response::error(request_id, "sandbox_unavailable", error);
             }
             let root = project_root.as_deref().unwrap_or(&workdir);
             provision_worker_read_broker(
@@ -1601,7 +1647,7 @@ pub fn spawn_with_secrets(
                 }
                 Err(error) => {
                     let _ = persistence::delete_resolved_task(&task);
-                    return Response::error(
+                    return start_error::reply(
                         request_id,
                         "sandbox_unavailable",
                         format!("native sandbox failed to materialize task payload: {error}"),
@@ -1627,7 +1673,7 @@ pub fn spawn_with_secrets(
                     provider_failure = failure;
                 }
                 Err(error) => {
-                    return Response::error(request_id, "child_environment_unavailable", error)
+                    return start_error::reply(request_id, "child_environment_unavailable", error)
                 }
             }
         }
@@ -1686,7 +1732,7 @@ pub fn spawn_with_secrets(
         match inject_environment(&mut env) {
             Ok(view) => start_view = view,
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     } else if local_provider && spawn_plan.refusal_code().is_none() {
@@ -1696,7 +1742,7 @@ pub fn spawn_with_secrets(
                 provider_failure = failure;
             }
             Err(error) => {
-                return Response::error(request_id, "child_environment_unavailable", error)
+                return start_error::reply(request_id, "child_environment_unavailable", error)
             }
         }
     }
@@ -1715,7 +1761,7 @@ pub fn spawn_with_secrets(
                 message,
                 json!({ "mismatch_class": class }),
             ),
-            None => Response::error(request_id, code, message),
+            None => start_error::reply(request_id, code, message),
         };
     }
 
@@ -1782,6 +1828,12 @@ pub fn spawn_with_secrets(
     let spawn_result = if let Some(result) = remote_result {
         result
     } else if pty {
+        #[cfg(unix)]
+        if let Some(startup) = &zsh_startup {
+            startup.mark(&mut env);
+        }
+        #[cfg(windows)]
+        crate::agent_child_env::terminal_history::mark(&mut env);
         // A PTY always runs in the background, so it always takes a slot.
         ctx.bash_background().spawn_pty_with_shell_typed(
             spawn_plan,
@@ -1889,7 +1941,12 @@ pub fn spawn_with_secrets(
         }
         Err(error) => {
             let startup_deadline = matches!(error, registry::RegistryError::StartupDeadline(_));
-            let message = error.to_string();
+            let may_have_run =
+                startup_deadline || matches!(error, registry::RegistryError::AfterStart(_));
+            let mut message = error.to_string();
+            if !may_have_run {
+                message = start_error::text(message, !slot.holds_slot());
+            }
             // A deadline may already have handed the starting task id to its
             // caller. Keep its terminal failure record available to status.
             if !spawn_receipt_committed() {
@@ -1904,6 +1961,8 @@ pub fn spawn_with_secrets(
             }
             if startup_deadline {
                 Response::error(request_id, "bash_start_deadline", message)
+            } else if message == crate::process_spawn::NO_FILE_HANDLES {
+                start_error::reply(request_id, "execution_failed", message)
             } else {
                 execution_error_response(
                     request_id,

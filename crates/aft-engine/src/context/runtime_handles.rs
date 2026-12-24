@@ -347,6 +347,16 @@ impl AppContext {
         }
     }
 
+    /// Has the bound checkouts look, in the background, for changes made
+    /// after they were scanned and before the watcher attached.
+    pub(crate) fn compare_after_watcher_attachment(&self, expected_generation: u64) {
+        if let Some(attached_at) = self.take_watcher_attachment(expected_generation) {
+            for checkout in self.watcher_gap_checkouts() {
+                checkout.compare_after_watcher_start(attached_at);
+            }
+        }
+    }
+
     fn rescan_after_watcher_gap_from(
         &self,
         source: WatcherDrainSource,

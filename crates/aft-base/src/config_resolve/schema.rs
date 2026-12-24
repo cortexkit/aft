@@ -55,6 +55,7 @@ pub fn editor_schema() -> Value {
         ("project_filters", json!(defaults.project_filters)),
         // Only the plugin acts on this setting, so `BashConfig` has no field for it.
         ("match_unreadable_text", json!(false)),
+        ("priority", json!(defaults.priority)),
         ("linux_scope", json!(defaults.linux_scope)),
         (
             "linux_scope_max_runtime_secs",
