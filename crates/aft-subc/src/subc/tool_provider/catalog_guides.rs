@@ -313,8 +313,9 @@ mod tests {
                 <= MAX_GUIDE_BYTES
         );
 
-        // Descriptions and the base guide text are untouched; a catalog that
-        // does not select guides by tool names still carries no guide bytes.
+        // The guide path leaves every `bash` tool entry (description included)
+        // byte-identical to the same catalog without guide selection. A catalog
+        // that does not select guides by tool names carries no guide bytes.
         let bash_of = |reply: &Value| {
             reply["tools"]
                 .as_array()
@@ -325,22 +326,22 @@ mod tests {
                 .clone()
         };
         assert_eq!(
-            bash_of(&local)["description"],
-            bash_of(&remote)["description"]
+            local["capability_guides"]["shell.exec/v1"]["guide"],
+            remote["capability_guides"]["shell.exec/v1"]["guide"]
         );
-        let ordinary = catalog_for_session(
-            json!({"preset": "worker"}),
-            &[],
-            false,
-            true,
-            crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
-        )
-        .unwrap();
-        assert!(ordinary.get("capability_guides").is_none());
-        assert_eq!(
-            bash_of(&ordinary)["description"],
-            bash_of(&remote)["description"]
-        );
+        for runon in [false, true] {
+            let ordinary = catalog_for_session(
+                json!({"preset": "worker"}),
+                &[],
+                true,
+                runon,
+                crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
+            )
+            .unwrap();
+            assert!(ordinary.get("capability_guides").is_none());
+            let selected = if runon { &remote } else { &local };
+            assert_eq!(bash_of(&ordinary), bash_of(selected));
+        }
 
         // `runon` offered to the session, but `bash` itself not in this catalog.
         let powershell_only = render(true, &["powershell"]);
