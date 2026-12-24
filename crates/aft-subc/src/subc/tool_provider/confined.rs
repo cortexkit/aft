@@ -138,6 +138,8 @@ mod tests {
     #[test]
     fn confined_texts_only_leave_parts_out() {
         for (ordinary, confined) in CUTS {
+            // A list that lost its last item joins the last two with "and".
+            let confined = confined.replace(" and ", ", ");
             let mut rest = ordinary.chars();
             assert!(
                 confined.chars().all(|kept| rest.any(|c| c == kept)),
