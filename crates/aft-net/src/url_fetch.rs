@@ -2937,20 +2937,13 @@ fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-    let segments = ip.segments();
-    let top_six_zero = segments[..6].iter().all(|segment| *segment == 0);
-    let is_mapped = segments[..5].iter().all(|segment| *segment == 0) && segments[5] == 0xffff;
-    if is_mapped || top_six_zero {
-        let embedded = Ipv4Addr::new(
-            (segments[6] >> 8) as u8,
-            (segments[6] & 0xff) as u8,
-            (segments[7] >> 8) as u8,
-            (segments[7] & 0xff) as u8,
-        );
-        return is_private_ipv4(embedded);
+    // A network that knows only IPv6 reaches every public IPv4 server through
+    // such an address, so what counts is the address inside.
+    if let Some(carried) = secret_rules::scope::carried_ipv4(ip) {
+        return carried.is_empty() || carried.into_iter().any(is_private_ipv4);
     }
 
-    let first = segments[0];
+    let first = ip.segments()[0];
     // fe80::/10 link-local, fec0::/10 deprecated site-local (still routed
     // inside some networks), fc00::/7 unique local, ff00::/8 multicast.
     (0xfe80..=0xfeff).contains(&first) || (0xfc00..=0xfdff).contains(&first) || first >= 0xff00
@@ -4362,6 +4355,28 @@ mod tests {
             assert!(is_private_ip(ip), "{address}");
         }
         assert!(!is_private_ip("2606:4700::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn ipv6_addresses_that_lead_to_an_ipv4_address_count_as_that_address() {
+        // Each pair carries 169.254.169.254, a cloud's metadata service, or
+        // 10.0.0.1, and then 8.8.8.8.
+        for (private, public) in [
+            ("::ffff:169.254.169.254", "::ffff:8.8.8.8"),
+            ("::ffff:0:169.254.169.254", "::ffff:0:8.8.8.8"),
+            ("64:ff9b::169.254.169.254", "64:ff9b::8.8.8.8"),
+            ("64:ff9b:1::169.254.169.254", "64:ff9b:1::8.8.8.8"),
+            ("2002:a9fe:a9fe::1", "2002:808:808::1"),
+            ("2001:0:808:808::f5ff:fffe", "2001:0:808:808::f7f7:f7f7"),
+            ("2001:0:a00:1::f7f7:f7f7", "2001:0:808:808::f7f7:f7f7"),
+        ] {
+            assert!(is_private_ip(private.parse().unwrap()), "{private}");
+            assert!(!is_private_ip(public.parse().unwrap()), "{public}");
+        }
+        // Where the IPv4 address stands here is the network's own choice.
+        assert!(is_private_ip(
+            "64:ff9b:1:a9fe:a9:fe00:808:808".parse().unwrap()
+        ));
     }
 }
 
