@@ -294,3 +294,104 @@ async fn runon_capture_counts_edits_until_the_record_with_the_copy_time() {
     let note = completion_preview::rendered_execution_note(&metadata).unwrap();
     assert_eq!(note.lines().last(), Some("Copied while another command in this checkout was still running (`printf during > tracked.txt`); its changes may be missing from the job."));
 }
+
+/// A job whose model step held earlier calls it did not wait out, up to the
+/// point where the build server has copied its folder.
+async fn copy_after_step_calls(
+    root: &Path,
+    prepare: impl FnOnce(&BgTaskRegistry, &crate::bash_background::EarlierStepCall),
+) -> Option<String> {
+    let (registry, task_id, _) = persist_accepted_with_snapshot(root, root.join("unused"), "true");
+    let earlier = Arc::new(crate::bash_background::EarlierStepCall::default());
+    prepare(&registry, &earlier);
+    let task = registry.task(&task_id).unwrap();
+    {
+        let mut state = task.state.lock().unwrap();
+        let remote = state.metadata.remote.as_mut().unwrap();
+        remote.explicit_runon = true;
+        remote.accepted = false;
+    }
+    assert!(task.earlier_step_calls.set(vec![earlier]).is_ok());
+    let mut sink = TaskSink::new(&registry, task.clone()).unwrap();
+    let mut consumer = exec::StreamConsumer::new();
+    let copy = tokio::time::timeout(
+        Duration::from_secs(20),
+        runon_capture::Submission::new(task.clone(), root).before_send(),
+    )
+    .await
+    .expect("a command in another folder must not hold the job back again")
+    .unwrap();
+    consumer.observe_copy_for_test(copy);
+    consumer
+        .consume_bytes(&progress_frame(Some(unix_millis() + 1)), &mut sink)
+        .unwrap();
+    consumer
+        .consume(StreamRecord::Accepted(Accepted::new(id(), 1)), &mut sink)
+        .unwrap();
+    let metadata = task.state.lock().unwrap().metadata.clone();
+    completion_preview::rendered_execution_note(&metadata)
+        .and_then(|note| note.lines().last().map(str::to_owned))
+        .filter(|line| line.starts_with("Copied while another command"))
+}
+
+#[tokio::test]
+async fn runon_capture_warns_for_its_steps_command_running_in_another_folder() {
+    let start = |registry: &BgTaskRegistry, folder: &Path, command: &str| {
+        registry
+            .spawn_with_shell_in_slot(
+                SpawnPlan::Unsandboxed,
+                command,
+                BashShell::Bash,
+                resolve_posix_shell(),
+                "session".into(),
+                folder.to_owned(),
+                HashMap::new(),
+                HardKill::After(Duration::from_secs(120)),
+                None,
+                folder.to_owned(),
+                TaskSlot::Foreground,
+                false,
+                false,
+                Some(folder.to_owned()),
+            )
+            .unwrap()
+    };
+    let elsewhere = "until test -e release; do sleep 0.02; done; printf x > ../job/new.txt";
+    let only_here = "until test -e release; do sleep 0.02; done; printf x > new.txt";
+    let named = format!("Copied while another command in this checkout was still running (`{elsewhere}`); its changes may be missing from the job.");
+    let unnamed = "Copied while another command in this checkout was still running; its changes may be missing from the job.";
+    for (case, command, expected) in [
+        ("running", Some(elsewhere), Some(named.as_str())),
+        ("promoted", Some(elsewhere), Some(named.as_str())),
+        ("ended", Some(elsewhere), None),
+        ("writes only to its own folder", Some(only_here), None),
+        ("not a local command", None, Some(unnamed)),
+        ("finished", None, None),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, other) = (base.join("job"), base.join("other"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&other).unwrap();
+        let release = other.join("release");
+        let line = copy_after_step_calls(&root, |registry, earlier| {
+            if let Some(command) = command {
+                let local = start(registry, &other, command);
+                earlier.started_locally(&local);
+                let task = registry.task(&local).unwrap();
+                match case {
+                    "promoted" => assert!(registry.promote(&local, "session").unwrap()),
+                    // Its process has ended, but its reply is still pending.
+                    "ended" => task.finish_local_capture_command(),
+                    _ => {}
+                }
+            }
+            if case == "finished" {
+                earlier.finish();
+            }
+        })
+        .await;
+        fs::write(release, "").unwrap();
+        assert_eq!(line.as_deref(), expected, "{case}");
+    }
+}

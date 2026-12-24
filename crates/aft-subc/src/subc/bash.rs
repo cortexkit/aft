@@ -2506,7 +2506,8 @@ fn submit_admitted_bash(
                 .and_then(crate::subc_translate::model_boolean)
                 == Some(true)
         }))
-        .with_log_route(route.channel, route.epoch, corr),
+        .with_log_route(route.channel, route.epoch, corr)
+        .with_earlier_step_calls(metrics.step_order.overtaken_calls(route, corr)),
     );
     metrics.record_bash_startup_timing(route, corr, &receipt);
     let changed_files_budget = (spawn_ctx.config().bash.changed_files

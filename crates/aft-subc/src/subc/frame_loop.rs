@@ -552,6 +552,13 @@ pub(super) async fn run_module_loop_with_task_scopes(
                 );
             }
 
+            step_order.send_keepalives(|frame| {
+                matches!(
+                    wire::try_enqueue_writer_frame(&writer_tx, &dispatch_path_metrics, frame),
+                    wire::WriterEnqueueOutcome::Enqueued
+                )
+            });
+
             next_drain_at = tokio::time::Instant::now() + DRAIN_TICK_PERIOD;
 
             // Held bash calls the loop answers itself: ones whose client

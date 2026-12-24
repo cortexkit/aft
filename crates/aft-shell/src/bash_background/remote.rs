@@ -2353,6 +2353,10 @@ impl BgTaskRegistry {
                 .then_some(super::launch_reply::LaunchKind::ExplicitRunon),
         )?;
         let task = self.task(&task_id).unwrap();
+        // The worker that submits the job starts below and reads this.
+        let _ = task
+            .earlier_step_calls
+            .set(super::super::earlier_step_call::for_spawn());
         *task
             .completion_secrets
             .lock()

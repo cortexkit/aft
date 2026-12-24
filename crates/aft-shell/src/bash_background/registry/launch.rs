@@ -786,6 +786,8 @@ impl BgTaskRegistry {
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
+            #[cfg(unix)]
+            earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             #[cfg(unix)]
@@ -1358,6 +1360,8 @@ impl BgTaskRegistry {
             local_capture_command: Default::default(),
             #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
+            #[cfg(unix)]
+            earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
             #[cfg(unix)]

@@ -732,7 +732,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
         .and_then(Value::as_str)
         .is_some_and(|name| matches!(name, "bash" | "powershell"))
     {
-        reply_budget = reply_budget.after_launch_restore(phase_trace.launch_restore_wait());
+        reply_budget = reply_budget
+            .after_admission_wait(phase_trace.launch_restore_wait() + phase_trace.step_wait());
     }
     if flow_read::intercept(&identity, &envelope) {
         return flow_read::dispatch(

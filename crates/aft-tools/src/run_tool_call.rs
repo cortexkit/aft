@@ -95,6 +95,7 @@ pub struct PhaseTrace {
     arrival_order: u64,
     stop_owner: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     launch_restore_wait: std::time::Duration,
+    step_wait: Duration,
     dispatch_polled: bool,
     pre_dispatch_wait: Option<(&'static str, Instant)>,
     pre_dispatch_attributed: Duration,
@@ -191,6 +192,25 @@ impl PhaseTrace {
         self.launch_restore_wait = elapsed;
     }
 
+    /// The time a build-server job was held for earlier calls of its model
+    /// step. It is zero for every other call.
+    pub fn step_wait(&self) -> Duration {
+        self.step_wait
+    }
+
+    /// Record the time a build-server job was held for earlier calls of its
+    /// model step.
+    pub fn note_step_wait(&mut self, elapsed: Duration) {
+        self.step_wait = elapsed;
+    }
+
+    /// Where the short budgets of the call's later admission waits start:
+    /// receipt, moved forward by `step_wait`. A job may be held for longer
+    /// than those budgets, and must not find them spent when it goes on.
+    pub fn wait_budget_start(&self) -> Instant {
+        self.frame_decoded + self.step_wait
+    }
+
     pub fn new(frame_decoded: Instant) -> Self {
         Self::new_with_receipt_clock(
             frame_decoded,
@@ -207,6 +227,7 @@ impl PhaseTrace {
             arrival_order: 0,
             stop_owner: None,
             launch_restore_wait: std::time::Duration::ZERO,
+            step_wait: Duration::ZERO,
             dispatch_polled: false,
             pre_dispatch_wait: None,
             pre_dispatch_attributed: Duration::ZERO,
