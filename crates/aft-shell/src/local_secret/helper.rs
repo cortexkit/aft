@@ -204,7 +204,7 @@ impl Listener {
         });
         let worker = shared.clone();
         #[cfg(all(not(test), feature = "test-support"))]
-        let follow_capture = crate::logging::capture_follower();
+        let follow_capture = aft_base::logging::capture_follower();
         #[cfg(windows)]
         let (worker_endpoint, worker_capability) = (endpoint.clone(), capability.clone());
         drop(_entered);
