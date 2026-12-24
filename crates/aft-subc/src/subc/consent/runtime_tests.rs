@@ -426,6 +426,7 @@ async fn ssh_login(db: cards::CardDb) {
         stamp: scope(),
         project_root: PathBuf::from("/project"),
         session: "session".into(),
+        task_id: None,
         argv: vec!["ssh".into(), "alice@example.test".into()],
         workdir: "/project".into(),
         purpose: String::new(),

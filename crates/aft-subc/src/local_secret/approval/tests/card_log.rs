@@ -113,6 +113,7 @@ fn service(f: &mut Fixture, answers: Vec<std::result::Result<Value, ConsentError
         session: context.session.clone(),
     };
     f.broker.consent = Arc::new(ProductionConsent {
+        runtime: tokio::runtime::Handle::current(),
         typed: crate::subc::SealedTextConsent::with_test_transport(
             typed_context,
             transport.clone(),
