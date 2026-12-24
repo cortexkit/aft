@@ -13,6 +13,9 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
+
+import merge_pr_gates
 
 ROOT = Path(__file__).resolve().parents[2]
 OWNER = "94532+ualtinok@users.noreply.github.com"
@@ -2741,6 +2744,33 @@ class ReleaseRetryTests(PRFixture):
         self.assertEqual(len(self.git("rev-list", f"{prior}..{released}").splitlines()), 2)
         self.assertIn("- third fix", self.git("show", f"{released}:.alfonso/release-notes/v1.0.2.md"))
         self.assert_caller_unchanged(fix)
+
+
+class LargePullRequestCommitsTest(unittest.TestCase):
+    """GitHub's list of a pull request's commits ends after 250."""
+
+    def check(self, messages):
+        commits = [{"sha": f"{n:040x}", "commit": {"message": text}} for n, text in enumerate(messages)]
+        head = commits[-1]["sha"]
+        info = {"title": "Batch", "body": "", "commits": len(commits),
+                "head": {"sha": head}, "base": {"sha": "b" * 40}}
+
+        def api(endpoint, *args):
+            if endpoint == "repos/example/repo/pulls/7":
+                return info
+            if endpoint == "repos/example/repo/pulls/7/commits?per_page=100":
+                return [commits[:250]]
+            self.assertEqual(endpoint, f"repos/example/repo/compare/{'b' * 40}...{head}?per_page=100")
+            self.assertEqual(args, ("--paginate", "--slurp"))
+            return [{"commits": commits[at:at + 100]} for at in range(0, len(commits), 100)]
+
+        with mock.patch.object(merge_pr_gates, "api", api):
+            merge_pr_gates.check_pr_messages("example/repo", 7, head, "head", "merge")
+
+    def test_every_message_is_read(self):
+        self.check(["Step"] * 325)
+        with self.assertRaisesRegex(ValueError, "closing keyword in commit"):
+            self.check(["Step"] * 300 + ["Fixes #6"] + ["Step"] * 24)
 
 
 if __name__ == "__main__":
