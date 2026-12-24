@@ -728,7 +728,8 @@ mod tests {
         let result = read_gh(
             Path::new("/bin/sh"),
             &["-c".into(), "printf 123456789".into()],
-            Instant::now() + Duration::from_secs(2),
+            // Only the capture limit may end this read, also on a busy runner.
+            Instant::now() + Duration::from_secs(30),
             8,
         );
         assert!(result.unwrap_err().contains("capture limit"));

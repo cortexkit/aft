@@ -1,6 +1,7 @@
 import {
   type AftProjectTransport,
   type AftTransportPool,
+  canonicalizeProjectRoot,
   configErrorStatusSnapshot,
 } from "@cortexkit/aft-bridge";
 import { Effect, type Scope } from "effect";
@@ -139,12 +140,15 @@ function locationRoot(location: AftRpcLocation): string {
   return location.directory;
 }
 
-function placeholderStatus(): Record<string, unknown> {
+function placeholderStatus(
+  startupState: "not_started" | "starting" = "not_started",
+): Record<string, unknown> {
   return {
     success: true,
     status: "not_initialized",
     cache_role: "not_initialized",
-    message: NOT_STARTED_STATUS_TEXT,
+    startup_state: startupState,
+    message: startupState === "starting" ? "AFT is starting..." : NOT_STARTED_STATUS_TEXT,
   };
 }
 
@@ -182,6 +186,23 @@ function taskSnapshot(reply: Record<string, unknown>, taskID: string, command: s
   throw new Error(`${command} did not return a task snapshot`);
 }
 
+// Track Locations that have already registered RPC in this server process.
+// On a server-side plugin reload for the same Location, a mounted TUI footer
+// keeps its existing `statusInvalidated` subscription across the swap; emitting
+// a one-shot invalidation on re-registration clears stale counts if the
+// replacement starts cold (and pulls fresh counts if it starts already warm)
+// without emitting spurious events on a cold initial boot.
+const registeredLocations = new Set<string>();
+
+/** Clear tracked registrations in tests so separate test cases sharing a path start clean. */
+export function __resetRegisteredRpcLocationsForTest(): void {
+  registeredLocations.clear();
+}
+
+function locationKey(location: AftRpcLocation): string {
+  return `${canonicalizeProjectRoot(location.directory)}\0${location.workspaceID ?? ""}`;
+}
+
 export function registerAftRpc(
   context: AftRpcContext,
   location: AftRpcLocation,
@@ -190,9 +211,32 @@ export function registerAftRpc(
 ): Effect.Effect<RegisteredAftRpc, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     const root = locationRoot(location);
-    const bridgeUnsubscribes = new Map<object, () => void>();
+    const canonicalRoot = canonicalizeProjectRoot(root);
+    const matchesLocationRoot = (candidateRoot: string): boolean =>
+      candidateRoot === root ||
+      candidateRoot === canonicalRoot ||
+      canonicalizeProjectRoot(candidateRoot) === canonicalRoot;
+    let observedBridge: AftProjectTransport | null = null;
+    let observedBridgeUnsubscribe: (() => void) | null = null;
+    const wrappedBridges = new WeakMap<object, AftProjectTransport>();
     let disposed = false;
     let registration!: RpcRegistration;
+    const resolveRootState = (
+      bridge: AftProjectTransport | null,
+    ): "not_started" | "starting" | "ready" => {
+      if (!bridge) return "not_started";
+      if (bridge.getStartupState) return bridge.getStartupState();
+      return bridge.isStarting?.() ? "starting" : "ready";
+    };
+    const initialBridge = pool.getActiveBridgeForRoot(root);
+    let rootState: "not_started" | "starting" | "ready" = resolveRootState(initialBridge);
+    // Track whether any ready-state status read failed while the connection
+    // stayed up. A subsequent successful `getStatus` from another reader
+    // (e.g. sidebar or another session) must NOT clear this flag: the failed
+    // reader itself still has no fresh counts until a Location-wide
+    // `statusInvalidated` arrives on the next successful tool/command call (or
+    // a lifecycle transition supersedes it).
+    let statusReadNeedsRefresh = false;
 
     const emit = async (
       name: keyof typeof AftRpc.events,
@@ -210,35 +254,190 @@ export function registerAftRpc(
       }
     };
 
-    const observeBridge = (bridge: AftProjectTransport | null): void => {
-      if (!bridge || !isStatusSubscribable(bridge) || bridgeUnsubscribes.has(bridge)) return;
-      bridgeUnsubscribes.set(bridge, bridge.subscribeStatus(publishStatus));
+    const clearObservedBridge = (): void => {
+      observedBridgeUnsubscribe?.();
+      observedBridgeUnsubscribe = null;
+      observedBridge = null;
     };
 
-    const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> =>
-      Effect.suspend(() => {
-        const sessionID = input.sessionID || "rpc";
-        const bridge = pool.getActiveBridgeForRoot(root);
-        if (!bridge) return Effect.succeed(placeholderStatus());
-        observeBridge(bridge);
+    const observeBridge = (bridge: AftProjectTransport | null): void => {
+      if (disposed || !bridge || !matchesLocationRoot(bridge.getCwd())) {
+        return;
+      }
+      if (!isStatusSubscribable(bridge)) {
+        if (observedBridge && observedBridge !== bridge) clearObservedBridge();
+        return;
+      }
+      if (observedBridge === bridge) return;
+      clearObservedBridge();
+      observedBridge = bridge;
+      observedBridgeUnsubscribe = bridge.subscribeStatus(publishStatus);
+    };
 
-        const cached = bridge.getCachedStatus();
-        const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
-        if (cached && cachedSessionID === sessionID) {
-          return Effect.succeed({ success: true, ...cached });
+    const syncRootActivation = (
+      activeBridge?: AftProjectTransport | null,
+      options?: { callSucceeded?: boolean },
+    ): void => {
+      if (disposed) return;
+      const resolved =
+        activeBridge !== undefined ? activeBridge : pool.getActiveBridgeForRoot(root);
+      const nextState = resolveRootState(resolved);
+      if (nextState === "not_started") {
+        clearObservedBridge();
+        statusReadNeedsRefresh = false;
+        if (rootState !== "not_started") {
+          rootState = "not_started";
+          void emit("statusInvalidated", {}).catch(() => {});
         }
-        return Effect.tryPromise({
-          try: (signal) =>
-            bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
-          catch: (error) => error,
-        }).pipe(
-          Effect.tap((response) =>
-            Effect.sync(() => {
-              if (response.success !== false) bridge.cacheStatusSnapshot(response);
-            }),
-          ),
-        );
+        return;
+      }
+      observeBridge(resolved);
+      if (rootState !== nextState) {
+        rootState = nextState;
+        statusReadNeedsRefresh = false;
+        // When a Location transitions between `not_started`, `starting`, and
+        // `ready` (including Subc transports that do not expose `subscribeStatus`
+        // and reconnects that reuse the same facade), broadcast a Location-wide
+        // invalidation so every mounted footer/sidebar refreshes without remount.
+        void emit("statusInvalidated", {}).catch(() => {});
+        return;
+      }
+      if (nextState === "ready" && statusReadNeedsRefresh && options?.callSucceeded) {
+        statusReadNeedsRefresh = false;
+        void emit("statusInvalidated", {}).catch(() => {});
+      }
+    };
+
+    const wrapTransport = (bridge: AftProjectTransport): AftProjectTransport => {
+      const existing = wrappedBridges.get(bridge);
+      if (existing) return existing;
+      const wrapped = new Proxy(bridge, {
+        get(target, prop, receiver) {
+          if (prop === "toolCall") {
+            return async (...args: Parameters<AftProjectTransport["toolCall"]>) => {
+              let succeeded = false;
+              try {
+                const reply = await target.toolCall(...args);
+                succeeded = matchesLocationRoot(target.getCwd()) && reply?.success !== false;
+                return reply;
+              } finally {
+                syncRootActivation(undefined, { callSucceeded: succeeded });
+              }
+            };
+          }
+          if (prop === "send") {
+            return async (...args: Parameters<AftProjectTransport["send"]>) => {
+              let succeeded = false;
+              try {
+                const reply = await target.send(...args);
+                succeeded =
+                  matchesLocationRoot(target.getCwd()) &&
+                  args[0] !== "status" &&
+                  reply?.success !== false;
+                return reply;
+              } finally {
+                syncRootActivation(undefined, { callSucceeded: succeeded });
+              }
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
       });
+      wrappedBridges.set(bridge, wrapped);
+      return wrapped;
+    };
+
+    const getStatus = (input: AftRpcSession): Effect.Effect<Record<string, unknown>, unknown> => {
+      const readStatus = (
+        allowRetryOnReplacement: boolean,
+      ): Effect.Effect<Record<string, unknown>, unknown> =>
+        Effect.suspend(() => {
+          const sessionID = input.sessionID || "rpc";
+          const bridge = pool.getActiveBridgeForRoot(root);
+          const state = resolveRootState(bridge);
+          if (!bridge || state === "not_started") {
+            syncRootActivation(null);
+            return Effect.succeed(placeholderStatus("not_started"));
+          }
+          syncRootActivation(bridge);
+          if (state === "starting") {
+            return Effect.succeed(placeholderStatus("starting"));
+          }
+
+          const cached = bridge.getCachedStatus();
+          const cachedSessionID = cached ? sessionFromSnapshot(cached) : undefined;
+          if (cached && cachedSessionID === sessionID) {
+            return Effect.succeed({ success: true, ...cached });
+          }
+          const requestToken = bridge.getStatusCacheToken ? bridge.getStatusCacheToken() : bridge;
+          return Effect.tryPromise({
+            try: (signal) =>
+              bridge.send("status", { session_id: sessionID }, { abortSignal: signal }),
+            catch: (error) => {
+              // If a status request failed (without being aborted by a newer
+              // refresh) while this exact transport generation is still active
+              // and ready, mark a pending refresh for the next successful tool
+              // call. Do NOT clear this on another reader's successful status
+              // read (e.g. sidebar or another session), because the failed
+              // reader itself still has no fresh counts until the next
+              // `statusInvalidated` event arrives.
+              const isAbortError = error instanceof Error && error.name === "AbortError";
+              const currentBridge = pool.getActiveBridgeForRoot(root);
+              const currentToken = currentBridge
+                ? currentBridge.getStatusCacheToken
+                  ? currentBridge.getStatusCacheToken()
+                  : currentBridge
+                : null;
+              if (
+                !isAbortError &&
+                currentBridge !== null &&
+                currentBridge === bridge &&
+                requestToken != null &&
+                currentToken === requestToken &&
+                resolveRootState(currentBridge) === "ready"
+              ) {
+                statusReadNeedsRefresh = true;
+              }
+              return error;
+            },
+          }).pipe(
+            Effect.flatMap((response) => {
+              const currentBridge = pool.getActiveBridgeForRoot(root);
+              const currentToken = currentBridge
+                ? currentBridge.getStatusCacheToken
+                  ? currentBridge.getStatusCacheToken()
+                  : currentBridge
+                : null;
+              const isCurrentGeneration =
+                currentBridge !== null &&
+                currentBridge === bridge &&
+                requestToken != null &&
+                currentToken === requestToken;
+              if (!isCurrentGeneration) {
+                // The transport/connection/root generation changed while this
+                // status request was in flight. Discard the stale reply instead
+                // of caching or returning it; re-read once against the current
+                // generation (or return the current placeholder if inactive).
+                if (allowRetryOnReplacement) {
+                  return readStatus(false);
+                }
+                const currentState = resolveRootState(currentBridge);
+                return Effect.succeed(
+                  placeholderStatus(currentState === "starting" ? "starting" : "not_started"),
+                );
+              }
+              if (response.success !== false) {
+                currentBridge.cacheStatusSnapshot(response, requestToken);
+              } else {
+                statusReadNeedsRefresh = true;
+              }
+              return Effect.succeed(response);
+            }),
+          );
+        });
+      return readStatus(true);
+    };
 
     const ownsSession = async (sessionID: string): Promise<boolean> => {
       if (
@@ -328,30 +527,124 @@ export function registerAftRpc(
     });
 
     const ownGetBridge = Object.getOwnPropertyDescriptor(pool, "getBridge");
+    const ownGetBridgeCanonical = Object.getOwnPropertyDescriptor(
+      pool,
+      "getBridgeForCanonicalRoot",
+    );
+    const ownSendCanonical = Object.getOwnPropertyDescriptor(pool, "sendForCanonicalRoot");
     const ownToolCall = Object.getOwnPropertyDescriptor(pool, "toolCall");
+    const ownToolCallCanonical = Object.getOwnPropertyDescriptor(pool, "toolCallForCanonicalRoot");
     const getBridge = pool.getBridge;
+    const getBridgeForCanonicalRoot = pool.getBridgeForCanonicalRoot;
+    const sendForCanonicalRoot = pool.sendForCanonicalRoot;
     const toolCall = pool.toolCall;
+    const toolCallForCanonicalRoot = pool.toolCallForCanonicalRoot;
+    let inGetBridge = false;
+    const observeAndWrapBridge = (bridge: AftProjectTransport): AftProjectTransport => {
+      // Avoid re-entering `getActiveBridgeForRoot` when a pool's own
+      // `getActiveBridgeForRoot` internally calls `this.getBridge(...)`
+      // (e.g. RevivableTransportPool facade lookup).
+      if (!inGetBridge) {
+        inGetBridge = true;
+        try {
+          syncRootActivation();
+        } finally {
+          inGetBridge = false;
+        }
+      }
+      // Keep status subscription attached to a matching-root facade returned
+      // by `getBridge` (e.g. standalone BinaryBridge before its first spawn,
+      // where `getActiveBridgeForRoot` is still null) so initial status pushes
+      // arrive as soon as the process starts.
+      observeBridge(bridge);
+      return wrapTransport(bridge);
+    };
     Object.defineProperty(pool, "getBridge", {
       configurable: true,
       writable: true,
       value(projectRoot: string) {
         const bridge = getBridge.call(pool, projectRoot);
-        observeBridge(bridge);
-        return bridge;
+        return observeAndWrapBridge(bridge);
       },
     });
+    if (typeof getBridgeForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "getBridgeForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        value(
+          projectRoot: Parameters<NonNullable<AftTransportPool["getBridgeForCanonicalRoot"]>>[0],
+        ) {
+          const bridge = getBridgeForCanonicalRoot.call(pool, projectRoot);
+          return observeAndWrapBridge(bridge);
+        },
+      });
+    }
+    if (typeof sendForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "sendForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        async value(...args: Parameters<NonNullable<AftTransportPool["sendForCanonicalRoot"]>>) {
+          let succeeded = false;
+          try {
+            const reply = await sendForCanonicalRoot.apply(pool, args);
+            succeeded =
+              matchesLocationRoot(args[0]) && args[1] !== "status" && reply?.success !== false;
+            return reply;
+          } finally {
+            observeBridge(pool.getActiveBridgeForRoot(args[0]));
+            syncRootActivation(undefined, { callSucceeded: succeeded });
+          }
+        },
+      });
+    }
     Object.defineProperty(pool, "toolCall", {
       configurable: true,
       writable: true,
       async value(...args: Parameters<AftTransportPool["toolCall"]>) {
+        let succeeded = false;
         try {
-          return await toolCall.apply(pool, args);
+          const reply = await toolCall.apply(pool, args);
+          succeeded = matchesLocationRoot(args[0]) && reply?.success !== false;
+          return reply;
         } finally {
           observeBridge(pool.getActiveBridgeForRoot(args[0]));
+          syncRootActivation(undefined, { callSucceeded: succeeded });
         }
       },
     });
-    observeBridge(pool.getActiveBridgeForRoot(root));
+    if (typeof toolCallForCanonicalRoot === "function") {
+      Object.defineProperty(pool, "toolCallForCanonicalRoot", {
+        configurable: true,
+        writable: true,
+        async value(
+          ...args: Parameters<NonNullable<AftTransportPool["toolCallForCanonicalRoot"]>>
+        ) {
+          let succeeded = false;
+          try {
+            const reply = await toolCallForCanonicalRoot.apply(pool, args);
+            succeeded = matchesLocationRoot(args[0]) && reply?.success !== false;
+            return reply;
+          } finally {
+            observeBridge(pool.getActiveBridgeForRoot(args[0]));
+            syncRootActivation(undefined, { callSucceeded: succeeded });
+          }
+        },
+      });
+    }
+    observeBridge(initialBridge);
+    // Drive readiness/reconnect transitions directly from Location-level pool
+    // lifecycle signals (forwarded through LocationBridgeLease and
+    // RevivableTransportPool), so an in-flight first call under Subc, a
+    // standalone spawn/configure transition, or a disconnect/reconnect with no
+    // intermediate getStatus() still refreshes mounted footers immediately.
+    const unsubscribeActivations = pool.subscribeBridgeActivations?.((activatedRoot) => {
+      if (disposed || !matchesLocationRoot(activatedRoot)) return;
+      syncRootActivation();
+    });
+    const unsubscribeEvictions = pool.subscribeBridgeEvictions?.((evictedRoot) => {
+      if (disposed || !matchesLocationRoot(evictedRoot)) return;
+      syncRootActivation();
+    });
 
     const removeNotificationSink = registerNotificationSink({
       send(notification: RpcNotification) {
@@ -373,6 +666,13 @@ export function registerAftRpc(
       },
     });
 
+    const locKey = locationKey(location);
+    const isReloadRegistration = registeredLocations.has(locKey);
+    registeredLocations.add(locKey);
+    if (isReloadRegistration) {
+      void emit("statusInvalidated", {}).catch(() => {});
+    }
+
     return {
       emitStatusInvalidated: (payload = {}) => emit("statusInvalidated", payload),
       emitShowStatusDialog: (payload = {}) => emit("showStatusDialog", payload),
@@ -381,12 +681,23 @@ export function registerAftRpc(
       async dispose() {
         if (disposed) return;
         disposed = true;
+        statusReadNeedsRefresh = false;
         removeNotificationSink();
         removeStatusChangeSink();
-        for (const unsubscribe of bridgeUnsubscribes.values()) unsubscribe();
-        bridgeUnsubscribes.clear();
+        unsubscribeActivations?.();
+        unsubscribeEvictions?.();
+        clearObservedBridge();
         restoreOwnProperty(pool, "getBridge", ownGetBridge);
+        if (typeof getBridgeForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "getBridgeForCanonicalRoot", ownGetBridgeCanonical);
+        }
+        if (typeof sendForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "sendForCanonicalRoot", ownSendCanonical);
+        }
         restoreOwnProperty(pool, "toolCall", ownToolCall);
+        if (typeof toolCallForCanonicalRoot === "function") {
+          restoreOwnProperty(pool, "toolCallForCanonicalRoot", ownToolCallCanonical);
+        }
         await Effect.runPromise(registration.dispose);
       },
     };
@@ -401,6 +712,7 @@ export function registerAftRpc(
 export function registerAftConfigErrorRpc(
   context: AftRpcContext,
   message: string,
+  location?: AftRpcLocation,
 ): Effect.Effect<RegisteredAftRpc, unknown, Scope.Scope> {
   return Effect.gen(function* () {
     let disposed = false;
@@ -416,6 +728,15 @@ export function registerAftConfigErrorRpc(
       if (disposed) return;
       await Effect.runPromise(registration.events.emit(name, payload));
     };
+    const resolvedLocation = location ?? context.location;
+    if (resolvedLocation) {
+      const locKey = locationKey(resolvedLocation);
+      const isReloadRegistration = registeredLocations.has(locKey);
+      registeredLocations.add(locKey);
+      if (isReloadRegistration) {
+        void emit("statusInvalidated", {}).catch(() => {});
+      }
+    }
     return {
       emitStatusInvalidated: (payload = {}) => emit("statusInvalidated", payload),
       emitShowStatusDialog: (payload = {}) => emit("showStatusDialog", payload),

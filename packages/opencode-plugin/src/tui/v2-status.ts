@@ -24,18 +24,32 @@ function diagnosticsPart(bar: StatusBar): string {
 }
 
 /**
- * The V2 footer segment. "AFT starting…" is only true before the bridge has
- * delivered a real snapshot. After that the footer shows every health category
- * that has a value and `?` for any that does not, because a producer that is
- * unavailable (for example no language server) can leave the complete
- * `status_bar` missing for the whole session. Dead code, unused exports and
- * duplicates are not shown: they are computed only by aft_inspect.
+ * The V2 footer segment, or `null` when the segment should be omitted.
+ *
+ * Before AFT has started (it starts lazily on the first AFT tool call), the
+ * plugin returns a synthetic snapshot with `startup_state: "not_started"` and
+ * the footer omits the segment entirely rather than claiming "AFT starting…".
+ * Before the initial status fetch settles (`status === null`) we also omit it
+ * so an idle session does not flash "AFT starting…". Once a bridge spawn is
+ * actually under way (`startup_state: "starting"`), the footer shows
+ * `"AFT starting…"`. When `startup_state` is absent (older snapshots), a
+ * `cache_role === "not_initialized"` snapshot falls back to `"AFT starting…"`.
+ * After a real snapshot arrives, it shows every health category that has a
+ * value and `?` for any that does not, because a producer that is unavailable
+ * (for example no language server) can leave the complete `status_bar` missing
+ * for the whole session. Dead code, unused exports and duplicates are not
+ * shown: they are computed only by aft_inspect.
  */
-export function formatAftStatusSegment(status: AftStatusSnapshot | null): string {
+export function formatAftStatusSegment(status: AftStatusSnapshot | null): string | null {
   // The config error state never produces a real snapshot; say so instead of
   // "starting", which would suggest the bridge is on its way.
   if (status?.config_error) return "AFT config error";
-  if (!status || status.cache_role === "not_initialized") return "AFT starting…";
+  if (!status) return null;
+  if (status.startup_state === "not_started") return null;
+  if (status.startup_state === "starting") return "AFT starting…";
+  if (status.startup_state === undefined && status.cache_role === "not_initialized") {
+    return "AFT starting…";
+  }
   const bar: StatusBar = status.status_bar ?? status.status_bar_values ?? {};
   return `AFT ${diagnosticsPart(bar)} | T${count(bar.todos, bar.disabled_categories?.includes("todos"))}`;
 }

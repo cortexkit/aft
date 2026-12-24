@@ -130,6 +130,7 @@ function assertLive(released: boolean): void {
 class LocationBridgeLease implements ReleasableLocationPool {
   private released = false;
   private releasePromise: Promise<void> | null = null;
+  private readonly lifecycleUnsubscribes = new Set<() => void>();
 
   constructor(
     readonly directory: string,
@@ -146,6 +147,34 @@ class LocationBridgeLease implements ReleasableLocationPool {
   getActiveBridgeForRoot(projectRoot: string): AftProjectTransport | null {
     if (this.released) return null;
     return this.pool.getActiveBridgeForRoot(projectRoot);
+  }
+
+  subscribeBridgeActivations(listener: (canonicalRoot: string) => void): () => void {
+    if (this.released || !this.pool.subscribeBridgeActivations) return () => {};
+    const unsubscribe = this.pool.subscribeBridgeActivations((canonicalRoot) => {
+      if (this.released) return;
+      listener(canonicalRoot);
+    });
+    const dispose = () => {
+      this.lifecycleUnsubscribes.delete(dispose);
+      unsubscribe();
+    };
+    this.lifecycleUnsubscribes.add(dispose);
+    return dispose;
+  }
+
+  subscribeBridgeEvictions(listener: (canonicalRoot: string) => void): () => void {
+    if (this.released || !this.pool.subscribeBridgeEvictions) return () => {};
+    const unsubscribe = this.pool.subscribeBridgeEvictions((canonicalRoot) => {
+      if (this.released) return;
+      listener(canonicalRoot);
+    });
+    const dispose = () => {
+      this.lifecycleUnsubscribes.delete(dispose);
+      unsubscribe();
+    };
+    this.lifecycleUnsubscribes.add(dispose);
+    return dispose;
   }
 
   activeBridges(): AftProjectTransport[] {
@@ -199,6 +228,8 @@ class LocationBridgeLease implements ReleasableLocationPool {
   [RELEASE_LOCATION](): Promise<void> {
     if (this.releasePromise) return this.releasePromise;
     this.released = true;
+    for (const dispose of [...this.lifecycleUnsubscribes]) dispose();
+    this.lifecycleUnsubscribes.clear();
     this.releasePromise = this.releaseOwner();
     return this.releasePromise;
   }

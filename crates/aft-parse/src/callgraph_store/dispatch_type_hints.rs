@@ -41,6 +41,7 @@ pub(super) fn node_text<'source>(
     &source[node.byte_range()]
 }
 
+// Ported from codegraph's inferCppReceiverType (MIT, licenses/codegraph.txt).
 pub(super) fn infer_cpp_receiver_type_from_scope(
     scope: tree_sitter::Node<'_>,
     source: &str,
@@ -63,6 +64,7 @@ pub(super) fn infer_cpp_receiver_type_from_scope(
     None
 }
 
+// Ported from codegraph's inferCppReceiverType (MIT, licenses/codegraph.txt).
 pub(super) fn infer_cpp_receiver_type_from_line(line: &str, receiver: &str) -> Option<String> {
     for receiver_start in identifier_occurrences(line, receiver) {
         let after = line[receiver_start + receiver.len()..].trim_start();
@@ -86,6 +88,7 @@ pub(super) fn infer_cpp_receiver_type_from_line(line: &str, receiver: &str) -> O
     None
 }
 
+// Ported from codegraph's buildDeclaratorRegex (MIT, licenses/codegraph.txt).
 pub(super) fn cpp_type_before_receiver(prefix: &str) -> Option<&str> {
     let candidate = prefix
         .rsplit([';', '{', '}', '('])
@@ -99,6 +102,7 @@ pub(super) fn cpp_type_before_receiver(prefix: &str) -> Option<&str> {
     }
 }
 
+// Ported from codegraph's normalizeCppTypeName (MIT, licenses/codegraph.txt).
 pub(super) fn normalize_cpp_type_name(type_text: &str) -> Option<String> {
     let without_templates = strip_angle_groups(type_text);
     let mut cleaned = String::with_capacity(without_templates.len());
@@ -262,6 +266,7 @@ pub(super) fn strip_angle_groups(value: &str) -> String {
     output
 }
 
+// Ported from codegraph's CPP_NON_TYPE_TOKENS (MIT, licenses/codegraph.txt).
 pub(super) fn cpp_non_type_token(value: &str) -> bool {
     matches!(
         value,

@@ -513,6 +513,10 @@ export interface BridgeOptions {
   ) => void | Promise<void>;
   /** Called when a registered bash_watch pattern matches on stdout/stderr. */
   onBashPatternMatch?: (frame: BashPatternMatchFrame, bridge: BinaryBridge) => void | Promise<void>;
+  /** Called when the child process starts configuring or becomes configured/ready. */
+  onProcessActivated?: (bridge: BinaryBridge) => void;
+  /** Called when a live child process dies, is invalidated, or shuts down. */
+  onProcessLost?: (bridge: BinaryBridge) => void;
   /** Prefix for error messages. Default: "[aft-bridge]" */
   errorPrefix?: string;
   /** Optional structured logger; falls back to active logger / console. */
@@ -719,7 +723,12 @@ export class BinaryBridge implements AftProjectTransport {
   private onBashPatternMatch:
     | ((frame: BashPatternMatchFrame, bridge: BinaryBridge) => void | Promise<void>)
     | undefined;
+  private onProcessActivated: ((bridge: BinaryBridge) => void) | undefined;
+  private onProcessLost: ((bridge: BinaryBridge) => void) | undefined;
   private cachedStatus: StatusSnapshot | null = null;
+  private cachedStatusGeneration = 0;
+  private statusCacheToken: object = {};
+  private explicitConfigureInFlight = 0;
   private statusListeners = new Set<(snapshot: StatusSnapshot) => void>();
   /** Notification clients keyed by session_id for async configure warning pushes. */
   private configureWarningClients = new Map<string, unknown>();
@@ -819,6 +828,8 @@ export class BinaryBridge implements AftProjectTransport {
     this.onBashCompletion = options?.onBashCompletion;
     this.onBashLongRunning = options?.onBashLongRunning;
     this.onBashPatternMatch = options?.onBashPatternMatch;
+    this.onProcessActivated = options?.onProcessActivated;
+    this.onProcessLost = options?.onProcessLost;
     this.logger = options?.logger;
     this.childEnv = options?.childEnv;
     this.platform = platform;
@@ -938,7 +949,10 @@ export class BinaryBridge implements AftProjectTransport {
     }
     this.clearRestartResetTimer();
     this.configured = false;
+    this.cachedStatus = null;
+    this.statusCacheToken = {};
     this.outstandingBackgroundTaskIds.clear();
+    this.notifyProcessLost();
     this.rejectAllPending(
       error instanceof BridgeTransportUnknownOutcomeError
         ? error
@@ -1013,7 +1027,35 @@ export class BinaryBridge implements AftProjectTransport {
 
   /** Returns the latest pushed or primed status snapshot, or null before the cold path completes. */
   getCachedStatus(): StatusSnapshot | null {
+    if (this.cachedStatusGeneration !== this.processGeneration) return null;
     return this.cachedStatus;
+  }
+
+  /** Opaque token tied to this BinaryBridge instance and current process generation. */
+  getStatusCacheToken(): object | null {
+    return this.isAlive() ? this.statusCacheToken : null;
+  }
+
+  /** True while this child process is actively executing its initial configure handshake. */
+  isStarting(): boolean {
+    return (
+      this.isAlive() &&
+      !this.configured &&
+      (this._configurePromise !== null || this.explicitConfigureInFlight > 0)
+    );
+  }
+
+  /**
+   * Standalone readiness state:
+   * - `"ready"` once configure has completed on a live child;
+   * - `"starting"` only while initial configure is actively running;
+   * - `"not_started"` when no child is alive or an idle crash-respawned child
+   *   has not started configuring yet.
+   */
+  getStartupState(): "not_started" | "starting" | "ready" {
+    if (!this.isAlive()) return "not_started";
+    if (this.configured) return "ready";
+    return this.isStarting() ? "starting" : "not_started";
   }
 
   /**
@@ -1032,8 +1074,12 @@ export class BinaryBridge implements AftProjectTransport {
   }
 
   /** Seed the plugin-side cache from the direct `status` cold path. */
-  cacheStatusSnapshot(snapshot: StatusSnapshot): void {
+  cacheStatusSnapshot(snapshot: StatusSnapshot, expectedToken?: unknown): void {
+    if (expectedToken !== undefined) {
+      if (!this.isAlive() || expectedToken !== this.statusCacheToken) return;
+    }
     this.cachedStatus = snapshot;
+    this.cachedStatusGeneration = this.processGeneration;
   }
 
   /** Capture the host registration fact once without restarting a bridge created before registration. */
@@ -1334,14 +1380,22 @@ export class BinaryBridge implements AftProjectTransport {
                   );
                 }
                 this.configured = true;
+                this.notifyProcessActivated();
               } catch (error) {
                 if (sessionIdForConfigure)
                   this.configureWarningClients.delete(sessionIdForConfigure);
                 throw error;
               } finally {
+                const failedBeforeConfigured = !this.configured;
                 this._configurePromise = null;
+                if (failedBeforeConfigured && this.isAlive()) {
+                  // Child is alive again without configure in flight — notify
+                  // state change so Location footers leave `AFT starting…`.
+                  this.notifyProcessActivated();
+                }
               }
             })();
+            this.notifyProcessActivated();
           }
 
           await waitForSharedWork(
@@ -1402,118 +1456,145 @@ export class BinaryBridge implements AftProjectTransport {
         options?.keepBridgeOnTimeout === true;
 
       const child = this.process;
-      const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const wireBudgetMs = requireTimeToDispatch();
-        // A timeout settles only this request. It never kills the child or
-        // rejects other requests: one slow call says nothing about the calls
-        // of other sessions sharing this child, and a child that is truly
-        // hung is caught by the hang watchdog, which watches its silence.
-        const expire = () => {
-          const entry = this.pending.get(id);
-          if (!entry) return;
-          const remaining = deadline.remaining();
-          if (remaining > 0) {
-            entry.timer = this.clock.setTimeout(expire, Math.min(remaining, DEADLINE_POLL_MS));
-            return;
-          }
-          if (
-            keepBridgeOnTimeout &&
-            !deadline.resumed &&
-            this.holdForLateShellReply(id, entry, effectiveTimeoutMs, requestSessionId)
-          ) {
-            return;
-          }
-          this.pending.delete(id);
-          this.clock.clearTimeout(entry.timer);
-          entry.onSettled?.();
-
-          const timeoutMsg = `Request "${command}" (id=${id}) timed out after ${effectiveTimeoutMs}ms — bridge kept warm`;
-          if (requestSessionId) {
-            this.sessionWarnVia(requestSessionId, timeoutMsg);
-          } else {
-            this.warnVia(timeoutMsg);
-          }
-
-          if (keepBridgeOnTimeout) {
-            entry.reject(
-              new BridgeTransportTimeoutError(
-                command,
-                effectiveTimeoutMs,
-                `${this.errorPrefix} Request "${command}" (id=${id}) timed out after ${effectiveTimeoutMs}ms`,
-                deadline.resumed && SHELL_TASK_COMMANDS.has(command)
-                  ? { kind: "unknown" }
-                  : undefined,
-              ),
-            );
-            return;
-          }
-          entry.reject(
-            new Error(
-              command === "tool_call" && toolMayChangeState(params.name, params.arguments)
-                ? `${this.errorPrefix} request "${command}" timed out after ${effectiveTimeoutMs}ms (bridge busy/under load). ${MUTATION_TIMEOUT_GUIDANCE}`
-                : `${this.errorPrefix} request "${command}" timed out after ${effectiveTimeoutMs}ms (bridge busy/under load); bridge kept warm — retry. A timed-out mutation may still complete; inspect before repeating it.`,
-            ),
-          );
-        };
-        const timer = this.clock.setTimeout(expire, Math.min(wireBudgetMs, DEADLINE_POLL_MS));
-
-        const entry: PendingRequest = {
-          resolve,
-          reject,
-          timer,
-          budgetMs: wireBudgetMs,
-          onProgress: options?.onProgress,
-          command,
-          tool,
-          generation: this.processGeneration,
-        };
-        this.pending.set(id, entry);
-
-        if (!child?.stdin?.writable) {
-          this.pending.delete(id);
-          this.clock.clearTimeout(timer);
-          const error = new BridgeTransportUnavailableError(
-            `${this.errorPrefix} stdin not writable for command "${command}"`,
-          );
-          reject(error);
-          if (this.process === child) this.invalidateTransportProcess(error);
-          return;
+      const isExplicitInitialConfigure =
+        command === "configure" && !this.configured && options?.markConfiguredOnSuccess !== false;
+      if (isExplicitInitialConfigure) {
+        this.explicitConfigureInFlight += 1;
+        if (this.explicitConfigureInFlight === 1) {
+          this.notifyProcessActivated();
         }
+      }
 
-        this.recordAwaitingReply(id, wireBudgetMs, tool, requestSessionId);
-        const handleWriteFailure = (cause: unknown): void => {
-          const writeError = cause instanceof Error ? cause : new Error(String(cause));
-          const error = new BridgeTransportUnknownOutcomeError(
-            `${this.errorPrefix} Failed to write to stdin: ${writeError.message}`,
-            { cause: writeError },
-          );
-          const entry = this.pending.get(id);
-          if (entry) {
+      let response: Record<string, unknown>;
+      let explicitConfigureSucceeded = false;
+      try {
+        response = await new Promise<Record<string, unknown>>((resolve, reject) => {
+          const wireBudgetMs = requireTimeToDispatch();
+          // A timeout settles only this request. It never kills the child or
+          // rejects other requests: one slow call says nothing about the calls
+          // of other sessions sharing this child, and a child that is truly
+          // hung is caught by the hang watchdog, which watches its silence.
+          const expire = () => {
+            const entry = this.pending.get(id);
+            if (!entry) return;
+            const remaining = deadline.remaining();
+            if (remaining > 0) {
+              entry.timer = this.clock.setTimeout(expire, Math.min(remaining, DEADLINE_POLL_MS));
+              return;
+            }
+            if (
+              keepBridgeOnTimeout &&
+              !deadline.resumed &&
+              this.holdForLateShellReply(id, entry, effectiveTimeoutMs, requestSessionId)
+            ) {
+              return;
+            }
             this.pending.delete(id);
             this.clock.clearTimeout(entry.timer);
             entry.onSettled?.();
-            entry.reject(error);
-          }
-          if (this.process === child) this.invalidateTransportProcess(error);
-        };
-        try {
-          child.stdin.write(line, (err) => {
-            if (err) handleWriteFailure(err);
-          });
-        } catch (err) {
-          handleWriteFailure(err);
-        }
-        if (this.pending.has(id)) {
-          entry.onSettled = this.listenForRequestAbort(id, options?.abortSignal);
-        }
-      });
 
-      if (
-        command === "configure" &&
-        response.success === true &&
-        options?.markConfiguredOnSuccess !== false
-      ) {
-        this.configured = true;
+            const timeoutMsg = `Request "${command}" (id=${id}) timed out after ${effectiveTimeoutMs}ms — bridge kept warm`;
+            if (requestSessionId) {
+              this.sessionWarnVia(requestSessionId, timeoutMsg);
+            } else {
+              this.warnVia(timeoutMsg);
+            }
+
+            if (keepBridgeOnTimeout) {
+              entry.reject(
+                new BridgeTransportTimeoutError(
+                  command,
+                  effectiveTimeoutMs,
+                  `${this.errorPrefix} Request "${command}" (id=${id}) timed out after ${effectiveTimeoutMs}ms`,
+                  deadline.resumed && SHELL_TASK_COMMANDS.has(command)
+                    ? { kind: "unknown" }
+                    : undefined,
+                ),
+              );
+              return;
+            }
+            entry.reject(
+              new Error(
+                command === "tool_call" && toolMayChangeState(params.name, params.arguments)
+                  ? `${this.errorPrefix} request "${command}" timed out after ${effectiveTimeoutMs}ms (bridge busy/under load). ${MUTATION_TIMEOUT_GUIDANCE}`
+                  : `${this.errorPrefix} request "${command}" timed out after ${effectiveTimeoutMs}ms (bridge busy/under load); bridge kept warm — retry. A timed-out mutation may still complete; inspect before repeating it.`,
+              ),
+            );
+          };
+          const timer = this.clock.setTimeout(expire, Math.min(wireBudgetMs, DEADLINE_POLL_MS));
+
+          const entry: PendingRequest = {
+            resolve,
+            reject,
+            timer,
+            budgetMs: wireBudgetMs,
+            onProgress: options?.onProgress,
+            command,
+            tool,
+            generation: this.processGeneration,
+          };
+          this.pending.set(id, entry);
+
+          if (!child?.stdin?.writable) {
+            this.pending.delete(id);
+            this.clock.clearTimeout(timer);
+            const error = new BridgeTransportUnavailableError(
+              `${this.errorPrefix} stdin not writable for command "${command}"`,
+            );
+            reject(error);
+            if (this.process === child) this.invalidateTransportProcess(error);
+            return;
+          }
+
+          this.recordAwaitingReply(id, wireBudgetMs, tool, requestSessionId);
+          const handleWriteFailure = (cause: unknown): void => {
+            const writeError = cause instanceof Error ? cause : new Error(String(cause));
+            const error = new BridgeTransportUnknownOutcomeError(
+              `${this.errorPrefix} Failed to write to stdin: ${writeError.message}`,
+              { cause: writeError },
+            );
+            const entry = this.pending.get(id);
+            if (entry) {
+              this.pending.delete(id);
+              this.clock.clearTimeout(entry.timer);
+              entry.onSettled?.();
+              entry.reject(error);
+            }
+            if (this.process === child) this.invalidateTransportProcess(error);
+          };
+          try {
+            child.stdin.write(line, (err) => {
+              if (err) handleWriteFailure(err);
+            });
+          } catch (err) {
+            handleWriteFailure(err);
+          }
+          if (this.pending.has(id)) {
+            entry.onSettled = this.listenForRequestAbort(id, options?.abortSignal);
+          }
+        });
+        if (
+          command === "configure" &&
+          response.success === true &&
+          options?.markConfiguredOnSuccess !== false
+        ) {
+          this.configured = true;
+          explicitConfigureSucceeded = true;
+        }
+      } finally {
+        if (isExplicitInitialConfigure) {
+          this.explicitConfigureInFlight = Math.max(0, this.explicitConfigureInFlight - 1);
+          if (explicitConfigureSucceeded) {
+            this.notifyProcessActivated();
+          } else if (!this.configured && this.explicitConfigureInFlight === 0 && this.isAlive()) {
+            // Explicit configure failed/timed out while the child stayed alive:
+            // notify state transition back to `not_started` so footers do not
+            // remain stuck at `AFT starting…`.
+            this.notifyProcessActivated();
+          }
+        } else if (explicitConfigureSucceeded) {
+          this.notifyProcessActivated();
+        }
       }
 
       return response;
@@ -1628,6 +1709,7 @@ export class BinaryBridge implements AftProjectTransport {
     const snapshot = frame.snapshot;
     if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return;
     this.cachedStatus = snapshot as StatusSnapshot;
+    this.cachedStatusGeneration = this.processGeneration;
     // Status-changed frames arrive frequently (every Tier-2 completion,
     // semantic progress tick, watcher refresh). Logging each one floods the
     // plugin log, so this cache update is intentionally silent.
@@ -1650,11 +1732,18 @@ export class BinaryBridge implements AftProjectTransport {
   /** Kill the child process and reject all pending requests. */
   async shutdown(): Promise<void> {
     this._shuttingDown = true;
+    const hadProcess = this.process !== null;
     this.spawnedBinaryFingerprint = null;
+    this.configured = false;
+    this.cachedStatus = null;
+    this.statusCacheToken = {};
     this.resetHangWatchdog();
     this.clearRestartResetTimer();
     this.clearRestartTimer();
     this.configureWarningClients.clear();
+    if (hadProcess) {
+      this.notifyProcessLost();
+    }
     this.rejectAllPending(
       new BridgeTransportUnknownOutcomeError(`${this.errorPrefix} Bridge shutting down`),
     );
@@ -1725,10 +1814,16 @@ export class BinaryBridge implements AftProjectTransport {
   private async replaceCurrentBinary(newBinaryPath: string): Promise<void> {
     this.binaryPath = newBinaryPath;
     this.configured = false;
+    this.cachedStatus = null;
+    this.statusCacheToken = {};
     this.spawnedBinaryFingerprint = null;
     this.lastBinaryFingerprintCheckAt = 0;
     this._retiringDueToBinaryChange = false;
     this.clearRestartResetTimer();
+    const hadProcess = this.process !== null;
+    if (hadProcess) {
+      this.notifyProcessLost();
+    }
     this.rejectAllPending(
       new BridgeTransportUnknownOutcomeError(
         `${this.errorPrefix} Bridge restarting with updated binary: ${newBinaryPath}`,
@@ -1972,6 +2067,8 @@ export class BinaryBridge implements AftProjectTransport {
 
     this.process = child;
     this.processGeneration += 1;
+    this.cachedStatus = null;
+    this.statusCacheToken = {};
     this.recordSpawnedBinaryFingerprint();
     this.lastBinaryFingerprintCheckAt = Date.now();
     this.stdoutPending = [];
@@ -1985,6 +2082,28 @@ export class BinaryBridge implements AftProjectTransport {
     // by an auto-restart with nothing in flight is released right away.
     this.processLoopReferenced = true;
     this.syncEventLoopHold();
+  }
+
+  private notifyProcessActivated(): void {
+    if (!this.onProcessActivated) return;
+    try {
+      this.onProcessActivated(this);
+    } catch (err) {
+      this.warnVia(
+        `process activation listener threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private notifyProcessLost(): void {
+    if (!this.onProcessLost) return;
+    try {
+      this.onProcessLost(this);
+    } catch (err) {
+      this.warnVia(
+        `process loss listener threw: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   private pushStderrLine(line: string): void {
@@ -2547,12 +2666,15 @@ export class BinaryBridge implements AftProjectTransport {
   private forgetDeadChildState(): void {
     this.spawnedBinaryFingerprint = null;
     this.configured = false;
+    this.cachedStatus = null;
+    this.statusCacheToken = {};
     this.clearRestartResetTimer();
     this.resetHangWatchdog();
     // Completion frames can no longer arrive from the old child. Holding its
     // task IDs would block idle eviction; persisted completions can be
     // recovered by the next child without keeping the old child pinned.
     this.outstandingBackgroundTaskIds.clear();
+    this.notifyProcessLost();
   }
 
   private handleCrash(cause?: Error): void {

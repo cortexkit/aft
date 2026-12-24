@@ -12,7 +12,7 @@
     "scope_warnings": [
       "src/generated → no files"
     ],
-    "hint": "Hint: JS/TS function patterns need params and body. Try: \"function $NAME($$$) { $$$ }\" (or `export async function ...`).",
+    "hint": "Hint: a line that the tool adds below the result.",
     "dry_run": true
   },
   "ctx": {

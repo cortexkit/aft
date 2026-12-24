@@ -3272,7 +3272,7 @@ async fn finish(
                 .and(call.ledger_key.clone());
             // Shell scope answers remain call-bound, just like a direct shell
             // retry. Only filesystem scopes become standing AFT grants.
-            let scope = scope && prep.grant.file().is_some();
+            let scope = scope && may_be_saved(&prep.grant).await;
             let grant = if scope {
                 let Some(grant) = advertised_scope(prep) else {
                     discard(call, prep).await;
@@ -3371,6 +3371,21 @@ async fn finish(
             }
         }
     }
+}
+
+/// Whether an answer for `grant` may become a standing AFT grant. A shell
+/// approval never does. A file permission through `/proc/self` or its kin does
+/// not either: it names another folder in every process, so its answer covers
+/// the asking call only.
+async fn may_be_saved(grant: &Permission) -> bool {
+    let Some(file) = grant.file() else {
+        return false;
+    };
+    let path = file.path.clone();
+    // Following links can wait on a slow disk.
+    tokio::task::spawn_blocking(move || !aft_base::path_resolution::differs_per_process(&path))
+        .await
+        .unwrap_or(false)
 }
 
 fn presence_answer(call: &HeldCall, grant: &Permission) -> Hold {
@@ -3710,6 +3725,10 @@ async fn reconcile_scope_answer(
         &reply,
         ctx.config_unpinned().approvals.card_check,
     ) {
+        return None;
+    }
+    if !may_be_saved(&prep.grant).await {
+        // Nothing to save. The answer stays on its call, whose retry runs once.
         return None;
     }
     let grant = advertised_scope(&prep)?;

@@ -699,7 +699,7 @@ fn unreadable_code_files_and_signal_traps_keep_known_absolute_targets() {
     for (line, expected) in [
         (
             "source /proc/self/fd/0 > /usr/aft-known; touch relative",
-            vec![known.clone()],
+            vec![(PathBuf::from("/proc/self/fd/0"), Read), known.clone()],
         ),
         (
             "trap 'cd /' USR1; touch /usr/aft-known; touch relative",

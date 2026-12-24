@@ -50,6 +50,7 @@ pub struct SequenceMatch {
 }
 
 /// Convert smart quotes, dash variants, ellipsis, and NBSP to their ASCII forms; mirrors `patch-parser.ts:207-214`.
+// Ported from OpenCode's patch module (MIT, licenses/opencode.txt).
 pub fn normalize_unicode(input: &str) -> String {
     #[cfg(any(test, feature = "test-support"))]
     NORMALIZED_LINE_ALLOCATIONS.with(|count| count.set(count.get() + 1));
@@ -140,6 +141,7 @@ pub fn has_reflow_content(input: &str) -> bool {
 /// search is [`normalized_sequence_match`]'s Knuth-Morris-Pratt scan over
 /// lines, so it stays linear in file plus pattern lines where trying every
 /// start cost file lines × pattern lines on repetitive files.
+// Ported from OpenCode's patch module (MIT, licenses/opencode.txt); the search itself is ours.
 pub fn try_match<F>(
     lines: &[&str],
     pattern: &[&str],
@@ -507,6 +509,7 @@ fn unique_match(
     Ok(first)
 }
 
+// The exact, rstrip, trim and Unicode tiers are ported from OpenCode's patch module (MIT, licenses/opencode.txt).
 pub fn seek_sequence_tiered_checked(
     lines: &[&str],
     pattern: &[&str],

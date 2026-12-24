@@ -125,6 +125,16 @@ async fn until_fallback<F: std::future::Future>(
     }
 }
 
+/// Call only where an Open is being skipped. Each promoted command whose
+/// reply was sent before its Open then logs one line, so they can be counted.
+fn log_open_skipped(key: &str, fallback: Option<&CancellationToken>) {
+    if fallback.is_some_and(CancellationToken::is_cancelled) {
+        log::info!(
+            "awaited-work open not sent for {key}: the promotion reply went out first; its completion is delivered as an ordinary notice"
+        );
+    }
+}
+
 struct DaemonWire {
     consumer: Arc<SubcConsumer>,
     management: RouteHandle,
@@ -821,6 +831,9 @@ impl Promotion {
                 .open_with_fallback(registry, key, promotes, Some(self.fallback.clone()))
                 .await;
         }
+        if promotes {
+            log_open_skipped(key, Some(&self.fallback));
+        }
         false
     }
 }
@@ -925,6 +938,9 @@ impl Candidate {
         } else {
             None
         };
+        if gate.is_none() {
+            log_open_skipped(key, fallback.as_ref());
+        }
         let mut outcome = OpenOutcome::NotOpened;
         if let Some(wire) = self.service.wire().filter(|_| gate.is_some()) {
             let open = OpenReplay {
@@ -956,7 +972,8 @@ impl Candidate {
                         log::warn!("{} refused for {key}: {code}", request.method())
                     }
                     Err(Failure::Transport(error)) => {
-                        log::debug!("{} transport failed for {key}: {error}", request.method())
+                        log::debug!("{} transport failed for {key}: {error}", request.method());
+                        log_open_skipped(key, fallback.as_ref());
                     }
                     Err(Failure::Unknown(error)) => {
                         log::warn!("{} outcome unknown for {key}: {error}", request.method());

@@ -261,6 +261,7 @@ async fn a_deferred_success_submits_no_outcome_write() {
             root: root.clone(),
             session_id: "session".into(),
             bare_name: "inspect".into(),
+            watch: None,
             format_context: Default::default(),
             bind_trust: BindTrust::Untrusted,
             pending: crate::response_finalize::PendingResponse::polling(

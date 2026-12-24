@@ -1,0 +1,368 @@
+{
+  "vocabulary_sha256": "59fdba177984d491abb04f9218ac8c6e9e2f0ee7472b1cc21a189180b467c3c1",
+  "repository": "cortexkit/aft",
+  "cases": [
+    {
+      "path": "pulls",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "pulls",
+      "query": {
+        "state": "all",
+        "head": "a:b"
+      },
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "compare/a...b",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "compare/v1.0:main...fork:topic",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "git/trees/0123456789abcdef0123456789abcdef01234567:crates",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "check-suites/5",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "actions/runs/5/attempts/1",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "contents/.github/workflows",
+      "query": {
+        "ref": "x"
+      },
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "branches/main",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "commits/0123456789abcdef0123456789abcdef01234567/pulls",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "unsupported/path",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "issues/42",
+      "query": {
+        "page": "2"
+      },
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "pulls/7/files",
+      "query": {
+        "state": "all"
+      },
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/a",
+      "query": {},
+      "expected": "github.repo.read_other"
+    },
+    {
+      "path": "",
+      "query": {},
+      "expected": "github.repo.get"
+    },
+    {
+      "path": "actions/cache/usage",
+      "query": {},
+      "expected": "github.actions.cache.usage"
+    },
+    {
+      "path": "actions/caches",
+      "query": {},
+      "expected": "github.actions.caches.list"
+    },
+    {
+      "path": "actions/jobs/42",
+      "query": {},
+      "expected": "github.actions.job.get"
+    },
+    {
+      "path": "actions/jobs/42/logs",
+      "query": {},
+      "expected": "github.actions.job_log"
+    },
+    {
+      "path": "actions/runs/42/artifacts",
+      "query": {},
+      "expected": "github.actions.run.artifacts"
+    },
+    {
+      "path": "actions/runs/42/attempts/7/jobs",
+      "query": {},
+      "expected": "github.actions.run.attempt_jobs"
+    },
+    {
+      "path": "actions/runs/42",
+      "query": {},
+      "expected": "github.actions.run.get"
+    },
+    {
+      "path": "actions/runs/42/jobs",
+      "query": {},
+      "expected": "github.actions.run.jobs"
+    },
+    {
+      "path": "actions/runs",
+      "query": {},
+      "expected": "github.actions.runs.list"
+    },
+    {
+      "path": "actions/workflows/main",
+      "query": {},
+      "expected": "github.actions.workflow.get"
+    },
+    {
+      "path": "actions/workflows/main/runs",
+      "query": {},
+      "expected": "github.actions.workflow.runs"
+    },
+    {
+      "path": "actions/workflows",
+      "query": {},
+      "expected": "github.actions.workflows.list"
+    },
+    {
+      "path": "commits/main/check-runs",
+      "query": {},
+      "expected": "github.commit.check_runs"
+    },
+    {
+      "path": "commits/main",
+      "query": {},
+      "expected": "github.commit.get"
+    },
+    {
+      "path": "commits/main/status",
+      "query": {},
+      "expected": "github.commit.status"
+    },
+    {
+      "path": "git/matching-refs/heads/main",
+      "query": {},
+      "expected": "github.git.matching_refs"
+    },
+    {
+      "path": "issues/7",
+      "query": {},
+      "expected": "github.issue.get"
+    },
+    {
+      "path": "issues/comments/42",
+      "query": {},
+      "expected": "github.issue_comment.get"
+    },
+    {
+      "path": "issues/7/comments",
+      "query": {},
+      "expected": "github.issue_comments.list"
+    },
+    {
+      "path": "issues/7/comments",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.issue_comments.list"
+    },
+    {
+      "path": "issues/7/events",
+      "query": {},
+      "expected": "github.issue_events.list"
+    },
+    {
+      "path": "issues/7/events",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.issue_events.list"
+    },
+    {
+      "path": "issues/7/timeline",
+      "query": {},
+      "expected": "github.issue_timeline.list"
+    },
+    {
+      "path": "issues/7/timeline",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.issue_timeline.list"
+    },
+    {
+      "path": "pulls/7/commits",
+      "query": {},
+      "expected": "github.pull_request.commits"
+    },
+    {
+      "path": "pulls/7/commits",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.pull_request.commits"
+    },
+    {
+      "path": "pulls/7/files",
+      "query": {},
+      "expected": "github.pull_request.files"
+    },
+    {
+      "path": "pulls/7/files",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.pull_request.files"
+    },
+    {
+      "path": "pulls/7",
+      "query": {},
+      "expected": "github.pull_request.get"
+    },
+    {
+      "path": "pulls/7/comments",
+      "query": {},
+      "expected": "github.pull_request.review_comments"
+    },
+    {
+      "path": "pulls/7/comments",
+      "query": {
+        "page": "2",
+        "per_page": "100"
+      },
+      "expected": "github.pull_request.review_comments"
+    },
+    {
+      "path": "stacks/7",
+      "query": {},
+      "expected": "github.stack.get"
+    },
+    {
+      "path": "contents/.github/workflows/main",
+      "query": {},
+      "expected": "github.workflow_file.get"
+    },
+    {
+      "path": "branches/feature%2Ftopic",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "compare/main...feature%2Fx",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/a%5Cb",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/a\\b",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/..",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/%2e%2E/secrets",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/./a",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/%2e",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/a%00",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/a%0Ab",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/%7f",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents//a",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "contents/",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/a",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "https://api.github.com/repos/other/repo",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "host:80/issues",
+      "query": {},
+      "expected": "refused"
+    },
+    {
+      "path": "git/trees/0123456789abcdef0123456789abcdef01234567%3Acrates",
+      "query": {},
+      "expected": "refused"
+    }
+  ]
+}

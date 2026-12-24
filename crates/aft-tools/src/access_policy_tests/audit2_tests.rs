@@ -405,6 +405,35 @@ fn audit2_foreign_registered_scratch_cannot_be_read_written_or_deleted() {
     assert!(crate::commands::read::handle_read(&own, &f.ctx).success);
 }
 
+/// The process number in the resolved path goes to another process later, so
+/// the host must not save it. A link that leaves the process folder is an
+/// ordinary folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn audit2_a_process_folder_ask_offers_nothing_to_save() {
+    let f = Fixture::new();
+    let _route = f.plugin();
+    let ask = |path: &str| {
+        let refused = f
+            .ctx
+            .validate_read_path("audit2", "audit-session", Path::new(path))
+            .unwrap_err();
+        refused.data["asks"][0].clone()
+    };
+    let process = ask("/proc/self/status");
+    let folder = format!("/proc/{}", std::process::id());
+    let pattern = process["patterns"][0].as_str().unwrap();
+    assert!(pattern.starts_with(&folder), "{process}");
+    assert_eq!(process["always"], json!([]));
+    // `/proc` holds the folders of all processes.
+    let all = ask("/proc");
+    assert_eq!(all["patterns"], json!(["/proc/*"]));
+    assert_eq!(all["always"], json!([]));
+    let through = ask("/proc/self/root/usr");
+    assert_eq!(through["always"], through["patterns"]);
+    assert_eq!(through["path"], "/usr");
+}
+
 #[test]
 fn audit2_temp_sqlite_files_refuse_before_read_write_or_delete() {
     let f = Fixture::new();

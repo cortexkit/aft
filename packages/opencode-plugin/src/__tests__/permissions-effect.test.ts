@@ -50,6 +50,21 @@ describe("runAsk + Promise", () => {
     await expect(runAsk(denied)).rejects.toThrow("Permission denied: bash deny rule");
   });
 
+  // OpenCode 1.14.0 to 1.15.4 return an Effect, which only its runtime runs.
+  test("an ask that isn't a Promise is refused, not taken for a yes", async () => {
+    let ran = false;
+    const effect = {
+      _tag: "Effect",
+      run: () => {
+        ran = true;
+      },
+    };
+    const ctx = makeMockContext((() => effect) as unknown as ToolContext["ask"]);
+    expect(await askEditPermission(ctx, ["src/foo.ts"])).toContain("OpenCode 1.15.5 or newer");
+    expect(await askGrepPermission(ctx, "TODO")).toContain("OpenCode 1.15.5 or newer");
+    expect(ran).toBe(false);
+  });
+
   test("askEditPermission returns undefined when ask resolves", async () => {
     const ctx = makeMockContext(async () => {});
     const result = await askEditPermission(ctx, ["src/foo.ts"]);

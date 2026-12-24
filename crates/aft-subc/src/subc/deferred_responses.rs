@@ -42,6 +42,13 @@ pub(super) enum DeferredSetupOutcome {
     },
 }
 
+/// What the end of its route needs from a deferred `bash_watch` call.
+pub(super) struct DeferredWatch {
+    pub(super) signal: Arc<crate::commands::bash_watch::YieldSignal>,
+    /// The route's identity, to finish the watch's reply after the route is gone.
+    pub(super) identity: RouteIdentity,
+}
+
 pub struct PendingSubcResponse {
     pub(super) io_budget: Option<crate::bounded_io::Budget>,
     pub(super) route: RouteChannel,
@@ -55,7 +62,10 @@ pub struct PendingSubcResponse {
     pub(super) bind_trust: BindTrust,
     pub(super) pending: PendingResponse,
     pub(super) ledger_key: Option<crate::db::call_ledger::Key>,
+    /// Set when the reply is still owed after the route has ended.
     pub(super) custody_identity: Option<RouteIdentity>,
+    /// Set for a keyed watch that `tool.yield` can hand back.
+    pub(super) watch: Option<DeferredWatch>,
     pub(super) surface_downgraded: bool,
     pub(super) phase_trace: PhaseTrace,
     /// When the deferred response was handed to the module loop.
@@ -217,6 +227,39 @@ impl PendingSubcResponses {
         });
         self.refresh_poll_interval();
         cancelled
+    }
+
+    /// Decide who answers the watches of a route that ended. A held watch keeps
+    /// waiting and settles its own ledger row, as after an AFT restart, so its
+    /// call is no longer tracked. A watch that isn't held is asked to end as if
+    /// it had been handed back for a message. Its reply settles the row.
+    pub(super) fn end_route_watches(
+        &mut self,
+        route: RouteChannel,
+        active: &ActiveToolCalls,
+        metrics: &DispatchPathMetrics,
+        ledger: Option<&tool_provider::LedgerEdge>,
+    ) {
+        self.entries.retain_mut(|entry| {
+            if entry.route != route || entry.custody_identity.is_some() {
+                return true;
+            }
+            let Some(watch) = &entry.watch else {
+                return true;
+            };
+            if !crate::commands::bash_watch::restart::watch_route_ended(&watch.signal) {
+                entry.custody_identity = Some(watch.identity.clone());
+                watch.signal.request();
+                return true;
+            }
+            finish_active_tool_call(active, route, entry.corr);
+            metrics.step_order.terminal_reply(route, entry.corr);
+            if let Some(ledger) = ledger {
+                ledger.forget_call(route, entry.corr);
+            }
+            false
+        });
+        self.refresh_poll_interval();
     }
 
     pub(super) fn drain_route(

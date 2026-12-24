@@ -1,0 +1,23 @@
+[
+  {
+    "name": "ast-grep pattern preprocessing, port in src/ast_grep_lang.rs",
+    "version": "0.41.1",
+    "license": "MIT",
+    "source": "https://github.com/ast-grep/ast-grep/tree/0.41.1",
+    "text_file": "ast-grep.txt"
+  },
+  {
+    "name": "codegraph type lookup for C++ receivers, port in src/callgraph_store/dispatch_type_hints.rs",
+    "version": "2026-05-27 (c0cf9c1)",
+    "license": "MIT",
+    "source": "https://github.com/colbymchenry/codegraph/blob/c0cf9c1e7d80475e32e03c298f9e5807b59033e9/src/resolution/name-matcher.ts",
+    "text_file": "codegraph.txt"
+  },
+  {
+    "name": "OpenCode line matching for edits and patches, port in src/fuzzy_match.rs and src/line_matcher.rs",
+    "version": "2026-03",
+    "license": "MIT",
+    "source": "https://github.com/anomalyco/opencode",
+    "text_file": "opencode.txt"
+  }
+]
