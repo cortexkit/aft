@@ -1392,6 +1392,16 @@ pub fn spawn_with_secrets(
         Ok(shims) => shims,
         Err(error) => return Response::error(request_id, "child_environment_unavailable", error),
     };
+    #[cfg(unix)]
+    let zsh_startup = match pty
+        .then(|| {
+            crate::agent_child_env::terminal_history::ZshStartup::install(&child_storage_root)
+        })
+        .transpose()
+    {
+        Ok(startup) => startup,
+        Err(error) => return Response::error(request_id, "child_environment_unavailable", error),
+    };
     // The ticket lets this command's `gh` shim relay bot writes for the
     // session that spawned it. Dropping it on any early return revokes it; a
     // spawned task's terminal transition revokes it after `bind_task`.
@@ -1558,12 +1568,18 @@ pub fn spawn_with_secrets(
                     }
                 }
             }
-            if let Some(shims) = worker_shims.as_ref() {
-                if let Err(error) = shims.grant_execution(&mut plan) {
-                    plan.cleanup_unspawned();
-                    let _ = persistence::delete_resolved_task(&task);
-                    return Response::error(request_id, "sandbox_unavailable", error);
-                }
+            let granted = worker_shims
+                .as_ref()
+                .map_or(Ok(()), |shims| shims.grant_execution(&mut plan))
+                .and_then(|()| {
+                    zsh_startup
+                        .as_ref()
+                        .map_or(Ok(()), |startup| startup.grant_read(&mut plan))
+                });
+            if let Err(error) = granted {
+                plan.cleanup_unspawned();
+                let _ = persistence::delete_resolved_task(&task);
+                return Response::error(request_id, "sandbox_unavailable", error);
             }
             let root = project_root.as_deref().unwrap_or(&workdir);
             provision_worker_read_broker(
@@ -1782,6 +1798,12 @@ pub fn spawn_with_secrets(
     let spawn_result = if let Some(result) = remote_result {
         result
     } else if pty {
+        #[cfg(unix)]
+        if let Some(startup) = &zsh_startup {
+            startup.mark(&mut env);
+        }
+        #[cfg(windows)]
+        crate::agent_child_env::terminal_history::mark(&mut env);
         // A PTY always runs in the background, so it always takes a slot.
         ctx.bash_background().spawn_pty_with_shell_typed(
             spawn_plan,

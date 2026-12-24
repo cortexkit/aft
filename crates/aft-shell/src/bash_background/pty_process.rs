@@ -458,7 +458,7 @@ fn try_spawn_pty(
     #[cfg(windows)] memory_file_gate: bool,
     #[cfg(windows)] memory_cmd_waiter: bool,
 ) -> Result<PtyRuntime, PtySpawnError> {
-    let (command, _report) = crate::sandbox_spawn::pty_command_for_plan(
+    let (mut command, _report) = crate::sandbox_spawn::pty_command_for_plan(
         spawn_plan,
         program,
         args,
@@ -466,6 +466,7 @@ fn try_spawn_pty(
         workdir,
         env,
     )?;
+    crate::agent_child_env::terminal_history::apply(&mut command, env);
     #[cfg(unix)]
     {
         io_handles.launch_report = _report;
@@ -474,7 +475,6 @@ fn try_spawn_pty(
     // the gate always receives the token it compares against.
     #[cfg(unix)]
     let command = {
-        let mut command = command;
         command.env_remove(super::pty_launch_gate::TOKEN_ENV);
         if let Some(token) = launch_token {
             command.env(super::pty_launch_gate::TOKEN_ENV, token);
