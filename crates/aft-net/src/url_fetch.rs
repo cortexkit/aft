@@ -757,10 +757,15 @@ fn download_to_cache(
     };
 
     let content_file = content_path(storage_dir, &hash, &meta.extension);
-    atomic_write(&content_file, &body, &options)?;
     let meta_bytes = serde_json::to_vec(&meta).map_err(|error| {
         UrlFetchError::new(format!("Failed to encode URL cache metadata: {error}"))
     })?;
+    // Shared among downloads: it only keeps the cleanup from removing one of
+    // the two files as an expired document's.
+    let _saving = cache_cleanup::CACHE_FILES
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    atomic_write(&content_file, &body, &options)?;
     atomic_write(&meta_file, &meta_bytes, &options)?;
     Ok(CachedDocument {
         path: content_file,

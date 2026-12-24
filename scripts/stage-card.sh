@@ -237,6 +237,11 @@ if [ "$SKIP_BUILD" -eq 0 ] && [ "$CARD_REVISION" != "$AFT_BUILD_GIT_SHA" ]; then
 fi
 HASH="$(shasum -a 256 "$TMP" | awk '{print $1}')"
 CARD="ck-aft.${HASH:0:16}"
+# Asked of $TMP, like the storage floor, so the staged card itself never runs.
+if ! ck_aft_write_format_versions "$STAGING" "$CARD" "$TMP"; then
+  rm -f "$TMP"
+  exit 2
+fi
 mv "$TMP" "$STAGING/$CARD"
 # The sidecar is written from the final name so `shasum -c` matches as-is.
 # The placer verifies `$CARD.sha256`; the `.postsign` copy keeps the name
@@ -248,7 +253,6 @@ mv "$TMP" "$STAGING/$CARD"
 if [ "$SKIP_BUILD" -eq 0 ]; then
   git rev-parse HEAD > "$STAGING/$CARD.source"
 fi
-ck_aft_write_format_versions "$STAGING" "$CARD" "${CARD_REVISION:-HEAD}" || exit 2
 # Owner declaration of the current card, so the placement gate reads it as
 # declared rather than inferring the newest card from mtimes. One shasum-shaped
 # line plus a UTC stamp; the gate treats it as inert if absent.
