@@ -54,7 +54,7 @@ impl AppContext {
 
     pub fn build_status_snapshot_for_session(&self, session_id: &str) -> StatusPayload {
         self.build_status_snapshot_with_counts(
-            session_id,
+            Some(session_id),
             self.status_bar_count_values(),
             StatusSnapshotKind::Explicit,
         )
@@ -64,7 +64,7 @@ impl AppContext {
     pub(crate) fn try_build_status_snapshot(&self) -> Option<StatusPayload> {
         let counts = self.try_status_bar_count_values()?;
         Some(self.build_status_snapshot_with_counts(
-            DEFAULT_SESSION_ID,
+            Some(DEFAULT_SESSION_ID),
             counts,
             StatusSnapshotKind::Explicit,
         ))
@@ -72,7 +72,7 @@ impl AppContext {
 
     pub(crate) fn try_build_status_push_snapshot(&self) -> Option<StatusPayload> {
         let counts = self.try_status_bar_count_values()?;
-        Some(self.build_status_push_snapshot(DEFAULT_SESSION_ID, counts))
+        Some(self.build_status_push_snapshot(None, counts))
     }
 
     /// Passive requests need a reply even when a publisher would skip this
@@ -82,16 +82,19 @@ impl AppContext {
         let counts = self
             .try_status_bar_count_values()
             .unwrap_or_else(|| self.status_bar_values_without_diagnostics());
-        self.build_status_push_snapshot(session_id, counts)
+        self.build_status_push_snapshot(Some(session_id), counts)
     }
 
     fn build_status_push_snapshot(
         &self,
-        session_id: &str,
+        requested_session: Option<&str>,
         counts: crate::context::StatusBarCountValues,
     ) -> StatusPayload {
-        let snapshot =
-            self.build_status_snapshot_with_counts(session_id, counts, StatusSnapshotKind::Push);
+        let snapshot = self.build_status_snapshot_with_counts(
+            requested_session,
+            counts,
+            StatusSnapshotKind::Push,
+        );
         crate::status_push::project(self, snapshot)
     }
 
@@ -101,20 +104,21 @@ impl AppContext {
     #[doc(hidden)]
     pub fn build_operator_status_snapshot(&self) -> StatusPayload {
         let counts = self.try_status_bar_count_values().unwrap_or_default();
-        let snapshot = self.build_status_snapshot_with_counts(
-            DEFAULT_SESSION_ID,
-            counts,
-            StatusSnapshotKind::Operator,
-        );
+        let snapshot =
+            self.build_status_snapshot_with_counts(None, counts, StatusSnapshotKind::Operator);
         crate::status_push::project(self, snapshot)
     }
 
     fn build_status_snapshot_with_counts(
         &self,
-        session_id: &str,
+        requested_session: Option<&str>,
         status_bar_values: crate::context::StatusBarCountValues,
         kind: StatusSnapshotKind,
     ) -> StatusPayload {
+        // Broadcasts have no requesting session. A passive reply can target
+        // the default session too, so the ID alone doesn't distinguish them.
+        let passive = kind == StatusSnapshotKind::Push && requested_session.is_some();
+        let session_id = requested_session.unwrap_or(DEFAULT_SESSION_ID);
         #[cfg(test)]
         let mut cost = cost_tests::PushCost::start();
         #[cfg(test)]
@@ -340,6 +344,10 @@ impl AppContext {
             kind != StatusSnapshotKind::Operator && config.backup.enabled.unwrap_or(true);
         let (checkpoint_total, session_checkpoints) = if !backups_enabled {
             (Some(0), Some(0))
+        } else if passive {
+            // Neither slot displays checkpoints. Even status_count opens
+            // every file in each named checkpoint while holding the store.
+            (None, None)
         } else if kind == StatusSnapshotKind::Push {
             self.checkpoint().try_lock().map_or((None, None), |store| {
                 let session = store.status_count(session_id);

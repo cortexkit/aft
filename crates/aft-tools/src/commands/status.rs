@@ -144,6 +144,7 @@ mod tests {
         assert_eq!(passive["session"]["id"], "active");
         assert_eq!(passive["session"]["tracked_files"], 0);
         assert_eq!(passive["session"]["checkpoints"], 0);
+        assert_eq!(passive["checkpoints_total"], 0);
         assert!(passive["compression"].get("session").is_some());
         assert_eq!(passive["status_bar_values"]["todos"], 5);
 

@@ -201,6 +201,49 @@ impl Fixture {
 }
 
 #[test]
+fn passive_status_opens_no_checkpoint_files_before_or_after_hydration() {
+    use crate::checkpoint::{status_file_opens_for_test, CheckpointStore};
+
+    const FILES: usize = 64;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = dir.path().join("storage");
+    let mut config = crate::config::Config::default();
+    config.storage_dir = Some(storage.clone());
+    let ctx = AppContext::from_app(crate::context::App::default_shared(), config);
+    *ctx.checkpoint().lock() = CheckpointStore::unbound_in_for_test(&storage);
+    let files = (0..FILES)
+        .map(|i| {
+            let path = dir.path().join(format!("file_{i}.rs"));
+            std::fs::write(&path, "fn original() {}\n").unwrap();
+            path
+        })
+        .collect();
+    let checkpoint = CheckpointStore::unbound_in_for_test(&storage)
+        .create_for_files(DEFAULT_SESSION_ID, "many_files", files)
+        .unwrap();
+    assert_eq!(checkpoint.file_count, FILES);
+
+    let assert_passive = || {
+        let passive = ctx.build_passive_status_snapshot_for_session(DEFAULT_SESSION_ID);
+        assert_eq!(status_file_opens_for_test(), (0, 0));
+        assert_eq!(passive["session"].get("checkpoints"), Some(&Value::Null));
+        assert_eq!(passive.get("checkpoints_total"), Some(&Value::Null));
+    };
+    status_file_opens_for_test();
+    assert_passive();
+
+    // One directory costs one manifest and a separate open for every blob.
+    let push = ctx.try_build_status_push_snapshot().unwrap();
+    assert_eq!(push["session"]["checkpoints"], 1);
+    assert_eq!(push["checkpoints_total"], 1);
+    assert_eq!(status_file_opens_for_test(), (1, FILES));
+    let explicit = ctx.build_status_snapshot();
+    assert_eq!(explicit["session"]["checkpoints"], 1);
+    assert_eq!(status_file_opens_for_test(), (1, FILES));
+    assert_passive();
+}
+
+#[test]
 fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
     use crate::backup::hash_session;
 
@@ -239,8 +282,8 @@ fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
     for _ in 0..2 {
         let passive = ctx.build_passive_status_snapshot_for_session(SESSION);
         assert_eq!(passive["session"]["id"], SESSION);
-        assert_eq!(passive["session"]["checkpoints"], 1);
-        assert_eq!(passive["checkpoints_total"], 21);
+        assert_eq!(passive["session"].get("checkpoints"), Some(&Value::Null));
+        assert_eq!(passive.get("checkpoints_total"), Some(&Value::Null));
         assert_eq!(passive["session"].get("tracked_files"), Some(&Value::Null));
         let push = ctx.try_build_status_push_snapshot().unwrap();
         assert_eq!(push["session"]["checkpoints"], 20);
@@ -313,7 +356,7 @@ fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
         assert_eq!(cold["status_bar_values"].get(field), Some(&Value::Null));
     }
     // The manager can become available between sampling diagnostics and counting servers.
-    let gap = ctx.build_status_push_snapshot(DEFAULT_SESSION_ID, skipped);
+    let gap = ctx.build_status_push_snapshot(Some(DEFAULT_SESSION_ID), skipped);
     assert_eq!(gap["lsp_servers"], 0);
     for values in [&cold["status_bar_values"], &gap["status_bar_values"]] {
         assert_eq!(values["diagnostics"], "pending");
@@ -324,8 +367,8 @@ fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
         retry["status_bar_values"]["diagnostics_reason"],
         "lsp_manager_busy"
     );
-    assert_eq!(retry["session"]["checkpoints"], 20);
-    assert_eq!(retry["checkpoints_total"], 20);
+    assert_eq!(retry["session"].get("checkpoints"), Some(&Value::Null));
+    assert_eq!(retry.get("checkpoints_total"), Some(&Value::Null));
     assert_eq!(retry["lsp_servers"], 0);
 }
 
