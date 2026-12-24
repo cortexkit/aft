@@ -933,6 +933,10 @@ fn client_child() {
 mod audit_tests;
 
 #[cfg(test)]
+#[path = "guard_tests.rs"]
+mod guard_tests;
+
+#[cfg(test)]
 #[path = "ports_tests.rs"]
 mod ports_tests;
 

@@ -56,7 +56,9 @@
 //!
 //! This is accepted: that server already holds the key, and catching these in
 //! a stream would need a holdback with no bound, since such a spelling has no
-//! length limit.
+//! length limit. The command must not get to ask for such a spelling, though:
+//! `request_headers` takes out the headers that do, and a partial response is
+//! refused once the command holds a key.
 
 mod audit;
 mod diagnostics;
@@ -67,6 +69,7 @@ mod local;
 mod peer;
 mod ports;
 mod request;
+mod request_headers;
 mod response;
 pub(crate) mod unfilled;
 mod websocket;
@@ -312,6 +315,11 @@ impl State {
             MatcherSet::new(label, value)
         }
         .map_err(|_| ())
+    }
+
+    /// Whether the command has received a key, so that a server can show it one.
+    fn holds_a_key(&self) -> bool {
+        !self.patterns.lock().is_empty()
     }
 
     fn scrubber(&self) -> Result<Scrubber, ()> {

@@ -566,6 +566,10 @@ async fn prepare_and_send(
             }
         }
         drop(view);
+        super::request_headers::drop_other_forms(&mut parts.headers);
+        if state.holds_a_key() {
+            super::request_headers::drop_parts(&mut parts.headers);
+        }
         for (name, bytes) in header_edits {
             let name =
                 hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| fail())?;

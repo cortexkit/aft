@@ -8,13 +8,13 @@ use super::*;
 use crate::secret::transport::fake::FakeClaustrum;
 use crate::secret::{ConsentOutcome, NotFoundReason, PortTargets};
 
-const NAS: &str = "nas.home.example";
+pub(super) const NAS: &str = "nas.home.example";
 
-fn bearer() -> Value {
+pub(super) fn bearer() -> Value {
     json!({"authorization":format!("Bearer {MARKER}")})
 }
 
-fn rule(label: &str, host: &str, port: u16) -> LabelRule {
+pub(super) fn rule(label: &str, host: &str, port: u16) -> LabelRule {
     LabelRule {
         label: label.into(),
         host: host.into(),
@@ -25,7 +25,7 @@ fn rule(label: &str, host: &str, port: u16) -> LabelRule {
 }
 
 /// A vault whose keys may go to these hosts on port 8443.
-fn vault_with(hosts: &[&str]) -> Arc<Vault> {
+pub(super) fn vault_with(hosts: &[&str]) -> Arc<Vault> {
     let vault = Vault::new();
     let entries: Vec<_> = hosts
         .iter()
@@ -35,7 +35,11 @@ fn vault_with(hosts: &[&str]) -> Arc<Vault> {
     vault
 }
 
-fn start_with(cfg: ProxyConfig, server: &Server, routes: &[&str]) -> (SecretProxy, Client) {
+pub(super) fn start_with(
+    cfg: ProxyConfig,
+    server: &Server,
+    routes: &[&str],
+) -> (SecretProxy, Client) {
     let proxy = SecretProxy::start_with_tls(cfg, server.client_tls.clone()).unwrap();
     for host in routes {
         proxy.test_upstream(host, server.address);
@@ -45,14 +49,14 @@ fn start_with(cfg: ProxyConfig, server: &Server, routes: &[&str]) -> (SecretProx
     (proxy, client)
 }
 
-fn start(server: &Server, vault: Arc<Vault>, routes: &[&str]) -> (SecretProxy, Client) {
+pub(super) fn start(server: &Server, vault: Arc<Vault>, routes: &[&str]) -> (SecretProxy, Client) {
     let mut cfg = config(vault, 0, &[("test", Location::Bearer)]);
     cfg.test_https_port = None;
     start_with(cfg, server, routes)
 }
 
 /// Open a tunnel, and with `unread` prove that the service itself answers it.
-fn open(client: &mut Client, authority: &str, h2: bool, unread: bool) {
+pub(super) fn open(client: &mut Client, authority: &str, h2: bool, unread: bool) {
     let reply = client.command(
         json!({"op":"connect","authority":authority,"h2":h2,"trust_upstream_only":unread}),
     );
