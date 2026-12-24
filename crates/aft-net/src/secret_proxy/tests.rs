@@ -915,6 +915,10 @@ mod audit_tests;
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod vault_tests;
 
+#[cfg(test)]
+#[path = "vault_card_tests.rs"]
+mod vault_card_tests;
+
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
 

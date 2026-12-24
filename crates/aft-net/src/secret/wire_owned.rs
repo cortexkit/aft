@@ -93,6 +93,8 @@ struct Envelope {
 struct Failure {
     code: Text,
     class: Option<Text>,
+    #[serde(default, deserialize_with = "read_reason")]
+    reason: Option<RefusalReason>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -151,15 +153,9 @@ impl ResultBody {
                 return Err(malformed());
             }
             return Ok(SecretUseAnswer::Refused(VaultError {
-                code: match error.code.as_str() {
-                    "not_found" => "not_found",
-                    "limit_exceeded" => "limit_exceeded",
-                    "secret_setup_incomplete" => "secret_setup_incomplete",
-                    "pending_limit" => "pending_limit",
-                    "store_error" => "store_error",
-                    _ => return Err(malformed()),
-                }
-                .into(),
+                // A code AFT doesn't know is still a refusal. Only text in a
+                // code's form is kept, so it can go into the log.
+                code: vault_code(error.code.as_str()).into(),
                 class: match error.class.as_ref().map(Text::as_str) {
                     None => None,
                     Some("permanent") => Some("permanent".into()),
@@ -167,6 +163,7 @@ impl ResultBody {
                     Some("context_overflow") => Some("context_overflow".into()),
                     _ => return Err(malformed()),
                 },
+                reason: error.reason,
             }));
         }
         fn text(v: &Option<Text>) -> Result<&str, ReplyError> {
@@ -217,6 +214,9 @@ impl ResultBody {
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<SecretUseAnswer, ReplyError> {
+    if let Some(card) = filed_card(bytes) {
+        return Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card)));
+    }
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| malformed())?;
     match (envelope.result, envelope.code, envelope.message) {
         (Some(result), None, None) => result.reply(),
@@ -335,8 +335,16 @@ mod classified_error_tests {
         );
         assert!(!format!("{error:?}").contains(KEY));
         assert!(WIPES.with(|count| count.get()) >= 2);
+        // A code without a code's form still refuses, but none of its text stays.
+        let payload = Zeroizing::new(format!(
+            r#"{{"result":{{"error":{{"code":"{KEY}","class":"permanent"}}}}}}"#
+        ));
+        let SecretUseAnswer::Refused(error) = parse(payload.as_bytes()).unwrap() else {
+            panic!("an unknown code is a refusal")
+        };
+        assert_eq!(error.code, "unlisted");
+        assert!(!format!("{error:?}").contains(KEY));
         for payload in [
-            format!(r#"{{"result":{{"error":{{"code":"{KEY}","class":"permanent"}}}}}}"#),
             format!(r#"{{"result":{{"error":{{"code":"not_found","class":"{KEY}"}}}}}}"#),
             format!(r#"{{"code":"{KEY}","message":"detail"}}"#),
         ] {
@@ -363,5 +371,126 @@ mod classified_error_tests {
             assert_eq!(error.code, code);
             assert_eq!(error.class.as_deref(), Some(class));
         }
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_reasons_aft_acts_on_and_ignores_every_other() {
+        for (reason, expected) in [
+            (r#""declined""#, Some(RefusalReason::Declined)),
+            (r#""expired""#, Some(RefusalReason::Expired)),
+            (r#""later""#, None),
+            ("7", None),
+            ("null", None),
+            (r#"{"declined":true}"#, None),
+        ] {
+            let body = format!(
+                r#"{{"result":{{"error":{{"code":"pending_limit","class":"transient","reason":{reason}}}}}}}"#
+            );
+            let SecretUseAnswer::Refused(owned) = parse(body.as_bytes()).unwrap() else {
+                panic!("a refusal")
+            };
+            let SecretUseAnswer::Refused(value) =
+                parse_answer(&serde_json::from_str(&body).unwrap()).unwrap()
+            else {
+                panic!("a refusal")
+            };
+            assert_eq!(owned.reason, expected, "{reason}");
+            assert_eq!(value, owned);
+        }
+    }
+
+    #[test]
+    fn an_unknown_vault_error_keeps_only_a_code_shaped_code() {
+        for (code, expected) in [
+            ("grant_revocations_pending", "grant_revocations_pending"),
+            (&*"a".repeat(40), &*"a".repeat(40)),
+            (&*"a".repeat(41), "unlisted"),
+            ("", "unlisted"),
+            ("Upper", "unlisted"),
+            ("with space", "unlisted"),
+        ] {
+            let body =
+                format!(r#"{{"result":{{"error":{{"code":"{code}","class":"transient"}}}}}}"#);
+            let SecretUseAnswer::Refused(error) = parse(body.as_bytes()).unwrap() else {
+                panic!("a refusal")
+            };
+            assert_eq!(error.code, expected);
+            assert!(error.is_transient());
+        }
+    }
+}
+
+#[cfg(test)]
+mod filed_card_tests {
+    use super::*;
+
+    const ID: &str = "01HF7YAT000000000000000001";
+
+    fn both(result: &str) -> [Result<SecretUseAnswer, ReplyError>; 2] {
+        let body = format!(r#"{{"result":{result}}}"#);
+        [
+            parse(body.as_bytes()),
+            parse_answer(&serde_json::from_str(&body).unwrap()),
+        ]
+    }
+
+    #[test]
+    fn a_card_the_vault_filed_reads_with_and_without_its_optional_members() {
+        for (result, request_id, expires_at_ms) in [
+            (r#"{"status":"approval_required"}"#.to_owned(), None, None),
+            (
+                format!(
+                    r#"{{"status":"approval_required","request_id":"{ID}","expires_at_ms":9}}"#
+                ),
+                Some(ID),
+                Some(9),
+            ),
+            (
+                format!(r#"{{"status":"approval_required","request_id":"{ID}"}}"#),
+                Some(ID),
+                None,
+            ),
+            (
+                r#"{"status":"approval_required","note":"x","later":{"a":[null]}}"#.to_owned(),
+                None,
+                None,
+            ),
+        ] {
+            for answer in both(&result) {
+                let Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card))) = answer else {
+                    panic!("{result}")
+                };
+                assert_eq!(card.request_id.as_deref(), request_id, "{result}");
+                assert_eq!(card.expires_at_ms, expires_at_ms, "{result}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mix_of_the_two_card_answers_or_of_a_card_and_a_release_is_refused() {
+        for result in [
+            r#"{"status":"approval_required","statement_b64url":"eyJ2IjoxfQ"}"#.to_owned(),
+            r#"{"status":"approval_required","statement_b64url":null}"#.to_owned(),
+            r#"{"status":"approval_required","statement_b64url":"eyJ2IjoxfQ","expires_at_ms":9}"#
+                .to_owned(),
+            format!(
+                r#"{{"status":"approval_required","statement_b64url":"eyJ2IjoxfQ","request_id":"{ID}"}}"#
+            ),
+            format!(
+                r#"{{"status":"approval_required","statement_b64url":"eyJ2IjoxfQ","request_id":"{ID}","expires_at_ms":9,"note":"x"}}"#
+            ),
+            r#"{"status":"approval_required","request_id":"not-a-ulid"}"#.to_owned(),
+            r#"{"status":"approval_required","request_id":null}"#.to_owned(),
+            r#"{"status":"approval_required","expires_at_ms":-1}"#.to_owned(),
+            r#"{"status":"approval_required","key_b64url":"c2stZXhhbXBsZQ"}"#.to_owned(),
+            r#"{"status":"approval_required","kind":"agent_api_key"}"#.to_owned(),
+            r#"{"status":"approval_required","value":"x"}"#.to_owned(),
+            r#"{"status":"approval_needed"}"#.to_owned(),
+        ] {
+            for answer in both(&result) {
+                assert!(answer.is_err(), "{result}");
+            }
+        }
+        assert!(parse(br#"{"result":{"status":"approval_required"},"later":1}"#).is_err());
     }
 }

@@ -13,7 +13,11 @@
 //! so a reply is parsed strictly: an unknown or missing reply key is a protocol
 //! error, not something to guess about.
 //!
-//! The three reply forms are pinned by the contract's golden examples, which
+//! One answer is an exception: `approval_required` without a statement says that
+//! the vault filed the approval card itself. It releases nothing, so members
+//! AFT doesn't know are ignored there.
+//!
+//! The other three reply forms are pinned by the contract's golden examples, which
 //! `crates/aft/tests/fixtures/secret/secret-approval-v1.json` carries and the
 //! seam's tests check.
 
@@ -249,6 +253,21 @@ pub enum SecretUseReply {
     /// retried after the phone answers. `approval_required` does not mean a
     /// phone can currently approve.
     ApprovalRequired(ApprovalRequest),
+    /// No live grant covers the call, and the vault filed the approval card
+    /// itself. The sender files nothing and repeats the call until the vault
+    /// releases or refuses.
+    CardFiled(FiledCard),
+}
+
+/// The approval card a vault filed itself. Both members are optional: an older
+/// vault never sends them, and a newer one leaves them out when it couldn't
+/// save the card.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FiledCard {
+    /// The vault's identifier for the open card, a 26-character ULID.
+    pub request_id: Option<String>,
+    /// When the open card lapses, in milliseconds since the epoch.
+    pub expires_at_ms: Option<u64>,
 }
 
 /// The vault's pending approval (§15 "Signed statement and envelope").
@@ -280,6 +299,55 @@ pub struct VaultError {
     pub code: String,
     /// `permanent`, `transient` or `context_overflow`, when the code has a class.
     pub class: Option<String>,
+    /// Why the vault files no card, on `pending_limit`. Any other reason is
+    /// left out: it doesn't change what AFT does.
+    pub reason: Option<RefusalReason>,
+}
+
+/// The reasons for a `pending_limit` refusal that AFT acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// The person declined the card less than a minute ago.
+    Declined,
+    /// The card ended without an answer.
+    Expired,
+}
+
+impl RefusalReason {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "declined" => Some(Self::Declined),
+            "expired" => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// Read an error's `reason` without failing on one AFT doesn't know, whatever
+/// its JSON type.
+pub(crate) fn read_reason<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RefusalReason>, D::Error> {
+    let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?;
+    Ok(raw
+        .get()
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .and_then(RefusalReason::parse))
+}
+
+/// The vault's error code if it has a code's form, else `unlisted`, so that a
+/// peer can't put any other text into a log line.
+pub(crate) fn vault_code(code: &str) -> &str {
+    let valid = (1..=40).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+    if valid {
+        code
+    } else {
+        "unlisted"
+    }
 }
 
 impl VaultError {
@@ -370,6 +438,15 @@ impl Serialize for SecretUseReply {
                 map.serialize_entry("statement_b64url", &request.statement_b64url)?;
                 map.serialize_entry("expires_at_ms", &request.expires_at_ms)?;
             }
+            Self::CardFiled(card) => {
+                map.serialize_entry("status", "approval_required")?;
+                if let Some(request_id) = &card.request_id {
+                    map.serialize_entry("request_id", request_id)?;
+                }
+                if let Some(expires_at_ms) = card.expires_at_ms {
+                    map.serialize_entry("expires_at_ms", &expires_at_ms)?;
+                }
+            }
         }
         map.end()
     }
@@ -404,7 +481,92 @@ pub(super) fn is_ulid(text: &str) -> bool {
         && bytes.iter().all(|byte| CROCKFORD.contains(byte))
 }
 
-/// Read a reply value as one of the three documented forms.
+/// Read a whole reply body as "the vault filed the card itself", or `None` for
+/// every other reply. The caller's strict reader then handles or refuses it.
+///
+/// Only the two members that belong to this answer are copied, so a reply that
+/// releases something leaves no trace here.
+pub(crate) fn filed_card(body: &[u8]) -> Option<FiledCard> {
+    use serde::de::IgnoredAny;
+    use serde_json::value::RawValue;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Body<'a> {
+        #[serde(borrow)]
+        result: Card<'a>,
+    }
+    // Only a release, a statement or an error carries the members after
+    // `expires_at_ms`. Beside this status they contradict it. All other
+    // members are ignored.
+    #[derive(Deserialize)]
+    struct Card<'a> {
+        #[serde(borrow)]
+        status: &'a RawValue,
+        #[serde(borrow, default, deserialize_with = "present_option")]
+        request_id: Option<&'a RawValue>,
+        #[serde(default, deserialize_with = "present_option")]
+        expires_at_ms: Option<u64>,
+        #[serde(default, deserialize_with = "present_option")]
+        statement_b64url: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        kind: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        key_b64url: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        location: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        username: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        password: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        totp: Option<IgnoredAny>,
+        #[serde(default, rename = "use", deserialize_with = "present_option")]
+        local_use: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        value: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        signature_b64url: Option<IgnoredAny>,
+        #[serde(default, deserialize_with = "present_option")]
+        error: Option<IgnoredAny>,
+    }
+    let card = serde_json::from_slice::<Body>(body).ok()?.result;
+    let contradicted = [
+        &card.statement_b64url,
+        &card.kind,
+        &card.key_b64url,
+        &card.location,
+        &card.username,
+        &card.password,
+        &card.totp,
+        &card.local_use,
+        &card.value,
+        &card.signature_b64url,
+        &card.error,
+    ]
+    .into_iter()
+    .any(Option::is_some);
+    if card.status.get() != "\"approval_required\"" || contradicted {
+        return None;
+    }
+    let request_id = match card.request_id {
+        None => None,
+        Some(raw) => Some(
+            raw.get()
+                .strip_prefix('"')?
+                .strip_suffix('"')
+                .filter(|id| is_ulid(id))?
+                .to_owned(),
+        ),
+    };
+    Some(FiledCard {
+        request_id,
+        expires_at_ms: card.expires_at_ms,
+    })
+}
+
+/// Read a reply value as one of the three documented forms, or as the open form
+/// of an approval card that the vault filed itself.
 ///
 /// Each form's key set is exactly what the contract shows. An unknown key, a
 /// missing key, or a `kind` the form does not carry is a protocol error rather
@@ -422,6 +584,20 @@ pub fn parse_reply(value: &Value) -> Result<SecretUseReply, ReplyError> {
         })?;
     match status {
         "released" => parse_released(object),
+        "approval_required" if !object.contains_key("statement_b64url") => {
+            let body = zeroize::Zeroizing::new(
+                serde_json::to_vec(&serde_json::json!({"result": object})).map_err(|_| {
+                    ReplyError::Malformed {
+                        detail: "the approval card does not match the contract".into(),
+                    }
+                })?,
+            );
+            filed_card(&body)
+                .map(SecretUseReply::CardFiled)
+                .ok_or_else(|| ReplyError::Malformed {
+                    detail: "the approval card does not match the contract".into(),
+                })
+        }
         "approval_required" => {
             expect_keys(
                 object,
@@ -560,6 +736,8 @@ struct ResultErrorBody {
     code: String,
     #[serde(default)]
     class: Option<String>,
+    #[serde(default)]
+    reason: Value,
 }
 
 /// A transport error frame `{"code":…,"message":…}` with no class (§1a).
@@ -589,6 +767,7 @@ pub fn parse_answer(body: &Value) -> Result<SecretUseAnswer, ReplyError> {
             return Ok(SecretUseAnswer::Refused(VaultError {
                 code: error.error.code,
                 class: error.error.class,
+                reason: error.error.reason.as_str().and_then(RefusalReason::parse),
             }));
         }
         return parse_reply(result).map(SecretUseAnswer::Reply);

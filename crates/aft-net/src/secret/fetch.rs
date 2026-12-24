@@ -197,7 +197,7 @@ pub(crate) fn use_current_secret_labels(
                                         )
                                     })
                             },
-                            || async { Ok(()) },
+                            |_| async { Ok(()) },
                         )
                         .await,
                 )

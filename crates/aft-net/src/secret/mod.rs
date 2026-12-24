@@ -21,6 +21,7 @@ pub(crate) mod requests;
 pub mod scope;
 pub mod transport;
 pub mod vault;
+pub mod vault_card;
 pub mod wire;
 mod wire_owned;
 
@@ -39,10 +40,11 @@ pub use vault::{
     now_ms, unrecorded_audit_records, zeroize, AuditError, Material, SecretUseTransport,
     SecretVault, SubcSecretVault, UnavailableVault, UseAnswer,
 };
+pub use vault_card::VaultFault;
 pub use wire::{
-    parse_answer, parse_reply, ApiKeyTarget, ApprovalRequest, Coverage, LoginTarget,
-    ReleasedApiKey, ReleasedLogin, ReplyError, SecretUseAnswer, SecretUseRefusal, SecretUseReply,
-    SecretUseRequest, Target, VaultError, VaultTransportError,
+    parse_answer, parse_reply, ApiKeyTarget, ApprovalRequest, Coverage, FiledCard, LoginTarget,
+    RefusalReason, ReleasedApiKey, ReleasedLogin, ReplyError, SecretUseAnswer, SecretUseRefusal,
+    SecretUseReply, SecretUseRequest, Target, VaultError, VaultTransportError,
 };
 
 #[cfg(any(any(test, feature = "test-support"), feature = "secret-test-fake"))]
@@ -57,6 +59,10 @@ pub(crate) mod fetch;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[path = "vault_card_request_tests.rs"]
+mod vault_card_request_tests;
 
 #[cfg(test)]
 #[path = "wire_tests.rs"]

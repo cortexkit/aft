@@ -6,9 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use secret_rules::audit::AuditRecordV1;
 
+use super::vault_card::VaultFault;
 use super::wire::{
-    self, ApiKeyTarget, ApprovalRequest, ReleasedApiKey, SecretUseAnswer, SecretUseReply,
-    SecretUseRequest,
+    self, ApiKeyTarget, ApprovalRequest, FiledCard, ReleasedApiKey, SecretUseAnswer,
+    SecretUseReply, SecretUseRequest,
 };
 
 /// Key bytes for one request or fetch hop.
@@ -74,10 +75,14 @@ pub enum UseAnswer {
     Released(ReleasedApiKey),
     /// The vault is waiting for the user's answer.
     ApprovalRequired(ApprovalRequest),
+    /// The vault filed the approval card itself: repeat the same request.
+    CardFiled(FiledCard),
     /// Uniform refusal: forwarding the literal placeholder reveals no key.
     NotFound,
-    /// Transport, grammar, setup, and store failures never permit substitution.
+    /// No vault can be asked. Never permits substitution.
     Unavailable,
+    /// Transport, grammar, setup, and store failures never permit substitution.
+    Failed(VaultFault),
 }
 
 /// Why `audit` did not take a record.
@@ -238,13 +243,13 @@ impl SubcSecretVault {
         scope: &crate::secret::SecretScope,
         label: &str,
         target: wire::Target,
-    ) -> Result<SecretUseAnswer, wire::ReplyError> {
+    ) -> Result<SecretUseAnswer, VaultFault> {
         let request = SecretUseRequest::new(label, scope.stamp(), target);
         let body = self
             .transport
             .secret_use(request.to_params())
-            .map_err(|detail| wire::ReplyError::Malformed { detail })?;
-        super::wire_owned::parse(&body)
+            .map_err(|detail| super::transport::fault(&detail))?;
+        super::wire_owned::parse(&body).map_err(|_| VaultFault::UnreadableReply)
     }
 }
 
@@ -283,8 +288,20 @@ impl SecretVault for SubcSecretVault {
             Ok(SecretUseAnswer::Reply(SecretUseReply::ApprovalRequired(request))) => {
                 UseAnswer::ApprovalRequired(request)
             }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card))) => {
+                UseAnswer::CardFiled(card)
+            }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::ReleasedLogin(_))) => {
+                UseAnswer::Failed(VaultFault::UnreadableReply)
+            }
             Ok(SecretUseAnswer::Refused(error)) if error.code == "not_found" => UseAnswer::NotFound,
-            _ => UseAnswer::Unavailable,
+            Ok(SecretUseAnswer::Refused(error)) => UseAnswer::Failed((&error).into()),
+            Ok(SecretUseAnswer::Rejected(error)) => UseAnswer::Failed(VaultFault::Refused {
+                code: wire::vault_code(&error.code).to_owned(),
+                transient: false,
+                reason: None,
+            }),
+            Err(fault) => UseAnswer::Failed(fault),
         }
     }
 
