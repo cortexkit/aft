@@ -1382,8 +1382,32 @@ pub fn with_runon_capture_state(
         let line = registry
             .runon_launch_state(task_id, session)
             .and_then(|launch| launch.admission_note);
-        with_waiting_line(response, line)
+        with_folder_wait_line(
+            registry,
+            task_id,
+            session,
+            with_waiting_line(response, line),
+        )
     }
+}
+
+/// Add the line about a folder that macOS hasn't opened for the command yet.
+fn with_folder_wait_line(
+    registry: &crate::bash_background::BgTaskRegistry,
+    task_id: &str,
+    session: &str,
+    mut response: Response,
+) -> Response {
+    if !response.success || !reply_announces_live_task(&response) {
+        return response;
+    }
+    if let Some(line) = registry.take_folder_wait_line(task_id, session) {
+        let field = live_output_field(&response);
+        let mut output = response.data[field].as_str().unwrap_or("").to_owned();
+        push_line(&mut output, &line);
+        response.data[field] = json!(output);
+    }
+    response
 }
 
 /// A finished task's reply. It never carries the input-capture warning: that

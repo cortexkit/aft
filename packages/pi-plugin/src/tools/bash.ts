@@ -11,11 +11,13 @@ import {
   type BridgeRequestOptions,
   bashHostFallbackAskPattern,
   bashToolDescription,
+  carryFolderWaitNote,
   classifyBashHostFallbackError,
   coerceBoolean,
   ESCAPE_SANDBOX_DESCRIPTION,
   ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
+  folderWaitSuffix,
   formatBashOutputPages,
   formatUnknownPtyExit,
   formatWatchWaited,
@@ -1262,7 +1264,7 @@ export function createBashStatusTool(ctx: PluginContext) {
             capMs: resolveBashConfig(ctx.config).watch_sync_max_ms,
           });
       return bashStatusResult(
-        [text, data.timeout_cleanup_warning, data.timeout_extension]
+        [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
           .filter((line) => typeof line === "string" && line.length > 0)
           .join("\n"),
         details,
@@ -1388,7 +1390,8 @@ export function createBashWatchTool(ctx: PluginContext) {
         undefined,
         { role, capMs: syncWaitCap, completionOnly: waitFor === undefined },
       );
-      return textResult(withKillDeadline(text, data, role), {
+      const folderWait = folderWaitSuffix(data, !isTerminalStatus(data.status));
+      return textResult(withKillDeadline(text, data, role) + folderWait, {
         ...data,
         effectiveWaitMs,
       } as BashWatchDetails);
@@ -1725,6 +1728,7 @@ async function waitForBashStatus(
         continue;
       }
       busySince = undefined;
+      carryFolderWaitNote(data, lastData);
       lastData = data;
       const terminal = isTerminalStatus(data.status);
 

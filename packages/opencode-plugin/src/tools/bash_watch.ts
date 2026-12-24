@@ -1,7 +1,9 @@
 import {
   BashOutputPageDecoder,
   type BridgeRequestOptions,
+  carryFolderWaitNote,
   coerceBoolean,
+  folderWaitSuffix,
   formatWatchWaited,
   interruptedWatchTail,
   isBridgeTransportTimeout,
@@ -297,10 +299,16 @@ export function createBashWatchTool(ctx: PluginContext): ToolDefinition {
       }
       if (waited)
         await metadataUpdater(context)({ taskId, status: data.status, waited, effectiveWaitMs });
-      return withKillDeadline(
-        formatWatchResultText(taskId, data, waited, role, syncWaitCap, waitFor !== undefined),
+      const text = formatWatchResultText(
+        taskId,
         data,
+        waited,
         role,
+        syncWaitCap,
+        waitFor !== undefined,
+      );
+      return (
+        withKillDeadline(text, data, role) + folderWaitSuffix(data, !isTerminalStatus(data.status))
       );
     },
   };
@@ -588,6 +596,7 @@ export async function waitForBashStatus(
         continue;
       }
       busySince = undefined;
+      carryFolderWaitNote(data, lastData);
       lastData = data;
       // A cancelled worker tool cannot deliver its inline result. Leave a
       // racing completion unacknowledged for the worker's next resumed turn.

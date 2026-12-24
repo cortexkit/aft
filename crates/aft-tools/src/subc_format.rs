@@ -476,7 +476,11 @@ pub(crate) fn format_response_unbounded(
                 ctx.bash_watch_available.unwrap_or(ctx.worker_session),
                 ctx.bash_hint_names,
             );
-            for key in ["timeout_cleanup_warning", "timeout_extension"] {
+            for key in [
+                "folder_wait_note",
+                "timeout_cleanup_warning",
+                "timeout_extension",
+            ] {
                 if let Some(line) = data[key].as_str() {
                     if !text.is_empty() {
                         text.push('\n');

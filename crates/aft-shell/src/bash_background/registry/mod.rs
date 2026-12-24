@@ -5,6 +5,7 @@ mod child_exit;
 mod compact_tasks;
 mod completion;
 mod database;
+pub mod folder_wait;
 mod foreground_wait;
 mod garbage_collection;
 mod kill;
@@ -1322,6 +1323,7 @@ pub(crate) struct RegistryInner {
     retired_undelivered_completions: AtomicU64,
     /// Watchdog candidates only; terminal history stays in `tasks` for delivery.
     pub(crate) watchdog_tasks: CountedMutex<HashMap<String, Arc<BgTask>>>,
+    folder_waits: folder_wait::FolderWaits,
     #[cfg(any(test, feature = "test-support"))]
     reclaim_kill_attempts: AtomicUsize,
     #[cfg(test)]
@@ -2293,6 +2295,7 @@ impl BgTaskRegistry {
                 persisted_gc_storage: Mutex::new(BTreeSet::new()),
                 retired_undelivered_completions: AtomicU64::new(0),
                 watchdog_tasks: CountedMutex::new(HashMap::new()),
+                folder_waits: Default::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 reclaim_kill_attempts: AtomicUsize::new(0),
                 #[cfg(test)]

@@ -467,6 +467,14 @@ pub fn handle_with_task_scopes(
                     data.remove("output_preview");
                     data.remove("output_truncated");
                 }
+                if in_flight && !observation_only {
+                    let line = ctx
+                        .bash_background()
+                        .take_folder_wait_line(&task_id, task_session);
+                    if let Some(line) = line {
+                        data["folder_wait_note"] = json!(line);
+                    }
+                }
                 pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
