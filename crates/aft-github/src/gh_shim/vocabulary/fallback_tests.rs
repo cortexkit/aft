@@ -490,22 +490,37 @@ fn a_read_beside_a_denied_path_still_goes_through() {
     assert_eq!(selected(vocabulary, "issues/42"), Some("github.issue.get"));
 }
 
-/// Denying a kind changes nothing else, and a kind without an action is no
-/// error. An action that offered a denied kind would be one.
+/// Since the fallback, the vocabulary has only gained denied kinds and the
+/// writes on test runs. A kind without an action is no error. An action that
+/// offered a denied kind would be one.
 #[test]
-fn the_denied_kinds_are_the_only_change_and_belong_to_no_action() {
+fn later_versions_only_add_denied_kinds_and_writes_on_test_runs() {
+    let runs = [
+        "github.actions.job.rerun",
+        "github.actions.run.cancel",
+        "github.actions.run.force_cancel",
+        "github.actions.run.rerun",
+        "github.actions.run.rerun_failed",
+        "github.actions.workflow.dispatch",
+    ];
     let before: Value = serde_json::from_slice(V1_3).unwrap();
     let now = document();
-    assert_eq!(now["kind"], "github-vocabulary/v1.4");
-    assert_eq!(now["actions"], before["actions"]);
-    let others: Vec<_> = now["kinds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|kind| kind["class"] != "denied")
-        .cloned()
-        .collect();
-    assert_eq!(json!(others), before["kinds"]);
+    assert_eq!(now["kind"], "github-vocabulary/v1.5");
+    let earlier = |list: &str, id: &str| -> Value {
+        now[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["class"] != "denied")
+            .filter(|entry| !runs.contains(&entry[id].as_str().unwrap()))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(earlier("actions", "id"), before["actions"]);
+    assert_eq!(earlier("kinds", "kind"), before["kinds"]);
+    for id in runs {
+        assert_eq!(loaded().unwrap().actions[id].effect, Effect::Send, "{id}");
+    }
 
     let mut offered = document();
     offered["actions"][0]["definition"] = json!(["github.denied.hooks"]);
