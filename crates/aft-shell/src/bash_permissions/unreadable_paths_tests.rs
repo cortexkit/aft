@@ -546,6 +546,11 @@ fn a_line_with_an_outside_path_never_gives_an_empty_list() {
         ("strace rm -rf /srv/other; $X", false),
         ("$x rm -rf /srv/other", false),
         ("f() { \"$@\"; }; X=1 f rm -rf /srv/other", false),
+        ("find a -exec cp {} /srv/other \\;", false),
+        ("X=1 flock a rm -rf /srv/{a,b}", false),
+        ("$SUDO sed -i s/a/b/ /srv/other", false),
+        ("X=1 strace find /srv/other -delete", false),
+        ("X=1 ln /srv/other b", false),
         // These lines have no outside path, or a readable line does not ask for it.
         ("X=1 rm -rf *", true),
         // The source of a symbolic link is only text.
@@ -569,6 +574,8 @@ fn a_line_with_an_outside_path_never_gives_an_empty_list() {
         ("X=1 git commit -m \"see /srv/other $x\"", true),
         ("X=1 strace rm -rf build", true),
         ("X=1 strace ls /srv/other", true),
+        ("$SUDO sed -n 1p /srv/other", true),
+        ("find a -name \"$name\" -exec cp {} b \\;", true),
     ] {
         let known = known_directories(command, project.path(), project.path());
         let found = known.is_some_and(|known| known.directories.is_empty());

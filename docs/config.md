@@ -842,7 +842,7 @@ Some other commands can also start `git stash` without a question, for example:
 - a program in a variable that a different program reads: `EDITOR='git stash' git commit $x`
 - a program with its folder after a program that AFT does not know: `strace /usr/bin/git stash $x`. The text keeps `/usr/bin/git`, so a rule for `git stash *` does not match it.
 - a script that touches its option: `git rebase --exec='git stash' $x`
-- words that another program puts together: `echo stash | xargs git $x`
+- words that another program or a variable gives: `echo stash | xargs git $x`, `$(which git) stash`, `git $options stash`
 
 AFT leaves out text that no program in the command runs, such as a comment, the words of a `grep` search, or a Python script in a here-document. A Python script can start a denied command itself. This comparison does not find that.
 

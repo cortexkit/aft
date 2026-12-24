@@ -247,6 +247,8 @@ test.each([
   'cd x && git -C $(echo "$R" | head -1) stash list | head',
   `bash -c 'git -C "$(pwd)" stash' $(echo 1)`,
   '$run git -C "$(pwd)" stash',
+  'X=1 strace git -C "$(pwd)" stash',
+  'run() { echo "+ $*"; "$@"; }; run git -C "$(git rev-parse --show-toplevel)" stash',
   'echo $((1<<2)); git -C "$(pwd)" stash',
   "cat <<'a b'\nq\na b\ngit -C \"$(pwd)\" stash",
   'foo `bar a\\ b; git -C "$(pwd)" stash`',
@@ -505,6 +507,16 @@ test("the host does not get a very large number of texts", () => {
     );
   expect(unreadableShellPatterns(`X=1 foo <<'E'\n${lines(200)}E`)).not.toEqual([]);
   expect(unreadableShellPatterns(`X=1 foo <<'E'\n${lines(2_000)}E`)).toEqual([]);
+});
+
+test.each([
+  `$x ${")".repeat(100_000)}; $x`,
+  `$x ${"`)".repeat(50_000)}; $x`,
+  `$x; ${"find . -exec ".repeat(7_500)}`,
+])("a search in a long word does not take much time", (command: string) => {
+  const start = performance.now();
+  unreadableShellPatterns(command);
+  expect(performance.now() - start).toBeLessThan(500);
 });
 
 test("the work of the reader has a limit", () => {

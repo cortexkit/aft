@@ -230,6 +230,17 @@ impl Recovery<'_> {
                     for path in created_links::link_paths_for_refusal(&program, &words) {
                         report(PathArgTarget::Path(path), AccessOperation::Write, None);
                     }
+                    // `ln /srv/a b`: the place of `b` is not known here, but `a` is.
+                    for word in created_links::checked_ln_words(&words) {
+                        let PathArgTarget::Path(path) = literal_word_target(&word) else {
+                            continue;
+                        };
+                        let target =
+                            external_target(self.project_root, &path, AccessOperation::Write, None);
+                        if let (Some(folders), Some(target)) = (&mut folders, target) {
+                            folders.add(&target);
+                        }
+                    }
                 }
             }
             let mut follows = is_file_command(&program) || CWD_COMMANDS.contains(&program.as_ref());
@@ -248,7 +259,6 @@ impl Recovery<'_> {
                 folder_options::write_folders_for_refusal(&program, &words, known_vars.home_and_pwd)
             {
                 use folder_options::FolderWord::*;
-                follows = true;
                 let named: &[String] = match &folder {
                     Raw(raw) | Parent(raw) => std::slice::from_ref(raw),
                     Chain(words) => words,
@@ -402,22 +412,31 @@ impl Recovery<'_> {
     }
 
     /// Whether a program that this scan does not follow, such as `strace`, can
-    /// start a file command that gets an outside path.
+    /// start a command that writes files and gets an outside path. The words
+    /// of `find -exec cp {} /srv/a` are such a command too.
     fn hides_file_command(&self, words: &[&str]) -> bool {
-        words
-            .iter()
-            .position(|word| {
-                decode_literal_word(word).is_some_and(|word| {
-                    let program = program_name(basename(&word), self.names);
-                    !matches!(program.as_ref(), "cd" | "source" | ".") && is_file_command(&program)
-                })
-            })
-            .is_some_and(|at| {
-                let rest: Vec<_> = words[at + 1..]
-                    .iter()
-                    .map(|word| without_expansions(word))
-                    .collect();
-                may_name_outside_path(&rest.join(" "), self.project_root)
+        let names_outside = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|word| without_expansions(word)).collect();
+            may_name_outside_path(&words.join(" "), self.project_root)
+        };
+        // The words after the first use of a name have the words after each later one.
+        let mut seen = std::collections::HashSet::new();
+        names_outside(words)
+            && words.iter().enumerate().any(|(at, word)| {
+                let Some(word) = decode_literal_word(word) else {
+                    return false;
+                };
+                let rest = &words[at + 1..];
+                let program = program_name(basename(&word), self.names);
+                let writes = || {
+                    is_file_command(&program)
+                        || !folder_options::write_folders_for_refusal(&program, rest, false)
+                            .is_empty()
+                };
+                !matches!(program.as_ref(), "cd" | "source" | ".")
+                    && seen.insert(program.to_string())
+                    && writes()
+                    && names_outside(rest)
             })
     }
 

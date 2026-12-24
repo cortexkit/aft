@@ -301,7 +301,7 @@ class TooMuchWork extends Error {}
  */
 const MAX_WORK = 2_500_000;
 const READ_COST = 15;
-const TEXT_COST = 350;
+const TEXT_COST = 700;
 let work = 0;
 
 function spend(cost: number): void {
@@ -978,6 +978,7 @@ function hasPatternName(words: readonly Word[], inValue: boolean): boolean {
   const program = words[index];
   if (!program || SHELL_SYNTAX.test(program.text)) return false;
   if (basename(program.text) === "find") {
+    spend(words.length * READ_COST);
     const at = words.findIndex(({ text }) => /^-(?:exec|ok)/.test(text));
     return at >= 0 && hasPatternName(words.slice(at + 1), inValue);
   }
@@ -1253,7 +1254,10 @@ function readText(chars: readonly Char[], found: CommandWords): void {
       // A script value is one word of the outer command. Its own commands end earlier.
       found.commandEnds.set(start, Math.min(end, found.commandEnds.get(start) ?? end));
       if (basename(word.text) !== "git") continue;
-      if (!found.arguments.has(start)) findGitSubcommand(words, at, found);
+      // An unknown program or a function such as `run() { "$@"; }` can start `git` too.
+      if (!found.arguments.has(start) || found.launched.has(start)) {
+        findGitSubcommand(words, at, found);
+      }
     }
   }
 }
@@ -1342,7 +1346,10 @@ function withoutGitGlobals(tail: string): string {
 
 function addPattern(patterns: Set<string>, pattern: string): void {
   patterns.add(pattern);
-  const withoutClosers = pattern.replace(/[)`]+$/, "").trimEnd();
+  // An expression such as `[)]+$` takes too long when a text has many `)` before its end.
+  let end = pattern.length;
+  while (end > 0 && ")`".includes(pattern.charAt(end - 1))) end--;
+  const withoutClosers = pattern.slice(0, end).trimEnd();
   if (withoutClosers) patterns.add(withoutClosers);
 }
 
