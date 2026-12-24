@@ -28,6 +28,9 @@ mod outside_folder;
 #[path = "sandbox_escape_tests/outside_targets.rs"]
 mod outside_targets;
 #[cfg(unix)]
+#[path = "sandbox_escape_tests/quick_session.rs"]
+mod quick_session;
+#[cfg(unix)]
 #[path = "sandbox_escape_tests/written_paths.rs"]
 mod written_paths;
 

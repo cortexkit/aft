@@ -183,6 +183,17 @@ fn consent_stamp(identity: &RouteIdentity) -> Option<&ScopeStamp> {
     })
 }
 
+/// The agent a card's records name. A session without an agent has none; an
+/// empty id counts as none, or all such sessions would appear as one agent.
+fn agent_of(stamp: &ScopeStamp) -> Option<String> {
+    let attributes = &stamp.attributes;
+    [&attributes.agent_id, &attributes.on_behalf_of_agent]
+        .into_iter()
+        .flatten()
+        .find(|agent| !agent.is_empty())
+        .cloned()
+}
+
 fn level(ctx: &AppContext, identity: &RouteIdentity, worker: bool) -> SandboxMode {
     crate::sandbox_spawn::with_worker_jail(worker, || {
         crate::sandbox_spawn::effective_sandbox_mode(ctx, &identity.spawn_principal)
@@ -1012,13 +1023,7 @@ fn escape_record(
             .scope
             .as_ref()
             .map_or_else(|| "unknown".into(), |scope| scope.scope_ref.clone()),
-        agent_id: consent_stamp(identity).and_then(|stamp| {
-            stamp
-                .attributes
-                .agent_id
-                .clone()
-                .or_else(|| stamp.attributes.on_behalf_of_agent.clone())
-        }),
+        agent_id: consent_stamp(identity).and_then(agent_of),
         command: command.into(),
         cwd: path_field(cwd),
         shell: path_field(shell),

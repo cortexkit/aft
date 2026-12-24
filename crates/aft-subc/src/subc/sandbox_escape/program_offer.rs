@@ -87,11 +87,7 @@ pub(super) async fn save(
         return false;
     };
     let scope = prep.key.scope.clone();
-    let agent_id = stamp
-        .attributes
-        .agent_id
-        .clone()
-        .or_else(|| stamp.attributes.on_behalf_of_agent.clone());
+    let agent_id = agent_of(stamp);
     let holder = if stamp.kind == ScopeKind::Worker {
         GrantHolder::Worker {
             scope_ref: scope.scope_ref.clone(),
