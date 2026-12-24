@@ -633,12 +633,39 @@ function keys/ctrl chords. `{ key: "enter" }` emits CR. Expanded input is capped
 node, vim, even a nested agent) in a real PTY. Drive it with `bash_write` and inspect with
 `bash_status({ outputMode: "screen" })`. PTY sessions are session-scoped and do not survive a
 bridge restart. Subagents cannot spawn PTY tasks.
+A shell in a PTY starts with an empty history, so that keys alone (up, then enter) can't run an
+old command. AFT sets `HISTFILE=/dev/null` and an empty `fish_history`, unless the call's `env`
+has them, and turns the history file off after your zsh startup files. A startup file of Bash or
+fish that sets its own history, and history tools such as Atuin, still decide for themselves.
 
 **Permissions (OpenCode only)** — bash uses tree-sitter to parse the command into sub-commands
 and asks for permission per sub-command via `ctx.ask({ permission: "bash", patterns, always })`.
 File-touching commands (`rm`, `cp`, `mv`, etc.) also fire
 `ctx.ask({ permission: "external_directory" })` for paths outside the project root. Pi has no
 permission system; bash runs without prompts.
+
+For a Git command with options before the subcommand, such as `git -C sub reset --hard`, AFT also
+sends the text as Git runs it (`git reset --hard`), so a rule for `git reset *` matches. "Always"
+saves `git reset *` and `git -C sub reset *`: this subcommand, in this folder.
+
+**Text for a terminal** — a shell in a PTY runs what `bash_write` types, and your rules for shell
+commands can't check it. So when OpenCode has a "deny" or "ask" rule for shell commands, AFT asks
+before it sends text, and the question has the whole text. Control keys alone, such as
+`{ key: "ctrl-c" }`, need no question. The question uses the text `bash_write <task ID> <text>`
+under `bash` (`shell` on OpenCode 2), and "always" covers only that terminal.
+
+OpenCode 1 can't ask when a general rule such as `"*": "allow"` also matches; AFT then refuses the
+text. Add a rule for `bash_write` to get the question. In OpenCode 1, the text must also be one
+string, because its question can't show a list:
+
+```jsonc
+"permission": {
+  "bash": { "*": "allow", "git tag *": "deny", "bash_write *": "ask" }
+}
+```
+
+On OMP, `bash_write` has the same approval level as `bash`, so the modes `always-ask` and `write`
+ask for it; set `tools.approval.bash_write: prompt` to be asked in `yolo` mode too.
 
 For a file outside the project, OpenCode's "always" rule and Cingulate's folder option stay
 file-only for your home folder and the folders above it, drive and volume roots, root-level

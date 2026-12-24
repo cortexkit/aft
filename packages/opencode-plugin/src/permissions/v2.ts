@@ -7,9 +7,11 @@ import type { V2ExecutionContext, V2PermissionRequest } from "../tools/definitio
 import {
   type HostPermissionRule,
   type HostPermissionRuleSets,
+  hostRule,
   hostRuleSetsRestrictBash,
   readHostPermissionRules,
 } from "./bash-policy.js";
+import { isTerminalTextRequest, terminalTextHasOwnRule } from "./terminal-text-request.js";
 import {
   isUnreadableCommandRequest,
   keepsUnreadablePrompt,
@@ -119,11 +121,32 @@ export async function requestPermission(
   const callID = requiredContextID(context, "id");
   const agent = context.agent as AssertInput["agent"];
   const unreadable = isUnreadableCommandRequest(request);
+  const terminalText = isTerminalTextRequest(request);
+  const canUseNativeGuard = nativeOpaqueShellGuard(host.app?.version);
   const rules =
-    unreadable && !keepsUnreadablePrompt(request) && nativeOpaqueShellGuard(host.app?.version)
+    terminalText || (unreadable && !keepsUnreadablePrompt(request) && canUseNativeGuard)
       ? await v2HostPermissionRuleSets(host, context, signal)
       : undefined;
-  const useNativeGuard = rules !== undefined && !hostRuleSetsRestrictBash(rules, 2);
+  const allowOnly = rules !== undefined && !hostRuleSetsRestrictBash(rules, 2);
+  // Without rules that restrict shell commands, text for a terminal needs no
+  // question. An organization's managed policy can also restrict them, and
+  // these rules don't show it. A host that checks that policy itself for
+  // unreadable commands gets the request, and asks only if the policy needs it.
+  if (terminalText && allowOnly && !canUseNativeGuard) return;
+  const useNativeGuard = allowOnly && canUseNativeGuard;
+  let alwaysAsk = unreadable && !useNativeGuard;
+  let save = [...request.always];
+  if (terminalText) {
+    const [resource = ""] = request.patterns;
+    const rule =
+      rules && hostRule([...rules.agent, ...rules.session], request.permission, resource);
+    // Ask although a general rule, such as one for `*`, allows the text. The
+    // host doesn't tell a saved answer from such a rule, so offer to save one
+    // only when the configured rules ask.
+    alwaysAsk =
+      !allowOnly && (!rules || (rule?.effect === "allow" && !terminalTextHasOwnRule(rule)));
+    if (alwaysAsk || allowOnly) save = [];
+  }
   // The host checks for a string, not its contents. Use a marker without
   // introducing any new permission-dialog wording.
   const metadata = useNativeGuard
@@ -142,16 +165,20 @@ export async function requestPermission(
           request.permission === "read"
             ? request.patterns.map((path) => path.replaceAll("\\", "/"))
             : [...request.patterns],
-        save: [...request.always],
+        save,
         ...(Object.keys(metadata).length ? { metadata: { ...metadata } } : {}),
         source: { type: "tool", messageID, id: callID },
       }),
       { signal },
     );
-  const result =
-    unreadable && !useNativeGuard
-      ? await whileUnreadableCommandIsAsked(messageID, callID, assert)
-      : await assert();
+  const result = alwaysAsk
+    ? await whileUnreadableCommandIsAsked(
+        messageID,
+        callID,
+        assert,
+        terminalText ? request.patterns[0] : undefined,
+      )
+    : await assert();
   if (result._tag === "Failure") {
     const error = Cause.squash(result.cause);
     if (

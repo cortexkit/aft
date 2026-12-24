@@ -11,6 +11,7 @@ use super::{
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
     arity,
+    git_subcommand::GitCommand,
     scan::{
         escape_arguments, parse_failed_ask, push_ask, push_external_path, resolve_on_disk,
         ReadExemption, READ_ONLY_FILE_COMMANDS,
@@ -338,6 +339,7 @@ fn literal_child_shell(words: &[String], raw: &[String]) -> bool {
 fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let mut patterns = Vec::new();
     let mut always = Vec::new();
+    let mut heads = Vec::new();
     let mut push = |pattern: String| {
         if !patterns.contains(&pattern) {
             patterns.push(pattern);
@@ -360,6 +362,9 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
     let folded = literal.to_ascii_lowercase();
     let folded_canonical = canonical.to_ascii_lowercase();
     let executable = program(literal);
+    let git = (program(canonical) == "git")
+        .then(|| GitCommand::powershell(&command.raw_words, &command.words))
+        .flatten();
     // Alias spellings name the cmdlet only when PowerShell looks the head up.
     let alternates = heads::bare(literal)
         .then(|| aliases::alternates(canonical, legacy))
@@ -379,9 +384,23 @@ fn bash_ask(command: &Command, canonical: &str, legacy: bool) -> PermissionAsk {
         let mut decoded = command.words.clone();
         decoded[0] = candidate.to_owned();
         push(decoded.join(" "));
+        if let Some(git) = &git {
+            for saved in git.always(candidate) {
+                if !always.contains(&saved) {
+                    always.push(saved);
+                }
+            }
+            heads.push(candidate);
+            continue;
+        }
         let prefix = format!("{} *", arity::prefix(&decoded).join(" "));
         if !always.contains(&prefix) {
             always.push(prefix);
+        }
+    }
+    if let Some(git) = &git {
+        for head in heads {
+            git.add_patterns(head, &mut patterns);
         }
     }
     PermissionAsk {

@@ -19,6 +19,9 @@
  * nobody is present to answer, such as a schedule's check), OpenCode settles
  * an `ask` with those rules after the hooks run, so an unattended allow still
  * allows the command there; that stays as OpenCode decides it.
+ *
+ * A question about text for a terminal (`terminal-text.ts`) uses the same
+ * mechanism with its own resource.
  */
 
 /** Tags a permission request for an unreadable command. A symbol key, so it
@@ -50,11 +53,11 @@ export function keepsUnreadablePrompt(request: object): boolean {
   return (request as UnreadableCommandTag)[KEEP_UNREADABLE_PROMPT] === true;
 }
 
-/** Tool calls whose unreadable-command request OpenCode is evaluating now. */
+/** Tool calls and the resource OpenCode is evaluating for them now. */
 const evaluating = new Map<string, number>();
 
-function callKey(messageID: string, callID: string): string {
-  return `${messageID}\u0000${callID}`;
+function callKey(messageID: string, callID: string, resource: string): string {
+  return `${messageID}\u0000${callID}\u0000${resource}`;
 }
 
 /** Record the tool call for the duration of `evaluate`. */
@@ -62,8 +65,9 @@ export async function whileUnreadableCommandIsAsked<T>(
   messageID: string,
   callID: string,
   evaluate: () => Promise<T>,
+  resource = "*",
 ): Promise<T> {
-  const key = callKey(messageID, callID);
+  const key = callKey(messageID, callID, resource);
   evaluating.set(key, (evaluating.get(key) ?? 0) + 1);
   try {
     return await evaluate();
@@ -84,14 +88,15 @@ export interface PermissionEvaluationEvent {
 
 /**
  * The `permission.evaluate` hook body: ask instead of allowing the shell
- * request of a recorded tool call whose only resource is the scanner's `*`.
- * Every other request keeps the host's decision.
+ * request of a recorded tool call whose only resource is the recorded one,
+ * such as the scanner's `*`. Every other request keeps the host's decision.
  */
 export function keepAskingForUnreadableCommand(event: PermissionEvaluationEvent): void {
   if (event.effect !== "allow" || event.action !== "shell") return;
-  if (event.resources.length !== 1 || event.resources[0] !== "*") return;
+  const [resource, ...others] = event.resources;
+  if (resource === undefined || others.length > 0) return;
   const source = event.source;
   if (source?.type !== "tool" || !source.messageID || !source.id) return;
-  if (!evaluating.has(callKey(source.messageID, source.id))) return;
+  if (!evaluating.has(callKey(source.messageID, source.id, resource))) return;
   event.effect = "ask";
 }

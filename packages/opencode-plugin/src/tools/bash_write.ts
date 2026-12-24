@@ -1,5 +1,6 @@
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
+import { askForTerminalText } from "../permissions/terminal-text.js";
 import type { PluginContext } from "../types.js";
 import { callBashBridge } from "./_shared.js";
 import { bashCompanionRegistered } from "./bash.js";
@@ -79,6 +80,7 @@ export function createBashWriteTool(ctx: PluginContext): ToolDefinition {
         ),
     },
     execute: async (args, context) => {
+      await askForTerminalText(ctx, context, args.taskId as string, args.input);
       const data = await callBashBridge(ctx, context, "bash_write", {
         task_id: args.taskId as string,
         input: args.input as unknown,

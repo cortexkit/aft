@@ -33,6 +33,7 @@ mod hook_resolver_tests;
 mod host_path;
 #[cfg(any(windows, test))]
 mod windows_gh_entry;
+pub(crate) mod terminal_history;
 #[cfg(unix)]
 pub(crate) mod worker_shell;
 #[cfg(unix)]

@@ -73,20 +73,28 @@ function rulesRestrictBash(rules: HostPermissionRule[], version: 1 | 2): boolean
   return false;
 }
 
-/** Last match wins. Return null if no rule matched, undefined if rules were unavailable. */
+/** The rule that decides: the last match wins. */
+export function hostRule(
+  rules: HostPermissionRule[],
+  action: string,
+  resource: string,
+): HostPermissionRule | undefined {
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const rule = rules[i];
+    if (hostWildcardMatches(action, rule.action) && hostWildcardMatches(resource, rule.resource)) {
+      return rule;
+    }
+  }
+  return undefined;
+}
+
+/** Return null if no rule matched, undefined if rules were unavailable. */
 export function hostRuleEffect(
   rules: HostPermissionRule[] | undefined,
   action: string,
   resource: string,
 ): HostRuleEffect | null | undefined {
-  if (!rules) return undefined;
-  for (let i = rules.length - 1; i >= 0; i--) {
-    const rule = rules[i];
-    if (hostWildcardMatches(action, rule.action) && hostWildcardMatches(resource, rule.resource)) {
-      return rule.effect;
-    }
-  }
-  return null;
+  return rules && (hostRule(rules, action, resource)?.effect ?? null);
 }
 
 export async function v1HostPermissionRules(
@@ -97,7 +105,7 @@ export async function v1HostPermissionRules(
   return rules && [...rules.agent, ...rules.session];
 }
 
-async function v1HostPermissionRuleSets(
+export async function v1HostPermissionRuleSets(
   client: PluginContext["client"],
   context: { sessionID?: string; agent?: string; directory?: string },
 ): Promise<HostPermissionRuleSets | undefined> {
