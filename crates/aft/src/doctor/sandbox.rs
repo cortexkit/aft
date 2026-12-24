@@ -3,11 +3,16 @@
 //! stay closed.
 
 use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
-use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
+use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
 
 /// Makes bubblewrap work on Ubuntu 24.04 and newer. One line for bash, zsh and
 /// fish alike.
 const UBUNTU_COMMAND: &str = r#"sudo sh -c "apt install bubblewrap apparmor-profiles && cd /etc/apparmor.d && cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict . && apparmor_parser -r bwrap-userns-restrict""#;
+
+/// CortexKit's setup knows this name and offers to install bubblewrap with a
+/// title and commands of its own, on the systems with `apt` or `dnf`. It asks
+/// this check again afterwards, so the name stands only where that helps.
+const SETUP_STEP: &str = "aft.bubblewrap";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Problem {
@@ -169,13 +174,23 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         .collect::<Vec<_>>()
         .join(" ");
     let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
+    let mut weaker = super::finding(
+        "sandbox.weaker",
+        Severity::Warning,
+        summary,
+        reason.into_iter().collect(),
+    );
+    if command.is_some_and(|command| {
+        ["sudo apt ", "sudo dnf ", "sudo sh "]
+            .iter()
+            .any(|known| command.starts_with(known))
+    }) {
+        weaker = weaker
+            .with_setup_step(SetupStepId::new(SETUP_STEP).expect("valid built-in setup step"))
+            .expect("valid built-in finding");
+    }
     let mut findings = vec![
-        super::finding(
-            "sandbox.weaker",
-            Severity::Warning,
-            summary,
-            reason.into_iter().collect(),
-        ),
+        weaker,
         super::finding(
             "sandbox.weaker_effect",
             Severity::Warning,
@@ -376,6 +391,52 @@ mod tests {
         assert_eq!(texts(ProgramMemory::NoProtection), [
             "Fonsos can't use saved keys on this computer, because this Linux system can't keep programs from reading each other's memory.",
         ]);
+    }
+
+    #[test]
+    fn setup_offers_the_step_only_where_it_helps() {
+        let step = |problem, restricted_ubuntu, install| {
+            let system = System {
+                restricted_ubuntu,
+                install,
+            };
+            let found = findings(None, || probe_of(false, Some(problem)), || system);
+            let steps: Vec<_> = found.iter().filter_map(Finding::setup_step).collect();
+            assert!(steps
+                .iter()
+                .all(|step| step.to_string() == "aft.bubblewrap"));
+            assert_eq!(steps.is_empty(), found[0].setup_step().is_none());
+            !steps.is_empty()
+        };
+        let apt = Some("sudo apt install bubblewrap");
+        for (problem, ubuntu, install, offered) in [
+            (Problem::Missing, true, apt, true),
+            (Problem::Blocked, true, apt, true),
+            (Problem::Missing, false, apt, true),
+            (
+                Problem::Missing,
+                false,
+                Some("sudo dnf install bubblewrap"),
+                true,
+            ),
+            // Setup has no commands for these systems.
+            (
+                Problem::Missing,
+                false,
+                Some("sudo pacman -S bubblewrap"),
+                false,
+            ),
+            (Problem::Missing, false, None, false),
+            // Installing it doesn't help.
+            (Problem::Blocked, false, apt, false),
+            (Problem::TooOld, true, apt, false),
+        ] {
+            assert_eq!(
+                step(problem, ubuntu, install),
+                offered,
+                "{problem:?} {ubuntu} {install:?}"
+            );
+        }
     }
 
     #[test]
