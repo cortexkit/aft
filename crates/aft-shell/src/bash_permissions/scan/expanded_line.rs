@@ -776,6 +776,13 @@ impl Writer<'_> {
             return Some(Vec::new());
         }
         let words = self.known_words(line, command)?;
+        // Names after `--` may begin with a dash, and `mv` also takes the
+        // folder it writes to inside an option: `-tsub`, `--target-dir=sub`.
+        if words.iter().any(|word| {
+            word == "--" || (head == "mv" && word.starts_with('-') && word.contains('t'))
+        }) {
+            return None;
+        }
         let words: Vec<Option<String>> = words.into_iter().map(Some).collect();
         let named = |words: &[Option<String>]| {
             words

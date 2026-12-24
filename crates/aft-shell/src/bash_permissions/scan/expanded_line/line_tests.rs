@@ -205,3 +205,15 @@ fn a_link_below_a_moved_folder_may_lead_elsewhere() {
     ]);
     project.gives(&[("mv one d3; cat d2/l/*", "mv one d3; cat d2/l/b")]);
 }
+
+#[test]
+fn names_after_a_dash_count_as_changed() {
+    let project = Project::new(&["a.md", "sub/x.md"]);
+    project.stay(&[
+        "mv --target-directory=sub a.md; cat sub/*",
+        "mv --t=sub a.md; cat sub/*",
+        "mv -tsub a.md; cat sub/*",
+        "touch -- -n.md; cat *.md",
+        "mkdir -- -n; ls -d *",
+    ]);
+}
