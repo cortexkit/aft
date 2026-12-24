@@ -199,7 +199,7 @@ impl Unfilled {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn remembered(&self) -> usize {
         self.entries.len()
     }

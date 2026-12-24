@@ -2870,15 +2870,15 @@ async fn worker_jail_private_hook_chain_executes_read_only() {
     eprintln!("Native hook commit output:\n{committed}");
     assert!(committed.contains("HOOK_COMMIT_2"), "{committed}");
     #[cfg(target_os = "linux")]
-    assert!(
-        committed.contains("worktree_git_config_mutable_on_landlock"),
-        "the writable Git configuration limitation was not reported: {committed}"
-    );
-    #[cfg(target_os = "linux")]
-    assert!(
-        committed.contains("worktree_git_binding_mutable_on_landlock"),
-        "the writable Git binding limitation was not reported: {committed}"
-    );
+    {
+        let report = jail.launch_reports();
+        for limit in [
+            "worktree_git_config_mutable_on_landlock",
+            "worktree_git_binding_mutable_on_landlock",
+        ] {
+            assert!(report.contains(limit), "{limit} was not reported: {report}");
+        }
+    }
     assert_eq!(
         std::fs::read_to_string(jail.worktree.join("hook-marker")).unwrap(),
         "chained"
