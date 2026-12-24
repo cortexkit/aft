@@ -876,6 +876,45 @@ fn secret_filer_vectors_are_pinned_and_decode_the_published_card_states() {
     );
 }
 
+/// The app on the same computer tells the vault first and then answers the card
+/// without a signed answer.
+#[test]
+fn an_answer_from_the_app_on_this_computer_counts_by_its_choice() {
+    let request = "01HF7YAT000000000000000001";
+    let mut record = filer_reply("allowed").unwrap();
+    let card = record.as_object_mut().unwrap();
+    card.remove("secret_use_answer");
+    card.remove("answered_device");
+    card.insert("answered_surface".into(), json!("operator_app"));
+    let with = |member: &str, value: serde_json::Value| {
+        let mut record = record.clone();
+        record[member] = value;
+        decode_secret_record(&record, request)
+    };
+    assert_eq!(
+        with("answered_choice_id", json!("allow")),
+        ConsentOutcome::Answered
+    );
+    assert_eq!(
+        with("answered_choice_id", json!("decline")),
+        ConsentOutcome::Declined
+    );
+    for (member, value) in [
+        ("answered_choice_id", json!("later")),
+        ("answered_choice_id", json!(null)),
+        ("answered_surface", json!("desktop")),
+        ("answered_surface", json!(null)),
+        ("answered_device", json!("11111111111111111111111111111111")),
+        ("secret_use_answer", json!({"decision":"later"})),
+    ] {
+        assert_eq!(
+            with(member, value.clone()),
+            ConsentOutcome::Indeterminate,
+            "{member}: {value}"
+        );
+    }
+}
+
 #[derive(Default)]
 struct SecretCards {
     calls: StdMutex<Vec<aft_subc::testing::consent::ConsentCall>>,

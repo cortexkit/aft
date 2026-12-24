@@ -629,7 +629,7 @@ impl Broker {
         if vault.is_none()
             && !choices
                 .iter()
-                .any(|allowed| choice.1["answer"]["choice_id"].as_str() == Some(allowed.as_str()))
+                .any(|allowed| choice.1["answered_choice_id"].as_str() == Some(allowed.as_str()))
         {
             self.settle(&pending)?;
             return Err(unavailable());
@@ -722,14 +722,16 @@ impl Broker {
                             }
                             item["decision"].as_str()
                         } else {
-                            answer["decision"].as_str()
+                            answer["decision"]
+                                .as_str()
+                                .or_else(|| crate::subc::desktop_choice(&record))
                         };
                         if decision != Some("allow") {
                             return Err(not_approved(program));
                         }
                         "once"
                     } else {
-                        record["answer"]["choice_id"]
+                        record["answered_choice_id"]
                             .as_str()
                             .ok_or_else(unavailable)?
                     };
@@ -1251,7 +1253,7 @@ mod tests {
                     let request_id = params["secret_use"]["items"][0]["request_id"]
                         .as_str()
                         .unwrap();
-                    if mode != "decline" {
+                    if !mode.ends_with("decline") {
                         use base64::Engine;
                         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                             .decode(
@@ -1268,6 +1270,12 @@ mod tests {
                         };
                         self.vault.approve(request_id, duration).unwrap();
                     }
+                    if mode.starts_with("desktop") {
+                        let choice = mode.strip_prefix("desktop-").unwrap();
+                        return Ok(
+                            json!({"kind":"secret_use","state":"answered","answered_choice_id":choice,"answered_surface":"operator_app"}),
+                        );
+                    }
                     return Ok(
                         json!({"kind":"secret_use","state":"answered","secret_use_answer":{"items":[{"request_id":request_id,"decision":if mode == "decline" {"decline"} else {"allow"}}],"duration":"hour"}}),
                     );
@@ -1282,7 +1290,7 @@ mod tests {
                 };
                 let mut record = super::super::sealed_text::fixtures::fixture_record();
                 record["elicitation_id"] = json!(id);
-                record["answer"] = json!({"choice_id":choice});
+                record["answered_choice_id"] = json!(choice);
                 Ok(record)
             })
         }
@@ -1405,6 +1413,23 @@ mod tests {
                 password: Material::new(b"fake-password".to_vec()),
             })
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sudo_takes_an_answer_from_the_app_on_this_computer() {
+        let f = fixture();
+        deposit_sudo(&f);
+        *f.cards.mode.lock().unwrap() = "desktop-allow".into();
+        let value = f.broker.sudo(sudo()).await.unwrap();
+        value
+            .deliver(|value| assert_eq!(value.expose(), b"fake-password"))
+            .await
+            .unwrap();
+        *f.cards.mode.lock().unwrap() = "desktop-decline".into();
+        assert_eq!(
+            f.broker.sudo(sudo()).await.err(),
+            Some(not_approved(Program::Sudo))
+        );
     }
 
     #[tokio::test]
@@ -2353,7 +2378,7 @@ mod tests {
         // waiting for this id and no new operation adopts that answer.
         *f.cards.mode.lock().unwrap() = "hour".into();
         let answer = f.cards.read("el_1", true).await.unwrap();
-        assert_eq!(answer["answer"]["choice_id"], "hour");
+        assert_eq!(answer["answered_choice_id"], "hour");
         assert_eq!(f.sources.agent.load(Ordering::SeqCst), 0);
         let count: i64 = f
             .broker

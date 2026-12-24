@@ -738,6 +738,21 @@ pub fn decode_secret_elicitation(result: &serde_json::Value) -> Option<&str> {
         .filter(|id| id.starts_with("el_") && id.len() > 3)
 }
 
+/// The choice on a key card that was answered in the app on this computer. Such
+/// a record has no `secret_use_answer`: that one holds the signed answer of a
+/// phone or of a paired computer, and a record that lacks it there is broken.
+/// The app has told the vault before, and the vault still decides whether it
+/// releases the key.
+pub(crate) fn desktop_choice(record: &serde_json::Value) -> Option<&str> {
+    let elsewhere = ["secret_use_answer", "answered_device"]
+        .iter()
+        .any(|member| record.get(member).is_some());
+    if elsewhere || record["answered_surface"].as_str() != Some("operator_app") {
+        return None;
+    }
+    record["answered_choice_id"].as_str()
+}
+
 pub fn decode_secret_record(record: &serde_json::Value, request_id: &str) -> ConsentOutcome {
     if record.get("kind").and_then(serde_json::Value::as_str) != Some("secret_use") {
         return consent_unavailable("Cingulate did not return a secret-use card");
@@ -759,7 +774,9 @@ pub fn decode_secret_record(record: &serde_json::Value, request_id: &str) -> Con
                 }
                 decision
             } else {
-                answer["decision"].as_str()
+                answer["decision"]
+                    .as_str()
+                    .or_else(|| desktop_choice(record))
             };
             if decision == Some("allow") {
                 if answer["duration"].as_str() == Some("once") {
@@ -1054,6 +1071,7 @@ impl SubcSecretConsent {
                                     .and_then(|item| item["decision"].as_str())
                             })
                             .or_else(|| answer["decision"].as_str())
+                            .or_else(|| desktop_choice(&record))
                     } else {
                         record["state"].as_str()
                     };

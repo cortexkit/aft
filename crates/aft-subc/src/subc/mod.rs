@@ -151,7 +151,7 @@ use root_quiesce::{
 use route_delivery::sync_all_callgraph_refresh_policies as sync_bg_live_delivery_sessions;
 mod secret_consent;
 pub(crate) use secret_consent::{
-    SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
+    desktop_choice, SealedTextConsent, SealedTextConsentContext, SealedTextConsentError,
 };
 mod settings;
 
