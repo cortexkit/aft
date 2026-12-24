@@ -2,7 +2,6 @@
 use super::consent::presence;
 use super::*;
 use crate::db::remote_grant_rows::{self as store, Key, Mode};
-use aft_base::config::CardCheck;
 use std::collections::VecDeque;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +11,6 @@ const AWAIT_TIMEOUT: Duration = Duration::from_secs(120);
 
 type Db = Arc<crate::db::DbMutex>;
 type StampKey = (String, String, u64);
-type CardCheckReader = Arc<dyn Fn(&ProjectRootId) -> Option<CardCheck> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::subc) enum Authorization {
@@ -28,10 +26,6 @@ pub(super) fn denied() -> ErrorBody {
         "remote_access_denied",
         "Denied by the person on this computer.",
     )
-}
-
-fn unchecked_answer() -> ErrorBody {
-    ErrorBody::new("remote_access_denied", presence::ANSWER_REFUSAL)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -53,7 +47,6 @@ struct Group {
     mode: Mode,
     worker: Option<StampKey>,
     can_ask: bool,
-    require_presence: bool,
 }
 
 fn display(value: &str) -> String {
@@ -95,16 +88,10 @@ struct Card {
     open: consent::ConsentCall,
     label: String,
     project: FederatedProject,
-    root: ProjectRootId,
 }
 
 impl Card {
-    fn prepare(
-        call: &Preflight,
-        root: &ProjectRootId,
-        can_ask: bool,
-        card_check: CardCheck,
-    ) -> (Group, Self) {
+    fn prepare(call: &Preflight, can_ask: bool) -> (Group, Self) {
         let (project, caller) =
             admit_scope(Some(&call.scope)).expect("preflight admitted the scope");
         let facts = call
@@ -142,7 +129,6 @@ impl Card {
             mode: call.mode,
             worker,
             can_ask,
-            require_presence: card_check == CardCheck::TapAndCheck,
         };
         let path = consent::path_field(&group.folder.path);
         let folder = display(
@@ -152,7 +138,7 @@ impl Card {
                 .unwrap_or(&path),
         );
         let pattern = consent::tree_pattern(&path);
-        let mut open = consent::ConsentCall {
+        let open = consent::ConsentCall {
             scope: consent::selector(&call.scope),
             project_root: call.folder.clone(),
             session: call.session.clone(),
@@ -173,14 +159,12 @@ impl Card {
             ),
             timeout: REQUEST_TIMEOUT,
         };
-        presence::set(&mut open.params, card_check);
         (
             group,
             Self {
                 open,
                 label: format!("{agent} on {peer}"),
                 project: project.clone(),
-                root: root.clone(),
             },
         )
     }
@@ -198,17 +182,16 @@ impl Card {
         &self,
         transport: &dyn consent::ConsentTransport,
         cancel: &CancellationToken,
-        card_check: &CardCheckReader,
     ) -> Result<Option<(bool, String)>, ErrorBody> {
         if aft_base::windows_path::consent_path_text(&self.open.project_root).is_none() {
-            return Err(self.filing_refusal());
+            return Err(admission_refusal());
         }
         let mut open = self.open.clone();
         let everyday = transport.owns_card_check_setting(open.timeout).await;
         presence::mark_everyday(&mut open.params, everyday);
         let id = presence::file(transport, open)
             .await
-            .map_err(|_| self.filing_refusal())?;
+            .map_err(|_| admission_refusal())?;
         loop {
             let await_call = transport.call(self.rpc(
                 "consent.await",
@@ -228,35 +211,10 @@ impl Card {
                 consent::Settlement::Allow {
                     scope,
                     by_user: true,
-                } => {
-                    let current = card_check(&self.root).ok_or_else(admission_refusal)?;
-                    return if presence::accepts(&self.open.params, &record, current) {
-                        Ok(Some((scope, id)))
-                    } else {
-                        Err(unchecked_answer())
-                    };
-                }
-                consent::Settlement::Deny { .. } => {
-                    return if !presence::required(&self.open.params)
-                        && card_check(&self.root) == Some(CardCheck::TapAndCheck)
-                    {
-                        Err(unchecked_answer())
-                    } else {
-                        Ok(None)
-                    };
-                }
+                } => return Ok(Some((scope, id))),
+                consent::Settlement::Deny { .. } => return Ok(None),
                 _ => return Err(denied()),
             }
-        }
-    }
-
-    fn filing_refusal(&self) -> ErrorBody {
-        if presence::required(&self.open.params) {
-            let mut refusal = admission_refusal();
-            refusal.message = presence::FILING_REFUSAL.into();
-            refusal
-        } else {
-            admission_refusal()
         }
     }
 }
@@ -306,7 +264,6 @@ pub(in crate::subc) struct Authorizer {
     db: Option<Db>,
     connection_file: PathBuf,
     transport: Option<Arc<dyn consent::ConsentTransport>>,
-    card_check: CardCheckReader,
     pending: HashMap<Group, Pending>,
     worker_grants: HashMap<(Folder, StampKey), (Mode, scope_describe::remote::Lifetime)>,
     tasks: tokio::task::JoinSet<Completion>,
@@ -314,16 +271,11 @@ pub(in crate::subc) struct Authorizer {
 }
 
 impl Authorizer {
-    pub(in crate::subc) fn new(
-        db: Option<Db>,
-        connection_file: PathBuf,
-        card_check: CardCheckReader,
-    ) -> Self {
+    pub(in crate::subc) fn new(db: Option<Db>, connection_file: PathBuf) -> Self {
         Self {
             db,
             connection_file,
             transport: consent::transport(),
-            card_check,
             pending: HashMap::new(),
             worker_grants: HashMap::new(),
             tasks: tokio::task::JoinSet::new(),
@@ -333,28 +285,17 @@ impl Authorizer {
 
     #[cfg(test)]
     pub(in crate::subc) fn request(&mut self, call: Preflight) -> oneshot::Receiver<Decision> {
-        let root = ProjectRootId::from_path(&call.folder).unwrap();
-        self.request_with_lifetime(
-            call,
-            &root,
-            true,
-            scope_describe::remote::Lifetime::default(),
-        )
+        self.request_with_lifetime(call, true, scope_describe::remote::Lifetime::default())
     }
 
     pub(in crate::subc) fn request_with_lifetime(
         &mut self,
         call: Preflight,
-        root: &ProjectRootId,
         can_ask: bool,
         lifetime: scope_describe::remote::Lifetime,
     ) -> oneshot::Receiver<Decision> {
         let (receiver, result) = oneshot::channel();
-        let Some(card_check) = (self.card_check)(root) else {
-            let _ = receiver.send(Err(admission_refusal()));
-            return result;
-        };
-        let (group, card) = Card::prepare(&call, root, can_ask, card_check);
+        let (group, card) = Card::prepare(&call, can_ask);
         let waiter = Waiter {
             call,
             receiver,
@@ -392,7 +333,6 @@ impl Authorizer {
         let cancel = CancellationToken::new();
         let db = self.db.clone();
         let transport = self.transport.clone();
-        let card_check = Arc::clone(&self.card_check);
         let connection_file = self.connection_file.clone();
         #[cfg(test)]
         let fixture = TEST_REGISTRY.try_with(Arc::clone).ok();
@@ -426,12 +366,11 @@ impl Authorizer {
                 if !group.can_ask {
                     return Err(admission_refusal());
                 }
-                let transport = transport.ok_or_else(|| card.filing_refusal())?;
+                let transport = transport.ok_or_else(admission_refusal)?;
                 if cancel.is_cancelled() {
                     return Err(denied());
                 }
-                let Some((scope, id)) = card.answer(&*transport, &cancel, &card_check).await?
-                else {
+                let Some((scope, id)) = card.answer(&*transport, &cancel).await? else {
                     return Ok(Outcome::Declined);
                 };
                 let lookup = enumerate(
@@ -496,27 +435,21 @@ impl Authorizer {
         if waiters.iter().all(|waiter| waiter.receiver.is_closed()) {
             return;
         }
-        let mut live_root = None;
+        let mut still_bound = false;
         let result = result.and_then(|outcome| {
             if matches!(&outcome, Outcome::Approved { current_root, .. } if *current_root != group.folder.path) {
                 return Err(not_registered());
             }
             let root = locally_bound_root(&group.folder.path, root_channels, routes);
             if matches!(outcome, Outcome::Declined) {
-                return Err(if !group.require_presence
-                    && root.ok().and_then(|root| (self.card_check)(root)) == Some(CardCheck::TapAndCheck)
-                { unchecked_answer() } else { denied() });
+                return Err(denied());
             }
-            let root = root?;
-            live_root = Some(root);
+            root?;
+            still_bound = true;
             match outcome {
                 Outcome::Saved(id) => Ok(Authorization::Saved(id)),
                 Outcome::Declined => unreachable!("declines do not authorize a waiter"),
                 Outcome::Approved { scope, id, label, .. } => {
-                    let check = (self.card_check)(root).ok_or_else(admission_refusal)?;
-                    if !group.require_presence && check == CardCheck::TapAndCheck {
-                        return Err(unchecked_answer());
-                    }
                     if let Some(worker) = &group.worker {
                         let (mode, _) = self.worker_grants.entry((group.folder.clone(), worker.clone())).or_insert_with(|| {
                             (group.mode, waiters[0].lifetime.clone())
@@ -546,10 +479,8 @@ impl Authorizer {
             waiters.pop_front().expect("card owner").finish(result);
             waiters.retain(|waiter| !waiter.receiver.is_closed());
             if let Some(next) = waiters.front() {
-                if let Some((root, check)) =
-                    live_root.and_then(|root| (self.card_check)(root).map(|check| (root, check)))
-                {
-                    let (group, card) = Card::prepare(&next.call, root, group.can_ask, check);
+                if still_bound {
+                    let (group, card) = Card::prepare(&next.call, group.can_ask);
                     self.enqueue(group, card, waiters);
                 } else {
                     for waiter in waiters {

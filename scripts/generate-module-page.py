@@ -33,8 +33,8 @@ BEGIN = "[//]: # (settings:begin)"
 END = "[//]: # (settings:end)"
 
 # "only" replaces everything under a heading, for settings nobody should use.
-# "plugins_only": false is for a hidden setting that AFT in CortexKit still reads.
-NOTE_KEYS = {"applies", "default", "description", "note", "only", "plugins_only", "set_in", "title", "values"}
+# "omit" leaves out a key that AFT accepts in old files and ignores.
+NOTE_KEYS = {"applies", "default", "description", "note", "omit", "only", "set_in", "title", "values"}
 # The schema marks settings that wait for a new session only with this sentence.
 NEXT_SESSION = " Applies to sessions that start after the change."
 APPLIES = {
@@ -194,12 +194,14 @@ class Generator:
 
     def setting(self, path: str, node: dict, inherited: str, plugins_only: bool) -> None:
         note = self.note(path)
+        if note.get("omit"):
+            return
         if "only" in note:
             self.blocks.append(f"### {code(path)}\n\n{prose(note['only'])}")
             for child_path, child in children(path, node):
                 self.setting(child_path, child, "", True)
             return
-        plugins_only = note.get("plugins_only", plugins_only or node.get("x-ck-hidden") is True)
+        plugins_only = plugins_only or node.get("x-ck-hidden") is True
         text = node.get("description", "").removesuffix(NEXT_SESSION)
         next_session = text != node.get("description", "")
         if "description" in note:

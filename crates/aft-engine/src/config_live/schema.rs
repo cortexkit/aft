@@ -51,8 +51,9 @@ const STACK_HIDDEN_SETTINGS: &[&str] = &[
 // until its platform and card flows are verified.
 const UNRELEASED_SETTINGS: &[&str] = &["secrets", "secrets.local", "secrets.local.enabled"];
 
-// Approvals shows this choice for the cards of every module and gives it safety
-// levels. The key here still works for a person who set it in the file.
+// Approvals decides which cards need a check. AFT ignores this value, but it
+// declares the key: earlier versions wrote it to people's settings files, and
+// the daemon refuses the whole file over one key that the schema doesn't have.
 const SETTINGS_OF_APPROVALS: &[&str] = &["approvals", "approvals.card_check"];
 
 /// Hide settings from the page without removing daemon validation.

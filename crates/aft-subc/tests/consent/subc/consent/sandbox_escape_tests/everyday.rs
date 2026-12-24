@@ -60,36 +60,29 @@ impl ConsentTransport for Approvals {
             );
             self.sent.lock().unwrap().push(call.params.clone());
             // The older fake decodes the unchanged part of the body.
-            let fields = call.params.as_object_mut().unwrap();
-            fields.remove("everyday");
-            fields.remove("require_presence");
+            call.params.as_object_mut().unwrap().remove("everyday");
         }
         self.legacy.call(call)
     }
 }
 
-/// The body of a filing as sent, for each combination of the two members.
-fn assert_wire(card: &Value, everyday: bool, checked: bool) {
+/// The body of a filing as sent. AFT adds the mark and never a check.
+fn assert_wire(card: &Value, everyday: bool) {
     let everyday = if everyday { r#""everyday":true,"# } else { "" };
-    let presence = if checked {
-        r#""require_presence":true,"#
-    } else {
-        ""
-    };
     let params = if card["kind"] == "sandbox_escape" {
         let fields = &card["sandbox_escape"];
         format!(
-            r#"{everyday}"kind":"sandbox_escape",{presence}"sandbox_escape":{{"background":false,"call_key":{},"command":{},"cwd":{},"escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}}"#,
+            r#"{everyday}"kind":"sandbox_escape","sandbox_escape":{{"background":false,"call_key":{},"command":{},"cwd":{},"escapes_level":"strict","expires_in_ms":600000,"reason":"Read this file with the person's login.","shell":"/bin/sh"}}"#,
             fields["call_key"], fields["command"], fields["cwd"],
         )
     } else if card["operation"] == "exec" {
         format!(
-            r#""args_hash":{},"call_key":{},"command":{},{everyday}"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"bash command requires permission",{presence}"tool":"bash""#,
+            r#""args_hash":{},"call_key":{},"command":{},{everyday}"kind":"tool_permission","operation":"exec","paths":{},"pattern":{},"reason":"bash command requires permission","tool":"bash""#,
             card["args_hash"], card["call_key"], card["command"], card["paths"], card["pattern"],
         )
     } else {
         format!(
-            r#""args_hash":{},"call_key":{},{everyday}"head_policy":"allow","kind":"tool_permission","operation":"read","paths":{},"pattern":{},"reason":{},{presence}"tool":"read""#,
+            r#""args_hash":{},"call_key":{},{everyday}"head_policy":"allow","kind":"tool_permission","operation":"read","paths":{},"pattern":{},"reason":{},"tool":"read""#,
             card["args_hash"], card["call_key"], card["paths"], card["pattern"], card["reason"],
         )
     };
@@ -106,23 +99,14 @@ fn deny(f: &Fixture, card: &Value) {
     );
 }
 
-/// Whether Approvals has the setting, and AFT's own key.
-const WORLDS: [(bool, CardCheck); 4] = [
-    (false, CardCheck::Tap),
-    (true, CardCheck::Tap),
-    (true, CardCheck::TapAndCheck),
-    (false, CardCheck::TapAndCheck),
-];
-
 #[tokio::test]
 async fn card_check_file_and_shell_cards_carry_the_mark_only_while_listed() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let _transport = TestTransportGuard::lock().await;
-    for (listed, check) in WORLDS {
-        let checked = check == CardCheck::TapAndCheck;
+    // Whether Approvals has the setting, and whether it did a check.
+    for (listed, checked) in [(false, false), (true, false), (true, true)] {
         let f = fixture(FakeCingulate::up());
         f.ctx.update_config(|config| {
-            config.approvals.card_check = check;
             config.sandbox.profile.head = SandboxMode::Off;
             config.bash_permissions = true;
         });
@@ -130,7 +114,7 @@ async fn card_check_file_and_shell_cards_carry_the_mark_only_while_listed() {
         let path = f.head_root.join("shared.txt");
         let file = f.send_read(&f.worker, &path, 1).await;
         let card = approvals.card(0).await;
-        assert_wire(&card, listed, checked);
+        assert_wire(&card, listed);
         deny(&f, &card);
         assert_eq!(code(&receive_tool_reply(file).await), "access_declined");
 
@@ -141,13 +125,13 @@ async fn card_check_file_and_shell_cards_carry_the_mark_only_while_listed() {
         let mut shell = f.send_tool(&run, "bash", command, 9070, dispatch).await;
         held(&mut shell).await;
         let card = approvals.card(1).await;
-        assert_wire(&card, listed, checked);
+        assert_wire(&card, listed);
         let mut reply = json!({"state":"settled", "outcome":"allow_once", "answered_by":"user"});
         if checked {
             reply["presence"] = json!("verified");
         }
         f.fake.answer(card["call_key"].as_str().unwrap(), reply);
-        // With the mark alone, Approvals has done any check. AFT needs no proof.
+        // Approvals has done any check. AFT needs no proof.
         let result = late(&f, &run, 9070).await;
         assert_ne!(result["isError"], true, "{result}");
         assert!(outside.exists());
@@ -157,10 +141,8 @@ async fn card_check_file_and_shell_cards_carry_the_mark_only_while_listed() {
 #[tokio::test]
 async fn card_check_escape_cards_carry_the_mark_only_while_listed() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
-    for (listed, check) in WORLDS {
+    for listed in [false, true] {
         let f = fixture(FakeCingulate::up());
-        f.ctx
-            .update_config(|config| config.approvals.card_check = check);
         let approvals = Approvals::install(&f, listed);
         let identity = head(&f);
         let (first, args) = request_plan("everyday", "true", &identity.project_root);
@@ -172,7 +154,7 @@ async fn card_check_escape_cards_carry_the_mark_only_while_listed() {
             },
         ));
         let card = approvals.card(0).await;
-        assert_wire(&card, listed, check == CardCheck::TapAndCheck);
+        assert_wire(&card, listed);
         f.fake.answer(
             card["sandbox_escape"]["call_key"].as_str().unwrap(),
             answer(&card, "answered", Some("decline")),
@@ -202,7 +184,6 @@ async fn card_check_escape_card_with_a_program_offer_is_everyday_too() {
             &args,
             &permission,
             None,
-            CardCheck::Tap,
             everyday,
             Some((&f.ctx, true)),
         )
@@ -243,12 +224,12 @@ async fn card_check_follows_the_capability_between_two_cards() {
 
     let first = f.send_read(&f.worker, &shared, 1).await;
     let before = approvals.card(0).await;
-    assert_wire(&before, false, false);
+    assert_wire(&before, false);
 
     approvals.listed.store(true, Ordering::SeqCst);
     let second = f.send_read(&f.worker, &other, 2).await;
     let marked = approvals.card(1).await;
-    assert_wire(&marked, true, false);
+    assert_wire(&marked, true);
     // A retry of an open card repeats its body, whichever way it was filed.
     let first_retry = f.send_read(&f.worker, &shared, 3).await;
     assert_eq!(approvals.card(2).await, before);
@@ -258,7 +239,7 @@ async fn card_check_follows_the_capability_between_two_cards() {
     approvals.listed.store(false, Ordering::SeqCst);
     let after = f.send_read(&f.worker, &other, 5).await;
     let unmarked = approvals.card(4).await;
-    assert_wire(&unmarked, false, false);
+    assert_wire(&unmarked, false);
     assert_ne!(unmarked["call_key"], marked["call_key"]);
 
     for card in [&before, &marked, &unmarked] {
@@ -281,7 +262,7 @@ async fn card_check_capability_lost_while_filing_asks_again_without_the_mark() {
         .send_read(&f.worker, &f.head_root.join("shared.txt"), 1)
         .await;
     let card = approvals.card(0).await;
-    assert_wire(&card, false, false);
+    assert_wire(&card, false);
     deny(&f, &card);
     assert_eq!(code(&receive_tool_reply(reply).await), "access_declined");
     assert_eq!(approvals.sent.lock().unwrap().len(), 1);

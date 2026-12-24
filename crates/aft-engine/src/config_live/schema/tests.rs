@@ -1071,7 +1071,7 @@ fn sandbox_worker_escape_route_declaration_names_both_choices() {
 }
 
 #[test]
-fn card_check_declaration_is_hidden_live_and_user_only() {
+fn card_check_stays_declared_but_hidden_for_files_that_have_it() {
     let schema = validated();
     let section = &schema.normalized()["properties"]["approvals"];
     let check = &section["properties"]["card_check"];
@@ -1082,7 +1082,7 @@ fn card_check_declaration_is_hidden_live_and_user_only() {
     assert_eq!(check["default"], "tap");
     for node in [section, check] {
         assert_eq!(node["x-ck-hidden"], true);
-        // Approvals declares the safety levels of this choice.
+        // No safety level may write the key.
         for mark in ["x-ck-level", "x-ck-safety", "x-ck-bound", "x-ck-ordering"] {
             assert!(node.get(mark).is_none(), "{mark}");
         }
@@ -1101,6 +1101,26 @@ fn card_check_declaration_is_hidden_live_and_user_only() {
             .validate_layer(Layer::User, &harness, &context)
             .is_err());
     }
+    // The file's other settings still apply, and the key adds nothing.
+    let resolved = |file| {
+        let effective = schema
+            .review_tuple(&[LayerValue::new(Layer::User, file)], &context)
+            .unwrap()
+            .effective;
+        let resolved =
+            resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        assert_eq!(
+            resolved.config.sandbox.escape,
+            crate::config::SandboxEscape::Allow
+        );
+        assert!(!resolved.config.format_on_edit);
+        json!(resolved.config)
+    };
+    let mut file = json!({"sandbox":{"escape":"allow"}, "format_on_edit":false});
+    let without = resolved(file.clone());
+    file["approvals"] = json!({"card_check":"tap_and_check"});
+    assert_eq!(resolved(file), without);
     let invalid = json!({"approvals":{"card_check":"unknown"}});
     assert!(schema
         .validate_layer(Layer::User, &invalid, &context)

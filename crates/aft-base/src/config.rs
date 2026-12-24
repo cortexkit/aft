@@ -762,22 +762,6 @@ pub struct SandboxConfig {
     pub worker_escape_route: SandboxWorkerEscapeRoute,
 }
 
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum CardCheck {
-    #[default]
-    Tap,
-    TapAndCheck,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ApprovalsConfig {
-    pub card_check: CardCheck,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SandboxProfileExplicit {
     pub worker: bool,
@@ -1241,7 +1225,6 @@ pub struct Config {
     pub bash_permissions: bool,
     /// Native sandbox policy for first-party bash and PTY processes.
     pub sandbox: SandboxConfig,
-    pub approvals: ApprovalsConfig,
     /// Remote runs requested per bash call with `runon`. Off by default.
     pub remote_exec: RemoteExecConfig,
     /// Local-secret opt-in from the top level of the user config file.
@@ -1366,7 +1349,6 @@ impl Default for Config {
             shell: ShellConfig::default(),
             bash_permissions: false,
             sandbox: SandboxConfig::default(),
-            approvals: ApprovalsConfig::default(),
             remote_exec: RemoteExecConfig::default(),
             secrets: SecretsConfig::default(),
             search_index_max_file_size: 1_048_576,

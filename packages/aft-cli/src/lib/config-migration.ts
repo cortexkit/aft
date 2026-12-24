@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import {
+  dropIgnoredCardCheck,
   dropRemovedDataLayerKeys,
   resolveCortexKitProjectConfigPath,
   translateConfigDocument,
@@ -108,7 +109,8 @@ export function previewConfigMigration(targets: ConfigMigrationTarget[]): Config
     const translated = structuredClone(raw);
     const translation = translateConfigDocument(translated, target.tier);
     const migratedKeys = target.tier === "user" && migrateProviderEnvKeys(translated);
-    if (!translation.legacyInput && !migratedKeys) continue;
+    const droppedCheck = dropIgnoredCardCheck(translated);
+    if (!translation.legacyInput && !migratedKeys && !droppedCheck) continue;
     dropRemovedDataLayerKeys(translated);
     const changes = diffConfig(raw, translated);
     previews.push({ ...target, changes });

@@ -594,6 +594,9 @@ fn remove_retired_members(
             (removed_keys == RemovedKeys::Delete)
                 .then_some((feature_config::CALLGRAPH_CHUNK_KEY, "")),
         )
+        .chain(
+            (removed_keys == RemovedKeys::Delete).then_some((feature_config::CARD_CHECK_KEY, "")),
+        )
     {
         let segments: Vec<&str> = path.split('.').collect();
         let present = match segments.as_slice() {

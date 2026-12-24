@@ -218,16 +218,6 @@ Additional absolute paths sandboxed commands may not read. AFT's file tools refu
 
 Values: `allow`, `ask`. This setting must be at the top level of the user settings file. Changes apply without restarting.
 
-## approvals
-
-**Approvals.** Settings for AFT approval cards.
-
-## approvals.card_check
-
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
-
-Values: `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve). This setting must be at the top level of the user settings file.
-
 ## bash
 
 **Shell commands.** Control how agents run shell commands and how AFT handles their output.

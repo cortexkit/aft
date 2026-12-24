@@ -87,7 +87,7 @@ pub fn editor_schema() -> Value {
     approvals["title"] = json!("Approvals");
     let card_check = &mut approvals["properties"]["card_check"];
     card_check["title"] = json!("Verify it's you for approvals");
-    card_check["default"] = json!(crate::config::CardCheck::default());
+    card_check["default"] = json!("tap");
     let sandbox = fields.get_mut("sandbox").expect("sandbox schema");
     sandbox["title"] = json!("Command sandbox");
     let close_data = &mut sandbox["properties"]["close_cortexkit_data"];

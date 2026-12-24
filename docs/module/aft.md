@@ -1586,19 +1586,6 @@ A CortexKit safety level sets these AFT settings:
 - **Applies:** when the coding app next starts, at the latest
 - **Used by:** only AFT's plugins for coding apps, not agents that run in CortexKit
 
-### `/approvals`
-
-**Approvals.** Settings for AFT approval cards.
-
-### `/approvals/card_check`
-
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
-
-- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
-- **Default:** `tap`
-- **Set in:** your user settings only
-- **Applies:** at once
-
 ### `/auto_update`
 
 **Automatic updates.** In OpenCode, update the AFT plugin automatically when a newer version is published. It works only when your OpenCode settings name the plugin without a version. AFT's setup writes a version, so update with `npx @cortexkit/aft@latest doctor --fix`.

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveCardCheck, resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.ts";
+import { resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.ts";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
@@ -40,7 +40,6 @@ interface ParityCase {
   user?: TierContent;
   project?: TierContent;
   localSecretsEnabled?: boolean;
-  compareCardCheck?: "explicit" | "default";
   compareSandboxEscape?: "explicit" | "default";
   // Only for a user file whose retired boolean is rewritten by the binary.
   binaryOutsideProject?: "refuse";
@@ -155,17 +154,8 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
         }
         expected.secrets = { local: { enabled: caseDef.localSecretsEnabled } };
       }
-      if (caseDef.compareCardCheck) {
-        // The engine resolves the source tiers itself. Compare the effective
-        // mode even when the plugin has no explicit user value.
-        const present = merged.approvals?.card_check !== undefined;
-        if (present !== (caseDef.compareCardCheck === "explicit")) {
-          throw new Error(`${caseDef.name}: unexpected presence of approvals.card_check (${present})`);
-        }
-        expected = sortKeysDeep({
-          ...expected,
-          approvals: { card_check: resolveCardCheck(merged.approvals) },
-        }) as Record<string, unknown>;
+      if (merged.approvals !== undefined) {
+        throw new Error(`${caseDef.name}: the ignored approvals.card_check reached the config`);
       }
       if (caseDef.compareSandboxEscape) {
         const present = merged.sandbox?.escape !== undefined;
@@ -432,7 +422,6 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_user_base_${harness}`,
       harness,
-      compareCardCheck: "explicit",
       user: {
         approvals: { card_check: "tap_and_check" },
         harnesses: { [harness]: { approvals: { card_check: "tap" }, bash: { compress: false } } },
@@ -442,7 +431,6 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_drop_overrides_${harness}`,
       harness,
-      compareCardCheck: "default",
       user: { harnesses: { [harness]: { approvals: { card_check: "tap_and_check" } } } },
       project: {
         approvals: { card_check: "tap_and_check" },
@@ -454,7 +442,6 @@ const CASES: ParityCase[] = [
     {
       name: `approvals_card_check_tap_${harness}`,
       harness,
-      compareCardCheck: "explicit",
       user: { approvals: { card_check: "tap" } },
     },
     {
