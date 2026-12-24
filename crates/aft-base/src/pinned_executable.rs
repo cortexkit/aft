@@ -436,7 +436,7 @@ impl PinnedExecutable {
         }
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(spare) = &state.spare {
-            if std::fs::hard_link(spare, destination).is_ok() {
+            if link_when_free(spare, destination).is_ok() {
                 return Ok(());
             }
         }
@@ -448,7 +448,9 @@ impl PinnedExecutable {
             .keep()
             .map_err(|error| error.error)?;
         std::fs::copy(source, &spare)?;
-        link_or_copy(&spare, destination)?;
+        if link_when_free(&spare, destination).is_err() {
+            link_or_copy(&spare, destination)?;
+        }
         state.spare = Some(spare);
         Ok(())
     }
@@ -485,6 +487,30 @@ impl PinnedExecutable {
             }
         }
         Ok(())
+    }
+}
+
+/// Link to a program that was just copied. A virus scanner opens such a file at
+/// once, and Windows refuses a link for that moment.
+#[cfg(windows)]
+fn link_when_free(source: &Path, destination: &Path) -> io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut tries = 0;
+    loop {
+        match std::fs::hard_link(source, destination) {
+            Err(error)
+                if tries < 25
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
     }
 }
 
