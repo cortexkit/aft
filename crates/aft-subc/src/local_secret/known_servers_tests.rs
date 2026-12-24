@@ -83,8 +83,25 @@ impl Server {
         )
         .unwrap();
         let log = root.join("sshd.log");
+        // Since OpenSSH 9.8, sshd closes new connections of an address whose
+        // attempts keep failing, as these tests' do. An older sshd refuses the
+        // option and has no such limit.
+        let no_penalties = ["-o", "PerSourcePenalties=no"];
+        let knows_penalties = Command::new("/usr/sbin/sshd")
+            .args(["-T", "-f"])
+            .arg(&config)
+            .args(no_penalties)
+            .output()
+            .unwrap()
+            .status
+            .success();
         let mut server = Self {
             process: Command::new("/usr/sbin/sshd")
+                .args(if knows_penalties {
+                    &no_penalties[..]
+                } else {
+                    &[]
+                })
                 .arg("-D")
                 .arg("-f")
                 .arg(&config)
