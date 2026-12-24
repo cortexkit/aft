@@ -112,6 +112,8 @@ pub mod move_symbol;
 #[cfg(test)]
 mod mutation_scan_tests;
 pub mod policy_environment;
+#[cfg(test)]
+mod read_deny_embedding_tests;
 pub use crate::grep_executor::multi_path;
 #[cfg(test)]
 mod os_metadata_tests;

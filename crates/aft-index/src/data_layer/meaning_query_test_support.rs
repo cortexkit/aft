@@ -23,6 +23,11 @@ pub struct Gate {
     held: AtomicUsize,
     /// Texts embedded, excluding the semantic index's model fingerprint probe.
     pub(crate) texts: AtomicUsize,
+    /// Every text received, in order.
+    sent: Mutex<Vec<String>>,
+    /// Run instead of answering the next request that names `marker`, which
+    /// then gets a 503.
+    fail_next: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Gate {
@@ -38,6 +43,24 @@ impl Gate {
     #[cfg(feature = "test-support")]
     pub fn texts_embedded(&self) -> usize {
         self.texts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn texts_sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn fail_next(&self, then: impl FnOnce() + Send + 'static) {
+        *self.fail_next.lock().unwrap() = Some(Box::new(then));
+    }
+
+    fn failure_for(&self, texts: &[String]) -> Option<Box<dyn FnOnce() + Send>> {
+        texts
+            .iter()
+            .any(|text| text.contains(self.marker))
+            .then(|| self.fail_next.lock().unwrap().take())
+            .flatten()
     }
 
     fn wait_if_held(&self, texts: &[String]) {
@@ -64,6 +87,8 @@ pub fn serve(marker: &'static str) -> (String, Arc<Gate>) {
         opened: Condvar::new(),
         held: AtomicUsize::new(0),
         texts: AtomicUsize::new(0),
+        sent: Mutex::default(),
+        fail_next: Mutex::default(),
     });
     let served = Arc::clone(&gate);
     std::thread::spawn(move || {
@@ -116,6 +141,14 @@ pub fn serve(marker: &'static str) -> (String, Arc<Gate>) {
                         .count(),
                     Ordering::SeqCst,
                 );
+                gate.sent.lock().unwrap().extend(texts.iter().cloned());
+                if let Some(then) = gate.failure_for(&texts) {
+                    then();
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                }
                 gate.wait_if_held(&texts);
                 let data: Vec<Value> = texts
                     .iter()
