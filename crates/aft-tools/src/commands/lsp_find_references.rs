@@ -136,8 +136,11 @@ pub fn handle_lsp_find_references(req: &RawRequest, ctx: &AppContext) -> Respons
 
     match result {
         Ok(Some(locations)) => {
-            let references: Vec<serde_json::Value> =
-                locations.iter().map(reference_to_json).collect();
+            let references: Vec<serde_json::Value> = locations
+                .iter()
+                .filter(|location| super::lsp_navigation::may_name(&location.uri))
+                .map(reference_to_json)
+                .collect();
             let total = references.len();
             Response::success(
                 &req.id,

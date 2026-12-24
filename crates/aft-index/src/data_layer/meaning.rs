@@ -183,6 +183,8 @@ pub(crate) struct Meaning {
     /// checkout has not checked admission yet. Take this before `plane` if
     /// both are needed.
     config: Mutex<Option<ConfiguredMeaning>>,
+    /// The paths whose files a fill must not embed.
+    read_deny: Arc<aft_base::read_deny::Live>,
     /// The plane for `config`, made by the first fill round under it.
     plane: Mutex<Option<Configured>>,
     /// Whether a text view needs a plane at all, cached by text generation.
@@ -263,6 +265,11 @@ impl Meaning {
             storage: storage.to_path_buf(),
             ..Self::default()
         }
+    }
+
+    /// `sandbox.read_deny` as the root's fills follow it.
+    pub(super) fn read_deny(&self) -> &aft_base::read_deny::Live {
+        &self.read_deny
     }
 
     /// Takes `config` as the root's semantic configuration (`None` when
@@ -897,7 +904,8 @@ impl Meaning {
                 Producer::from_fingerprint(&fingerprint),
                 config.max_files,
             )
-            .reusing_old_index(old),
+            .reusing_old_index(old)
+            .leaving_out(Arc::clone(&self.read_deny)),
         );
         *slot = Some(Configured {
             revision,

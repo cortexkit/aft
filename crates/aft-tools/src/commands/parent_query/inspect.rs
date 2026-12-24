@@ -161,9 +161,12 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
                 .iter()
                 .any(|scope| child.root.starts_with(scope) || scope.starts_with(&child.root))
         })
+        .filter(|child| !crate::context::confinement::read_deny::leaves_out(&child.root))
         .collect::<Vec<_>>();
     for child in &children {
         let cache = read(&child.inspect).clone();
+        // The stored results cover every file; this call may not name them all.
+        let readable = crate::inspect::JobScope::for_project(child.root.clone()).without_denied();
         for category in &categories {
             if !config.inspect.category_enabled(*category) {
                 continue;
@@ -187,7 +190,16 @@ pub(super) fn answer(req: &RawRequest, ctx: &AppContext, session: &ParentSession
                     if payload.as_object().is_some_and(|fields| !fields.is_empty()) =>
                 {
                     let no_result = no_category_result(&payload);
+                    let mut capped = false;
+                    if !no_result && !readable.is_project_wide() {
+                        // The stored result names only the first items, so
+                        // the ones past them can't be judged and counted.
+                        capped = payload["count"].as_u64()
+                            > payload["items"].as_array().map(|items| items.len() as u64);
+                        payload = crate::inspect::filter_payload_for_scope(payload, &readable);
+                    }
                     let incomplete = no_result
+                        || capped
                         || payload["complete"] == false
                         || payload["gaps"]
                             .as_array()

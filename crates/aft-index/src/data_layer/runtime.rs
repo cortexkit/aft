@@ -2973,6 +2973,13 @@ impl DataCheckout {
 pub(crate) type StatusListener = Arc<dyn Fn() + Send + Sync>;
 
 impl DataCheckout {
+    /// Keeps the files under the paths `read_deny` gives out of the text a
+    /// fill sends to be embedded. Set before the first fill can start.
+    #[doc(hidden)]
+    pub fn follow_read_deny(&self, read_deny: aft_base::read_deny::Source) {
+        self.work.meaning.read_deny().follow(read_deny);
+    }
+
     /// Applies a live meaning configuration and requests a fill if needed.
     #[doc(hidden)]
     pub fn configure_meaning(&self, config: Option<&crate::config::SemanticBackendConfig>) {

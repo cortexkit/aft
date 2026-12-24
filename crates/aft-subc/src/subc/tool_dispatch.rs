@@ -1766,6 +1766,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             // Admission for this deferred tool call: pin the config so the
             // preflight and the deferred worker share one snapshot.
             let _config_pin = ctx.pin_config();
+            let _read_deny = ctx.read_deny_guard();
             let response = log_ctx::with_session(Some(identity_for_run.session.clone()), || {
                 let run = || match prepare_tool_call(
                     &bare_name_for_run,

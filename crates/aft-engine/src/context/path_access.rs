@@ -11,6 +11,7 @@ use crate::policy_path::{
 };
 use crate::protocol::Response;
 
+use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
 
 impl AppContext {
@@ -26,6 +27,33 @@ impl AppContext {
         path: &Path,
     ) -> Result<PathBuf, Response> {
         self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
+    }
+
+    /// Keep the paths under `sandbox.read_deny` out of everything the call on
+    /// this thread finds by itself, such as the files of a folder walk or of
+    /// an index, until the guard is dropped. A path the call names is checked
+    /// by [`Self::validate_read_path`].
+    #[doc(hidden)]
+    #[must_use]
+    pub fn read_deny_guard(&self) -> Option<super::confinement::ReadDenyGuard> {
+        let config = self.config();
+        if config.sandbox.read_deny.is_empty() {
+            return None;
+        }
+        super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// `sandbox.read_deny` as published at the time of asking, not as a
+    /// request on the asking thread started with.
+    #[doc(hidden)]
+    pub fn read_deny_source(&self) -> super::confinement::read_deny::Source {
+        let config = std::sync::Arc::clone(&self.config);
+        std::sync::Arc::new(move || {
+            let config = config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (config.sandbox.read_deny.clone(), home_folder())
+        })
     }
 
     /// Apply the regular read policy to a discovered outline leaf, reusing its
@@ -373,10 +401,7 @@ impl super::AppContext {
         if !questions && elsewhere.is_empty() {
             return Ok(Vec::new());
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = home_folder();
         let logins = match CredentialList::load(&home, &policy.roots) {
             Ok(logins) => logins,
             Err(error) => {
@@ -554,10 +579,7 @@ impl super::AppContext {
                 }
             }
         }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
+        let home = home_folder();
         let storage = self.storage_dir();
         let StoredPolicy {
             grants,

@@ -156,6 +156,7 @@ pub mod protocol;
 #[doc(hidden)]
 pub mod provider_vault;
 pub mod pty_render;
+pub mod read_deny;
 pub mod read_policy;
 #[doc(hidden)]
 pub mod remote_shell_marker;

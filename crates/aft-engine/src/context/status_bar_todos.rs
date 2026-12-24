@@ -14,10 +14,10 @@ pub(super) struct StatusBarTodos {
 }
 
 impl StatusBarTodos {
-    /// The cache root changed, so the old project's count no longer applies.
-    /// Both counters still move forward: a sample taken for the old root must
+    /// The cache root or the files to count changed, so the old count no longer
+    /// applies. Both counters still move forward: a sample taken before must
     /// not commit, and the count cache must not reuse the old values.
-    pub(super) fn forget_for_new_root(&mut self) {
+    pub(super) fn forget(&mut self) {
         self.todos = None;
         self.generation = self.generation.wrapping_add(1);
         self.observation = self.observation.wrapping_add(1);
@@ -39,6 +39,36 @@ impl AppContext {
             ..Default::default()
         }
         .mask_disabled(&self.config().inspect)
+    }
+
+    /// `sandbox.read_deny` changed, and with it the files the bar counts.
+    pub(super) fn forget_status_bar_counts(&self) {
+        self.status_bar_todos
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .forget();
+        *self
+            .status_bar_cached
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+    }
+
+    /// Which diagnostics' files the bar counts: those under `root` that the
+    /// session may read.
+    pub(super) fn status_bar_files(
+        &self,
+        root: &std::path::Path,
+    ) -> impl Fn(&std::path::Path) -> bool {
+        // The cache root is verbatim on Windows, while diagnostic keys are
+        // normalized, so the prefix test needs a normalized copy of the root.
+        let root = crate::path_identity::normalize_path(root);
+        let denied = super::confinement::read_deny::ReadDeny::new(
+            &self.config().sandbox.read_deny,
+            &super::confinement::read_deny::home_folder(),
+        );
+        move |file| {
+            file.starts_with(&root) && !denied.as_ref().is_some_and(|denied| denied.holds(file))
+        }
     }
 
     /// Publish the verified count computed by inspect. `None` preserves the

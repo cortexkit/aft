@@ -406,9 +406,10 @@ fn file_identity(record: &PathRecord) -> (u64, u64) {
 }
 
 impl<'a> OpsGraph<'a> {
-    /// `request` is `None` only when a test compares replies with the read
-    /// fence switched off.
-    pub(super) fn new(
+    /// `request` is `None` when a test compares replies with the read fence
+    /// switched off, and for a parent folder's repositories while
+    /// `sandbox.read_deny` is empty.
+    pub(in crate::commands) fn new(
         reader: DataGraph,
         view: CheckoutView,
         request: Option<(&'a RawRequest, &'a AppContext)>,

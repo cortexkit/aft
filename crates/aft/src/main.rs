@@ -1867,10 +1867,12 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         req.command.as_str(),
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
     ) && ctx.config().sandbox.close_cortexkit_data;
+    let _read_deny = ctx.read_deny_guard();
+    let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
             // An implicit search root needs the same check as an explicit path.
-            if close_data_walks
+            if (close_data_walks || aft::context::confinement::read_deny::current().is_some())
                 && req.command == "semantic_search"
                 && req.params["path"]
                     .as_str()
@@ -1885,6 +1887,9 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
             }
             dispatch_command(req, ctx)
         });
+    if !wraps_tool {
+        aft::context::confinement::count_denied(&mut response);
+    }
     aft::response_finalize::attach_watcher_query_gap(&mut response, watcher_pending);
     aft::response_finalize::attach_request_callgraph_pending_gaps(
         &mut response,

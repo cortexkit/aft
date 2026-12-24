@@ -941,6 +941,9 @@ fn handle_glob_edit_match_inner(
                 );
             }
         };
+    // A path under `sandbox.read_deny` is counted in the reply, not named as
+    // skipped, and this pattern may reach it through a link.
+    paths.retain(|path| !crate::context::confinement::read_deny::leaves_out_target(path));
     *ignored_files = super::glob_edit_scope::drop_ignored_files(&root, &mut paths);
     paths.sort();
 

@@ -3160,15 +3160,27 @@ fn handle_directory(req: &RawRequest, path: &Path) -> Response {
             );
         }
     };
+    let read_deny = crate::context::confinement::read_deny::current();
     handle_directory_entries(
         req,
-        read_dir.map(|entry| {
-            entry.map(|entry| {
-                (entry.path(), entry.file_name(), move || {
-                    entry.file_type().map(|ty| ty.is_dir())
-                })
+        read_dir
+            .filter(|entry| {
+                // Leave an entry the access policy denies out before anything
+                // counts it. A link is judged by where it leads.
+                let (Some(deny), Ok(entry)) = (&read_deny, entry) else {
+                    return true;
+                };
+                let path = entry.path();
+                let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+                !(deny.leaves_out(&path) || is_link && deny.leaves_out_target(&path))
             })
-        }),
+            .map(|entry| {
+                entry.map(|entry| {
+                    (entry.path(), entry.file_name(), move || {
+                        entry.file_type().map(|ty| ty.is_dir())
+                    })
+                })
+            }),
     )
 }
 

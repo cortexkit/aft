@@ -1202,7 +1202,7 @@ impl ModuleProcess {
         }
     }
 
-    fn spawn(conn_path: &Path, config_home: &Path, data_home: &Path) -> Self {
+    pub(super) fn spawn(conn_path: &Path, config_home: &Path, data_home: &Path) -> Self {
         Self::spawn_with_stderr(conn_path, config_home, data_home, None)
     }
 
@@ -1533,7 +1533,17 @@ async fn bind_route_as_at_epoch(
         .expect("serialize project config"),
     )
     .expect("write project config");
+    send_route_bind(stream, root, channel, harness, epoch).await;
+}
 
+/// Bind a route to `root` with whatever settings its config files hold.
+pub(super) async fn send_route_bind(
+    stream: &mut impl FixtureIo,
+    root: &Path,
+    channel: u16,
+    harness: &str,
+    epoch: u32,
+) {
     let request = {
         let mut bind = serde_json::to_value(ModuleControlRequest::RouteBind {
             route_channel: channel,

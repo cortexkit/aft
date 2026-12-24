@@ -1060,6 +1060,11 @@ impl SynapseEmbeddingClient {
         );
         let mut vectors = HashMap::with_capacity(items.len());
         for page in pages {
+            if !aft_base::read_deny::may_send() {
+                return Err(SynapseEmbeddingError::InvalidEnvelope(
+                    aft_base::read_deny::NOT_SENT.to_string(),
+                ));
+            }
             match self.embed_batch_page(page) {
                 Ok(page_vectors) => vectors.extend(page_vectors),
                 Err(SynapseEmbeddingError::LanePaused(pause)) if !pause.retry_same_request() => {
