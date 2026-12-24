@@ -26,6 +26,25 @@ impl Drop for HeadScopeGuard {
     }
 }
 
+/// What this thread's call may read as a head, for a thread that carries on
+/// the call: without it, that thread would ask about a checkout that the call
+/// itself may read.
+#[derive(Clone, Copy)]
+pub struct CapturedHeadScope(Option<bool>);
+
+pub fn capture_head_scope() -> CapturedHeadScope {
+    CapturedHeadScope(HEAD_SCOPE.with(Cell::get))
+}
+
+impl CapturedHeadScope {
+    pub fn install(self) -> HeadScopeGuard {
+        HeadScopeGuard(
+            HEAD_SCOPE.with(|slot| slot.replace(self.0)),
+            std::marker::PhantomData,
+        )
+    }
+}
+
 pub fn in_head_scope() -> bool {
     HEAD_SCOPE.with(|slot| slot.get() == Some(true))
 }

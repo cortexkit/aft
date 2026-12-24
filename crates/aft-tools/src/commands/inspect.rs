@@ -1363,7 +1363,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     // The request's admitted config, installed on the worker below.
     let admitted_config = ctx.config();
     let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
+    let ask_route = crate::access_policy::capture_ask_route();
     let io_budget = Some(
         crate::bounded_io::current()
             .unwrap_or_else(|| crate::bounded_io::Budget::after(deadline.budget))
@@ -1379,7 +1379,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
             let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
-            let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+            let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             let _config_pin = ctx.pin_config_to(admitted_config);
             let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);

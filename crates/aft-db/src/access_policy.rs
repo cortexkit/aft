@@ -270,19 +270,23 @@ pub use aft_base::prefrontal;
 #[path = "access_policy_temp.rs"]
 pub mod temp;
 
-pub struct CapturedAskRoute(AskRoute);
+/// The ask route of a call and whether it runs for a head, taken along to a
+/// thread that finishes the call.
+pub struct CapturedAskRoute(AskRoute, linked_worktree::CapturedHeadScope);
 pub struct InstalledAskRoute {
     _guard: AskRouteGuard,
+    _head: linked_worktree::HeadScopeGuard,
 }
 
 pub fn capture_ask_route() -> CapturedAskRoute {
-    CapturedAskRoute(current_ask_route())
+    CapturedAskRoute(current_ask_route(), linked_worktree::capture_head_scope())
 }
 
 impl CapturedAskRoute {
     pub fn install(self) -> InstalledAskRoute {
         InstalledAskRoute {
             _guard: ask_route_guard(Some(self.0)),
+            _head: self.1.install(),
         }
     }
 }

@@ -31,7 +31,7 @@ pub fn handle_first_index_search_deferred(
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let admitted_config = ctx.config();
     let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
+    let ask_route = crate::access_policy::capture_ask_route();
     let io_budget = Some(
         crate::bounded_io::current()
             .unwrap_or_else(|| {
@@ -57,7 +57,7 @@ pub fn handle_first_index_search_deferred(
         test_signals::BEFORE_WAIT.set(before_wait);
         let _owner = aft_base::spend_usage::enter_owner(owner);
         let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+        let _ask_route = ask_route.install();
         let _grant_scope = crate::access_policy::scope_guard(grant_scope);
         let _config_pin = ctx.pin_config_to(admitted_config);
         let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);

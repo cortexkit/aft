@@ -40,11 +40,7 @@ pub fn with_tool_call_policy<T, R>(
     let _read_deny = ctx.read_deny_guard();
     let _grants =
         crate::access_policy::scope_grants_guard(access_grants::scope_grants_denial(identity));
-    let _linked = crate::access_policy::linked_worktree::head_scope_guard(
-        matches!(trust, BindTrust::FirstParty)
-            && crate::access_policy::scope_grants_denial().is_none()
-            && is_head(identity),
-    );
+    let _head = head_scope_guard(identity, trust);
     crate::access_policy::with_scope(Some(access_grants::policy_scope_key(identity)), || {
         let run = || {
             finish(remote_policy::with_call_policy(
@@ -57,6 +53,19 @@ pub fn with_tool_call_policy<T, R>(
             run()
         }
     })
+}
+
+/// Let the call read what a head may read without a question. Install it after
+/// the call's grant denial, which also ends this right.
+pub(super) fn head_scope_guard(
+    identity: &RouteIdentity,
+    trust: BindTrust,
+) -> crate::access_policy::linked_worktree::HeadScopeGuard {
+    crate::access_policy::linked_worktree::head_scope_guard(
+        matches!(trust, BindTrust::FirstParty)
+            && crate::access_policy::scope_grants_denial().is_none()
+            && is_head(identity),
+    )
 }
 
 fn is_head(identity: &RouteIdentity) -> bool {

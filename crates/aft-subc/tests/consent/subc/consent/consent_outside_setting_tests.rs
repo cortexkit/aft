@@ -113,17 +113,18 @@ async fn head_bash_folder_question_follows_the_setting() {
     });
     let input = f.dir.path().join("elsewhere.txt");
     let command = json!({"command": format!("cd . < '{}'", input.display())});
+    let run = |corr| {
+        f.checkout_tool(&f.head, "bash", command.clone(), corr, |req, ctx| {
+            crate::commands::bash::handle(&req, ctx)
+        })
+    };
     for (corr, setting, refusal) in [
         (1, OutsideProject::Allow, None),
         (2, OutsideProject::Ask, Some("permission_required")),
         (3, OutsideProject::Refuse, Some("path_outside_root")),
     ] {
         set_outside(&f, setting);
-        let reply = f
-            .checkout_tool(&f.head, "bash", command.clone(), corr, |req, ctx| {
-                crate::commands::bash::handle(&req, ctx)
-            })
-            .await;
+        let reply = run(corr).await;
         match refusal {
             None => assert_ne!(reply["isError"], true, "{reply}"),
             Some(refusal) => {
@@ -131,6 +132,12 @@ async fn head_bash_folder_question_follows_the_setting() {
             }
         }
     }
+    // Without the shell permission check, a command that stays in its sandbox
+    // is never read for its paths: its sandbox is the limit.
+    f.ctx
+        .update_config(|config| config.bash_permissions = false);
+    let reply = run(4).await;
+    assert_ne!(reply["isError"], true, "{reply}");
 }
 
 /// The refusal of a hand-over sends the head to the permission card. Its
@@ -216,5 +223,62 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
             .unwrap()
             .execute_batch("DELETE FROM access_materialized; DELETE FROM access_launch_params; DELETE FROM access_grants WHERE scope_ref='worker';")
             .unwrap();
+    }
+}
+
+/// Some tools finish on a thread of their own. They must know the head's other
+/// checkouts as the plain tools do, and still ask about any other folder.
+#[tokio::test]
+async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    set_outside(&f, OutsideProject::Ask);
+    let root = f.worker.project_root.clone();
+    let linked = aft_base::policy_path::policy_path(f.dir.path()).join("linked");
+    let git = |args: &[&str]| {
+        let output = crate::git_test_support::git_command()
+            .args([
+                "-c",
+                "user.name=AFT test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    };
+    std::fs::write(root.join("lib.rs"), "fn fixture() {}\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "lib.rs"]);
+    git(&["commit", "-qm", "fixture"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ]);
+    let mut head = identity(&root, Some(stamp("head", "head", None)));
+    Arc::get_mut(&mut head.0).unwrap().session = "linked-head".into();
+    for (corr, path, cards) in [
+        (1, linked.join("lib.rs"), 0),
+        (2, f.dir.path().join("elsewhere.txt"), 1),
+    ] {
+        let _replies = f
+            .send_tool(
+                &head,
+                "inspect",
+                json!({"scope": path, "sections": ["todos"]}),
+                corr,
+                |req, _| panic!("inspect is not dispatched here: {}", req.command),
+            )
+            .await;
+        // The call leaves the registry once its setup has answered, asked, or
+        // handed it to its own thread.
+        wait_for(|| !active_tool_call_is_registered(&f.active, route_key(41, 1), corr)).await;
+        assert_eq!(f.fake.calls("consent.request").len(), cards, "{path:?}");
     }
 }
