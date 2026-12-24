@@ -454,7 +454,7 @@ impl BgTaskRegistry {
         let paths = task_layout.paths.clone();
         let spawn_log_root = project_root.as_deref().unwrap_or(&workdir).to_path_buf();
 
-        if self.task(&task_id).is_some() {
+        if self.holds_registered_task(&task_id) {
             let _ = delete_resolved_task(&task_layout);
             return Err(RegistryError::Operation(
                 "background task id collided with a live task".into(),

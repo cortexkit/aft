@@ -2,6 +2,7 @@
 
 mod artifact_access;
 mod child_exit;
+mod compact_tasks;
 mod completion;
 mod database;
 mod foreground_wait;
@@ -175,6 +176,8 @@ use secret_custody::SecretLaunchGuard;
 use secret_custody::AFTER_PROXY_REGISTRATION;
 use terminal_preview::append_bash_output_envelope;
 mod census;
+#[cfg(all(test, unix))]
+mod compact_tasks_tests;
 mod live_delivery;
 mod live_process_count;
 mod task_records;
@@ -1600,7 +1603,9 @@ pub(crate) struct DbWriteOrder {
     runner_reminders: Mutex<Option<HashMap<String, Option<String>>>>,
     captured: AtomicU64,
     /// The newest captured row not yet written.
-    pending: Mutex<Option<PendingDbWrite>>,
+    ///
+    /// Boxed because it holds a whole task record and is empty between writes.
+    pending: Mutex<Option<Box<PendingDbWrite>>>,
     /// Sequence number of the last row written. Held for the whole write, so
     /// it also serializes the task's own aft.db writes and fences.
     written: Mutex<u64>,
@@ -1669,6 +1674,29 @@ impl DbWriteOrder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(session_id.to_string(), task_id.to_string()))
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Drops the map entry of a task no registry holds any more. A dead weak
+    /// reference would otherwise keep the whole allocation until a later sweep.
+    pub(super) fn forget_if_unused(session_id: &str, task_id: &str) {
+        let mut orders = db_write_orders()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session_id.to_string(), task_id.to_string());
+        if orders
+            .get(&key)
+            .is_some_and(|order| order.strong_count() == 0)
+        {
+            orders.remove(&key);
+        }
+    }
+
+    /// Whether a captured row still waits to be written.
+    pub(super) fn has_pending_write(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Records a kill of this task as in flight until [`Self::end_kill`].
@@ -1820,7 +1848,7 @@ impl<'a> DeferredDbWrites<'a> {
                 metadata: metadata.clone(),
                 ticket: self.registry.task_row_ticket(&self.task.paths, metadata),
             };
-            if let Some(old) = pending.replace(next) {
+            if let Some(old) = pending.replace(Box::new(next)) {
                 if let Some(ticket) = old.ticket {
                     ticket.superseded();
                 }

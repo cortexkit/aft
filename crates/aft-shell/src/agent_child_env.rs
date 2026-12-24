@@ -2915,6 +2915,7 @@ mod tests {
             "cancelled_notices.rs",
             "census.rs",
             "child_exit.rs",
+            "compact_tasks.rs",
             "completion.rs",
             "completion_listener.rs",
             "composition.rs",

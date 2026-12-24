@@ -1267,6 +1267,12 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
         reason: "scope.background_tasks shares its bounded scan budget with saved records and returns complete false on exhaustion, never a complete empty done-gate snapshot",
     },
     ExclusionEntry {
+        file: "bash_background/registry/task_records.rs",
+        enclosing_item: "expired_compacted",
+        location_or_primitive: "take(limit)",
+        reason: "internal cleanup batch, not an agent result list; expired tasks beyond the limit stay registered for the next pass",
+    },
+    ExclusionEntry {
         file: "commands/bash_watch/restart.rs",
         enclosing_item: "watch_unknown",
         location_or_primitive: "watch_unknown state.held.take() and state.wait.take()",

@@ -3814,20 +3814,30 @@ impl BgTaskRegistry {
                 .flatten()
         };
         let own_workspace = workspace(&task.state.lock().ok()?.metadata)?;
-        let tasks: Vec<_> = self.inner.tasks.lock().ok()?.values().cloned().collect();
-        tasks.into_iter().find_map(|other| {
-            if other.task_id == task.task_id || other.session_id != task.session_id {
-                return None;
-            }
-            let state = other.state.lock().ok()?;
-            let job_id = state.metadata.remote.as_ref()?.job_id?;
-            (holders.contains(&job_id) && workspace(&state.metadata)? == own_workspace).then(|| {
-                WorkspaceHolder {
-                    job_id,
-                    task_id: other.task_id.clone(),
+        let finished = self.compact_tasks_where(|entry| {
+            entry.origin.session_id == task.session_id
+                && entry.remote_job_id.is_some_and(|id| holders.contains(&id))
+        });
+        let finished = finished
+            .iter()
+            .filter_map(|entry| self.load_compact_task(entry))
+            .collect::<Vec<_>>();
+        self.task_arcs()
+            .into_iter()
+            .chain(finished)
+            .find_map(|other| {
+                if other.task_id == task.task_id || other.session_id != task.session_id {
+                    return None;
                 }
+                let state = other.state.lock().ok()?;
+                let job_id = state.metadata.remote.as_ref()?.job_id?;
+                (holders.contains(&job_id) && workspace(&state.metadata)? == own_workspace).then(
+                    || WorkspaceHolder {
+                        job_id,
+                        task_id: other.task_id.clone(),
+                    },
+                )
             })
-        })
     }
 
     /// The path check runs before runner connection or submission. Record that

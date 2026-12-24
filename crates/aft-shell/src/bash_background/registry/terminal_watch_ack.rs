@@ -115,6 +115,10 @@ impl BgTaskRegistry {
     /// that fact in the task file before removing any queued completion, but
     /// leave SQLite to the watchdog: a foreign writer must not delay the reply.
     pub fn ack_terminal_watch_reply(&self, task_id: &str, session_id: &str) {
+        // Only an already acknowledged result is ever compacted.
+        if self.compact_task_for_session(task_id, session_id).is_some() {
+            return;
+        }
         let Some(task) = self.task_for_session(task_id, session_id) else {
             return;
         };

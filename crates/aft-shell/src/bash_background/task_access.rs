@@ -439,6 +439,7 @@ impl BgTaskRegistry {
         if !crate::task_temp_reads::is_scratch(requested) {
             return false;
         }
+        // A task is compacted only after its scratch directory is gone.
         self.task_arcs().iter().any(|task| {
             if task.session_id != session {
                 return false;
@@ -484,6 +485,20 @@ impl BgTaskRegistry {
             return false;
         }
         let root_missing = |root: &Path| matches!(fs::symlink_metadata(root), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+        let under_removed = |root: &Path| {
+            crate::sandbox_spawn::is_managed_task_temp_dir(root)
+                && identity.starts_with(root)
+                && root_missing(root)
+        };
+        if self
+            .compact_tasks_where(|entry| {
+                entry.origin.session_id == session && entry.removed_temp_dir.is_some()
+            })
+            .iter()
+            .any(|entry| entry.removed_temp_dir.as_deref().is_some_and(under_removed))
+        {
+            return true;
+        }
         self.task_arcs().iter().any(|task| {
             if task.session_id != session {
                 return false;
@@ -594,8 +609,8 @@ impl BgTaskRegistry {
                 return None;
             }
         }
-        let session = if let Some(task) = self.task(task_id) {
-            task.session_id.clone()
+        let session = if let Some(session) = self.registered_task_session(task_id) {
+            session
         } else {
             let harness = crate::bash_background::route_harness()
                 .map(|harness| harness.storage_segment())

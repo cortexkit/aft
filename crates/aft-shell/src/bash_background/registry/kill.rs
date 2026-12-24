@@ -335,6 +335,16 @@ impl BgTaskRegistry {
         extra: std::num::NonZeroU64,
         scopes: &[Option<crate::db::access_grants::ScopeKey>],
     ) -> Result<u64, ExtendHardKillError> {
+        if let Some(entry) = self
+            .compact_task_for_session(task_id, session_id)
+            .filter(|entry| scopes.contains(&entry.origin.scope_key))
+        {
+            return Err(if entry.remote {
+                ExtendHardKillError::Remote
+            } else {
+                ExtendHardKillError::NotRunning
+            });
+        }
         let task = self
             .task_for_session(task_id, session_id)
             .filter(|task| scopes.contains(&task.scope_key))
@@ -561,9 +571,13 @@ impl BgTaskRegistry {
                 "scope diagnostic phase=kill_started task={task_id} session={session_id}"
             );
         }
-        let task = self
-            .task_for_session(task_id, session_id)
-            .ok_or_else(|| RegistryError::TaskNotFound(task_id.into()))?;
+        let Some(task) = self.task_for_session(task_id, session_id) else {
+            // Finished long ago, but its saved files are gone or damaged.
+            return match self.compact_task_for_session(task_id, session_id) {
+                Some(entry) => Ok(self.snapshot_without_saved_files(&entry)),
+                None => Err(RegistryError::TaskNotFound(task_id.into())),
+            };
+        };
         task.revoke_local_secret_listeners();
         self.stop_secret_proxy(task_id);
         let pending_resource_reason = task
