@@ -17,6 +17,9 @@ struct Capture {
     only_existing: bool,
     /// A relative argument whose folder the scan cannot place at all.
     unplaced_relative: bool,
+    /// What the line now read gives to its variables.
+    #[cfg(unix)]
+    values: std::rc::Rc<super::expanded_line::Values>,
 }
 
 /// What the escape capture found (see [`capture_escape_argument_report`]).
@@ -129,6 +132,8 @@ pub(super) struct Placements<'tree> {
     child_shells: std::collections::HashSet<usize>,
     repeated: std::collections::HashMap<usize, RepeatedPlacements>,
     start: Option<PathBuf>,
+    #[cfg(unix)]
+    values: std::rc::Rc<super::expanded_line::Values>,
 }
 
 enum RepeatedChange {
@@ -240,7 +245,20 @@ impl<'tree> Placements<'tree> {
             child_shells,
             repeated,
             start: cwd.map(Path::to_owned),
+            #[cfg(unix)]
+            values: std::rc::Rc::new(super::expanded_line::Values::of(root, source)),
         }
+    }
+
+    /// Read variables as this line gives them. A script inside the line has
+    /// placements of its own.
+    fn enter(&self) {
+        #[cfg(unix)]
+        CAPTURE.with_borrow_mut(|state| {
+            if let Some(state) = state {
+                state.values = self.values.clone();
+            }
+        });
     }
 
     /// Collect `node`'s arguments with `collect` in every folder the walker
@@ -255,6 +273,7 @@ impl<'tree> Placements<'tree> {
         words: &[&str],
         mut collect: impl FnMut(Option<&Path>),
     ) {
+        self.enter();
         let unplaced = Placement {
             unplaced: true,
             ..Placement::default()
@@ -291,6 +310,7 @@ impl<'tree> Placements<'tree> {
     /// or to a `for` loop, in every folder the line may be in: a later word
     /// passes them on as `$f`.
     pub(super) fn collect_values(&self, root: Node<'_>, source: &str) {
+        self.enter();
         let mut folders: Vec<&Path> = self
             .by_range
             .values()
@@ -370,6 +390,7 @@ pub(super) fn collect_in_bases(
     words: &[&str],
     mut collect: impl FnMut(Option<&Path>),
 ) {
+    placements.enter();
     for &base in bases.iter().filter(|base| base.is_some()) {
         collect(base);
     }
@@ -697,7 +718,7 @@ impl Capture {
     /// Collect the files that a word with a wildcard names now.
     fn wildcard(&mut self, word: &str, cwd: Option<&Path>) {
         #[cfg(unix)]
-        for path in super::expanded_line::possible_paths(word, cwd) {
+        for path in super::expanded_line::possible_paths(word, cwd, &self.values) {
             self.path(&path, cwd, false);
         }
         #[cfg(not(unix))]

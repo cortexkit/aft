@@ -32,35 +32,66 @@ pub(super) fn spread(raw: &str, budget: &mut Budget) -> Option<Vec<String>> {
         budget.too_deep = true;
         return None;
     }
-    expand(&parts)
+    expand(&parts, false)
 }
 
 /// Whether `raw` holds a brace that isn't quoted.
 pub(super) fn any(raw: &str) -> bool {
-    raw.contains('{')
-        && parts(raw).is_none_or(|parts| parts.iter().any(|part| part.kind == Kind::Open))
+    raw.contains('{') && parts_until(raw).0.iter().any(|part| part.kind == Kind::Open)
+}
+
+/// A word, as written, for a part that isn't known.
+const UNKNOWN: &str = "$?";
+
+/// [`spread`], with [`UNKNOWN`] or a wildcard for what isn't certain.
+pub(super) fn possible(raw: &str) -> Vec<String> {
+    let (mut parts, whole) = parts_until(raw);
+    if !whole {
+        parts.push(Part {
+            text: UNKNOWN,
+            kind: Kind::Text,
+        });
+    }
+    if parts.iter().filter(|part| part.kind == Kind::Open).count() > MAX_BRACES {
+        return vec![up_to_brace(&parts)];
+    }
+    expand(&parts, true).unwrap_or_else(|| vec![up_to_brace(&parts)])
+}
+
+fn up_to_brace(parts: &[Part<'_>]) -> String {
+    let before = parts.iter().take_while(|part| part.kind != Kind::Open);
+    before.map(|part| part.text).chain([UNKNOWN]).collect()
 }
 
 fn parts(raw: &str) -> Option<Vec<Part<'_>>> {
+    let (parts, whole) = parts_until(raw);
+    whole.then_some(parts)
+}
+
+/// The parts of `raw` up to one that can't be read, and whether none is.
+fn parts_until(raw: &str) -> (Vec<Part<'_>>, bool) {
     let mut parts = Vec::new();
     let mut rest = raw;
     while !rest.is_empty() {
+        let Some(length) = length(rest) else {
+            return (parts, false);
+        };
         let kind = match rest.as_bytes()[0] {
             b'{' => Kind::Open,
             b'}' => Kind::Close,
             b',' => Kind::Comma,
             _ => Kind::Text,
         };
-        let (text, after) = rest.split_at(length(rest)?);
+        let (text, after) = rest.split_at(length);
         parts.push(Part { text, kind });
         rest = after;
     }
-    Some(parts)
+    (parts, true)
 }
 
 /// The length of the first piece of `rest`. `None` for one that never ends,
 /// and for a command inside the word.
-fn length(rest: &str) -> Option<usize> {
+pub(super) fn length(rest: &str) -> Option<usize> {
     let first = rest.chars().next()?;
     match first {
         '\'' => Some(rest[1..].find('\'')? + 2),
@@ -103,8 +134,9 @@ fn variable(rest: &str) -> Option<usize> {
     }
 }
 
-/// Lists (`{a,b}`) and simple ranges (`{1..3}`).
-fn expand(parts: &[Part<'_>]) -> Option<Vec<String>> {
+/// Lists (`{a,b}`) and simple ranges (`{1..3}`). With `lenient`, a part that
+/// can't be read may be anything.
+fn expand(parts: &[Part<'_>], lenient: bool) -> Option<Vec<String>> {
     let join = |parts: &[Part<'_>]| parts.iter().map(|part| part.text).collect::<String>();
     let Some(open) = parts.iter().position(|part| part.kind == Kind::Open) else {
         return Some(vec![join(parts)]);
@@ -126,13 +158,15 @@ fn expand(parts: &[Part<'_>]) -> Option<Vec<String>> {
             _ => {}
         }
     }
-    let close = close?;
+    let Some(close) = close else {
+        return lenient.then(|| vec![up_to_brace(parts)]);
+    };
     let inner = join(&parts[open + 1..close]);
     let middles = if commas.len() > 1 {
         commas.push(close);
         let mut middles = Vec::new();
         for pair in commas.windows(2) {
-            middles.extend(expand(&parts[pair[0] + 1..pair[1]])?);
+            middles.extend(expand(&parts[pair[0] + 1..pair[1]], lenient)?);
             if middles.len() > MAX_WORDS {
                 return None;
             }
@@ -141,10 +175,19 @@ fn expand(parts: &[Part<'_>]) -> Option<Vec<String>> {
     } else if inner.is_empty() {
         // `{}` is itself.
         vec!["{}".to_owned()]
+    } else if let Some(words) = range(&inner) {
+        words
+    } else if !lenient {
+        return None;
+    } else if inner.contains("..") {
+        vec!["*".to_owned()]
     } else {
-        range(&inner)?
+        expand(&parts[open + 1..close], lenient)?
+            .iter()
+            .map(|word| format!("{{{word}}}"))
+            .collect()
     };
-    let tails = expand(&parts[close + 1..])?;
+    let tails = expand(&parts[close + 1..], lenient)?;
     if middles.len().checked_mul(tails.len())? > MAX_WORDS {
         return None;
     }
@@ -155,6 +198,9 @@ fn expand(parts: &[Part<'_>]) -> Option<Vec<String>> {
             let made = format!("{head}{middle}{tail}");
             // The shell drops a word that ends up empty.
             if made.is_empty() {
+                if lenient {
+                    continue;
+                }
                 return None;
             }
             out.push(made);

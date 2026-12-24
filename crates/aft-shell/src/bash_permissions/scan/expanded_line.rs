@@ -24,12 +24,16 @@ use tree_sitter::Node;
 use super::super::{indirect::quote, redirect_args};
 use super::{collect_commands, home_words, node_text, parse_tree, resolve_on_disk, ShellSyntax};
 use super::{PermissionAsk, PermissionKind};
+use crate::access_policy::{AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
 
 mod braces;
 #[cfg(test)]
 mod line_tests;
+mod possible;
+mod values;
 mod words;
+pub(super) use values::Values;
 use words::{Budget, Found, Match, Pattern, Reading, Setting};
 
 /// Rounds of replacement, each of which may bring up words inside a loop.
@@ -69,6 +73,7 @@ pub(super) fn scan(
     if !super::capturing_omitted_targets() || super::list_arguments::active() {
         return None;
     }
+    record_possible(command, cwd);
     let (line, matched) = match written_out(command, cwd, syntax, cdpath) {
         Ok(line) => line?,
         Err(TooDeep) => return Some(vec![super::parse_failed_ask(true)]),
@@ -142,21 +147,55 @@ fn written_out(
     Ok((line != command).then_some((line, writer.matched)))
 }
 
-/// The paths that `raw`, a word with a wildcard, may stand for. Empty when it
-/// has none, or too many.
-pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>) -> Vec<String> {
-    if !raw.contains(['*', '?', '[']) {
+/// The paths that `raw`, a word with a wildcard or braces, may stand for.
+pub(super) fn possible_paths(raw: &str, cwd: Option<&Path>, values: &Values) -> Vec<String> {
+    if !raw.contains(['*', '?', '[', '{']) {
         return Vec::new();
     }
-    let home = std::env::var("HOME").ok();
-    let setting = Setting {
-        cwd,
-        home: home.as_deref().map(|home| home.trim_end_matches('/')),
-        pwd: cwd.and_then(Path::to_str),
-        braces: true,
-        reading: Reading::Possible,
+    let readings = values.readings(raw);
+    let paths = readings.iter().flat_map(|known| possible::paths(raw, cwd, known));
+    let mut paths: Vec<_> = paths.collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths
+}
+
+/// Record what the words of the known commands may match where a part of the
+/// word isn't known. The scan asks nothing about most of them.
+fn record_possible(command: &str, cwd: &Path) {
+    if !command.contains(['*', '?', '[', '{']) || !command.contains(['$', '`']) {
+        return;
+    }
+    let Some(tree) = parse_tree(command) else {
+        return;
     };
-    words::expand(raw, &setting, &mut Budget::new()).map_or_else(Vec::new, |found| found.words)
+    let mut commands = Vec::new();
+    collect_commands(tree.root_node(), &mut commands);
+    let values = Values::of(tree.root_node(), command);
+    for node in commands {
+        let known = node
+            .child_by_field_name("name")
+            .and_then(|name| decode_literal_word(node_text(command, name)))
+            .is_some_and(|head| Program::named(&head).is_some());
+        let words = redirect_args::arguments(node, command).filter(|_| known);
+        for word in words.unwrap_or_default() {
+            let raw = node_text(command, word);
+            // `$HOME` and `$PWD` alone are written out.
+            let spelled = raw.replace("$HOME", "").replace("$PWD", "");
+            if !spelled.contains(['$', '`']) {
+                continue;
+            }
+            for path in possible_paths(raw, Some(cwd), &values) {
+                let path = resolve_on_disk(&cwd.join(path));
+                let kind = if path.is_dir() {
+                    GrantKind::Subtree
+                } else {
+                    GrantKind::File
+                };
+                super::record_omitted_target(&path, AccessOperation::Read, kind);
+            }
+        }
+    }
 }
 
 struct Writer<'a> {

@@ -113,7 +113,7 @@ fn a_line_with_too_many_braces_in_a_word_is_unreadable() {
             });
             assert!(asks.iter().any(|ask| ask.unreadable), "{} bytes", line.len());
         }
-        assert!(possible_paths(&format!("{word}*"), Some(&project.root)).is_empty());
+        assert!(possible(&project, "", &format!("{word}*")).len() < 3);
     }
     project.gives(&[(&format!("cat {}", "{}".repeat(50)), &format!("cat '{}'", "{}".repeat(50)))]);
 }
@@ -128,4 +128,49 @@ fn a_tilde_beside_quotes_is_a_file_name() {
         ("cp ~'' a", "cp '~' a"),
         ("cp {\"\",a}~/key b", "cp '~/key' 'a~/key' b"),
     ]);
+}
+
+/// What the words `raw` of any program may stand for in the line `before; …`.
+fn possible(project: &Project, before: &str, raw: &str) -> Vec<String> {
+    let line = format!("{before}strings {raw}");
+    let values = parse_tree(&line).map_or_else(Values::default, |tree| {
+        Values::of(tree.root_node(), &line)
+    });
+    possible_paths(raw, Some(&project.root), &values)
+}
+
+#[test]
+fn anything_may_stand_for_an_unknown_part_of_a_word_with_a_wildcard() {
+    let project = Project::new(&["key.md", "sub/key", "sub/.hid", "x"]);
+    for (before, raw, expected) in [
+        ("", "*$X", &["key.md", "sub", "x"][..]),
+        ("", "k*$X", &[".", "key.md"]),
+        ("", "\"$X\"k*", &["key.md"]),
+        ("", "key$X*", &[".", "key.md"]),
+        ("", "s*/$X*", &[".", "sub/.hid", "sub/key"]),
+        ("", "sub/k*$(date)", &["sub/", "sub/key"]),
+        ("", "sub/k*`date`", &["sub/", "sub/key"]),
+        ("", "sub/k*\"$@\"", &["sub/", "sub/key"]),
+        ("", "sub/$X/k*", &["sub/"]),
+        ("", "$X/k*", &["sub/key"]),
+        ("", "k*$'\\x2emd'", &["key.md"]),
+        ("", "k*$''", &["key.md"]),
+        ("", "k*{,.x}", &["key.md"]),
+        ("", "{k*,}", &["key.md"]),
+        ("", "{01..3}k*", &["key.md"]),
+        ("", "key.m{$X,d}", &[".", "key.md"]),
+        // Without a wildcard or braces the card shows the word.
+        ("", "key$X", &[]),
+        ("", "\"k*$X\"", &[]),
+        ("X=sub; ", "$X/k*", &["sub/key"]),
+        ("X=sub && ", "${X}/k*", &["sub/key"]),
+        ("X=sub/key; ", "$X*", &["sub/key"]),
+        ("X=\"$HOME/none\"; ", "$X/k*", &[]),
+        ("HOME=sub; ", "~/k*", &["sub/key"]),
+        ("X=sub; X=x; ", "$X/k*", &["sub/key"]),
+        ("[ -e a ] && X=sub; ", "$X/k*", &["sub/key"]),
+        ("read X; X=sub; ", "./$X/k*", &["./", "./sub/key"]),
+    ] {
+        assert_eq!(possible(&project, before, raw), expected, "{before}{raw}");
+    }
 }

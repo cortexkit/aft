@@ -75,27 +75,31 @@ impl Budget {
 }
 
 #[derive(Clone, Copy)]
-struct Ch {
-    c: char,
-    quoted: bool,
+pub(super) struct Ch {
+    pub(super) c: char,
+    pub(super) quoted: bool,
 }
+
+/// An unquoted character that stands for any text, also for none. No word
+/// holds it itself.
+pub(super) const ANY: char = '\0';
 
 impl Ch {
     /// Whether this is `c` with its special meaning.
-    fn is(self, c: char) -> bool {
+    pub(super) fn is(self, c: char) -> bool {
         self.c == c && !self.quoted
     }
 
-    fn wild(self) -> bool {
-        !self.quoted && matches!(self.c, '*' | '?' | '[')
+    pub(super) fn wild(self) -> bool {
+        !self.quoted && matches!(self.c, '*' | '?' | '[' | ANY)
     }
 }
 
-fn quoted(text: &str) -> impl Iterator<Item = Ch> + '_ {
+pub(super) fn quoted(text: &str) -> impl Iterator<Item = Ch> + '_ {
     text.chars().map(|c| Ch { c, quoted: true })
 }
 
-fn text(word: &[Ch]) -> String {
+pub(super) fn text(word: &[Ch]) -> String {
     word.iter().map(|ch| ch.c).collect()
 }
 
@@ -232,7 +236,7 @@ fn tilde(raw: &str, word: Vec<Ch>, setting: &Setting<'_>) -> Option<Vec<Ch>> {
 
 /// Add the names that the pattern `word` matches, or the pattern itself when
 /// it matches none.
-fn matches(
+pub(super) fn matches(
     word: &[Ch],
     setting: &Setting<'_>,
     budget: &mut Budget,
@@ -431,7 +435,7 @@ impl Pattern {
     fn new(part: &[Ch]) -> Self {
         Self {
             tokens: tokens(part),
-            guards_dot: true,
+            guards_dot: !part.first().is_some_and(|ch| ch.is(ANY)),
         }
     }
 
@@ -473,7 +477,7 @@ fn tokens(part: &[Ch]) -> Option<Vec<Token>> {
             continue;
         }
         if ch.c != '[' {
-            out.push(if ch.c == '*' { Token::Run } else { Token::One });
+            out.push(if ch.c == '?' { Token::One } else { Token::Run });
             continue;
         }
         let mut set = Set::default();
@@ -488,7 +492,8 @@ fn tokens(part: &[Ch]) -> Option<Vec<Token>> {
             if ch.is(']') && index > first + 1 {
                 break;
             }
-            if ch.is('[') && part.get(index).is_some_and(|ch| ":=.".contains(ch.c)) {
+            let class = ch.is('[') && part.get(index).is_some_and(|ch| ":=.".contains(ch.c));
+            if class || ch.is(ANY) {
                 set.unsure = true;
             }
             let end = part.get(index + 1).filter(|end| !end.is(']'));
