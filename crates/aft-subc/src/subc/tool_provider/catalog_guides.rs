@@ -292,18 +292,19 @@ mod tests {
                 crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
             )
             .unwrap();
-            assert_only_served_references(&reply);
             check_capability_guides(&serde_json::from_value(reply.clone()).unwrap()).unwrap();
             reply
         };
 
         let local = render(false, &SHELL);
+        assert_only_served_references(&local);
         assert_eq!(
             local["capability_guides"],
             json!({"shell.exec/v1": {"guide": BASE}})
         );
 
         let remote = render(true, &SHELL);
+        assert_only_served_references(&remote);
         let guide: CapabilityGuide =
             serde_json::from_value(remote["capability_guides"]["shell.exec/v1"].clone()).unwrap();
         assert_eq!(guide.guide, BASE);
