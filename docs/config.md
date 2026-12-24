@@ -15,8 +15,8 @@ Agents may read and edit the entire CortexKit settings folder, including any key
 Secrets belong in the vault, not in the settings folder. When Subconscious's settings
 protection is on, an edit of a module's file that waits for approval becomes a proposal
 for the user, and an agent's file tools edit that file without asking for access first.
-They still ask for AFT's own `aft.jsonc`, which AFT also reads without Subconscious, and
-for files that count as soon as they are saved. CortexKit's state
+They still ask for `aft.jsonc` and `magic-context.jsonc`, which the OpenCode and Pi plugins
+also read without Subconscious, and for files that count as soon as they are saved. CortexKit's state
 folder (`~/.local/state/cortexkit` or its `XDG_STATE_HOME` equivalent), AFT's storage
 directory, and the daemon connection file remain blocked. In CortexKit's data folder
 (`~/.local/share/cortexkit` or its `XDG_DATA_HOME` equivalent), file tools never open

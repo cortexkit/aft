@@ -113,14 +113,15 @@ fn settings_approval_needs_the_announcement_and_the_answer() {
 #[test]
 fn settings_approval_admits_only_files_that_the_service_holds_back() {
     let folder = Folder::new();
-    let approval = FixedApproval::holding(&["sample.jsonc", "aft.jsonc"]);
+    let approval = FixedApproval::holding(&["sample.jsonc", "aft.jsonc", "magic-context.jsonc"]);
     let _call = folder.call(&approval, Tool::Write);
     assert!(admit(&folder.settings.join("sample.jsonc")));
     assert!(!admit(&folder.settings.join("other.jsonc")));
     assert_eq!(approval.asked.load(Ordering::SeqCst), 2);
 
-    // AFT's own file keeps the permission, whatever the service answers.
-    for name in ["aft.jsonc", "AFT.jsonc"] {
+    // Files that plugins read past the service keep the permission, whatever
+    // the service answers.
+    for name in ["aft.jsonc", "AFT.jsonc", "magic-context.jsonc"] {
         assert!(!admit(&folder.settings.join(name)), "{name}");
     }
     assert_eq!(approval.asked.load(Ordering::SeqCst), 2);

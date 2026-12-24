@@ -177,14 +177,18 @@ fn held_back(approval: &dyn SettingsApproval, path: &Path, folder: &Path) -> boo
         && settings_file_name(path, folder).is_some_and(|name| approval.holds_back(&name))
 }
 
+/// Settings files of modules whose OpenCode and Pi plugins read the file
+/// themselves, past the service. A change counts there without any approval, so
+/// it needs the usual permission. Take a name out when its plugin stops that.
+const ALSO_READ_BY_PLUGINS: [&str; 2] = ["aft.jsonc", "magic-context.jsonc"];
+
 /// The name of `path` as the disk has it, if it is a file directly in the
 /// settings folder whose name ends in `.jsonc`, or could be created as one. A
 /// link is not, and neither is a file with a second name, because its content
 /// may belong somewhere else.
 ///
-/// AFT's own file is left out although the service holds it back too: AFT in
-/// the OpenCode and Pi plugins also runs without the service and then reads
-/// `aft.jsonc` itself, so a change counts there without any approval.
+/// The files in [`ALSO_READ_BY_PLUGINS`] are left out although the service holds
+/// them back too.
 fn settings_file_name(path: &Path, folder: &Path) -> Option<String> {
     // Where the disk ignores letter case, `Foo.jsonc` opens `foo.jsonc`. The
     // service spells a module in one way, so use the name of the real file.
@@ -193,7 +197,9 @@ fn settings_file_name(path: &Path, folder: &Path) -> Option<String> {
     // On Windows a colon names a stream inside another file.
     if Path::new(name).extension() != Some(OsStr::new("jsonc"))
         || name.contains(':')
-        || name.eq_ignore_ascii_case("aft.jsonc")
+        || ALSO_READ_BY_PLUGINS
+            .iter()
+            .any(|file| name.eq_ignore_ascii_case(file))
     {
         return None;
     }
