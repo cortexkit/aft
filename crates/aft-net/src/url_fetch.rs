@@ -35,18 +35,22 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use aft_base::lang_id::language_by_extension;
+use aft_base::outbound_proxy::{self, Fault};
 
 pub mod cache_cleanup;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixture_cache;
 #[path = "url_html_refresh.rs"]
 mod html_refresh;
+pub(crate) mod route;
 #[path = "url_fetch_sensitive.rs"]
 #[cfg(not(any(test, feature = "test-support")))]
 mod sensitive;
 #[path = "url_fetch_sensitive.rs"]
 #[cfg(any(test, feature = "test-support"))]
 pub mod sensitive;
+
+use route::{ApprovedHosts, LOOKUP_LIMIT_WITH_PROXY};
 
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
@@ -1270,6 +1274,7 @@ fn fetch_with_secrets(
             }),
             &deadline,
             &progress,
+            &approved,
         );
         // Wipe this function's copy of the key-bearing URL now that it is sent.
         drop(outbound);
@@ -2242,7 +2247,8 @@ fn fetch_with_redirects(
 
     for redirect_count in 0..=MAX_REDIRECTS {
         validate_public_url(&current_url, options, deadline, &approved)?;
-        let response = send_with_transient_retries(&client, &current_url, deadline, &progress)?;
+        let response =
+            send_with_transient_retries(&client, &current_url, deadline, &progress, &approved)?;
 
         if !response.status().is_redirection() {
             return Ok(response);
@@ -2294,8 +2300,9 @@ fn send_with_transient_retries(
     target: &Url,
     deadline: &FetchDeadline,
     progress: &ConnectProgress,
+    approved: &ApprovedHosts,
 ) -> Result<HttpResponse, UrlFetchError> {
-    send_request(client, target, None, deadline, progress)
+    send_request(client, target, None, deadline, progress, approved)
 }
 
 #[derive(Clone, Copy)]
@@ -2319,10 +2326,11 @@ fn send_request(
     secret: Option<SecretSend<'_>>,
     deadline: &FetchDeadline,
     progress: &ConnectProgress,
+    approved: &ApprovedHosts,
 ) -> Result<HttpResponse, UrlFetchError> {
     let started = Instant::now();
     let (attempts_before, connect_before) = progress.totals();
-    let result = send_request_attempts(client, target, secret, deadline, progress);
+    let result = send_request_attempts(client, target, secret, deadline, progress, approved);
     let elapsed = started.elapsed();
     let (attempts, connect) = progress.totals();
     timing::record(|times| {
@@ -2340,6 +2348,7 @@ fn send_request_attempts(
     secret: Option<SecretSend<'_>>,
     deadline: &FetchDeadline,
     progress: &ConnectProgress,
+    approved: &ApprovedHosts,
 ) -> Result<HttpResponse, UrlFetchError> {
     let named = secret.map_or(target.as_str(), |secret| secret.shown);
     let held = secret.map(|secret| secret.held);
@@ -2390,7 +2399,14 @@ fn send_request_attempts(
         // only spend the rest of the deadline the same way.
         // One released key authorizes one send attempt, even if the peer received
         // the credential and reset before its response reached this process.
+        // A proxy that refuses the server or the sign-in does so again, and a
+        // company can lock an account after a few wrong passwords.
+        let refused_by_proxy = matches!(
+            outbound_proxy::fault(&error),
+            Fault::ProxyRefused | Fault::ProxyWantsSignIn
+        );
         let retryable = !secret.is_some_and(|secret| secret.released)
+            && !refused_by_proxy
             && is_transient_reqwest_error(&error)
             && phase != Some(FetchPhase::Headers);
         let backoff = TRANSIENT_RETRY_BACKOFFS_MS
@@ -2401,6 +2417,14 @@ fn send_request_attempts(
             thread::sleep(backoff);
             attempt += 1;
             continue;
+        }
+        let proxy = approved.proxy(target).filter(|_| phase.is_none());
+        let sentence =
+            proxy.and_then(|proxy| outbound_proxy::unreachable_sentence(&error, target, &proxy));
+        if let Some(sentence) = sentence {
+            return Err(UrlFetchError::new(format!(
+                "Failed to fetch {named}: {sentence}"
+            )));
         }
         return Err(send_failure(error, phase, deadline, named, held));
     }
@@ -2494,6 +2518,7 @@ fn build_client(
     automatic_replays: bool,
     cancellation: Option<SecretFetchCancellation>,
 ) -> Result<Client, UrlFetchError> {
+    let proxy = approved.client_proxy();
     let resolver = GuardedResolver {
         approved,
         connect_overrides: options.connect_overrides.clone(),
@@ -2503,6 +2528,7 @@ fn build_client(
     let builder = Client::builder()
         .redirect(Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
+        .proxy(proxy)
         .connector_layer(TrackConnect {
             progress,
             delay: options.connect_delay,
@@ -2526,31 +2552,6 @@ fn build_client(
         .use_preconfigured_tls(tls_config)
         .build()
         .map_err(|error| UrlFetchError::new(format!("Failed to build URL fetch client: {error}")))
-}
-
-/// Host names the SSRF check resolved and approved during one fetch, with
-/// the addresses it approved. The resolver hands reqwest exactly these, so
-/// the connection cannot reach an address that a second lookup returned (a
-/// DNS-rebinding answer), and a redirect back to the same host needs no new
-/// lookup.
-#[derive(Default)]
-struct ApprovedHosts(std::sync::Mutex<HashMap<String, Vec<IpAddr>>>);
-
-impl ApprovedHosts {
-    fn get(&self, host: &str) -> Option<Vec<IpAddr>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(host)
-            .cloned()
-    }
-
-    fn insert(&self, host: &str, addresses: Vec<IpAddr>) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(host.to_string(), addresses);
-    }
 }
 
 /// Connection-setup progress of the current request attempt, read when the
@@ -2792,7 +2793,8 @@ fn lookup_host(host: &str, lookup_override: Option<&HostLookup>) -> io::Result<V
 
 /// Refuse a URL that is not http(s) or that points at a private address.
 /// A host name is resolved under the fetch deadline and its approved
-/// addresses are recorded in `approved` for the resolver.
+/// addresses are recorded in `approved` for the resolver, together with the
+/// proxy that requests to the host take.
 fn validate_public_url(
     url: &Url,
     options: &UrlFetchOptions,
@@ -2819,7 +2821,10 @@ fn check_public_url(
             url.scheme()
         )));
     }
-    if options.allow_private {
+    // Private hosts are reached directly, even where the network has a proxy.
+    let proxy = outbound_proxy::for_url(url);
+    if options.allow_private && proxy.is_none() {
+        approved.set_route(url, None);
         return Ok(());
     }
 
@@ -2833,7 +2838,10 @@ fn check_public_url(
         .unwrap_or(host);
 
     if let Ok(ip) = host_for_parse.parse::<IpAddr>() {
-        reject_private_ip(host, ip)?;
+        if !options.allow_private {
+            reject_private_ip(host, ip)?;
+        }
+        approved.set_route(url, proxy.filter(|_| !is_private_ip(ip)));
         return Ok(());
     }
     if host_for_parse.contains(':') {
@@ -2841,30 +2849,44 @@ fn check_public_url(
             "Blocked private URL host {host} ({host_for_parse})"
         )));
     }
-    if approved.get(host_for_parse).is_some() {
-        return Ok(());
-    }
 
-    let addresses = resolve_host_ips(host_for_parse, url.as_str(), options, deadline)?;
-    if addresses.is_empty() {
+    // Behind a company proxy the computer itself often can't resolve names from
+    // the internet, and then only the proxy can say where a name leads.
+    let may_ask_proxy = proxy.is_some() && route::proxy_may_resolve(host_for_parse);
+    let addresses = match approved.get(host_for_parse) {
+        Some(addresses) => addresses,
+        None => {
+            let limit = proxy.as_ref().map(|_| LOOKUP_LIMIT_WITH_PROXY);
+            match resolve_host_ips(host_for_parse, url.as_str(), options, deadline, limit) {
+                Err(_) if may_ask_proxy && !deadline.expired() => Vec::new(),
+                answer => answer?,
+            }
+        }
+    };
+    if addresses.is_empty() && !may_ask_proxy {
         return Err(UrlFetchError::new(format!(
             "Failed to resolve URL host {host}"
         )));
     }
-    for ip in &addresses {
-        reject_private_ip(host, *ip)?;
+    if !options.allow_private {
+        for ip in &addresses {
+            reject_private_ip(host, *ip)?;
+        }
     }
+    let is_private = addresses.iter().any(|ip| is_private_ip(*ip));
     approved.insert(host_for_parse, addresses);
+    approved.set_route(url, proxy.filter(|_| !is_private));
     Ok(())
 }
 
 /// Resolve `host` on a helper thread and wait for it no longer than the
-/// fetch deadline; the system resolver itself has no timeout.
+/// fetch deadline, or `limit`; the system resolver itself has no timeout.
 fn resolve_host_ips(
     host: &str,
     url: &str,
     options: &UrlFetchOptions,
     deadline: &FetchDeadline,
+    limit: Option<Duration>,
 ) -> Result<Vec<IpAddr>, UrlFetchError> {
     if let Some((_, ips)) = options
         .public_host_overrides
@@ -2884,13 +2906,16 @@ fn resolve_host_ips(
     thread::spawn(move || {
         let _ = sender.send(lookup_host(&owned_host, lookup.as_ref()));
     });
-    match receiver.recv_timeout(remaining) {
+    let wait = limit.map_or(remaining, |limit| limit.min(remaining));
+    match receiver.recv_timeout(wait) {
         Ok(Ok(addresses)) => Ok(addresses),
         Ok(Err(error)) => Err(UrlFetchError::new(format!(
             "Failed to resolve URL host {host}: {error}"
         ))),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(deadline.timeout_error(FetchPhase::Dns, url)),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(UrlFetchError::new(format!(
+        Err(mpsc::RecvTimeoutError::Timeout) if deadline.expired() => {
+            Err(deadline.timeout_error(FetchPhase::Dns, url))
+        }
+        Err(_) => Err(UrlFetchError::new(format!(
             "Failed to resolve URL host {host}: lookup stopped before answering"
         ))),
     }
@@ -4373,6 +4398,9 @@ mod tests {
 #[path = "url_fetch_deadline_tests.rs"]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod deadline_tests;
+
+#[cfg(test)]
+mod proxy_tests;
 
 #[cfg(test)]
 mod fetch_times_tests {

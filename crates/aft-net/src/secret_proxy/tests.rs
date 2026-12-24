@@ -925,6 +925,10 @@ mod vault_card_tests;
 mod diagnostic_tests;
 
 #[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod upstream_tests;
+
+#[cfg(test)]
 #[path = "unfilled_tests.rs"]
 mod unfilled_tests;
 

@@ -525,14 +525,17 @@ fn a_stalled_connect_ends_at_the_connect_limit() {
         ..local()
     };
     let progress = Arc::new(ConnectProgress::default());
-    let client = build_client(&options, Arc::default(), Arc::clone(&progress), false, None)
+    let approved = Arc::new(ApprovedHosts::default());
+    let deadline = FetchDeadline::for_current_call();
+    let checked = Url::parse(&target).unwrap();
+    validate_public_url(&checked, &options, &deadline, &approved).expect("private is allowed");
+    let client = build_client(&options, approved, Arc::clone(&progress), false, None)
         .expect("build test client");
     // Send once with the 15 s request timeout and use the full 20 s fetch
     // deadline to classify the error. This leaves room for the 10 s connect
     // limit to fire without relying on a tight budget to suppress retries.
     // See `transient_failures_do_not_retry_when_the_backoff_and_an_attempt_do_not_fit`
     // for the retry budget guard.
-    let deadline = FetchDeadline::for_current_call();
     let started = Instant::now();
     let error = client
         .get(&target)
