@@ -444,7 +444,9 @@ fn run_denied(caller: &mut dyn Caller, root: &Path, form: &Form, calls: &[Call])
         let mut found = BTreeSet::new();
         let reply = until(caller, call, form.name, |reply| {
             found.extend(leaks(reply, form, Some(call)));
-            !found.is_empty() || reply.contains(call.keeps)
+            // Before the graph is built there is nothing to leave out.
+            let ready = !(call.counts && reply.contains("callgraph_building"));
+            !found.is_empty() || ready && reply.contains(call.keeps)
         });
         let about = format!(
             "{} {}: {} {}",
@@ -656,11 +658,7 @@ fn read_deny_holds_in_a_folder_of_repositories() {
     let mut caller = Standalone::new(dir.path(), &parent, true);
     let calls: Vec<Call> = calls("alpha/")
         .into_iter()
-        .filter(|call| {
-            !call.changes
-                && !matches!(call.tool, "conflicts" | "zoom")
-                && call.arguments["sections"] != json!("all")
-        })
+        .filter(|call| !call.changes && !matches!(call.tool, "conflicts" | "zoom" | "inspect"))
         .collect();
     caller.set(None);
     run_open(&mut caller, &alpha, &calls);
