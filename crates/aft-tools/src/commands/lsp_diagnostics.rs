@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::context::confinement::read_deny;
 use crate::context::AppContext;
 use crate::lsp::client::RustCheckState;
 use crate::lsp::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
@@ -868,7 +869,7 @@ fn compute_unchecked_files(ctx: &AppContext, dir: &Path) -> (Vec<String>, bool) 
             Err(_) => continue,
         };
         let is_file = entry.file_type().is_some_and(|ft| ft.is_file());
-        if !is_file {
+        if !is_file || read_deny::leaves_out(entry.path()) {
             continue;
         }
         let path = entry.path();
@@ -923,7 +924,12 @@ fn build_response(
     walk_truncated: Option<bool>,
     pending_servers: Vec<String>,
 ) -> serde_json::Value {
-    let mut sorted: Vec<&StoredDiagnostic> = diagnostics.iter().collect();
+    // Language servers check the whole project, whatever
+    // `sandbox.read_deny` keeps from this caller.
+    let mut sorted: Vec<&StoredDiagnostic> = diagnostics
+        .iter()
+        .filter(|diagnostic| !read_deny::leaves_out(&diagnostic.file))
+        .collect();
     sorted.sort_by(|left, right| {
         left.file
             .cmp(&right.file)
@@ -966,6 +972,8 @@ fn build_response(
         "lsp_servers_used": server_status,
     });
 
+    let mut unchecked_files = unchecked_files;
+    unchecked_files.retain(|file| !read_deny::leaves_out(Path::new(file)));
     if !unchecked_files.is_empty() {
         response["unchecked_files"] = serde_json::Value::Array(
             unchecked_files

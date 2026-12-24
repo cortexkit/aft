@@ -9,6 +9,19 @@ mod external_hook_tests;
 pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // Direct library callers do not have the binary's startup registration.
     crate::commands::register_external_search();
+    let _read_deny = ctx.read_deny_guard();
+    if crate::context::confinement::read_deny::current().is_some()
+        && req.params["path"]
+            .as_str()
+            .is_none_or(|path| path.trim().is_empty())
+    {
+        // An implicit search root needs the same check as a named path.
+        if let Some(root) = ctx.config().project_root.as_deref() {
+            if let Err(refusal) = crate::context::confinement::check_walk_root(&req.id, root) {
+                return refusal;
+            }
+        }
+    }
     crate::bounded_io::with_skip_disclosure(|| {
         crate::context::confinement::with_floor_disclosure(|| {
             handle_semantic_search_with_disclosure(req, ctx)
@@ -35,6 +48,9 @@ fn handle_semantic_search_with_disclosure(req: &RawRequest, ctx: &AppContext) ->
             }
         }
         disclose_skipped_folders(req, ctx, &mut response);
+        if response.success {
+            crate::context::confinement::disclose_denied(&mut response.data);
+        }
         if let Some(slot) = slot {
             capture::finished(&response, ctx.config().project_root.as_deref(), &slot);
         }

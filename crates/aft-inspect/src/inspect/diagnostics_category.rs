@@ -1400,7 +1400,7 @@ fn scoped_coverage_candidates_with_budget(
         );
         for path in walker {
             let servers = servers_for_file(&path, config);
-            if servers.is_empty() {
+            if servers.is_empty() || scope.denies(&path) {
                 continue;
             }
             if servers.iter().any(|server| server.kind.is_typescript()) {
@@ -2331,7 +2331,7 @@ fn scope_contains_canonical_file(scope: &JobScope, file: &Path) -> bool {
     scope.roots().iter().any(|root| {
         let root = crate::path_identity::canonicalize_normalized(root);
         file.starts_with(&root)
-    })
+    }) && !scope.denies(&file)
 }
 
 fn severity_counts(diagnostics: &[CollectedDiagnostic]) -> (usize, usize, usize, usize) {

@@ -4394,7 +4394,11 @@ pub fn filter_payload_for_scope_for_test(payload: Value, scope: &JobScope) -> Va
     filter_payload_for_scope(payload, scope)
 }
 
-fn filter_payload_for_scope(mut payload: serde_json::Value, scope: &JobScope) -> serde_json::Value {
+/// A stored project-wide result cut down to what `scope` holds.
+pub fn filter_payload_for_scope(
+    mut payload: serde_json::Value,
+    scope: &JobScope,
+) -> serde_json::Value {
     if scope.is_project_wide() {
         return payload;
     }
@@ -4412,6 +4416,17 @@ fn filter_payload_for_scope(mut payload: serde_json::Value, scope: &JobScope) ->
                     let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) else {
                         return false;
                     };
+                    // One copy left by itself would tell that a file the
+                    // caller may not read holds the other.
+                    let copies = files.len();
+                    files.retain(|file| {
+                        file.as_str().is_some_and(|file| {
+                            !scope.denies_display_path(display_file_from_occurrence(file))
+                        })
+                    });
+                    if files.len() < copies.min(2) {
+                        return false;
+                    }
                     files.retain(|file| {
                         file.as_str().is_some_and(|file| {
                             scope.contains_display_path(display_file_from_occurrence(file))
@@ -4459,7 +4474,9 @@ fn filter_payload_for_scope(mut payload: serde_json::Value, scope: &JobScope) ->
         if let Some(object) = payload.as_object_mut() {
             object.insert("count".to_string(), serde_json::json!(headline_count));
             if object.contains_key("largest") {
-                object.insert("scope_relation".to_string(), json!("touches"));
+                if scope.names_roots() {
+                    object.insert("scope_relation".to_string(), json!("touches"));
+                }
                 object.insert(
                     "largest".to_string(),
                     serde_json::json!(largest_cycle.unwrap_or(0)),
@@ -4550,7 +4567,9 @@ fn filter_payload_for_scope(mut payload: serde_json::Value, scope: &JobScope) ->
         }
         if duplicates {
             recompute_duplicate_payload_stats(object);
-            object.insert("scope_relation".to_string(), json!("touches"));
+            if scope.names_roots() {
+                object.insert("scope_relation".to_string(), json!("touches"));
+            }
             // No per-file denominator or suppression census survives in a
             // project aggregate. Do not pass those repo-wide totals as scoped.
             for key in [
@@ -4732,6 +4751,23 @@ fn prune_value_for_scope(value: &mut serde_json::Value, scope: &JobScope) -> boo
     }
     if let Some(file) = value.get("file").and_then(|file| file.as_str()) {
         return scope.contains_display_path(file);
+    }
+
+    if let Some(path) = value.get("path").and_then(Value::as_str) {
+        if scope.denies_display_path(path) {
+            return false;
+        }
+    }
+    // Part of a cycle would tell what a file the caller may not read imports.
+    if is_cycle
+        && value["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|file| scope.denies_display_path(file))
+    {
+        return false;
     }
 
     let first_scoped_occurrence = if let Some(files) = value

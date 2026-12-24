@@ -8,6 +8,7 @@ use super::{
     GenerationToken, STALE_CLI_SNAPSHOT_WARNING,
 };
 use crate::commands::data_search::ExternalSearch;
+use crate::context::confinement::read_deny;
 use crate::context::{AppContext, WorkerSearchTool};
 use crate::file_kind::{is_checksum_manifest, is_test_file, is_test_support_file};
 use crate::git_root_resolution::{self, GitRootResolutionError, SearchPath};
@@ -355,14 +356,18 @@ pub(super) fn contains(folder: &Path, path: &Path) -> bool {
 
 pub(super) fn predicate() -> impl Fn(&Path) -> bool {
     let scope = SCOPE.with_borrow(Clone::clone);
-    move |path| match &scope {
-        None => true,
-        Some(Scope::Folder(folder)) => contains(folder, path),
-        Some(Scope::File(file)) => {
-            #[cfg(windows)]
-            let path = &crate::path_identity::normalize_path(path);
-            path == file.as_ref()
-        }
+    let denied = read_deny::current();
+    move |path| {
+        let in_scope = match &scope {
+            None => true,
+            Some(Scope::Folder(folder)) => contains(folder, path),
+            Some(Scope::File(file)) => {
+                #[cfg(windows)]
+                let path = &crate::path_identity::normalize_path(path);
+                path == file.as_ref()
+            }
+        };
+        in_scope && !denied.as_ref().is_some_and(|denied| denied.holds(path))
     }
 }
 
@@ -385,6 +390,22 @@ pub(super) fn candidates(project_root: &Path, include_tests: bool) -> impl Fn(&P
 }
 
 pub(super) fn memo_generation(generation: GenerationToken) -> GenerationToken {
+    // A list kept for one `sandbox.read_deny` must not answer for another.
+    let generation = match read_deny::current() {
+        Some(denied) => {
+            let mut hasher = blake3::Hasher::new();
+            for path in denied.configured() {
+                hasher.update(path.as_os_str().as_encoded_bytes());
+                hasher.update(b"\0");
+            }
+            GenerationToken::new_with_str(&format!(
+                "{}|denied:{}",
+                generation.as_str(),
+                hasher.finalize()
+            ))
+        }
+        None => generation,
+    };
     let scope = SCOPE.with_borrow(Clone::clone);
     match scope {
         Some(scope) => {

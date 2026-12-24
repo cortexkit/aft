@@ -1748,17 +1748,7 @@ pub(crate) use aft_base::policy_path::contains_resolved as floor_contains_resolv
 #[cfg(target_os = "macos")]
 pub(crate) use aft_base::policy_path::contains_resolved as floor_contains;
 
-pub fn expand_home(path: &Path, home: &Path) -> PathBuf {
-    let mut components = path.components();
-    if components
-        .next()
-        .is_some_and(|part| part.as_os_str() == "~")
-    {
-        components.fold(home.to_path_buf(), |path, part| path.join(part))
-    } else {
-        path.to_path_buf()
-    }
-}
+pub use aft_base::read_deny::expand_home;
 
 use crate::policy_path::policy_path;
 

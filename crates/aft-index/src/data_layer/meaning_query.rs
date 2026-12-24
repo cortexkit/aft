@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::meaning::{self, FillFailure, MeaningState};
+use crate::data_layer::read_fence::read_deny;
 use crate::data_layer::status::{MeaningOff, SemanticIndexStatus};
 use crate::data_layer::vectors::{Coverage, MeaningSnapshot};
 use crate::search_state::waits::{self, SearchWait};
@@ -236,11 +237,21 @@ impl DataSemantic {
             MeaningState::Starting => Self::NotServing(building(meaning::STARTING_STAGE, None)),
             MeaningState::Blocked(failure) => Self::NotServing(blocked(&failure, None)),
             MeaningState::Serving { snapshot, failure } => {
-                let admitted_coverage = crate::project_content::intersects_closed_cortexkit_data(
-                    snapshot.root(),
-                )
-                .then(|| {
-                    admitted_coverage(snapshot.coverage(), snapshot.past_cap_outside_closed_data())
+                let close_data =
+                    crate::project_content::intersects_closed_cortexkit_data(snapshot.root());
+                let denied =
+                    read_deny::current().filter(|deny| !deny.below(snapshot.root()).is_empty());
+                let admitted_coverage = (close_data || denied.is_some()).then(|| {
+                    let past_cap = if close_data {
+                        snapshot.past_cap_outside_closed_data()
+                    } else {
+                        snapshot.coverage().past_cap
+                    };
+                    admitted_coverage(snapshot.coverage(), past_cap, |path| {
+                        !(close_data
+                            && crate::project_content::is_cortexkit_data_outside_carveouts(path))
+                            && !denied.as_ref().is_some_and(|deny| deny.holds(path))
+                    })
                 });
                 let meaning = DataMeaning {
                     snapshot,
@@ -290,8 +301,11 @@ impl DataSemantic {
     }
 }
 
-fn admitted_coverage(coverage: &Coverage, past_cap: usize) -> Coverage {
-    let admits = |path: &Path| !crate::project_content::is_cortexkit_data_outside_carveouts(path);
+fn admitted_coverage(
+    coverage: &Coverage,
+    past_cap: usize,
+    admits: impl Fn(&Path) -> bool,
+) -> Coverage {
     // Keep named gaps for allowed files, but omit aggregate totals that cannot
     // be separated from files the current request has no permission to see.
     Coverage {
@@ -344,6 +358,7 @@ fn cortexkit_data_meaning_coverage_omits_closed_paths_and_whole_checkout_counts(
             ..Coverage::default()
         },
         0,
+        |path| !crate::project_content::is_cortexkit_data_outside_carveouts(path),
     );
     assert_eq!(coverage.pending, [visible]);
     assert!(coverage.chunks_failed.is_empty());

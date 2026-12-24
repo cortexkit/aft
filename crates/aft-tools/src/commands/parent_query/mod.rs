@@ -189,26 +189,50 @@ fn data_layer_callgraph(
     if let Some(response) = coverage_refusal(req, ctx, &view, file) {
         return response;
     }
-    let answer = run_operation(req, ctx, session, operation, &view, child, file, symbol);
-    // A file whose part of the call graph could not be read was seen as
-    // absent, so the answer cannot be trusted.
-    if let Some(response) =
-        crate::commands::data_callgraph::failed_reads(&req.id, operation, Some(&view))
-    {
-        return response;
-    }
-    match answer {
-        Ok(value) => {
-            let mut response = Response::success(&req.id, value);
-            adapter::coverage::disclose(&mut response, &view, &[file], |path| {
-                member_readable(req, ctx, &view, path)
-            });
-            // Last, because the disclosure adds more child-relative paths.
-            prefix_paths(&mut response.data, &child.relative);
-            response
+    // Files under `sandbox.read_deny` stay out of the graph's answer the way
+    // they do for a single checkout.
+    let denied = crate::context::confinement::read_deny::current()
+        .is_some_and(|deny| !deny.below(view.root()).is_empty());
+    let graph = crate::commands::data_callgraph::OpsGraph::new(
+        view.callgraph(),
+        CheckoutView::clone(&view),
+        denied.then_some((req, ctx)),
+        None,
+        operation,
+    );
+    let mut response = graph.answer(|| {
+        let answer = run_operation(
+            req,
+            ctx,
+            session,
+            operation,
+            &view,
+            graph.reader(),
+            child,
+            file,
+            symbol,
+        );
+        // A file whose part of the call graph could not be read was seen as
+        // absent, so the answer cannot be trusted.
+        if let Some(response) = graph.failed_reads(&req.id, operation) {
+            return response;
         }
-        Err(response) => response,
+        match answer {
+            Ok(value) => {
+                let mut response = Response::success(&req.id, value);
+                adapter::coverage::disclose(&mut response, &view, &[file], |path| {
+                    member_readable(req, ctx, &view, path)
+                });
+                response
+            }
+            Err(response) => response,
+        }
+    });
+    if response.success {
+        // Last, because the disclosure adds more child-relative paths.
+        prefix_paths(&mut response.data, &child.relative);
     }
+    response
 }
 
 fn member_readable(req: &RawRequest, ctx: &AppContext, view: &CheckoutView, path: &str) -> bool {
@@ -237,11 +261,11 @@ fn run_operation(
     session: &ParentSession,
     operation: &str,
     view: &CheckoutView,
+    store: &impl crate::callgraph_store::CallGraphRead,
     child: &Child,
     file: &Path,
     symbol: &str,
 ) -> Result<Value, Response> {
-    let store = &view.callgraph();
     let tests = include_tests(req);
     let value = match operation {
         "callers" => adapter::callers_result(store, file, symbol, depth_param(req, 1, 100), tests)

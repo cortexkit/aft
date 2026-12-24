@@ -18,6 +18,7 @@ use crate::semantic_index::{SemanticIndex, SemanticResult};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub(crate) use crate::data_layer::meaning_query as meaning;
 pub(crate) use crate::parent_search::external::ExternalSearch;
@@ -25,6 +26,8 @@ pub(crate) use crate::parent_search::external::ExternalSearch;
 pub(crate) use meaning::{DataMeaning, DataSemantic};
 
 use aft_store::text::{plan_pattern, PathText, Query, Scope};
+
+use crate::context::confinement::read_deny::{self, DeniedBelow};
 
 use crate::commands::semantic_search::exact_lane::{self, ExactEvidenceScope};
 use crate::commands::semantic_search::waits::{self, SearchWait};
@@ -38,6 +41,9 @@ use crate::search_index::{
 pub(crate) struct DataText {
     view: CheckoutView,
     close_cortexkit_data: bool,
+    /// What `sandbox.read_deny` keeps out of this answer; `None` when it
+    /// names nothing in the checkout.
+    denied: Option<Arc<DeniedBelow>>,
     /// The absolute folder the view's relative paths are joined to.
     root: PathBuf,
     /// The largest file the exact pass reads, as the legacy index's limit.
@@ -77,6 +83,7 @@ impl DataText {
     pub(crate) fn from_view(view: CheckoutView, max_file_size: u64) -> Self {
         let root = view.root().to_path_buf();
         Self {
+            denied: crate::data_layer::text_scope::denied_below(&view, |_| true),
             view,
             close_cortexkit_data: crate::project_content::closes_cortexkit_data(),
             root,
@@ -91,6 +98,13 @@ impl DataText {
         let mut generation = self.view.text_generation();
         if self.close_cortexkit_data {
             generation.push_str("|cortexkit-data-closed");
+        }
+        if let Some(denied) = &self.denied {
+            generation.push_str("|denied");
+            for (_, member) in denied.members() {
+                generation.push('|');
+                generation.push_str(member);
+            }
         }
         generation
     }
@@ -110,10 +124,13 @@ impl DataText {
     }
 
     fn admits(&self, relative: &[u8]) -> bool {
-        !self.close_cortexkit_data
-            || !crate::project_content::is_cortexkit_data_outside_carveouts(
-                &self.absolute(relative),
-            )
+        self.denied
+            .as_ref()
+            .is_none_or(|denied| denied.entry_of_member(relative).is_none())
+            && (!self.close_cortexkit_data
+                || !crate::project_content::is_cortexkit_data_outside_carveouts(
+                    &self.absolute(relative),
+                ))
     }
 
     /// `path` relative to the view's root, as the view names it; `None`
@@ -203,7 +220,7 @@ impl DataText {
         for &trigram in trigrams {
             if let std::collections::hash_map::Entry::Vacant(entry) = postings.entry(trigram) {
                 let mut holders = self.view.trigram_holders(trigram).map_err(store_error)?;
-                if self.close_cortexkit_data {
+                if self.close_cortexkit_data || self.denied.is_some() {
                     holders
                         .published
                         .retain(|index| self.admits(self.view.published_path(*index)));
@@ -969,7 +986,6 @@ pub(crate) fn dispatch_external_search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     use aft_store::ids::{Digest128, FamilyId};
 
@@ -1101,7 +1117,7 @@ pub(crate) enum MeaningIndex<'a> {
 
 impl MeaningIndex<'_> {
     pub(crate) fn best_file_score(&self, query: &[f32], path: &Path) -> Option<f32> {
-        if crate::project_content::is_in_closed_cortexkit_data(path) {
+        if crate::project_content::is_in_closed_cortexkit_data(path) || read_deny::holds(path) {
             return None;
         }
         match self {
@@ -1132,8 +1148,11 @@ impl MeaningIndex<'_> {
         include: &dyn Fn(&Path) -> bool,
     ) -> io::Result<Vec<SemanticResult>> {
         let close_data = crate::project_content::closes_cortexkit_data();
+        let deny = read_deny::current();
         let include = &|path: &Path| {
-            (!close_data || !crate::project_content::is_cortexkit_data_outside_carveouts(path))
+            !deny.as_ref().is_some_and(|deny| deny.holds(path))
+                && (!close_data
+                    || !crate::project_content::is_cortexkit_data_outside_carveouts(path))
                 && include(path)
         };
         match self {

@@ -7459,6 +7459,7 @@ fn collect_degraded_grep_files(
     let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(project_root);
     let permission_root = project_root.to_path_buf();
     let filters = folder_scope::filters();
+    let fence = crate::context::confinement::capture();
     let mut builder = ignore::WalkBuilder::new(project_root);
     builder.same_file_system(true).hidden(false);
     let walker = crate::context::apply_project_ignore_rules(
@@ -7494,6 +7495,7 @@ fn collect_degraded_grep_files(
             }
             if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref())
                 || crate::search_index::is_nested_worktree_entry(entry, &worktrees)
+                || (entry.depth() > 0 && !fence.admits_walk_entry(entry.path()))
             {
                 return false;
             }
@@ -9440,6 +9442,14 @@ fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<O
     let Some((graph, view)) = warm_callgraph(ctx) else {
         return vec![None; results.len()];
     };
+    // Callers in a file the request may not read are neither counted nor
+    // named.
+    let denied = crate::context::confinement::read_deny::current()
+        .map(|deny| deny.below(view.root()))
+        .filter(|denied| !denied.is_empty());
+    let graph = graph.with_path_admission(
+        denied.map(|denied| move |path: &str| denied.entry_of_member(path.as_bytes()).is_none()),
+    );
 
     let annotations = results
         .iter()
@@ -9472,7 +9482,7 @@ fn warm_callgraph(
 }
 
 fn blast_radius_annotation_for_result(
-    graph: &crate::commands::data_callgraph::DataGraph,
+    graph: &impl crate::callgraph_store::CallGraphRead,
     view: &crate::data_layer::checkout::CheckoutView,
     result: &HybridResult,
 ) -> Option<String> {

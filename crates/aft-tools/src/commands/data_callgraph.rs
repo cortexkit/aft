@@ -17,7 +17,7 @@ use crate::data_layer::surfaces::DataCheckoutProbe;
 use crate::protocol::RawRequest;
 
 mod answer;
-pub(super) use answer::folder_readable;
+pub(super) use answer::{folder_readable, OpsGraph};
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.
