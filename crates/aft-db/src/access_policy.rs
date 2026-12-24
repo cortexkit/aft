@@ -655,6 +655,15 @@ pub struct AccessPolicy {
     linked_worktrees: Option<linked_worktree::Project>,
 }
 
+/// The rule for paths outside a worker's checkout, given the person's
+/// setting. The setting counts for a worker as for its head: under `allow`, a
+/// path that a worker's file tool names passes without a question. Every
+/// worker's policy takes its rule from here, for file tools and for the folder
+/// questions of shell commands, so no other place decides it.
+fn worker_outside(setting: AccessDecision) -> AccessDecision {
+    setting
+}
+
 fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
     let bases = bases.to_vec();
     crate::bounded_io::run(path, None, move |path| {
@@ -884,6 +893,7 @@ impl AccessPolicy {
         // agent grants; a thread-local decision check alone would not do that.
         self.worker = worker;
         self.worker_read_grants = if worker {
+            self.outside = worker_outside(self.outside.clone());
             rust_sources.grants()
         } else {
             Vec::new()

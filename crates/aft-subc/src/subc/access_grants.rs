@@ -626,7 +626,7 @@ pub fn policy_for_scope(
     ctx: &AppContext,
 ) -> rusqlite::Result<Option<AccessPolicy>> {
     Ok(
-        policy_snapshot(conn, key, ctx.grant_revoke_gate().hold_person(), None)?
+        policy_snapshot(conn, key, ctx, ctx.grant_revoke_gate().hold_person(), None)?
             .map(|snapshot| snapshot.resolve(&ctx.storage_dir())),
     )
 }
@@ -661,15 +661,22 @@ impl PartialEq for PolicySnapshot {
 }
 
 /// Copy database-backed authority without probing any filesystem paths.
+///
+/// The stored configuration dates from the scope's last bind, so the person's
+/// setting for access outside the project is read from `ctx` instead: a change
+/// counts at once, also for a head that stays bound while it launches workers.
 pub fn policy_snapshot(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
+    ctx: &AppContext,
     hold_person: bool,
     requested: Option<&AccessGrant>,
 ) -> rusqlite::Result<Option<PolicySnapshot>> {
-    let Some(config) = store::scope_config(conn, key)? else {
+    let Some(mut config) = store::scope_config(conn, key)? else {
         return Ok(None);
     };
+    let outside = ctx.current_outside_project(config.harness.as_ref());
+    config.file_access.outside_project = outside;
     let rows = store::list_for_policy(conn, key, hold_person, |grant| {
         requested.is_some_and(|request| {
             grant.covers_kind(request.operation, &request.path, request.kind)
@@ -677,7 +684,7 @@ pub fn policy_snapshot(
     })?;
     Ok(Some(PolicySnapshot {
         config,
-        mode: store::mode(conn, key)?,
+        mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
         worker: store::is_worker(conn, key)?,
         person_could_cover: rows.person_could_cover,
@@ -780,13 +787,14 @@ impl HeadSnapshot {
 pub(super) fn consent_head_snapshot(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
+    ctx: &AppContext,
     hold_person: bool,
     requested: &AccessGrant,
 ) -> rusqlite::Result<HeadSnapshot> {
     let Some(key) = consent_head(conn, identity)? else {
         return Ok(HeadSnapshot::default());
     };
-    let policy = policy_snapshot(conn, &key, hold_person, Some(requested))?;
+    let policy = policy_snapshot(conn, &key, ctx, hold_person, Some(requested))?;
     Ok(HeadSnapshot {
         key: Some(key),
         policy,
@@ -1104,6 +1112,7 @@ pub fn restore_launch_before(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )
@@ -1296,6 +1305,7 @@ pub fn catalog(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )

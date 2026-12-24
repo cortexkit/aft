@@ -9,6 +9,8 @@ mod card_check_tests;
 mod expiry_tests;
 #[path = "consent_label_tests.rs"]
 mod labels;
+#[path = "consent_outside_setting_tests.rs"]
+mod outside_setting;
 #[cfg(unix)]
 #[path = "consent_process_folder_tests.rs"]
 mod process_folders;
@@ -1178,7 +1180,7 @@ fn fixture_with_worker_directory(
     access_grants::register(&head, &ctx).unwrap();
     access_grants::register(&worker, &ctx).unwrap();
     // These permission-request cases exercise an explicitly selected ask mode,
-    // not the primary agent's temporary full-access default.
+    // whatever the person's setting is.
     remote_policy::catalog(
         json!({"preset":"head","params":{"mode":"ask"}}),
         &head,

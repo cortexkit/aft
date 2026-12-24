@@ -44,6 +44,8 @@ impl AppContext {
             return Ok(StoredPolicy::default());
         };
         let unavailable = |message| Response::error(req_id, "grants_unavailable", message);
+        // The rest of this request's policy is built from the same snapshot.
+        let outside = self.config().file_access.outside_project;
         let conn = db
             .lock()
             .map_err(|_| unavailable("grant database lock poisoned".to_owned()))?;
@@ -60,7 +62,7 @@ impl AppContext {
             )?;
             Ok(StoredPolicy {
                 grants: rows.grants,
-                mode: store::mode(&conn, &scope)?,
+                mode: store::mode(&conn, &scope, outside)?,
                 worker: store::is_worker(&conn, &scope)?,
                 person_could_cover: rows.person_could_cover
                     && access_policy::scope_grants_denial().is_none(),

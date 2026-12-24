@@ -2122,6 +2122,7 @@ fn with_head_policy<T, R>(
                 access_grants::consent_head_snapshot(
                     conn,
                     identity,
+                    ctx,
                     timed_out.get() || gate.hold_person(),
                     requested,
                 )

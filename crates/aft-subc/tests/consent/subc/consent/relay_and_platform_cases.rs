@@ -2292,7 +2292,8 @@ async fn assert_unrepresentable_paths_send_nothing(paths: Vec<PathBuf>) {
         assert_eq!(
             aft_engine::db::access_grants::mode(
                 &db.lock().unwrap(),
-                &access_grants::scope_key(&f.head)
+                &access_grants::scope_key(&f.head),
+                aft_base::config::OutsideProject::Allow
             )
             .unwrap(),
             aft_engine::access_policy::ApprovalMode::Ask
