@@ -556,6 +556,10 @@ fn spawn_native(
         check(libc::sigemptyset(&mut mask))?;
         check(libc::posix_spawnattr_setsigmask(&mut attr.0, &mask))?;
         crate::privacy_spawn::apply_spawn_attribute(&mut attr.0, disclaim)?;
+        #[cfg(target_os = "macos")]
+        if give_way {
+            crate::give_way::cap_spawn(&mut attr.0);
+        }
         let mut actions = std::mem::zeroed();
         check(libc::posix_spawn_file_actions_init(&mut actions))?;
         let mut actions = Actions(actions);

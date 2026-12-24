@@ -731,18 +731,17 @@ mod execution {
             .stderr(Stdio::piped());
         use std::os::unix::process::CommandExt;
         unsafe {
-            cmd.pre_exec(move || {
+            cmd.pre_exec(|| {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
-                }
-                // Only the child itself can do this: once sudo runs as root,
-                // AFT may no longer change its priority.
-                if give_way {
-                    crate::give_way::lower_forked_child();
                 }
                 Ok(())
             });
         }
+        // Lowered before sudo starts: once it runs as root, AFT may no longer
+        // change its priority.
+        crate::privacy_spawn::install_for_command(&mut cmd, false, give_way, true)
+            .map_err(|_| Refusal::SecretNotDelivered)?;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
             crate::process_spawn::with_spawn_lock(|held| held.spawn(&mut cmd))
@@ -1781,11 +1780,16 @@ assert sys.stdin.buffer.read() == b''
     #[test]
     fn sudo_commands_give_way_while_the_setting_is_on() {
         use std::os::unix::fs::PermissionsExt;
-        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
         for give_way in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let executable = root.path().join("sudo");
-            let script = "#!/usr/bin/python3\nimport os\nprint(os.nice(0))\n";
+            // macOS shows the lower priority only for a running thread.
+            let script = "#!/usr/bin/python3\nimport os, subprocess, sys\n\
+                          if sys.platform == 'darwin':\n\
+                          \x20   ps = ['/bin/ps', '-o', 'pri=', '-p', str(os.getpid())]\n\
+                          \x20   print(int(subprocess.check_output(ps)) <= 20)\n\
+                          else:\n\
+                          \x20   print(os.nice(0) >= 10)\n";
             std::fs::write(&executable, script).unwrap();
             std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
             let argv = fake_argv();
@@ -1803,13 +1807,9 @@ assert sys.stdin.buffer.read() == b''
             .unwrap();
             let _ = child.wait();
             let _ = finish_capture(child.id());
-            let nice = std::fs::read_to_string(root.path().join("out")).unwrap();
-            let expected = if give_way {
-                own.max(crate::give_way::NICE)
-            } else {
-                own
-            };
-            assert_eq!(nice.trim(), expected.to_string(), "give_way={give_way}");
+            let lowered = std::fs::read_to_string(root.path().join("out")).unwrap();
+            let expected = if give_way { "True" } else { "False" };
+            assert_eq!(lowered.trim(), expected, "give_way={give_way}");
         }
     }
 

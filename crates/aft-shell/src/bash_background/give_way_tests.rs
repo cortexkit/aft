@@ -1,10 +1,23 @@
 //! Commands run at a lower priority than AFT unless `bash.priority` is `normal`.
 use super::*;
-use crate::give_way;
 
-fn nice_of(pid: u32) -> i32 {
+/// Whether a process runs below the normal priority. On macOS, commands have
+/// thread priority 31, and at most 20 once they are capped.
+fn gives_way(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let ps = std::process::Command::new("/bin/ps")
+            .args(["-o", "pri=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let priority = String::from_utf8_lossy(&ps.stdout);
+        priority.trim().parse::<u32>().expect("a priority") <= 20
+    }
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: this reads a number and touches no memory of ours.
-    unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) }
+    unsafe {
+        libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) == crate::give_way::NICE
+    }
 }
 
 fn wait_for_pid(path: &Path) -> u32 {
@@ -77,8 +90,7 @@ fn session_nice(pid: u32) -> Option<String> {
 #[test]
 fn commands_and_their_children_give_way_only_at_low_priority() {
     use crate::config::CommandPriority::{Low, Normal};
-    let normal = nice_of(0);
-    let lowered = normal.max(give_way::NICE);
+    assert!(!gives_way(std::process::id()), "the test starts normal");
     let registry = BgTaskRegistry::default();
     let mut config = crate::config::Config::default();
     assert_eq!(config.bash.priority, Low, "commands give way by default");
@@ -91,11 +103,10 @@ fn commands_and_their_children_give_way_only_at_low_priority() {
             let id = spawn(&registry, dir.path(), env, pty);
             let own = wait_for_pid(&dir.path().join("own"));
             let child = wait_for_pid(&dir.path().join("child"));
-            let expected = if enabled { lowered } else { normal };
-            assert_eq!(nice_of(own), expected, "pty={pty} give_way={enabled}");
+            assert_eq!(gives_way(own), enabled, "pty={pty} give_way={enabled}");
             assert_eq!(
-                nice_of(child),
-                expected,
+                gives_way(child),
+                enabled,
                 "child, pty={pty} give_way={enabled}"
             );
             #[cfg(target_os = "linux")]
@@ -122,7 +133,7 @@ fn commands_and_their_children_give_way_only_at_low_priority() {
             }
         }
     }
-    assert_eq!(nice_of(0), normal, "AFT keeps its own priority");
+    assert!(!gives_way(std::process::id()), "AFT keeps its own priority");
 }
 
 #[test]
@@ -132,9 +143,8 @@ fn commands_started_through_the_fork_fallback_give_way() {
     let registry = BgTaskRegistry::default();
     let id = spawn(&registry, dir.path(), HashMap::new(), false);
     crate::posix_spawn::FORCE_FALLBACK.set(false);
-    let expected = nice_of(0).max(give_way::NICE);
-    assert_eq!(nice_of(wait_for_pid(&dir.path().join("own"))), expected);
-    assert_eq!(nice_of(wait_for_pid(&dir.path().join("child"))), expected);
+    assert!(gives_way(wait_for_pid(&dir.path().join("own"))));
+    assert!(gives_way(wait_for_pid(&dir.path().join("child"))));
     registry.kill(&id, "give-way").unwrap();
 }
 
@@ -143,7 +153,7 @@ fn commands_started_through_the_fork_fallback_give_way() {
 fn the_group_of_command_scopes_follows_the_newest_command_but_not_a_weight_of_the_person() {
     let group = tempfile::tempdir().unwrap();
     let file = group.path().join("cpu.weight");
-    give_way::weigh_command_group(group.path(), true);
+    crate::give_way::weigh_command_group(group.path(), true);
     assert!(!file.exists(), "only an existing weight is changed");
     for (current, enabled, expected) in [
         ("100\n", true, "11"),
@@ -156,7 +166,7 @@ fn the_group_of_command_scopes_follows_the_newest_command_but_not_a_weight_of_th
         // A weight file takes each write as a whole new value; an ordinary
         // file has to be cut for that.
         fs::write(&file, current).unwrap();
-        give_way::weigh_command_group(group.path(), enabled);
+        crate::give_way::weigh_command_group(group.path(), enabled);
         let now = fs::read_to_string(&file).unwrap();
         assert!(
             now.starts_with(expected.trim()),

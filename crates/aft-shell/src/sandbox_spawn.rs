@@ -4908,19 +4908,15 @@ pub(crate) fn spawn_detached_for_plan(
     environment: &HashMap<String, String>,
     io: &crate::posix_spawn::PipeIo<'_>,
 ) -> std::io::Result<crate::posix_spawn::Child> {
-    if let Some(result) = crate::posix_spawn::try_spawn(
-        command,
-        isolated_environment_for_plan(plan, environment).is_some(),
-        crate::privacy_spawn::requested(environment),
-        crate::give_way::requested(environment),
-        io,
-    ) {
+    let isolated = isolated_environment_for_plan(plan, environment).is_some();
+    let disclaim = crate::privacy_spawn::requested(environment);
+    let give_way = crate::give_way::requested(environment);
+    if let Some(result) = crate::posix_spawn::try_spawn(command, isolated, disclaim, give_way, io) {
         return result;
     }
     // Old libcs cannot express the session/fd contract through file actions.
     // Keep their existing fork path rather than weaken isolation or break bash.
     crate::bash_background::process::start_new_session(command);
-    crate::give_way::lower_after_fork(command, crate::give_way::requested(environment));
     apply_marker_fd_allowlist(command, io.exit, io.failure).map_err(std::io::Error::other)?;
     command
         .stdin(if io.gated_stdin {
@@ -4930,7 +4926,8 @@ pub(crate) fn spawn_detached_for_plan(
         })
         .stdout(io.stdout.try_clone()?)
         .stderr(io.stderr.try_clone()?);
-    disclaim_command_for_plan(plan, command, environment).map_err(std::io::Error::other)?;
+    crate::privacy_spawn::install_for_command(command, disclaim, give_way, isolated)
+        .map_err(std::io::Error::other)?;
     command.spawn_locked().map(Into::into)
 }
 

@@ -512,7 +512,15 @@ fn try_spawn_pty(
         .map_err(|error| format!("open PTY failed: {error}"))?;
     #[cfg(target_os = "macos")]
     let child = if crate::privacy_spawn::requested(env) {
-        crate::privacy_spawn::spawn_pty(command, pair.master.as_ref())?
+        let give_way = crate::give_way::requested(env);
+        crate::privacy_spawn::spawn_pty(command, pair.master.as_ref(), true, give_way)?
+    } else if let Some(child) = crate::give_way::requested(env)
+        .then(|| {
+            crate::privacy_spawn::spawn_pty(command.clone(), pair.master.as_ref(), false, true)
+        })
+        .and_then(Result::ok)
+    {
+        child
     } else {
         crate::process_spawn::spawn_pty(pair.slave.as_ref(), command).map_err(|error| {
             crate::process_spawn::format_spawn_failure(

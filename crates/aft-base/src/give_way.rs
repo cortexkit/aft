@@ -26,49 +26,58 @@ pub fn set_requested(environment: &mut HashMap<String, String>, enabled: bool) {
     }
 }
 
+/// Cap a new process and everything it starts at the "utility" quality of
+/// service class, as `taskpolicy -c utility` does. macOS leaves the threads of
+/// a command at their normal priority whatever its nice value is, and a
+/// thread can also raise itself by choosing a class; the cap holds for both.
+/// The lower "background" class would confine commands to the slow cores and
+/// throttle their disk use even on a free computer.
+#[cfg(target_os = "macos")]
+pub(crate) fn cap_spawn(attributes: &mut libc::posix_spawnattr_t) {
+    const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
+    extern "C" {
+        fn posix_spawnattr_set_qos_class_np(
+            attributes: *mut libc::posix_spawnattr_t,
+            class: libc::c_uint,
+        ) -> libc::c_int;
+    }
+    // SAFETY: the attributes are initialized. A refusal leaves them unchanged,
+    // and the command then starts at the normal priority.
+    unsafe { posix_spawnattr_set_qos_class_np(attributes, QOS_CLASS_UTILITY) };
+}
+
 /// The nice value of commands that give way. With all cores wanted by both, a
 /// Linux command then gets about a tenth of a normal program's share.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub const NICE: libc::c_int = 10;
 
 /// Lower a command that std forks, once it leads its own session: install this
 /// after the hook that creates the session.
-#[cfg(unix)]
-pub fn lower_after_fork(command: &mut std::process::Command, enabled: bool) {
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn lower_after_fork(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
-    if enabled {
-        // SAFETY: the hook makes only async-signal-safe calls.
-        unsafe {
-            command.pre_exec(|| {
-                lower_forked_child();
-                Ok(())
-            })
-        };
-    }
-}
-
-/// Lower the calling process, a child between fork and exec that already leads
-/// its own session. Uses only async-signal-safe calls and leaves errors alone.
-#[cfg(unix)]
-pub fn lower_forked_child() {
-    lower_caller();
-    #[cfg(target_os = "linux")]
-    // SAFETY: open, write and close are async-signal-safe, and both buffers
-    // are static.
+    // SAFETY: the hook makes only async-signal-safe calls, on static buffers.
     unsafe {
-        let file = libc::open(
-            c"/proc/self/autogroup".as_ptr(),
-            libc::O_WRONLY | libc::O_CLOEXEC,
-        );
-        if file >= 0 {
-            libc::write(file, AUTOGROUP_NICE.as_ptr().cast(), AUTOGROUP_NICE.len());
-            libc::close(file);
-        }
-    }
+        command.pre_exec(|| {
+            lower_caller();
+            #[cfg(target_os = "linux")]
+            {
+                let file = libc::open(
+                    c"/proc/self/autogroup".as_ptr(),
+                    libc::O_WRONLY | libc::O_CLOEXEC,
+                );
+                if file >= 0 {
+                    libc::write(file, AUTOGROUP_NICE.as_ptr().cast(), AUTOGROUP_NICE.len());
+                    libc::close(file);
+                }
+            }
+            Ok(())
+        })
+    };
 }
 
 /// On Linux this lowers only the calling thread, elsewhere the whole process.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn lower_caller() {
     // SAFETY: both calls take plain integers. A process that is already nicer
     // stays as it is.
