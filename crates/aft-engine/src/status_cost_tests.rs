@@ -309,6 +309,36 @@ fn passive_status_and_push_skip_backup_discovery_until_explicit_status() {
 }
 
 #[test]
+fn first_passive_read_returns_compression_totals_without_a_followup_event() {
+    let fixture = Fixture::new(1);
+    let ctx = &fixture.ctx;
+    ctx.compression_aggregate_cache().clear();
+    SQL.with(|statements| statements.borrow_mut().clear());
+
+    // All 10,000 events belong to the default session. A warm project
+    // total alone must not make the next session look warm too.
+    for (session, events) in [(DEFAULT_SESSION_ID, 10_000), ("other-session", 0)] {
+        let first = ctx.build_passive_status_snapshot_for_session(session);
+        let totals = &first["compression"];
+        assert!(totals.get("stale").is_none(), "{totals}");
+        assert_eq!(totals["project"]["events"], 10_000);
+        assert_eq!(totals["project"]["savings_tokens"], 2_250_000);
+        assert_eq!(totals["session"]["events"], events);
+        let warm = ctx.build_passive_status_snapshot_for_session(session);
+        assert_eq!(&warm["compression"], totals);
+    }
+
+    // Fixture traces only the shared connection, not the read-only one.
+    let sql = SQL.with(|statements| std::mem::take(&mut *statements.borrow_mut()));
+    assert!(sql.iter().any(|s| s.contains("compression_events")));
+    assert!(
+        sql.iter()
+            .all(|s| !s.contains("SUM(") && !s.contains("COUNT(")),
+        "passive read summed history on the shared connection: {sql:?}"
+    );
+}
+
+#[test]
 fn passive_status_uses_only_the_requested_sessions_cached_counts_when_busy() {
     let fixture = Fixture::new(1);
     let ctx = &fixture.ctx;

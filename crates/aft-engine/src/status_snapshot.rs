@@ -387,7 +387,7 @@ impl AppContext {
         let compression = if kind == StatusSnapshotKind::Operator {
             CompressionStats::default()
         } else {
-            self.compression_stats_for_session_kind(session_id, kind)
+            self.compression_stats_for_session_kind(session_id, kind, passive)
         };
         let compression_unknown = compression.unknown;
         #[cfg(test)]
@@ -651,6 +651,7 @@ impl AppContext {
         &self,
         session_id: &str,
         kind: StatusSnapshotKind,
+        passive: bool,
     ) -> CompressionStats {
         let mut compression = CompressionStats::default();
         let Some(project_root) = self.config().project_root.clone() else {
@@ -705,28 +706,31 @@ impl AppContext {
             Err(std::sync::TryLockError::Poisoned(_)) => return compression,
         };
 
-        if kind != StatusSnapshotKind::Push {
-            match cache.aggregates_for_status(&db, conn, &harness, &project_key, session_id) {
-                Ok(Some((project, session))) => {
-                    compression.project = project.into();
-                    compression.session = session.into();
-                }
-                Ok(None) => compression = stale_snapshot(),
-                Err(_) => {}
-            }
-            return compression;
-        }
-        if let Some((project, session)) = cache
-            .validated_for_status(&conn, &harness, &project_key, session_id)
-            .ok()
-            .flatten()
-        {
-            compression.project = project.into();
-            compression.session = session.into();
+        // A daemon client may never receive another update after opening an
+        // idle session. Fill a cold pair on the same read-only path as full
+        // status. Broadcasts and warm replies still refresh in the background.
+        let cold_reply = passive
+            && cache
+                .cached_for_session(&harness, &project_key, session_id)
+                .is_none();
+        let totals = if kind != StatusSnapshotKind::Push || cold_reply {
+            cache.aggregates_for_status(&db, conn, &harness, &project_key, session_id)
         } else {
-            compression = stale_snapshot();
+            let totals = cache.validated_for_status(&conn, &harness, &project_key, session_id);
             drop(conn);
-            self.refresh_compression_for_status(harness, project_key, session_id.to_string());
+            totals
+        };
+        match totals {
+            Ok(Some((project, session))) => {
+                compression.project = project.into();
+                compression.session = session.into();
+            }
+            _ if kind == StatusSnapshotKind::Push => {
+                compression = stale_snapshot();
+                self.refresh_compression_for_status(harness, project_key, session_id.to_string());
+            }
+            Ok(None) => compression = stale_snapshot(),
+            Err(_) => {}
         }
 
         compression
