@@ -42,11 +42,12 @@ fn saved_arguments_check_a_network_url_word_as_a_relative_filename() {
     expect_codes(&ctx, &cases, "path_access_denied", true);
 }
 
-/// An unquoted pattern that matches a denied file today never lets a saved
-/// program run from the list: the list scan cannot know what the pattern
-/// will match when the program starts, so the command gets the Run once card.
+/// An unquoted pattern that matches a denied file now is refused like the
+/// file's own name: no card may allow it. A pattern never lets a saved program
+/// run from the list, since the list scan cannot know what it will match when
+/// the program starts, so the harmless one gets the Run once card.
 #[test]
-fn saved_arguments_with_a_pattern_matching_a_denied_file_get_the_card() {
+fn saved_arguments_with_a_pattern_matching_a_denied_file_are_refused() {
     let (_dir, base, project, ctx, _reader) = drained_project();
     let programs = fixture_programs(&base, &project, &ctx, &["head", "mytool"]);
     fs::create_dir(project.join("fixtures")).unwrap();
@@ -58,10 +59,13 @@ fn saved_arguments_with_a_pattern_matching_a_denied_file_get_the_card() {
         format!("'{head}' fixtures/blocked.tx?"),
         format!("'{head}' fix*/blocked.txt"),
         format!("'{tool}' -- fixtures/blocked.tx?"),
-        format!("'{tool}' --file=fix*/blocked.txt"),
     ];
+    // Bash finds no name that starts with `--file=fix`, so the program gets
+    // this word as written, and it names no file.
+    let unmatched = [format!("'{tool}' --file=fix*/blocked.txt")];
     for model_only in [true, false] {
-        expect_codes(&ctx, &cases, "sandbox_escape_required", model_only);
+        expect_codes(&ctx, &cases, "path_access_denied", model_only);
+        expect_codes(&ctx, &unmatched, "sandbox_escape_required", model_only);
     }
 }
 
