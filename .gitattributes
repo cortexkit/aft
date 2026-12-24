@@ -100,6 +100,7 @@ crates/aft-index/tests/fixtures/imports_ts.ts -text
 # checked against sha256 digests of their LF bytes, so they must stay LF on
 # Windows too.
 crates/secret-rules/src/scope/public_suffix_list.dat text eol=lf
+crates/secret-rules/src/scope/public_suffix_rules.txt text eol=lf
 crates/secret-rules/tests/vectors/** text eol=lf
 # Shared contract vectors under test-vectors/ are published with SHA256SUMS
 # of their exact bytes and compared byte-for-byte against our serializers,
