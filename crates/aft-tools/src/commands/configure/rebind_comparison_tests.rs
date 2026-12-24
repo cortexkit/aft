@@ -1,9 +1,12 @@
-//! How often a route bind compares a bound checkout with the disk.
+//! How often a route bind compares a bound checkout with the disk, and what it
+//! answers from when Git or the disk is late.
 
 use super::*;
 use crate::data_layer::checkout::source_work_for_test;
 #[allow(unused_imports)]
-use aft_engine::test_bridge::display_data::{AppContextTestExt as _, IndexHost as _};
+use aft_engine::test_bridge::display_data::{
+    AppContextTestExt as _, IndexHost as _, RetrySlotTestExt as _,
+};
 
 struct Project {
     ctx: Arc<AppContext>,
@@ -308,4 +311,133 @@ fn a_route_bind_compares_the_files_once() {
             "tail waits: {tail_waits_for_the_comparison}"
         );
     }
+}
+
+/// An unchanged bind must not ask Git again while a background retry does:
+/// it would need the root for itself, and every bind behind it would wait.
+#[test]
+fn a_bind_during_a_git_retry_is_answered_from_the_last_bind() {
+    use crate::provisional_identity_retry::poll;
+    use crate::root_identity::key::bind_git;
+    use aft_engine::test_bridge::display_data::provisional_identity_retry::with_timing_for_test;
+
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    for replaced in [false, true] {
+        let project = Project::unbound();
+        let ctx = &project.ctx;
+        with_timing_for_test(Duration::ZERO, Duration::from_secs(600), || {
+            bind_git::expired_for_test(|| project.configure("first"));
+            drain_deferred_configure_maintenance_yielding(ctx);
+            assert!(ctx.artifact_identity_provisional());
+            assert!(poll(ctx).is_none(), "the first poll only starts Git");
+            let generation = ctx.configure_generation();
+            let asked = ctx.worktree_bridge_probe_spawns_for_test();
+
+            project.configure("second");
+            assert_eq!(ctx.configure_generation(), generation);
+            assert_eq!(ctx.worktree_bridge_probe_spawns_for_test(), asked);
+            assert!(ctx.has_configure_session_binding(&project.root, "second"));
+            assert!(ctx.artifact_identity_provisional());
+            assert_eq!(
+                ctx.provisional_identity_retry().attempts_for_test(),
+                Some(1),
+                "the bind started the retry over"
+            );
+
+            if replaced {
+                let other = Project::unbound();
+                let git = |root: &Path, args: &[&str]| {
+                    let mut command = std::process::Command::new("git");
+                    crate::test_env::apply_hermetic_git_env(command.current_dir(root));
+                    assert!(command.args(args).status().unwrap().success());
+                };
+                // Another root commit makes it another repository.
+                git(
+                    &other.root,
+                    &[
+                        "-c",
+                        "user.name=AFT Test",
+                        "-c",
+                        "user.email=aft@example.test",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "commit",
+                        "--quiet",
+                        "--amend",
+                        "-m",
+                        "another repository",
+                    ],
+                );
+                fs::rename(project.root.join(".git"), project.root.join("old-git")).unwrap();
+                fs::rename(other.root.join(".git"), project.root.join(".git")).unwrap();
+                project.configure("third");
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while ctx.artifact_identity_provisional() {
+                assert!(Instant::now() < deadline, "{:?}", ctx.degraded_reasons());
+                drain_deferred_configure_maintenance(ctx);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let fresh = tempfile::tempdir().unwrap();
+            let expected = crate::root_identity::key::artifact_cache_key_for_bind_profiled(
+                &project.root,
+                &project.root,
+                fresh.path(),
+                None,
+                &mut Default::default(),
+            )
+            .unwrap();
+            assert_eq!(ctx.cached_artifact_cache_key(&project.root), expected);
+            assert!(ctx.data_checkout().is_some());
+        });
+    }
+}
+
+/// A folder of repositories stays one when the disk is too slow to show a
+/// repository within configure's short look. Otherwise an unchanged bind
+/// would set the root up again and index the whole folder.
+#[test]
+fn a_slow_look_at_a_known_parent_folder_changes_nothing() {
+    use crate::parent_search as parent;
+
+    let _git_env = crate::test_env::hermetic_git_env_guard();
+    let project = Project::unbound();
+    // The repository is one level down, behind a plain folder.
+    let folder = project.root.with_file_name("folder");
+    fs::create_dir_all(folder.join("a-plain-folder")).unwrap();
+    fs::rename(&project.root, folder.join("repo")).unwrap();
+    fs::rename(&folder, &project.root).unwrap();
+    let ctx = &project.ctx;
+    project.configure("first");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first look can also be cut short on a busy host.
+    while !parent::held_by(ctx, &project.root) {
+        assert!(
+            Instant::now() < deadline,
+            "the parent session never started"
+        );
+        project.configure("first");
+    }
+    assert!(!ctx.config().indexes.trigram);
+    let generation = ctx.configure_generation();
+
+    parent::set_discovery_entry_delay(&project.root, Duration::from_millis(500));
+    project.configure("slow disk");
+    parent::set_discovery_entry_delay(&project.root, Duration::ZERO);
+    assert_eq!(ctx.configure_generation(), generation);
+    assert!(!ctx.config().indexes.trigram);
+    assert!(parent::held_by(ctx, &project.root));
+
+    // A look that finishes still finds a real change.
+    fs::remove_dir_all(project.root.join("repo")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ctx.config().indexes.trigram {
+        assert!(
+            Instant::now() < deadline,
+            "the folder stayed a parent folder"
+        );
+        project.configure("no repository left");
+    }
+    assert!(ctx.configure_generation() > generation);
 }
