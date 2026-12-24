@@ -113,9 +113,7 @@ function stateFor(client: unknown, sessionID: string, create = true): SessionWat
     // A deleted session gets a detached, already-stopped state: late task and
     // watch registrations see `stopped` and kill or cancel what they started,
     // and the state is never stored, so it cannot leak.
-    return create
-      ? { ...newSessionWatches(), stopped: true }
-      : undefined;
+    return create ? { ...newSessionWatches(), stopped: true } : undefined;
   }
   if (!state && create) {
     state = newSessionWatches();
