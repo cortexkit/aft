@@ -4513,29 +4513,29 @@ mod tests {
             )
         });
         for step in 1..=4 {
-            let deadline = Instant::now() + Duration::from_millis(config.stale_heartbeat_ms);
             loop {
-                let observation = harness.observe(step, deadline).unwrap_or_else(|error| {
-                    panic!(
-                        "observer step {step} failed: {error}\n{}",
-                        harness.diagnostics(&path, &guard, step)
-                    )
-                });
+                // A busy computer may answer late. The lease is judged by the
+                // times in the observation, not by when it arrives here.
+                let observation = harness
+                    .observe(step, Instant::now() + Duration::from_secs(30))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "observer step {step} failed: {error}\n{}",
+                            harness.diagnostics(&path, &guard, step)
+                        )
+                    });
                 if let Some(seen) = observation.heartbeat_at_ms.filter(|seen| *seen > previous) {
                     eprintln!("heartbeat observer advanced: {observation:?}");
                     previous = seen;
                     break;
                 }
                 assert!(
-                    Instant::now() < deadline,
+                    observation.observed_at_ms < previous + config.stale_heartbeat_ms,
                     "observer heartbeat did not advance from {previous} within {}ms at step {step}\n{}",
                     config.stale_heartbeat_ms,
                     harness.diagnostics(&path, &guard, step)
                 );
-                thread::sleep(
-                    Duration::from_millis(25)
-                        .min(deadline.saturating_duration_since(Instant::now())),
-                );
+                thread::sleep(Duration::from_millis(25));
             }
         }
         let status = harness.finish();
