@@ -14,6 +14,9 @@ use std::sync::atomic::AtomicU64;
 mod always;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
+#[cfg(unix)]
+#[path = "sandbox_escape_tests/everyday.rs"]
+mod everyday;
 
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/head_route.rs"]
@@ -2812,6 +2815,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             &before_restart,
             None,
             CardCheck::Tap,
+            false,
             None,
         )
         .unwrap() else {

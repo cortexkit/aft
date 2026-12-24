@@ -203,7 +203,10 @@ impl Card {
         if aft_base::windows_path::consent_path_text(&self.open.project_root).is_none() {
             return Err(self.filing_refusal());
         }
-        let id = presence::file(transport, self.open.clone())
+        let mut open = self.open.clone();
+        let everyday = transport.owns_card_check_setting(open.timeout).await;
+        presence::mark_everyday(&mut open.params, everyday);
+        let id = presence::file(transport, open)
             .await
             .map_err(|_| self.filing_refusal())?;
         loop {
