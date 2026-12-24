@@ -38,11 +38,11 @@ import { executeV2Bash } from "../tools/bash/executor.js";
 import type { V2ToolConsumers } from "../tools/definitions/v2.js";
 import {
   awaitV2ExecutionSettlement,
+  decideV2SubagentNotice,
   forgetV2Watch,
   noteV2ToolAbort,
   v2SessionDeleted,
   v2SubagentStopped,
-  v2WatchWakeAllowed,
 } from "../v2-session-lifecycle.js";
 import { type V2SessionAdmission, V2SessionDelivery } from "./session-delivery.js";
 
@@ -342,6 +342,8 @@ function drainedCompletion(value: unknown, sessionID: string): BashCompletedPayl
 export interface V2RuntimeConsumer extends V2ToolConsumers {
   readonly bridgeOptions: typeof sharedBridgeOptions;
   readonly transportOptions: typeof sharedTransportOptions;
+  /** Decide again about results held while a subagent's turn was running. */
+  onTurnEnd(sessionID: string): Promise<void>;
   dispose(): void;
   subcWakes(
     getPool: () => AftTransportPool,
@@ -433,6 +435,7 @@ export function createV2RuntimeConsumer(
   };
   const sessions = new Set<string>();
   let subcPool: (() => AftTransportPool) | undefined;
+  let subcDrain: ((sessionID: string) => Promise<void>) | undefined;
   const pendingMatches = new Map<
     string,
     {
@@ -602,7 +605,8 @@ export function createV2RuntimeConsumer(
       if (isSubagent) {
         await awaitV2ExecutionSettlement(context, match.session_id);
         if (disposed) return;
-        if (!v2WatchWakeAllowed(context, match.session_id, match.task_id)) return;
+        const notice = await decideV2SubagentNotice(context, match.session_id, match.task_id);
+        if (disposed || notice !== "wake") return;
       }
       let admittedBatch: BashWatchLineBatch | undefined;
       let progress: WatchBatchProgress | undefined;
@@ -819,11 +823,13 @@ export function createV2RuntimeConsumer(
     },
     completion: async (completion, bridge, acknowledge = true) => {
       rememberReminderTerminal(completion.session_id, completion.task_id);
+      let notice: Awaited<ReturnType<typeof decideV2SubagentNotice>> = "wake";
       if (
         !v2SessionDeleted(context, completion.session_id) &&
         (await resolveIsSubagent(context, completion.session_id))
       ) {
         await awaitV2ExecutionSettlement(context, completion.session_id);
+        notice = await decideV2SubagentNotice(context, completion.session_id, completion.task_id);
       }
       // Settlement may be released by Location disposal or session deletion,
       // not just execution end. Do not admit a wake into a released Location.
@@ -841,10 +847,7 @@ export function createV2RuntimeConsumer(
         }
         return true;
       }
-      if (
-        (await resolveIsSubagent(context, completion.session_id)) &&
-        !v2WatchWakeAllowed(context, completion.session_id, completion.task_id)
-      ) {
+      if (notice === "hold") {
         holdBgCompletion(
           completion.session_id,
           completion,
@@ -854,19 +857,22 @@ export function createV2RuntimeConsumer(
         return false;
       }
       const text = formatSystemReminder([completion]);
-      const admitted = await Effect.runPromise(
-        subcDelivery.completion({
-          sessionID: completion.session_id,
-          taskIDs: [completion.task_id],
-          text,
-          metadata: {
-            source: "aft",
-            kind: "bash_completion",
-            task_ids: [completion.task_id],
-            status: completion.status,
-          },
-        }),
-      );
+      const admitted =
+        notice === "read"
+          ? "already-delivered"
+          : await Effect.runPromise(
+              subcDelivery.completion({
+                sessionID: completion.session_id,
+                taskIDs: [completion.task_id],
+                text,
+                metadata: {
+                  source: "aft",
+                  kind: "bash_completion",
+                  task_ids: [completion.task_id],
+                  status: completion.status,
+                },
+              }),
+            );
       // A wake that was not admitted (a staged revert defers it) reaches the
       // agent later, so it must not end a wait now.
       if (disposed || admitted === "not-delivered") return false;
@@ -924,7 +930,8 @@ export function createV2RuntimeConsumer(
       if (v2SessionDeleted(context, match.session_id)) return true;
       if (await resolveIsSubagent(context, match.session_id)) {
         await awaitV2ExecutionSettlement(context, match.session_id);
-        if (!v2WatchWakeAllowed(context, match.session_id, match.task_id)) return false;
+        const notice = await decideV2SubagentNotice(context, match.session_id, match.task_id);
+        if (notice !== "wake") return false;
       }
       const watch = watchKey(match);
       const batch = match.batch
@@ -989,11 +996,14 @@ export function createV2RuntimeConsumer(
         if (disposed) return;
         const isSubagent = await resolveIsSubagent(context, completion.session_id);
         if (disposed) return;
+        let notice: Awaited<ReturnType<typeof decideV2SubagentNotice>> = "wake";
         if (isSubagent) {
           await awaitV2ExecutionSettlement(context, completion.session_id);
           if (disposed) return;
+          notice = await decideV2SubagentNotice(context, completion.session_id, completion.task_id);
+          if (disposed || v2SessionDeleted(context, completion.session_id)) return;
         }
-        if (isSubagent && !v2WatchWakeAllowed(context, completion.session_id, completion.task_id)) {
+        if (notice === "hold") {
           holdBgCompletion(
             completion.session_id,
             completion,
@@ -1021,20 +1031,25 @@ export function createV2RuntimeConsumer(
           return;
         }
         const text = formatSystemReminder([completion]);
-        const admitted = await Effect.runPromise(
-          delivery.completion({
-            sessionID: completion.session_id,
-            taskIDs: [completion.task_id],
-            text,
-            metadata: {
-              source: "aft",
-              kind: "bash_completion",
-              task_ids: [completion.task_id],
-              status: completion.status,
-            },
-          }),
-        );
+        const admitted =
+          notice === "read"
+            ? "already-delivered"
+            : await Effect.runPromise(
+                delivery.completion({
+                  sessionID: completion.session_id,
+                  taskIDs: [completion.task_id],
+                  text,
+                  metadata: {
+                    source: "aft",
+                    kind: "bash_completion",
+                    task_ids: [completion.task_id],
+                    status: completion.status,
+                  },
+                }),
+              );
         if (disposed || admitted === "not-delivered") return;
+        // A copy held for a tool result would tell the subagent the same thing again.
+        if (isSubagent) consumeBgCompletion(completion.session_id, completion.task_id);
         // An already admitted wake still needs another ACK attempt if its earlier ACK failed.
         if (admitted === "delivered")
           detachWaitsForCompletion(completion.session_id, text, bridge, getConfig());
@@ -1203,6 +1218,7 @@ export function createV2RuntimeConsumer(
           if (v2SessionDeleted(context, sessionID)) releaseSessionState(sessionID);
         });
       };
+      subcDrain = drain;
       return {
         handlers: {
           onBgEventsNudge: (projectRoot, sessionID) => {
@@ -1227,6 +1243,13 @@ export function createV2RuntimeConsumer(
       };
     },
     onToolAbort: (sessionID) => noteV2ToolAbort(context, sessionID),
+    onTurnEnd: async (sessionID) => {
+      // Every Location sees the event; only the one that runs the session's
+      // commands may drain their results.
+      if (wakeRouteState().routes.get(sessionID) !== route) return;
+      if (!(await resolveIsSubagent(context, sessionID))) return;
+      await (subcDrain ?? route.drainPatterns)?.(sessionID);
+    },
     executeBash: (execution) => {
       registerSession(execution.context.sessionID);
       return executeV2Bash(execution);
