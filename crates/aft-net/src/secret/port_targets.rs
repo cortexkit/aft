@@ -13,6 +13,11 @@ use subc_protocol::scope::ScopeStamp;
 use super::vault_card::VaultFault;
 use super::wire::vault_code;
 
+/// Says in AFT's manifest that AFT fills a key in for the port or the address
+/// that its rule names. The vault may wait for this name before it accepts such
+/// keys, so while the manifest lists it, AFT's proxy must keep filling them in.
+pub const CAPABILITY: &str = "secret-rule-port/v1";
+
 /// The method's name on the wire.
 pub(super) const METHOD: &str = "secret.targets";
 /// The vault refuses a request with more names.
