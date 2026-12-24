@@ -1192,12 +1192,13 @@ impl BgTaskRegistry {
             KillSignalPlan::Pty {
                 pid,
                 master,
-                evidence,
+                #[cfg_attr(windows, allow(unused_mut))]
+                mut evidence,
             } => {
                 #[cfg(windows)]
                 log_bash_kill(task_id, pid, None, kill_reason);
                 if let Some(pid) = pid {
-                    coverage_note = self.signal_live_pty_kill(&task, pid, evidence);
+                    coverage_note = self.signal_live_pty_kill(&task, pid, &mut evidence);
                 }
                 #[cfg(windows)]
                 if task.windows_job.is_none() {
@@ -1215,7 +1216,7 @@ impl BgTaskRegistry {
                 #[cfg(windows)]
                 let scope_result = Ok(());
                 #[cfg(not(windows))]
-                let scope_result = self.kill_task_scope_with_reason(&task.task_id, kill_reason);
+                let scope_result = self.end_pty_scope(&task, evidence.as_ref(), kill_reason);
                 scope_kill_attempted = true;
                 let unconfirmed =
                     verified_kill::unconfirmed_kill_reason(&scope_result, coverage_note.as_deref());

@@ -14,11 +14,20 @@ pub(super) fn kill(cgroup: &Path) -> io::Result<()> {
 pub(crate) struct ListingFaults {
     /// Fail every `pidfd_open` with this errno (EMFILE: no descriptors left).
     pub pidfd_errno: Option<i32>,
+    /// Refuse every `pidfd_send_signal` with this errno (EPERM: a sandbox that
+    /// lets AFT open a pidfd but not signal through it).
+    pub signal_errno: Option<i32>,
     /// Fail walking a cgroup's child directories.
     pub walk_error: bool,
     /// Listings to return instead of reading `cgroup.procs`, in order; the
     /// last one repeats.
     pub listings: std::collections::VecDeque<Vec<u32>>,
+    /// Processes `cgroup.procs` lists for as long as each one runs, as the
+    /// kernel does.
+    pub running_members: Option<Vec<u32>>,
+    /// Processes whose `/proc/<pid>/cgroup` names the scope, for a scope whose
+    /// folder is missing.
+    pub proc_members: Option<Vec<u32>>,
 }
 
 #[cfg(test)]
@@ -39,10 +48,79 @@ pub(crate) fn with_listing_faults_for_test<T>(faults: ListingFaults, run: impl F
     run()
 }
 
-/// The processes in a cgroup and every cgroup below it, sorted. A cgroup that
-/// is gone lists none. Any listing or walk that cannot be read is an error:
-/// a scope that cannot be listed is never taken for an empty one.
+#[cfg(test)]
+fn still_running(pids: &[u32]) -> Vec<u32> {
+    pids.iter()
+        .copied()
+        .filter(|pid| !super::super::process::has_exited(*pid))
+        .collect()
+}
+
+/// Whether AFT can see cgroups under the paths it builds for them: a cgroup v2
+/// hierarchy is mounted at `/sys/fs/cgroup` and holds AFT's own cgroup.
+fn cgroup_paths_visible() -> bool {
+    super::local_cgroup_mount().is_some()
+        && super::current_cgroup(std::process::id())
+            .is_some_and(|own| matches!(own.try_exists(), Ok(true)))
+}
+
+/// The running processes that `/proc` places in `cgroup` or below it, for a
+/// cgroup whose folder is missing. The folder of a scope that has ended is
+/// removed, but the folder is also missing while the scope still runs when the
+/// v2 hierarchy is mounted elsewhere: a hybrid hierarchy (Ubuntu 20.04) has it
+/// at `/sys/fs/cgroup/unified`. So only the processes can tell the two apart.
+/// A walk that finds none is repeated, because a process can fork and exit
+/// while the walk runs.
+pub(super) fn processes_naming(cgroup: &Path) -> io::Result<Vec<u32>> {
+    #[cfg(test)]
+    if let Some(pids) = LISTING_FAULTS.with(|slot| slot.borrow().proc_members.clone()) {
+        return Ok(still_running(&pids));
+    }
+    let pids = walk_processes_naming(cgroup)?;
+    if pids.is_empty() {
+        return walk_processes_naming(cgroup);
+    }
+    Ok(pids)
+}
+
+fn walk_processes_naming(cgroup: &Path) -> io::Result<Vec<u32>> {
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let name = entry?.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+            // An exited process keeps naming its last cgroup until it is reaped.
+            Ok(text) => {
+                if super::unified_cgroup_path(&text).is_some_and(|path| path.starts_with(cgroup))
+                    && !super::super::process::has_exited(pid)
+                {
+                    pids.push(pid);
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) => {}
+            // `/proc` mounted with hidepid=1 hides other users' processes. Where
+            // cgroup folders are visible, a missing one already shows that no
+            // such process is in it: the kernel only removes an empty cgroup.
+            Err(_) if cgroup_paths_visible() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(pids)
+}
+
+/// The processes in a cgroup and every cgroup below it, sorted. A cgroup whose
+/// folder is missing lists the processes `/proc` still places in it. Any
+/// listing or walk that cannot be read is an error: a scope that cannot be
+/// listed is never taken for an empty one.
 fn member_pids(cgroup: &Path) -> io::Result<Vec<u32>> {
+    #[cfg(test)]
+    if let Some(pids) = LISTING_FAULTS.with(|slot| slot.borrow().running_members.clone()) {
+        return Ok(still_running(&pids));
+    }
     #[cfg(test)]
     if let Some(listing) = LISTING_FAULTS.with(|slot| {
         let mut faults = slot.borrow_mut();
@@ -65,8 +143,14 @@ fn member_pids(cgroup: &Path) -> io::Result<Vec<u32>> {
                 text.split_whitespace()
                     .filter_map(|pid| pid.parse::<u32>().ok()),
             ),
-            // A cgroup removed while it was being listed has no processes.
-            Err(error) if gone(&directory, &error) => continue,
+            Err(error) if gone(&directory, &error) => {
+                // A child cgroup removed while it was being listed has no
+                // processes; the scope itself is looked up in `/proc`.
+                if directory == cgroup {
+                    pids.extend(processes_naming(cgroup)?);
+                }
+                continue;
+            }
             Err(error) => return Err(error),
         }
         #[cfg(test)]
@@ -103,6 +187,26 @@ fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
+fn pidfd_send_signal(fd: &OwnedFd, signal: i32) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(errno) = LISTING_FAULTS.with(|slot| slot.borrow().signal_errno) {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0_u32,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     static PIDFDS_UNAVAILABLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -122,19 +226,38 @@ pub(crate) fn with_pidfds_unavailable_for_test<T>(run: impl FnOnce() -> T) -> T 
     run()
 }
 
-/// Whether this kernel can open pidfds (Linux 5.3 and later).
-fn pidfds_supported() -> bool {
+/// Whether AFT can open pidfds and signal through them. Kernels before 5.3
+/// lack `pidfd_open` (ENOSYS), and a sandbox can refuse either call on any
+/// kernel (EPERM or EACCES). AFT's own process, sent signal 0, shows both.
+fn pidfds_usable() -> bool {
     #[cfg(test)]
     if PIDFDS_UNAVAILABLE_FOR_TEST.with(std::cell::Cell::get) {
         return false;
     }
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        !matches!(
-            pidfd_open(std::process::id()),
-            Err(error) if error.raw_os_error() == Some(libc::ENOSYS)
+    // Another failure (no descriptors left) can pass, so it is not remembered.
+    let probe = || match pidfd_open(std::process::id()).and_then(|own| pidfd_send_signal(&own, 0)) {
+        Ok(()) => Some(true),
+        Err(error) => matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM | libc::EACCES)
         )
-    })
+        .then_some(false),
+    };
+    #[cfg(test)]
+    if LISTING_FAULTS.with(|slot| {
+        let faults = slot.borrow();
+        faults.pidfd_errno.is_some() || faults.signal_errno.is_some()
+    }) {
+        return probe().unwrap_or(true);
+    }
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(usable) = USABLE.get() {
+        return *usable;
+    }
+    match probe() {
+        Some(usable) => *USABLE.get_or_init(|| usable),
+        None => true,
+    }
 }
 
 /// Whether the process behind a pidfd has exited (zombies included).
@@ -163,15 +286,17 @@ const MAX_LISTINGS: usize = 8;
 /// any reason but the process being gone (EMFILE included), or listings that
 /// never settle are errors, never an empty scope.
 fn signal_members(cgroup: &Path, signal: i32) -> io::Result<Vec<OwnedFd>> {
-    signal_members_after(cgroup, signal, || {})
+    signal_members_after(cgroup, signal, || {}, &mut false)
 }
 
 /// [`signal_members`], running `before` once, right before the first signal
-/// actually sent; it does not run when nothing is sent.
+/// actually sent; it does not run when nothing is sent. `sent` is set once a
+/// process has accepted the signal, whether or not the listing then fails.
 fn signal_members_after(
     cgroup: &Path,
     signal: i32,
     before: impl FnOnce(),
+    sent: &mut bool,
 ) -> io::Result<Vec<OwnedFd>> {
     let mut before = Some(before);
     let mut opened = std::collections::BTreeMap::<u32, OwnedFd>::new();
@@ -194,18 +319,15 @@ fn signal_members_after(
         for pid in &current {
             let Some(fd) = opened.get(pid) else { continue };
             if signal != 0 && !pidfd_exited(fd) && signalled.insert(*pid) {
+                // Signal 0 asks for permission without sending anything. A
+                // process that refuses it is still returned as running.
+                if pidfd_send_signal(fd, 0).is_err() {
+                    continue;
+                }
                 if let Some(before) = before.take() {
                     before();
                 }
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd.as_raw_fd(),
-                        signal,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0_u32,
-                    );
-                }
+                *sent |= pidfd_send_signal(fd, signal).is_ok();
             }
         }
         if current == previous {
@@ -222,20 +344,26 @@ fn signal_members_after(
 
 /// SIGTERM every process in `cgroup`, then wait the termination grace period,
 /// ending early once none is left running. `before` runs right before the
-/// first SIGTERM actually sent, and not at all when none is. Returns false, having sent nothing, when this kernel has no
-/// pidfds; the caller then signals the process group instead.
+/// first SIGTERM actually sent, and not at all when none is. Returns false when
+/// no process accepted the signal: pidfds are missing or refused, the scope
+/// could not be listed, or it lists nothing. The caller then looks at the
+/// process group instead.
 pub(super) fn terminate_members(
     cgroup: &Path,
     before: impl FnOnce(),
     mut reap: impl FnMut(),
 ) -> bool {
-    if !pidfds_supported() {
+    if !pidfds_usable() {
         return false;
     }
-    // A listing that fails or never settles may still hide members, so the
-    // full grace period runs unless a listing shows none left running. The
-    // caller then writes `cgroup.kill` and checks that the scope is empty.
-    let _ = signal_members_after(cgroup, libc::SIGTERM, before);
+    let mut sent = false;
+    // A listing that never settles may still hide members, so once a signal is
+    // sent the full grace period runs unless a listing shows none left running.
+    // The caller then writes `cgroup.kill` and checks that the scope is empty.
+    let _ = signal_members_after(cgroup, libc::SIGTERM, before, &mut sent);
+    if !sent {
+        return false;
+    }
     let started = Instant::now();
     while started.elapsed() < super::super::process::TERMINATE_GRACE {
         reap();
@@ -250,11 +378,11 @@ pub(super) fn terminate_members(
 /// SIGKILL every process in `cgroup` through pidfds, for a kernel without
 /// `cgroup.kill` (before Linux 5.14) or a `cgroup.kill` write that failed.
 /// Returns whether the scope was confirmed empty; false whenever that cannot
-/// be shown. Without pidfds the process group was already terminated, so an
-/// empty listing (a scope folder that lingers) is the only confirmation.
+/// be shown. Without usable pidfds nothing is sent here: the process group is
+/// killed instead, and only an empty listing confirms the scope.
 pub(super) fn kill_members(cgroup: &Path) -> bool {
-    if !pidfds_supported() {
-        return member_pids(cgroup).is_ok_and(|pids| pids.is_empty());
+    if !pidfds_usable() {
+        return !has_members(cgroup);
     }
     for _ in 0..3 {
         let Ok(signalled) = signal_members(cgroup, libc::SIGKILL) else {
@@ -271,17 +399,18 @@ pub(super) fn kill_members(cgroup: &Path) -> bool {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    signal_members(cgroup, 0).is_ok_and(|live| live.is_empty())
+    !has_members(cgroup)
 }
 
 /// Whether a process may still be running in `cgroup` or below it. A listing
 /// that cannot be read counts as possibly running.
 pub(super) fn has_members(cgroup: &Path) -> bool {
-    if pidfds_supported() {
+    if pidfds_usable() {
         return signal_members(cgroup, 0).map_or(true, |live| !live.is_empty());
     }
     member_pids(cgroup).map_or(true, |pids| !pids.is_empty())
 }
+
 fn open_kill_file(path: &Path) -> io::Result<File> {
     #[cfg(test)]
     if let Some(error) = OPEN_ERROR_FOR_TEST.with(|slot| slot.borrow_mut().take()) {
@@ -323,9 +452,11 @@ fn kill_with(cgroup: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> 
     let exists_after = cgroup.try_exists();
     // The process-group kill can empty the scope before we reach cgroup.kill.
     // Linux can return ENOENT or ENODEV from either open or write while
-    // systemd removes the scope. Accept neither without proof it is gone.
+    // systemd removes the scope. Accept neither without proof it is gone: the
+    // folder is missing and no process is still placed in the scope.
     if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
         && matches!(exists_after, Ok(false))
+        && processes_naming(cgroup).is_ok_and(|pids| pids.is_empty())
     {
         return Ok(());
     }
@@ -397,6 +528,61 @@ mod membership_tests {
             .arg("30")
             .spawn()
             .unwrap()
+    }
+
+    /// `/proc` names the cgroup of every process, whether or not the cgroup's
+    /// folder is visible, and finds the processes of cgroups below it too.
+    #[test]
+    fn task_scope_processes_are_found_through_proc() {
+        let own = super::super::current_cgroup(std::process::id())
+            .expect("requires a visible unified cgroup hierarchy");
+        let mut child = sleeper();
+        let found = processes_naming(&own).unwrap();
+        let above = processes_naming(own.parent().unwrap()).unwrap();
+        let elsewhere = processes_naming(&own.join("aft-no-such.scope")).unwrap();
+        child.kill().unwrap();
+        // Exited but not reaped: the zombie still names its cgroup.
+        std::thread::sleep(Duration::from_millis(200));
+        let after_exit = processes_naming(&own).unwrap();
+        child.wait().unwrap();
+        assert!(found.contains(&child.id()), "{found:?}");
+        assert!(above.contains(&child.id()), "{above:?}");
+        assert!(elsewhere.is_empty(), "{elsewhere:?}");
+        assert!(!after_exit.contains(&child.id()), "{after_exit:?}");
+    }
+
+    /// A process that refuses the signal keeps running: nothing is committed,
+    /// the caller is told that nothing was sent, and the scope is not reported
+    /// empty.
+    #[test]
+    fn task_scope_refused_signals_are_not_counted_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut member = sleeper();
+        for (open, signal) in [
+            (Some(libc::EPERM), None),
+            (Some(libc::ENOSYS), None),
+            (None, Some(libc::EPERM)),
+        ] {
+            let faults = ListingFaults {
+                pidfd_errno: open,
+                signal_errno: signal,
+                running_members: Some(vec![member.id()]),
+                ..Default::default()
+            };
+            let mut committed = false;
+            let (sent, emptied) = with_listing_faults_for_test(faults, || {
+                (
+                    terminate_members(dir.path(), || committed = true, || {}),
+                    kill_members(dir.path()),
+                )
+            });
+            assert!(!sent, "open={open:?} signal={signal:?}");
+            assert!(!committed, "open={open:?} signal={signal:?}");
+            assert!(!emptied, "open={open:?} signal={signal:?}");
+        }
+        assert!(member.try_wait().unwrap().is_none());
+        member.kill().unwrap();
+        member.wait().unwrap();
     }
 
     /// A process that joins the scope between two listings is opened and

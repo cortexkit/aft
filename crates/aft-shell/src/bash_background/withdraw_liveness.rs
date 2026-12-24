@@ -86,8 +86,9 @@ impl BgTaskRegistry {
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // The scope may have disappeared between lookup and reading its events.
+                // A missing folder is proof only when no process is left in it.
                 match scope.cgroup().try_exists() {
-                    Ok(false) => ProcessLiveness::Gone,
+                    Ok(false) if !scope.has_members() => ProcessLiveness::Gone,
                     _ => ProcessLiveness::Unknown,
                 }
             }
