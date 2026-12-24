@@ -463,7 +463,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-pagefile
 
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
         with:
           # Install a native ARM64 toolchain, not just ARM64 target libraries.
           toolchain: 1.100.1-aarch64-pc-windows-msvc
@@ -844,7 +844,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-macos.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
@@ -953,7 +953,7 @@ jobs:
           token: ${{ github.token }}
           no-cache: true
       - uses: ./.github/actions/windows-ci-defender
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-win32-x64.outputs.rust_version }}
           targets: x86_64-pc-windows-msvc
@@ -1021,7 +1021,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ needs.build-linux-x64.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
