@@ -19,7 +19,7 @@ pub fn format_spawn_failure(
     } else if program.components().count() > 1 {
         workdir.join(program).exists()
     } else {
-        which::which(program.as_os_str()).is_ok()
+        crate::effective_path::which(program).is_ok()
     };
 
     if let Some(problem) = workdir_problem {

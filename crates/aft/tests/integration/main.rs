@@ -128,6 +128,7 @@ mod linux_allocator_mode_test;
 mod local_secret_ssh_agent_test;
 mod locks_test;
 mod log_ctx_test;
+mod login_files_test;
 mod lsp_commands_test;
 mod lsp_diagnostics_test;
 mod lsp_document_test;

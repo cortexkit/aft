@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use super::{InstallerSnapshot, LspManager, ServerAttemptResult};
+
 /// Whether a failed server start can succeed later without an environment change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FailureDurability {
@@ -36,5 +38,28 @@ impl StartBackoff {
         });
         *previous = Some(delay);
         delay
+    }
+}
+
+impl LspManager {
+    /// Forget the failed starts that a newly installed server, a changed
+    /// install folder or a changed search path may have settled.
+    pub(super) fn refresh_installer_state(&mut self, snapshot: &InstallerSnapshot) {
+        let path_generation = crate::effective_path::generation();
+        if snapshot.folders_epoch > self.last_folders_epoch {
+            self.clear_failed_spawns();
+            self.last_folders_epoch = snapshot.folders_epoch;
+        } else if snapshot.revision > self.last_install_revision
+            || path_generation != self.last_path_generation
+        {
+            self.failed_spawns.retain(|_, failure| {
+                !matches!(
+                    failure.result,
+                    ServerAttemptResult::BinaryNotInstalled { .. }
+                )
+            });
+        }
+        self.last_install_revision = snapshot.revision;
+        self.last_path_generation = path_generation;
     }
 }

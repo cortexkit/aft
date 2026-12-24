@@ -110,15 +110,17 @@ use checkout_controls::checkout_control_denies;
 
 pub use checkout_controls::remote_control_denies;
 #[cfg(any(unix, windows))]
-pub mod credential_floor;
+mod credential_floor;
+#[cfg(unix)]
+use aft_db::login_files::operator_ssh_agent;
+#[cfg(all(test, unix))]
+use aft_db::login_files::{credential_floor_paths, relaxed_credential_paths};
 #[cfg(any(unix, windows))]
 use credential_floor::add_credential_floor;
 #[cfg(target_os = "linux")]
 use credential_floor::add_credential_floor_with_account_home;
 #[cfg(all(test, unix))]
-use credential_floor::{
-    add_relaxed_cargo_credential_denies, credential_floor_paths, relaxed_credential_paths,
-};
+use credential_floor::add_relaxed_cargo_credential_denies;
 mod launcher_image;
 mod level_policy;
 #[cfg(any(test, feature = "test-support"))]
@@ -1984,13 +1986,6 @@ fn verify_worker_gh_fence(profile: &SandboxProfile) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn operator_ssh_agent() -> Option<PathBuf> {
-    std::env::var_os("SSH_AUTH_SOCK")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
-
 #[cfg(target_os = "macos")]
 fn deny_macos_operator_ssh_agent(profile: &mut SandboxProfile) {
     // Take only the daemon's inherited socket, not sockets set up for a call.
@@ -3035,7 +3030,7 @@ fn git_policy_environment(_project_root: &Path) -> Vec<(OsString, OsString)> {
     {
         return environment;
     }
-    let mut environment = std::env::vars_os()
+    let mut environment = crate::effective_path::environment()
         .filter(|(key, _)| {
             let key = key.to_string_lossy();
             key.starts_with("GIT_") || matches!(key.as_ref(), "HOME" | "XDG_CONFIG_HOME" | "PATH")

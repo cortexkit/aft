@@ -993,6 +993,8 @@ pub struct LspManager {
     binary_overrides: HashMap<ServerKind, PathBuf>,
     installer: InstallerStateHandle,
     last_install_revision: u64,
+    /// The search path that the remembered missing servers were looked up on.
+    last_path_generation: u64,
     last_folders_epoch: u64,
     /// Extra env vars merged into every spawned LSP child. Used in tests to
     /// drive the fake server's behavioral variants (`AFT_FAKE_LSP_PULL=1`,
@@ -1291,6 +1293,7 @@ impl LspManager {
             binary_overrides: HashMap::new(),
             installer,
             last_install_revision: 0,
+            last_path_generation: crate::effective_path::generation(),
             last_folders_epoch: 0,
             extra_env: HashMap::new(),
             failed_spawns: HashMap::new(),
@@ -1494,7 +1497,8 @@ impl LspManager {
         let failed = self.failed_spawns.get(key)?;
         let now = self.retry_clock.now();
         if installer.folders_epoch > self.last_folders_epoch
-            || (installer.revision > self.last_install_revision
+            || ((installer.revision > self.last_install_revision
+                || crate::effective_path::generation() != self.last_path_generation)
                 && matches!(
                     failed.result,
                     ServerAttemptResult::BinaryNotInstalled { .. }
@@ -1569,21 +1573,6 @@ impl LspManager {
     /// For testing: override the binary for a server kind.
     pub fn override_binary(&mut self, kind: ServerKind, binary_path: PathBuf) {
         self.binary_overrides.insert(kind, binary_path);
-    }
-
-    fn refresh_installer_state(&mut self, snapshot: &InstallerSnapshot) {
-        if snapshot.folders_epoch > self.last_folders_epoch {
-            self.clear_failed_spawns();
-            self.last_folders_epoch = snapshot.folders_epoch;
-        } else if snapshot.revision > self.last_install_revision {
-            self.failed_spawns.retain(|_, failure| {
-                !matches!(
-                    failure.result,
-                    ServerAttemptResult::BinaryNotInstalled { .. }
-                )
-            });
-        }
-        self.last_install_revision = snapshot.revision;
     }
 
     /// Count currently replayable failed server/root starts without starting a server.
@@ -9680,6 +9669,47 @@ mod diagnostic_capacity_tests {
         assert!(answered.is_inspect_close_clearing(&key, file, true));
         answered.reopen_inspect_closed_document(&key, file);
         assert!(!answered.is_late_close_reply(&key, file, false, true));
+    }
+
+    #[test]
+    fn a_changed_search_path_retries_only_missing_servers() {
+        use super::{CachedStartReason, FailedSpawn};
+        let missing = |id: &str| ServerKey {
+            kind: ServerKind::Custom(id.into()),
+            root: std::path::PathBuf::from("/tmp"),
+        };
+        let mut manager = LspManager::new();
+        for (key, result) in [
+            (
+                missing("missing"),
+                ServerAttemptResult::BinaryNotInstalled {
+                    binary: "missing".into(),
+                },
+            ),
+            (
+                missing("broken"),
+                ServerAttemptResult::SpawnFailed {
+                    binary: "broken".into(),
+                    reason: "exited".into(),
+                },
+            ),
+        ] {
+            let failed = FailedSpawn {
+                result,
+                retry_at: None,
+                reason: CachedStartReason::Other,
+            };
+            manager.failed_spawns.insert(key, failed);
+        }
+        assert!(manager.failure_to_replay(&missing("missing")).is_some());
+
+        manager.last_path_generation = manager.last_path_generation.wrapping_sub(1);
+        assert!(manager.failure_to_replay(&missing("missing")).is_none());
+        assert!(manager.failure_to_replay(&missing("broken")).is_some());
+        let snapshot = manager.installer.snapshot();
+        manager.refresh_installer_state(&snapshot);
+        assert!(!manager.failed_spawns.contains_key(&missing("missing")));
+        assert!(manager.failed_spawns.contains_key(&missing("broken")));
     }
 
     // configure clears cached spawn failures so a just-installed server retries

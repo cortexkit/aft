@@ -1119,6 +1119,13 @@ pub fn inject(
     if cfg!(windows) {
         use_one_path_name(environment);
     }
+    // Without a path of its own, the child would inherit the one that AFT was
+    // started with, even after the person changed it.
+    if let Some(path) = crate::effective_path::changed_path() {
+        environment
+            .entry("PATH".to_string())
+            .or_insert_with(|| path.to_string_lossy().into_owned());
+    }
     remove_dead_pin_paths(environment);
     // This control belongs to the pinned config, never a caller or outer daemon.
     environment.remove(crate::privacy_spawn::CONTROL_ENV);

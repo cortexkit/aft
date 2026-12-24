@@ -346,11 +346,8 @@ impl super::AppContext {
                     return true;
                 }
                 ask.targets.retain(|target| {
-                    policy.decide_resolved(
-                        target.operation,
-                        &shell_policy_path(&target.path),
-                        false,
-                    ) != AccessDecision::Allow
+                    policy.decide_command_target(target.operation, &shell_policy_path(&target.path))
+                        != AccessDecision::Allow
                 });
                 !ask.targets.is_empty()
             });
@@ -367,8 +364,8 @@ impl super::AppContext {
     /// Nothing is removed on a route that cannot show the card or when
     /// `outside_project` is not `ask`. An ask stays, and refuses the call, if
     /// a target is unknown, is denied by the access policy, or is one of the
-    /// login files that the sandbox protects or a folder holding one. The
-    /// access policy itself covers only some of those login files.
+    /// login files that the sandbox protects or a folder holding one. For a
+    /// command, the access policy itself covers only some of those files.
     ///
     /// `other` holds the scan's targets for which it asks nothing, such as
     /// where the links in a zipped folder lead. A login file among them keeps
@@ -383,7 +380,7 @@ impl super::AppContext {
     ) -> Result<Vec<access_policy::AccessGrant>, Response> {
         use crate::access_policy::AskRoute;
         use crate::bash_permissions::PermissionKind::ExternalDirectory;
-        use crate::sandbox_spawn::credential_floor::CredentialList;
+        use aft_db::login_files::CredentialList;
 
         if self.request_outside_roots(req_id) != OutsideRoots::Ask
             || !matches!(access_policy::current_ask_route(), AskRoute::Consent { .. })
@@ -485,7 +482,7 @@ impl super::AppContext {
             // this extra restriction. Keep ordinary working-directory
             // checks out of the recursive write check.
             if captured && operation == AccessOperation::Write && kind == GrantKind::Subtree {
-                match policy.decide_file_write(path, &identity, true) {
+                match policy.decide_command_tree_write(path, &identity) {
                     AccessDecision::Deny(AccessDenial::ProjectControl) => {
                         return Err(project_control_refusal(self, req_id, path));
                     }
