@@ -599,6 +599,7 @@ impl Writer<'_> {
             if words::own_place(&physical)
                 || self.may_change(line, node, &physical)
                 || self.may_lead_elsewhere(line, node, &place)
+                || self.adds_below(line, node, search.command, &physical)
             {
                 return None;
             }
@@ -654,6 +655,33 @@ impl Writer<'_> {
         });
         commands.extend(each.collect::<Option<Vec<_>>>()?);
         sequence(commands, unordered)
+    }
+
+    /// Whether `command`, which `find` runs, may add names below `root`.
+    /// `find` comes to those as well.
+    fn adds_below(
+        &self,
+        line: &Line<'_, '_>,
+        node: Node<'_>,
+        command: &[String],
+        root: &Path,
+    ) -> bool {
+        const ADDS: &[&str] = &[
+            "cp", "install", "ln", "mkdir", "mv", "rsync", "tar", "touch", "zip",
+        ];
+        ADDS.contains(&command[0].as_str())
+            && command[1..].iter().any(|word| {
+                if word.contains("{}") {
+                    return word != "{}";
+                }
+                // An option may hold the folder: `--target-directory=sub`.
+                if word.starts_with('-') {
+                    return word.contains('=') || (word.len() > 2 && word.contains('t'));
+                }
+                self.place(line, node, word).is_none_or(|place| {
+                    place.physical.starts_with(root) || root.starts_with(&place.physical)
+                })
+            })
     }
 
     /// The folder that `node` runs in; `None` when the scan can't tell.
@@ -1221,7 +1249,18 @@ impl<'a> Search<'a> {
         search.command = command;
         search.together = match end.as_str() {
             ";" => false,
-            "+" if command.last()? == "{}" => true,
+            "+" if command.last()? == "{}" => {
+                // `find` gives the files in an order of its own, so which one
+                // is the first or the last isn't known.
+                let operands = command[1..].iter().filter(|word| !word.starts_with('-'));
+                match Program::named(command.first()?)? {
+                    Program::Alike { .. } => {}
+                    Program::First { .. } if operands.count() > 1 => {}
+                    Program::Last { .. } if command.iter().any(|word| word == "-t") => {}
+                    _ => return None,
+                }
+                true
+            }
             _ => return None,
         };
         // A `;` or `+` further ahead ends the command there.

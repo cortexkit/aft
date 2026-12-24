@@ -242,3 +242,30 @@ fn a_file_that_a_redirect_makes_counts_where_it_is_made() {
     ]);
     project.gives(&[("cat *.md > n.md", "cat a.md > n.md")]);
 }
+
+#[test]
+fn find_also_comes_to_what_its_own_command_adds() {
+    let project = Project::new(&["a.md", "sub/x.md", "out/"]);
+    project.stay(&[
+        "find '.' -name '*.md' -exec cp '{}' sub/ ';'",
+        "find '.' -name x.md -exec mv '{}' out ';'",
+        "find sub -name x.md -exec cp '{}' '{}.md' ';'",
+        // The last file is where the others go, and the order isn't known.
+        "find sub -exec cp '{}' +",
+        "find sub -type f -exec grep '{}' +",
+    ]);
+    project.gives(&[
+        (
+            "find sub -name x.md -exec cp {} out ';'",
+            "{ find sub -name x.md; cp sub/x.md out; }",
+        ),
+        (
+            "find sub -name x.md -exec cp -t out {} +",
+            "{ find sub -name x.md; cp -t out sub/x.md; }",
+        ),
+        (
+            "find sub -name x.md -exec grep a {} +",
+            "{ find sub -name x.md; grep a sub/x.md; }",
+        ),
+    ]);
+}
