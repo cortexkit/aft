@@ -191,9 +191,9 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
             assert!(launch(&folder, mode).is_err());
             corr += 10;
             let (tool, arguments) = if mode == "read" {
-                ("read", json!({"filePath": file}))
+                ("read", json!({"path": file}))
             } else {
-                ("write", json!({"filePath": file, "content": "after"}))
+                ("write", json!({"path": file, "content": "after"}))
             };
             let pending = f
                 .checkout_tool(&f.head, tool, arguments.clone(), corr, scope_dispatch)
