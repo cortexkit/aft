@@ -2927,6 +2927,7 @@ mod tests {
             "kill.rs",
             "kill_state.rs",
             "launch.rs",
+            "launch_reply.rs",
             "live_delivery.rs",
             "live_process_count.rs",
             "mod.rs",
