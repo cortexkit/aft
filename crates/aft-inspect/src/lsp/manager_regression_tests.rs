@@ -2773,6 +2773,77 @@ fn dynamic_pull_survives_same_text_versioned_push_while_in_flight() {
     );
 }
 
+#[cfg(unix)] // Uses a provider registration hook that only Unix tests have.
+#[test]
+fn late_reply_from_a_replaced_provider_keeps_the_current_providers_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = canonicalize_for_lsp(tmp.path()).unwrap();
+    let file = root.join("main.py");
+    std::fs::write(&file, "n = 1\n").unwrap();
+    let key = ServerKey {
+        kind: ServerKind::Python,
+        root,
+    };
+    let mut manager = LspManager::new();
+    let mut client =
+        lifecycle_fake_client_with_env(&manager, &key, [("AFT_FAKE_LSP_MULTIPLE_PULL", "1")]);
+    client
+        .send_request::<lsp_types::request::HoverRequest>(idle_hover_params(&file))
+        .unwrap();
+    manager.clients.insert(key.clone(), client);
+    manager
+        .open_document_for_servers(&file, std::slice::from_ref(&key))
+        .unwrap();
+    // The server's own registration events are not the subject here.
+    manager.drain_events();
+    let begin = |manager: &mut LspManager| {
+        let pull = manager
+            .begin_document_pull(&key, &file, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(&pull.state, DocumentPullState::Registered(_)));
+        pull
+    };
+    // Pyright registers its provider again once it has read the project's
+    // configuration, while requests made under the first one are in flight.
+    let replace_provider = |manager: &mut LspManager| {
+        manager
+            .clients
+            .get_mut(&key)
+            .unwrap()
+            .register_diagnostics_for_test(&json!({"registrations":[{
+                "id":"types", "method":"textDocument/diagnostic",
+                "registerOptions":{"identifier":"types"}
+            }]}));
+    };
+
+    let before_replacement = begin(&mut manager);
+    replace_provider(&mut manager);
+    let current = begin(&mut manager);
+    let outcome = manager.finish_document_pull(current);
+    assert!(
+        matches!(outcome, PullFileOutcome::Full { .. }),
+        "{outcome:?}"
+    );
+    let outcome = manager.finish_document_pull(before_replacement);
+    assert!(
+        matches!(outcome, PullFileOutcome::RequestFailed { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        manager.has_authoritative_report_for_file(&file),
+        "the replaced provider's reply withdrew the current provider's report"
+    );
+
+    // The stored report now belongs to a replaced provider as well, so a late
+    // reply must still withdraw it.
+    let before_second_replacement = begin(&mut manager);
+    replace_provider(&mut manager);
+    manager.finish_document_pull(before_second_replacement);
+    assert!(!manager
+        .diagnostics
+        .has_fresh_report_for_server_file(&key, &file));
+}
+
 #[test]
 fn review_opus9_pulls_all_matching_dynamic_providers_with_their_own_result_ids() {
     let tmp = tempfile::tempdir().unwrap();
