@@ -153,6 +153,7 @@ pub mod process_spawn;
 pub mod production_storage;
 #[doc(hidden)]
 pub mod progress_sender;
+pub mod program_memory;
 pub mod project_content;
 pub mod project_walk;
 pub mod protocol;

@@ -1,6 +1,8 @@
 //! Tells the person when commands run in the weaker Linux sandbox because
-//! bubblewrap is missing, too old, or not allowed to work.
+//! bubblewrap is missing, too old, or not allowed to work, and when saved keys
+//! stay closed.
 
+use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, Severity};
 
 /// Makes bubblewrap work on Ubuntu 24.04 and newer. One line for bash, zsh and
@@ -30,7 +32,43 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
         let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
-    findings(settings.as_deref(), || probe().unwrap_or_default(), system)
+    let mut found = findings(settings.as_deref(), || probe().unwrap_or_default(), system);
+    found.extend(saved_keys_closed(ProgramMemory::read()));
+    found
+}
+
+/// Commands with a saved key are refused where another program could read the
+/// key in AFT's memory, whatever the sandbox setting is.
+fn saved_keys_closed(memory: ProgramMemory) -> Vec<Finding> {
+    let (cause, code, command) = match memory {
+        ProgramMemory::Protected => return Vec::new(),
+        ProgramMemory::Open => (
+            "because Linux lets programs read each other's memory here.",
+            "program_memory_open",
+            Some(PROTECT_COMMAND),
+        ),
+        ProgramMemory::NoProtection => (
+            "because this Linux system can't keep programs from reading each other's memory.",
+            "program_memory_unprotected",
+            None,
+        ),
+    };
+    let reason = Evidence::new("reason", EvidenceValue::Code(code.to_owned()));
+    let mut found = vec![super::finding(
+        "sandbox.saved_keys_closed",
+        Severity::Warning,
+        format!("Fonsos can't use saved keys on this computer, {cause}"),
+        reason.into_iter().collect(),
+    )];
+    found.extend(command.map(|command| {
+        super::finding(
+            "sandbox.saved_keys_command",
+            Severity::Warning,
+            format!("Run this: `{command}`"),
+            Vec::new(),
+        )
+    }));
+    found
 }
 
 fn findings(
@@ -320,6 +358,24 @@ mod tests {
             );
         }
         assert!(findings(None, || probe_of(false, None), || ubuntu(true)).is_empty());
+    }
+
+    #[test]
+    fn saved_keys_stay_closed_with_the_way_out() {
+        let texts = |memory| {
+            saved_keys_closed(memory)
+                .iter()
+                .map(|finding| finding.summary().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(texts(ProgramMemory::Protected).is_empty());
+        assert_eq!(texts(ProgramMemory::Open), [
+            "Fonsos can't use saved keys on this computer, because Linux lets programs read each other's memory here.",
+            "Run this: `echo 'kernel.yama.ptrace_scope = 1' | sudo tee /etc/sysctl.d/60-cortexkit.conf && sudo sysctl -p /etc/sysctl.d/60-cortexkit.conf`",
+        ]);
+        assert_eq!(texts(ProgramMemory::NoProtection), [
+            "Fonsos can't use saved keys on this computer, because this Linux system can't keep programs from reading each other's memory.",
+        ]);
     }
 
     #[test]

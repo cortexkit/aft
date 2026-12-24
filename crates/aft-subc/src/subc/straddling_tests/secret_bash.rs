@@ -416,12 +416,11 @@ fn secret_bash_sandbox_raise_linux_yama_refusals() {
             );
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
         let message = reply.data["message"].as_str().unwrap();
-        assert!(message.starts_with("This command needs the strict sandbox because it uses a vault key, but Linux Yama ptrace_scope"), "{reply:?}");
         assert!(
             message.contains(if value.is_some() {
-                "is \"0\""
+                "this computer lets programs read each other's memory"
             } else {
-                "could not be read:"
+                "this Linux system can't keep programs from reading each other's memory"
             }),
             "{reply:?}"
         );
