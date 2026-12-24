@@ -74,8 +74,9 @@ pub(super) fn finish_macos_strict(
     profile
         .write_deny
         .extend(HOME_SESSION_STARTUP_CONTROLS.map(|path| home.join(path)));
-    // A task's `gh` leads to the pinned app, which lies in the private storage
-    // and not in the task's own folder like a pinned bare program.
+    // The `gh` of a task is a link to this daemon's copy of its own program.
+    // A copied app folder lies in the private storage, which the shell can't
+    // read otherwise. A copy without an app folder lies in the task's folder.
     let program = crate::pinned_executable::path().ok();
     let app = program.and_then(|path| crate::pinned_executable::app_folder(&path));
     profile.data_policy.read_allow.extend(app);

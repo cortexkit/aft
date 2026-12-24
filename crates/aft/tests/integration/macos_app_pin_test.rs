@@ -71,7 +71,8 @@ async fn pinned_executable_app_daemon_survives_replacement_and_restores_its_pin(
 
 /// Try to write, replace, link over and delete each path from inside the
 /// sandbox, then the folders around them. Prints `CHANGED` for each success.
-/// Only new files beside `startup-image` are allowed: the task owns that folder.
+/// The task may create files in the folder that holds `startup-image`, so that
+/// one attempt is left out.
 fn attack(pin: &Path, program: &Path, others: &[PathBuf]) -> String {
     let mut targets = vec![quote(program), "\"$image/aft\"".to_owned()];
     targets.push("\"$image/shims/gh\"".to_owned());
