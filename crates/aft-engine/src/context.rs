@@ -7874,7 +7874,7 @@ impl AppContext {
     ) -> Result<(PathBuf, PathBuf), crate::protocol::Response> {
         // Only mutations validate write locations (see `MutationScope`).
         let _io = crate::bounded_io::enter_mutation();
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
@@ -8065,7 +8065,7 @@ impl AppContext {
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
         let _io = crate::bounded_io::enter_if_absent(crate::bounded_io::IO_BUDGET);
-        reject_github_address(req_id, path)?;
+        path_access::refuse_by_name(self, req_id, path)?;
         self.check_unrestored_path(
             req_id,
             &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),

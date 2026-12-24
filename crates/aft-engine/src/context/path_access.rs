@@ -134,6 +134,34 @@ fn refuse_unknown_place(req_id: &str, path: &Path) -> Result<(), Response> {
     Ok(())
 }
 
+/// Refuse what a path's text alone tells is not a file AFT may open, before
+/// anything on disk or on the network is touched.
+pub(super) fn refuse_by_name(
+    ctx: &super::AppContext,
+    req_id: &str,
+    path: &Path,
+) -> Result<(), Response> {
+    super::reject_github_address(req_id, path)?;
+    if unknown_windows_place(ctx, path) {
+        return refuse_unknown_place(req_id, path);
+    }
+    Ok(())
+}
+
+/// Whether a file tool's path reaches this computer through a share of its own
+/// (`\\localhost\C$`) or through a device (`\\?\GLOBALROOT`). It can name a
+/// protected file in a way no comparison recognises. A project opened under
+/// such a name stays usable.
+fn unknown_windows_place(ctx: &super::AppContext, path: &Path) -> bool {
+    if !cfg!(windows) || !aft_base::path_aliases::unknown_place(path) {
+        return false;
+    }
+    let path = crate::path_identity::normalize_path(path);
+    !ctx.config().project_root.as_ref().is_some_and(|root| {
+        crate::policy_path::permission_reaches(&path, &crate::path_identity::normalize_path(root))
+    })
+}
+
 fn shell_escape_floor_refusal(
     req_id: &str,
     policy: &AccessPolicy,
@@ -634,6 +662,10 @@ pub(super) fn decide(
     preserve_final: bool,
     owned_artifact: bool,
 ) -> AccessDecision {
+    // A link can lead to a place that the spelling didn't show.
+    if unknown_windows_place(ctx, identity) {
+        return AccessDecision::Deny(AccessDenial::Floor);
+    }
     if operation == AccessOperation::Read && !preserve_final {
         return policy.decide_resolved(operation, identity, owned_artifact);
     }

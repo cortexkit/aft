@@ -370,6 +370,33 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn protected_names_match_every_name_that_opens_the_file() {
+        let key = Path::new(r"C:\Users\zoe\.ssh\Key.txt");
+        for path in [
+            r"C:\Users\zoe\.ssh\key.TXT",
+            r"C:\Users\zoe\.ssh\Key.txt::$DATA",
+            r"C:\Users\zoe\.ssh\Key.txt:notes",
+            r"C:\Users\zoe\.ssh\Key.txt. .",
+            r"C:\Users\zoe\.ssh.\Key.txt",
+        ] {
+            assert!(contains_resolved(Path::new(path), key), "{path}");
+        }
+        for path in [
+            r"C:\Users\zoe\.ssh\Key.txt2",
+            r"C:\Users\zoe\.ssh\Key",
+            r"C:\Users\zoe\ssh\Key.txt",
+        ] {
+            assert!(!contains_resolved(Path::new(path), key), "{path}");
+        }
+        // A saved permission reaches only the name it was given for.
+        assert!(!same_permission_path(
+            Path::new(r"C:\Users\zoe\.ssh\Key.txt:notes"),
+            key
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn saved_permissions_compare_shares_and_letters_beyond_ascii() {
         let share = Path::new(r"\\server\share\Übung");
         assert!(permission_reaches(
@@ -446,8 +473,32 @@ pub fn contains_resolved(path: &Path, prefix: &Path) -> bool {
         };
         // An unclear answer matches a protected name: this comparison only
         // ever refuses access.
-        same_name_ignoring_case(actual.as_os_str(), expected.as_os_str()).unwrap_or(true)
+        same_name_ignoring_case(&opened_name(actual), expected.as_os_str()).unwrap_or(true)
     })
+}
+
+/// The name of the file that Windows opens for one path component: without a
+/// data stream (`key.txt::$DATA` is `key.txt`) and without the dots and spaces
+/// it drops at the end.
+#[cfg(windows)]
+fn opened_name(component: Component<'_>) -> std::borrow::Cow<'_, std::ffi::OsStr> {
+    use std::borrow::Cow;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let Component::Normal(name) = component else {
+        return Cow::Borrowed(component.as_os_str());
+    };
+    let wide = name.encode_wide().collect::<Vec<_>>();
+    let stream = wide.iter().position(|unit| *unit == u16::from(b':'));
+    let end = stream.unwrap_or(wide.len());
+    let kept = wide[..end]
+        .iter()
+        .rposition(|unit| ![u16::from(b'.'), u16::from(b' ')].contains(unit))
+        .map_or(0, |last| last + 1);
+    if kept == wide.len() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(std::ffi::OsString::from_wide(&wide[..kept]))
+    }
 }
 
 /// Whether Windows takes two path components for the same name, or `None`

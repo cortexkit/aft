@@ -310,15 +310,30 @@ async fn windows_protected_files_are_refused_in_every_spelling() {
     std::fs::write(&secret, "credential").unwrap();
     let store = f.dir.path().join("store").join("aft.db");
     assert!(store.exists());
-    f.ctx
-        .update_config(|config| config.sandbox.read_deny.push(private.clone()));
+    let key = f.head_root.join("Private key.txt");
+    std::fs::write(&key, "credential").unwrap();
+    f.ctx.update_config(|config| {
+        config
+            .sandbox
+            .read_deny
+            .extend([private.clone(), key.clone()])
+    });
     answer_scope(&f, &f.head_root.join("shared.txt"), 1).await;
     let asked = f.fake.calls("consent.request").len();
 
     let junction = f.head_root.join("junction");
     link_folder(&private, &junction);
     let mut spellings = vec![junction.join("Login data.txt")];
-    for protected in [&secret, &store] {
+    // This computer's own share for a drive, which leads to the same file.
+    let own_share = |host: &str| {
+        let text = key.to_str().unwrap();
+        PathBuf::from(format!(r"\\{host}\{}${}", &text[..1], &text[2..]))
+    };
+    spellings.extend(["localhost", "127.0.0.1", r"?\UNC\localhost"].map(own_share));
+    for device in [r"\\?\GLOBALROOT\DosDevices\", r"\\.\"] {
+        spellings.push(PathBuf::from(format!("{device}{}", key.display())));
+    }
+    for protected in [&secret, &key, &store] {
         let text = protected.to_str().unwrap();
         let folder = protected.parent().unwrap();
         spellings.extend([
