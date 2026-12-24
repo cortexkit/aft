@@ -368,8 +368,9 @@ fn a_line_joined_parse_is_unreadable_or_read_as_separate_commands() {
             if !is_unreadable {
                 repaired += 1;
                 let apart = separated(&line, &ends);
-                if commands(&line) != commands(&apart) {
-                    failures.push(line.clone());
+                let (read, expected) = (commands(&line), commands(&apart));
+                if read != expected {
+                    failures.push((line.clone(), read, expected));
                 }
             }
         }
