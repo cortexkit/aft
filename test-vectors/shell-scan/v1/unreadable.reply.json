@@ -1,0 +1,23 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "eval \"$CMD\""
+      }
+    ],
+    "outside": [],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "eval \"$CMD\""
+      }
+    ]
+  }
+}

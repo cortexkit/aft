@@ -1,0 +1,6 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "tar -cf /home/ada/archive/src.tar src"
+  }
+}

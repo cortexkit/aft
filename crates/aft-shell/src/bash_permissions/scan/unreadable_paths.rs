@@ -120,6 +120,7 @@ impl Recovery<'_> {
         let mut report = |target, operation, exemption| {
             let grant = match target {
                 PathArgTarget::Path(path) => {
+                    super::super::scan_report::place(&path, operation, GrantKind::File);
                     external_target(self.project_root, &path, operation, exemption)
                 }
                 // A literal word names one place.
@@ -259,6 +260,11 @@ impl Recovery<'_> {
                         let PathArgTarget::Path(path) = literal_word_target(&word) else {
                             continue;
                         };
+                        super::super::scan_report::place(
+                            &path,
+                            AccessOperation::Write,
+                            GrantKind::File,
+                        );
                         let target =
                             external_target(self.project_root, &path, AccessOperation::Write, None);
                         if let (Some(folders), Some(target)) = (&mut folders, target) {
@@ -419,6 +425,7 @@ impl Recovery<'_> {
                 literal.starts_with('/'),
                 literal_path_target(&literal, Some(cwd)),
             ) {
+                super::super::scan_report::unknown_use(&path);
                 let target =
                     external_target(self.project_root, &path, AccessOperation::Read, exemption);
                 if let Some(target) = target.filter(|_| !named_by_start(&path, cwd)) {
@@ -448,6 +455,7 @@ impl Recovery<'_> {
             return;
         };
         for path in paths {
+            super::super::scan_report::unknown_use(&path);
             if cwd.is_some_and(|cwd| named_by_start(&path, cwd)) {
                 continue;
             }

@@ -197,6 +197,11 @@ fn parameter(raw: &str) -> bool {
 
 impl Checker<'_> {
     pub(super) fn word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
+        self.check_word(node, local)
+            .or_else(|| super::scan_report::cannot_read(node, self.source))
+    }
+
+    fn check_word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if matches!(node.kind(), "command_name" | "word" | "concatenation") {
             let raw = text(node, self.source);
             if raw.contains('{') {

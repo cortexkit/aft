@@ -6,7 +6,7 @@ use std::{
 use super::{
     aliases, cmdlets,
     heads::{self, Head},
-    native, paths, scan_with_effects, Command,
+    native, paths, scan_with_effects, Command, Opaque,
 };
 use crate::access_policy::AccessOperation;
 use crate::bash_permissions::{
@@ -16,6 +16,7 @@ use crate::bash_permissions::{
         escape_arguments, parse_failed_ask, push_ask, push_external_path, resolve_on_disk,
         ReadExemption, READ_ONLY_FILE_COMMANDS,
     },
+    scan_report::{self, Reason},
     PermissionAsk, PermissionKind,
 };
 
@@ -26,9 +27,18 @@ pub(in crate::bash_permissions) fn permission_asks(
     legacy: bool,
     read_exemption: Option<ReadExemption<'_>>,
 ) -> Vec<PermissionAsk> {
-    let Ok(scan) = scan_with_effects(source) else {
-        return vec![parse_failed_ask(true)];
+    let scan = match scan_with_effects(source) {
+        Ok(scan) => scan,
+        Err(opaque) => {
+            let reason = match opaque {
+                Opaque::DynamicCommandName => Reason::Dynamic,
+                _ => Reason::UnsupportedSyntax,
+            };
+            scan_report::note(reason, None);
+            return vec![parse_failed_ask(true)];
+        }
     };
+    scan_report::commands(scan.commands.iter().map(|command| &*command.resource));
     if escape_arguments::active() {
         super::escape_arguments::collect(&scan, cwd, Some(project_root), legacy);
     }
@@ -41,6 +51,7 @@ pub(in crate::bash_permissions) fn permission_asks(
         .map(super::ScannedCommand::into_text)
         .collect::<Option<Vec<_>>>()
     else {
+        scan_report::note(Reason::UnsupportedSyntax, None);
         return vec![parse_failed_ask(true)];
     };
     if commands.is_empty() {
@@ -69,6 +80,14 @@ pub(in crate::bash_permissions) fn permission_asks(
     let mut asks = Vec::new();
     let mut seen = HashSet::new();
     for (command, (canonical, model)) in commands.iter().zip(names) {
+        scan_report::checkpoint();
+        let unreadable = || {
+            scan_report::note(
+                unreadable_reason(command, canonical),
+                Some(&command.resource),
+            );
+            vec![parse_failed_ask(true)]
+        };
         // A transfer can put a link at or below its destination. The reader
         // sees only the old filesystem and flattens nested commands, so it
         // cannot trust other path lookups in the same line.
@@ -79,7 +98,7 @@ pub(in crate::bash_permissions) fn permission_asks(
                     .iter()
                     .any(|redirect| !redirect.raw.eq_ignore_ascii_case("$null")))
         {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         }
         let literal_block = command.invocation && is_block(&command.raw_words[0]);
         if command.method
@@ -90,7 +109,7 @@ pub(in crate::bash_permissions) fn permission_asks(
                 unknown_head(command)
             }
         {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         }
         // Nested commands are reported with their enclosing command, not in
         // execution order. A directory change can invalidate relative paths
@@ -103,12 +122,12 @@ pub(in crate::bash_permissions) fn permission_asks(
             (Vec::new(), AccessOperation::Write)
         } else {
             let Some(paths) = file_operands(command, canonical, legacy, path_cwd) else {
-                return vec![parse_failed_ask(true)];
+                return unreadable();
             };
             paths
         };
         let Some(targets) = paths::targets(command, model, path_cwd, redirect_cwd) else {
-            return vec![parse_failed_ask(true)];
+            return unreadable();
         };
         for (path, operation) in targets
             .into_iter()
@@ -151,6 +170,20 @@ pub(in crate::bash_permissions) fn permission_asks(
         asks.push(parse_failed_ask(false));
     }
     asks
+}
+
+/// Why the scan can't tell what `command` touches, for a report of the scan.
+fn unreadable_reason(command: &Command, canonical: &str) -> Reason {
+    let redirects = command.redirects.iter().map(|redirect| &redirect.raw);
+    if shell_name(canonical) {
+        Reason::StartsOtherShell
+    } else if command.raw_words.iter().chain(redirects).any(|raw| {
+        raw.contains('$') && !raw.eq_ignore_ascii_case("$null") && !raw.starts_with('\'')
+    }) {
+        Reason::Dynamic
+    } else {
+        Reason::Other
+    }
 }
 
 pub(super) fn basename(head: &str) -> &str {

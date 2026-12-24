@@ -8,6 +8,7 @@ pub mod arity;
 pub mod host_lane_analyzer;
 pub mod scan;
 mod scan_limit;
+pub mod scan_report;
 #[doc(hidden)]
 pub mod synthetic_load;
 #[doc(hidden)]

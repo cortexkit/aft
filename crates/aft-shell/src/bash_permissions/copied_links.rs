@@ -209,6 +209,7 @@ fn walk(
     budget: &mut Budget,
     targets: &mut Vec<PathBuf>,
 ) -> Result<(), Unknown> {
+    let known = targets.len();
     let at_link = |entry: &Path| {
         let mut complete = record_target(entry, targets);
         let Ok(target) = std::fs::read_link(entry) else {
@@ -224,7 +225,9 @@ fn walk(
             Err(())
         }
     };
-    walk_with(path, budget, at_link, read_children)
+    let result = walk_with(path, budget, at_link, read_children);
+    super::scan_report::links_below(path, &targets[known..]);
+    result
 }
 
 /// Record every place a link at or below `root` leads to as accessed with
@@ -287,6 +290,7 @@ where
     let mut incomplete = false;
     let mut exhausted = false;
     while let Some(entry) = pending.pop() {
+        super::scan_report::checkpoint();
         let file_type = match std::fs::symlink_metadata(&entry) {
             Ok(metadata) => metadata.file_type(),
             // A word that names nothing yet copies nothing that is on disk.
@@ -327,6 +331,7 @@ where
     if incomplete {
         Err(Unknown::Tree)
     } else if exhausted {
+        super::scan_report::note(super::scan_report::Reason::TooComplex, None);
         Err(Unknown::Budget)
     } else {
         Ok(())

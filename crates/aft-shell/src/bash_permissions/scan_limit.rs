@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 
 use tree_sitter::{Language, ParseOptions, ParseState, Parser, Tree};
 
+use super::scan_report;
+
 /// Bytes of the longest text that is always read to the end.
 const ORDINARY: usize = 8 * 1024;
 /// How long the scan of a longer text may work. Long lists of ordinary commands
@@ -118,12 +120,13 @@ pub(super) fn parse(source: &str, language: &Language) -> Option<Tree> {
                 piece
             }
         };
-        let mut progress = |_: &ParseState| match expired() {
+        let mut progress = |_: &ParseState| match expired() || scan_report::out_of_time() {
             true => ControlFlow::Break(()),
             false => ControlFlow::Continue(()),
         };
         let options = ParseOptions::new().progress_callback(&mut progress);
         let tree = parser.parse_with_options(&mut read, None, Some(options));
+        scan_report::checkpoint();
         tree.filter(|_| !expired())
     };
     within(source, parse).0

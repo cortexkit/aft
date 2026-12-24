@@ -195,6 +195,7 @@ fn within_depth(tree: &Tree) -> bool {
         if cursor.goto_first_child() {
             depth += 1;
             if depth > MAX_TREE_DEPTH {
+                super::scan_report::note(super::scan_report::Reason::TooComplex, None);
                 return false;
             }
             continue;
@@ -214,6 +215,7 @@ fn within_depth(tree: &Tree) -> bool {
 /// Every node of the tree under `root`, parents before children, walked
 /// without recursion.
 pub(super) fn preorder(root: Node<'_>) -> Vec<Node<'_>> {
+    super::scan_report::checkpoint();
     let mut nodes = Vec::new();
     let mut cursor = root.walk();
     loop {
