@@ -292,3 +292,15 @@ fn a_set_with_a_caret_stays_in_sh() {
     assert_eq!(project.written(line, ShellSyntax::Posix), line);
     assert_eq!(project.written(line, ShellSyntax::Bash), "cat b.md");
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn two_spellings_of_a_name_are_one_on_a_mac() {
+    let project = Project::new(&["a.md", "sub/x.md", "e\u{301}.md"]);
+    project.stay(&[
+        "mv a.md SUB; cat sub/*",
+        "mkdir NEW; cp a.md NEW/; cat new/*",
+        "cat \u{e9}*",
+        "cat ?.md",
+    ]);
+}

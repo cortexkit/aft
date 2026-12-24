@@ -957,7 +957,27 @@ fn without_links(path: &Path) -> bool {
 
 impl Place {
     fn touches(&self, folder: &Path) -> bool {
-        if !folder.is_dir() {
+        let exists = folder.is_dir();
+        if cfg!(target_os = "macos") {
+            // Letter case and the way an accent is stored don't make another
+            // name there.
+            let fold = |path: &Path| {
+                let text = path.to_string_lossy().to_lowercase();
+                PathBuf::from(text.replace(|c: char| !c.is_ascii(), ""))
+            };
+            let place = Self {
+                written: fold(&self.written),
+                physical: fold(&self.physical),
+                holder: self.holder.as_deref().map(fold),
+                below: self.below,
+            };
+            return place.holds(&fold(folder), exists);
+        }
+        self.holds(folder, exists)
+    }
+
+    fn holds(&self, folder: &Path, exists: bool) -> bool {
+        if !exists {
             // The command may make the folder, or part of the way to it.
             return [&self.physical, &self.written]
                 .iter()

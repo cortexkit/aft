@@ -497,6 +497,15 @@ impl Pattern {
                 _ => return Match::No,
             }
         }
+        // Some builds of bash for macOS take `e` and an accent for `é`.
+        let one_letter = |token: &Token| match token {
+            Token::Char(c) => !c.is_ascii(),
+            Token::One | Token::Set(_) => true,
+            Token::Run => false,
+        };
+        if cfg!(target_os = "macos") && !name.is_ascii() && tokens.iter().any(one_letter) {
+            return Match::Unsure;
+        }
         let name: Vec<char> = name.chars().collect();
         match (walk(tokens, &name, false), walk(tokens, &name, true)) {
             (true, _) => Match::Yes,
