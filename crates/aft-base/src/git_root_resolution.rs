@@ -263,6 +263,17 @@ fn git_toplevel_impl(base_dir: &Path, allow_missing_git: bool) -> Result<Option<
     Ok(Some(PathBuf::from(toplevel)))
 }
 
+/// Whether AFT never indexes the canonical folder `root`: a home folder, a
+/// folder that contains the account's home, or a whole volume. The home of the
+/// environment can be inside a project, so only that folder itself is refused.
+pub fn root_is_never_indexed(root: &Path) -> bool {
+    let environment_home =
+        home_dir().map(|home| crate::path_identity::canonicalize_normalized(&home));
+    let account_home = crate::production_storage::resolve_account_home_dir();
+    environment_home.as_deref() == Some(root)
+        || project_root_is_too_broad(root, false, account_home.as_deref())
+}
+
 pub fn project_root_is_too_broad(
     canonical_root: &Path,
     canonicalization_failed: bool,
@@ -412,6 +423,22 @@ mod tests {
                     root.display()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn homes_and_volumes_are_never_indexed_but_projects_are() {
+        let project = tempfile::tempdir().unwrap();
+        let project = crate::path_identity::canonicalize_normalized(project.path());
+        assert!(!root_is_never_indexed(&project));
+        assert!(root_is_never_indexed(project.ancestors().last().unwrap()));
+        let homes = [
+            home_dir(),
+            crate::production_storage::resolve_account_home_dir(),
+        ];
+        for home in homes.into_iter().flatten() {
+            let home = crate::path_identity::canonicalize_normalized(&home);
+            assert!(root_is_never_indexed(&home), "{}", home.display());
         }
     }
 

@@ -128,32 +128,6 @@ fn family_of(root: &Path) -> Result<FamilyId, DataError> {
     Ok(FamilyId::from_digest(Digest128::of(identity.as_bytes())))
 }
 
-/// A family verified for one side-copy root, using the same identity as a normal bind.
-#[doc(hidden)]
-pub struct SideCopyFamily {
-    root: PathBuf,
-    id: FamilyId,
-}
-
-impl SideCopyFamily {
-    /// Both roots have already been resolved. Run on a bounded lane: Git may stall.
-    pub fn probe(session: &Path, side: &Path) -> Result<Option<Self>, DataError> {
-        let family = family_of(side)?;
-        Ok((family_of(session)? == family).then(|| Self {
-            root: side.to_path_buf(),
-            id: family,
-        }))
-    }
-
-    pub fn id(&self) -> FamilyId {
-        self.id
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
 /// How long a checkout goes without a recorded change before its call
 /// graph is refreshed unasked. Edits a few seconds apart, as an agent makes
 /// them, never refresh in between.
@@ -3285,8 +3259,11 @@ mod gap_retry;
 mod pool;
 mod rebind;
 mod resolved_publication;
+mod side_copy;
 pub(in crate::data_layer) use pool::{Pool, Turn};
 pub use rebind::{rebind_configured, root_bound};
+#[doc(hidden)]
+pub use side_copy::SideCopyFamily;
 
 #[cfg(test)]
 mod idle_readers;

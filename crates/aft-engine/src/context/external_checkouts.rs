@@ -403,8 +403,19 @@ use aft_store::ids::FamilyId;
 use parking_lot::{Mutex, MutexGuard};
 
 type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
-type SideCheckouts<T> = HashMap<PathBuf, SideCheckoutSlot<T>>;
+type SideCheckouts<T> = HashMap<PathBuf, SideCheckout<T>>;
 pub(super) type SideCallgraphs = SideCheckouts<SideCallgraph>;
+
+/// How many other repositories a context keeps opened, each with all its
+/// checkouts. The context's own repository does not count.
+const OTHER_REPOSITORY_CAP: usize = 4;
+
+pub(super) struct SideCheckout<T> {
+    slot: SideCheckoutSlot<T>,
+    /// For a checkout of another repository, that repository and the place of
+    /// the checkout in the order of use. The largest number is the last use.
+    other_repository: Option<(FamilyId, u64)>,
+}
 
 /// The context's call-graph state beyond its own checkout: the side copies'
 /// graphs it opened, and the session checkout's cached read counts.
@@ -425,8 +436,8 @@ impl Callgraphs {
         match self.sides.try_lock() {
             None => busy = true,
             Some(sides) => {
-                for slot in sides.values() {
-                    match slot.try_lock().as_deref() {
+                for side in sides.values() {
+                    match side.slot.try_lock().as_deref() {
                         None => busy = true,
                         Some(Some((_, side))) => states.push(Arc::clone(&side.read_counts)),
                         // The side copy has not been opened.
@@ -667,9 +678,24 @@ fn open_in_slot<T>(
     checkouts: &Mutex<SideCheckouts<T>>,
     root: &Path,
     family: FamilyId,
+    other_repository: bool,
     open: impl FnOnce() -> Result<Arc<T>, DataError>,
 ) -> Result<(Arc<T>, bool), DataError> {
-    let slot = Arc::clone(checkouts.lock().entry(root.to_path_buf()).or_default());
+    let slot = {
+        let mut checkouts = checkouts.lock();
+        let last = checkouts
+            .values()
+            .filter_map(|side| Some(side.other_repository?.1))
+            .max();
+        let side = checkouts
+            .entry(root.to_path_buf())
+            .or_insert_with(|| SideCheckout {
+                slot: Arc::default(),
+                other_repository: None,
+            });
+        side.other_repository = other_repository.then(|| (family, last.map_or(0, |last| last + 1)));
+        Arc::clone(&side.slot)
+    };
     // Keep opens of one checkout serialized without making other roots wait on disk I/O.
     let mut opened = slot.lock();
     if let Some((id, checkout)) = &*opened {
@@ -682,6 +708,56 @@ fn open_in_slot<T>(
     Ok((checkout, false))
 }
 
+/// Takes the checkouts of the other repositories above the limit out of the
+/// map: all but the repositories used last. The caller drops them without the
+/// lock.
+///
+/// A checkout in use stays, and the limit is met at a later call. A request
+/// holds its checkout, or its slot. A build or refresh goes on without a
+/// request, so `has_running_work` tells about it. If such a checkout left the
+/// map, the next call would open a second one on the same store beside it.
+fn take_replaced<T>(
+    checkouts: &Mutex<SideCheckouts<T>>,
+    has_running_work: impl Fn(&T) -> bool,
+) -> Vec<SideCheckout<T>> {
+    let mut checkouts = checkouts.lock();
+    let mut repositories = HashMap::<FamilyId, u64>::new();
+    let mut unused = Vec::new();
+    for (root, side) in checkouts.iter() {
+        let Some((family, last_use)) = side.other_repository else {
+            continue;
+        };
+        let in_use = match side.slot.try_lock().as_deref() {
+            // A request opens it now, and that can fail. It counts when it is
+            // open, and then its own request calls this. Or it did not open.
+            None | Some(None) => continue,
+            // Only the map's lock gives out a slot, and only a slot or another
+            // holder gives out a checkout. So no request can start to use one
+            // that has no other holder.
+            Some(Some((_, checkout))) => {
+                Arc::strong_count(&side.slot) > 1
+                    || Arc::strong_count(checkout) > 1
+                    || has_running_work(checkout)
+            }
+        };
+        let repository = repositories.entry(family).or_default();
+        *repository = (*repository).max(last_use);
+        if !in_use {
+            unused.push((family, root.clone()));
+        }
+    }
+    let mut last_uses: Vec<_> = repositories.values().copied().collect();
+    last_uses.sort_unstable_by(|left, right| right.cmp(left));
+    let Some(&oldest_kept) = last_uses.get(OTHER_REPOSITORY_CAP - 1) else {
+        return Vec::new();
+    };
+    unused
+        .iter()
+        .filter(|(family, _)| repositories[family] < oldest_kept)
+        .filter_map(|(_, root)| checkouts.remove(root))
+        .collect()
+}
+
 fn try_idle_slots<T>(
     checkouts: &Mutex<SideCheckouts<T>>,
 ) -> Option<MutexGuard<'_, SideCheckouts<T>>> {
@@ -690,7 +766,7 @@ fn try_idle_slots<T>(
     // map then would let a second caller create a competing slot for its root.
     slots
         .values()
-        .all(|slot| Arc::strong_count(slot) == 1)
+        .all(|side| Arc::strong_count(&side.slot) == 1)
         .then_some(slots)
 }
 
@@ -702,10 +778,11 @@ impl AppContext {
         &self,
         family: &SideCopyFamily,
     ) -> Result<(Arc<SideCallgraph>, bool), DataError> {
-        open_in_slot(
+        let opened = open_in_slot(
             &self.side_callgraphs.sides,
             family.root(),
             family.id(),
+            family.other_repository,
             || {
                 let executor = self.callgraph_executor.lock().clone();
                 let checkout =
@@ -715,7 +792,14 @@ impl AppContext {
                     read_counts: Arc::default(),
                 }))
             },
-        )
+        )?;
+        // A checkout that cannot be opened replaces none.
+        if family.other_repository {
+            drop(take_replaced(&self.side_callgraphs.sides, |side| {
+                side.checkout.has_running_work()
+            }));
+        }
+        Ok(opened)
     }
 
     /// The read counts cached for this context's own checkout. A cached entry
@@ -758,7 +842,7 @@ mod tests {
             let (release, paused) = mpsc::channel();
             let cache = &checkouts;
             let first_open = scope.spawn(move || {
-                open_in_slot(cache, first, family, || {
+                open_in_slot(cache, first, family, false, || {
                     opening.send(()).unwrap();
                     paused.recv().unwrap();
                     Ok(Arc::new(1))
@@ -770,7 +854,8 @@ mod tests {
 
             let (opened, ready) = mpsc::channel();
             let second_open = scope.spawn(move || {
-                let result = open_in_slot(cache, second, family, || Ok(Arc::new(2))).unwrap();
+                let result =
+                    open_in_slot(cache, second, family, false, || Ok(Arc::new(2))).unwrap();
                 let _ = opened.send(result);
             });
             let result = ready.recv_timeout(timeout);
@@ -782,12 +867,123 @@ mod tests {
 
             let (first_value, cached) = first_open.join().unwrap();
             assert!(!cached);
-            let (again, cached) = open_in_slot(cache, first, family, || {
+            let (again, cached) = open_in_slot(cache, first, family, false, || {
                 panic!("second open for first root")
             })
             .unwrap();
             assert!(cached && Arc::ptr_eq(&first_value, &again));
             assert!(try_idle_slots(cache).is_some());
         });
+    }
+
+    fn other_family(name: &str) -> FamilyId {
+        FamilyId::from_digest(Digest128::of(name.as_bytes()))
+    }
+
+    #[test]
+    fn a_used_checkout_of_another_repository_is_not_replaced() {
+        let checkouts = Mutex::new(SideCheckouts::<()>::new());
+        // The first letter of a checkout names its repository.
+        let open = |name: &str, other_repository| {
+            let (checkout, _) = open_in_slot(
+                &checkouts,
+                Path::new(name),
+                other_family(&name[..1]),
+                other_repository,
+                || Ok(Arc::new(())),
+            )
+            .unwrap();
+            take_replaced(&checkouts, |()| false);
+            checkout
+        };
+        let kept = || {
+            let mut names: Vec<_> = checkouts
+                .lock()
+                .keys()
+                .map(|root| root.display().to_string())
+                .collect();
+            names.sort();
+            names.join(" ")
+        };
+
+        // The context's own repository is never counted and never replaced.
+        for name in ["s1", "s2", "s3", "s4", "s5"] {
+            open(name, false);
+        }
+        let used = open("a1", true);
+        for name in ["a2", "b", "c", "d", "e"] {
+            open(name, true);
+        }
+        assert_eq!(kept(), "a1 b c d e s1 s2 s3 s4 s5", "a1 is in use");
+        drop(used);
+        // A request that opens a checkout holds the slot, not the checkout.
+        let slot = Arc::clone(&checkouts.lock()[Path::new("b")].slot);
+        open("f", true);
+        assert_eq!(kept(), "b c d e f s1 s2 s3 s4 s5", "b is in use");
+        drop(slot);
+        open("f", true);
+        assert_eq!(kept(), "c d e f s1 s2 s3 s4 s5");
+    }
+
+    #[test]
+    fn a_checkout_that_cannot_open_replaces_none() {
+        let checkouts = Mutex::new(SideCheckouts::<()>::new());
+        for name in ["a", "b", "c", "d"] {
+            open_in_slot(
+                &checkouts,
+                Path::new(name),
+                other_family(name),
+                true,
+                || Ok(Arc::new(())),
+            )
+            .unwrap();
+        }
+        let failed = open_in_slot(&checkouts, Path::new("e"), other_family("e"), true, || {
+            Err(DataError::Identity("no identity".into()))
+        });
+        assert!(failed.is_err());
+        assert!(take_replaced(&checkouts, |()| false).is_empty());
+    }
+
+    /// A request opens the fifth repository while another one repeats a call.
+    #[test]
+    fn a_checkout_that_is_being_opened_replaces_none() {
+        let checkouts = Mutex::new(SideCheckouts::<()>::new());
+        for name in ["a", "b", "c", "d"] {
+            open_in_slot(
+                &checkouts,
+                Path::new(name),
+                other_family(name),
+                true,
+                || Ok(Arc::new(())),
+            )
+            .unwrap();
+        }
+        let (opening, started) = mpsc::channel();
+        let (release, paused) = mpsc::channel::<()>();
+        let cache = &checkouts;
+        let (early, failed) = std::thread::scope(move |scope| {
+            let fifth = scope.spawn(move || {
+                open_in_slot(cache, Path::new("e"), other_family("e"), true, || {
+                    opening.send(()).unwrap();
+                    paused.recv().unwrap();
+                    Err(DataError::Identity("no identity".into()))
+                })
+                .is_err()
+            });
+            started
+                .recv_timeout(Duration::from_secs(10))
+                .expect("fifth open started");
+            open_in_slot(cache, Path::new("d"), other_family("d"), true, || {
+                panic!("d is open")
+            })
+            .unwrap();
+            let early = take_replaced(cache, |()| false).len();
+            release.send(()).unwrap();
+            (early, fifth.join().unwrap())
+        });
+        assert!(failed);
+        assert_eq!(early, 0, "replaced for a checkout that did not open");
+        assert!(take_replaced(&checkouts, |()| false).is_empty());
     }
 }
