@@ -849,6 +849,25 @@ fn param_refused(
     error
 }
 
+/// What a head can do about a folder it can't hand over. The detail of the
+/// refusal keeps its reason for programs; this text is for the agent.
+fn not_held_advice(head: &AccessPolicy, grant: &AccessGrant) -> String {
+    use crate::access_policy::{AccessDecision, AccessDenial};
+    let (access, first_step) = match grant.operation {
+        AccessOperation::Read => ("read", "Read something in it first."),
+        AccessOperation::Write => ("write", "Make a change in it yourself first."),
+    };
+    let mut advice = format!(". You don't have {access} access to this folder yourself, so you can't give it to a worker.");
+    match head.decide_capability(grant.operation, grant.kind, &grant.path) {
+        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again.")),
+        AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => advice
+            .push_str(" The person's settings don't allow access outside the project."),
+        // No card can lift another denial, and it isn't about the setting.
+        _ => {}
+    }
+    advice
+}
+
 /// Launch entries are subtree capabilities. Checking only the entry's root would
 /// silently delegate a denied or not-held descendant to the worker.
 pub fn validate(
@@ -930,7 +949,9 @@ pub fn validate(
             return Err(error);
         }
         if head.head_policy(&grant) != HeadPolicy::Allow {
-            return Err(param_refused(index, path_value, "head_not_held", head_key));
+            let mut error = param_refused(index, path_value, "head_not_held", head_key);
+            error.message.push_str(&not_held_advice(head, &grant));
+            return Err(error);
         }
         merge_grant(&mut grants, grant);
     }

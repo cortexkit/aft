@@ -17,6 +17,12 @@ fn unstored_head() -> Fixture {
     f
 }
 
+/// The refusal's code: a runner's reply has no structured content.
+fn refusal(reply: &Value) -> &str {
+    assert_eq!(reply["isError"], true, "{reply}");
+    reply["errorCode"].as_str().unwrap_or_else(|| code(reply))
+}
+
 fn set_outside(f: &Fixture, setting: OutsideProject) {
     f.ctx
         .update_config(|config| config.file_access.outside_project = setting);
@@ -47,7 +53,7 @@ async fn open_head_session_gets_the_card_as_soon_as_the_setting_is_ask() {
 
     set_outside(&f, OutsideProject::Refuse);
     let refused = f.read(&f.head, &target, 4).await;
-    assert_eq!(code(&refused), "path_outside_root", "{refused}");
+    assert_eq!(refusal(&refused), "path_outside_root", "{refused}");
     assert_eq!(f.fake.calls("consent.request").len(), 1);
 }
 
@@ -77,7 +83,10 @@ async fn head_calls_without_anybody_to_answer_refuse_without_a_card() {
         carrier(data, "reserved:plexus");
     });
     let unknown_carrier = route(&|data| carrier(data, "reserved:plexus"));
-    let rich_ui = route(&|data| carrier(data, "reserved:occipital"));
+    let rich_ui = route(&|data| {
+        data.role = tool_provider::RouteRole::Legacy;
+        carrier(data, "reserved:occipital");
+    });
     let no_scope = route(&|data| data.scope = None);
     let started = Instant::now();
     for (index, route) in [flow, unknown_carrier, rich_ui, no_scope]
@@ -85,7 +94,7 @@ async fn head_calls_without_anybody_to_answer_refuse_without_a_card() {
         .enumerate()
     {
         let reply = f.read(route, &target, 10 + index as u64).await;
-        assert_eq!(code(&reply), "path_outside_root", "{index}: {reply}");
+        assert_eq!(refusal(&reply), "path_outside_root", "{index}: {reply}");
         assert!(!reply.to_string().contains("unheld contents"), "{reply}");
     }
     assert!(started.elapsed() < Duration::from_secs(60));
@@ -118,12 +127,94 @@ async fn head_bash_folder_question_follows_the_setting() {
         match refusal {
             None => assert_ne!(reply["isError"], true, "{reply}"),
             Some(refusal) => {
-                assert_eq!(reply["isError"], true, "{setting:?}: {reply}");
-                assert!(
-                    code(&reply) == refusal || text(&reply).contains("cannot approve"),
-                    "{setting:?}: {reply}"
-                );
+                assert_eq!(self::refusal(&reply), refusal, "{setting:?}: {reply}");
             }
         }
+    }
+}
+
+/// The refusal of a hand-over sends the head to the permission card. Its
+/// folder answer must cover the folder of the file, for reading and for
+/// writing, and make the same launch work.
+#[tokio::test]
+async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    set_outside(&f, OutsideProject::Ask);
+    let base = aft_base::policy_path::policy_path(f.dir.path());
+    let launch = |folder: &Path, mode: &str| {
+        remote_policy::catalog(
+            json!({"preset":"worker","params":{"allow_paths":[{"path":folder,"mode":mode}]}}),
+            &f.worker,
+            &f.ctx,
+        )
+    };
+    let answered_cards = |cards: usize| {
+        let requests = f.fake.calls("consent.request");
+        let card = requests.last().unwrap().clone();
+        assert_eq!(requests.len(), cards);
+        f.fake.answer(
+            card["call_key"].as_str().unwrap(),
+            json!({"state":"settled","outcome":"allow_scope","answered_by":"user"}),
+        );
+        card
+    };
+    let mut corr = 0;
+    for (index, mode) in ["read", "write"].into_iter().enumerate() {
+        let folder = base.join(format!("folder-{mode}"));
+        std::fs::create_dir_all(folder.join("below")).unwrap();
+        let mut cards = index * 2;
+        // The card for a file offers the folder that holds it, not one above:
+        // a file further down opens only its own subfolder.
+        for (file, launches) in [
+            (folder.join("below/file.txt"), false),
+            (folder.join("file.txt"), true),
+        ] {
+            std::fs::write(&file, "before").unwrap();
+            assert!(launch(&folder, mode).is_err());
+            corr += 10;
+            let (tool, arguments) = if mode == "read" {
+                ("read", json!({"filePath": file}))
+            } else {
+                ("write", json!({"filePath": file, "content": "after"}))
+            };
+            let pending = f
+                .checkout_tool(&f.head, tool, arguments.clone(), corr, scope_dispatch)
+                .await;
+            assert_eq!(code(&pending), "access_pending", "{pending}");
+            cards += 1;
+            let card = answered_cards(cards);
+            assert_eq!(card["pattern"], folder_pattern(file.parent().unwrap()));
+            assert_eq!(card["operation"], mode);
+            let mut reply = f
+                .checkout_tool(&f.head, tool, arguments.clone(), corr + 1, scope_dispatch)
+                .await;
+            for retry in 2..9 {
+                if code(&reply) != "access_retry" && code(&reply) != "access_pending" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                reply = f
+                    .checkout_tool(
+                        &f.head,
+                        tool,
+                        arguments.clone(),
+                        corr + retry,
+                        scope_dispatch,
+                    )
+                    .await;
+            }
+            assert_ne!(reply["isError"], true, "{reply}");
+            assert_eq!(launch(&folder, mode).is_ok(), launches, "{mode} {file:?}");
+        }
+        // Each worker scope keeps the folders of its first launch.
+        f.ctx
+            .db()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .execute_batch("DELETE FROM access_materialized; DELETE FROM access_launch_params; DELETE FROM access_grants WHERE scope_ref='worker';")
+            .unwrap();
     }
 }

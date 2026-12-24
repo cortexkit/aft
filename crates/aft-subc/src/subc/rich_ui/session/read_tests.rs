@@ -242,6 +242,8 @@ async fn session_reads_outside_grants_and_asks_are_denied_on_the_outer_route() {
             let f = Fixture::with_config(kind, |config| {
                 config.file_access.outside_project = if restrict {
                     aft_base::config::OutsideProject::Refuse
+                } else if kind == "head" {
+                    aft_base::config::OutsideProject::Allow
                 } else {
                     aft_base::config::OutsideProject::Ask
                 }
@@ -252,7 +254,7 @@ async fn session_reads_outside_grants_and_asks_are_denied_on_the_outer_route() {
             std::fs::write(&allowed, "outside grant\n").unwrap();
             // Broca workers load saved allow_paths grants even when outside-root
             // reads default to deny. Core Heads do not load those grants: their
-            // FullAccess control succeeds only with root restriction disabled.
+            // control succeeds only when the setting allows outside reads.
             let grant = crate::access_policy::AccessGrant {
                 path: crate::policy_path::policy_path(outside.path()),
                 kind: crate::access_policy::GrantKind::Subtree,
