@@ -9417,12 +9417,7 @@ fn blast_radius_annotations(ctx: &AppContext, results: &[HybridResult]) -> Vec<O
     };
     // Callers in a file the request may not read are neither counted nor
     // named.
-    let denied = crate::context::confinement::read_deny::current()
-        .map(|deny| deny.below(view.root()))
-        .filter(|denied| !denied.is_empty());
-    let graph = graph.with_path_admission(
-        denied.map(|denied| move |path: &str| denied.entry_of_member(path.as_bytes()).is_none()),
-    );
+    let graph = graph.with_path_admission(folder_scope::member_admission(view.root()));
 
     let annotations = results
         .iter()

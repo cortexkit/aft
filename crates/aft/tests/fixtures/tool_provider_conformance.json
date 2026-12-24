@@ -119,6 +119,7 @@
       "implementation_version": "<built-package-version>",
       "capabilities": [
         "tool-catalog-confine/v1",
+        "tool-catalog-confine-reader/v1",
         "tool-catalog-model/v1",
         "tool-catalog-tools/v1",
         "tool-catalog-tools-omit/v1",

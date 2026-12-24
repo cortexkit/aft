@@ -1,6 +1,6 @@
 {
-  "generation": "e67df7a397afd321ed8e882f6808b705837e92f08a5ecee2215e3414a79db40b",
-  "catalog_digest": "e67df7a397afd321ed8e882f6808b705837e92f08a5ecee2215e3414a79db40b",
+  "generation": "728b920d9ddf11a4bc61919a9f8b3bb1fae02e3efb10599ec4ac2e2b56e54d56",
+  "catalog_digest": "728b920d9ddf11a4bc61919a9f8b3bb1fae02e3efb10599ec4ac2e2b56e54d56",
   "tools": [
     {
       "read_only": true,
@@ -157,13 +157,13 @@
       "capabilities": [
         "code.outline/v1"
       ],
-      "description": "Structural outline of source code, documentation files, or remote URLs. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\nUse outline on a whole directory only for high-level structure mapping.\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
+      "description": "Structural outline of source code. For code, returns symbols (functions, classes, types) with line ranges. For Markdown and HTML, returns heading hierarchy. With `files: true`, the outline is breadth-first with directory rollups; drill in by outlining a subdirectory. Rows show language, symbol count, and line count.\n\nUse outline on a whole directory only for high-level structure mapping.\n\nPass a single `target`:\n  • file path → outline that file (with signatures)\n  • directory path → outline source files under it\n  • array of paths → outline files and directories in one call; with files:true, every path must be a directory\n\nWhen a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
       "input_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
           "target": {
-            "description": "What to outline: a file path, directory path, URL, or array of paths. The mode is auto-detected: URLs by `http://`/`https://` prefix, directories by stat; arrays may mix files and directories.",
+            "description": "What to outline: a file path, directory path, or array of paths. The mode is auto-detected: directories by stat; arrays may mix files and directories.",
             "anyOf": [
               {
                 "type": "string"

@@ -2,6 +2,8 @@
 
 use crate::{protocol::Response, read_policy::ReadPolicy};
 #[doc(hidden)]
+pub use aft_base::confined_read::refuses;
+#[doc(hidden)]
 pub use aft_base::read_deny;
 use aft_base::read_deny::ReadDeny;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -256,7 +258,10 @@ pub fn set_floor_filter(root: &Path, filter: &crate::path_filters::PathFilters) 
 #[doc(hidden)]
 pub struct ReadGate {
     root: PathBuf,
-    decision: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    decision: aft_base::confined_read::Admits,
+    /// What `decision` said about each path this call asked for. Index lanes
+    /// ask about the same file several times, and each answer resolves links.
+    decided: parking_lot::Mutex<HashMap<PathBuf, bool>>,
     /// Paths the walks of this call left out because the policy denies them.
     /// A set, so a path met by two walks of one call is counted once.
     denied: parking_lot::Mutex<HashSet<PathBuf>>,
@@ -264,16 +269,58 @@ pub struct ReadGate {
 
 impl ReadGate {
     #[doc(hidden)]
-    pub fn new(root: PathBuf, decision: Arc<dyn Fn(&Path) -> bool + Send + Sync>) -> Self {
+    pub fn new(root: PathBuf, decision: aft_base::confined_read::Admits) -> Self {
         Self {
             root,
             decision,
+            decided: parking_lot::Mutex::new(HashMap::new()),
             denied: parking_lot::Mutex::new(HashSet::new()),
         }
     }
 
     fn admits(&self, path: &Path) -> bool {
-        (self.decision)(path)
+        if let Some(known) = self.decided.lock().get(path) {
+            return *known;
+        }
+        // Resolving a path on another computer already signs in there.
+        let admitted = !self.on_other_network_share(path) && (self.decision)(path);
+        self.decided.lock().insert(path.to_path_buf(), admitted);
+        admitted
+    }
+
+    fn on_other_network_share(&self, path: &Path) -> bool {
+        aft_base::confined_read::names_other_network_share(&path.to_string_lossy(), &self.root)
+    }
+}
+
+/// A call's root confinement check, taken on the call's own thread for work
+/// that may run on another one. It refuses nothing for an unconfined call.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ReadCheck {
+    active: bool,
+    gate: Option<Arc<ReadGate>>,
+}
+
+impl ReadCheck {
+    #[doc(hidden)]
+    pub fn current() -> Self {
+        FENCE.with(|fence| Self::of(&fence.borrow()))
+    }
+
+    fn of(fence: &Fence) -> Self {
+        Self {
+            active: fence.active(),
+            gate: fence.gate.clone(),
+        }
+    }
+
+    /// Whether the call may not read `path`: it is outside the confined root,
+    /// or the read policy denies it. A confined call without its read policy
+    /// may read nothing.
+    #[doc(hidden)]
+    pub fn refuses(&self, path: &Path) -> bool {
+        self.active && !self.gate.as_ref().is_some_and(|gate| gate.admits(path))
     }
 }
 
@@ -356,6 +403,10 @@ fn replace_fence(fence: Fence) -> Fence {
     };
     crate::project_content::set_close_cortexkit_data(fence.close_cortexkit_data);
     read_deny::set_current(fence.read_deny.clone());
+    aft_base::confined_read::set_current(fence.active().then(|| {
+        let check = ReadCheck::of(&fence);
+        Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
+    }));
     let previous = FENCE.with(|current| current.replace(fence));
     let restore = previous.clone();
     crate::bounded_io::replace_carry_factory(
@@ -585,8 +636,50 @@ pub fn with_root<R>(id: &str, run: impl FnOnce() -> Result<R, Response>) -> Resu
     run()
 }
 
+/// Refuse `input`, a location as the caller spelled it, unless a confined call
+/// may read it. An address with a scheme and a path on another computer are
+/// refused by their text, before anything resolves them.
+#[doc(hidden)]
+pub fn check_input(
+    ctx: &dyn ReadPolicy,
+    id: &str,
+    session: &str,
+    input: &str,
+) -> Result<(), Response> {
+    let on_other_network_share = FENCE.with(|fence| {
+        let fence = fence.borrow();
+        fence
+            .gate
+            .as_ref()
+            .is_none_or(|gate| gate.on_other_network_share(Path::new(input)))
+    });
+    if input.contains("://") || on_other_network_share {
+        return Err(refusal(id, Path::new(input)));
+    }
+    ctx.validate_read_path(id, session, Path::new(input))
+        .map(|_| ())
+}
+
+/// The argument keys that name a location, at the top level of a call or in
+/// one entry of a zoom batch.
+const LOCATION_KEYS: [&str; 6] = ["path", "filePath", "target", "directory", "files", "url"];
+
+/// The value of each location key `value` holds. Tools trim argument keys, so
+/// a padded key names a location too.
+fn locations(value: &Value) -> impl Iterator<Item = &Value> {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| LOCATION_KEYS.contains(&key.trim()))
+        .map(|(_, value)| value)
+}
+
 /// Validate original spellings before translation can join them onto a root or
 /// reinterpret an absent file as a repository selector or remote resource.
+///
+/// Zoom answers each entry of a batch on its own, so a batch is refused here
+/// only when no entry may be read; zoom itself refuses the others.
 #[doc(hidden)]
 pub fn preflight(
     ctx: &dyn ReadPolicy,
@@ -601,10 +694,7 @@ pub fn preflight(
         value: &Value,
     ) -> Result<(), Response> {
         if let Some(input) = value.as_str() {
-            if input.contains("://") {
-                return Err(refusal(id, Path::new(input)));
-            }
-            ctx.validate_read_path(id, session, Path::new(input))?;
+            check_input(ctx, id, session, input)?;
         } else if let Some(items) = value.as_array() {
             for item in items {
                 validate(ctx, id, session, item)?;
@@ -612,10 +702,32 @@ pub fn preflight(
         }
         Ok(())
     }
-    for key in ["path", "filePath", "target", "directory", "files", "url"] {
-        if let Some(value) = args.get(key) {
-            validate(ctx, id, session, value)?;
+    for value in locations(args) {
+        validate(ctx, id, session, value)?;
+    }
+    let mut entries = Vec::new();
+    for (key, value) in args.as_object().into_iter().flatten() {
+        if matches!(key.trim(), "batch" | "targets") {
+            // Hosts also send the list as a string holding its JSON.
+            let parsed = value
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok());
+            match parsed.unwrap_or_else(|| value.clone()) {
+                Value::Array(items) => entries.extend(items),
+                item => entries.push(item),
+            }
         }
+    }
+    let mut first_refusal = None;
+    let mut readable = entries.is_empty();
+    for entry in &entries {
+        match locations(entry).try_for_each(|value| validate(ctx, id, session, value)) {
+            Ok(()) => readable = true,
+            Err(refusal) => first_refusal = first_refusal.or(Some(refusal)),
+        }
+    }
+    if let Some(refusal) = first_refusal.filter(|_| !readable) {
+        return Err(refusal);
     }
     ctx.validate_read_path(id, session, Path::new("."))?;
     Ok(())
@@ -864,6 +976,33 @@ mod tests {
         let gate = ReadGate::new(PathBuf::from("root"), Arc::new(|_| false));
         gate.denied.lock().insert(PathBuf::from("denied"));
         gate
+    }
+
+    /// Resolving `\\\\server\\share` would already sign in at that server, so a
+    /// gate refuses it without asking its decision, which resolves paths.
+    #[test]
+    fn a_gate_refuses_another_network_share_without_resolving_it() {
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let gate = ReadGate::new(
+            PathBuf::from(r"\\server\project"),
+            Arc::new(move |path| {
+                seen.lock().push(path.to_path_buf());
+                true
+            }),
+        );
+        for path in [
+            r"\\elsewhere\share\file.rs",
+            "//elsewhere/share/file.rs",
+            r"\\?\UNC\elsewhere\share\file.rs",
+        ] {
+            assert!(!gate.admits(Path::new(path)), "{path}");
+        }
+        assert!(asked.lock().is_empty(), "{:?}", asked.lock());
+        let inside = Path::new(r"\\server\project\src\main.rs");
+        assert!(gate.admits(inside));
+        assert!(gate.admits(inside));
+        assert_eq!(*asked.lock(), [inside], "one path is resolved once");
     }
 
     #[test]

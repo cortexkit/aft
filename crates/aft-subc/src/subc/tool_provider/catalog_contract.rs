@@ -51,6 +51,7 @@ pub(in crate::subc) fn describe() -> Value {
 pub(in crate::subc) fn describe_with_overrides(overrides: &text_overrides::Registry) -> Value {
     let mut capabilities = vec![
         "tool-catalog-confine/v1".into(),
+        "tool-catalog-confine-reader/v1".into(),
         cortexkit_role_tool_provider::CATALOG_MODEL.into(),
         cortexkit_role_tool_provider::CATALOG_TOOLS.into(),
         cortexkit_role_tool_provider::CATALOG_TOOLS_OMIT.into(),

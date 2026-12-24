@@ -368,6 +368,7 @@ impl HeadSettings {
 pub(super) const PRESET_ONLY_METADATA: &[(&str, &str, bool)] =
     &[("bash_watch", "shell.exec/v1", false)];
 
+mod confined;
 mod local_secrets;
 pub(super) use local_secrets::local_secret_argument_refusal;
 
@@ -1492,9 +1493,7 @@ fn render_catalog_answer(
             .retain(|tool| super::carrier_read_only::allowed(&tool.name));
     }
     if options.confined {
-        answer
-            .tools
-            .retain(|tool| matches!(tool.name.as_str(), "read" | "grep" | "glob" | "outline"));
+        confined::narrow(&mut answer.tools, preset);
     }
     // A runner head's edit mode follows the same rule as a plugin session's:
     // hashline edits need the configured mode, an `edit` to take the patch
@@ -1564,7 +1563,7 @@ fn render_catalog_answer(
         Ok(narrowed)
     };
     let legacy_name = |name: &str| {
-        if runner_head.is_some() || options.rich_ui || (options.confined && name == "outline") {
+        if runner_head.is_some() || options.rich_ui || options.confined {
             legacy_head_tool_alias(name)
         } else {
             None
@@ -1614,6 +1613,11 @@ fn render_catalog_answer(
         if let (Some(selected), Some(served)) = (selection, &served_names) {
             selected.replace_guides(&mut guides, served)?;
         }
+        if options.confined {
+            guides
+                .values_mut()
+                .for_each(|guide| confined::trim(&mut guide.guide));
+        }
         answer = answer.with_capability_guides(guides);
     }
     let composition = request.composition.as_ref().map(|composition| {
@@ -1656,7 +1660,7 @@ fn render_catalog_answer(
                     })
                     .collect()
             });
-        let text = guidance::render_with_overrides(
+        let mut text = guidance::render_with_overrides(
             preset,
             request.facts.as_ref(),
             &served,
@@ -1668,6 +1672,9 @@ fn render_catalog_answer(
             },
             system_text.as_ref(),
         );
+        if options.confined {
+            confined::trim(&mut text);
+        }
         // The item digest is the SHA-256 hex of the exact UTF-8 text returned,
         // so a runner can check the text against it from this reply alone. The
         // protocol crate owns that definition; the preflight digest reuses it
@@ -11777,18 +11784,67 @@ pub(in crate::subc) mod route_tests {
         }
     }
 
-    /// Every route kind and call mode still accepts the old `aft_outline`
-    /// spelling after confinement. An unconfined worker is still refused it.
+    /// A search that waits for the first text index leaves the plain tool-call
+    /// path. It is still refused outside the confined root.
     #[tokio::test]
-    async fn confined_legacy_outline_alias_runs_on_every_route_and_call_mode() {
+    async fn confined_search_deferred_for_the_first_index_is_fenced() {
+        use aft_engine::test_bridge::display_data;
+        let _guard = EXCHANGE_LOCK.lock().await;
+        let (project, _storage, ctx, identity) = worker_route(
+            RouteRole::ToolProviderV1,
+            subc_protocol::call_mode::CallMode::Classic,
+        );
+        ctx.update_config(|config| {
+            config.indexes.trigram = true;
+            config.indexes.semantic = false;
+        });
+        let root = project.path().canonicalize().unwrap();
+        let _hold = display_data::data_layer::runtime::hold_builds_for_test(&root);
+        display_data::surfaces::bind_for_test(&ctx);
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        confine_route(&identity, &ctx, &metrics).await;
+        assert!(crate::commands::semantic_search::first_text_index_wait_needed(&ctx));
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("out.rs"), "fn pinned_symbol() {}\n").unwrap();
+        let reply = exchange_with_actor(
+            json!({"op":"tool.call", "preset":"worker", "name":"search", "arguments":{"query":"pinned_symbol", "path":outside.path()}}),
+            identity.clone(),
+            ctx.clone(),
+            &metrics,
+            |_, _| panic!("the search was not deferred"),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&reply.body);
+        assert!(
+            text.contains("is not available in this confined root"),
+            "{text}"
+        );
+        assert!(!text.contains("out.rs"), "{text}");
+    }
+
+    /// Every route kind and call mode still accepts the old `aft_` spellings
+    /// after confinement. An unconfined worker is still refused them.
+    #[tokio::test]
+    async fn confined_legacy_aliases_run_on_every_route_and_call_mode() {
         use subc_protocol::call_mode::CallMode;
         let _guard = EXCHANGE_LOCK.lock().await;
+        let modes = [CallMode::Classic, CallMode::Codemode, CallMode::Flow];
         for role in [RouteRole::Legacy, RouteRole::ToolProviderV1] {
-            for mode in [CallMode::Classic, CallMode::Codemode, CallMode::Flow] {
-                let label = format!("{role:?} {mode:?}");
+            for (mode, (alias, arguments)) in modes.iter().flat_map(|mode| {
+                [
+                    ("aft_outline", json!({"target":"pin.rs"})),
+                    (
+                        "aft_zoom",
+                        json!({"batch":[{"target":"pin.rs", "symbols":"pinned_symbol"}]}),
+                    ),
+                    ("aft_search", json!({"pattern":"pinned_symbol"})),
+                ]
+                .map(|call| (mode, call))
+            }) {
+                let label = format!("{role:?} {mode:?} {alias}");
                 let (_project, _storage, ctx, identity) = worker_route(role, mode.clone());
                 let metrics = Arc::new(DispatchPathMetrics::new());
-                let mut body = json!({"preset":"worker", "name":"aft_outline", "arguments":{"target":"pin.rs"}});
+                let mut body = json!({"preset":"worker", "name":alias, "arguments":arguments});
                 if role == RouteRole::ToolProviderV1 {
                     body["op"] = json!("tool.call");
                 }
@@ -11822,9 +11878,17 @@ pub(in crate::subc) mod route_tests {
                     ctx.clone(),
                     &metrics,
                     |request, ctx| {
-                        assert_eq!(request.command, "outline");
                         assert!(ctx.request_force_restrict(&request.id));
-                        crate::commands::outline::handle_outline(&request, ctx)
+                        match request.command.as_str() {
+                            "outline" => crate::commands::outline::handle_outline(&request, ctx),
+                            "zoom" => crate::commands::zoom::handle_zoom(&request, ctx),
+                            "semantic_search" => {
+                                crate::commands::semantic_search::handle_semantic_search(
+                                    &request, ctx,
+                                )
+                            }
+                            other => panic!("{other} is not a confined command"),
+                        }
                     },
                 )
                 .await;
