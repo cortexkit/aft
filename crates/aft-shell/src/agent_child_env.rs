@@ -2938,6 +2938,7 @@ mod tests {
             "recovery.rs",
             "replay_memo.rs",
             "saved_delivery.rs",
+            "saved_task_file.rs",
             "saved_task_scan.rs",
             "scope_control.rs",
             "session_cleanup.rs",

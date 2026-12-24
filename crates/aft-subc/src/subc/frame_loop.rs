@@ -1487,6 +1487,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
                                  scope_describe_task.abort();
                                  speech_runtime.handoff_startup();
                                   module_drain.begin(until);
+                                  crate::bash_background::registry::BgTaskRegistry::save_saved_task_scan(storage_dir);
                                   root_quiesce::settle_goodbye_quiesces(tokio::time::Instant::now(), true, &mut live_roots, &pending_binds, &mut root_channels, &executor);
                                  management_waits.drain();
                                 drain_progress = Some(drain::DrainProgress {

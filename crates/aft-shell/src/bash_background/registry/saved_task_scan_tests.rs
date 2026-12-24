@@ -93,6 +93,27 @@ fn records_read(root: &Path) -> usize {
         .load(Ordering::SeqCst)
 }
 
+/// Save what the scan of `root` knows and forget it, as a restart does.
+fn restart(root: &Path) {
+    let scan = SavedTaskScan::for_storage(root);
+    // The scan's thread saves by itself after the first pass.
+    while scan.state().running {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    scan.save();
+    forget(root);
+}
+
+/// Start the next process without giving this one a chance to save.
+fn forget(root: &Path) {
+    let key = fs::canonicalize(root).unwrap();
+    SCANS.lock().unwrap().as_mut().unwrap().remove(&key);
+}
+
+fn scan_file(root: &Path) -> PathBuf {
+    root.join("saved-task-scan.bin")
+}
+
 #[test]
 fn saved_task_scan_reads_finished_records_of_other_sessions_only_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -430,4 +451,305 @@ fn saved_task_scan_scope_pause_does_not_wait_for_a_task_of_another_scope() {
         members.expect("the pause waited for another scope's task"),
         Ok(HashSet::from([task_id(2)]))
     );
+}
+
+/// Ten sessions of ten finished tasks and one running task of `wanted`, all
+/// in folders that haven't changed for a while.
+fn settled_storage(root: &Path, wanted: &ScopeStamp) -> TaskPaths {
+    let harness = root.join("runner");
+    let other = scope("other");
+    let mut folders = HashSet::new();
+    for number in 0..100 {
+        let session = format!("session-{}", number / 10);
+        let own = (number % 2 == 0).then_some(&other);
+        let paths = save(
+            &harness,
+            &record(&session, number, own, BgTaskStatus::Completed),
+        );
+        folders.insert(paths.session_dir);
+    }
+    let running = save(
+        root,
+        &record("own", 1000, Some(wanted), BgTaskStatus::Running),
+    );
+    folders.insert(running.session_dir.clone());
+    for folder in folders {
+        set_changed(&folder, an_hour_ago());
+    }
+    running
+}
+
+#[test]
+fn saved_task_scan_after_a_restart_reads_only_new_and_unfinished_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    settled_storage(dir.path(), &wanted);
+    assert_eq!(stop(dir.path(), &scope("nobody"), &[]), (vec![], vec![]));
+    assert_eq!(records_read(dir.path()), 101);
+    restart(dir.path());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(scan_file(dir.path())).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+
+    // Another process starts two tasks: one beside finished ones, one in a
+    // session of its own.
+    for (session, number) in [("session-3", 1001), ("new", 1002)] {
+        save(
+            &dir.path().join("runner"),
+            &record(session, number, Some(&wanted), BgTaskStatus::Running),
+        );
+    }
+    assert_eq!(stop(dir.path(), &scope("nobody"), &[]), (vec![], vec![]));
+    assert_eq!(records_read(dir.path()), 3, "two new tasks, one unfinished");
+    let (stopped, errors) = stop(dir.path(), &wanted, &[]);
+    assert_eq!(
+        (stopped, errors),
+        (vec![task_id(1000), task_id(1001), task_id(1002)], vec![])
+    );
+
+    restart(dir.path());
+    assert_eq!(stop(dir.path(), &wanted, &[]), (vec![], vec![]));
+    assert!(
+        records_read(dir.path()) <= 6,
+        "the three ended tasks at most"
+    );
+}
+
+#[test]
+fn saved_task_scan_ignores_a_damaged_or_foreign_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    settled_storage(dir.path(), &wanted);
+    stop(dir.path(), &scope("nobody"), &[]);
+    restart(dir.path());
+    let file = scan_file(dir.path());
+    let good = fs::read(&file).unwrap();
+    assert!(good.len() < 101 * 8 + 11 * 100, "{} bytes", good.len());
+
+    let changed = |at: usize| {
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        bytes
+    };
+    let mut other_version = good[..good.len() - 32].to_vec();
+    other_version[15] += 1;
+    other_version.extend(blake3::hash(&other_version).as_bytes());
+    let cases = [
+        ("empty", vec![]),
+        ("cut off", good[..good.len() / 2].to_vec()),
+        ("one bit in the ids", changed(good.len() / 2)),
+        ("one bit in the hash", changed(good.len() - 1)),
+        ("other version", other_version),
+        ("too large", vec![0; 33 * 1024 * 1024]),
+    ];
+    for (what, bytes) in cases {
+        fs::write(&file, bytes).unwrap();
+        assert_eq!(stop(dir.path(), &scope("nobody"), &[]), (vec![], vec![]));
+        assert_eq!(records_read(dir.path()), 101, "{what}");
+        restart(dir.path());
+        assert_eq!(fs::read(&file).unwrap().len(), good.len(), "{what}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        stop(dir.path(), &scope("nobody"), &[]);
+        assert_eq!(records_read(dir.path()), 101, "others can write it");
+        restart(dir.path());
+
+        let elsewhere = dir.path().join("elsewhere");
+        fs::rename(&file, &elsewhere).unwrap();
+        symlink(&elsewhere, &file).unwrap();
+        stop(dir.path(), &scope("nobody"), &[]);
+        assert_eq!(records_read(dir.path()), 101, "a link");
+        restart(dir.path());
+    }
+
+    fs::remove_file(&file).unwrap();
+    let (stopped, errors) = stop(dir.path(), &wanted, &[]);
+    assert_eq!((stopped, errors), (vec![task_id(1000)], vec![]));
+    assert_eq!(records_read(dir.path()), 102, "a missing file");
+}
+
+/// The file is written while a task runs, and the task ends before the next
+/// process starts. Its session folder doesn't change.
+#[test]
+fn saved_task_scan_looks_again_at_tasks_that_ran_when_it_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    let ends = settled_storage(dir.path(), &wanted);
+    let stays = save(
+        dir.path(),
+        &record("own", 1001, Some(&wanted), BgTaskStatus::Running),
+    );
+    set_changed(&stays.session_dir, an_hour_ago());
+    stop(dir.path(), &scope("nobody"), &[]);
+    restart(dir.path());
+
+    let finished = record("own", 1000, Some(&wanted), BgTaskStatus::Completed);
+    fs::write(&ends.json, serde_json::to_vec(&finished).unwrap()).unwrap();
+    // Even before the first pass ends, a call finds the tasks saved for its
+    // scope.
+    let (held, release) = test_gate::hold(dir.path(), 0);
+    BgTaskRegistry::start_saved_task_scan(dir.path());
+    held.recv_timeout(PATIENT).unwrap();
+    let (stopped, errors) = stop_within(dir.path(), &wanted, &[], Duration::from_millis(50));
+    assert_eq!(stopped, [task_id(1001)]);
+    assert_eq!(errors, [UNFINISHED_CHECK]);
+    release.send(()).unwrap();
+    assert_eq!(stop(dir.path(), &wanted, &[]), (vec![], vec![]));
+}
+
+#[test]
+fn saved_task_scan_after_a_restart_trusts_only_a_folder_time_that_settled() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    let first = save(
+        dir.path(),
+        &record("session", 1, None, BgTaskStatus::Completed),
+    );
+    let folder = first.session_dir;
+    // The folder's time is too recent, or in the future because the clock was
+    // set back, or it was settled but isn't any more after the restart.
+    let now = SystemTime::now();
+    let hour = Duration::from_secs(3600);
+    for (number, saved_at, later) in [
+        (2, now, now),
+        (3, now + hour, now + hour),
+        (4, now - hour, now - hour + Duration::from_nanos(100)),
+    ] {
+        set_changed(&folder, saved_at);
+        assert_eq!(stop(dir.path(), &wanted, &[]), (vec![], vec![]));
+        restart(dir.path());
+        save(
+            dir.path(),
+            &record("session", number, Some(&wanted), BgTaskStatus::Running),
+        );
+        set_changed(&folder, later);
+        let (stopped, errors) = stop(dir.path(), &wanted, &[]);
+        assert_eq!((stopped, errors), (vec![task_id(number)], vec![]));
+    }
+
+    let visit = |modified| Visit {
+        path: folder.clone(),
+        modified,
+        looked_at: now,
+    };
+    let listed = |at| SessionFolder {
+        listed: Some(at),
+        ..SessionFolder::default()
+    };
+    assert!(visit(now - hour).is_listed(&listed(now - hour)));
+    assert!(!visit(now + hour).is_listed(&listed(now + hour)));
+}
+
+/// Only a record that was read as finished may be skipped for good. This
+/// build or user may be unable to read one that the next process can read.
+#[test]
+fn saved_task_scan_after_a_restart_reads_what_did_not_prove_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    let paths = settled_storage(dir.path(), &wanted);
+    let running = fs::read(&paths.json).unwrap();
+    let newer = String::from_utf8(running.clone()).unwrap().replacen(
+        "\"schema_version\":",
+        "\"schema_version\":9",
+        1,
+    );
+    for unreadable in [newer.as_bytes(), b"{"] {
+        fs::write(&paths.json, unreadable).unwrap();
+        stop(dir.path(), &scope("nobody"), &[]);
+        restart(dir.path());
+        fs::write(&paths.json, &running).unwrap();
+        set_changed(&paths.session_dir, an_hour_ago());
+        stop(dir.path(), &scope("nobody"), &[]);
+        let scan = SavedTaskScan::for_storage(dir.path());
+        let listed: usize = scan.state().unfinished.values().map(HashMap::len).sum();
+        assert_eq!(listed, 1);
+        restart(dir.path());
+    }
+}
+
+/// A task folder deleted by the garbage collection leaves the file, and so
+/// does a session folder.
+#[test]
+fn saved_task_scan_file_forgets_deleted_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = settled_storage(dir.path(), &scope("worker"));
+    stop(dir.path(), &scope("nobody"), &[]);
+    restart(dir.path());
+    let full = fs::metadata(scan_file(dir.path())).unwrap().len();
+
+    let harness = dir.path().join("runner");
+    let session = session_tasks_dir(&harness, "session-3");
+    fs::remove_dir_all(session.join(task_id(30))).unwrap();
+    fs::remove_dir_all(session_tasks_dir(&harness, "session-4")).unwrap();
+    fs::remove_dir_all(&paths.session_dir).unwrap();
+    stop(dir.path(), &scope("nobody"), &[]);
+    restart(dir.path());
+    let known = saved_task_file::read(dir.path());
+    let tasks: usize = known.iter().map(|folder| folder.finished.len()).sum();
+    assert_eq!((known.len(), tasks), (9, 89));
+    assert!(fs::metadata(scan_file(dir.path())).unwrap().len() < full);
+}
+
+/// The first pass over a large storage folder takes longer than some
+/// processes live, so what it settled until the drain must not be lost.
+#[test]
+fn saved_task_scan_saves_an_unfinished_pass_when_the_daemon_drains() {
+    let dir = tempfile::tempdir().unwrap();
+    settled_storage(dir.path(), &scope("worker"));
+    let (held, release) = test_gate::hold(dir.path(), 6);
+    BgTaskRegistry::start_saved_task_scan(dir.path());
+    held.recv_timeout(PATIENT).unwrap();
+    let read_before = records_read(dir.path());
+    BgTaskRegistry::save_saved_task_scan(dir.path());
+    let patience = Instant::now() + PATIENT;
+    while !scan_file(dir.path()).exists() {
+        assert!(Instant::now() < patience, "nothing was saved");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    forget(dir.path());
+    release.send(()).unwrap();
+
+    stop(dir.path(), &scope("nobody"), &[]);
+    let read = records_read(dir.path());
+    // The running task's record is read by both.
+    assert!(
+        read <= 102 - read_before,
+        "{read} records read after {read_before}"
+    );
+}
+
+/// A task that ends in this process is never read by its passes. Before it is
+/// saved as finished, its record must say so.
+#[test]
+fn saved_task_scan_saves_an_ended_task_only_if_its_record_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let wanted = scope("worker");
+    let registry = BgTaskRegistry::default();
+    registry.inner.shutdown.store(true, Ordering::SeqCst);
+    for number in [1, 2] {
+        let running = record("session", number, Some(&wanted), BgTaskStatus::Running);
+        let paths = save(dir.path(), &running);
+        registry
+            .insert_rehydrated_task(running, paths, true)
+            .unwrap();
+        registry.task(&task_id(number)).unwrap().mark_terminal_now();
+    }
+    let ended = record("session", 1, Some(&wanted), BgTaskStatus::Completed);
+    let paths = registry.task(&task_id(1)).unwrap().paths.clone();
+    fs::write(&paths.json, serde_json::to_vec(&ended).unwrap()).unwrap();
+    set_changed(&paths.session_dir, an_hour_ago());
+    stop(dir.path(), &scope("nobody"), &[registry.clone()]);
+    restart(dir.path());
+    registry.detach();
+    let known = saved_task_file::read(dir.path());
+    assert_eq!(known.len(), 1);
+    assert_eq!(known[0].finished, [1]);
+    assert_eq!(known[0].open, [task_id(2)]);
 }
