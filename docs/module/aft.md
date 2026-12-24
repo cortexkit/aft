@@ -467,7 +467,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/close_cortexkit_data`
 
-**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder. This doesn't change what shell commands can reach.
+**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder. A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach.
 
 - **Values:** `true` or `false`
 - **Default:** `false`

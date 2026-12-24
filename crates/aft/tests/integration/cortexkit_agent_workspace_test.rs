@@ -44,6 +44,8 @@ impl Session {
                 "config": user_config(json!({
                     "indexes": {"trigram": trigram},
                     "sandbox": {"close_cortexkit_data": close},
+                    // Only refusals are of interest, not questions.
+                    "file_access": {"outside_project": "allow"},
                 })),
             })
             .to_string(),
@@ -163,7 +165,7 @@ fn agent_workspace_stays_open_when_the_data_folder_is_closed() {
             assert!(text.contains(name), "{name} is missing: {reply}");
         }
         assert!(
-            !text.contains("ignored.rs") && !text.contains("foreign"),
+            !text.contains("probe_ignored") && !text.contains("foreign.rs"),
             "{reply}"
         );
     }

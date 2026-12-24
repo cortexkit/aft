@@ -179,7 +179,8 @@ impl CortexkitFloorFixture {
             &json!({
                 "id": "configure-cortexkit-floor", "command": "configure",
                 "harness": "opencode", "project_root": project, "storage_dir": storage,
-                "bash_permissions": true,
+                // Strict runs a command without a question; Standard asks.
+                "bash_permissions": head == "strict",
                 "config": user_config(json!({
                     "bash": { "background": true, "rewrite": true, "shell": "/bin/bash" },
                     "sandbox": { "profile": { "worker": "strict", "head": head } },
