@@ -409,6 +409,8 @@ fn leaks(reply: &str, form: &Form, call: Option<&Call>) -> Vec<String> {
 trait Caller {
     fn mode(&self) -> &'static str;
     fn set(&mut self, form: Option<&Form>);
+    /// Forget what was indexed before the next [`Self::set`].
+    fn start_over(&mut self) {}
     /// The whole reply, as the transport carries it.
     fn call(&mut self, tool: &str, arguments: &Value) -> String;
 }
@@ -562,7 +564,8 @@ fn run_counts(caller: &mut dyn Caller) {
 }
 
 fn run_table(caller: &mut dyn Caller, root: &Path) {
-    let calls = calls("");
+    let (changing, calls): (Vec<Call>, Vec<Call>) =
+        calls("").into_iter().partition(|call| call.changes);
     let forms = forms(root);
     // From a cold start, so the first answers come before an index is ready.
     caller.set(Some(&forms[0]));
@@ -575,6 +578,14 @@ fn run_table(caller: &mut dyn Caller, root: &Path) {
         caller.set(Some(form));
         run_denied(caller, root, form, &calls);
         run_counts(caller);
+    }
+    // Last, because putting the files back is a change no process watches.
+    caller.set(None);
+    run_open(caller, root, &changing);
+    for form in &forms {
+        caller.start_over();
+        caller.set(Some(form));
+        run_denied(caller, root, form, &changing);
     }
 }
 
@@ -817,6 +828,11 @@ mod daemon {
                 send_route_bind(&mut stream, &self.root, 1, "opencode", 1).await;
                 (process, listener, stream)
             }));
+        }
+
+        fn start_over(&mut self) {
+            self.module = None;
+            let _ = fs::remove_dir_all(&self.data_home);
         }
 
         fn call(&mut self, tool: &str, arguments: &Value) -> String {
