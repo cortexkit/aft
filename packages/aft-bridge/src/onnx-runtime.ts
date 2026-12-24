@@ -42,7 +42,7 @@ import { basename, isAbsolute, join, resolve, win32 } from "node:path";
 import { error, log, warn } from "./active-logger.js";
 import { cachedFileSha256, sha256File, writeStampedFileDigest } from "./binary-identity.js";
 import { execFileSync } from "./child-process.js";
-import { formatFetchError } from "./fetch-proxy.js";
+import { formatFetchError } from "./fetch-error.js";
 import { readOnnxNugetLibrary } from "./onnx-nuget.js";
 import { probeOnnxRuntimeLoadable } from "./onnx-probe.js";
 import { withPathPrepended } from "./path-env.js";

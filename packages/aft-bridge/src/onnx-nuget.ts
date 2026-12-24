@@ -1,5 +1,6 @@
 import { type FileHandle, open } from "node:fs/promises";
 import { createInflateRaw } from "node:zlib";
+import { outboundFetch } from "./outbound-fetch.js";
 import { PRIVATE_FILE_MODE } from "./private-storage.js";
 
 const MAX_PACKAGE_BYTES = 200 * 1024 * 1024;
@@ -87,7 +88,7 @@ export async function readOnnxNugetLibrary(
   async function readRange(start: number | null, count: number): Promise<Buffer> {
     if (!fullPackage) {
       const range = start === null ? `bytes=-${count}` : `bytes=${start}-${start + count - 1}`;
-      const response = await fetch(url, {
+      const response = await outboundFetch(url, {
         headers: { Range: range, "Accept-Encoding": "identity" },
         signal,
       });

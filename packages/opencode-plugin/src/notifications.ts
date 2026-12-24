@@ -19,6 +19,7 @@ import { join } from "node:path";
 import {
   type AftProjectTransport,
   markAnnouncementSeen,
+  outboundFetch,
   shouldShowAnnouncement,
 } from "@cortexkit/aft-bridge";
 import type { ConfigureWarningsDelivery } from "./config.js";
@@ -336,7 +337,7 @@ async function showToastViaHttp(
   const auth = getServerAuth();
   const url = `${serverUrl.replace(/\/$/, "")}/tui/show-toast`;
   try {
-    const response = await fetch(url, {
+    const response = await outboundFetch(url, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -360,7 +361,7 @@ async function deleteMessage(
   const url = `${serverUrl}/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`;
 
   try {
-    const response = await fetch(url, {
+    const response = await outboundFetch(url, {
       method: "DELETE",
       headers: auth ? { Authorization: auth } : {},
       signal: AbortSignal.timeout(10_000),
