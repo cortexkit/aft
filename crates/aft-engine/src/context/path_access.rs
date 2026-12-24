@@ -223,6 +223,9 @@ impl super::AppContext {
         {
             return false;
         }
+        if self.on_unapproved_share(req_id, path) {
+            return false;
+        }
         let Ok(resolved) =
             checked_access_paths(req_id, path, path, false, AccessOperation::Read, None)
         else {
@@ -656,6 +659,63 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
         AccessDenial::ReadOnly => "access_read_only",
         AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
         AccessDenial::ScopeGrants(_) => "scope_grants_denied",
+    }
+}
+
+pub(super) fn route_missing_response(req_id: &str) -> Response {
+    Response::error(
+        req_id,
+        "access_route_missing",
+        "plugin filesystem access requires its admitted permission route",
+    )
+}
+
+/// The refusal of a file tool's path that the access policy denies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn denial_response(
+    ctx: &super::AppContext,
+    req_id: &str,
+    original: &Path,
+    identity: &Path,
+    operation: AccessOperation,
+    owned_artifact: bool,
+    policy: &AccessPolicy,
+    denial: AccessDenial,
+) -> Response {
+    match denial {
+        AccessDenial::ReadOnly => Response::error(
+            req_id,
+            "access_read_only",
+            format!(
+                "writes outside the route's roots are denied in read-only mode: {}",
+                original.display()
+            ),
+        ),
+        AccessDenial::UnsafeTemp(denial) => Response::error(
+            req_id,
+            "unsafe_temp_path",
+            denial.message(original, identity),
+        ),
+        AccessDenial::Floor => Response::error(
+            req_id,
+            "denied_floor",
+            policy.floor_denial_message(operation, identity, original, owned_artifact),
+        ),
+        AccessDenial::ProjectControl => project_control_refusal(ctx, req_id, original),
+        AccessDenial::ProjectControlUnverified(kind, raw) => crate::bounded_io::access_error(
+            req_id,
+            original,
+            raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+        ),
+        AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_) => {
+            let root = ctx
+                .config()
+                .project_root
+                .as_ref()
+                .map(|root| ctx.resolved_path_restriction_root(root))
+                .unwrap_or_default();
+            super::path_error_response(req_id, original, &root)
+        }
     }
 }
 

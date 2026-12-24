@@ -1423,10 +1423,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if matches!(bind_trust, BindTrust::Untrusted) && identity.run_owner.is_none() {
-            let plan = match bash::prepare_bash_elicitation_plan(
+            let plan = match bash::prepare_untrusted_bash_plan(
                 &arguments,
                 identity.project_root.as_path(),
-                true,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {

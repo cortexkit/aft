@@ -761,6 +761,8 @@ fn prepare_tool_call_inner(
         app_ctx.disable_rust_cargo_for_worker();
     }
     let mut sanitized_args = strip_agent_preview_arg_owned(args);
+    // The translation looks at some paths to tell a folder from a file.
+    let _shares = app_ctx.network_share_guard(&ctx.request_id, &sanitized_args);
     let binding_root = hashline_binding_root(app_ctx, &ctx.project_root);
     let session = ctx
         .session_id
@@ -1180,6 +1182,7 @@ fn run_tool_call_with_origin(
     // The preflight below and the dispatched command share one config
     // snapshot, even if a live config reload publishes in between.
     let _config_pin = app_ctx.pin_config();
+    let _shares = app_ctx.network_share_guard(&ctx.request_id, &args);
     let mut write_scope = None;
     let mut repeat = None;
     // Only a dispatched call is finalized; a translation or request-shape refusal never was.

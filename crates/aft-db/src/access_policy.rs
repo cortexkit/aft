@@ -607,6 +607,22 @@ thread_local! {
     static PATH_ONLY: std::cell::Cell<PathOnly> = const { std::cell::Cell::new(PathOnly::Off) };
 }
 
+/// Make a decision without reading anything from disk, and tell whether it
+/// would have needed the file.
+fn by_path_alone(decide: impl FnOnce() -> AccessDecision) -> (AccessDecision, bool) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH_ONLY.with(|state| state.set(PathOnly::Off));
+        }
+    }
+    PATH_ONLY.with(|state| state.set(PathOnly::On));
+    let _restore = Restore;
+    let decision = decide();
+    let needs_file = PATH_ONLY.with(std::cell::Cell::get) == PathOnly::NeedsFile;
+    (decision, needs_file)
+}
+
 pub(crate) use crate::error::aft_storage_denial_message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -975,23 +991,33 @@ impl AccessPolicy {
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
     pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                PATH_ONLY.with(|state| state.set(PathOnly::Off));
-            }
-        }
-        PATH_ONLY.with(|state| state.set(PathOnly::On));
-        let _restore = Restore;
-        let decision = self.decide_inner(
-            AccessOperation::Read,
-            path,
-            false,
-            PathCheck::StaticMember,
-            self.linked_worktrees.as_ref(),
-            FloorView::FileTools,
-        );
-        (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
+        let (decision, needs_file) = by_path_alone(|| {
+            self.decide_inner(
+                AccessOperation::Read,
+                path,
+                false,
+                PathCheck::StaticMember,
+                self.linked_worktrees.as_ref(),
+                FloorView::FileTools,
+            )
+        });
+        (!needs_file).then_some(decision)
+    }
+
+    /// The decision for `path`, a network folder that nothing may look at
+    /// yet, judged by its text alone. The usual checks follow once it may.
+    pub fn decide_by_text(&self, operation: AccessOperation, path: &Path) -> AccessDecision {
+        by_path_alone(|| {
+            self.decide_inner(
+                operation,
+                path,
+                false,
+                PathCheck::Resolved,
+                None,
+                FloorView::FileTools,
+            )
+        })
+        .0
     }
 
     fn decide_inner(
@@ -1729,7 +1755,9 @@ pub(crate) fn floor_contains(path: &Path, prefix: &Path) -> bool {
 pub(crate) fn floor_contains(path: &Path, prefix: &Path) -> bool {
     // Resolve short-name aliases and missing descendants through their nearest
     // existing ancestor. Preserve a final symlink's location for unlink checks.
-    let path = if path
+    let path = if aft_base::network_share::withheld(path) {
+        policy_path(path)
+    } else if path
         .symlink_metadata()
         .is_ok_and(|metadata| metadata.file_type().is_symlink())
     {

@@ -76,7 +76,8 @@ struct ProjectGit {
 
 impl Project {
     pub(super) fn admits(&self, path: &Path) -> bool {
-        if self.0.git.get().is_some_and(Option::is_none) {
+        if self.0.git.get().is_some_and(Option::is_none) || aft_base::network_share::withheld(path)
+        {
             return false;
         }
         let project = self.0.clone();

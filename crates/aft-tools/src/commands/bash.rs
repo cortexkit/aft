@@ -12,6 +12,7 @@ use crate::protocol::{RawRequest, Response};
 
 #[cfg(unix)]
 mod host_lane;
+mod network_shares;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
 
@@ -556,6 +557,16 @@ fn handle_with_preflight(
 
     crate::bash_background::enter_runon_phase("workdir_return_paths");
     let requested_workdir = resolve_workdir(params.workdir.as_deref(), ctx);
+    let shares = network_shares::Shell {
+        principal: &principal,
+        workdir: &requested_workdir,
+        remote: remote_requested || remote.is_some(),
+        host_requested: host_requested && crate::sandbox_spawn::sandbox_required(ctx),
+    };
+    let shares = match network_shares::check(ctx, req, &params, &shares) {
+        Ok(shares) => shares,
+        Err(response) => return response,
+    };
     // Diagnose a missing working folder before checking where the runner's
     // output files would be copied back.
     if params.runon.is_some()
@@ -974,6 +985,9 @@ fn handle_with_preflight(
         launch_names.as_ref().map(|_| &params.env),
     );
     let scan = || {
+        if let Some(asks) = &shares.instead_of_scan {
+            return asks.clone();
+        }
         scanner_permission_asks(
             &params,
             ctx,

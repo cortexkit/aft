@@ -34,6 +34,10 @@ enum Target {
 
 impl Target {
     fn identity(self, path: &Path) -> Option<PathBuf> {
+        // The tool asks for a network folder later, before it reads there.
+        if aft_base::network_share::outside_allowance(path) {
+            return None;
+        }
         crate::bounded_io::run(path, None, move |path| {
             let metadata = std::fs::metadata(&path);
             let file = match self {

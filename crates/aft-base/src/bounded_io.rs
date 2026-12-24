@@ -1298,7 +1298,7 @@ pub fn run_walk<T: Clone + Send + 'static>(
     initial: T,
     work: impl FnOnce(PathBuf, WalkProgress<T>) -> io::Result<T> + Send + 'static,
 ) -> (T, WalkCompletion) {
-    if prior_failure().is_some() {
+    if prior_failure().is_some() || crate::network_share::withheld(path) {
         return (
             initial,
             WalkCompletion {
@@ -1905,6 +1905,10 @@ fn run_with_limiter<T: Send + 'static>(
     limiter: Arc<Limiter>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    // Every bounded look at a path comes through here.
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     run_with_timeout(path, at, limiter, access_budget(path), None, work)
 }
 fn access_budget(path: &Path) -> Duration {

@@ -7,7 +7,11 @@ use tree_sitter::{Node, Tree};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 
 use super::executable_case::{basename, host_patterns, program_name, ExecutableNames};
-use super::{indirect::ShellSyntax, PermissionScanHost};
+use super::{
+    indirect::ShellSyntax,
+    network_words::{self, Dialect},
+    PermissionScanHost,
+};
 
 use super::{arity, Directories, PermissionAsk, PermissionKind};
 
@@ -55,6 +59,7 @@ pub(super) mod escape_arguments;
 mod expanded_line;
 #[cfg(unix)]
 mod home_words;
+mod launch_shell;
 #[cfg(unix)]
 mod list_arguments;
 mod operands;
@@ -71,6 +76,13 @@ mod named_directories;
 pub(super) mod recursive_operands;
 mod unpacked_links;
 mod unreadable_paths;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use launch_shell::mock_windows_old_git_with_pwsh;
+#[cfg(any(windows, test, feature = "test-support"))]
+pub(super) use launch_shell::windows_launch_syntax;
+use launch_shell::with_launch_shell;
+pub(super) use launch_shell::{with_launch_dialect, LaunchSyntax};
 use named_directories::may_name_outside_path;
 pub(super) use named_directories::name_directories;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
@@ -208,84 +220,6 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum LaunchSyntax {
-    Posix(ShellSyntax),
-    PowerShell { legacy: bool },
-}
-
-/// Select the grammar, and keep path resolution in the same interpreter for
-/// the duration of the scan.
-fn with_launch_shell<T>(use_mxc_shell: bool, scan: impl FnOnce(Option<LaunchSyntax>) -> T) -> T {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
-        return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
-    }
-    #[cfg(windows)]
-    {
-        let preferred = if use_mxc_shell {
-            None
-        } else {
-            crate::windows_shell::bash_tool_candidates(crate::bash_background::BashShell::Bash)
-                .into_iter()
-                .next()
-        };
-        with_windows_launch_shell(use_mxc_shell, preferred, scan)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = use_mxc_shell;
-        scan(Some(LaunchSyntax::Posix(default_shell_syntax())))
-    }
-}
-
-#[cfg(any(windows, test, feature = "test-support"))]
-fn with_windows_launch_shell<T>(
-    use_mxc_shell: bool,
-    preferred: Option<crate::windows_shell::WindowsShell>,
-    scan: impl FnOnce(Option<LaunchSyntax>) -> T,
-) -> T {
-    let shell = if use_mxc_shell {
-        crate::windows_shell::mxc::shell_for_launch(crate::bash_background::BashShell::Bash).ok()
-    } else {
-        preferred
-    };
-    let syntax = windows_launch_syntax(shell.as_slice());
-    #[cfg(windows)]
-    if use_mxc_shell {
-        return super::msys_path::with_launch_shell(shell.as_ref(), || scan(syntax));
-    }
-    scan(syntax)
-}
-
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub fn mock_windows_old_git_with_pwsh() -> impl Drop {
-    crate::windows_shell::mxc::test_host::with_old_git_and_pwsh()
-}
-
-/// The grammar of the preferred Windows shell. The command can only launch
-/// in that shell. Use the PowerShell reader for pwsh and Windows PowerShell;
-/// cmd and unsupported POSIX variants do not share either scanner's grammar.
-#[cfg(any(windows, test, feature = "test-support"))]
-pub(super) fn windows_launch_syntax(
-    candidates: &[crate::windows_shell::WindowsShell],
-) -> Option<LaunchSyntax> {
-    use crate::windows_shell::WindowsShell;
-    let path = match candidates.first()? {
-        WindowsShell::Pwsh => return Some(LaunchSyntax::PowerShell { legacy: false }),
-        WindowsShell::Powershell => return Some(LaunchSyntax::PowerShell { legacy: true }),
-        WindowsShell::Cmd => return None,
-        WindowsShell::Posix(path) => path,
-    };
-    let name = path.file_name()?.to_str()?;
-    match program_name(name, ExecutableNames::WINDOWS).as_ref() {
-        "bash" => Some(LaunchSyntax::Posix(ShellSyntax::Bash)),
-        "sh" | "dash" => Some(LaunchSyntax::Posix(ShellSyntax::Posix)),
-        _ => None,
-    }
-}
-
 /// Scan `command` for a shell that reads it as `syntax`. Without a syntax
 /// the scanner can't read any of the command, so it is unreadable as a whole.
 /// `cdpath` tells whether that shell may search `CDPATH` for a relative `cd`
@@ -306,6 +240,11 @@ pub(super) fn scan_in_launch_shell(
         None => return vec![parse_failed_ask(true)],
         Some(LaunchSyntax::Posix(syntax)) => syntax,
         Some(LaunchSyntax::PowerShell { legacy }) => {
+            let _shares = network_words::scan_scope(project_root);
+            let shares = network_words::asks(cwd, Some((command, Dialect::PowerShell)));
+            if !shares.is_empty() {
+                return shares;
+            }
             return super::powershell::policy::permission_asks(
                 command,
                 project_root,
@@ -506,6 +445,13 @@ fn scan_with_cdpath(
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
 ) -> Vec<PermissionAsk> {
+    // A network folder that nobody allowed yet is asked for before anything
+    // below follows a path.
+    let _shares = network_words::scan_scope(project_root);
+    let shares = network_words::asks(cwd, Some((command, Dialect::Posix)));
+    if !shares.is_empty() {
+        return shares;
+    }
     let project_root = resolve_existing(project_root);
     let cwd = resolve_existing(cwd);
     let scan = |command: &str| {
@@ -4658,6 +4604,9 @@ fn resolve_existing(path: &Path) -> PathBuf {
 /// that runs the command finds its own folders there, not the scanner's,
 /// which resolving here would give.
 fn on_disk(path: &Path) -> Option<PathBuf> {
+    if aft_base::network_share::withheld(path) {
+        return Some(aft_base::network_share::as_written(path));
+    }
     if super::path_resolution::reaches_own_process(path) {
         return None;
     }
@@ -4845,7 +4794,7 @@ fn push_scoped_external_path(
 }
 
 /// Asks for `grant`, shown to the user as `scope`.
-fn push_external_grant(
+pub(super) fn push_external_grant(
     asks: &mut Vec<PermissionAsk>,
     seen: &mut HashSet<String>,
     scope: &AccessGrant,
@@ -4890,6 +4839,13 @@ fn external_target(
     operation: AccessOperation,
     read_exemption: Option<ReadExemption<'_>>,
 ) -> Option<AccessGrant> {
+    if aft_base::network_share::withheld(path) {
+        return Some(AccessGrant {
+            path: path.to_path_buf(),
+            kind: GrantKind::Subtree,
+            operation,
+        });
+    }
     if omitted_from_external_asks(project_root, path) {
         return None;
     }

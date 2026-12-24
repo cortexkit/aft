@@ -152,7 +152,8 @@ pub(in crate::commands) fn validate_side_destination(
 }
 
 fn under_root(path: &Path, root: &Path) -> bool {
-    canonicalize_normalized(path).starts_with(canonicalize_normalized(root))
+    !aft_base::network_share::outside_allowance(path)
+        && canonicalize_normalized(path).starts_with(canonicalize_normalized(root))
 }
 
 pub(super) fn read_for_search(

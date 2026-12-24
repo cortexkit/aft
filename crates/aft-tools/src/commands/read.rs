@@ -2331,9 +2331,10 @@ fn handle_read_local(
     };
 
     let requested = Path::new(file);
-    if ctx
-        .bash_background()
-        .is_session_owned_artifact_path(req.session(), requested)
+    if !aft_base::network_share::outside_allowance(requested)
+        && ctx
+            .bash_background()
+            .is_session_owned_artifact_path(req.session(), requested)
         && !ctx
             .bash_background()
             .is_readable_session_owned_artifact_path(req.session(), requested)
