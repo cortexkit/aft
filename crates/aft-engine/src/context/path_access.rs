@@ -599,7 +599,8 @@ impl super::AppContext {
         let home = home_folder();
         let storage = self.storage_dir();
         let StoredPolicy {
-            grants,
+            mut grants,
+            handed_over,
             mode,
             role,
             person_could_cover,
@@ -650,6 +651,7 @@ impl super::AppContext {
                     crate::access_policy::temp::guard_roots(temp_override.as_deref());
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
+            grants.extend(handed_over.resolve());
             policy.install_scope_grants(grants, role);
             policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;

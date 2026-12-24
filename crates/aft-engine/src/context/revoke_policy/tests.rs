@@ -26,13 +26,21 @@ impl Fixture {
                 ..Default::default()
             },
         );
-        let scope = store::ScopeKey {
+        let key = |name: &str| store::ScopeKey {
             owner: "reserved:prefrontal".into(),
-            scope_ref: "head".into(),
+            scope_ref: name.into(),
             epoch: 1,
         };
+        let scope = key("worker");
         let conn = crate::db::open(&storage.join("aft.db")).unwrap();
-        store::register_scope(&conn, &scope, None, &ctx.config()).unwrap();
+        // Everything below `base` is in the head's project, so its policy
+        // still opens what it handed over.
+        let config = crate::config::Config {
+            project_root: Some(base.clone()),
+            ..Default::default()
+        };
+        store::register_scope(&conn, &key("head"), None, &config).unwrap();
+        store::register_scope(&conn, &scope, Some(&key("head")), &ctx.config()).unwrap();
         ctx.set_db(Arc::new(crate::db::DbMutex::new(conn)));
         Self {
             _temp: tmp,
