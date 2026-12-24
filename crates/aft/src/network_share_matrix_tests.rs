@@ -475,10 +475,58 @@ fn check_shell(
     None
 }
 
-/// What the person allowed before stays without a question: the project's own
-/// share, and a share with a saved or a configured folder on it.
+/// A saved permission lets a call touch its share, and no other one.
 #[test]
-fn an_allowed_share_needs_no_second_question() {
+fn a_saved_permission_needs_no_second_question() {
+    use aft::access_policy::{
+        ask_route_guard, scope_guard, AccessGrant, AccessOperation, AskRoute, GrantKind,
+    };
+    use aft_db::db::access_grants::{self, ScopeKey};
+
+    let fixture = fixture();
+    let share = Share::new();
+    let scope = ScopeKey {
+        owner: "test-owner".into(),
+        scope_ref: "head".into(),
+        epoch: 1,
+    };
+    let database = fixture.ctx.storage_dir().join("aft.db");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let database = aft_db::db::open(&database).unwrap();
+    access_grants::register_scope(&database, &scope, None, &fixture.ctx.config()).unwrap();
+    let saved = AccessGrant {
+        path: share.link.with_file_name("folder"),
+        kind: GrantKind::Subtree,
+        operation: AccessOperation::Read,
+    };
+    access_grants::insert(&database, &scope, &saved).unwrap();
+    fixture
+        .ctx
+        .set_db(std::sync::Arc::new(aft_db::db::DbMutex::new(database)));
+
+    let _scope = scope_guard(Some(scope));
+    let _route = ask_route_guard(Some(AskRoute::Consent {
+        once: Vec::new(),
+        launch: None,
+    }));
+    let _rule = allow_network_shares(Allowance::for_test([fixture.root.clone()]));
+    let read = |path: String| {
+        call(
+            &fixture,
+            "native:read",
+            json!({ "file": path }),
+            &BTreeSet::new(),
+        )
+    };
+    let covered = read(format!("{}/a.rs", share.path(false)));
+    assert_eq!(covered["success"], true, "{covered}");
+    let elsewhere = read("//elsewhere/share/a.rs".into());
+    assert_eq!(elsewhere["code"], "access_ask_required", "{elsewhere}");
+}
+
+/// The project's own share needs no question, and no other share is let in.
+#[test]
+fn the_share_of_the_project_needs_no_question() {
     let share = Share::new();
     let path = share.path(false);
     let mut fixture = fixture();
