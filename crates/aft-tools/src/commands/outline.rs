@@ -1691,12 +1691,13 @@ impl OutlineIgnoreStack {
         ignored
     }
 
-    /// The confined read policy check for a walked entry; unconfined walks
-    /// admit everything.
+    /// The confined read policy check for a walked entry; any other walk
+    /// leaves out only what `sandbox.read_deny` names.
     fn admits(&self, path: &Path) -> bool {
-        self.confined
-            .as_ref()
-            .map_or(true, |confined| confined.admits(path))
+        match &self.confined {
+            Some(confined) => confined.admits(path),
+            None => !crate::context::confinement::read_deny::leaves_out(path),
+        }
     }
 }
 
@@ -3800,13 +3801,21 @@ where
                 return false;
             }
             if !file_type.is_dir() {
-                return confined.as_ref().map_or(true, |confined| {
-                    !file_type.is_file()
-                        || (!confined.is_ignored(entry.path(), false)
-                            && confined.admits(entry.path()))
-                });
+                return match &confined {
+                    Some(confined) => {
+                        !file_type.is_file()
+                            || (!confined.is_ignored(entry.path(), false)
+                                && confined.admits(entry.path()))
+                    }
+                    None => !crate::context::confinement::read_deny::leaves_out(entry.path()),
+                };
             }
             if should_skip_directory(entry.path()) {
+                return false;
+            }
+            if confined.is_none()
+                && crate::context::confinement::read_deny::leaves_out(entry.path())
+            {
                 return false;
             }
             if let Some(confined) = &confined {
@@ -3970,6 +3979,19 @@ fn collect_outline_files_breadth_first_with_device_lookup(
                 continue;
             }
             if outline_walk_denied_data(&entry.path()) {
+                continue;
+            }
+            if crate::context::confinement::read_deny::holds(&entry.path()) {
+                // Counted for the reply only when the walk would otherwise
+                // list it, and never among the entries examined.
+                let path = entry.path();
+                let is_dir = file_type.is_dir();
+                if !(is_dir && should_skip_directory(&path)
+                    || ignore_stack.is_ignored(&path, is_dir))
+                {
+                    ignore_stack.admits(&path);
+                }
+                entries_examined -= 1;
                 continue;
             }
             if file_type.is_dir() {

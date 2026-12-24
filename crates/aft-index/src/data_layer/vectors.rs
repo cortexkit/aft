@@ -52,7 +52,11 @@ use crate::semantic_index::{
 use crate::symbols::SymbolKind;
 
 mod compaction_log;
+mod left_out;
 mod merge_memory;
+
+use aft_base::read_deny::{self, ReadDeny};
+use left_out::LeftOut;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -467,6 +471,7 @@ fn survey(
     index: Option<&VectorIndex<'_>>,
     max_files: usize,
     earlier: Option<&Members>,
+    left_out: &mut LeftOut,
 ) -> Result<Vec<Surveyed>, DataError> {
     let state = view.current_state();
     let mut files = Vec::new();
@@ -478,6 +483,9 @@ fn survey(
         .peekable();
     let mut applicable = 0;
     for (record, downloaded) in semantic_paths(state) {
+        if left_out.holds(&record.path) {
+            continue;
+        }
         let gap = meaning_gap(state, view.planes().callgraph, record, downloaded);
         let admitted = gap.is_none() && applicable < max_files;
         if gap.is_none() {
@@ -693,6 +701,7 @@ struct Members {
     view: String,
     parse_gaps: aft_store::ids::Digest128,
     vectors_from: Generation,
+    left_out: LeftOut,
     files: Vec<SearchFile>,
     /// Every chunk with a vector, in path then chunk order.
     members: Vec<Member>,
@@ -719,8 +728,17 @@ struct Subset {
 }
 
 impl Members {
-    fn matches(&self, view: &str, parse_gaps: Digest128, vectors_from: Generation) -> bool {
-        self.view == view && self.parse_gaps == parse_gaps && self.vectors_from == vectors_from
+    fn matches(
+        &self,
+        view: &str,
+        parse_gaps: Digest128,
+        vectors_from: Generation,
+        denied: Option<&ReadDeny>,
+    ) -> bool {
+        self.view == view
+            && self.parse_gaps == parse_gaps
+            && self.vectors_from == vectors_from
+            && self.left_out.is_for(denied)
     }
 
     /// Where the members of the file at `position` in `files` are.
@@ -768,6 +786,7 @@ impl Members {
             view: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
             vectors_from,
+            left_out: LeftOut::default(),
             files: Vec::new(),
             members: Vec::new(),
             file_of: Vec::new(),
@@ -789,12 +808,21 @@ impl Members {
         loaded: &Loaded,
         max_files: usize,
         earlier: Option<&Self>,
+        denied: Option<&ReadDeny>,
     ) -> Result<Self, DataError> {
         let earlier = earlier.filter(|earlier| earlier.vectors_from == loaded.vectors_from);
         #[cfg(any(test, feature = "test-support"))]
         STATUS_MEMBER_BUILDS.with(|count| count.set(count.get() + 1));
         let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
-        let surveyed = survey(view, loaded, index.as_ref(), max_files, earlier)?;
+        let mut left_out = LeftOut::new(denied, view.root());
+        let surveyed = survey(
+            view,
+            loaded,
+            index.as_ref(),
+            max_files,
+            earlier,
+            &mut left_out,
+        )?;
         let absolute = |path: &[u8]| {
             view.root()
                 .join(native_path(path).expect("surveyed paths have a native form"))
@@ -802,6 +830,7 @@ impl Members {
         let overlaps_data =
             crate::project_content::root_may_contain_closed_cortexkit_data(view.root());
         let mut members = Self::empty(view, loaded.vectors_from);
+        members.left_out = left_out;
         members.coverage.files = surveyed.len();
         // The same snapshot serves requests with CortexKit data open or closed.
         // Count both gaps without keeping another list of paths in memory.
@@ -953,6 +982,21 @@ impl std::fmt::Debug for MeaningSnapshot {
 }
 
 impl MeaningSnapshot {
+    /// Whether a search under `denied` leaves out files of the path numbered
+    /// `entry`. A plane that only reads another repository's vectors doesn't
+    /// follow the setting, so there the files themselves tell.
+    #[doc(hidden)]
+    pub fn left_out(&self, denied: &ReadDeny, entry: usize) -> bool {
+        if self.members.left_out.is_for(Some(denied)) {
+            return self.members.left_out.met(entry);
+        }
+        let below = denied.below(&self.root);
+        self.members
+            .files
+            .iter()
+            .any(|file| below.entry_of_member(&file.path) == Some(entry))
+    }
+
     pub(super) fn past_cap_outside_closed_data(&self) -> usize {
         self.members.past_cap_outside_closed_data
     }
@@ -1442,6 +1486,8 @@ pub struct VectorPlane {
     checkout: Arc<Checkout>,
     producer: Producer,
     max_files: usize,
+    /// The paths whose files are neither embedded nor searched.
+    read_deny: Arc<read_deny::Live>,
     loaded: Mutex<Arc<Loaded>>,
     members: Mutex<Option<Arc<Members>>>,
     coverage_rebuild: AtomicU8,
@@ -1520,6 +1566,7 @@ impl VectorPlane {
             checkout,
             producer,
             max_files,
+            read_deny: Arc::default(),
             loaded: Mutex::new(Arc::new(Loaded::empty())),
             members: Mutex::new(None),
             coverage_rebuild: AtomicU8::new(REBUILD_IDLE),
@@ -1528,6 +1575,13 @@ impl VectorPlane {
             merge: MergeLimits::default(),
             merge_due: Mutex::default(),
         }
+    }
+
+    /// Makes this plane leave out the files under `read_deny`'s paths.
+    #[must_use]
+    pub(crate) fn leaving_out(mut self, read_deny: Arc<read_deny::Live>) -> Self {
+        self.read_deny = read_deny;
+        self
     }
 
     /// Makes this plane's merges take vector segments written at least
@@ -1619,8 +1673,9 @@ impl VectorPlane {
     /// The members of the pinned `view` and `loaded` pair. Only the current
     /// pair can populate the shared cache.
     fn members(&self, view: &CheckoutView, loaded: &Loaded) -> Result<Arc<Members>, DataError> {
-        self.members_with(view, loaded, |earlier| {
-            Members::build(view, loaded, self.max_files, earlier)
+        let denied = self.read_deny.now();
+        self.members_with(view, loaded, denied.as_ref(), |earlier| {
+            Members::build(view, loaded, self.max_files, earlier, denied.as_ref())
         })
     }
 
@@ -1628,12 +1683,13 @@ impl VectorPlane {
         &self,
         view: &CheckoutView,
         loaded: &Loaded,
+        denied: Option<&ReadDeny>,
         build: impl FnOnce(Option<&Members>) -> Result<Members, DataError>,
     ) -> Result<Arc<Members>, DataError> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
         let matches =
-            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from);
+            |members: &Arc<Members>| members.matches(&key, parse_gaps, loaded.vectors_from, denied);
         let cached = self.members.lock().expect("no panics while holding it");
         if let Some(members) = cached.as_ref().filter(|members| matches(members)) {
             return Ok(Arc::clone(members));
@@ -1699,12 +1755,13 @@ impl VectorPlane {
     pub fn cached_snapshot(&self, view: &CheckoutView) -> Option<MeaningSnapshot> {
         let key = view.text_generation();
         let parse_gaps = view.parse_gaps_identity();
+        let denied = self.read_deny.now();
         let (loaded, members) = {
             let loaded = self.loaded.try_lock().ok()?;
             let cached = self.members.try_lock().ok()?;
-            let members = cached
-                .as_ref()
-                .filter(|members| members.matches(&key, parse_gaps, loaded.vectors_from))?;
+            let members = cached.as_ref().filter(|members| {
+                members.matches(&key, parse_gaps, loaded.vectors_from, denied.as_ref())
+            })?;
             (Arc::clone(&loaded), Arc::clone(members))
         };
         Some(MeaningSnapshot {
@@ -1814,6 +1871,7 @@ struct FillQueue {
     text: String,
     parse_gaps: Digest128,
     segments: Vec<SegmentId>,
+    left_out: LeftOut,
     files: usize,
     admitted: usize,
     embedded: usize,
@@ -1826,6 +1884,7 @@ aft_store::heap_bytes_of_fields!(FillQueue {
     text,
     parse_gaps,
     segments,
+    left_out,
     files,
     admitted,
     embedded,
@@ -1842,13 +1901,19 @@ fn vector_membership(loaded: &Loaded) -> Vec<SegmentId> {
 }
 
 impl FillQueue {
-    fn matches(&self, view: &CheckoutView, loaded: &Loaded) -> bool {
+    fn matches(&self, view: &CheckoutView, loaded: &Loaded, denied: Option<&ReadDeny>) -> bool {
         self.text == view.text_generation()
             && self.parse_gaps == view.parse_gaps_identity()
             && self.segments == vector_membership(loaded)
+            && self.left_out.is_for(denied)
     }
 
-    fn survey(view: &CheckoutView, loaded: &Loaded, max_files: usize) -> Result<Self, DataError> {
+    fn survey(
+        view: &CheckoutView,
+        loaded: &Loaded,
+        max_files: usize,
+        denied: Option<&ReadDeny>,
+    ) -> Result<Self, DataError> {
         #[cfg(test)]
         FILL_SURVEYS.with(|surveys| surveys.set(surveys.get() + 1));
         let index = loaded.shared.as_deref().map(SharedVectorIndex::index);
@@ -1856,6 +1921,7 @@ impl FillQueue {
             text: view.text_generation(),
             parse_gaps: view.parse_gaps_identity(),
             segments: vector_membership(loaded),
+            left_out: LeftOut::new(denied, view.root()),
             files: 0,
             admitted: 0,
             embedded: 0,
@@ -1864,6 +1930,9 @@ impl FillQueue {
         };
         let state = view.current_state();
         for (record, downloaded) in semantic_paths(state) {
+            if queue.left_out.holds(&record.path) {
+                continue;
+            }
             queue.files += 1;
             // Count all semantic paths for progress, but only inspect maps
             // and keep paths that this fill can work on.
@@ -1980,16 +2049,17 @@ impl VectorPlane {
         crate::disk_full::inject_for_test(self.checkout.family_dir(), "vector survey")
             .map_err(store_error)?;
         let loaded = self.load()?;
+        let denied = self.read_deny.now();
         {
             let cached = self.fill_queue.lock().expect("no panics while holding it");
             if let Some(queue) = cached
                 .as_ref()
-                .filter(|queue| queue.matches(&view, &loaded))
+                .filter(|queue| queue.matches(&view, &loaded, denied.as_ref()))
             {
                 return Ok(!queue.pending.is_empty());
             }
         }
-        let queue = FillQueue::survey(&view, &loaded, self.max_files)?;
+        let queue = FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?;
         let waiting = !queue.pending.is_empty();
         self.remember_fill_queue(queue);
         Ok(waiting)
@@ -2070,14 +2140,15 @@ impl VectorPlane {
         let model = &self.producer.model;
         let dimensions = model.dimensions as usize;
         let mut loaded = self.load()?;
+        let mut denied = self.read_deny.now();
         let previous = self
             .fill_queue
             .lock()
             .expect("no panics while holding it")
             .take();
         let mut queue = match previous {
-            Some(queue) if queue.matches(&view, &loaded) => queue,
-            _ => FillQueue::survey(&view, &loaded, self.max_files)?,
+            Some(queue) if queue.matches(&view, &loaded, denied.as_ref()) => queue,
+            _ => FillQueue::survey(&view, &loaded, self.max_files, denied.as_ref())?,
         };
         report.files = queue.files;
         report.files_admitted = queue.admitted;
@@ -2122,6 +2193,11 @@ impl VectorPlane {
                 reusable &= queue.segments == vector_membership(&loaded);
             }
 
+            // Links can have moved and the setting can have changed since the
+            // files were listed.
+            denied = self.read_deny.now();
+            let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+
             // Cut the round's files, and collect the texts no segment holds:
             // those the old meaning index has vectors for, and the rest,
             // which are embedded.
@@ -2143,6 +2219,10 @@ impl VectorPlane {
                     let Some((path, content)) = queue.pending.pop() else {
                         break;
                     };
+                    if left_out.holds(&path) {
+                        files_done += 1;
+                        continue;
+                    }
                     let started = Instant::now();
                     let bytes = native_path(&path)
                         .map(|relative| crate::project_content::read(parts.root.join(relative)));
@@ -2275,12 +2355,37 @@ impl VectorPlane {
             let mut vectors: HashMap<TextDigest, Vec<f32>> = imported;
             let mut refused: HashMap<TextDigest, String> = HashMap::new();
             let started = Instant::now();
-            for batch in wanted.chunks(budget.max_batch.max(1)) {
+            while !wanted.is_empty() {
                 check_cancelled()?;
+                // The texts can have waited for another fill or for earlier
+                // batches. Forget those that only files denied by now hold.
+                if !self.read_deny.is_still(denied.as_ref()) {
+                    denied = self.read_deny.now();
+                    let mut left_out = LeftOut::new(denied.as_ref(), parts.root);
+                    round.retain(|file| !left_out.holds(&file.path));
+                    let needed: HashSet<TextDigest> = round
+                        .iter()
+                        .filter_map(|file| file.chunks.as_ref().ok())
+                        .flatten()
+                        .map(|(digest, _)| *digest)
+                        .collect();
+                    wanted.retain(|(digest, _)| needed.contains(digest));
+                    continue;
+                }
+                let sent = wanted.len().min(budget.max_batch.max(1));
+                let batch = &wanted[..sent];
                 report.embed_calls += 1;
                 let texts = batch.iter().map(|(_, text)| text.clone()).collect();
-                let rows = match execute_build_embedding_batch(texts, &mut embed_rows) {
+                let embedded = {
+                    let live = Arc::clone(&self.read_deny);
+                    let checked = denied.clone();
+                    let _only_while =
+                        read_deny::send_only_while(move || live.is_still(checked.as_ref()));
+                    execute_build_embedding_batch(texts, &mut embed_rows)
+                };
+                let rows = match embedded {
                     Ok(rows) => rows,
+                    Err(error) if error.contains(read_deny::NOT_SENT) => continue,
                     Err(error) => {
                         report.error = Some(error);
                         break;
@@ -2304,6 +2409,7 @@ impl VectorPlane {
                         }
                     }
                 }
+                wanted.drain(..sent);
             }
             report.embed_ms += elapsed_ms(started);
 
@@ -3207,6 +3313,7 @@ aft_store::heap_bytes_of_fields!(Members {
     view,
     parse_gaps,
     vectors_from,
+    left_out,
     files,
     members,
     file_of,
@@ -3233,6 +3340,7 @@ impl VectorPlane {
             checkout: _,
             producer: Producer { model, .. },
             max_files: _,
+            read_deny: _,
             loaded,
             members,
             coverage_rebuild: _,
@@ -3547,7 +3655,7 @@ mod tests {
         let old = plane.load().unwrap();
         let mut latest = None;
         let survey = plane
-            .members_with(&view, &old, |_| {
+            .members_with(&view, &old, None, |_| {
                 assert!(
                     plane.members.try_lock().is_ok(),
                     "members locked during build"
@@ -3556,7 +3664,7 @@ mod tests {
                     plane.loaded.try_lock().is_ok(),
                     "loaded locked during build"
                 );
-                let survey = Members::build(&view, &old, 100, None)?;
+                let survey = Members::build(&view, &old, 100, None, None)?;
                 let mut vectors = VectorSectionsBuilder::new(producer().model).unwrap();
                 vectors
                     .add_vector(TextDigest::of(b"new"), &vector_of("new"))
@@ -3694,8 +3802,8 @@ mod tests {
         let loaded = plane.load().unwrap();
         let mut latest = None;
         plane
-            .members_with(&view, &loaded, |_| {
-                let survey = Members::build(&view, &loaded, 100, None)?;
+            .members_with(&view, &loaded, None, |_| {
+                let survey = Members::build(&view, &loaded, 100, None, None)?;
                 write(dir.path(), "src/lib.rs", "pub fn edited() {}\n");
                 checkout.record_paths(&[b"src/lib.rs".to_vec()])?;
                 latest = Some(plane.snapshot(&checkout.view().unwrap())?);
@@ -4914,7 +5022,7 @@ mod tests {
         let view = checkout.view().unwrap();
         let loaded = capped.load().unwrap();
         SURVEY_MAP_LOADS.with(|loads| loads.set(0));
-        let queue = FillQueue::survey(&view, &loaded, 1).unwrap();
+        let queue = FillQueue::survey(&view, &loaded, 1, None).unwrap();
         assert_eq!((queue.files, queue.admitted, queue.embedded), (2, 1, 1));
         assert!(queue.pending.is_empty());
         assert_eq!(SURVEY_MAP_LOADS.with(std::cell::Cell::get), 1);

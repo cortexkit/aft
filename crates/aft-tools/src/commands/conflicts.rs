@@ -392,7 +392,7 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
     };
 
     // Discover conflicted files
-    let (git_toplevel, files, unmerged_files, sweep_error) =
+    let (git_toplevel, mut files, mut unmerged_files, mut sweep_error) =
         match discover_conflicted_files(&discovery_base, &project_root) {
             Ok(result) => result,
             Err(e) => {
@@ -409,6 +409,18 @@ pub fn handle_git_conflicts(ctx: &AppContext, req: &RawRequest) -> Response {
                 return Response::error(&req.id, "git_error", e);
             }
         };
+    if let Some(deny) = crate::context::confinement::read_deny::current() {
+        // Git lists every conflicted file of the repository, so the ones the
+        // request may not read are left out here instead of refusing the call.
+        files.retain(|file| {
+            !crate::context::confinement::read_deny::leaves_out_target(&git_toplevel.join(file))
+        });
+        unmerged_files.retain(|file| files.contains(file));
+        if sweep_error.is_some() && !deny.below(&git_toplevel).is_empty() {
+            // Git's own message can name the file it could not read.
+            sweep_error = Some("git grep marker sweep failed".to_string());
+        }
+    }
     let checked_root = git_toplevel.to_string_lossy().to_string();
 
     if files.is_empty() {

@@ -81,6 +81,14 @@ pub(super) fn send_authenticated_embedding(
     policy: EmbeddingRequestPolicy,
 ) -> Result<(EmbeddingExchange, bool), String> {
     let timeout = policy.request_timeout();
+    // A build sends file text. The files under `sandbox.read_deny` can change
+    // while a request waits to be repeated.
+    let mut send = |header, remaining| {
+        if matches!(policy, EmbeddingRequestPolicy::Build(_)) && !aft_base::read_deny::may_send() {
+            return Err(aft_base::read_deny::NOT_SENT.to_string());
+        }
+        send(header, remaining)
+    };
     match api_key {
         Some(OpenAiApiKey::Vault(key)) => {
             let unavailable = || {

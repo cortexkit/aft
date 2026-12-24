@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{json, Value};
 
 use crate::data_layer::host::IndexHost;
+use crate::data_layer::read_fence::read_deny;
 use crate::grep_executor::{GrepExecutionPhaseTimings, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepResult, IndexStatus, PathFilters, SearchIndexSnapshot};
@@ -75,7 +76,7 @@ impl Gaps {
         for path in &coverage.unchecked {
             let inside = scope.starts_with(path);
             if !(inside || path.starts_with(scope))
-                || crate::project_content::is_in_closed_cortexkit_data(path)
+                || is_closed(path)
                 // The gap for the outside entry already covers this path.
                 || !inside && discovery.outside.iter().any(|entry| path.starts_with(entry))
             {
@@ -106,10 +107,8 @@ impl Gaps {
                 DISCOVERY_ENTRY_LIMIT_REASON.to_string(),
             );
         }
-        let in_scope = |path: &Path| {
-            !crate::project_content::is_in_closed_cortexkit_data(path)
-                && (path.starts_with(scope) || scope.starts_with(path))
-        };
+        let in_scope =
+            |path: &Path| !is_closed(path) && (path.starts_with(scope) || scope.starts_with(path));
         let skipped = discovery
             .skipped
             .iter()
@@ -120,7 +119,9 @@ impl Gaps {
             self.push(
                 "parent_children_over_cap",
                 display_relative(&discovery.root, scope),
-                if crate::project_content::intersects_closed_cortexkit_data(scope) {
+                if crate::project_content::intersects_closed_cortexkit_data(scope)
+                    || discovery.skipped.iter().any(|path| read_deny::holds(path))
+                {
                     format!(
                         "Child repositories beyond the discovery cap were not searched: {}",
                         skipped.join(", ")
@@ -157,7 +158,7 @@ impl Gaps {
         } else if checked
             && !named
             && !discovery.entry_limit_reached
-            && !crate::project_content::is_in_closed_cortexkit_data(scope)
+            && !is_closed(scope)
             && scope.symlink_metadata().is_ok()
         {
             // No child answers any part of this path. The walk leaves some
@@ -191,6 +192,11 @@ impl Gaps {
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+}
+
+/// Whether the call on this thread may not hear of `path`.
+fn is_closed(path: &Path) -> bool {
+    crate::project_content::is_in_closed_cortexkit_data(path) || read_deny::holds(path)
 }
 
 /// Whether `path` lies in a repository `discovery` found, served or not.
@@ -276,7 +282,10 @@ fn overlapping(session: &dyn ParentView, scope: &Path) -> Vec<Arc<Child>> {
         .children()
         .into_iter()
         .filter(|child| child.root.starts_with(scope) || scope.starts_with(&child.root))
-        .filter(|child| !crate::project_content::is_in_closed_cortexkit_data(&child.root))
+        .filter(|child| {
+            !crate::project_content::is_in_closed_cortexkit_data(&child.root)
+                && !read_deny::leaves_out(&child.root)
+        })
         .collect()
 }
 

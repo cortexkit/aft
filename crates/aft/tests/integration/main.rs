@@ -154,6 +154,7 @@ mod protocol_test;
 mod quarto_test;
 mod query_shape_test;
 mod r_test;
+mod read_deny_tools_test;
 mod read_freshness_test;
 mod relative_path_root_test;
 mod repeat_breaker_test;

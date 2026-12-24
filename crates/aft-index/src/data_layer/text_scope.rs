@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aft_store::checkout::{PathKind, PathRecord};
@@ -23,6 +24,7 @@ use aft_store::text::{plan_pattern, Query, Scope};
 
 use crate::data_layer::checkout::{CheckoutView, DataError};
 use crate::data_layer::host::{IndexHost, TextSource, TextView};
+use crate::data_layer::read_fence::read_deny::{self, DeniedBelow};
 use crate::data_layer::runtime::MissingSourceRepair;
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{FileEntry, PathFilters, SearchIndexSnapshot, DEFAULT_MAX_FILE_SIZE};
@@ -52,6 +54,9 @@ pub(crate) fn text_view(ctx: &(impl IndexHost + ?Sized)) -> TextView {
 pub struct ViewScope {
     view: CheckoutView,
     close_cortexkit_data: bool,
+    /// What `sandbox.read_deny` keeps out of this answer; `None` when it
+    /// names nothing in the checkout.
+    denied: Option<Arc<DeniedBelow>>,
     repair: Option<MissingSourceRepair>,
     /// The root as a checkout path, `/`-separated; empty for the whole
     /// checkout.
@@ -83,11 +88,13 @@ impl ViewScope {
         let relative = checkout_path(view.root(), search_root)?;
         let root = view.root().to_path_buf();
         let close_cortexkit_data = crate::project_content::closes_cortexkit_data();
+        let denied = denied_below(&view, |member| in_scope(&relative, member));
         let changed = view
             .changed_paths()
             .into_iter()
             .filter(|path| in_scope(&relative, path))
             .filter(|path| admits_data_path(close_cortexkit_data, &root, path))
+            .filter(|path| admits_member(denied.as_deref(), path))
             .map(|path| {
                 // The scan that supplies grep's candidates also records membership.
                 // A newly ignored file is no longer a member even if it still exists.
@@ -110,6 +117,7 @@ impl ViewScope {
         Some(Self {
             view,
             close_cortexkit_data,
+            denied,
             repair: None,
             relative,
             changed,
@@ -184,6 +192,7 @@ impl ViewScope {
             .into_iter()
             .filter(|path| in_scope(&self.relative, path))
             .filter(|path| admits_data_path(self.close_cortexkit_data, self.view.root(), path))
+            .filter(|path| admits_member(self.denied.as_deref(), path))
             .filter_map(|path| {
                 let (size, modified) = match self.changed.get(&path) {
                     Some(OnDisk::File(size, modified)) => (*size, *modified),
@@ -256,6 +265,7 @@ impl ViewScope {
             .filter(|record| {
                 admits_data_path(self.close_cortexkit_data, self.view.root(), &record.path)
             })
+            .filter(|record| admits_member(self.denied.as_deref(), &record.path))
             .map(|record: &PathRecord| {
                 (
                     record.path.as_slice(),
@@ -276,6 +286,37 @@ fn admits_data_path(close: bool, root: &Path, path: &[u8]) -> bool {
     !close
         || absolute(root, path)
             .is_some_and(|path| !crate::project_content::is_cortexkit_data_outside_carveouts(&path))
+}
+
+fn admits_member(denied: Option<&DeniedBelow>, path: &[u8]) -> bool {
+    denied.is_none_or(|denied| denied.entry_of_member(path).is_none())
+}
+
+/// What the call on this thread must leave out of `view`'s files under
+/// `sandbox.read_deny`, or `None` when that names nothing in the checkout.
+/// Each denied path in scope that the checkout holds files for is counted for
+/// the reply, whatever the call looks for: the count must not tell whether a
+/// denied file has a match.
+#[doc(hidden)]
+pub fn denied_below(
+    view: &CheckoutView,
+    in_scope: impl Fn(&[u8]) -> bool,
+) -> Option<Arc<DeniedBelow>> {
+    let deny = read_deny::current()?;
+    let denied = deny.below(view.root());
+    if denied.is_empty() {
+        return None;
+    }
+    let state = view.current_state();
+    for (entry, member) in denied.members() {
+        let member = member.as_bytes();
+        if in_scope(member)
+            && (state.position(member).is_some() || !state.directory(member).is_empty())
+        {
+            deny.note(entry);
+        }
+    }
+    Some(denied)
 }
 
 /// Whether checkout path `path` is `scope` itself or inside it.

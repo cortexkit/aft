@@ -17,7 +17,7 @@ use crate::data_layer::surfaces::DataCheckoutProbe;
 use crate::protocol::RawRequest;
 
 mod answer;
-pub(super) use answer::folder_readable;
+pub(super) use answer::{folder_readable, OpsGraph};
 pub(super) mod scope;
 
 /// The data layer's call-graph reader.
@@ -171,7 +171,7 @@ fn relative(root: &Path, file: &Path) -> Option<String> {
 /// The reader a call-graph command answers from: the root's checkout in the
 /// data layer. Each of `files` must be in the call graph. The view, when the data layer
 /// answers, must stay alive until the answer is built; pass it to
-/// [`failed_reads`] afterwards.
+/// [`OpsGraph::failed_reads`] afterwards.
 ///
 /// # Errors
 ///
@@ -365,17 +365,6 @@ pub(crate) fn grammar_gap(
         .skipped_parses()
         .get(relative.as_bytes())?;
     crate::data_layer::grammar::response(req_id, reason, &view.root().join(relative))
-}
-
-/// The error to send instead of an answer built while a read of the data
-/// layer's call graph failed: such a file was seen as absent.
-pub(crate) fn failed_reads(
-    req_id: &str,
-    operation: &str,
-    view: Option<&CheckoutView>,
-) -> Option<crate::protocol::Response> {
-    let error = read_failure(view?)?;
-    Some(crate::commands::callgraph_store_adapter::store_error_response(req_id, operation, error))
 }
 
 fn graph_read_error(
