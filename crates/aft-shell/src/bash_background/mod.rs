@@ -12,6 +12,8 @@ pub mod capture_cut;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;
+mod earlier_step_call;
+pub use earlier_step_call::EarlierStepCall;
 mod exit_observer;
 mod gc_cursor;
 mod gc_memo;
@@ -110,6 +112,9 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     log_route: Option<(u16, u32, u64)>,
+    // Only the Unix-only code that watches a job's copy of its folder reads it.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    earlier_step_calls: Vec<std::sync::Arc<EarlierStepCall>>,
     startup_steps: std::sync::Mutex<StartupSteps>,
     // Sample successful profile helper spawns without taking either receipt lock.
     #[cfg(unix)]
@@ -343,6 +348,14 @@ impl SpawnReceipt {
         self
     }
 
+    /// Name the earlier calls of this command's model step that may still
+    /// change files, so a build-server job can warn about its copy.
+    #[doc(hidden)]
+    pub fn with_earlier_step_calls(mut self, calls: Vec<std::sync::Arc<EarlierStepCall>>) -> Self {
+        self.earlier_step_calls = calls;
+        self
+    }
+
     #[doc(hidden)]
     pub fn bind_changed_files_deadline(
         &self,
@@ -373,6 +386,7 @@ impl SpawnReceipt {
             deadline,
             reply_clock: crate::blocking_wait::ReplyBudget::new(startup_started_at, None),
             log_route: None,
+            earlier_step_calls: Vec::new(),
             startup_steps: std::sync::Mutex::new(StartupSteps::new(startup_started_at)),
             #[cfg(unix)]
             profile_git_helpers: std::sync::atomic::AtomicUsize::new(0),
