@@ -189,6 +189,17 @@ fn parent_route<'a>(
         })
 }
 
+/// Whether the route is bound to the folder that core stamped on its scope, and
+/// not to one that only its carrier names.
+fn in_stamped_folder(identity: &RouteIdentity) -> bool {
+    identity
+        .scope
+        .as_ref()
+        .and_then(|stamp| stamp.workdir.as_deref())
+        .and_then(|folder| ProjectRootId::from_path(Path::new(folder)).ok())
+        .is_some_and(|folder| folder == identity.root)
+}
+
 /// Intercept before watcher restoration, catalogs, grant operations or tool dispatch.
 pub(super) fn intercept(identity: &RouteIdentity, envelope: &Value) -> bool {
     is_head_read_route(identity)
@@ -322,7 +333,18 @@ async fn dispatch_with_wait(
             return Err(Refusal::RouteNotAdmitted("operation"));
         }
         let stamp = route_checks(&identity)?;
-        let parent = parent_route(stamp, routes)?.clone();
+        let parent = match parent_route(stamp, routes) {
+            Ok(route) => route.clone(),
+            // A runner can close the head's route when it has the tool list, and
+            // opens the next one only for a tool call. This route then stands
+            // for it: core stamped it with the head's own live scope, and the
+            // rights come from that scope's stored policy. Grants that only a
+            // session host may use don't count, since Basal carries the route.
+            Err(_) if is_head_read_route(&identity) && in_stamped_folder(&identity) => {
+                identity.clone()
+            }
+            Err(refusal) => return Err(refusal),
+        };
         let control = control.cloned().ok_or_else(|| {
             Refusal::ParentNotAdmitted(
                 "cannot ask the daemon whether the parent scope is live".into(),
