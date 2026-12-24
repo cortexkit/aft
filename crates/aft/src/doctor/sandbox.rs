@@ -14,6 +14,15 @@ enum Problem {
     TooOld,
 }
 
+/// What the launcher's support answer says about this computer's sandbox.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Probe {
+    /// Landlock itself cannot be enforced, so no worker command runs.
+    landlock_unavailable: bool,
+    /// `None` when bubblewrap works, or failed in a way AFT has no advice for.
+    bubblewrap: Option<Problem>,
+}
+
 /// The findings for this computer. Nothing is run when the sandbox is off.
 #[cfg(target_os = "linux")]
 pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
@@ -21,21 +30,42 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
         let file = std::fs::File::open(home.join("cortexkit/aft.jsonc")).ok()?;
         aft_base::subc_config::read_bounded_config(file, 1024 * 1024).ok()
     });
-    findings(settings.as_deref(), probe, system)
+    findings(settings.as_deref(), || probe().unwrap_or_default(), system)
 }
 
 fn findings(
     settings: Option<&str>,
-    probe: impl FnOnce() -> Option<Problem>,
+    probe: impl FnOnce() -> Probe,
     system: impl FnOnce() -> System,
 ) -> Vec<Finding> {
     if sandbox_is_off(settings) {
         return Vec::new();
     }
-    match probe() {
-        Some(problem) => describe(problem, system()),
-        None => Vec::new(),
+    let probe = probe();
+    let mut found = Vec::new();
+    if probe.landlock_unavailable {
+        found.push(landlock_unavailable_finding());
     }
+    if let Some(problem) = probe.bubblewrap {
+        found.extend(describe(problem, system()));
+    }
+    found
+}
+
+/// Landlock missing stops every worker command, so its warning stands before
+/// bubblewrap's. Bubblewrap doesn't replace Landlock: the launcher applies
+/// Landlock inside bubblewrap too.
+fn landlock_unavailable_finding() -> Finding {
+    let reason = Evidence::new(
+        "reason",
+        EvidenceValue::Code("landlock_unavailable".to_owned()),
+    );
+    super::finding(
+        "sandbox.landlock_unavailable",
+        Severity::Warning,
+        "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.",
+        reason.into_iter().collect(),
+    )
 }
 
 /// What the advice depends on besides the problem itself.
@@ -129,7 +159,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
 /// Ask the sandbox launcher itself, in a process of its own. The quick doctor
 /// check has 10 seconds for everything.
 #[cfg(target_os = "linux")]
-fn probe() -> Option<Problem> {
+fn probe() -> Option<Probe> {
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
     let mut command = std::process::Command::new(std::env::current_exe().ok()?);
     command.args(["sandbox-launch", "--support"]);
@@ -145,16 +175,20 @@ fn probe() -> Option<Problem> {
     parse_support(&output.stdout)
 }
 
-/// `None` when bubblewrap works, and when it failed in a way for which AFT has
-/// no advice.
-fn parse_support(json: &str) -> Option<Problem> {
+/// `None` when the answer isn't a Linux support answer.
+fn parse_support(json: &str) -> Option<Probe> {
     let support: serde_json::Value = serde_json::from_str(json).ok()?;
-    match support["bubblewrap"].as_str()? {
+    let bubblewrap = match support["bubblewrap"].as_str()? {
         "missing" => Some(Problem::Missing),
         "blocked" => Some(Problem::Blocked),
         "too_old" => Some(Problem::TooOld),
         _ => None,
-    }
+    };
+    let landlock_unavailable = support["landlock_abi"].as_str() == Some("unsupported");
+    Some(Probe {
+        landlock_unavailable,
+        bubblewrap,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -217,8 +251,15 @@ mod tests {
         }
     }
 
+    fn probe_of(landlock_unavailable: bool, bubblewrap: Option<Problem>) -> Probe {
+        Probe {
+            landlock_unavailable,
+            bubblewrap,
+        }
+    }
+
     fn found(problem: Problem, system: System) -> Vec<(String, String)> {
-        findings(None, || Some(problem), || system)
+        findings(None, || probe_of(false, Some(problem)), || system)
             .iter()
             .map(|finding| {
                 assert_eq!(finding.severity(), Severity::Warning);
@@ -260,7 +301,48 @@ mod tests {
                 "{problem:?} ubuntu={restricted}"
             );
         }
-        assert!(findings(None, || None, || ubuntu(true)).is_empty());
+        assert!(findings(None, || probe_of(false, None), || ubuntu(true)).is_empty());
+    }
+
+    #[test]
+    fn landlock_unavailable_warns_first_and_alongside_bubblewrap() {
+        const TEXT: &str = "Workers can't run commands on this computer. AFT's sandbox needs Linux 5.13 or newer with Landlock switched on.";
+        let pairs = |probe: Probe| {
+            findings(None, || probe, || ubuntu(false))
+                .into_iter()
+                .map(|finding| {
+                    assert_eq!(finding.severity(), Severity::Warning);
+                    (finding.id().to_string(), finding.summary().to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            pairs(probe_of(true, None)),
+            vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())]
+        );
+        let alone = findings(None, || probe_of(true, None), System::default);
+        assert_eq!(alone[0].evidence()[0].name(), "reason");
+        assert_eq!(
+            alone[0].evidence()[0].value(),
+            &EvidenceValue::Code("landlock_unavailable".to_owned())
+        );
+
+        // Absent when Landlock is available, whether or not bubblewrap is.
+        for bubblewrap in [None, Some(Problem::Missing)] {
+            let without = findings(None, || probe_of(false, bubblewrap), || ubuntu(false));
+            assert!(without.iter().all(|finding| finding.id().as_str()
+                != "sandbox.landlock_unavailable"
+                && finding.summary() != TEXT));
+        }
+
+        // Both warnings stand, Landlock's first.
+        let mut both = vec![("sandbox.landlock_unavailable".to_owned(), TEXT.to_owned())];
+        both.extend(expected(
+            "Fonsos' commands are less protected on this computer. The program `bubblewrap` is missing. Install the package `bubblewrap` and run `ck doctor` again.",
+            false,
+        ));
+        assert_eq!(pairs(probe_of(true, Some(Problem::Missing))), both);
     }
 
     #[test]
@@ -296,7 +378,12 @@ mod tests {
             Some(r#"{"sandbox":{"profile":{"worker":"off","head":"credentials"}}}"#),
         ] {
             assert_eq!(
-                findings(on, || Some(Problem::Missing), System::default).len(),
+                findings(
+                    on,
+                    || probe_of(false, Some(Problem::Missing)),
+                    System::default
+                )
+                .len(),
                 2,
                 "{on:?}"
             );
@@ -312,8 +399,15 @@ mod tests {
             ("usable", None),
             ("failed", None),
         ] {
-            let json = serde_json::json!({ "bubblewrap": state }).to_string();
-            assert_eq!(parse_support(&json), problem);
+            for (abi, landlock_unavailable) in [("V7", false), ("V6", false), ("unsupported", true)]
+            {
+                let json =
+                    serde_json::json!({ "bubblewrap": state, "landlock_abi": abi }).to_string();
+                assert_eq!(
+                    parse_support(&json),
+                    Some(probe_of(landlock_unavailable, problem))
+                );
+            }
         }
         assert_eq!(parse_support("not json"), None);
         assert_eq!(parse_support("{}"), None);
