@@ -207,6 +207,8 @@ impl Listener {
         let follow_capture = aft_base::logging::capture_follower();
         #[cfg(windows)]
         let (worker_endpoint, worker_capability) = (endpoint.clone(), capability.clone());
+        #[cfg(windows)]
+        let closing = endpoint.clone();
         drop(_entered);
         if let Err(error) = std::thread::Builder::new()
             .name("aft-secret-listener".into())
@@ -221,6 +223,11 @@ impl Listener {
                     worker_endpoint,
                     worker_capability,
                 );
+                #[cfg(windows)]
+                let serve = async {
+                    serve.await;
+                    pipe_closed(&closing).await;
+                };
                 #[cfg(test)]
                 crate::logging::capture_log_lines_into(worker.logs.clone(), || {
                     runtime.block_on(serve)
@@ -586,6 +593,29 @@ async fn serve(
         }
     }
     shared.revoke();
+}
+
+/// Wait until Windows has removed the pipe, for at most a second. A dropped
+/// server first cancels its pending read or connect, and Mio closes the handle
+/// only when the runtime sees that cancellation. A runtime that ends before it
+/// would keep the pipe open for as long as AFT runs.
+#[cfg(windows)]
+async fn pipe_closed(endpoint: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    let name: Vec<u16> = endpoint.as_os_str().encode_wide().chain([0]).collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    // SAFETY: `name` ends with a zero and lives through the call. Without a
+    // free instance the call returns after the one millisecond.
+    while unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(name.as_ptr(), 1) } != 0
+        || io::Error::last_os_error().raw_os_error() != Some(ERROR_FILE_NOT_FOUND as i32)
+    {
+        if tokio::time::Instant::now() >= deadline {
+            crate::slog_debug!("local secret helper: its pipe is still open after a second");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 #[cfg(windows)]
