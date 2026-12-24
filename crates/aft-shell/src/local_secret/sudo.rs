@@ -674,12 +674,13 @@ mod execution {
         workdir: &Path,
         stdout: File,
         stderr_output: File,
+        give_way: bool,
     ) -> Result<Option<crate::posix_spawn::Child>> {
         let Some(handoff) = HANDOFF.with(|slot| slot.borrow_mut().take()) else {
             return Ok(None);
         };
         let log = handoff.approved.card_log();
-        start(handoff, command, workdir, stdout, stderr_output)
+        start(handoff, command, workdir, stdout, stderr_output, give_way)
             .map(Some)
             .map_err(|refusal| log.refused(CardEnd::StartFailed, refusal))
     }
@@ -690,6 +691,7 @@ mod execution {
         workdir: &Path,
         stdout: File,
         stderr_output: File,
+        give_way: bool,
     ) -> Result<crate::posix_spawn::Child> {
         if crate::local_secret::statement::quote_argv(&handoff.argv)? != command
             || handoff.argv.first().map(String::as_str)
@@ -729,9 +731,14 @@ mod execution {
             .stderr(Stdio::piped());
         use std::os::unix::process::CommandExt;
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setsid() < 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                // Only the child itself can do this: once sudo runs as root,
+                // AFT may no longer change its priority.
+                if give_way {
+                    crate::give_way::lower_forked_child();
                 }
                 Ok(())
             });
@@ -1404,14 +1411,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
-        assert!(spawn("normal bash", root.path(), out, err)
+        assert!(spawn("normal bash", root.path(), out, err, true)
             .unwrap()
             .is_none());
         let (launch, _, _owner) = handoff(b"tiny", argv);
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
-        let result =
-            with_handoff(launch, || spawn("different argv", root.path(), out, err)).unwrap();
+        let result = with_handoff(launch, || {
+            spawn("different argv", root.path(), out, err, true)
+        })
+        .unwrap();
         assert_eq!(result.unwrap_err().code(), "secret_not_approved");
         assert!(!pending());
     }
@@ -1758,7 +1767,7 @@ assert sys.stdin.buffer.read() == b''
         let out = std::fs::File::create(root.path().join("out")).unwrap();
         let err = std::fs::File::create(root.path().join("err")).unwrap();
         let mut child = execution::with_test_process(executable, observer, || {
-            with_handoff(launch, || spawn(&text, root.path(), out, err))
+            with_handoff(launch, || spawn(&text, root.path(), out, err, true))
         })
         .unwrap()
         .unwrap()
@@ -1767,6 +1776,41 @@ assert sys.stdin.buffer.read() == b''
         let _ = finish_capture(child.id());
         assert_eq!(execution::take_writes(child.id()), 0);
         assert!(std::fs::read(root.path().join("out")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sudo_commands_give_way_while_the_setting_is_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        for give_way in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let executable = root.path().join("sudo");
+            let script = "#!/usr/bin/python3\nimport os\nprint(os.nice(0))\n";
+            std::fs::write(&executable, script).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let argv = fake_argv();
+            let text = crate::local_secret::statement::quote_argv(&argv).unwrap();
+            let (launch, _, _owner) = handoff(b"never-send", argv);
+            let observer: Arc<dyn ProcessObserver> =
+                Arc::new(FakeObserver(Mutex::new(Some(observation()))));
+            let out = std::fs::File::create(root.path().join("out")).unwrap();
+            let err = std::fs::File::create(root.path().join("err")).unwrap();
+            let mut child = execution::with_test_process(executable, observer, || {
+                with_handoff(launch, || spawn(&text, root.path(), out, err, give_way))
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            let _ = child.wait();
+            let _ = finish_capture(child.id());
+            let nice = std::fs::read_to_string(root.path().join("out")).unwrap();
+            let expected = if give_way {
+                own.max(crate::give_way::NICE)
+            } else {
+                own
+            };
+            assert_eq!(nice.trim(), expected.to_string(), "give_way={give_way}");
+        }
     }
 
     #[test]
@@ -1815,6 +1859,7 @@ os.write(1, b'root custody accepted\n')
                     root.path(),
                     std::fs::File::create(root.path().join("out")).unwrap(),
                     std::fs::File::create(root.path().join("err")).unwrap(),
+                    true,
                 )
             })
         })
@@ -1874,7 +1919,7 @@ os.write(1, b'command ran\n')
             let observer: Arc<dyn ProcessObserver> =
                 Arc::new(FakeObserver(Mutex::new(Some(observation()))));
             let mut child = execution::with_test_process(executable, observer, || {
-                with_handoff(launch, || spawn(&text, root.path(), out, err))
+                with_handoff(launch, || spawn(&text, root.path(), out, err, true))
             })
             .unwrap()
             .unwrap()
@@ -1959,7 +2004,7 @@ mod real_sudo_proof {
         let out_path = root.join(format!("{name}.stdout"));
         let err_path = root.join(format!("{name}.stderr"));
         let mut child = with_handoff(launch, || spawn(&text, root,
-            std::fs::File::create(&out_path).unwrap(), std::fs::File::create(&err_path).unwrap()))
+            std::fs::File::create(&out_path).unwrap(), std::fs::File::create(&err_path).unwrap(), true))
             .unwrap_or_else(|error| panic!("{name}: pre-spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))
             .unwrap_or_else(|error| panic!("{name}: spawn refusal={error:?}; status=not_spawned writes=0 raw_stderr_total=0"))
             .unwrap_or_else(|| panic!("{name}: handoff was not consumed; status=not_spawned writes=0 raw_stderr_total=0"));

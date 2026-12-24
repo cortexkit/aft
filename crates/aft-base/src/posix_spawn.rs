@@ -173,6 +173,7 @@ fn discover() -> SpawnBackend {
         &command,
         true,
         false,
+        false,
         &PipeIo {
             gated_stdin: false,
             stdout: &null,
@@ -230,6 +231,7 @@ pub fn try_spawn(
     command: &Command,
     cleared: bool,
     disclaim: bool,
+    give_way: bool,
     io: &PipeIo<'_>,
 ) -> Option<io::Result<Child>> {
     if missing_capability().is_some() {
@@ -240,6 +242,7 @@ pub fn try_spawn(
         command,
         cleared,
         disclaim,
+        give_way,
         io,
         *BACKEND.get().unwrap().as_ref().unwrap(),
     ))
@@ -438,10 +441,26 @@ fn input(gated: bool) -> io::Result<(File, Option<File>)> {
     ))
 }
 
+/// A spawn call made on another thread while this one waits for it. The call
+/// holds raw pointers, which Rust would otherwise not let cross threads.
+#[cfg(target_os = "linux")]
+struct LentCall<F>(F);
+// SAFETY: only the borrowing thread touches the pointers' buffers during the
+// call, and they outlive it because the lender waits for the call to return.
+#[cfg(target_os = "linux")]
+unsafe impl<F> Send for LentCall<F> {}
+#[cfg(target_os = "linux")]
+impl<T, F: FnOnce() -> T> LentCall<F> {
+    fn run(self) -> T {
+        (self.0)()
+    }
+}
+
 fn spawn_native(
     command: &Command,
     cleared: bool,
     disclaim: bool,
+    give_way: bool,
     io: &PipeIo<'_>,
     functions: Functions,
 ) -> io::Result<Child> {
@@ -564,14 +583,30 @@ fn spawn_native(
         #[cfg(not(target_os = "macos"))]
         check((functions.closefrom)(&mut actions.0, 5))?;
         let mut pid = 0;
-        check(crate::process_spawn::posix_spawn(
-            &mut pid,
-            path.as_ptr(),
-            &actions.0,
-            &attr.0,
-            argv.as_ptr(),
-            env.as_ptr(),
-        ))?;
+        let spawn = || {
+            crate::process_spawn::posix_spawn(
+                &mut pid,
+                path.as_ptr(),
+                &actions.0,
+                &attr.0,
+                argv.as_ptr(),
+                env.as_ptr(),
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let result = if give_way {
+            let spawn = LentCall(spawn);
+            crate::give_way::create_lowered(|| spawn.run())
+        } else {
+            spawn()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let result = spawn();
+        check(result)?;
+        #[cfg(target_os = "linux")]
+        if give_way {
+            crate::give_way::lower_session(pid as u32);
+        }
         Ok(Child {
             handle: Handle::Native { pid, status: None },
             stdin: parent_stdin,
@@ -596,6 +631,7 @@ mod tests {
         let child = try_spawn(
             command,
             true,
+            false,
             false,
             &PipeIo {
                 gated_stdin: gated,
@@ -821,6 +857,7 @@ mod tests {
             let error = try_spawn(
                 &command,
                 true,
+                false,
                 false,
                 &PipeIo {
                     gated_stdin: false,

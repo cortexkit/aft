@@ -95,6 +95,10 @@ const fn default_bash_detach_on_user_message() -> bool {
     true
 }
 
+fn default_bash_give_way() -> bool {
+    true
+}
+
 pub(crate) const fn default_bash_watch_sync_max_ms() -> u64 {
     DEFAULT_BASH_WATCH_SYNC_MAX_MS
 }
@@ -861,6 +865,11 @@ pub struct BashConfig {
     /// least this long after the wait.
     #[serde(default = "default_bash_worker_wait_max_ms")]
     pub worker_wait_max_ms: u64,
+    /// User-only: start local commands at a lower CPU priority, so the person's
+    /// own apps get the processor first when the computer is busy. Read for each
+    /// command as it starts; running commands keep the priority they have.
+    #[serde(default = "default_bash_give_way")]
+    pub give_way: bool,
     /// Put Linux tool shells in transient user scopes when systemd is available.
     pub linux_scope: bool,
     /// User-only ceiling for daemon scopes, in seconds. Default: 86_400.
@@ -979,6 +988,7 @@ impl Default for BashConfig {
             db_schema_hints: true,
             watch_sync_max_ms: default_bash_watch_sync_max_ms(),
             worker_wait_max_ms: default_bash_worker_wait_max_ms(),
+            give_way: default_bash_give_way(),
             linux_scope: true,
             linux_scope_max_runtime_secs: DEFAULT_LINUX_SCOPE_MAX_RUNTIME_SECS,
             memory_limit_mib: None,

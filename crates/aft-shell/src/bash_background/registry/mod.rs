@@ -2136,6 +2136,9 @@ mod read_only_status;
 use read_only_status::{push_read_only_note, source_read_only_note_for};
 
 #[cfg(all(test, unix))]
+#[path = "../give_way_tests.rs"]
+mod give_way_tests;
+#[cfg(all(test, unix))]
 #[path = "../spawn_tests.rs"]
 mod spawn_tests;
 

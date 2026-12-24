@@ -605,6 +605,8 @@ impl BgTaskRegistry {
                     memory_monitor = Self::prepare_memory_limit(memory_limit_mib, &task_id)?;
                     return spawn_child(None);
                 }
+                #[cfg(target_os = "linux")]
+                self.weigh_task_scopes(&task_id, &env);
             }
             Ok(child)
         });

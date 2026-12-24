@@ -178,9 +178,10 @@ fn launch(
             Stdio::from(handles.clone_file(TaskArtifact::Stderr)?),
         ))
     };
+    let priority = crate::give_way::creation_flags(env);
     Ok(match local_call {
-        Some((job, _)) => start_suspended_in_job(aft, payload, job, output)?,
-        None => start(aft, &payload, output)?,
+        Some((job, _)) => start_suspended_in_job(aft, payload, job, priority, output)?,
+        None => start(aft, &payload, priority, output)?,
     })
 }
 
@@ -313,9 +314,10 @@ pub(super) fn payload(
 fn start(
     aft: &Path,
     payload: &[u8],
+    priority: u32,
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
-    let mut child = start_process(aft, 0, output)?;
+    let mut child = start_process(aft, priority, output)?;
     let wrote = child.stdin.take().expect("piped stdin").write_all(payload);
     if let Err(error) = wrote {
         let _ = child.kill();
@@ -338,11 +340,12 @@ fn start_suspended_in_job(
     aft: &Path,
     payload: Vec<u8>,
     job: &crate::local_secret::windows_job::WindowsJob,
+    priority: u32,
     output: impl Fn() -> io::Result<(Stdio, Stdio)>,
 ) -> io::Result<std::process::Child> {
     let mut child = start_process(
         aft,
-        windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+        windows_sys::Win32::System::Threading::CREATE_SUSPENDED | priority,
         output,
     )?;
     job.assign_keeping_suspended(&mut child)?;

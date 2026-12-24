@@ -458,6 +458,7 @@ mod tests {
                 &command,
                 true,
                 true,
+                false,
                 &crate::posix_spawn::PipeIo {
                     gated_stdin: false,
                     stdout: &output,

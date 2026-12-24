@@ -47,7 +47,7 @@ fn run(call: Call, script: &str) -> (Vec<String>, usize) {
         let started = execution::with_test_process(executable, observer, || {
             with_handoff(call.launch, || {
                 name_task("bash-sudo");
-                spawn(&text, root.path(), file("out"), file("err"))
+                spawn(&text, root.path(), file("out"), file("err"), true)
             })
         })
         .unwrap();

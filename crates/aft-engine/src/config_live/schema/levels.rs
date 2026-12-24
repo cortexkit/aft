@@ -71,6 +71,7 @@ fn approved_level(path: &str) -> Level {
         | "bash.db_schema_hints"
         | "bash.enabled"
         | "bash.env"
+        | "bash.give_way"
         | "bash.long_running_reminder_enabled"
         | "bash.memory_limit_mib"
         | "bash.project_filters"

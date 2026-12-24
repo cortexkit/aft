@@ -18,6 +18,7 @@
 /bash/env: all
 /bash/env/*: all
 /bash/foreground_wait_window_ms: all
+/bash/give_way: user
 /bash/host_fallback: all
 /bash/linux_scope: user
 /bash/linux_scope_max_runtime_secs: user

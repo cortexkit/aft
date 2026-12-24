@@ -92,6 +92,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "bash.foreground_wait_window_ms" => Some("Move to background after (milliseconds)"),
         "bash.watch_sync_max_ms" => Some("Maximum watch wait (milliseconds)"),
         "bash.worker_wait_max_ms" => Some("Maximum subagent wait (milliseconds)"),
+        "bash.give_way" => Some("Commands give way to your apps"),
         "bash.linux_scope" => Some("Linux command scopes"),
         "bash.linux_scope_max_runtime_secs" => Some("Command scope time limit (seconds)"),
         "bash.memory_limit_mib" => Some("Command memory limit (MiB)"),
