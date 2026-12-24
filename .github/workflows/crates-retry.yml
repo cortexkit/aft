@@ -56,7 +56,7 @@ jobs:
           bun-version-file: automation/.bun-version
           token: ${{ github.token }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Publish to crates.io
         working-directory: release-source

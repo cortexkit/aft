@@ -16,7 +16,7 @@ runs:
       with:
         python-version: "3.14"
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.100.1
     # Before the caches, whose keys depend on these compiler flags.
     - name: Hide build machine paths
       shell: bash

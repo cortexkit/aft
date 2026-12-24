@@ -3559,7 +3559,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
 
     def test_native_jobs_prepare_host_tools_and_rust_components_before_use(self) -> None:
         shard = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/integration-shard/action.yml"))
-        rust_action = "dtolnay/rust-toolchain@stable"
+        rust_action = "dtolnay/rust-toolchain@1.100.1"
         windows_rust = "./.github/actions/windows-unit-rust"
         windows_setup = workflow_gates.parse_workflow(str(REPO_ROOT / windows_rust / "action.yml"))
         for name, job in self.native_jobs():

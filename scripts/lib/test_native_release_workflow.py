@@ -512,10 +512,10 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(steps[2]["uses"], "./.github/actions/native-ci-state")
                 self.assertEqual(steps[2]["with"]["rust-target"], target)
                 self.assertIn("./.github/actions/windows-ci-defender", [step.get("uses") for step in steps])
-                rust = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                rust = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@1.100.1")
                 self.assertEqual(rust["with"]["targets"], target)
                 if job_id == "build-win32-arm64":
-                    self.assertEqual(rust["with"]["toolchain"], "stable-aarch64-pc-windows-msvc")
+                    self.assertEqual(rust["with"]["toolchain"], "1.100.1-aarch64-pc-windows-msvc")
                 if job_id == "e2e-win32-x64":
                     version = "${{ needs.build-win32-x64.outputs.rust_version }}"
                     self.assertEqual(steps[2]["with"]["rust-version"], version)
@@ -621,7 +621,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 job = workflow["jobs"][f"build-win32-{arch}"]
                 steps = job["steps"]
-                toolchain = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                toolchain = next(step for step in steps if step.get("uses") == "dtolnay/rust-toolchain@1.100.1")
                 self.assertIn("llvm-tools", toolchain["with"]["components"])
                 stage = next(i for i, step in enumerate(steps) if step.get("name") == "Stage the built binary for the existing artifact contract")
                 launcher = next(i for i, step in enumerate(steps) if "-p aft-mxc-launch" in step.get("run", ""))
@@ -736,7 +736,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                 if is_macos:
                     self.assertEqual(e2e["needs"], ["build-macos", "sign-macos"])
                     self.assertEqual(e2e["if"], "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true'")
-                    rust = next(step for step in e2e["steps"] if step.get("uses") == "dtolnay/rust-toolchain@stable")
+                    rust = next(step for step in e2e["steps"] if step.get("uses") == "dtolnay/rust-toolchain@1.100.1")
                     self.assertEqual(rust["with"]["toolchain"], "${{ needs.build-macos.outputs.rust_version }}")
                 else:
                     self.assertEqual(e2e["needs"], f"build-{platform}")
@@ -1152,7 +1152,7 @@ class ReleaseRehearsalWorkflowTests(unittest.TestCase):
         self.assertIn('node scripts/version-sync.mjs "$version"', sync)
         self.assertIn("cargo update -w", sync)
         self.assertNotIn("--offline", sync)
-        self.assertIn("dtolnay/rust-toolchain@stable", [step.get("uses") for step in steps])
+        self.assertIn("dtolnay/rust-toolchain@1.100.1", [step.get("uses") for step in steps])
         publish = next(step["run"] for step in steps if step.get("name") == "Rehearse crates.io publishing")
         self.assertEqual(
             publish,

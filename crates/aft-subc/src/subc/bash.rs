@@ -11585,6 +11585,9 @@ mod grant_path_tests {
         let ctx = super::super::test_support::test_ctx();
         ctx.update_config(|config| {
             config.project_root = Some(root.as_path().into());
+            // The checks list this session's task records, and other tests
+            // that run at the same time use the same session name.
+            config.storage_dir = Some(dir.path().join("storage"));
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
         });
         let executor = Arc::new(Executor::new());

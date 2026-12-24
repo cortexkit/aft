@@ -4,7 +4,7 @@ description: Install the native MSVC host toolchain for the current runner archi
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.100.1
       with:
         # Pin the ARM64 host, not just its target libraries. Cargo can then
         # build native test binaries without changing the archive's layout.

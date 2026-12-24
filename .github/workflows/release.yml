@@ -210,7 +210,7 @@ jobs:
           bun-version-file: .bun-version
           token: ${{ github.token }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Publish to crates.io
         run: bash scripts/publish-crates.sh "$GITHUB_REF_NAME"
@@ -264,7 +264,7 @@ jobs:
           bun-version-file: .bun-version
           token: ${{ github.token }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-unknown-linux-gnu
 
@@ -366,7 +366,7 @@ jobs:
           bun-version-file: .bun-version
           token: ${{ github.token }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -463,10 +463,10 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-pagefile
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           # Install a native ARM64 toolchain, not just ARM64 target libraries.
-          toolchain: stable-aarch64-pc-windows-msvc
+          toolchain: 1.100.1-aarch64-pc-windows-msvc
           targets: aarch64-pc-windows-msvc
           components: llvm-tools
 
@@ -653,7 +653,7 @@ jobs:
 
       - uses: ./.github/actions/windows-ci-pagefile
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-msvc
           components: llvm-tools
@@ -844,7 +844,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           toolchain: ${{ needs.build-macos.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
@@ -953,7 +953,7 @@ jobs:
           token: ${{ github.token }}
           no-cache: true
       - uses: ./.github/actions/windows-ci-defender
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           toolchain: ${{ needs.build-win32-x64.outputs.rust_version }}
           targets: x86_64-pc-windows-msvc
@@ -1021,7 +1021,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           toolchain: ${{ needs.build-linux-x64.outputs.rust_version }}
       - uses: ./.github/actions/setup-bun
@@ -1110,7 +1110,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/setup-node@v5
         with:
           node-version: "24"

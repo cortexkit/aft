@@ -13,11 +13,11 @@ runs:
     - uses: ./.github/actions/windows-ci-defender
       if: inputs.platform == 'windows'
 
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.100.1
       if: inputs.platform == 'linux'
       with:
         components: rust-analyzer
-    - uses: dtolnay/rust-toolchain@stable
+    - uses: dtolnay/rust-toolchain@1.100.1
       if: inputs.platform == 'macos'
       with:
         components: rustfmt, clippy, rust-analyzer
