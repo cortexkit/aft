@@ -336,12 +336,17 @@ fn valid_address(host: &str) -> bool {
             v6.is_multicast()
                 || matches!(
                     v6.segments(),
-                    // IPv4-compatible (::/96, with :: and ::1) and IPv4-mapped
-                    // (::ffff:0:0/96).
+                    // IPv4-compatible (::/96, with :: and ::1), IPv4-mapped
+                    // (::ffff:0:0/96) and IPv4-translated (::ffff:0:0:0/96).
                     [0, 0, 0, 0, 0, 0 | 0xffff, ..]
-                    // IPv4 behind a NAT64 translator (64:ff9b::/96) or a 6to4
-                    // tunnel (2002::/16), then link-local (fe80::/10).
+                    | [0, 0, 0, 0, 0xffff, 0, ..]
+                    // IPv4 behind a NAT64 translator (64:ff9b::/96, and
+                    // 64:ff9b:1::/48 for local ones).
                     | [0x64, 0xff9b, 0, 0, 0, 0, ..]
+                    | [0x64, 0xff9b, 1, ..]
+                    // IPv4 behind a Teredo (2001::/32) or 6to4 (2002::/16)
+                    // tunnel, then link-local (fe80::/10).
+                    | [0x2001, 0, ..]
                     | [0x2002, ..]
                     | [0xfe80..=0xfebf, ..]
                 )
