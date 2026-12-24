@@ -189,7 +189,6 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &args,
             &permission,
             None,
-            CardCheck::Tap,
             false,
             Some((&f.ctx, advertised)),
         )
@@ -219,7 +218,6 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             &args,
             &grant,
             None,
-            CardCheck::Tap,
             false,
             Some((&f.ctx, true)),
         )
@@ -261,7 +259,6 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
             &args,
             permission,
             None,
-            CardCheck::Tap,
             false,
             Some((&f.ctx, advertised)),
         )
@@ -328,7 +325,6 @@ fn offer_with_change(
                 &args,
                 &permission,
                 None,
-                CardCheck::Tap,
                 false,
                 Some((&f.ctx, true)),
             )
@@ -440,7 +436,6 @@ async fn sandbox_escape_always_offers_nothing_once_its_proof_is_stale() {
         &args,
         &permission,
         None,
-        CardCheck::Tap,
         false,
         Some((&f.ctx, true)),
     )
@@ -657,8 +652,6 @@ async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
     let _transport_guard = TestTransportGuard::lock().await;
     for verified in [false, true] {
         let f = fixture(FakeCingulate::up());
-        f.ctx
-            .update_config(|cfg| cfg.approvals.card_check = CardCheck::TapAndCheck);
         f.fake.state.lock().unwrap().sandbox_escape_always = true;
         let release_answer = Arc::new(Notify::new());
         let awaiting = Arc::new(Notify::new());
@@ -673,6 +666,20 @@ async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
         gate.drain_for_test();
         let identity = head(&f);
         let (first, args, grant_id) = analyzed_plan(&f, &identity);
+        let Prep::Ask(filed) = escape::prepare(
+            &f.ctx.db().unwrap(),
+            &identity,
+            "bash",
+            &args,
+            &escape::requested_permission(&first).unwrap(),
+            None,
+            false,
+            Some((&f.ctx, true)),
+        )
+        .unwrap() else {
+            panic!("card should file")
+        };
+        demand_check(&f, &filed.key);
         let call = held_call(&f, &identity, args);
         let id = call.request_id.clone();
         let _attached = late_result_bus::readers::TestAttachment::new("el_1", true);

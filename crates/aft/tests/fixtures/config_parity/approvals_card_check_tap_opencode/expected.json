@@ -1,8 +1,5 @@
 {
   "aft_search_registered": true,
-  "approvals": {
-    "card_check": "tap"
-  },
   "disabled_tools": [
     "aft_delete",
     "aft_move"

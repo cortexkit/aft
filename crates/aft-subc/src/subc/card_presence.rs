@@ -1,16 +1,15 @@
 //! Which cards ask for "Verify it's you", and who decides that.
 //!
-//! AFT's own setting `approvals.card_check` asks for the check on every card
-//! filed through this module: outside files and folders, shell commands,
-//! folder requests from another computer and sandbox escapes. Saved secrets,
-//! ssh, Git keys and sudo file other cards and never use this module.
+//! This module files the everyday cards: outside files and folders, shell
+//! commands, folder requests from another computer and sandbox escapes. While
+//! Cingulate lists `card-check-setting/v1`, AFT marks them `everyday: true`
+//! and Cingulate adds the check if the person chose it there. AFT never asks
+//! for it. Saved secrets, ssh, Git keys and sudo file cards of another kind,
+//! which never use this module.
 //!
-//! While Cingulate lists `card-check-setting/v1`, the person's choice there
-//! applies instead. AFT then marks these same cards `everyday: true` and
-//! Cingulate adds the check. `tap` is AFT's default, so `tap_and_check` was
-//! always chosen by the person and is still sent beside the mark.
+//! Earlier versions asked for the check themselves, with `require_presence`.
+//! A card of theirs that is still open keeps that rule until it ends.
 use super::{sandbox_escape, ConsentCall, ConsentError, ConsentTransport};
-use aft_base::config::CardCheck;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::{future::Future, pin::Pin};
@@ -32,25 +31,10 @@ pub fn required(request: &Value) -> bool {
     request.get("require_presence").and_then(Value::as_bool) == Some(true)
 }
 
-pub(in crate::subc) fn set(request: &mut Value, check: CardCheck) {
-    if check == CardCheck::TapAndCheck {
-        request["require_presence"] = Value::Bool(true);
-    }
-}
-
-pub(super) fn matches(request: &Value, check: CardCheck) -> bool {
-    match check {
-        CardCheck::Tap => request.get("require_presence").is_none(),
-        CardCheck::TapAndCheck => required(request),
-    }
-}
-
-pub(in crate::subc) fn accepts(request: &Value, record: &Value, check: CardCheck) -> bool {
-    if required(request) {
-        record.get("presence").and_then(Value::as_str) == Some("verified")
-    } else {
-        check == CardCheck::Tap
-    }
+/// Whether an answer meets the rule its card was filed with. Cingulate alone
+/// decides for a card without `require_presence`.
+pub(super) fn accepts(request: &Value, record: &Value) -> bool {
+    !required(request) || record.get("presence").and_then(Value::as_str) == Some("verified")
 }
 
 pub(in crate::subc) fn is_everyday(request: &Value) -> bool {
