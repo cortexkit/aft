@@ -268,6 +268,10 @@ Allow subagents to run background bash. Default true because workers are multi-t
 
 Detach a `wait: true` bash call when a new user message arrives. Default true. Set false to keep the wait blocking; a message containing the literal `&detach` still forces detachment, the token is stripped before delivery and the rest of the message is preserved; a token-only message becomes `(requested background detach)`. Project-safe. Applies to sessions that start after the change.
 
+## bash.match_unreadable_text
+
+OpenCode 2 only. When AFT cannot read a shell command, compare its text with your permission rules instead of always asking. Default false. User-only; project config is ignored. When it is on, a denied command that is built from variables or read from a file can run without a question.
+
 ## bash.db_schema_hints
 
 Append AFT read-only database schema hints after missing-table or missing-column errors. SQLite on Unix only; supported literal database paths only. Project-safe.

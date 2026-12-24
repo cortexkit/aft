@@ -9,22 +9,63 @@ use super::super::{
 use super::operands::PathWord;
 use super::{
     basename, collect_redirect_targets_with, external_target, file_operands, literal_path_target,
-    node_text, permission_tree, program_name, redirect_operation, same_external_target,
-    ExecutableNames, Part, PathArgTarget, ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS,
-    FILE_COMMANDS, LINK_MAKERS,
+    may_name_outside_path, node_text, path_arg_target, permission_tree, program_name,
+    redirect_operation, same_external_target, Directories, ExecutableNames, Part, PathArgTarget,
+    ProcessPath, ReadExemption, RedirectTarget, CWD_COMMANDS, FILE_COMMANDS, LINK_MAKERS,
 };
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
 use std::path::Path;
 use tree_sitter::Node;
 
+/// Whether the line leaves the variables that a path can start with as they
+/// are. A folder change sets `PWD`, but not `HOME`.
+#[derive(Clone, Copy)]
+pub(super) struct KnownVars {
+    home: bool,
+    home_and_pwd: bool,
+}
+
+impl KnownVars {
+    pub(super) const ALL: Self = Self {
+        home: true,
+        home_and_pwd: true,
+    };
+    const NONE: Self = Self {
+        home: false,
+        home_and_pwd: false,
+    };
+
+    /// Use the whole tree: a loop or function can run a change written later
+    /// before a command that relies on the starting HOME and PWD.
+    pub(super) fn after(self, nodes: &[Node<'_>], source: &str) -> Self {
+        let unchanged =
+            |names: &[&str]| !nodes.iter().any(|&node| changes_vars(node, source, names));
+        Self {
+            home: self.home && unchanged(&["HOME"]),
+            home_and_pwd: self.home_and_pwd && unchanged(&["HOME", "PWD"]),
+        }
+    }
+}
+
 pub(super) struct Recovery<'a> {
     pub(super) project_root: &'a Path,
     pub(super) read_exemption: Option<ReadExemption<'a>>,
     pub(super) names: ExecutableNames,
+    /// The folder in which the line starts.
+    pub(super) start: Option<&'a Path>,
+}
+
+/// Whether the entry for the folder in which the line starts names `path` too:
+/// the folder itself and the files directly in it. A folder below it has its
+/// own entry, because a rule can deny only that one.
+fn named_by_start(path: &Path, start: &Path) -> bool {
+    path == start || (path.parent() == Some(start) && !path.is_dir())
 }
 
 impl Recovery<'_> {
+    /// The targets, and more folders for the host, or `None` when a folder of
+    /// the line can be missing from both.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn known_targets<'tree>(
         &self,
@@ -35,8 +76,8 @@ impl Recovery<'_> {
         syntax: ShellSyntax,
         input_tail: bool,
         depth: usize,
-        trust_directory_vars: bool,
-    ) -> Vec<AccessGrant> {
+        known_vars: KnownVars,
+    ) -> (Vec<AccessGrant>, Option<Directories>) {
         let nodes = heredoc::preorder(root);
         if nodes
             .iter()
@@ -44,10 +85,9 @@ impl Recovery<'_> {
             .filter_map(|node| node.child_by_field_name("name"))
             .any(|name| node_text(source, name) == "POSIXLY_CORRECT")
         {
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        let trust_directory_vars =
-            trust_directory_vars && directory_vars_unchanged(nodes.iter().copied(), source);
+        let known_vars = known_vars.after(&nodes, source);
         // A translation can change the argv of its command or where its
         // redirect points, not the words in an independent statement.
         let locale_quotes: Vec<_> = nodes
@@ -60,6 +100,22 @@ impl Recovery<'_> {
                 .get(locale_quotes.partition_point(|&start| start < node.start_byte()))
                 .is_some_and(|&start| start < node.end_byte())
         };
+        // A path such as `../a` has a known place up to the first folder change.
+        let moves = |node: &Node<'_>| {
+            let name = node.child_by_field_name("name");
+            name.is_some_and(|name| CWD_COMMANDS.contains(&node_text(source, name)))
+        };
+        let first_move = commands
+            .iter()
+            .filter(|&node| moves(node))
+            .map(Node::start_byte)
+            .min();
+        let cwd_at = |node: Node<'_>| {
+            (first_move.is_none_or(|at| node.start_byte() <= at))
+                .then_some(self.start)
+                .flatten()
+        };
+        let mut folders = Some(Directories::default());
         let mut targets: Vec<AccessGrant> = Vec::new();
         let mut report = |target, operation, exemption| {
             let grant = match target {
@@ -94,7 +150,7 @@ impl Recovery<'_> {
             // A redirect and the words after it can look like separate arguments
             // in the tree even when Bash would read them as one word.
             let Some(mut args) = redirect_args::arguments(command, source) else {
-                return Vec::new();
+                return (Vec::new(), None);
             };
             let Some(head_node) = command.child_by_field_name("name") else {
                 continue;
@@ -102,19 +158,23 @@ impl Recovery<'_> {
             if has_locale_quote(head_node) {
                 // A translated command name could name a shell builtin that
                 // changes how the rest of the line is parsed.
-                return Vec::new();
+                return (Vec::new(), None);
             }
+            args.extend(heredoc_args.get(&command).into_iter().flatten().copied());
+            let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
             let Some(head) = decode_literal_word(node_text(source, head_node)) else {
+                if self.hides_file_command(&words) {
+                    folders = None;
+                }
                 continue;
             };
-            args.extend(heredoc_args.get(&command).into_iter().flatten().copied());
             let translated =
                 has_locale_quote(command) || args.iter().copied().any(has_locale_quote);
-            let words: Vec<_> = args.iter().map(|&node| node_text(source, node)).collect();
             if aliases_may_expand(syntax, &head, &words, translated) {
-                return Vec::new();
+                return (Vec::new(), None);
             }
             if translated {
+                folders = None;
                 continue;
             }
             let in_function = std::iter::successors(command.parent(), Node::parent)
@@ -129,6 +189,9 @@ impl Recovery<'_> {
             if functions.contains(head.as_str())
                 || (self.names.fold_case && !basename(&head).is_ascii())
             {
+                if self.hides_file_command(&words) {
+                    folders = None;
+                }
                 continue;
             }
             let program = program_name(basename(&head), self.names);
@@ -191,12 +254,43 @@ impl Recovery<'_> {
                     for path in created_links::link_paths_for_refusal(&program, &words) {
                         report(PathArgTarget::Path(path), AccessOperation::Write, None);
                     }
+                    // `ln /srv/a b`: the place of `b` is not known here, but `a` is.
+                    for word in created_links::checked_ln_words(&words) {
+                        let PathArgTarget::Path(path) = literal_word_target(&word) else {
+                            continue;
+                        };
+                        let target =
+                            external_target(self.project_root, &path, AccessOperation::Write, None);
+                        if let (Some(folders), Some(target)) = (&mut folders, target) {
+                            folders.add(&target);
+                        }
+                    }
+                }
+            }
+            let mut follows = is_file_command(&program) || CWD_COMMANDS.contains(&program.as_ref());
+            if follows {
+                let exemption = (program == "cat").then_some(self.read_exemption).flatten();
+                let named = if program == "ln" {
+                    created_links::checked_ln_words(&words)
+                } else {
+                    words.iter().map(|&word| word.to_owned()).collect()
+                };
+                for word in &named {
+                    self.name_expanded(word, cwd_at(command), known_vars, exemption, &mut folders);
                 }
             }
             for folder in
-                folder_options::write_folders_for_refusal(&program, &words, trust_directory_vars)
+                folder_options::write_folders_for_refusal(&program, &words, known_vars.home_and_pwd)
             {
                 use folder_options::FolderWord::*;
+                let named: &[String] = match &folder {
+                    Raw(raw) | Parent(raw) => std::slice::from_ref(raw),
+                    Chain(words) => words,
+                    _ => &[],
+                };
+                for word in named {
+                    self.name_expanded(word, cwd_at(command), known_vars, None, &mut folders);
+                }
                 let mut write = |target| report(target, AccessOperation::Write, None);
                 match folder {
                     Raw(raw) => write(literal_word_target(&raw)),
@@ -238,6 +332,7 @@ impl Recovery<'_> {
                         None,
                     );
                 }
+                follows |= !readable.delegated(command).is_empty();
                 for script in readable
                     .delegated(command)
                     .iter()
@@ -250,9 +345,18 @@ impl Recovery<'_> {
                             None,
                         );
                     }
-                    for target in
-                        self.delegated_targets(script, syntax, depth + 1, trust_directory_vars)
-                    {
+                    let known_vars = if script.changes_directory_vars {
+                        KnownVars::NONE
+                    } else {
+                        known_vars
+                    };
+                    let (known, script_folders) = {
+                        let start = cwd_at(command).filter(|_| script.same_directory);
+                        let inner = Recovery { start, ..*self };
+                        inner.delegated_targets(script, syntax, depth + 1, known_vars)
+                    };
+                    folders = Directories::both(folders, script_folders);
+                    for target in known {
                         let place = match ProcessPath::granted(&target) {
                             Some(place) => PathArgTarget::process(place),
                             None => PathArgTarget::Path(target.path),
@@ -261,12 +365,20 @@ impl Recovery<'_> {
                     }
                 }
             }
+            if !follows && self.hides_file_command(&words) {
+                folders = None;
+            }
         }
 
         for node in nodes
             .into_iter()
             .filter(|&node| node.kind() == "file_redirect" && !has_locale_quote(node))
         {
+            let mut cursor = node.walk();
+            for word in node.named_children(&mut cursor) {
+                let word = node_text(source, word);
+                self.name_expanded(word, cwd_at(node), known_vars, None, &mut folders);
+            }
             collect_redirect_targets_with(source, node, &literal_word_target, &mut |target| {
                 let (place, input_only, descriptor) = match target {
                     RedirectTarget::Path {
@@ -285,7 +397,95 @@ impl Recovery<'_> {
                 report(place, redirect_operation(reads_only), self.read_exemption);
             });
         }
-        targets
+        (targets, folders)
+    }
+
+    /// Name the folder of a relative path, or of a word that the shell expands,
+    /// with the rule of a readable line. The folder is not a target, because the refusal of
+    /// outside paths checks only literal words of a line like this.
+    fn name_expanded(
+        &self,
+        word: &str,
+        cwd: Option<&Path>,
+        known_vars: KnownVars,
+        exemption: Option<ReadExemption<'_>>,
+        folders: &mut Option<Directories>,
+    ) {
+        if let Some(literal) = decode_literal_word(word) {
+            let (Some(cwd), Some(folders)) = (cwd, folders) else {
+                return;
+            };
+            if let (false, PathArgTarget::Path(path)) = (
+                literal.starts_with('/'),
+                literal_path_target(&literal, Some(cwd)),
+            ) {
+                let target =
+                    external_target(self.project_root, &path, AccessOperation::Read, exemption);
+                if let Some(target) = target.filter(|_| !named_by_start(&path, cwd)) {
+                    folders.add(&target);
+                }
+            }
+            return;
+        }
+        let uses_home = word.starts_with('~') || word.contains("$HOME") || word.contains("${HOME");
+        let uses_pwd = word.contains("$PWD") || word.contains("${PWD");
+        // The rule reads `/srv/{a,b}` as one name.
+        let plain = word.replace("${HOME}", "").replace("${PWD}", "");
+        let known = (known_vars.home || !uses_home)
+            && (known_vars.home_and_pwd || !uses_pwd)
+            && !plain.contains('{');
+        let paths = match path_arg_target(word, cwd) {
+            PathArgTarget::Path(path) if known => vec![path],
+            PathArgTarget::Paths(paths, process) if known && process.is_empty() => paths,
+            _ => {
+                if may_name_outside_path(&without_expansions(word), self.project_root) {
+                    *folders = None;
+                }
+                return;
+            }
+        };
+        let Some(folders) = folders else {
+            return;
+        };
+        for path in paths {
+            if cwd.is_some_and(|cwd| named_by_start(&path, cwd)) {
+                continue;
+            }
+            if let Some(target) =
+                external_target(self.project_root, &path, AccessOperation::Read, exemption)
+            {
+                folders.add(&target);
+            }
+        }
+    }
+
+    /// Whether a program that this scan does not follow, such as `strace`, can
+    /// start a command that writes files and gets an outside path. The words
+    /// of `find -exec cp {} /srv/a` are such a command too.
+    fn hides_file_command(&self, words: &[&str]) -> bool {
+        let names_outside = |words: &[&str]| {
+            let words: Vec<_> = words.iter().map(|word| without_expansions(word)).collect();
+            may_name_outside_path(&words.join(" "), self.project_root)
+        };
+        // The words after the first use of a name have the words after each later one.
+        let mut seen = std::collections::HashSet::new();
+        names_outside(words)
+            && words.iter().enumerate().any(|(at, word)| {
+                let Some(word) = decode_literal_word(word) else {
+                    return false;
+                };
+                let rest = &words[at + 1..];
+                let program = program_name(basename(&word), self.names);
+                let writes = || {
+                    is_file_command(&program)
+                        || !folder_options::write_folders_for_refusal(&program, rest, false)
+                            .is_empty()
+                };
+                !matches!(program.as_ref(), "cd" | "source" | ".")
+                    && seen.insert(program.to_string())
+                    && writes()
+                    && names_outside(rest)
+            })
     }
 
     fn delegated_targets(
@@ -293,22 +493,22 @@ impl Recovery<'_> {
         script: &indirect::Script,
         syntax: ShellSyntax,
         depth: usize,
-        trust_directory_vars: bool,
-    ) -> Vec<AccessGrant> {
+        known_vars: KnownVars,
+    ) -> (Vec<AccessGrant>, Option<Directories>) {
         if depth > indirect::MAX_DEPTH {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some((tree, repaired)) = permission_tree(&script.code) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let source = repaired.as_deref().unwrap_or(&script.code);
         let root = tree.root_node();
         let syntax = script.syntax.unwrap_or(syntax);
         if !readability::trusted_boundaries(root, source, syntax) {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some((commands, heredoc_args)) = heredoc_args::permission_commands(root) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         self.known_targets(
             root,
@@ -318,35 +518,94 @@ impl Recovery<'_> {
             syntax,
             script.input_tail,
             depth,
-            trust_directory_vars,
+            known_vars,
         )
     }
 }
 
-/// Use the whole tree: a loop or function can run a change written later
-/// before a command that relies on the starting HOME and PWD.
-pub(super) fn directory_vars_unchanged<'tree>(
-    nodes: impl IntoIterator<Item = Node<'tree>>,
-    source: &str,
-) -> bool {
-    !nodes.into_iter().any(|node| match node.kind() {
+fn is_file_command(program: &str) -> bool {
+    FILE_COMMANDS.contains(&program) || LINK_MAKERS.contains(&program)
+}
+
+/// `word` with a `$` for each expansion, so that `/owner` in `$(a)/owner` does
+/// not look like the start of a path. The value in `${x:-/srv}` stays.
+fn without_expansions(word: &str) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    let mut open = 0_usize;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '`'
+            || ["$(", "<(", ">("]
+                .iter()
+                .any(|start| rest.starts_with(start))
+        {
+            let end = if ch == '`' {
+                rest[1..].find('`').map(|at| at + 2)
+            } else {
+                closing_parenthesis(rest)
+            };
+            let Some(end) = end else {
+                out.push_str(rest);
+                break;
+            };
+            out.push('$');
+            rest = &rest[end..];
+        } else if let Some(inner) = rest.strip_prefix("${") {
+            let end = inner
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+                .unwrap_or(inner.len());
+            let (name, tail) = inner.split_at(end);
+            out.push_str(if name == "HOME" { "$HOME" } else { "$" });
+            if let Some(value) = tail.trim_start_matches(':').strip_prefix(['-', '=', '+']) {
+                out.push(' ');
+                open += 1;
+                rest = value;
+            } else if let Some(end) = tail.find('}') {
+                rest = &tail[end + 1..];
+            } else {
+                out.push_str(tail);
+                break;
+            }
+        } else {
+            if ch == '}' && open > 0 {
+                open -= 1;
+            } else {
+                out.push(ch);
+            }
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn closing_parenthesis(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    text.char_indices().find_map(|(at, ch)| {
+        depth += i32::from(ch == '(') - i32::from(ch == ')');
+        (ch == ')' && depth == 0).then_some(at + 1)
+    })
+}
+
+/// Whether `node` can change one of the variables `names`.
+fn changes_vars(node: Node<'_>, source: &str, names: &[&str]) -> bool {
+    match node.kind() {
         "variable_assignment" | "for_statement" => node
             .child_by_field_name(if node.kind() == "for_statement" {
                 "variable"
             } else {
                 "name"
             })
-            .is_some_and(|name| directory_var(node_text(source, name))),
+            .is_some_and(|name| names.contains(&node_text(source, name))),
         "declaration_command" | "unset_command" => {
             let mut cursor = node.walk();
-            changes_directory_vars(source, node.named_children(&mut cursor))
+            declares_one_of(source, node.named_children(&mut cursor), names)
         }
-        "command" => command_changes_directory_vars(node, source),
+        "command" => command_changes_vars(node, source, names),
         _ => false,
-    })
+    }
 }
 
-fn command_changes_directory_vars(node: Node<'_>, source: &str) -> bool {
+fn command_changes_vars(node: Node<'_>, source: &str, names: &[&str]) -> bool {
     let Some(mut name) = node
         .child_by_field_name("name")
         .and_then(|name| decode_literal_word(node_text(source, name)))
@@ -354,7 +613,7 @@ fn command_changes_directory_vars(node: Node<'_>, source: &str) -> bool {
         return false;
     };
     if CWD_COMMANDS.contains(&name.as_str()) {
-        return true;
+        return names.contains(&"PWD");
     }
     if !(matches!(name.as_str(), "builtin" | "command") || declares_variables(&name)) {
         return false;
@@ -374,8 +633,8 @@ fn command_changes_directory_vars(node: Node<'_>, source: &str) -> bool {
             name = next;
         }
     }
-    CWD_COMMANDS.contains(&name.as_str())
-        || declares_variables(&name) && changes_directory_vars(source, args)
+    CWD_COMMANDS.contains(&name.as_str()) && names.contains(&"PWD")
+        || declares_variables(&name) && declares_one_of(source, args, names)
 }
 
 fn declares_variables(name: &str) -> bool {
@@ -385,20 +644,20 @@ fn declares_variables(name: &str) -> bool {
     )
 }
 
-fn changes_directory_vars<'tree>(source: &str, args: impl Iterator<Item = Node<'tree>>) -> bool {
+fn declares_one_of<'tree>(
+    source: &str,
+    args: impl Iterator<Item = Node<'tree>>,
+    names: &[&str],
+) -> bool {
     args.filter(|arg| arg.kind() != "variable_assignment")
         .any(|arg| {
             decode_literal_word(node_text(source, arg)).is_none_or(|value| {
                 let name = value
                     .split_once('=')
                     .map_or(value.as_str(), |(name, _)| name);
-                directory_var(name.strip_suffix('+').unwrap_or(name))
+                names.contains(&name.strip_suffix('+').unwrap_or(name))
             })
         })
-}
-
-fn directory_var(name: &str) -> bool {
-    matches!(name, "HOME" | "PWD")
 }
 
 fn aliases_may_expand(

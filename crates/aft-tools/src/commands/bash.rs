@@ -1588,6 +1588,7 @@ fn conservative_powershell_permission_asks(
         always: Vec::new(),
         reason: None,
         unreadable: false,
+        directories: None,
         copy_budget_only: false,
         targets: Vec::new(),
     }]
@@ -2194,6 +2195,13 @@ mod tests {
         };
         assert_eq!(target.path, canonical_source);
         assert_eq!(target.operation, AccessOperation::Read);
+        assert_eq!(
+            unreadable[0].directories,
+            Some(crate::bash_permissions::Directories {
+                directories: vec![source_pattern.clone()],
+                savable_directories: vec![source_pattern.clone()],
+            })
+        );
         assert!(!permissions_granted_cover(
             &unreadable,
             std::slice::from_ref(&source_pattern)
@@ -2301,8 +2309,14 @@ mod tests {
         asks: &[crate::bash_permissions::PermissionAsk],
         context: &str,
     ) {
-        let response =
+        let mut response =
             crate::bash_permissions::permission_required(context, context, asks.to_vec());
+        // The folders have their own field. They must not change the ask for the command.
+        for ask in response.data["asks"].as_array_mut().unwrap() {
+            let ask = ask.as_object_mut().unwrap();
+            ask.remove("directories");
+            ask.remove("savable_directories");
+        }
         assert_eq!(
             response.data["asks"],
             json!([{"kind": "bash", "patterns": ["*"], "always": [], "unreadable": true}]),
@@ -2629,6 +2643,7 @@ mod tests {
             always: vec![folder.clone()],
             reason: None,
             unreadable: false,
+            directories: None,
             copy_budget_only: false,
             targets: vec![target],
         };

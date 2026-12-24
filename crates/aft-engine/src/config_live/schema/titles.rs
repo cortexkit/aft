@@ -85,6 +85,7 @@ pub(super) fn title(path: &str) -> Option<&'static str> {
         "bash.host_fallback" => Some("Fall back to host shell"),
         "bash.subagent_background" => Some("Subagent background commands"),
         "bash.detach_on_user_message" => Some("Stop waiting on new message"),
+        "bash.match_unreadable_text" => Some("Check unreadable commands by text"),
         "bash.db_schema_hints" => Some("Database schema hints"),
         "bash.long_running_reminder_enabled" => Some("Running command reminders"),
         "bash.long_running_reminder_interval_ms" => Some("Reminder interval (milliseconds)"),

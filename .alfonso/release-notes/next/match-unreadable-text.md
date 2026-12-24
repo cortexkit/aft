@@ -1,0 +1,2 @@
+- OpenCode: with the new setting `bash.match_unreadable_text` (off by default), AFT compares a shell command that it can't fully read with your own permission rules, and asks less often.
+- If `file_access.outside_project` is `refuse`, AFT now also refuses a shell command that it can't fully read when the command starts in a folder outside the project, or when it names such a path after a launcher such as `timeout` or `env`. Before, AFT asked you about these commands.
