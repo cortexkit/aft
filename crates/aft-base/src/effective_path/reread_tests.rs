@@ -1,17 +1,47 @@
 use super::replace_folders;
 use std::path::PathBuf;
 
+/// `path` after the registry changed from `before` to `now`, with `:` between
+/// the folders.
+fn replaced(path: &str, before: &str, now: &str) -> String {
+    let folders = |text: &str| text.split(':').map(PathBuf::from).collect::<Vec<_>>();
+    let path = std::env::join_paths(folders(path)).unwrap();
+    let changed = replace_folders(&path, &folders(before), &folders(now)).unwrap();
+    std::env::split_paths(&changed)
+        .map(|folder| folder.to_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
 #[test]
 fn a_changed_registry_path_replaces_only_its_own_folders() {
-    let folder = |name: &str| PathBuf::from(name);
-    let path = std::env::join_paths(["shims", "Windows", "Old", "extra"]).unwrap();
-    let before = ["Windows", "Old"].map(folder);
-    let now = ["WINDOWS/", "New", "extra", "New"].map(folder);
-    let changed = replace_folders(&path, &before, &now).unwrap();
     assert_eq!(
-        std::env::split_paths(&changed).collect::<Vec<_>>(),
-        ["shims", "Windows", "extra", "New"].map(folder)
+        replaced(
+            "shims:Windows:Old:extra",
+            "Windows:Old",
+            "WINDOWS/:New:extra:New"
+        ),
+        "shims:Windows:New:extra"
     );
+}
+
+/// The first folder with a program of a name wins, so the order counts.
+#[test]
+fn a_new_or_moved_folder_gets_its_place_of_the_registry() {
+    for (before, now, expected) in [
+        // An installer that puts itself first, in the middle, or last.
+        ("A:B", "New:A:B", "shims:New:A:B:extra"),
+        ("A:B", "A:New:B", "shims:A:New:B:extra"),
+        ("A:B", "A:B:New", "shims:A:B:New:extra"),
+        ("A:B", "B:A", "shims:B:A:extra"),
+        ("A:B", "B:New:A", "shims:B:New:A:extra"),
+        ("A:B", "New", "shims:New:extra"),
+        ("A:B", "A:B", "shims:A:B:extra"),
+    ] {
+        assert_eq!(replaced("shims:A:B:extra", before, now), expected, "{now}");
+    }
+    // What started AFT put `B` first. A new folder doesn't change that.
+    assert_eq!(replaced("B:shims:A", "A:B", "A:B:New"), "B:shims:A:New");
 }
 
 #[cfg(windows)]
