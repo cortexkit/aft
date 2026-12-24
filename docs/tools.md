@@ -1346,6 +1346,13 @@ Call graph and data-flow analysis across the workspace.
 | `trace_to_symbol` | Shortest call path from one symbol to another. Needs `toSymbol` (and `toPath` to disambiguate). |
 | `trace_data` | Follow a value through assignments and parameters. Needs `expression`. |
 
+`path` can name a file in a different Git repository. AFT then needs approval for that
+repository's folder, as `aft_search` does, and answers from the call graph of that repository.
+The first call can give `callgraph_building`. AFT keeps the graphs of the four other
+repositories that were used last in memory. Each call that opens or uses another repository removes
+the unused graphs of older ones. A graph that AFT builds or uses stays until a later call. Your
+home folder, the root of a disk, and a folder without Git are refused.
+
 ```json
 // Find everything that would break if processPayment changes
 {
