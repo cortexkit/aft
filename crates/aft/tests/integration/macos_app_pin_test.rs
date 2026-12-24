@@ -46,6 +46,7 @@ async fn pinned_executable_app_daemon_survives_replacement_and_restores_its_pin(
     assert_eq!(std::fs::read_link(&gh).unwrap(), pinned.join(PROGRAM));
 
     // The next version's program is damaged, so running it by mistake fails.
+    std::fs::remove_file(next.join(PROGRAM)).unwrap();
     std::fs::write(next.join(PROGRAM), "not a program").unwrap();
     std::fs::remove_dir_all(&app).unwrap();
     std::fs::rename(&next, &app).unwrap();

@@ -65,7 +65,7 @@ fn standard_home_write_denies(home: &Path) -> impl Iterator<Item = PathBuf> + '_
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn deny_macos_strict_writes(
+pub(super) fn finish_macos_strict(
     profile: &mut SandboxProfile,
     home: &Path,
     configured_read_denies: Vec<PathBuf>,
@@ -74,6 +74,11 @@ pub(super) fn deny_macos_strict_writes(
     profile
         .write_deny
         .extend(HOME_SESSION_STARTUP_CONTROLS.map(|path| home.join(path)));
+    // A task's `gh` leads to the pinned app, which lies in the private storage
+    // and not in the task's own folder like a pinned bare program.
+    let program = crate::pinned_executable::path().ok();
+    let app = program.and_then(|path| crate::pinned_executable::app_folder(&path));
+    profile.data_policy.read_allow.extend(app);
 }
 
 #[cfg(target_os = "linux")]
