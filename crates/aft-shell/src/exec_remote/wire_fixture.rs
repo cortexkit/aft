@@ -132,10 +132,11 @@ pub enum UploadCancel {
 }
 
 /// Records in one burst of [`Script::GatedOutput`]. A reader that has stopped
-/// can hold the 128 records of its last pass, and its subscription buffers 128
-/// more. The burst is larger than both together, so it always overflows.
+/// can hold the 128 records of its last pass, and its subscription buffers
+/// `EVENT_BUFFER` more. The burst is larger than both together, so it always
+/// overflows.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub const OUTPUT_BURST: u64 = 300;
+pub const OUTPUT_BURST: u64 = 200 + super::client::EVENT_BUFFER as u64;
 
 // Several scenarios are constructed only by Unix remote-bash tests, but
 // the same fixture interpreter also serves portable wire tests on Windows.
