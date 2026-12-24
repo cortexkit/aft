@@ -882,7 +882,7 @@ mod tests {
                 .env_remove("no_proxy")
                 .env_remove("NO_PROXY")
                 .env_remove("all_proxy")
-                .env("ALL_PROXY", "socks5://127.0.0.1:0")
+                .env("ALL_PROXY", "socks5://127.0.0.1:1")
                 .output()
                 .unwrap();
             assert!(
@@ -896,7 +896,7 @@ mod tests {
         }
 
         let cache = tempfile::tempdir().unwrap();
-        // The proxy's port is unusable. A name that isn't this computer's is
+        // Nothing listens on the proxy's port. A name that isn't this computer's is
         // needed, because connections to this computer never go through a proxy.
         // The error distinguishes the chosen route from a direct connect.
         let error = super::provision_pinned_files(

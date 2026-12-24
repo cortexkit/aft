@@ -3,6 +3,7 @@ use rustls::pki_types::pem::PemObject as _;
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 use std::process::Child;
 use std::process::ChildStdin;

@@ -89,7 +89,11 @@ fn a_company_proxy_gets_only_the_servers_name_and_never_a_key() {
         let to_443 = format!("CONNECT {HOST}:443 HTTP/1.1");
         assert_eq!(
             company.requests(),
-            [&to_443, &format!("CONNECT {HOST}:8443 HTTP/1.1"), &to_443]
+            [
+                to_443.clone(),
+                format!("CONNECT {HOST}:8443 HTTP/1.1"),
+                to_443
+            ]
         );
         let seen = company.everything_seen();
         let contains = |text: &[u8]| seen.windows(text.len()).any(|part| part == text);
