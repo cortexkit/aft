@@ -3,6 +3,7 @@
 
 mod support;
 
+use secret_rules::scope::{SecretScope, UseTarget};
 use secret_rules::{
     apply_target_edits, authority_matches_connect, canonical_host, check_admissible,
     encode_for_location, evaluate_redirect, evaluate_request_with_connect, mentions_label_loose,
@@ -70,6 +71,41 @@ fn a1_audit_vectors() {
 }
 
 #[test]
+fn sc1_accepted_scope_vectors() {
+    run_group("secret_rules_scope.json", "SC1");
+}
+
+#[test]
+fn sc2_refused_scope_vectors() {
+    run_group("secret_rules_scope.json", "SC2");
+}
+
+#[test]
+fn sc3_scope_match_vectors() {
+    run_group("secret_rules_scope.json", "SC3");
+}
+
+#[test]
+fn sc4_scopes_without_a_port_keep_their_bytes() {
+    run_group("secret_rules_scope.json", "SC4");
+}
+
+#[test]
+fn m1_address_vectors() {
+    run_group("secret_rules_address.json", "M1");
+}
+
+#[test]
+fn m3_address_redirect_vectors() {
+    run_group("secret_rules_address.json", "M3");
+}
+
+#[test]
+fn m4_address_authority_vectors() {
+    run_group("secret_rules_address.json", "M4");
+}
+
+#[test]
 fn every_acceptance_group_has_vectors() {
     support::check_groups_present();
 }
@@ -106,6 +142,8 @@ fn run(case: &Value) -> Result<Value, String> {
         Some("scrub") => run_scrub(case),
         Some("scrub_stream") => run_scrub_stream(case),
         Some("audit") => run_audit(case),
+        Some("scope") => run_scope(case),
+        Some("scope_match") => run_scope_match(case),
         other => Err(format!("unknown case kind {other:?}")),
     }
 }
@@ -483,6 +521,51 @@ fn run_audit(case: &Value) -> Result<Value, String> {
     let parsed: Value = serde_json::from_str(&json).unwrap();
     let leaked = !key.is_empty() && support::discloses(&key, json.as_bytes());
     Ok(json!({ "record": parsed, "leaked": leaked }))
+}
+
+fn case_scope(case: &Value) -> Result<Result<SecretScope, &'static str>, String> {
+    let kind = support::string(&case["scope_kind"]);
+    let parsed = match support::string(&case["form"]).as_str() {
+        "input" => SecretScope::parse_input(&kind, &case["scope"]),
+        "stored" => SecretScope::decode_stored(&kind, &case["scope"]),
+        other => return Err(format!("bad scope form {other}")),
+    };
+    Ok(parsed.map_err(|err| err.code()))
+}
+
+/// The canonical form, as JSON or (when the case expects `bytes`) as the exact
+/// serialized text.
+fn run_scope(case: &Value) -> Result<Value, String> {
+    let scope = match case_scope(case)? {
+        Ok(scope) => scope,
+        Err(code) => return Ok(json!({ "refused": code })),
+    };
+    let canonical = scope.to_value();
+    // What is stored must read back as the same scope.
+    let kind = support::string(&case["scope_kind"]);
+    if SecretScope::decode_stored(&kind, &canonical).as_ref() != Ok(&scope) {
+        return Err(format!("canonical form does not decode: {canonical}"));
+    }
+    Ok(if case["expect"].get("bytes").is_some() {
+        json!({ "bytes": canonical.to_string() })
+    } else {
+        json!({ "canonical": canonical })
+    })
+}
+
+fn run_scope_match(case: &Value) -> Result<Value, String> {
+    let scope = case_scope(case)??;
+    let target = &case["target"];
+    let port = target["port"]
+        .as_u64()
+        .and_then(|port| port.try_into().ok());
+    let matched = scope.matches(UseTarget::ApiKey {
+        scheme: &support::string(&target["scheme"]),
+        host: &support::string(&target["host"]),
+        port: port.ok_or("bad target port")?,
+        path: &support::string(&target["path"]),
+    });
+    Ok(json!({ "match": matched }))
 }
 
 /// The request trace of one vector case, for the harness tests.

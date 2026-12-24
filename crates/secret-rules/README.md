@@ -19,6 +19,9 @@ vectors are the acceptance artifact, the Rust tests only drive them.
 | `audit` | A1 | audit record v1 |
 | `scope` | vault multi-host scopes | strict input parse, stored decode, literal target matching and pinned PSL identity |
 
+`vectors/secret_rules_scope.json` holds the vault scope cases and
+`vectors/secret_rules_address.json` the proxy-side cases for IP addresses.
+
 Vector file names are the contract: each group has committed inputs and
 expected outputs, so a behavior change shows up as a vector diff rather than
 as a silently rewritten test.
@@ -42,10 +45,35 @@ sent order, exact-rule singletons, duplicates, and then the public suffix policy
 `ScopeRefusal::code()` maps refusals to `invalid_params` or `limit_exceeded`.
 Successful scopes emit canonical fields through `to_value()`.
 
-`decode_stored` instead requires canonical order and both fields in emitted
-rules, treats empty prefixes as absent, and never consults the PSL. `matches`
-compares one concrete `UseTarget` without decoding paths, for both legacy and
-extended scopes. These vault rules are separate from the existing proxy wire
+A rule (the single `host`/`path_prefix` form or an entry of `rules`) may also
+name:
+
+- **One port.** `port` is an integer from 1 to 65535 beside `host`; absent means
+  443. There are no ranges or lists. Input may spell out 443, but `to_value()`
+  never writes it, so scopes without a port keep their bytes. Rules are ordered
+  by host, then prefix, then port number (443 when absent), and two rules that
+  differ only in the port are different rules.
+- **An IP address as `host`,** in one spelling only: dotted decimal IPv4 without
+  leading zeros (`192.0.2.10`), or compressed lower-case IPv6 (RFC 5952)
+  without brackets (`2001:db8::1`). Every other spelling is refused, never
+  translated, including names made only of numbers, such as `127.1` or `0x7f.1`,
+  which resolvers read as addresses. An address takes no `*.`, and the public
+  suffix policy doesn't apply to it. Private networks are allowed. These are
+  refused: `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16`, `224.0.0.0/4`,
+  `255.255.255.255`, `::`, `::1`, `fe80::/10`, `ff00::/8`, and IPv6 addresses
+  that carry an IPv4 address (`::/96`, `::ffff:0:0/96`,
+  `::ffff:0:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2001::/32`,
+  `2002::/16`).
+
+`origin` and `origins` have neither: a login origin is a name on port 443.
+
+`decode_stored` instead requires canonical order and both `host` and
+`path_prefix` in emitted rules, refuses an explicit port 443, treats empty
+prefixes as absent, and never consults the PSL. `matches` compares one concrete
+`UseTarget` without decoding paths, for both legacy and extended scopes. The
+target's port must equal the rule's, and an address matches only in the spelling
+above. The proxy side (`target`, `redirect`, `LabelRule`) writes IPv6 hosts in
+brackets, as in a URL, so a caller removes them for a `UseTarget`. These vault rules are separate from the existing proxy wire
 normalization in `target`. For the vault's `admin.secret_put` operation, callers
 omit null legacy optional fields before parsing. For `secret.deposit` requests
 from the phone, callers preserve field presence even when a value is null.
