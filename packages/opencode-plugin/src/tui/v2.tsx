@@ -190,7 +190,7 @@ async function fetchStatus(
   rpc: AftRpcClient,
   sessionID: string | undefined,
   passive?: { signal: AbortSignal },
-): Promise<AftStatusSnapshot> {
+): Promise<Record<string, unknown>> {
   const input = sessionID ? { sessionID } : {};
   const response = await rpc.getStatus(passive ? { ...input, passive: true } : input, {
     ...(context.location ? { location: context.location } : {}),
@@ -199,7 +199,7 @@ async function fetchStatus(
   // Transport failures can resolve instead of rejecting. Startup and config
   // error snapshots are successful responses and must still reach both slots.
   if (passive && response.success === false) throw new Error("Passive status read failed");
-  return coerceAftStatus(response);
+  return response;
 }
 
 export function subscribeV2StatusRefresh(
@@ -235,7 +235,7 @@ function createSessionStatus(scope: StatusScope, rpc: AftRpcClient) {
       try {
         const next = await fetchStatus(scope, rpc, scope.sessionID, { signal: controller.signal });
         // Publish even when another read is due: progress events can be continuous.
-        if (!disposed) setSnapshot(next);
+        if (!disposed) setSnapshot((previous) => coerceAftStatus(next, previous));
       } catch {
         // Keep the last snapshot. A queued invalidation still gets its turn.
       }
@@ -377,7 +377,7 @@ async function showStatusDialog(
   sessionID: string | undefined,
 ): Promise<void> {
   try {
-    const status = await fetchStatus(context, rpc, sessionID);
+    const status = coerceAftStatus(await fetchStatus(context, rpc, sessionID));
     await context.ui.dialog.alert({
       title: "AFT Status",
       message: formatStatusDialogMessage(status),

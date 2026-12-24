@@ -240,6 +240,50 @@ describe("coerceAftStatus", () => {
     });
   });
 
+  test("a busy LSP manager preserves only the previous diagnostic counts", () => {
+    const previous = coerceAftStatus({
+      ...baseResponse,
+      status_bar: { errors: 0, warnings: 4, todos: 6 },
+    });
+    const busy = {
+      diagnostics: "pending",
+      diagnostics_reason: "lsp_manager_busy",
+      errors: null,
+      warnings: null,
+      todos: 7,
+    };
+    const response = { status_bar: null, status_bar_values: busy, lsp_servers: null };
+    const next = coerceAftStatus(response, previous);
+    const standalone = coerceAftStatus(response);
+    expect(standalone.status_bar_values).toEqual({ todos: 7 });
+    expect(next).toEqual({
+      ...standalone,
+      status_bar_values: { errors: 0, warnings: 4, todos: 7 },
+    });
+
+    // A second busy sample can have no counts at all. Don't carry the old TODOs.
+    const again = coerceAftStatus({ status_bar_values: { ...busy, todos: null } }, next);
+    expect(again.status_bar_values).toEqual({ errors: 0, warnings: 4 });
+  });
+
+  test("disabled diagnostics and other unknown states break the chain of known counts", () => {
+    const previous = coerceAftStatus({ status_bar_values: { errors: 1, warnings: 0 } });
+    const busy = { diagnostics: "pending", diagnostics_reason: "lsp_manager_busy", todos: 7 };
+    for (const values of [
+      { ...busy, disabled_categories: ["diagnostics"] },
+      { ...busy, diagnostics_reason: "applicability_unknown" },
+      { diagnostics: "no_language_server" },
+      { diagnostics: "producer_missing" },
+    ]) {
+      const next = coerceAftStatus({ status_bar_values: values }, previous);
+      expect(next.status_bar_values?.errors).toBeUndefined();
+      expect(next.status_bar_values?.warnings).toBeUndefined();
+      expect(coerceAftStatus({ status_bar_values: busy }, next).status_bar_values).toEqual({
+        todos: 7,
+      });
+    }
+  });
+
   test("omits unproven health categories instead of coercing them to zero", () => {
     const status = coerceAftStatus({
       ...baseResponse,

@@ -248,17 +248,28 @@ function readCompression(value: unknown): StatusCompression | undefined {
   };
 }
 
-function readStatusBar(value: unknown): StatusBar | undefined {
+function readStatusBar(value: unknown, previous?: StatusBar): StatusBar | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   const bar = asRecord(value);
   const disabled = Array.isArray(bar.disabled_categories)
     ? bar.disabled_categories.filter((key): key is string => typeof key === "string")
     : [];
-  const errors = readOptionalNumber(bar.errors);
-  const warnings = readOptionalNumber(bar.warnings);
-  const todos = readOptionalNumber(bar.todos);
   const noLanguageServer = bar.diagnostics === "no_language_server";
   const producerMissing = bar.diagnostics === "producer_missing";
+  // Only lock contention skips an otherwise valid sample. Other unknown or
+  // disabled states must still clear the displayed diagnostics.
+  const fallback =
+    bar.diagnostics_reason === "lsp_manager_busy" &&
+    !noLanguageServer &&
+    !producerMissing &&
+    !disabled.includes("diagnostics") &&
+    !previous?.diagnostics &&
+    !previous?.disabled_categories?.includes("diagnostics")
+      ? previous
+      : undefined;
+  const errors = readOptionalNumber(bar.errors) ?? fallback?.errors ?? null;
+  const warnings = readOptionalNumber(bar.warnings) ?? fallback?.warnings ?? null;
+  const todos = readOptionalNumber(bar.todos);
   const diagnosticsGaps = Array.isArray(bar.diagnostics_gaps)
     ? bar.diagnostics_gaps
         .map(asRecord)
@@ -344,7 +355,11 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(decimals)} ${units[unitIndex]}`;
 }
 
-export function coerceAftStatus(response: Record<string, unknown>): AftStatusSnapshot {
+/** Only a passive reader for the same Location and session may supply `previous`. */
+export function coerceAftStatus(
+  response: Record<string, unknown>,
+  previous?: AftStatusSnapshot | null,
+): AftStatusSnapshot {
   const features = asRecord(response.features);
   const outsideProject = asRecord(features.file_access).outside_project;
   const searchIndex = asRecord(response.search_index);
@@ -447,7 +462,10 @@ export function coerceAftStatus(response: Record<string, unknown>): AftStatusSna
     },
     compression: readCompression(response.compression),
     status_bar: readStatusBar(response.status_bar),
-    status_bar_values: readStatusBar(response.status_bar_values),
+    status_bar_values: readStatusBar(
+      response.status_bar_values,
+      previous?.status_bar ?? previous?.status_bar_values,
+    ),
     message: readString(response.message, ""),
     ...(typeof response.config_error === "string" && response.config_error.length > 0
       ? { config_error: response.config_error }

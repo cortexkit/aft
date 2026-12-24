@@ -12,6 +12,7 @@ type Read = {
   input: unknown;
   options: Options;
   reply(errors: number): void;
+  busy(): void;
   reject(): void;
   resolveFailure(): void;
 };
@@ -35,6 +36,19 @@ async function mount(name: string) {
         options,
         reply: (errors) =>
           resolve({ cache_role: "main", status_bar: { errors, warnings: 0, todos: 0 } }),
+        busy: () =>
+          resolve({
+            cache_role: "main",
+            search_index: { status: "ready", files: 43 },
+            status_bar: null,
+            status_bar_values: {
+              diagnostics: "pending",
+              diagnostics_reason: "lsp_manager_busy",
+              errors: null,
+              warnings: null,
+              todos: 7,
+            },
+          }),
         reject: () => reject(new Error("server reloading")),
         resolveFailure: () => resolve({ success: false, message: "transport unavailable" }),
       });
@@ -110,6 +124,7 @@ async function mount(name: string) {
       const text = view.captureCharFrame();
       assert.equal(/AFT E(\d+) W0/.exec(text)?.[1], footerErrors?.toString(), text);
       assert.equal(/Errors\s+(\d+)/.exec(text)?.[1], sidebarErrors?.toString(), text);
+      return text;
     },
   };
 }
@@ -139,6 +154,13 @@ try {
     trailing[failure]();
     await a.frame(1, 1);
   }
+  a.next().busy();
+  const busy = await a.frame(1, 1);
+  assert.match(busy, /AFT E1 W0 \| T7/);
+  assert.match(busy, /Warnings\s+0\b/);
+  assert.match(busy, /TODOs\s+7\b/);
+  assert.match(busy, /Files\s+43\b/);
+  await a.emit("statusInvalidated", "one");
   a.next().reply(2);
   await a.frame(2, 2);
   a.setSidebar(undefined);
@@ -155,9 +177,13 @@ try {
   a.setFooter("two");
   a.counts(1, 1);
   await a.frame();
+  other.busy();
+  assert.match(await a.frame(), /AFT E\? W\? \| T7/); // No counts from session one.
+  await a.emit("statusInvalidated", "two");
+  const retry = a.next("two");
   a.setFooter("one");
   a.next().reply(3);
-  other.reply(4);
+  retry.reply(4);
   await a.frame(3, 4);
   old.reply(99);
   await a.frame(3, 4);
@@ -194,6 +220,9 @@ try {
   b.counts(1, 0);
   b.setLocation({ directory: "/other", workspaceID: "B" });
   await b.frame();
+  b.next().busy();
+  assert.match(await b.frame(), /AFT E\? W\? \| T7/); // No counts from the old Location.
+  await b.emit("statusInvalidated", "one");
   b.next().reply(21);
   await b.frame(21);
   b.setFooter(undefined);
