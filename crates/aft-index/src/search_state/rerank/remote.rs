@@ -115,6 +115,11 @@ impl RerankBackend for RemoteReranker {
             json!({"model": self.model, "query": query, "documents": documents, "top_n": docs.len()})
         };
         let send = |header: Option<HeaderValue>, remaining: Duration| {
+            if !aft_base::read_deny::may_send() {
+                return Err(RerankError::Unavailable(
+                    aft_base::read_deny::NOT_SENT.into(),
+                ));
+            }
             let mut request = client.post(format!("{}/rerank", self.endpoint)).json(&body);
             if let Some(header) = header {
                 request = request.header(AUTHORIZATION, header);

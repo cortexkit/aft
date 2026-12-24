@@ -11,6 +11,7 @@ use crate::policy_path::{
 };
 use crate::protocol::Response;
 
+use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
 
 impl AppContext {
@@ -40,6 +41,19 @@ impl AppContext {
             return None;
         }
         super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// `sandbox.read_deny` as published at the time of asking, not as a
+    /// request on the asking thread started with.
+    #[doc(hidden)]
+    pub fn read_deny_source(&self) -> super::confinement::read_deny::Source {
+        let config = std::sync::Arc::clone(&self.config);
+        std::sync::Arc::new(move || {
+            let config = config
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (config.sandbox.read_deny.clone(), home_folder())
+        })
     }
 
     /// Apply the regular read policy to a discovered outline leaf, reusing its
@@ -116,13 +130,6 @@ impl AppContext {
                 || registry.is_session_owned_scratch_path(session, identity)
         }) || registry.is_readable_task_path(session, identity)
     }
-}
-
-fn home_folder() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
 }
 
 // Recheck positive ownership matches. A replacement link must not inherit

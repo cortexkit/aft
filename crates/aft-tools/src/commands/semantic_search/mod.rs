@@ -153,7 +153,7 @@ use crate::semantic_index::{
     EmbeddingModel, QueryBudget, SemanticIndex, SemanticResult,
 };
 use crate::symbols::{Range, Symbol, SymbolKind};
-use checkout_gaps::CheckoutSemanticGaps;
+use checkout_gaps::{data_meaning_search, CheckoutSemanticGaps};
 use exact_lane::lexical_candidate_exactness;
 #[cfg(test)]
 use exact_lane::normalize_exact_phrase;
@@ -5253,7 +5253,8 @@ fn run_engine_ranking(
     drop(fusion_cost);
     let rerank_cost = telemetry::CostPhase::start("rerank");
     let rerank_note = waits::timed(waits::SearchWait::Rerank, || {
-        rerank::rerank_canonical_head(
+        rerank::rerank_page(
+            ctx,
             &mut page.reply,
             page_request.offset(),
             page_request.top_k(),
@@ -7757,34 +7758,6 @@ fn embed_query_for_data(
     let _cost = telemetry::CostPhase::start("embedding");
     let dimension = crate::commands::data_search::MeaningIndex::Data(meaning).dimension();
     embed_query_for_dimension(query, ctx, dimension, meaning.synapse_default_pin())
-}
-
-/// The semantic lane's candidates from the data layer's meaning plane, and
-/// what the answer could not cover: files still waiting for vectors while a
-/// fill is under way, or the plane's store failing to read.
-fn data_meaning_search(
-    meaning: &crate::commands::data_search::DataMeaning,
-    query_vector: &[f32],
-    fetch_limit: usize,
-    include: &dyn Fn(&Path) -> bool,
-) -> (Vec<SemanticResult>, Option<CheckoutSemanticGaps>) {
-    match crate::commands::data_search::MeaningIndex::Data(meaning).search_filtered(
-        query_vector,
-        fetch_limit,
-        include,
-    ) {
-        Ok(results) => (
-            results,
-            (!meaning.complete()
-                || !meaning.coverage().skipped_parses.is_empty()
-                || meaning.coverage().past_cap > 0)
-                .then(|| CheckoutSemanticGaps::from_data(meaning)),
-        ),
-        Err(error) => (
-            Vec::new(),
-            Some(CheckoutSemanticGaps::unavailable(error.to_string())),
-        ),
-    }
 }
 
 fn search_index_ready(ctx: &AppContext) -> bool {

@@ -371,6 +371,26 @@ pub(super) fn predicate() -> impl Fn(&Path) -> bool {
     }
 }
 
+/// Count for the reply the denied paths whose files meaning search left out,
+/// among those in the folder the search was asked for.
+pub(super) fn note_denied(meaning: &crate::commands::data_search::DataMeaning) {
+    let Some(denied) = read_deny::current() else {
+        return;
+    };
+    let root = meaning.snapshot.root();
+    for (entry, member) in denied.below(root).members() {
+        let path = root.join(member);
+        let in_scope = SCOPE.with_borrow(|scope| match scope {
+            None => true,
+            Some(Scope::Folder(folder)) => contains(folder, &path),
+            Some(Scope::File(_)) => false,
+        });
+        if in_scope && meaning.snapshot.left_out(&denied, entry) {
+            denied.note(entry);
+        }
+    }
+}
+
 pub(super) fn filters() -> PathFilters {
     SCOPE.with_borrow(|scope| match scope {
         None => PathFilters::default(),

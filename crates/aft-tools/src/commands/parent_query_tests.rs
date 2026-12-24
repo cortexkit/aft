@@ -1397,8 +1397,13 @@ fn a_parent_folders_search_reads_its_childrens_stored_vectors_and_fills_none() {
     // A session of its own filled alpha's vectors; nothing filled beta's.
     let alpha_fill = {
         let _git = crate::test_env::hermetic_git_env_guard();
-        crate::data_layer::surfaces::fill_root(&root.join("alpha"), &storage, &semantic)
-            .expect("alpha's fill")
+        crate::data_layer::surfaces::fill_root(
+            &root.join("alpha"),
+            &storage,
+            &semantic,
+            Arc::new(Default::default),
+        )
+        .expect("alpha's fill")
     };
     assert!(alpha_fill.chunks > 0, "{alpha_fill:?}");
 

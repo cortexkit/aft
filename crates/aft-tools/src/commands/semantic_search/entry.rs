@@ -10,6 +10,12 @@ pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // Direct library callers do not have the binary's startup registration.
     crate::commands::register_external_search();
     let _read_deny = ctx.read_deny_guard();
+    // This search can also rerank in another repository, whose context
+    // doesn't know this session's setting.
+    let (started, setting) = (ctx.config(), ctx.read_deny_source());
+    let _only_while = crate::context::confinement::read_deny::send_only_while(move || {
+        setting().0 == started.sandbox.read_deny
+    });
     if crate::context::confinement::read_deny::current().is_some()
         && req.params["path"]
             .as_str()

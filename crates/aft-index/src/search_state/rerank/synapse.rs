@@ -167,6 +167,11 @@ impl RerankBackend for SynapseReranker {
             docs,
             deadline,
             |params| {
+                if !aft_base::read_deny::may_send() {
+                    return Err(RerankError::Unavailable(
+                        aft_base::read_deny::NOT_SENT.into(),
+                    ));
+                }
                 transport
                     .call("rerank.score", params, deadline)
                     .map_err(transport_error)

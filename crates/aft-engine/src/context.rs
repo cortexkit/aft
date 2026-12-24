@@ -5434,16 +5434,16 @@ impl AppContext {
         if slot.as_ref().is_none_or(|checkout| {
             checkout.root() != root || checkout.checkout().planes() != planes
         }) {
-            let executor = self.callgraph_executor.lock().clone();
             *slot = match crate::data_layer::runtime::DataCheckout::open_bound(
                 &root,
                 &self.storage_dir(),
-                executor,
+                self.callgraph_executor.lock().clone(),
                 planes,
                 self.background_callgraph_refresh_allowed(),
             ) {
                 Ok(checkout) => {
                     *self.data_bind_failure.lock() = None;
+                    checkout.follow_read_deny(self.read_deny_source());
                     // Status pushes follow the data layer's builds and
                     // refreshes. Only a context its transport owns can push.
                     let context = self

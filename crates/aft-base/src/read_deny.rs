@@ -20,6 +20,9 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+mod live;
+pub use live::{may_send, send_only_while, Live, SendGuard, Source, NOT_SENT};
+
 /// The setting's paths for one call, and which of them the call met.
 #[derive(Clone, Debug)]
 pub struct ReadDeny {
@@ -422,6 +425,14 @@ fn same_name(left: &OsStr, right: &OsStr) -> bool {
         return same_ascii(left_bytes, right_bytes);
     }
     crate::policy_path::contains_resolved(Path::new(left), Path::new(right))
+}
+
+/// The home folder that `~` in the setting stands for.
+pub fn home_folder() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// `path` with a leading `~` replaced by the home folder.

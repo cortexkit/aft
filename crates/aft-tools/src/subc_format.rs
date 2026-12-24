@@ -7,6 +7,9 @@ use std::sync::Arc;
 use crate::protocol::Response;
 use serde_json::Value;
 
+mod denied_note;
+use denied_note::{prepend_callgraph_skipped_denied, with_denied_note};
+
 const MAX_UNCHECKED_FILES_IN_FOOTER: usize = 10;
 
 /// Soft threshold for a whole-file read that was NOT truncated: when the
@@ -2708,41 +2711,6 @@ fn append_ignored_files(output: &mut String, data: &Value) {
 
 fn skipped_file_summary(count: impl std::fmt::Display) -> String {
     format!("Incomplete: skipped {count} file(s)")
-}
-
-/// Say how many paths the read policy kept out of a reply whose command
-/// didn't say so in its own text.
-fn with_denied_note(text: String, data: &Value) -> String {
-    let Some(count) = data["skipped_denied"].as_u64().filter(|count| *count > 0) else {
-        return text;
-    };
-    let note = crate::context::confinement::denied_note(count as usize);
-    if text.contains(&note) {
-        return text;
-    }
-    if text.is_empty() {
-        return note;
-    }
-    // Keep a list's "shown N of M" line last.
-    match text.rsplit_once('\n') {
-        Some((body, trailer)) if trailer.starts_with("shown ") => {
-            format!("{}\n\n{note}\n{trailer}", body.trim_end_matches('\n'))
-        }
-        _ => format!("{}\n\n{note}", text.trim_end_matches('\n')),
-    }
-}
-
-fn prepend_callgraph_skipped_denied(text: String, data: &Value) -> String {
-    let Some(count) = data["skipped_denied"].as_u64().filter(|count| *count > 0) else {
-        return text;
-    };
-    let summary = skipped_file_summary(count);
-    if text.is_empty() {
-        summary
-    } else {
-        // Keep a list's "shown N of M" line last.
-        format!("{summary}\n\n{text}")
-    }
 }
 
 fn js_template_string(value: &Value) -> String {

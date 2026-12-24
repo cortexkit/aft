@@ -77,11 +77,12 @@ type DataLayerBuild = fn(
 /// Fills the data layer's meaning plane (its semantic index) of the checkout
 /// at a root (the first path), with the repository's store under a storage
 /// folder (the second), with an embedding model's configuration, in the
-/// foreground.
+/// foreground. The last argument gives the paths whose files are left out.
 type DataLayerFill = fn(
     &Path,
     &Path,
     &aft::config::SemanticBackendConfig,
+    aft::context::confinement::read_deny::Source,
 ) -> Result<aft::data_layer::surfaces::MeaningOutcome, String>;
 
 struct SnapshotUnit {
@@ -408,7 +409,14 @@ fn fill_data_layer_unit(config: &Config, unit: &SnapshotUnit, fill: DataLayerFil
     let root = std::fs::canonicalize(&unit.entry.resolved_target)
         .unwrap_or_else(|_| unit.entry.resolved_target.clone());
     let storage = aft::bash_background::storage_dir(config.storage_dir.as_deref());
-    match fill(&root, &storage, &config.semantic) {
+    let denied = config.sandbox.read_deny.clone();
+    let read_deny = std::sync::Arc::new(move || {
+        (
+            denied.clone(),
+            aft::context::confinement::read_deny::home_folder(),
+        )
+    });
+    match fill(&root, &storage, &config.semantic, read_deny) {
         Err(error) => UnitResult::gap(error),
         Ok(outcome) if outcome.files_past_cap > 0 => UnitResult::usable_gap(
             outcome.chunks,

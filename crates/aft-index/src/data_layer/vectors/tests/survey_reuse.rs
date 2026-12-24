@@ -50,7 +50,7 @@ fn survey_both_ways(plane: &VectorPlane) -> (usize, usize) {
     let (mut reused, mut fresh) = (None, None);
     let reused_loads = map_loads(&mut || reused = Some(plane.snapshot(&view).unwrap().members));
     let fresh_loads = map_loads(&mut || {
-        fresh = Some(Members::build(&view, &loaded, plane.max_files, None).unwrap());
+        fresh = Some(Members::build(&view, &loaded, plane.max_files, None, None).unwrap());
     });
     let (reused, fresh) = (reused.unwrap(), fresh.unwrap());
     let files = |members: &Members| {

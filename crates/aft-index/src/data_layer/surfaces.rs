@@ -2035,7 +2035,8 @@ pub struct MeaningOutcome {
 /// search applies to has vectors or a recorded reason it has none. Vectors
 /// another checkout of the repository embedded are reused, not embedded
 /// again; a fill of the repository running in another process is waited
-/// for, as the plane's fill lock makes every fill wait.
+/// for, as the plane's fill lock makes every fill wait. The files under the
+/// paths `read_deny` gives are never embedded.
 ///
 /// # Errors
 ///
@@ -2047,6 +2048,7 @@ pub fn fill_root(
     root: &Path,
     storage: &Path,
     config: &crate::config::SemanticBackendConfig,
+    read_deny: aft_base::read_deny::Source,
 ) -> Result<MeaningOutcome, String> {
     use super::meaning::{Meaning, MeaningState, Round};
     let planes = super::checkout::Planes {
@@ -2059,6 +2061,7 @@ pub fn fill_root(
     );
     publish_current(&checkout, planes)?;
     let meaning = Meaning::new(storage);
+    meaning.read_deny().follow(read_deny);
     meaning.configure(Some(config));
     loop {
         match meaning.round(&checkout) {
