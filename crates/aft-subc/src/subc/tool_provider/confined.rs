@@ -22,7 +22,7 @@ const CUTS: &[(&str, &str)] = &[
     // outline
     (
         "source code, documentation files, or remote URLs.",
-        "source code, documentation files.",
+        "source code and documentation files.",
     ),
     (
         "  • URL (http:// or https://) → fetch and outline a remote HTML/Markdown document\n",
