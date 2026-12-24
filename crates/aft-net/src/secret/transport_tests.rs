@@ -192,19 +192,35 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
 }
 
 #[test]
-fn secret_use_sender_never_sends_a_non_https_or_non_443_target() {
+fn secret_use_sender_never_sends_a_non_https_target_or_a_nameless_one_off_port_443() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);
-    for (scheme, port) in [("http", 443), ("https", 8443)] {
+    for (scheme, port, named) in [
+        ("http", 443, true),
+        ("http", 8443, true),
+        ("https", 0, true),
+        ("https", 8443, false),
+    ] {
         let mut params = golden(0);
         params["target"]["scheme"] = json!(scheme);
         params["target"]["port"] = json!(port);
+        if !named {
+            params.as_object_mut().unwrap().remove("name");
+        }
         assert_eq!(
             transport.dispatch(params, principal("aft")).unwrap_err(),
             UNAVAILABLE
         );
     }
     assert_eq!(daemon.state.lock().unwrap().opens.len(), 0);
+    // The vault decides about a named key on any port.
+    let mut params = golden(0);
+    params["target"]["port"] = json!(8443);
+    assert_eq!(
+        call(&transport, params.clone()),
+        refusal("not_found", "permanent")
+    );
+    assert_eq!(daemon.state.lock().unwrap().params, [params]);
 }
 
 // Negative contract inputs deliberately bypass the sender's typed construction.
@@ -555,6 +571,7 @@ async fn secret_use_skips_expired_queue_jobs_without_discarding_the_connection()
             let (reply, answer) = std::sync::mpsc::channel();
             assert!(sender
                 .try_send(Work {
+                    method: SECRET_USE,
                     params: golden(0),
                     test_principal: Some(principal("aft")),
                     local_use: None,

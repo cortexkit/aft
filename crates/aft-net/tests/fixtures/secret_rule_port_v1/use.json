@@ -1,0 +1,512 @@
+[
+  {
+    "approval_required": {
+      "expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000005",
+      "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwNSIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbCIsInJlZiI6IkgifSwic2VjcmV0Ijp7ImluY2FybmF0aW9uIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDEiLCJraW5kIjoiYWdlbnRfYXBpX2tleSIsIm5hbWUiOiJuYW1lLWFuZC1wb3J0In0sInVzZSI6eyJob3N0IjoibmFzLmhvbWUuZXhhbXBsZSIsImxvY2F0aW9uIjoiaGVhZGVyOngtYXBpLWtleSIsInBhdGhfcHJlZml4IjoiIiwicG9ydCI6ODQ0M30sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92MSJ9",
+      "status": "approval_required"
+    },
+    "approve": {
+      "reply": {
+        "results": [
+          {
+            "outcome": "granted",
+            "request_id": "01HF7YAT000000000000000005"
+          }
+        ]
+      },
+      "request": {
+        "method": "secret.approve",
+        "params": {
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkdXJhdGlvbiI6ImhvdXIiLCJncmFudF9leHBpcmVzX2F0X21zIjoxNzAwMDAzNjAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFIRjdZQVQwMDAwMDAwMDAwMDAwMDAwMDUiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiYTdkNzMzMzczODEyOGQ1NGRiNDkyZWJkMzE5NzEzOWE2M2UxNzNhM2E2MjQwZWQ0NzNhZDkzNjZkMDVkYjdlOCJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ",
+          "signature_b64url": "MEUCIG5jvEr-bRgEkOdvsFTDUTpCl0QrG6-YgDSat5Y8s5g2AiEAsoy2pBnZwChm9mzgCnMmEkHmqusCKjjKzgS5bRyKRS8"
+        }
+      }
+    },
+    "case": "name-and-port",
+    "other_port": {
+      "reply": {
+        "error": {
+          "class": "permanent",
+          "code": "not_found",
+          "reason": "other_destination"
+        }
+      },
+      "request": {
+        "method": "secret.use",
+        "params": {
+          "name": "name-and-port",
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          },
+          "target": {
+            "host": "nas.home.example",
+            "path": "/status",
+            "scheme": "https"
+          }
+        }
+      }
+    },
+    "released": {
+      "key_b64url": "ZXhhbXBsZS1zZXJ2aWNlLWtleS0wMDAx",
+      "kind": "agent_api_key",
+      "location": "header:x-api-key",
+      "status": "released"
+    },
+    "request": {
+      "method": "secret.use",
+      "params": {
+        "name": "name-and-port",
+        "stamp": {
+          "attributes": {
+            "agent_id": "agent-A"
+          },
+          "kind": "head",
+          "owner": {
+            "kind": "reserved",
+            "module_id": "prefrontal"
+          },
+          "owner_authorized": true,
+          "ref": "H",
+          "scope_epoch": 7
+        },
+        "target": {
+          "host": "nas.home.example",
+          "path": "/status",
+          "port": 8443,
+          "scheme": "https"
+        }
+      }
+    },
+    "statement": {
+      "agent_id": "agent-A",
+      "coverage": "scope",
+      "durations": [
+        "once",
+        "hour",
+        "session",
+        "permanent"
+      ],
+      "member_id": "fed-computer:22222222222222222222222222222222",
+      "request_expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000005",
+      "scope": {
+        "epoch": 7,
+        "kind": "head",
+        "owner": "reserved:prefrontal",
+        "ref": "H"
+      },
+      "secret": {
+        "incarnation": "00000000000000000000000000000001",
+        "kind": "agent_api_key",
+        "name": "name-and-port"
+      },
+      "use": {
+        "host": "nas.home.example",
+        "location": "header:x-api-key",
+        "path_prefix": "",
+        "port": 8443
+      },
+      "v": "ck-secret-use-statement/v1"
+    }
+  },
+  {
+    "approval_required": {
+      "expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000006",
+      "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwNiIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbCIsInJlZiI6IkgifSwic2VjcmV0Ijp7ImluY2FybmF0aW9uIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIiLCJraW5kIjoiYWdlbnRfYXBpX2tleSIsIm5hbWUiOiJpcHY0In0sInVzZSI6eyJob3N0IjoiMTkyLjAuMi4xMCIsImxvY2F0aW9uIjoiaGVhZGVyOngtYXBpLWtleSIsInBhdGhfcHJlZml4IjoiIn0sInYiOiJjay1zZWNyZXQtdXNlLXN0YXRlbWVudC92MSJ9",
+      "status": "approval_required"
+    },
+    "approve": {
+      "reply": {
+        "results": [
+          {
+            "outcome": "granted",
+            "request_id": "01HF7YAT000000000000000006"
+          }
+        ]
+      },
+      "request": {
+        "method": "secret.approve",
+        "params": {
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkdXJhdGlvbiI6ImhvdXIiLCJncmFudF9leHBpcmVzX2F0X21zIjoxNzAwMDAzNjAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFIRjdZQVQwMDAwMDAwMDAwMDAwMDAwMDYiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiMjVhYzQzOTZkZjFhNDUwMjI2OTZiZTgwOGJjYjc2MTczMDc1MDAwOTE1OTQ0NWZhMTZkYTJmNTRkNmI2YjJkNiJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ",
+          "signature_b64url": "MEYCIQDN-6v9jmH8jwW5DE8aUDUyV_OQYx_AndKs7-d-12NpiAIhAMoDuzrWh7d7A1XSmdcsZtHSeCmHYkklFlQh6_QvvCR0"
+        }
+      }
+    },
+    "case": "ipv4",
+    "other_port": {
+      "reply": {
+        "error": {
+          "class": "permanent",
+          "code": "not_found",
+          "reason": "other_destination"
+        }
+      },
+      "request": {
+        "method": "secret.use",
+        "params": {
+          "name": "ipv4",
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          },
+          "target": {
+            "host": "192.0.2.10",
+            "path": "/status",
+            "port": 8443,
+            "scheme": "https"
+          }
+        }
+      }
+    },
+    "released": {
+      "key_b64url": "ZXhhbXBsZS1zZXJ2aWNlLWtleS0wMDAx",
+      "kind": "agent_api_key",
+      "location": "header:x-api-key",
+      "status": "released"
+    },
+    "request": {
+      "method": "secret.use",
+      "params": {
+        "name": "ipv4",
+        "stamp": {
+          "attributes": {
+            "agent_id": "agent-A"
+          },
+          "kind": "head",
+          "owner": {
+            "kind": "reserved",
+            "module_id": "prefrontal"
+          },
+          "owner_authorized": true,
+          "ref": "H",
+          "scope_epoch": 7
+        },
+        "target": {
+          "host": "192.0.2.10",
+          "path": "/status",
+          "scheme": "https"
+        }
+      }
+    },
+    "statement": {
+      "agent_id": "agent-A",
+      "coverage": "scope",
+      "durations": [
+        "once",
+        "hour",
+        "session",
+        "permanent"
+      ],
+      "member_id": "fed-computer:22222222222222222222222222222222",
+      "request_expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000006",
+      "scope": {
+        "epoch": 7,
+        "kind": "head",
+        "owner": "reserved:prefrontal",
+        "ref": "H"
+      },
+      "secret": {
+        "incarnation": "00000000000000000000000000000002",
+        "kind": "agent_api_key",
+        "name": "ipv4"
+      },
+      "use": {
+        "host": "192.0.2.10",
+        "location": "header:x-api-key",
+        "path_prefix": ""
+      },
+      "v": "ck-secret-use-statement/v1"
+    }
+  },
+  {
+    "approval_required": {
+      "expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000007",
+      "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwNyIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbCIsInJlZiI6IkgifSwic2VjcmV0Ijp7ImluY2FybmF0aW9uIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJraW5kIjoiYWdlbnRfYXBpX2tleSIsIm5hbWUiOiJpcHY2LWFuZC1wb3J0In0sInVzZSI6eyJob3N0IjoiMjAwMTpkYjg6OjEiLCJsb2NhdGlvbiI6ImhlYWRlcjp4LWFwaS1rZXkiLCJwYXRoX3ByZWZpeCI6Ii92MSIsInBvcnQiOjg0NDN9LCJ2IjoiY2stc2VjcmV0LXVzZS1zdGF0ZW1lbnQvdjEifQ",
+      "status": "approval_required"
+    },
+    "approve": {
+      "reply": {
+        "results": [
+          {
+            "outcome": "granted",
+            "request_id": "01HF7YAT000000000000000007"
+          }
+        ]
+      },
+      "request": {
+        "method": "secret.approve",
+        "params": {
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkdXJhdGlvbiI6ImhvdXIiLCJncmFudF9leHBpcmVzX2F0X21zIjoxNzAwMDAzNjAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFIRjdZQVQwMDAwMDAwMDAwMDAwMDAwMDciLCJzdGF0ZW1lbnRfc2hhMjU2IjoiZDkzMzdjZTU3YzE4OTQ4YTczMTJlNTRjODkyOGFlZjQyNDU4OTA4ZGNhMDYxOGNiMTE0NGNjNzdhMDg0YmJmYSJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ",
+          "signature_b64url": "MEYCIQDipqwHZMS11cJpmqR7lsG2fxLbMxQaC-Q1rd56FVP7HAIhAIKSw0xwceQ19P6SPHboZNSc0oMq8HaWsjSQO1PJnX0A"
+        }
+      }
+    },
+    "case": "ipv6-and-port",
+    "other_port": {
+      "reply": {
+        "error": {
+          "class": "permanent",
+          "code": "not_found",
+          "reason": "other_destination"
+        }
+      },
+      "request": {
+        "method": "secret.use",
+        "params": {
+          "name": "ipv6-and-port",
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          },
+          "target": {
+            "host": "2001:db8::1",
+            "path": "/v1/items",
+            "scheme": "https"
+          }
+        }
+      }
+    },
+    "released": {
+      "key_b64url": "ZXhhbXBsZS1zZXJ2aWNlLWtleS0wMDAx",
+      "kind": "agent_api_key",
+      "location": "header:x-api-key",
+      "status": "released"
+    },
+    "request": {
+      "method": "secret.use",
+      "params": {
+        "name": "ipv6-and-port",
+        "stamp": {
+          "attributes": {
+            "agent_id": "agent-A"
+          },
+          "kind": "head",
+          "owner": {
+            "kind": "reserved",
+            "module_id": "prefrontal"
+          },
+          "owner_authorized": true,
+          "ref": "H",
+          "scope_epoch": 7
+        },
+        "target": {
+          "host": "2001:db8::1",
+          "path": "/v1/items",
+          "port": 8443,
+          "scheme": "https"
+        }
+      }
+    },
+    "statement": {
+      "agent_id": "agent-A",
+      "coverage": "scope",
+      "durations": [
+        "once",
+        "hour",
+        "session",
+        "permanent"
+      ],
+      "member_id": "fed-computer:22222222222222222222222222222222",
+      "request_expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000007",
+      "scope": {
+        "epoch": 7,
+        "kind": "head",
+        "owner": "reserved:prefrontal",
+        "ref": "H"
+      },
+      "secret": {
+        "incarnation": "00000000000000000000000000000003",
+        "kind": "agent_api_key",
+        "name": "ipv6-and-port"
+      },
+      "use": {
+        "host": "2001:db8::1",
+        "location": "header:x-api-key",
+        "path_prefix": "/v1",
+        "port": 8443
+      },
+      "v": "ck-secret-use-statement/v1"
+    }
+  },
+  {
+    "approval_required": {
+      "expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000008",
+      "statement_b64url": "eyJhZ2VudF9pZCI6ImFnZW50LUEiLCJjb3ZlcmFnZSI6InNjb3BlIiwiZHVyYXRpb25zIjpbIm9uY2UiLCJob3VyIiwic2Vzc2lvbiIsInBlcm1hbmVudCJdLCJtZW1iZXJfaWQiOiJmZWQtY29tcHV0ZXI6MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIiLCJyZXF1ZXN0X2V4cGlyZXNfYXRfbXMiOjE3MDAwMDA2MDAwMDAsInJlcXVlc3RfaWQiOiIwMUhGN1lBVDAwMDAwMDAwMDAwMDAwMDAwOCIsInNjb3BlIjp7ImVwb2NoIjo3LCJraW5kIjoiaGVhZCIsIm93bmVyIjoicmVzZXJ2ZWQ6cHJlZnJvbnRhbCIsInJlZiI6IkgifSwic2VjcmV0Ijp7ImluY2FybmF0aW9uIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQiLCJraW5kIjoiYWdlbnRfYXBpX2tleSIsIm5hbWUiOiJtaXhlZCJ9LCJ1c2UiOnsibG9jYXRpb24iOiJoZWFkZXI6eC1hcGkta2V5IiwicnVsZXMiOlt7Imhvc3QiOiIxOTIuMC4yLjEwIiwicGF0aF9wcmVmaXgiOiIifSx7Imhvc3QiOiIyMDAxOmRiODo6MSIsInBhdGhfcHJlZml4IjoiL3YxIiwicG9ydCI6ODQ0M30seyJob3N0IjoiYXBpLmV4YW1wbGUiLCJwYXRoX3ByZWZpeCI6Ii92MSJ9LHsiaG9zdCI6Im5hcy5ob21lLmV4YW1wbGUiLCJwYXRoX3ByZWZpeCI6IiIsInBvcnQiOjgwfSx7Imhvc3QiOiJuYXMuaG9tZS5leGFtcGxlIiwicGF0aF9wcmVmaXgiOiIifSx7Imhvc3QiOiJuYXMuaG9tZS5leGFtcGxlIiwicGF0aF9wcmVmaXgiOiIiLCJwb3J0Ijo4NDQzfV19LCJ2IjoiY2stc2VjcmV0LXVzZS1zdGF0ZW1lbnQvdjMifQ",
+      "status": "approval_required"
+    },
+    "approve": {
+      "reply": {
+        "results": [
+          {
+            "outcome": "granted",
+            "request_id": "01HF7YAT000000000000000008"
+          }
+        ]
+      },
+      "request": {
+        "method": "secret.approve",
+        "params": {
+          "envelope_b64url": "eyJkZWNpc2lvbiI6ImFsbG93IiwiZGV2aWNlX2ZpbmdlcnByaW50IjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJkdXJhdGlvbiI6ImhvdXIiLCJncmFudF9leHBpcmVzX2F0X21zIjoxNzAwMDAzNjAwMDAwLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDAwMDAsIml0ZW1zIjpbeyJyZXF1ZXN0X2lkIjoiMDFIRjdZQVQwMDAwMDAwMDAwMDAwMDAwMDgiLCJzdGF0ZW1lbnRfc2hhMjU2IjoiZTIyM2JmMTY2ODI4NmZkYzFlMzhkYTVmNzI1ZDU1MzBhMjBlODgzOWZjNTg4NjE3YzA1NDg2OTYxYTU5NjZlYyJ9XSwidiI6ImNrLXNlY3JldC11c2UtZW52ZWxvcGUvdjEifQ",
+          "signature_b64url": "MEYCIQCuILUwlZZvvax-UbVhSsITtjBP-5EiQNHYfAgvC2M3MQIhAJENpOLjOqR_AzlZ-d7yQEqNkNVy3aoF_BOgPvNxQSUh"
+        }
+      }
+    },
+    "case": "mixed",
+    "other_port": {
+      "reply": {
+        "error": {
+          "class": "permanent",
+          "code": "not_found",
+          "reason": "other_destination"
+        }
+      },
+      "request": {
+        "method": "secret.use",
+        "params": {
+          "name": "mixed",
+          "stamp": {
+            "attributes": {
+              "agent_id": "agent-A"
+            },
+            "kind": "head",
+            "owner": {
+              "kind": "reserved",
+              "module_id": "prefrontal"
+            },
+            "owner_authorized": true,
+            "ref": "H",
+            "scope_epoch": 7
+          },
+          "target": {
+            "host": "nas.home.example",
+            "path": "/status",
+            "port": 8444,
+            "scheme": "https"
+          }
+        }
+      }
+    },
+    "released": {
+      "key_b64url": "ZXhhbXBsZS1zZXJ2aWNlLWtleS0wMDAx",
+      "kind": "agent_api_key",
+      "location": "header:x-api-key",
+      "status": "released"
+    },
+    "request": {
+      "method": "secret.use",
+      "params": {
+        "name": "mixed",
+        "stamp": {
+          "attributes": {
+            "agent_id": "agent-A"
+          },
+          "kind": "head",
+          "owner": {
+            "kind": "reserved",
+            "module_id": "prefrontal"
+          },
+          "owner_authorized": true,
+          "ref": "H",
+          "scope_epoch": 7
+        },
+        "target": {
+          "host": "nas.home.example",
+          "path": "/status",
+          "port": 80,
+          "scheme": "https"
+        }
+      }
+    },
+    "statement": {
+      "agent_id": "agent-A",
+      "coverage": "scope",
+      "durations": [
+        "once",
+        "hour",
+        "session",
+        "permanent"
+      ],
+      "member_id": "fed-computer:22222222222222222222222222222222",
+      "request_expires_at_ms": 1700000600000,
+      "request_id": "01HF7YAT000000000000000008",
+      "scope": {
+        "epoch": 7,
+        "kind": "head",
+        "owner": "reserved:prefrontal",
+        "ref": "H"
+      },
+      "secret": {
+        "incarnation": "00000000000000000000000000000004",
+        "kind": "agent_api_key",
+        "name": "mixed"
+      },
+      "use": {
+        "location": "header:x-api-key",
+        "rules": [
+          {
+            "host": "192.0.2.10",
+            "path_prefix": ""
+          },
+          {
+            "host": "2001:db8::1",
+            "path_prefix": "/v1",
+            "port": 8443
+          },
+          {
+            "host": "api.example",
+            "path_prefix": "/v1"
+          },
+          {
+            "host": "nas.home.example",
+            "path_prefix": "",
+            "port": 80
+          },
+          {
+            "host": "nas.home.example",
+            "path_prefix": ""
+          },
+          {
+            "host": "nas.home.example",
+            "path_prefix": "",
+            "port": 8443
+          }
+        ]
+      },
+      "v": "ck-secret-use-statement/v3"
+    }
+  }
+]

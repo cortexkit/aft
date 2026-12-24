@@ -69,6 +69,12 @@ pub struct State {
     /// Answer like a vault that files the card itself: this reply stands for
     /// "a card is open".
     pub filed_card: Option<Value>,
+    /// The port that every key's rule names, if it isn't 443.
+    pub rule_port: Option<u16>,
+    /// The reply to `secret.targets`. Without one this is a vault that doesn't
+    /// know the method.
+    pub port_targets: Option<Value>,
+    pub port_asks: usize,
     filed: HashSet<PendingKey>,
     approved: HashSet<PendingKey>,
     pub(super) pending: HashMap<PendingKey, Value>,
@@ -197,7 +203,7 @@ impl State {
                 principal == "aft"
                     && params.name == record.as_ref().map_or("key", |r| r.name.as_str())
                     && target.scheme == "https"
-                    && target.port.unwrap_or(443) == 443
+                    && target.port.unwrap_or(443) == self.rule_port.unwrap_or(443)
                     && target.host == record.as_ref().map_or("x.test", |r| r.host.as_str())
                     && {
                         let prefix = record.as_ref().map_or("/repos/a", |r| r.path.as_str());
@@ -447,6 +453,13 @@ impl FakeClaustrum {
                                         match error {
                                             Some(error) => (error, true),
                                             None => (json!({"op":"route.open","route_channel":7,"route_epoch":1}), false),
+                                        }
+                                    } else if value["method"] == "secret.targets" {
+                                        let mut state = state.lock().unwrap();
+                                        state.port_asks += 1;
+                                        match state.port_targets.clone() {
+                                            Some(reply) => (reply, false),
+                                            None => (json!({"code":"unknown_method","message":"unknown method"}), true),
                                         }
                                     } else {
                                         assert_eq!(value["method"], "secret.use");

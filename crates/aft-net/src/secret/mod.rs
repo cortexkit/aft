@@ -14,6 +14,7 @@
 pub mod consent;
 pub mod eligibility;
 pub mod outcome;
+pub mod port_targets;
 #[rustfmt::skip]
 aft_base::test_support_visibility! {
 pub(crate) mod requests;
@@ -35,6 +36,7 @@ pub use outcome::{
     SECRETS_UNAVAILABLE, SECRET_ACCESS_PENDING, SECRET_ACCESS_PENDING_MESSAGE,
     SECRET_ACCESS_UNAVAILABLE, SECRET_REFUSED,
 };
+pub use port_targets::PortTargets;
 pub use scope::SecretScope;
 pub use vault::{
     now_ms, unrecorded_audit_records, zeroize, AuditError, Material, SecretUseTransport,

@@ -53,11 +53,15 @@ fn the_lines_are_the_approved_texts() {
     assert_eq!(line("test", "localhost", Cause::NoKey(None), true), SENT);
     assert_eq!(
         line("test", "example.com", Cause::Port(8443), false),
-        "The saved key `test` wasn't filled in for example.com:8443: AFT fills keys in only on HTTPS port 443. The request wasn't sent."
+        "The saved key `test` wasn't filled in for example.com:8443: the key isn't allowed for this port. The request wasn't sent. Ask the person to add the port to the key."
     );
     assert_eq!(
         line("test", "example.com", Cause::Port(8443), true),
-        "The saved key `test` wasn't filled in for example.com:8443: AFT fills keys in only on HTTPS port 443. The request went out with the key's name as plain text."
+        "The saved key `test` wasn't filled in for example.com:8443: the key isn't allowed for this port. The request went out with the key's name as plain text."
+    );
+    assert_eq!(
+        line("test", "example.com", Cause::PlainHttp(80), false),
+        "The saved key `test` wasn't filled in for example.com:80: AFT fills keys in only over HTTPS. The request wasn't sent."
     );
 }
 
@@ -345,22 +349,22 @@ async fn a_tunnel_that_carried_bytes_is_named_once_for_keys_that_were_filled_in_
     for _ in 0..2 {
         client.command(json!({"op":"connect","authority":format!("localhost:{port}")}));
     }
-    let end = "AFT fills keys in only on HTTPS port 443. AFT can't see this connection: if the request named";
+    let end = "AFT can't see this connection: if the request named";
     assert_eq!(
         proxy.saved_key_lines(),
-        [format!("The saved keys `test` and `second` can't be filled in for localhost:{port}: {end} one of the keys, it went out with the key's name as plain text.")]
+        [format!("The saved keys `test` and `second` can't be filled in for localhost:{port}: the keys aren't allowed for this port. {end} one of the keys, it went out with the key's name as plain text.")]
     );
     assert_eq!(
         log(&proxy),
         [format!(
-            r#"secret proxy passed on reason=https_port_only label="test,second" host="localhost" port={port} sent=unknown"#
+            r#"secret proxy passed on reason=port_not_allowed label="test,second" host="localhost" port={port} sent=unknown"#
         )]
     );
     client.connect(false);
     assert_eq!(client.request("/approved", bearer(), "")["status"], 200);
     assert_eq!(
         proxy.saved_key_lines(),
-        [format!("The saved key `second` can't be filled in for localhost:{port}: {end} the key, it went out with the key's name as plain text.")]
+        [format!("The saved key `second` can't be filled in for localhost:{port}: the key isn't allowed for this port. {end} the key, it went out with the key's name as plain text.")]
     );
     let headers = json!({"x-second":"{{ck-secret:second}}"});
     assert_eq!(client.request("/approved", headers, "")["status"], 200);
@@ -387,7 +391,7 @@ async fn a_tunnel_without_bytes_gets_no_line() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_http_that_names_a_key_is_refused_with_the_port_reason() {
+async fn plain_http_that_names_a_key_is_refused_with_the_https_reason() {
     let server = Server::new("plain").await;
     let vault = Vault::new();
     let (proxy, mut client) = start(&server, vault.clone(), &["test"]);
@@ -403,7 +407,7 @@ async fn plain_http_that_names_a_key_is_refused_with_the_port_reason() {
     let authorization = format!("Authorization: Bearer {MARKER}");
     let reply = send(&mut client, "http://Example.com/api", &authorization);
     assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
-    assert!(reply.ends_with("AFT's secret proxy refused the request: test (example.com). AFT fills keys in only on HTTPS port 443."), "{reply}");
+    assert!(reply.ends_with("AFT's secret proxy refused the request: test (example.com). AFT fills keys in only over HTTPS."), "{reply}");
     let target = format!("http://example.com:8080/api?key={MARKER}");
     assert!(send(&mut client, &target, "X-A: b").starts_with("HTTP/1.1 403"));
     // A request that names no key keeps the general refusal and gets no line.
@@ -415,13 +419,13 @@ async fn plain_http_that_names_a_key_is_refused_with_the_port_reason() {
     assert_eq!(
         proxy.saved_key_lines(),
         [
-            line("test", "example.com", Cause::Port(80), false),
-            line("test", "example.com", Cause::Port(8080), false),
+            line("test", "example.com", Cause::PlainHttp(80), false),
+            line("test", "example.com", Cause::PlainHttp(8080), false),
         ]
     );
     assert_eq!(
         log(&proxy)[0],
-        r#"secret proxy refused reason=https_port_only label="test" host="example.com" port=80 sent=false"#
+        r#"secret proxy refused reason=https_only label="test" host="example.com" port=80 sent=false"#
     );
     assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
 }

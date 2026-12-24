@@ -274,6 +274,17 @@ impl RequestSecrets {
         .unwrap_or(UseAnswer::Unavailable)
     }
 
+    /// Which services on other ports the named keys may go to.
+    pub(crate) async fn port_targets(
+        &self,
+        names: &[String],
+    ) -> Result<super::PortTargets, VaultFault> {
+        let (vault, scope, names) = (self.vault.clone(), self.scope.clone(), names.to_vec());
+        tokio::task::spawn_blocking(move || vault.port_targets(&scope, &names))
+            .await
+            .unwrap_or(Err(VaultFault::Transport))
+    }
+
     #[rustfmt::skip]
     aft_base::test_support_visibility! {
     #[cfg(any(test, feature = "test-support"))]
