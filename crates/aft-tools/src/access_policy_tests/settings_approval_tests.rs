@@ -31,11 +31,9 @@ impl SettingsApproval for OnFor {
     }
 
     fn confirm_on(&self) -> bool {
-        self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                left.checked_sub(1)
-            })
-            .is_ok()
+        let left = self.0.load(Ordering::SeqCst);
+        self.0.store(left.saturating_sub(1), Ordering::SeqCst);
+        left > 0
     }
 }
 

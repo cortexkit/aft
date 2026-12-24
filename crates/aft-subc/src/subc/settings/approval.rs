@@ -22,7 +22,8 @@ struct ServiceApproval {
     runtime: tokio::runtime::Handle,
 }
 
-/// The released client has no type for this request yet.
+/// The part of the reply that AFT needs. `subc-control` 0.49 has no type for
+/// this request.
 #[derive(serde::Deserialize)]
 struct CheckReply {
     op: String,
@@ -80,6 +81,10 @@ impl ServiceApproval {
                 break;
             };
             if let ConfigWatchEvent::Resync { stamped, .. } = event.event {
+                if !told || self.announced_on() != stamped {
+                    let state = if stamped { "on" } else { "off" };
+                    crate::slog_info!("settings approval is {state}");
+                }
                 told = true;
                 self.announce(Some(stamped));
             }

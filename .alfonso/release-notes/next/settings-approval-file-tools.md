@@ -1,0 +1,1 @@
+- While settings approval is on, AFT no longer asks for access when a Fonso or a worker edits a file in the CortexKit settings folder: you approve the change itself. AFT also stops updating old setting names in your settings file by itself then.

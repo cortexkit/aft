@@ -307,16 +307,15 @@ impl UserFile {
     }
 
     fn note(&self, on: Option<bool>) {
+        if self.0.load(Ordering::Acquire) == Self::NO_SERVICE {
+            return;
+        }
         let state = if on == Some(false) {
             Self::REWRITE
         } else {
             Self::KEEP
         };
-        let _ = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current != Self::NO_SERVICE).then_some(state)
-            });
+        self.0.store(state, Ordering::Release);
     }
 
     fn keeps(&self) -> bool {

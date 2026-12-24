@@ -1093,7 +1093,8 @@ current equivalent:
   migration `npx @cortexkit/aft doctor --fix` performs. The previous text is
   kept beside it as `aft.jsonc.bak-<unix seconds>`, and one notice says the
   file was updated. A read-only file, or one AFT cannot write, is left alone
-  and refused.
+  and refused. While settings approval is on in CortexKit, AFT leaves the file
+  alone and reads old names as the current ones.
 - **Project file** (`<project>/.cortexkit/aft.jsonc`, including its
   `harnesses` blocks): it is shared through the repository, so AFT never
   writes it, and it is refused until you run `npx @cortexkit/aft doctor --fix`
