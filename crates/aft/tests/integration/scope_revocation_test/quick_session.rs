@@ -49,7 +49,7 @@ impl Wire<'_> {
         let corr = self.corr;
         provider_op(self.stream, channel, corr, body).await;
         loop {
-            let frame = read_frame_timeout(self.stream, "quick session reply").await;
+            let frame = self.next("quick session reply").await;
             if frame.header.channel == channel
                 && frame.header.corr == corr
                 && matches!(frame.header.ty, FrameType::Response | FrameType::Error)
@@ -58,6 +58,15 @@ impl Wire<'_> {
             }
             self.keep(frame);
         }
+    }
+
+    /// Unlike `read_frame_timeout`, this returns pushes too.
+    async fn next(&mut self, label: &str) -> Frame {
+        tokio::time::timeout(Duration::from_secs(30), read_subc_frame(self.stream))
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+            .expect("read frame")
+            .unwrap_or_else(|| panic!("EOF waiting for {label}"))
     }
 
     fn keep(&mut self, frame: Frame) {
@@ -92,7 +101,7 @@ impl Wire<'_> {
             {
                 return *channel;
             }
-            let frame = read_frame_timeout(self.stream, "quick session completion").await;
+            let frame = self.next("quick session completion").await;
             self.keep(frame);
         }
     }
