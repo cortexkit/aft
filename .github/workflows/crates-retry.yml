@@ -57,6 +57,8 @@ jobs:
           token: ${{ github.token }}
 
       - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
 
       - name: Publish to crates.io
         working-directory: release-source

@@ -51,6 +51,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
       - name: Default build needs neither Wasmtime nor CMake
         run: |
           absent="$RUNNER_TEMP/aft-no-cmake"
