@@ -341,6 +341,96 @@ fn gh_shim_each_state_keeps_a_workers_shell_away_from_the_persons_login() {
     }
 }
 
+/// Whatever `github.shim` says or does not say, a person without a bot uses
+/// `gh` as themselves. Only turning the shim on by hand changes that.
+///
+/// The shells come from the same function that prepares every agent's shell.
+#[test]
+fn gh_shim_a_person_who_set_nothing_and_has_no_bot_uses_gh_as_themselves() {
+    let _env = crate::test_helpers::process_env_lock();
+    let no_bots = json!({"format_version":1,"generation":1,"repositories":{}}).to_string();
+    let after_a_signed_list = FILES_OF_THE_SIGNED_LIST
+        .into_iter()
+        .chain(["ever-governed"])
+        .map(|name| (name, "{\"from\":\"an older AFT\"}".to_string()))
+        .collect::<Vec<_>>();
+    for (row, files) in [
+        // Without the CortexKit service nothing ever writes a file here, and
+        // under the service nothing does until Service Connections is there.
+        ("no service, or no Service Connections", vec![]),
+        (
+            "Service Connections is there, and no bot is connected",
+            vec![(OWNERS, no_bots)],
+        ),
+        (
+            "an older AFT once accepted a signed list here",
+            after_a_signed_list,
+        ),
+    ] {
+        let computer = Computer::new(&files);
+        let at = |name: &str| computer.root.path().join(name);
+        write_config(&at("config"), json!({}));
+        // The files below are read in this process, as the daemon reads them.
+        let _state = StateFolder::set(&at("state"));
+        let mut config = aft::config::Config::default();
+        config.gh_shim.binary_path = Some(aft_binary());
+        assert!(!config.github.shim && config.github.shim_automatic, "{row}");
+        let mut environment = [
+            ("HOME", at("home")),
+            ("XDG_CONFIG_HOME", at("config")),
+            ("FAKE_GH_RECORD", at("ran")),
+        ]
+        .map(|(name, path)| (name.to_string(), path.to_str().unwrap().to_string()))
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+        environment.insert(
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", at("bin").display()),
+        );
+        aft::agent_child_env::inject(&config, &at("storage"), &mut environment, None).unwrap();
+        for args in [
+            &comment_on(OTHER_REPOSITORY)[..],
+            &["pr", "create", "-R", OTHER_REPOSITORY, "-t", "t", "-b", "b"],
+            &["auth", "token"],
+            &["issue", "list", "-R", OTHER_REPOSITORY],
+        ] {
+            let _ = fs::remove_file(at("ran"));
+            let output = Command::new("/bin/sh")
+                .env_clear()
+                .envs(&environment)
+                .current_dir(at("home"))
+                .args(["-c", "exec gh \"$@\"", "sh"])
+                .args(args)
+                .output()
+                .unwrap();
+            let about = format!("{row}, {args:?}: {output:?}");
+            assert_eq!(output.status.code(), Some(UPSTREAM_STATUS), "{about}");
+            assert!(at("ran").exists(), "{about}");
+            assert!(output.stderr.is_empty(), "{about}");
+        }
+    }
+}
+
+/// The state folder of this process while it lives.
+struct StateFolder(Option<std::ffi::OsString>);
+
+impl StateFolder {
+    fn set(folder: &Path) -> Self {
+        let before = std::env::var_os("AFT_GH_SHIM_STATE_DIR");
+        std::env::set_var("AFT_GH_SHIM_STATE_DIR", folder);
+        Self(before)
+    }
+}
+
+impl Drop for StateFolder {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(before) => std::env::set_var("AFT_GH_SHIM_STATE_DIR", before),
+            None => std::env::remove_var("AFT_GH_SHIM_STATE_DIR"),
+        }
+    }
+}
+
 /// The mark of a bot's shell sends every write to the bot, also in a shell that
 /// started before AFT was updated and saved a signed list then.
 #[test]
