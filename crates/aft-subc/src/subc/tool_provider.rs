@@ -13,8 +13,9 @@ use cortexkit_role_tool_provider::call::SchemaPin;
 use cortexkit_role_tool_provider::{
     call::check_versioned_call,
     catalog::{
-        composition_digest, schema_digest, select_direct, select_tools, system_text_digest,
-        CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply, SystemTextAnswer,
+        composition_digest, schema_digest, select_direct, select_tools_omitting,
+        system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
+        SystemTextAnswer,
     },
     errors,
 };
@@ -1373,7 +1374,7 @@ fn render_catalog(
     text_override: Option<&text_overrides::Selection>,
 ) -> Result<RenderedCatalog, ErrorBody> {
     let digest_only = request.digest_only == Some(true);
-    let (mut answer, registration) = render_catalog_answer(
+    let (mut answer, registration, omitted) = render_catalog_answer(
         request,
         preset,
         disabled,
@@ -1395,6 +1396,10 @@ fn render_catalog(
     } else {
         answer["generation"] = json!(digest);
         answer["catalog_digest"] = json!(digest);
+        // Unserved names describe the request, not the catalog content.
+        if let Some(omitted) = omitted {
+            answer["omitted"] = json!(omitted);
+        }
         answer
     };
     Ok(RenderedCatalog {
@@ -1413,7 +1418,14 @@ fn render_catalog_answer(
     worker_wait_max_ms: u64,
     options: RenderOptions,
     selection: Option<&text_overrides::Selection>,
-) -> Result<(CatalogAnswer, Option<RegistrationRequest>), ErrorBody> {
+) -> Result<
+    (
+        CatalogAnswer,
+        Option<RegistrationRequest>,
+        Option<Vec<String>>,
+    ),
+    ErrorBody,
+> {
     #[cfg(test)]
     CATALOG_RENDERS.set(CATALOG_RENDERS.get() + 1);
     let text_override = selection.map(|selected| selected.text.as_ref());
@@ -1538,13 +1550,15 @@ fn render_catalog_answer(
         }
     }
     let direct = request.params.contains_key("direct");
-    let select = |tools: &mut Vec<CatalogTool>| -> Result<bool, ErrorBody> {
-        let selected = select_tools(&request.params, tools)?;
+    let mut omitted = None;
+    let mut select = |tools: &mut Vec<CatalogTool>| -> Result<bool, ErrorBody> {
+        let selection = select_tools_omitting(&request.params, tools)?;
         let selected = if direct {
-            select_direct(&request.params, &selected)?
+            select_direct(&request.params, &selection.tools)?
         } else {
-            selected
+            selection.tools
         };
+        omitted = selection.omitted;
         let narrowed = selected.len() != tools.len();
         *tools = selected.into_iter().cloned().collect();
         Ok(narrowed)
@@ -1667,7 +1681,7 @@ fn render_catalog_answer(
         rendered.composition_digest = composition;
         answer.system_text = Some(rendered);
     }
-    Ok((answer, registration))
+    Ok((answer, registration, omitted))
 }
 
 fn catalog_content_digest(mut content: Value, preset: CatalogPreset) -> String {
