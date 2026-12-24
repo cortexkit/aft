@@ -429,6 +429,7 @@ impl Marker {
 mod execution {
     use super::*;
     use crate::local_secret::approval::{Approved, Result};
+    use crate::local_secret::card_log::{CardEnd, CardLog};
     use crate::local_secret::refusal::{Program, Refusal};
     use crate::secret::vault::Material;
     use std::cell::RefCell;
@@ -585,6 +586,15 @@ mod execution {
         HANDOFF.with(|slot| slot.borrow().is_some())
     }
 
+    /// The approval came before the task, so its log entry learns the task here.
+    pub(crate) fn name_task(task_id: &str) {
+        HANDOFF.with(|slot| {
+            if let Some(handoff) = slot.borrow().as_ref() {
+                handoff.approved.card_log().set_task(task_id);
+            }
+        });
+    }
+
     pub fn with_handoff<R>(handoff: Handoff, launch: impl FnOnce() -> R) -> Result<R> {
         struct Cleanup;
         impl Drop for Cleanup {
@@ -592,10 +602,15 @@ mod execution {
                 HANDOFF.with(|slot| drop(slot.borrow_mut().take()));
             }
         }
-        if pending() {
-            return Err(Refusal::SecretNotApproved {
+        let log = handoff.approved.card_log();
+        let not_started = || {
+            let refusal = Refusal::SecretNotApproved {
                 program: Program::Sudo,
-            });
+            };
+            Err(log.refused(CardEnd::StartFailed, refusal))
+        };
+        if pending() {
+            return not_started();
         }
         HANDOFF.with(|slot| *slot.borrow_mut() = Some(handoff));
         SPAWN_REFUSAL.with(|slot| *slot.borrow_mut() = None);
@@ -605,9 +620,7 @@ mod execution {
             return Err(refusal);
         }
         if pending() {
-            return Err(Refusal::SecretNotApproved {
-                program: Program::Sudo,
-            });
+            return not_started();
         }
         Ok(result)
     }
@@ -618,9 +631,22 @@ mod execution {
         stdout: File,
         stderr_output: File,
     ) -> Result<Option<crate::posix_spawn::Child>> {
-        let Some(mut handoff) = HANDOFF.with(|slot| slot.borrow_mut().take()) else {
+        let Some(handoff) = HANDOFF.with(|slot| slot.borrow_mut().take()) else {
             return Ok(None);
         };
+        let log = handoff.approved.card_log();
+        start(handoff, command, workdir, stdout, stderr_output)
+            .map(Some)
+            .map_err(|refusal| log.refused(CardEnd::StartFailed, refusal))
+    }
+
+    fn start(
+        mut handoff: Handoff,
+        command: &str,
+        workdir: &Path,
+        stdout: File,
+        stderr_output: File,
+    ) -> Result<crate::posix_spawn::Child> {
         if crate::local_secret::statement::quote_argv(&handoff.argv)? != command
             || handoff.argv.first().map(String::as_str)
                 != Some(crate::local_secret::sudo_shape::SUDO_PATH)
@@ -711,7 +737,12 @@ mod execution {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
+        let log = handoff.approved.card_log();
+        #[cfg(test)]
+        let follow_capture = crate::logging::capture_follower();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            follow_capture();
             let refusal = monitor(
                 handoff,
                 marker,
@@ -721,9 +752,11 @@ mod execution {
                 latch,
                 &capture,
                 &*observer,
+                &log,
                 #[cfg(test)]
                 writes,
-            );
+            )
+            .map(|refusal| log.refused(CardEnd::of_handoff(&refusal), refusal));
             *capture
                 .refusal
                 .lock()
@@ -732,7 +765,7 @@ mod execution {
             capture.done.store(true, Ordering::Release);
         });
         // Only the monitor owns stdin; no other task-startup code can write it.
-        Ok(Some(child.into()))
+        Ok(child.into())
     }
 
     fn monitor(
@@ -744,6 +777,7 @@ mod execution {
         latch: Arc<Mutex<Latch>>,
         capture: &Capture,
         observer: &dyn ProcessObserver,
+        log: &CardLog,
         #[cfg(test)] writes: Arc<std::sync::atomic::AtomicUsize>,
     ) -> Option<Refusal<'static>> {
         use std::os::fd::AsRawFd;
@@ -758,6 +792,7 @@ mod execution {
             pending: Vec::new(),
         };
         let mut prompted = false;
+        let mut asked = false;
         let mut before = Vec::new();
         let started = Instant::now();
         let mut chunk = [0u8; 4096];
@@ -802,6 +837,7 @@ mod execution {
                         }
                     }
                     let (markers, tail) = parser.feed(&chunk[..n]);
+                    asked |= markers > 0;
                     if markers > 0 && (prompted || !capture.draining()) {
                         if prompted || markers > 1 {
                             failure = Some(Refusal::SudoPasswordRejected);
@@ -810,11 +846,18 @@ mod execution {
                         prompted = true;
                         before.clear();
                         let Some(approval) = approved.take() else {
-                            failure = Some(Refusal::SecretNotDelivered);
+                            // Only a failed process check takes the approval away
+                            // before the first prompt.
+                            failure =
+                                Some(log.refused(
+                                    CardEnd::ProcessUnverified,
+                                    Refusal::SecretNotDelivered,
+                                ));
                             break;
                         };
                         let delivery = approval.deliver(|password| {
-                            crate::local_secret::approval::validate_sudo_password(&password)?;
+                            crate::local_secret::approval::validate_sudo_password(&password)
+                                .map_err(|error| log.refused(CardEnd::TypedTextUnusable, error))?;
                             // Recheck immediately before hand-off as well as in
                             // the continuous watcher (which stays live in fetch).
                             if !latch
@@ -822,7 +865,10 @@ mod execution {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .check(observer)
                             {
-                                return Err(Refusal::SecretNotDelivered);
+                                return Err(log.refused(
+                                    CardEnd::ProcessUnverified,
+                                    Refusal::SecretNotDelivered,
+                                ));
                             }
                             if !password.is_empty() {
                                 handoff.registry.register_local_secret_mask(
@@ -833,12 +879,15 @@ mod execution {
                                 )?;
                             }
                             if capture.draining() {
-                                return Err(Refusal::SecretNotDelivered);
+                                return Err(
+                                    log.refused(CardEnd::CommandEnded, Refusal::SecretNotDelivered)
+                                );
                             }
                             let mut pipe = input.take().ok_or(Refusal::SecretNotDelivered)?;
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
                                 .map_err(|_| Refusal::SecretNotDelivered)?;
+                            log.delivered();
                             #[cfg(test)]
                             writes.fetch_add(1, Ordering::Release);
                             #[cfg(test)]
@@ -919,13 +968,16 @@ mod execution {
         {
             let _ = output.write_all(&parser.pending);
         }
+        if !asked {
+            log.ended(CardEnd::NotAskedFor);
+        }
         None
     }
 }
 
 #[cfg(unix)]
 pub(crate) use execution::{
-    finish_capture, pending, poll_capture_drain, record_spawn_refusal, spawn,
+    finish_capture, name_task, pending, poll_capture_drain, record_spawn_refusal, spawn,
 };
 #[cfg(unix)]
 pub use execution::{run_async, with_handoff, Handoff};
@@ -963,6 +1015,8 @@ pub fn invoking_identity() -> (String, String) {
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod card_log;
+
     use super::*;
     use std::io::Read;
     use std::sync::Arc;

@@ -1,5 +1,6 @@
 //! Local secret requests and source interfaces shared by launchers and the daemon.
 
+use super::card_log::CardLog;
 use super::custody::{ApprovalFuture, Credential};
 use super::sealed_text::SealedText;
 use super::statement::{ProxyTarget, SshTarget, Undoable};
@@ -17,7 +18,9 @@ pub trait Consent: Send + Sync {
         params: Value,
         key: Option<&'a SealedText>,
     ) -> ApprovalFuture<'a, String>;
-    fn read<'a>(&'a self, id: &'a str, first: bool) -> ApprovalFuture<'a, Value>;
+    /// One refusal can stand for several failed reads, so the transport names
+    /// the cause in `log`.
+    fn read<'a>(&'a self, id: &'a str, first: bool, log: &'a CardLog) -> ApprovalFuture<'a, Value>;
     fn withdraw<'a>(
         &'a self,
         card: &'a PendingCard,
@@ -53,6 +56,8 @@ pub struct Context {
     pub stamp: ScopeStamp,
     pub project_root: PathBuf,
     pub session: String,
+    /// The task that the approval is for; `None` when the task starts later.
+    pub task_id: Option<String>,
     pub argv: Vec<String>,
     pub workdir: String,
     pub purpose: String,

@@ -2,6 +2,7 @@
 //! Vault key listings are supplied by an injected `EnrolledKeys` implementation.
 
 use super::approval::{self, ApprovalFuture, Broker, Consent, Context, SshKey, SshSigner};
+use super::card_log::CardEnd;
 use super::cards::CardDb;
 use super::known_hosts::{put_string, Reader};
 use super::refusal::{Program, Refusal};
@@ -303,9 +304,13 @@ impl Backend for Sources {
                     target: login.target.clone(),
                 })
                 .await?;
+            let log = approved.card_log();
             approved
                 .deliver(|signature| deliver(signature.expose()))
                 .await?
+                .map_err(|error| log.refused(CardEnd::of_handoff(&error), error))?;
+            log.delivered();
+            Ok(())
         })
     }
 

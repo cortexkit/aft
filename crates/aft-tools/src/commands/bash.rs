@@ -1174,6 +1174,7 @@ fn handle_with_preflight(
                     .clone()
                     .unwrap_or_else(|| spawn_workdir.clone()),
                 session: req.session().into(),
+                task_id: None,
                 argv: Vec::new(),
                 workdir: String::new(),
                 purpose: String::new(),
@@ -1260,6 +1261,7 @@ fn handle_sudo(
             .clone()
             .unwrap_or_else(|| workdir.clone()),
         session: req.session().into(),
+        task_id: None,
         argv: command.argv.clone(),
         workdir: workdir.to_string_lossy().into_owned(),
         purpose: fields.purpose.clone(),

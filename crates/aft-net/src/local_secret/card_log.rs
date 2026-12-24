@@ -1,0 +1,321 @@
+//! The log line for an approval card after which ssh, sudo or Git got nothing.
+//!
+//! Every value in the line is a fixed word or an id. No method takes a secret,
+//! a host, a command or a path, so none of them can reach the log from here.
+
+use super::refusal::{Program, Refusal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// Why a card gave nothing. This says more than the refusal code: one code can
+/// stand for several of these, for example a "no" and a scope that has ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CardEnd {
+    /// Filing the card failed. It may still be visible until it expires.
+    NotFiled,
+    Declined,
+    Withdrawn,
+    Expired,
+    /// The approval service answered a read of the card with an error.
+    CardUnreadable,
+    /// The answer isn't one of the choices that this card offered.
+    AnswerInvalid,
+    /// The approval service didn't confirm that it deleted the answer's typed text.
+    AnswerNotReleased,
+    /// The typed text couldn't be decrypted, or can't be used as this secret.
+    TypedTextUnusable,
+    /// The Fonso or worker that asked has ended or was replaced.
+    ScopeEnded,
+    /// The connection to the approval service was lost, or AFT is stopping.
+    RouteClosed,
+    VaultUnreachable,
+    /// The vault answered the approved request without giving the secret.
+    VaultRefused,
+    /// The user's ssh agent, key file or Git credential helper gave nothing.
+    SourceFailed,
+    /// The process that would receive the secret failed its check.
+    ProcessUnverified,
+    NotMaskable,
+    /// Git's server couldn't be reached again after the approval.
+    UpstreamUnreachable,
+    /// sudo didn't start.
+    StartFailed,
+    /// sudo ended without asking for a password.
+    NotAskedFor,
+    TerminalRequired,
+    OtherPrompt,
+    HandoffFailed,
+    StorageFailed,
+    /// The command, its connection or its caller ended first.
+    CommandEnded,
+}
+
+impl CardEnd {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFiled => "not_filed",
+            Self::Declined => "declined",
+            Self::Withdrawn => "withdrawn",
+            Self::Expired => "expired",
+            Self::CardUnreadable => "card_unreadable",
+            Self::AnswerInvalid => "answer_invalid",
+            Self::AnswerNotReleased => "answer_not_released",
+            Self::TypedTextUnusable => "typed_text_unusable",
+            Self::ScopeEnded => "scope_ended",
+            Self::RouteClosed => "route_closed",
+            Self::VaultUnreachable => "vault_unreachable",
+            Self::VaultRefused => "vault_refused",
+            Self::SourceFailed => "source_failed",
+            Self::ProcessUnverified => "process_unverified",
+            Self::NotMaskable => "not_maskable",
+            Self::UpstreamUnreachable => "upstream_unreachable",
+            Self::StartFailed => "start_failed",
+            Self::NotAskedFor => "not_asked_for",
+            Self::TerminalRequired => "terminal_required",
+            Self::OtherPrompt => "other_prompt",
+            Self::HandoffFailed => "handoff_failed",
+            Self::StorageFailed => "storage_failed",
+            Self::CommandEnded => "command_ended",
+        }
+    }
+
+    /// The cause of a refusal by the scope, route or expiry checks, or by the
+    /// handoff itself. Not for a person's answer, which shares a refusal with
+    /// an ended scope.
+    pub fn of_handoff(refusal: &Refusal<'_>) -> Self {
+        match refusal {
+            Refusal::SecretNotApproved { .. } => Self::ScopeEnded,
+            Refusal::SecretCardLost => Self::RouteClosed,
+            Refusal::SecretApprovalExpired { .. } => Self::Expired,
+            Refusal::SecretCallerUnverified { .. } | Refusal::SecretProgramNotServed { .. } => {
+                Self::ProcessUnverified
+            }
+            Refusal::SecretNotMaskable => Self::NotMaskable,
+            Refusal::SudoRequiresTerminal => Self::TerminalRequired,
+            Refusal::SudoNonPasswordPrompt => Self::OtherPrompt,
+            _ => Self::HandoffFailed,
+        }
+    }
+
+    /// The cause of a refusal by the vault after the person approved.
+    pub fn of_vault(refusal: &Refusal<'_>) -> Self {
+        match refusal {
+            Refusal::SecretApprovalUnavailable => Self::VaultUnreachable,
+            _ => Self::VaultRefused,
+        }
+    }
+}
+
+/// Follows one card until its secret is handed over. The first recorded end
+/// writes the line, and later ones are ignored. If every copy is dropped before
+/// anything was recorded, the line says that the command ended.
+///
+/// The default value stands for "no card was asked" and never writes a line.
+#[derive(Clone, Default)]
+pub struct CardLog(Option<Arc<Entry>>);
+
+struct Entry {
+    program: Program,
+    request_id: OnceLock<String>,
+    task_id: OnceLock<String>,
+    cause: OnceLock<CardEnd>,
+    ended: AtomicBool,
+}
+
+impl CardLog {
+    /// `task_id` is `None` for sudo, whose task starts after the approval.
+    pub fn new(program: Program, task_id: Option<&str>) -> Self {
+        let entry = Entry {
+            program,
+            request_id: OnceLock::new(),
+            task_id: OnceLock::new(),
+            cause: OnceLock::new(),
+            ended: AtomicBool::new(false),
+        };
+        if let Some(task_id) = task_id {
+            let _ = entry.task_id.set(task_id.to_owned());
+        }
+        Self(Some(Arc::new(entry)))
+    }
+
+    pub fn set_request(&self, request_id: &str) {
+        if let Some(entry) = &self.0 {
+            let _ = entry.request_id.set(request_id.to_owned());
+        }
+    }
+
+    pub fn set_task(&self, task_id: &str) {
+        if let Some(entry) = &self.0 {
+            let _ = entry.task_id.set(task_id.to_owned());
+        }
+    }
+
+    /// Name the cause of a failure before the caller turns it into the command's
+    /// refusal. It replaces the caller's less exact reason.
+    pub fn cause(&self, end: CardEnd) {
+        if let Some(entry) = &self.0 {
+            let _ = entry.cause.set(end);
+        }
+    }
+
+    /// The command received what the card was for, so there is nothing to report.
+    pub fn delivered(&self) {
+        if let Some(entry) = &self.0 {
+            entry.ended.store(true, Ordering::Release);
+        }
+    }
+
+    /// Record an end that the command's result doesn't mention.
+    pub fn ended(&self, end: CardEnd) {
+        if let Some(entry) = &self.0 {
+            entry.end(end, None);
+        }
+    }
+
+    /// Record an end and return its refusal, for use in `map_err`.
+    pub fn refused<'a>(&self, end: CardEnd, refusal: Refusal<'a>) -> Refusal<'a> {
+        if let Some(entry) = &self.0 {
+            entry.end(end, Some(refusal.code()));
+        }
+        refusal
+    }
+}
+
+impl Entry {
+    fn end(&self, end: CardEnd, code: Option<&'static str>) {
+        if self.ended.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        aft_base::slog_info!(
+            "approval card gave nothing: reason={} code={} kind={} request_id={} task_id={}",
+            self.cause.get().unwrap_or(&end).as_str(),
+            code.unwrap_or("none"),
+            self.program.as_str(),
+            id(&self.request_id),
+            id(&self.task_id),
+        );
+    }
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.end(CardEnd::CommandEnded, None);
+    }
+}
+
+/// The approval service chooses request ids, so only a plain id is written.
+fn id(value: &OnceLock<String>) -> &str {
+    match value.get() {
+        None => "none",
+        Some(id)
+            if (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.:".contains(&byte)) =>
+        {
+            id
+        }
+        Some(_) => "invalid",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aft_base::logging::capture_log_lines;
+
+    #[test]
+    fn a_card_writes_one_line_and_only_when_it_gave_nothing() {
+        let (_, lines) = capture_log_lines(|| {
+            let log = CardLog::new(Program::Ssh, Some("bash-1"));
+            log.set_request("el_1");
+            let copy = log.clone();
+            let refusal = Refusal::SecretNotDelivered;
+            assert_eq!(log.refused(CardEnd::SourceFailed, refusal), refusal);
+            copy.ended(CardEnd::HandoffFailed);
+        });
+        assert_eq!(
+            lines,
+            ["INFO approval card gave nothing: reason=source_failed code=secret_not_delivered kind=ssh request_id=el_1 task_id=bash-1"]
+        );
+
+        let (_, lines) = capture_log_lines(|| {
+            CardLog::new(Program::Git, None).delivered();
+            CardLog::default().ended(CardEnd::Declined);
+            drop(CardLog::default());
+        });
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn a_card_that_nobody_ended_reports_the_end_of_its_command() {
+        let (_, lines) = capture_log_lines(|| {
+            let log = CardLog::new(Program::Sudo, None);
+            log.set_task("bash-2");
+            let copy = log.clone();
+            drop(log);
+            drop(copy);
+        });
+        assert_eq!(
+            lines,
+            ["INFO approval card gave nothing: reason=command_ended code=none kind=sudo request_id=none task_id=bash-2"]
+        );
+    }
+
+    #[test]
+    fn a_request_id_that_is_not_plain_is_not_repeated() {
+        for request in ["", "el_1 password=x", "el_1\nfake line", &"x".repeat(129)] {
+            let (_, lines) = capture_log_lines(|| {
+                let log = CardLog::new(Program::Git, Some("bash-3"));
+                log.set_request(request);
+                log.ended(CardEnd::Expired);
+            });
+            assert_eq!(
+                lines,
+                ["INFO approval card gave nothing: reason=expired code=none kind=git request_id=invalid task_id=bash-3"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_handoff_names_its_cause() {
+        for (refusal, reason, code) in [
+            (
+                Refusal::SecretCallerUnverified {
+                    program: Program::Ssh,
+                },
+                "process_unverified",
+                "secret_caller_unverified",
+            ),
+            (Refusal::SecretCardLost, "route_closed", "secret_card_lost"),
+            (
+                Refusal::SecretNotMaskable,
+                "not_maskable",
+                "secret_not_maskable",
+            ),
+            (
+                Refusal::SudoNonPasswordPrompt,
+                "other_prompt",
+                "sudo_non_password_prompt",
+            ),
+            (
+                Refusal::SudoRequiresTerminal,
+                "terminal_required",
+                "sudo_requires_terminal",
+            ),
+            (
+                Refusal::SecretNotDelivered,
+                "handoff_failed",
+                "secret_not_delivered",
+            ),
+        ] {
+            let (_, lines) = capture_log_lines(|| {
+                CardLog::new(Program::Sudo, None).refused(CardEnd::of_handoff(&refusal), refusal)
+            });
+            assert_eq!(
+                lines,
+                [format!("INFO approval card gave nothing: reason={reason} code={code} kind=sudo request_id=none task_id=none")]
+            );
+        }
+    }
+}

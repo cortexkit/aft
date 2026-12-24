@@ -80,6 +80,7 @@ pub(super) fn spawn_detached_child(
             (stdout, stderr)
         };
         if crate::local_secret::sudo::pending() {
+            crate::local_secret::sudo::name_task(&paths.task_id);
             return crate::local_secret::sudo::spawn(command, workdir, stdout, stderr)
                 .map_err(|refusal| {
                     crate::local_secret::sudo::record_spawn_refusal(refusal);

@@ -164,7 +164,11 @@ impl Drop for Upstream {
 }
 
 #[derive(Default)]
-pub(super) struct Cards(pub(super) Mutex<Vec<serde_json::Value>>);
+pub(super) struct Cards(
+    pub(super) Mutex<Vec<serde_json::Value>>,
+    /// Whether the person says no.
+    std::sync::atomic::AtomicBool,
+);
 
 impl approval::Consent for Cards {
     fn request<'a>(
@@ -179,10 +183,20 @@ impl approval::Consent for Cards {
             Ok(format!("ssh-wire-{}", requests.len()))
         })
     }
-    fn read<'a>(&'a self, id: &'a str, _: bool) -> approval::ApprovalFuture<'a, serde_json::Value> {
+    fn read<'a>(
+        &'a self,
+        id: &'a str,
+        _: bool,
+        _: &'a crate::local_secret::card_log::CardLog,
+    ) -> approval::ApprovalFuture<'a, serde_json::Value> {
         Box::pin(async move {
+            let choice = if self.1.load(Ordering::SeqCst) {
+                "decline"
+            } else {
+                "once"
+            };
             Ok(
-                json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":"once"}),
+                json!({"kind":"consent","state":"answered","elicitation_id":id,"round":0,"answered_choice_id":choice}),
             )
         })
     }
@@ -468,6 +482,29 @@ fn local_ssh_bash_wiring_lists_signs_isolates_and_cleans_up() {
         assert!(!socket.exists());
         assert!(!socket.parent().unwrap().exists());
     }
+}
+
+#[test]
+fn local_ssh_card_log_names_the_bash_task_that_got_nothing() {
+    let wiring = Wiring::new();
+    std::fs::write(wiring.known_hosts(), wiring.known_hosts_line()).unwrap();
+    wiring.cards.1.store(true, Ordering::SeqCst);
+    let mut task = String::new();
+    let (_, lines) = crate::logging::capture_log_lines(|| {
+        wiring.admitted(None, || {
+            task = wiring.start("declined", &[]).0;
+            await_terminal(&wiring.ctx, wiring.root.path(), &task);
+        });
+    });
+    let expected = format!(
+        "INFO approval card gave nothing: reason=declined code=secret_not_approved kind=ssh request_id=ssh-wire-1 task_id={task}"
+    );
+    let cards = lines
+        .iter()
+        .filter(|line| line.contains("approval card"))
+        .collect::<Vec<_>>();
+    assert_eq!(cards, [&expected]);
+    assert_eq!(wiring.upstream.signs.load(Ordering::SeqCst), 0);
 }
 
 #[test]

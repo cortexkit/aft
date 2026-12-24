@@ -97,6 +97,12 @@ pub(crate) fn prepare_local(
     let Some(call) = LOCAL_CALL.with(|slot| slot.borrow().clone()) else {
         return Ok(None);
     };
+    // Git's and ssh's approval cards name this task in AFT's log.
+    GIT_CONTEXT.with(|slot| {
+        if let Some((context, _)) = slot.borrow_mut().as_mut() {
+            context.task_id = Some(task.paths.task_id.clone());
+        }
+    });
     let installation = resolve_remote_https(plan, env, workdir);
     let (git, remote_https) =
         installation.map_or((None, None), |(git, remote)| (Some(git), Some(remote)));
