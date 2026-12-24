@@ -2091,8 +2091,8 @@ fn run_row_with_options(
             timeout_ms,
             expected_max_requests,
         );
-        let too_slow = run.stderr.contains("governance probe timed out after")
-            && run.routed_request.is_none();
+        let too_slow =
+            run.stderr.contains("governance probe timed out after") && run.routed_request.is_none();
         if tries == 5 || !too_slow {
             return run;
         }

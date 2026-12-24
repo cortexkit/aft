@@ -962,6 +962,79 @@ fn local_secret_paramless_worker_is_refused_after_process_opt_out() {
     assert_eq!(error.data["detail"], expected.detail.unwrap());
 }
 
+/// Values to try for an argument, from its schema.
+#[cfg(unix)]
+fn sample_values(schema: &Value) -> Vec<Value> {
+    if let Some(values) = schema["enum"].as_array() {
+        return values.clone();
+    }
+    if let Some(forms) = schema["anyOf"].as_array().or(schema["oneOf"].as_array()) {
+        return forms.iter().flat_map(sample_values).collect();
+    }
+    match schema["type"].as_str() {
+        Some("boolean") => vec![json!(true), json!(false)],
+        Some("integer" | "number") => vec![json!(7)],
+        Some("array") => sample_values(&schema["items"])
+            .into_iter()
+            .map(|item| json!([item]))
+            .collect(),
+        Some("object") => {
+            let fields = schema["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            vec![fields
+                .iter()
+                .map(|(name, field)| (name.clone(), sample_values(field)[0].clone()))
+                .collect()]
+        }
+        _ => vec![json!("sample")],
+    }
+}
+
+/// The translator copies the arguments it knows by name. One that the schema
+/// offers but the translator doesn't know would be dropped without a word, as
+/// `sudo` once was.
+#[cfg(unix)]
+#[test]
+fn every_argument_the_bash_schema_offers_reaches_the_command() {
+    let root = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let ctx = context(root.path(), storage.path(), None);
+    ctx.update_config(crate::local_secret::setting::enable_for_test);
+    let worker = identity(root.path(), "every-argument", 7, true);
+    let answer = catalog(
+        json!({"preset":"worker","params":{"remote_exec":{"enabled":true}}}),
+        &worker,
+        &ctx,
+    )
+    .unwrap();
+    let schema = &bash_catalog_entry(&answer)["input_schema"];
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(properties.contains_key("sudo"), "{properties:?}");
+    let translate = |args: &Value| {
+        crate::subc_translate::subc_translate("bash", args, root.path()).map(|call| call.args)
+    };
+    let plain = json!({"command": "true"});
+    let without = translate(&plain).unwrap();
+    let mut dropped = Vec::new();
+    for (name, property) in properties.iter().filter(|(name, _)| *name != "command") {
+        let arrives = sample_values(property).into_iter().any(|value| {
+            let mut args = plain.clone();
+            args[name] = value;
+            translate(&args).is_ok_and(|with| with != without)
+        });
+        if !arrives {
+            dropped.push(name);
+        }
+    }
+    assert!(dropped.is_empty(), "dropped: {dropped:?}");
+
+    let sudo = json!({"purpose": "Check", "expects": "Identity", "undoable": "yes"});
+    let call = translate(&json!({"command": "sudo id", "sudo": sudo})).unwrap();
+    assert_eq!(call["sudo"], sudo);
+}
+
 fn context_with_user_remote(
     root: &Path,
     storage: &Path,
