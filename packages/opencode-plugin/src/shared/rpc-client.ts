@@ -513,7 +513,10 @@ export class AftRpcClient {
     const onAbort = () => controller.abort();
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const response = await fetch(url, { ...options, signal: controller.signal });
+      // The server is on this computer. Bun would send the request, with its
+      // token, to the proxy of HTTP_PROXY. Node ignores the option.
+      const init = { ...options, signal: controller.signal, proxy: false };
+      const response = await fetch(url, init as RequestInit);
       return await consume(response);
     } finally {
       clearTimeout(timeout);

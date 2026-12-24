@@ -46,6 +46,7 @@ pub fn blocking_client() -> Result<reqwest::blocking::Client, String> {
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .proxy(crate::outbound_proxy::for_reqwest())
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .use_preconfigured_tls(client_config()?)
                 .build()

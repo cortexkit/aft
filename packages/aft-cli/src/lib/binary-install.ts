@@ -55,7 +55,7 @@ async function defaultDownloader(tag: string): Promise<string | null> {
 }
 
 const NETWORK =
-  /fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|socket hang up|network|aborted|timed? ?out|HTTP 5\d\d|HTTP 403|HTTP 429/i;
+  /fetch failed|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|socket hang up|network|aborted|timed? ?out|HTTP 5\d\d|HTTP 403|HTTP 429|The proxy .* from the/i;
 
 /**
  * Classify why a download failed from the error it threw or the lines it

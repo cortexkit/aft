@@ -23,9 +23,6 @@ async function main(): Promise<number> {
     return 2;
   }
 
-  // Enable the proxy only for commands that could fetch something.
-  const { enableNodeEnvProxy } = await import("@cortexkit/aft-bridge");
-  enableNodeEnvProxy();
   const { path, args } = invocation;
   switch (path) {
     case "version":
