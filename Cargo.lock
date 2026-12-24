@@ -2314,15 +2314,21 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8ca04837b02394e2692eb281e1c3dab499b1b224d1692bab501483947f9123"
+checksum = "051ade93e0e86daa8024925aca726cf191cfc1b51889e5f94b7d2da3eea05828"
 dependencies = [
+ "base64 0.22.1",
+ "percent-encoding",
  "rustls",
  "rustls-native-certs",
+ "system-configuration",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "webpki-root-certs",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

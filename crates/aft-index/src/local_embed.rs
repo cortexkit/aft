@@ -896,14 +896,15 @@ mod tests {
         }
 
         let cache = tempfile::tempdir().unwrap();
-        // Both addresses are loopback with an unusable port. The proxy
-        // error distinguishes the chosen route from a direct connect.
+        // The proxy's port is unusable. A name that isn't this computer's is
+        // needed, because connections to this computer never go through a proxy.
+        // The error distinguishes the chosen route from a direct connect.
         let error = super::provision_pinned_files(
             &super::MINILM,
             cache.path(),
-            Some("https://127.0.0.1:0".into()),
+            Some("https://models.test".into()),
         )
-        .expect_err("neither address can serve a model");
+        .expect_err("the proxy can't be reached");
         assert!(
             error.contains("error connecting to socks proxy"),
             "expected a SOCKS proxy connection error, got {error:?}"

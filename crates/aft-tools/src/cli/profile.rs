@@ -2089,6 +2089,7 @@ fn download_release_debug(
     aft_base::platform_tls::install_default_provider();
     let client = reqwest::blocking::Client::builder()
         .user_agent("aft-profile")
+        .proxy(aft_base::outbound_proxy::for_reqwest())
         .build()
         .map_err(|error| {
             ProfileError::runtime(format!("could not create GitHub client: {error}"))

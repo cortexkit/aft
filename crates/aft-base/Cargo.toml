@@ -50,7 +50,7 @@ memchr = "2"
 rayon = "1"
 reqwest.workspace = true
 rustls.workspace = true
-cortexkit-tls = "0.1.0"
+cortexkit-tls = { version = "0.1.1", features = ["tokio"] }
 # cortexkit-tls reports through `tracing`; AFT writes its log with `log`.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 cortexkit-role-tool-provider = "=0.15.41"
