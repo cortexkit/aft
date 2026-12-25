@@ -713,7 +713,7 @@ fn remote_schema_argument_refusal_uses_pinned_spellings() {
         serde_json::from_value(request(
             "bash_status",
             "worker",
-            json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
+            json!({"compressed":true, "extend_timeout":1000, "taskId":"bash-c1dd0f5b95c50e46"}),
             "pin-only",
             pin("bash_status", CatalogPreset::Head, false, false, None),
         ))
@@ -723,9 +723,9 @@ fn remote_schema_argument_refusal_uses_pinned_spellings() {
     assert_eq!(error.code, "invalid_request");
     assert_eq!(
         error.message,
-        "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\"."
+        "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId."
     );
-    assert_eq!(error.detail, Some(json!({"field":"stdoutOffset"})));
+    assert_eq!(error.detail, Some(json!({"field":"compressed"})));
 }
 
 fn check_rows(db: &record::Db, folder: &Path) {

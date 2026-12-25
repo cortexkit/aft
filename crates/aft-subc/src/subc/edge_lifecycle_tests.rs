@@ -1603,5 +1603,7 @@ mod edge_build_job_order_tests;
 mod edge_ledger_lane_tests;
 #[path = "edge_stop_order_tests.rs"]
 mod edge_stop_order_tests;
+#[path = "edge_withdraw_scope_tests.rs"]
+mod edge_withdraw_scope_tests;
 #[path = "recorded_call_tests.rs"]
 mod recorded_call_tests;

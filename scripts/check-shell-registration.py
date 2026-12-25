@@ -10,7 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive-file", type=Path, help="reuse a nextest archive")
     args = parser.parse_args()
-    command = ["cargo", "nextest", "run", "--no-tests", "fail"]
+    command = ["cargo", "nextest", "run", "--no-tests", "fail", "--ignore-default-filter"]
     if args.archive_file:
         command += ["--archive-file", str(args.archive_file.resolve())]
     else:

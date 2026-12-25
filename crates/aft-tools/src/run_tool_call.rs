@@ -7,6 +7,7 @@ use crate::bash_rewrite::notices::{self, Notice, Target};
 use crate::context::AppContext;
 use crate::logging::ToolCallCaller;
 use crate::protocol::{RawRequest, Response};
+use crate::subc_translate::clear_meaning;
 
 #[cfg(test)]
 mod backup_bookkeeping_tests;
@@ -852,11 +853,23 @@ fn prepare_tool_call_inner(
             ));
         }
     }
-    let normalized_format = format_context.with_normalized_arguments(
+    let mut ignored = Vec::new();
+    if translated_tool
+        && !plumbing
+        && clear_meaning::call_only_reads(translated_bare_name, &sanitized_args)
+    {
+        if let Some(arguments) = sanitized_args.as_object_mut() {
+            ignored = clear_meaning::drop_unknown_arguments(arguments, |name| {
+                clear_meaning::command_takes(translated_bare_name, name)
+            });
+        }
+    }
+    let mut normalized_format = format_context.with_normalized_arguments(
         translated_bare_name,
         &sanitized_args,
         &ctx.project_root,
     );
+    normalized_format.argument_notes.ignored.extend(ignored);
     if let Some(trace) = phase_trace.as_mut() {
         trace.caller = Some(if plumbing {
             ToolCallCaller::Plumbing
@@ -951,6 +964,7 @@ pub fn finish_tool_call_response(
     }
     let mut text =
         crate::subc_format::format_response_with_context(bare_name, &response, format_context);
+    crate::subc_format::prepend_argument_notes(bare_name, &response, format_context, &mut text);
     crate::concurrent_change::prepend_note(&response, &mut text);
     if surface_downgraded {
         append_hashline_downgrade_text(&mut text);

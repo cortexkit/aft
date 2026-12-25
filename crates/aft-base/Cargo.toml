@@ -1,6 +1,6 @@
 [package]
 name = "aft-base"
-version = "0.74.0"
+version = "0.75.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -19,7 +19,7 @@ test-timing-hooks = []
 secret-test-fake = []
 
 [dependencies]
-aft-store = { path = "../aft-store", version = "0.74.0" }
+aft-store = { path = "../aft-store", version = "0.75.0" }
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +53,7 @@ rustls.workspace = true
 cortexkit-tls = { version = "0.1.2", features = ["tokio"] }
 # cortexkit-tls reports through `tracing`; AFT writes its log with `log`.
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-cortexkit-role-tool-provider = "=0.15.42"
+cortexkit-role-tool-provider = "=0.15.43"
 schemars = "1"
 subc-protocol = "=0.40.0"
 subc-transport = { version = "=0.20.0", optional = true }

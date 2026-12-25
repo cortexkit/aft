@@ -206,7 +206,7 @@ pub fn check_member(real: &Path, file: &File) -> io::Result<()> {
             return Err(refused(real));
         }
     }
-    crate::opened_floor::check_file(real, file)
+    crate::opened_floor::check_member(real, file)
 }
 
 /// Open the regular file `path` for reading and check it with

@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_fixture;
+mod watcher;
+#[doc(hidden)]
+pub use watcher::{WatcherFlush, WatcherRules};
 
 pub(crate) const MAX_EVENTS: usize = 8192;
 pub(crate) const MAX_FILES: usize = 40;
@@ -119,12 +122,7 @@ impl Journal {
     /// Raw watcher intake precedes batch filtering, so reports must apply the
     /// same exclusions before retaining paths in their own event history.
     #[doc(hidden)]
-    pub fn event_for_root(
-        &self,
-        event: &notify::Event,
-        root: &Path,
-        matcher: &crate::watcher_filter::SharedGitignore,
-    ) {
+    pub fn event_for_root(&self, event: &notify::Event, rules: &dyn WatcherRules) {
         let mut admitted = event.clone();
         admitted.paths.retain(|path| {
             let directory = matches!(
@@ -132,16 +130,14 @@ impl Journal {
                 notify::EventKind::Create(notify::event::CreateKind::Folder)
                     | notify::EventKind::Remove(notify::event::RemoveKind::Folder)
             ) || path.is_dir();
-            !crate::watcher_filter::watcher_path_is_ignored_by_matcher_with_kind(
-                matcher, path, root, directory,
-            )
+            !rules.ignores(path, directory)
         });
-        self.event(&admitted);
-    }
-    pub(crate) fn event(&self, event: &notify::Event) {
-        if !crate::watcher_filter::watcher_event_invalidates(&event.kind) {
-            return;
+        if rules.invalidates(&admitted.kind) {
+            self.event(&admitted);
         }
+    }
+    /// Records an event the watcher's rules have admitted.
+    pub(crate) fn event(&self, event: &notify::Event) {
         if matches!(
             event.kind,
             notify::EventKind::Create(notify::event::CreateKind::Folder)
@@ -256,7 +252,7 @@ pub struct Capture {
     unreported_renames: u64,
     mode: BashChangedFiles,
     watcher_active: bool,
-    flush: Option<Arc<crate::watcher_backend::flush::FlushControl>>,
+    flush: Arc<dyn WatcherFlush>,
     call_deadline: SharedCallDeadline,
     git: Option<GitStart>,
     read_policy: Option<ReadPolicy>,
@@ -450,6 +446,7 @@ impl Capture {
         journal: Arc<Journal>,
         mode: BashChangedFiles,
         watcher_active: bool,
+        flush: Arc<dyn WatcherFlush>,
     ) -> Arc<Self> {
         // Git probes share one deadline and bounded output. Untracked paths are
         // classified from watcher create events, not an up-front directory scan.
@@ -475,7 +472,7 @@ impl Capture {
             unreported_renames,
             mode,
             watcher_active,
-            flush: None,
+            flush,
             call_deadline: SharedCallDeadline::default(),
             git,
             read_policy: None,
@@ -486,7 +483,7 @@ impl Capture {
             #[cfg(test)]
             render_time_for_test: MAX_RENDER_TIME,
             #[cfg(test)]
-            flush_time_for_test: crate::watcher_backend::flush::BASH_FLUSH_LIMIT,
+            flush_time_for_test: aft_base::watcher_markers::BASH_FLUSH_LIMIT,
         })
     }
     #[doc(hidden)]
@@ -494,11 +491,9 @@ impl Capture {
         &mut self,
         access: Option<crate::access_policy::AccessPolicy>,
         profile: Option<&crate::sandbox_profile::SandboxProfile>,
-        flush: Arc<crate::watcher_backend::flush::FlushControl>,
         deadline: Option<SharedCallDeadline>,
     ) {
         self.read_policy = access.map(|access| ReadPolicy::new(access, profile));
-        self.flush = Some(flush);
         if let Some(deadline) = deadline {
             self.call_deadline = deadline;
         }
@@ -534,7 +529,7 @@ impl Capture {
                 |deadline| reply_deadline.map_or(deadline, |call| call.min(deadline));
             let deadline = cap_to_reply(started + render_time);
             #[cfg(not(test))]
-            let flush_limit = crate::watcher_backend::flush::BASH_FLUSH_LIMIT;
+            let flush_limit = aft_base::watcher_markers::BASH_FLUSH_LIMIT;
             #[cfg(test)]
             let flush_limit = self.flush_time_for_test;
             let flush_deadline = deadline.min(started + flush_limit);
@@ -544,11 +539,7 @@ impl Capture {
             } else {
                 flush_deadline
             };
-            let caught_up = self.watcher_active
-                && self
-                    .flush
-                    .as_ref()
-                    .is_none_or(|flush| flush.wait(&self.root, flush_deadline));
+            let caught_up = self.watcher_active && self.flush.wait(&self.root, flush_deadline);
             #[cfg(all(unix, feature = "test-hooks"))]
             let deadline = if self.extend_marker_wait_for_test {
                 // Charge any time beyond the normal marker wait to the fixture,
@@ -786,7 +777,7 @@ impl Capture {
             text.push_str(reason);
         }
         let mut list_envelope =
-            crate::list_surfaces::bash::build_changed_files_envelope_with_time_limit(
+            aft_compress::bash_list_surface::build_changed_files_envelope_with_time_limit(
                 files.len(),
                 total,
                 false,
@@ -798,7 +789,7 @@ impl Capture {
             list_envelope.causes.push(Reason::Cap);
         }
         if list_envelope.reason.is_some() {
-            let trailer = crate::list_surfaces::bash::envelope_trailer(&list_envelope);
+            let trailer = aft_compress::bash_list_surface::envelope_trailer(&list_envelope);
             text.push('\n');
             text.push_str(&trailer);
         }
@@ -1025,9 +1016,12 @@ impl Capture {
             shown += 1;
         }
         if shown < total {
-            let envelope =
-                crate::list_surfaces::bash::build_changed_files_envelope(shown, total, true, false);
-            capped.push_str(&crate::list_surfaces::bash::envelope_trailer(&envelope));
+            let envelope = aft_compress::bash_list_surface::build_changed_files_envelope(
+                shown, total, true, false,
+            );
+            capped.push_str(&aft_compress::bash_list_surface::envelope_trailer(
+                &envelope,
+            ));
             capped.push('\n');
             file.diff_lines_list_envelope = Some(envelope);
         }

@@ -468,6 +468,7 @@ fn watcher_capture(root: &Path, path: &str) -> Arc<Capture> {
         journal.clone(),
         crate::config::BashChangedFiles::List,
         true,
+        Arc::new(test_fixture::FlushAnswer(true)),
     );
     test_fixture::event(
         &journal,

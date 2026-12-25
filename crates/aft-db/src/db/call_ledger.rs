@@ -302,6 +302,17 @@ impl ScopeIdentity {
             && self.scope_ref == recorded.scope_ref
             && self.scope_epoch >= recorded.scope_epoch
     }
+
+    /// Whether a route under `route` may withdraw a call made under `recorded`:
+    /// see [`ScopeIdentity::continues`]. `None` is a route or call without a
+    /// scope, and those only go with each other.
+    pub fn may_withdraw(route: Option<&Self>, recorded: Option<&Self>) -> bool {
+        match (route, recorded) {
+            (Some(route), Some(recorded)) => route.continues(recorded),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1694,23 +1705,35 @@ pub fn withdraw(
     withdraw_with_waiter(conn, key, stamp, now, max_body, None).map(|(withdrawal, _)| withdrawal)
 }
 
+/// A call that still waits for its turn in its step, so it has no row yet.
+#[derive(Clone, Copy, Debug)]
+pub struct WaitingCall<'a> {
+    pub digest: &'a str,
+    pub scope: Option<&'a ScopeIdentity>,
+}
+
 /// A pending step has not entered durable admission. Claim its key and settle
-/// the same way as a prepared call, in one transaction. If a durable row
-/// already owns the key, its scope and outcome still govern withdrawal:
-/// `stamp` must continue the row's scope, see [`ScopeIdentity::continues`].
+/// the same way as a prepared call, in one transaction. The new row keeps the
+/// scope the call was made under, which can be older than `stamp`. If a durable
+/// row already owns the key, its scope and outcome still govern withdrawal.
+/// Either way, [`ScopeIdentity::may_withdraw`] decides whether `stamp` may.
 pub fn withdraw_with_waiter(
     conn: &Connection,
     key: &Key,
     stamp: Option<&ScopeIdentity>,
     now: i64,
     max_body: usize,
-    waiter_digest: Option<&str>,
+    waiter: Option<WaitingCall<'_>>,
 ) -> rusqlite::Result<(Withdrawal, bool)> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     reduce_expired(&tx, key, now)?;
-    let (row, inserted) = match (get(&tx, key)?, waiter_digest) {
-        (None, Some(digest)) => {
-            insert_call(&tx, key, digest, stamp, State::Prepared)?;
+    let (row, inserted) = match (get(&tx, key)?, waiter) {
+        (None, Some(waiter)) => {
+            if !ScopeIdentity::may_withdraw(stamp, waiter.scope) {
+                tx.commit()?;
+                return Ok((Withdrawal::NotPermitted, false));
+            }
+            insert_call(&tx, key, waiter.digest, waiter.scope, State::Prepared)?;
             (get(&tx, key)?, true)
         }
         (row, _) => (row, false),
@@ -1720,12 +1743,7 @@ pub fn withdraw_with_waiter(
         tx.commit()?;
         return Ok((Withdrawal::UnknownCall, false));
     };
-    let permitted = match (stamp, row.scope.as_ref()) {
-        (Some(route), Some(recorded)) => route.continues(recorded),
-        (None, None) => true,
-        (Some(_), None) | (None, Some(_)) => false,
-    };
-    if !permitted {
+    if !ScopeIdentity::may_withdraw(stamp, row.scope.as_ref()) {
         tx.commit()?;
         return Ok((Withdrawal::NotPermitted, false));
     }

@@ -13,6 +13,48 @@ fn sibling(store: &Path, layer: &Arc<DataLayer>, dir: &Path) -> (Arc<Checkout>, 
     (checkout, plane)
 }
 
+/// Two processes with different rules can use the same store. What one of them
+/// may not read is read by the other when it opens the checkout, for every
+/// index. The same happens after a restart when the person took a rule away.
+#[test]
+fn a_file_that_one_rule_leaves_out_is_read_under_another() {
+    let store = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    project(dir.path());
+    let text = "pub fn only_for_some() -> usize { crate::open_store(\"x\") }\n";
+    write(dir.path(), "src/closed.rs", text);
+    let open = |layer: DataLayer| {
+        let layer = Arc::new(layer);
+        let checkout = Checkout::bind(layer, store.path(), family(), dir.path()).unwrap();
+        if checkout.needs_build() {
+            checkout.build().unwrap();
+        }
+        checkout.refresh_callgraph().unwrap();
+        let checkout = Arc::new(checkout);
+        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 100);
+        fill(&plane, &mut Recorder::default(), 100);
+        (checkout, plane)
+    };
+    let closed = PathBuf::from("src/closed.rs");
+    // The kind of its record, and whether the graph and the vectors have it.
+    let known = |(checkout, plane): &(Arc<Checkout>, VectorPlane)| {
+        let view = checkout.view().unwrap();
+        let kind = view.current_state().get(b"src/closed.rs").unwrap().kind;
+        let failed = plane.coverage(&view).unwrap().files_failed;
+        let has_failed = failed.iter().any(|(path, _)| path.ends_with(&closed));
+        (kind, view.callgraph_has_file("src/closed.rs"), !has_failed)
+    };
+    let refused = open(DataLayer::new(8 << 20, 2).checking_opened(|path, _| {
+        if path.ends_with("src/closed.rs") {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }));
+    assert_eq!(known(&refused), (PathKind::Unreadable, false, false));
+    let allowed = open(DataLayer::new(8 << 20, 2));
+    assert_eq!(known(&allowed), (PathKind::Text, true, true));
+}
+
 fn vectors_of(plane: &VectorPlane) -> Arc<StoredVectors> {
     Arc::clone(&plane.load().unwrap().vectors)
 }

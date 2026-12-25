@@ -872,8 +872,8 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
         .as_str()
         .is_some_and(|d| !d.is_empty()));
 
-    // The v1 grammar runs: a plain call succeeds, and an argument outside the
-    // served schema is refused before anything runs.
+    // The v1 grammar runs: a plain call succeeds, and a tool that changes files
+    // refuses an argument outside the served schema before anything runs.
     let glob = request(
         &consumer,
         &v1,
@@ -885,7 +885,7 @@ async fn tool_provider_subc_e2e_role_versions_select_v1_and_leave_legacy_routes_
     let refused = request(
         &consumer,
         &v1,
-        json!({"name": "glob", "arguments": {"pattern":"*", "not_served": true}}),
+        json!({"name": "write", "arguments": {"path":"a", "content":"x", "not_served": true}}),
     )
     .await
     .expect_err("v1 admission refuses an unserved argument");

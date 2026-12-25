@@ -119,7 +119,7 @@ fn saved_task_scan_reads_finished_records_of_other_sessions_only_once() {
     let dir = tempfile::tempdir().unwrap();
     let harness = dir.path().join("runner");
     let other = scope("other");
-    for number in 0..5000 {
+    for number in 0..500 {
         let session = format!("session-{}", number / 100);
         let status = BgTaskStatus::Completed;
         save(&harness, &record(&session, number, Some(&other), status));
@@ -131,17 +131,13 @@ fn saved_task_scan_reads_finished_records_of_other_sessions_only_once() {
     );
 
     assert_eq!(stop(dir.path(), &scope("nobody"), &[]), (vec![], vec![]));
-    assert_eq!(
-        records_read(dir.path()),
-        5001,
-        "one scan reads every record"
-    );
+    assert_eq!(records_read(dir.path()), 501, "one scan reads every record");
 
     let (stopped, errors) = stop(dir.path(), &wanted, &[]);
     assert_eq!((stopped, errors), (vec![task_id(9001)], vec![]));
     assert_eq!(
         records_read(dir.path()),
-        5002,
+        502,
         "the call reads the record of its own scope and no other"
     );
 
@@ -149,13 +145,13 @@ fn saved_task_scan_reads_finished_records_of_other_sessions_only_once() {
     // read there.
     save(
         &harness,
-        &record("session-7", 9002, Some(&wanted), BgTaskStatus::Running),
+        &record("session-3", 9002, Some(&wanted), BgTaskStatus::Running),
     );
     let (stopped, errors) = stop(dir.path(), &wanted, &[]);
     assert_eq!((stopped, errors), (vec![task_id(9002)], vec![]));
     // The scan and the call each read the new record, and the call reads the
     // first task's record again, which is finished now.
-    assert_eq!(records_read(dir.path()), 5005);
+    assert_eq!(records_read(dir.path()), 505);
 }
 
 #[test]

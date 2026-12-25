@@ -487,7 +487,13 @@ fn handle_with_preflight(
                 None => match windows_host::resolve_shell(params.shell) {
                     Some(shell) => (Ok(shell.path.clone()), Some(shell)),
                     None if params.shell.is_powershell() => (Err(String::new()), None),
-                    None => return sandbox_escape_unavailable(&req.id),
+                    None => {
+                        return Response::error(
+                            &req.id,
+                            crate::sandbox_spawn::sandbox_escape::UNAVAILABLE_CODE,
+                            crate::sandbox_spawn::windows_mxc::SHELL_MISSING,
+                        )
+                    }
                 },
             }
         } else {

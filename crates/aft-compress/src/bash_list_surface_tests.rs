@@ -1,10 +1,11 @@
-use aft_compress::compress::caps::DropClass;
-use aft_compress::compress::compress_with_registry_exit_code;
-use aft_compress::compress::toml_filter::{
-    apply_filter, parse_filter, FilterRegistry, FilterSource,
-};
+use crate::compress::caps::DropClass;
+use crate::compress::compress_with_registry_exit_code;
+use crate::compress::toml_filter::{apply_filter, parse_filter, FilterRegistry, FilterSource};
 
-use super::bash::{append_envelope_trailer, build_envelope_from_output, count_output_lines};
+use crate::bash_list_surface::{
+    append_envelope_trailer, build_envelope_from_output, count_output_lines,
+    is_foreground_task_line,
+};
 
 fn empty_registry() -> FilterRegistry {
     FilterRegistry::default()
@@ -52,8 +53,7 @@ const RELEASE_BUILD_SUMMARY: &str = concat!(
 
 #[test]
 fn cargo_build_release_transcript_has_exact_success_summary() {
-    let output =
-        include_str!("../../../aft-compress/tests/fixtures/cargo_build_release_warnings.txt");
+    let output = include_str!("../tests/fixtures/cargo_build_release_warnings.txt");
     let result =
         compress_with_registry_exit_code(RELEASE_BUILD, output, Some(0), &empty_registry());
 
@@ -89,4 +89,12 @@ keep = "head"
     assert!(out.had_inner_drop);
     assert!(!out.offset_hint_eligible);
     assert_eq!(count_output_lines(&out.text), 2);
+}
+
+#[test]
+fn foreground_annotations_are_not_output_lines() {
+    assert!(is_foreground_task_line("[task bash-1]"));
+    assert!(is_foreground_task_line("[task bash-1 (job job-2)]"));
+    assert!(!is_foreground_task_line("[task ]"));
+    assert_eq!(count_output_lines("one\n[task bash-1]\ntwo\n"), 2);
 }

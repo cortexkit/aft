@@ -92,6 +92,20 @@ $guest = Join-Path $PWD "target/$target/debug/mxc-test-guest.exe"
 rustup run $toolchain rustc --edition 2021 --target $target crates/aft/tests/fixtures/windows_mxc_guest.rs -o $guest
 $env:AFT_TEST_WINDOWS_MXC_GUEST = $guest
 
+# Build AFT as a release does, with the launcher in its own program, and take the
+# launcher away from beside it. CortexKit's installer places only AFT's program.
+$env:AFT_WINDOWS_LAUNCHER = Join-Path $env:RUNNER_TEMP 'launcher-to-build-in.exe'
+Move-Item -LiteralPath $launcher -Destination $env:AFT_WINDOWS_LAUNCHER
+
+# CortexKit's Setup gives its folders to the person alone, without the entry for
+# SYSTEM that Windows' own folders have. AFT closes names in them that don't
+# exist, and Windows refuses a sandbox with such a name in such a folder.
+foreach ($data in $env:LOCALAPPDATA, $env:APPDATA) {
+    $private = Join-Path $data 'cortexkit'
+    $null = New-Item -ItemType Directory -Force $private
+    icacls $private /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" /Q
+}
+
 function Write-MxcCrashEvents([datetime]$since) {
     $filter = @{LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000; StartTime = $since}
     try {
@@ -119,7 +133,7 @@ function Write-MxcCrashEvents([datetime]$since) {
     }
 }
 
-$testArgs = @('--locked', '--offline', '--target', $target, '--features', 'test-hooks', '-p', 'agent-file-tools', '--test', 'integration', '-j', '2', '--')
+$testArgs = @('--locked', '--offline', '--target', $target, '--features', 'test-hooks,built-in-windows-launcher', '-p', 'agent-file-tools', '--test', 'integration', '-j', '2', '--')
 $since = Get-Date
 $PSNativeCommandUseErrorActionPreference = $false
 try {
@@ -217,4 +231,5 @@ if ($suiteExit -ne 0 -or $failures -ne 0 -or -not $endToEndPassed) {
     Write-MxcCrashEvents $since
     throw 'Windows MXC integration verification failed.'
 }
+Copy-Item -LiteralPath $env:AFT_WINDOWS_LAUNCHER -Destination $launcher
 rustup run $toolchain cargo test --locked --offline --target $target -p aft-shell -p aft-tools --lib -j 2 -- mxc_

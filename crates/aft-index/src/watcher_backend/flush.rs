@@ -9,23 +9,10 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 use super::mailbox::Wake;
 
-/// How long a finished command waits for the watcher to acknowledge its flush marker.
-///
-/// Native Windows file notifications are slower and less prompt than inotify or
-/// FSEvents: on a busy machine building the marker file itself can take most of a
-/// second, so a 300 ms cap reports changes as incomplete even though every file was
-/// seen. The larger Windows cap gives the acknowledgement more time without
-/// delaying the usual case where the marker is seen and removed promptly.
-#[cfg(windows)]
-#[doc(hidden)]
-pub const BASH_FLUSH_LIMIT: Duration = Duration::from_millis(1500);
-#[cfg(not(windows))]
-#[doc(hidden)]
-pub const BASH_FLUSH_LIMIT: Duration = Duration::from_millis(300);
 const MIN_MARKER_BUDGET: Duration = Duration::from_millis(100);
-#[doc(hidden)]
-pub use crate::watcher_markers::is_marker_path;
 use crate::watcher_markers::{is_flush_marker_path, GIT_MARKER_PREFIX, MARKER_PREFIX};
+#[doc(hidden)]
+pub use crate::watcher_markers::{is_marker_path, BASH_FLUSH_LIMIT};
 
 #[derive(Debug)]
 struct Pending {

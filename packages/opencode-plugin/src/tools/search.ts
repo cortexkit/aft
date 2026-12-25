@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { reachesNetworkShare } from "@cortexkit/aft-bridge";
+import { reachesNetworkShare, splitSearchPaths } from "@cortexkit/aft-bridge";
 import { type ToolDefinition, type ToolResult, tool } from "@opencode-ai/plugin";
 import { z } from "zod";
 import type { PluginContext } from "../types.js";
@@ -185,8 +185,13 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
       const pattern = String(args.pattern);
       const includeArg = args.include ? String(args.include) : undefined;
       const pathArg = args.path ? String(args.path) : undefined;
-      const pathSplit = pathArg ? splitSearchPathArg(projectRoot, pathArg) : undefined;
-      const bridgePaths = pathSplit?.all.map((target) => absoluteSearchPath(projectRoot, target));
+      const searchPaths = pathArg
+        ? splitSearchPaths(pathArg, {
+            resolve: (target) => absoluteSearchPath(projectRoot, target),
+            exists: (target) => searchPathExists(projectRoot, target),
+          })
+        : undefined;
+      const bridgePaths = searchPaths?.map((target) => target.path);
 
       // Match OpenCode native ordering: grep permission first (on the raw
       // pattern + path the agent typed), then external_directory check on
@@ -197,8 +202,9 @@ export function searchTools(ctx: PluginContext): Record<string, ToolDefinition> 
       });
       if (grepDenied) return permissionDeniedResponse(grepDenied, context);
 
-      if (pathSplit) {
-        for (const target of searchPathTargets(projectRoot, pathSplit.all, "file")) {
+      if (searchPaths) {
+        const folders = searchPaths.map((target) => target.folder);
+        for (const target of searchPathTargets(projectRoot, folders, "file")) {
           const externalDenied = await assertExternalDirectoryPermission(
             ctx,
             context,

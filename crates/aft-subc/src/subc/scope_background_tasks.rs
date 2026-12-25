@@ -928,8 +928,13 @@ mod tests {
             )
             .unwrap();
         }
-        // Match the live store's 23,833 session/task entries in both layouts.
-        for session in 0..233 {
+        // More session and task folders than the walk limit, in both layouts:
+        // an answer that walked them all could not be complete.
+        const SESSIONS: usize = 42;
+        const TASKS: usize = 100;
+        const ARCHIVED: usize = 10_000;
+        const { assert!(SESSIONS * (TASKS + 1) > WALK_LIMIT) };
+        for session in 0..SESSIONS {
             let root = if session % 2 == 0 {
                 storage.to_path_buf()
             } else {
@@ -937,8 +942,7 @@ mod tests {
             };
             let session_dir = root.join("bash-tasks").join(format!("session-{session}"));
             std::fs::create_dir_all(&session_dir).unwrap();
-            let count = 101 + usize::from(session < 67);
-            for task in 0..count {
+            for task in 0..TASKS {
                 let id = format!("bash-{:016x}", session * 1000 + task);
                 let mut metadata = PersistedTask::starting(
                     id.clone(),
@@ -973,16 +977,16 @@ mod tests {
                 .unwrap();
             }
         }
-        tx.execute_batch("WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < 136045)
+        tx.execute_batch(&format!("WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n < {ARCHIVED})
             INSERT INTO bash_tasks (harness, session_id, task_id, project_key, command, cwd, status, started_at, completed_at, metadata)
-            SELECT 'opencode', 'archived', printf('bash-archive-%d', n), 'archive', 'true', '.', 'completed', 0, 1, '{}' FROM history;")
+            SELECT 'opencode', 'archived', printf('bash-archive-%d', n), 'archive', 'true', '.', 'completed', 0, 1, '{{}}' FROM history;"))
             .unwrap();
         tx.commit().unwrap();
         assert_eq!(
             conn.query_row("SELECT count(*) FROM bash_tasks", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            160_080
+            (435 + SESSIONS * TASKS + ARCHIVED) as i64
         );
     }
 

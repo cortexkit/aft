@@ -70,6 +70,8 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
+      # As in the Windows test jobs of _unit-suite.yml, whose stored crates this reads.
+      - uses: ./.github/actions/windows-ci-sqlite
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:

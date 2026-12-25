@@ -2750,7 +2750,9 @@ mod status_disk_tests {
         use aft_store::family::{Family, Publication, PublishSync};
         use std::fs;
 
-        const SEGMENT_COUNT: usize = 10_000;
+        // More segments than the walk may look at, so the published ones must
+        // be counted from the manifest.
+        const SEGMENT_COUNT: usize = DISK_ENTRY_CAP + 100;
         let dir = tempfile::tempdir().unwrap();
         let family = Family::open(dir.path(), family_id()).unwrap();
         let mut writer = family.try_write().unwrap().unwrap();

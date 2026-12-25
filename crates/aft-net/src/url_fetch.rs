@@ -124,6 +124,9 @@ pub struct UrlFetchOptions {
     /// connecting, standing in for a host that does not answer the connect.
     #[doc(hidden)]
     pub connect_delay: Option<Duration>,
+    /// A shorter [`CONNECT_TIMEOUT`], for a test that needs it to run out.
+    #[cfg(test)]
+    connect_timeout_for_test: Option<Duration>,
     /// Test hook: the TLS configuration to use instead of the platform
     /// verifier, so a test can trust a local HTTPS server's certificate.
     #[doc(hidden)]
@@ -2557,9 +2560,13 @@ fn build_client(
         lookup_override: options.lookup_override.clone(),
         progress: Arc::clone(&progress),
     };
+    #[cfg(test)]
+    let connect_timeout = options.connect_timeout_for_test.unwrap_or(CONNECT_TIMEOUT);
+    #[cfg(not(test))]
+    let connect_timeout = CONNECT_TIMEOUT;
     let builder = Client::builder()
         .redirect(Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(connect_timeout)
         .proxy(proxy)
         .connector_layer(TrackConnect {
             progress,

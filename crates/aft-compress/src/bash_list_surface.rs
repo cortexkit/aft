@@ -7,8 +7,7 @@
 //! measured on the text the agent receives.
 //! `dropped_by_class` counts blocks and is NEVER a line-count source.
 
-use crate::list_surfaces::ReasonKind;
-use aft_base::list_envelope::{derive_wire_key, ListEnvelope, Reason, Total, Unit};
+use aft_base::list_envelope::{derive_wire_key, ListEnvelope, Reason, ReasonKind, Total, Unit};
 
 /// Registered list ID for bash text output.
 pub const LIST_ID: &str = "bash.output";
@@ -53,8 +52,8 @@ pub fn count_output_lines(output: &str) -> usize {
             !recovery_marker
                 && !trailer
                 && !is_foreground_task_line(line)
-                && !aft_compress::compress::line_cut::is_omitted_lines_marker(line)
-                && !aft_compress::compress::line_cut::is_truncated_marker_line(line)
+                && !crate::compress::line_cut::is_omitted_lines_marker(line)
+                && !crate::compress::line_cut::is_truncated_marker_line(line)
         })
         .count()
 }

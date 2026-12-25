@@ -1733,8 +1733,17 @@ pub fn build_unbounded_unified_diff(file: &str, before: &str, after: &str) -> St
     )
 }
 
-/// Reject an identity edit before writing or recording undo state.
+/// The answer to an `edit` whose new text equals the text it matched: done,
+/// with nothing written and no undo state recorded.
+pub fn unchanged_edit_response(id: &str, file: &str) -> crate::protocol::Response {
+    crate::protocol::Response::success(
+        id,
+        serde_json::json!({ "file": file, "no_op": true, "nothing_written": true }),
+    )
+}
 
+/// Reject an identical `write` or an empty append before writing or recording
+/// undo state.
 pub fn no_change_response(id: &str) -> crate::protocol::Response {
     crate::protocol::Response::error(
         id,

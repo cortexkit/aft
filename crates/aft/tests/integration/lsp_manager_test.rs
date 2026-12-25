@@ -1135,11 +1135,11 @@ fn shutdown_taken_clients_shares_deadline_across_roots_and_reaps_every_server() 
     assert_eq!(outcome.forced, 6);
     for pid in pids {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_base::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft_inspect::process::is_process_alive(pid),
+            !aft_base::process::is_process_alive(pid),
             "orphaned pid {pid}"
         );
     }
@@ -1175,11 +1175,11 @@ fn shutdown_all_bounds_unresponsive_servers_and_reaps_them() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     for pid in pids {
-        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_base::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft_inspect::process::is_process_alive(pid),
+            !aft_base::process::is_process_alive(pid),
             "timed-out LSP pid {pid} must be terminated"
         );
     }
@@ -1234,11 +1234,11 @@ fn shutdown_all_force_kills_servers_ignoring_sigterm_within_the_budget_with_dela
     // every server is gone shortly after, long before its 30 s linger ends.
     let deadline = Instant::now() + Duration::from_secs(2);
     for pid in pids {
-        while aft_inspect::process::is_process_alive(pid) && Instant::now() < deadline {
+        while aft_base::process::is_process_alive(pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            !aft_inspect::process::is_process_alive(pid),
+            !aft_base::process::is_process_alive(pid),
             "LSP pid {pid} ignored SIGTERM and survived the shutdown ({outcome:?})"
         );
     }

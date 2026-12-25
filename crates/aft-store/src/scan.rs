@@ -25,6 +25,7 @@ use crate::checkout::{CheckoutState, LinkTarget, PathKind, PathRecord, StatEvide
 use crate::ids::{ContentKey, Digest128};
 use crate::language::LanguageName;
 use crate::member_file;
+pub use crate::member_file::CheckOpened;
 use crate::stat::observe;
 
 /// What a scan admits and how much of a file it indexes.
@@ -56,7 +57,7 @@ pub struct ScanPolicy {
     pub skip_file: Option<fn(&Path) -> bool>,
     /// Judges each member that was opened, before it is read. A refused one
     /// counts as unreadable.
-    pub check_opened: Option<member_file::CheckOpened>,
+    pub check_opened: Option<CheckOpened>,
     /// Tells a folder in which the walk must not open ignore files, also when
     /// that holds only for a folder directly in it: the walker opens them as
     /// soon as it finds a folder. The walk stays out of such a folder. When the
@@ -743,7 +744,7 @@ fn unreadable(relative: Vec<u8>, stat: StatEvidence, counters: &Counters) -> Pat
 fn read_bounded(
     real: &Path,
     limit: u64,
-    check: Option<member_file::CheckOpened>,
+    check: Option<CheckOpened>,
 ) -> io::Result<Option<Vec<u8>>> {
     let file = member_file::open(real, check)?;
     let mut bytes = Vec::new();

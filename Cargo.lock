@@ -54,7 +54,7 @@ dependencies = [
 
 [[package]]
 name = "aft-base"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-store",
  "blake3",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "aft-compress"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "regex",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "aft-db"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "blake3",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aft-edit"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "aft-engine"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "aft-github"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -378,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "aft-index"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "aft-inspect"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-db",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "aft-lsp-install"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "chrono",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "aft-net"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-secret-rules",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "aft-parse"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-store",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "aft-secret-rules"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "idna",
  "serde",
@@ -642,7 +642,7 @@ dependencies = [
 
 [[package]]
 name = "aft-shell"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "aft-store"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "blake3",
  "content_inspector",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "aft-subc"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tokenizer"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "criterion",
  "fancy-regex 0.18.0",
@@ -838,7 +838,7 @@ dependencies = [
 
 [[package]]
 name = "aft-tools"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "agent-file-tools"
-version = "0.74.0"
+version = "0.75.0"
 dependencies = [
  "aft-base",
  "aft-compress",
@@ -2271,9 +2271,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider"
-version = "0.15.42"
+version = "0.15.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95697562caed8893a0e691def68f1768640107e623554032d75adecb83fa8354"
+checksum = "19aa612a92bfa664ba5120599df15a10a64eec0122bc11599bddfdfe8d6c2b81"
 dependencies = [
  "cortexkit-bus-naming",
  "cortexkit-role-tool-display",
@@ -2286,9 +2286,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-tool-provider-conformance"
-version = "0.15.47"
+version = "0.15.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb0503b5c5c08ef97b4c4140ea45d00c0b57c44881b3faf47ad7236bc55a29b4"
+checksum = "d268350c54f4cad8f5bfc6f34050e14e19c5a2439755b7f0ac322654feb880c5"
 dependencies = [
  "async-trait",
  "cortexkit-role-harness",

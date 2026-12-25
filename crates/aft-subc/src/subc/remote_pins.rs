@@ -90,6 +90,10 @@ pub(in crate::subc) fn validate(
                 "This tool differs between the AFT versions on the two computers.",
             )
         })?;
+    let settled = clear_meaning::settled(call, &matched.name)?;
+    let (call, ignored) = settled
+        .as_ref()
+        .map_or((call, &[][..]), |(call, ignored)| (call, &ignored[..]));
     let arguments = call
         .arguments
         .as_object()
@@ -104,6 +108,11 @@ pub(in crate::subc) fn validate(
         if property["x-ck-audience"].as_str() == Some("host") {
             return Err(errors::invalid_request(key, "host-only argument"));
         }
+    }
+    if let Some(refusal) =
+        clear_meaning::missing_beside_unknown(&call.name, ignored, arguments, &matched.input_schema)
+    {
+        return Err(refusal);
     }
     // Remote admission runs off the frame loop. Cache exact validators by
     // structural digest; descriptions and behavior-only changes don't affect them.

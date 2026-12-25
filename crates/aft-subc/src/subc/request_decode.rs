@@ -59,6 +59,7 @@ pub fn decode_legacy_route_request(envelope: Value) -> Result<RouteRequest, Subc
                 v1_role: None,
                 call_key: None,
                 schema_pin: None,
+                ignored_arguments: Vec::new(),
             }))
         }
     }
@@ -141,6 +142,10 @@ pub struct ToolCallRequest {
     /// refusing a call whose pin no longer matches the catalog comes later.
     #[serde(default)]
     pub schema_pin: Option<String>,
+    /// Arguments that admission took out of a v1 call because the tool doesn't
+    /// have them. Never decoded from the wire.
+    #[serde(skip)]
+    pub(super) ignored_arguments: Vec<String>,
 }
 
 impl ToolCallRequest {

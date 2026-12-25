@@ -30,6 +30,8 @@ mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
 mod argument_checker;
+mod clear_meaning;
+pub(super) use clear_meaning::settle_arguments;
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
@@ -2262,7 +2264,8 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
-        waiter_digest: Option<String>,
+        /// A call under this key that still waits for its turn in its step.
+        waiter: Option<super::step_order::LedgerCall>,
     },
     Late(LateCustody),
 }
@@ -2323,7 +2326,7 @@ fn custody_request(
                     call_key: arguments.call_key,
                 },
                 owner_as_carrier,
-                waiter_digest: None,
+                waiter: None,
             })
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
@@ -2454,7 +2457,7 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
-            waiter_digest,
+            waiter,
         } => {
             let found = {
                 let conn = db
@@ -2466,7 +2469,10 @@ fn run_custody(
                     stamp,
                     now,
                     ROLE_REPLY_BODY_LIMIT,
-                    waiter_digest.as_deref(),
+                    waiter.as_ref().map(|call| ledger::WaitingCall {
+                        digest: &call.digest,
+                        scope: call.scope.as_ref(),
+                    }),
                 )
                 .map_err(|error| unavailable(error.to_string()))?;
                 *new_step_record = inserted;
@@ -3410,26 +3416,22 @@ impl LedgerEdge {
         };
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
-        let claims = match &mut custody {
-            Custody::Withdraw {
-                key, waiter_digest, ..
-            } if !self.has_live_key(key, None, &metrics.step_order) => {
-                let pending = metrics
+        let mut claims = Vec::new();
+        if let Custody::Withdraw { key, waiter, .. } = &mut custody {
+            if !self.has_live_key(key, None, &metrics.step_order) {
+                claims = metrics
                     .step_order
                     .withdraw(key, &identity.root, stamp.as_ref());
-                *waiter_digest = pending.first().map(|call| call.digest.clone());
-                pending
+                // A waiting call that this route may not withdraw stays in the
+                // gate and still runs. The ledger job is told of it, so that it
+                // refuses the withdrawal instead of answering `unknown_call`.
+                *waiter = claims
+                    .first()
+                    .map(|claim| claim.call.clone())
+                    .or_else(|| metrics.step_order.waiting_call(key, &identity.root));
             }
-            _ => Vec::new(),
-        };
-        let effect = match &custody {
-            Custody::Withdraw {
-                key,
-                waiter_digest: Some(digest),
-                ..
-            } => Some((key.clone(), digest.clone())),
-            _ => None,
-        };
+        }
+        let effect = claims.first().map(|claim| claim.call.clone());
         // A retransmission of the withdrawal must queue behind the durable
         // claim, on the same ledger lane as a retransmission of the tool. Any
         // other withdrawal may kill a running task, which is no ledger work.
@@ -3473,9 +3475,11 @@ impl LedgerEdge {
         let custody_root = identity.root.clone();
         // Keep the frame charges until this task has answered custody. Any
         // attachments that need replay keep their charge in the ready queue.
-        let mut completion = effect
-            .as_ref()
-            .map(|(key, _)| metrics.step_order.custody_completion(&custody_root, key));
+        let mut completion = effect.as_ref().map(|call| {
+            metrics
+                .step_order
+                .custody_completion(&custody_root, &call.key)
+        });
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
             let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
@@ -3503,11 +3507,16 @@ impl LedgerEdge {
             };
             match result {
                 Ok(reply) => {
-                    if let Some((key, digest)) = effect {
+                    if let Some(recorded) = effect {
                         for claim in claims {
-                            if new_step_record && claim.digest == digest {
-                                let frame =
-                                    step_order::not_started(&claim.request, &key, "withdrawn");
+                            // The new row stands for one call. A claim with other
+                            // content or another epoch gets the row's refusal.
+                            if new_step_record && claim.call == recorded {
+                                let frame = step_order::not_started(
+                                    &claim.request,
+                                    &recorded.key,
+                                    "withdrawn",
+                                );
                                 let _ = send_reliable_writer_frame(
                                     &writer,
                                     &metrics,
@@ -3516,8 +3525,9 @@ impl LedgerEdge {
                                 )
                                 .await;
                             } else {
-                                // A row won admission before the withdrawal transaction.
-                                // Replay that row normally, including digest and scope checks.
+                                // Another call owns the row, or one won admission before
+                                // the withdrawal transaction. Replay that row normally,
+                                // including digest and scope checks.
                                 completion
                                     .as_mut()
                                     .expect("step custody completion")
@@ -4581,7 +4591,11 @@ fn admit_as(
     if native_completion_ack(&call.name) {
         return Ok(());
     }
-    admit_arguments_for(call, role, true, hashline_route)
+    let settled = clear_meaning::settled(call, &call.name)?;
+    let (call, ignored) = settled
+        .as_ref()
+        .map_or((call, &[][..]), |(call, ignored)| (call, &ignored[..]));
+    admit_arguments_for(call, role, true, hashline_route, ignored)
 }
 
 /// Role admission is separate from served-argument validation because carrier
@@ -4637,7 +4651,7 @@ pub(super) fn admit_arguments(
     role: CallerRole,
     check_pin: bool,
 ) -> Result<(), ErrorBody> {
-    admit_arguments_for(call, role, check_pin, false)
+    admit_arguments_for(call, role, check_pin, false, &[])
 }
 
 /// [`admit_arguments`] for a route whose head catalog may have served the
@@ -4648,11 +4662,14 @@ pub(super) fn admit_arguments(
 /// with a `patch`, and the standard arm otherwise. The call is decoded with
 /// the recorded grammar when it runs (see `run_tool_call::prepare_tool_call`),
 /// which refuses the other arm.
+///
+/// `ignored` names the arguments that were already taken out of `call`.
 fn admit_arguments_for(
     call: &cortexkit_role_tool_provider::call::ToolCallRequest,
     role: CallerRole,
     check_pin: bool,
     hashline_route: bool,
+    ignored: &[String],
 ) -> Result<(), ErrorBody> {
     let hashline_edit = hashline_route
         && role == CallerRole::Head
@@ -4719,6 +4736,11 @@ fn admit_arguments_for(
         if properties[key].get("x-ck-audience").and_then(Value::as_str) == Some("host") {
             return Err(errors::invalid_request(key, "host-only argument"));
         }
+    }
+    if let Some(refusal) =
+        clear_meaning::missing_beside_unknown(&call.name, ignored, arguments, &tool.input_schema)
+    {
+        return Err(refusal);
     }
     prepare_admission();
     let validator = served
@@ -5034,9 +5056,12 @@ mod tests {
     }
 
     #[test]
-    fn admission_refuses_arguments_outside_served_schema() {
+    fn admission_refuses_unknown_arguments_of_a_tool_that_changes_files() {
         let error = admit_plain(
-            &call("grep", json!({"pattern":"x", "not_served": true})),
+            &call(
+                "write",
+                json!({"path":"a.txt", "content":"x", "not_served": true}),
+            ),
             &[],
             true,
             "session",
@@ -5049,24 +5074,106 @@ mod tests {
 
     #[test]
     fn schema_argument_refusal_names_key_and_offers_served_spellings() {
-        for (arguments, field, message) in [
+        for (tool, arguments, field, message) in [
+            // With `extend_timeout` the status call moves a command's limit.
             (
-                json!({"stdoutOffset":0, "taskId":"bash-c1dd0f5b95c50e46"}),
-                "stdoutOffset",
-                "Argument \"stdoutOffset\" is not in the served schema; use \"outputOffset\".",
-            ),
-            (
-                json!({"compressed":false, "outputOffset":0, "taskId":"bash-dcad1ef2841853fa"}),
+                "bash_status",
+                json!({"compressed":false, "extend_timeout":1000, "taskId":"bash-dcad1ef2841853fa"}),
                 "compressed",
                 "Argument \"compressed\" is not in the served schema. Served arguments: extend_timeout, outputMode, outputOffset, stderrOffset, taskId.",
             ),
+            // Without its pattern the call can't run, so the unknown argument
+            // isn't ignored.
+            (
+                "grep",
+                json!({"query":"x"}),
+                "query",
+                "Argument \"query\" is not in the served schema. Served arguments: include, offset, path, pattern.",
+            ),
+            // Dropping a misspelled `path` would search the whole project.
+            (
+                "grep",
+                json!({"pattern":"x", " path":"src"}),
+                " path",
+                "Argument \" path\" is not in the served schema. Served arguments: include, offset, path, pattern.",
+            ),
         ] {
             let error =
-                admit_plain(&call("bash_status", arguments), &[], true, "session", true)
-                    .unwrap_err();
+                admit_plain(&call(tool, arguments), &[], true, "session", true).unwrap_err();
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(error.message, message);
             assert_eq!(error.detail, Some(json!({"field":field})));
+        }
+    }
+
+    #[test]
+    fn reading_calls_are_admitted_with_unknown_and_sister_arguments() {
+        for (tool, sent, runs, ignored) in [
+            (
+                "grep",
+                json!({"pattern":"x", "limit":5, "raw_text":true}),
+                json!({"pattern":"x"}),
+                &["limit", "raw_text"][..],
+            ),
+            (
+                "outline",
+                json!({"path":"src"}),
+                json!({"target":"src"}),
+                &[],
+            ),
+            (
+                "search",
+                json!({"query":"x", "limit":5, "include":"*.rs"}),
+                json!({"query":"x", "topK":5}),
+                &["include"],
+            ),
+            (
+                "bash_status",
+                json!({"taskId":"bash-c1dd0f5b95c50e46", "stdoutOffset":0, "extend_timeout":1000}),
+                json!({"taskId":"bash-c1dd0f5b95c50e46", "outputOffset":0, "extend_timeout":1000}),
+                &[],
+            ),
+        ] {
+            admit_plain(&call(tool, sent.clone()), &[], true, "session", true).unwrap();
+            let mut settled = sent;
+            let names = settle_arguments(tool, &mut settled).unwrap();
+            assert_eq!(
+                (settled, &names[..]),
+                (
+                    runs,
+                    &ignored
+                        .iter()
+                        .map(|name| name.to_string())
+                        .collect::<Vec<_>>()[..]
+                )
+            );
+        }
+        let both = call("search", json!({"query":"x", "limit":5, "topK":6}));
+        let refused = admit_plain(&both, &[], true, "session", true).unwrap_err();
+        assert_eq!(refused.code, errors::INVALID_REQUEST);
+    }
+
+    /// The commands' own lists decide on routes without admission, so an
+    /// argument missing there would be dropped from a plugin's or MCP's call.
+    #[test]
+    fn every_served_argument_of_a_reading_tool_is_one_its_command_takes() {
+        use crate::subc_translate::clear_meaning::{call_only_reads, command_takes};
+        let mut reading = Vec::new();
+        for tool in versions::current_pin_tools() {
+            if !call_only_reads(&tool.name, &json!({})) {
+                continue;
+            }
+            reading.push(tool.name.as_str());
+            for argument in tool.input_schema["properties"].as_object().unwrap().keys() {
+                assert!(
+                    command_takes(&tool.name, argument),
+                    "{}: {argument}",
+                    tool.name
+                );
+            }
+        }
+        for tool in READER_TOOLS {
+            assert!(reading.contains(tool), "{tool}");
         }
     }
 
@@ -6820,7 +6927,10 @@ mod tests {
         }
         // Other tools take no `filePath`.
         let error = admit_plain(
-            &call("grep", json!({"pattern": "x", "filePath": "src"})),
+            &call(
+                "move",
+                json!({"path": "a", "destination": "b", "filePath": "src"}),
+            ),
             &[],
             true,
             "session",
@@ -7766,20 +7876,22 @@ mod tests {
             assert_eq!(error.code, errors::INVALID_REQUEST);
             assert_eq!(errors::invalid_request_field(&error), Some("preset"));
         }
-        // Arguments never carry the role: admission refuses them as unserved.
+        // Arguments never carry the role: a tool that changes something refuses
+        // them as unserved, and one that only reads runs without them.
+        let safety = call("safety", json!({"op":"list", "preset":"worker"}));
         assert_eq!(
             errors::invalid_request_field(
-                &admit_plain(
-                    &call("grep", json!({"pattern":"x", "preset": "worker"})),
-                    &[],
-                    true,
-                    "session",
-                    true
-                )
-                .unwrap_err()
+                &admit_plain(&safety, &[], true, "session", true).unwrap_err()
             ),
             Some("preset")
         );
+        let mut grep = call("grep", json!({"pattern":"x", "preset":"worker"}));
+        assert_eq!(
+            admit(&grep, false, &[], true, "session", true).unwrap(),
+            CallerRole::Head
+        );
+        settle_arguments("grep", &mut grep.arguments).unwrap();
+        assert_eq!(grep.arguments, json!({"pattern":"x"}));
         // Through admission, the call's own `preset` member decides.
         let with_preset = |preset: Option<&str>| {
             let mut request = call("safety", json!({"op":"list"}));
@@ -12297,26 +12409,38 @@ pub(in crate::subc) mod route_tests {
     }
 
     #[tokio::test]
-    async fn v1_zoom_alias_with_unknown_field_keeps_refusal() {
+    async fn v1_reading_call_runs_without_its_unknown_arguments_and_names_them() {
         let _guard = EXCHANGE_LOCK.lock().await;
         ACTIONS.store(0, Ordering::SeqCst);
-        let reply = exchange(
-            json!({"name":"zoom", "arguments":{
-                "bogus":true,"path":"module.ts","symbols":"parse"
-            }}),
-            RouteRole::ToolProviderV1,
-            "session",
-            vec![],
-        )
-        .await;
-        assert_eq!(reply.header.ty, FrameType::Error);
-        let error = error_body(&reply);
-        assert_eq!(error.code, errors::INVALID_REQUEST);
-        assert_eq!(error.detail, Some(json!({"field":"bogus"})));
-        assert!(error
-            .message
-            .starts_with("Argument \"bogus\" is not in the served schema."));
-        assert_eq!(ACTIONS.load(Ordering::SeqCst), 0);
+        for (name, arguments, line) in [
+            (
+                "zoom",
+                json!({"bogus":true,"path":"module.ts","symbols":"parse"}),
+                "Ignored: `bogus` isn't an argument of zoom.",
+            ),
+            // `case_sensitive` is for AFT's own hosts, so a runner's call must
+            // not reach the command with it.
+            (
+                "grep",
+                json!({"pattern":"x","case_sensitive":false}),
+                "Ignored: `case_sensitive` isn't an argument of grep.",
+            ),
+        ] {
+            let reply = exchange(
+                json!({"name":name, "arguments":arguments}),
+                RouteRole::ToolProviderV1,
+                "session",
+                vec![],
+            )
+            .await;
+            let body: Value = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(reply.header.ty, FrameType::Response, "{body}");
+            let text = body["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(line), "{text}");
+        }
+        assert_eq!(ACTIONS.load(Ordering::SeqCst), 2);
+        let last = LAST_DISPATCH.lock().unwrap().take().unwrap();
+        assert_eq!(last["params"]["case_sensitive"], true, "{last}");
     }
 
     #[tokio::test]

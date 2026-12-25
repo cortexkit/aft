@@ -5465,9 +5465,7 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
     /// The inherited external-tool policy, or one resolved for this request.
     pub fn for_request(ctx: &'ctx dyn SandboxHost) -> Self {
         match CURRENT_TOOL_POLICY.with(|slot| slot.borrow().clone()) {
-            _ if aft_index::data_layer::read_fence::remote_mutation() => {
-                Self::remote_edit_refusal()
-            }
+            _ if aft_db::read_fence::remote_mutation() => Self::remote_edit_refusal(),
             Some(request) => Self {
                 ctx: Some(ctx),
                 request,

@@ -374,7 +374,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if source == new_source {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);

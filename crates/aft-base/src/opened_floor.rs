@@ -172,6 +172,43 @@ fn refusal_because(
     )
 }
 
+/// Called when files that were refused only because nothing could tell yet
+/// whether they are protected can be judged. See [`tell_when_complete`].
+pub type Listener = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(unix)]
+static LISTENERS: parking_lot::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Call `listener`, as long as it lives, after each complete walk that follows
+/// a refusal without an answer (see [`check_member`]). It runs on the thread
+/// that walks, so it should only start work elsewhere. Windows needs no walk
+/// and always has its answer at once.
+pub fn tell_when_complete(listener: &Listener) {
+    #[cfg(unix)]
+    {
+        let mut listeners = LISTENERS.lock();
+        listeners.retain(|known| known.strong_count() > 0);
+        listeners.push(std::sync::Arc::downgrade(listener));
+    }
+    #[cfg(not(unix))]
+    let _ = listener;
+}
+
+/// [`check_file`] for a scan that keeps its result. A file with several names
+/// is refused as long as no walk was complete, though most of them are ordinary
+/// files, so the listeners hear when it is worth reading them again.
+pub(crate) fn check_member(path: &Path, file: &File) -> io::Result<()> {
+    let checked = check_file(path, file);
+    #[cfg(unix)]
+    if let Err(error) = &checked {
+        if protected_alias(error).is_some_and(|alias| alias.protected().is_none()) {
+            unix::note_unanswered();
+        }
+    }
+    checked
+}
+
 /// Refuse `file`, opened as `path`, if it is a protected file under another
 /// name. For readers that open files without [`crate::call_places::open`].
 pub fn check_file(path: &Path, file: &File) -> io::Result<()> {
