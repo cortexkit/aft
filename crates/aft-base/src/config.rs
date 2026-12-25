@@ -812,9 +812,10 @@ pub enum CommandPriority {
 }
 
 impl Default for CommandPriority {
-    /// macOS already prefers the app in front, and it runs lowered programs on a
-    /// few cores only, also while the others are idle: on an M5 Max with macOS
-    /// 27.3, nine busy programs at once reached an eighth of their normal speed.
+    /// macOS already prefers the app in front, and it runs lowered programs on
+    /// only some of the cores, also while the others are idle: on an M5 Max with
+    /// macOS 27.3, 18 compilers at once took 82 seconds instead of 15 while a
+    /// third of the processor stayed unused.
     fn default() -> Self {
         if cfg!(target_os = "macos") {
             Self::Normal
