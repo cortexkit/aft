@@ -30,7 +30,27 @@ pub struct JobScope {
     /// project-wide analysis covers those files too, because its stored
     /// result serves callers with other settings.
     denied: Option<ReadDeny>,
+    outside: Option<OutsideCheck>,
 }
+
+/// Whether the caller may read a file found outside the project. The person's
+/// permission for a named folder doesn't cover every file in it.
+#[derive(Clone)]
+struct OutsideCheck(Arc<dyn Fn(&Path) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for OutsideCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OutsideCheck")
+    }
+}
+
+impl PartialEq for OutsideCheck {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for OutsideCheck {}
 
 impl JobScope {
     pub fn for_project(project_root: impl Into<PathBuf>) -> Self {
@@ -40,7 +60,19 @@ impl JobScope {
             scope_hash: "project".to_string(),
             project_root,
             denied: None,
+            outside: None,
         }
+    }
+
+    /// This scope without the files outside the project that `readable`
+    /// refuses. Scans that requests share by their scope list project files
+    /// only, so the check doesn't take part in their key.
+    pub fn with_outside_check(
+        mut self,
+        readable: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
+    ) -> Self {
+        self.outside = Some(OutsideCheck(readable));
+        self
     }
 
     /// This scope without the files that the call on this thread may not
@@ -85,6 +117,7 @@ impl JobScope {
             roots,
             scope_hash: format!("{:016x}", hasher.finish()),
             denied: None,
+            outside: None,
         }
     }
 
@@ -120,11 +153,16 @@ impl JobScope {
         !self.denies(path)
     }
 
-    /// Whether the caller may not read `path` under `sandbox.read_deny`.
+    /// Whether the caller may not read `path`: `sandbox.read_deny` lists it,
+    /// or it lies outside the project and is closed to the caller.
     pub fn denies(&self, path: &Path) -> bool {
         self.denied
             .as_ref()
             .is_some_and(|deny| deny.leaves_out(path))
+            || self
+                .outside
+                .as_ref()
+                .is_some_and(|check| !path.starts_with(&self.project_root) && !(check.0)(path))
     }
 
     /// [`Self::denies`] for a path as a stored result names it.

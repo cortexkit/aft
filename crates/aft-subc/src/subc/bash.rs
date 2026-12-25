@@ -2650,6 +2650,19 @@ fn submit_admitted_bash(
     let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
         .is_some()
         .then(|| cancel.clone());
+    #[cfg(unix)]
+    let sudo = super::consent::sudo::requested(&arguments);
+    #[cfg(not(unix))]
+    let sudo = false;
+    // A call that can wait only for its returned files gets no shell questions
+    // from that: its command is treated like any other command of the session.
+    let permissions_granted = permissions_granted.filter(|granted| {
+        !granted.is_empty()
+            || program_call
+            || sudo
+            || escape_cancel.is_some()
+            || matches!(bind_trust, BindTrust::Untrusted)
+    });
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();

@@ -636,6 +636,7 @@ pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
+    handed_over: store::handed_over::HandedOver,
     role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
@@ -649,6 +650,7 @@ impl PartialEq for PolicySnapshot {
         self.mode == other.mode
             && self.role == other.role
             && self.grants == other.grants
+            && self.handed_over == other.handed_over
             && self.person_could_cover == other.person_could_cover
             && match (
                 serde_json::to_value(&self.config),
@@ -677,17 +679,27 @@ pub fn policy_snapshot(
     };
     let outside = ctx.current_outside_project(config.harness.as_ref());
     config.file_access.outside_project = outside;
-    let rows = store::list_for_policy(conn, key, hold_person, |grant| {
+    let could_cover = |grant: &AccessGrant| {
         requested.is_some_and(|request| {
             grant.covers_kind(request.operation, &request.path, request.kind)
         })
-    })?;
+    };
+    let rows = store::list_for_policy(conn, key, hold_person, could_cover)?;
+    let handed_over = store::handed_over::still_allowed(
+        conn,
+        key,
+        rows.handed_over,
+        hold_person,
+        could_cover,
+        |head| ctx.current_outside_project(head.harness.as_ref()),
+    )?;
     Ok(Some(PolicySnapshot {
         config,
         mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
         role: store::scope_role(conn, key)?,
-        person_could_cover: rows.person_could_cover,
+        person_could_cover: rows.person_could_cover || handed_over.person_could_cover,
+        handed_over,
     }))
 }
 
@@ -710,7 +722,9 @@ impl PolicySnapshot {
         policy.mode = self.mode;
         // Built-in library reads resolve daemon-owned roots on disk, so they
         // are installed here rather than while the database lock is held.
-        policy.install_scope_grants(self.grants, self.role);
+        let mut grants = self.grants;
+        grants.extend(self.handed_over.resolve());
+        policy.install_scope_grants(grants, self.role);
         policy
     }
 }

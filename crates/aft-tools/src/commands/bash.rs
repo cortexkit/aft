@@ -1744,6 +1744,10 @@ fn attach_return_paths(
     for path in &checked {
         let shown = path.escape_default();
         if let Err(response) = ctx.validate_path(req_id, &workdir.join(path)) {
+            // A question must reach the person as it is.
+            if crate::access_policy::is_access_request(&response) {
+                return Err(response);
+            }
             let reason = response.data["message"]
                 .as_str()
                 .unwrap_or("the path is not allowed")

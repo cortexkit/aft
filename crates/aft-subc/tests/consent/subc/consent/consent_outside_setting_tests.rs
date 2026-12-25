@@ -235,17 +235,8 @@ async fn folder_answer_on_the_heads_card_lets_it_hand_the_folder_over() {
     }
 }
 
-/// Some tools finish on a thread of their own. They must know the head's other
-/// checkouts as the plain tools do, and still ask about any other folder.
-#[tokio::test]
-async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
-    let _lock = CONSENT_TEST_LOCK.lock().await;
-    let f = unstored_head();
-    set_hold_budget_for_test(Some(Duration::from_millis(300)));
-    set_outside(&f, OutsideProject::Ask);
-    // `inspect` refuses a session whose harness it doesn't know.
-    f.ctx.set_harness(aft_engine::harness::Harness::Runner);
-    let root = f.worker.project_root.clone();
+/// Make `root` a repository with one file and add a worktree outside it.
+fn add_linked_worktree(f: &Fixture, root: &Path) -> PathBuf {
     let linked = aft_base::policy_path::policy_path(f.dir.path()).join("linked");
     let git = |args: &[&str]| {
         let output = crate::git_test_support::git_command()
@@ -256,7 +247,7 @@ async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
                 "user.email=test@example.invalid",
             ])
             .args(args)
-            .current_dir(&root)
+            .current_dir(root)
             .output()
             .expect("git runs");
         assert!(output.status.success(), "git {args:?}: {output:?}");
@@ -272,6 +263,73 @@ async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
         "--detach",
         linked.to_str().unwrap(),
     ]);
+    linked
+}
+
+/// A build in another checkout of the head's repository that copies a file
+/// back writes outside the project. That is the person's to allow.
+#[cfg(unix)]
+#[tokio::test]
+async fn return_paths_in_a_linked_worktree_ask_the_person() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let _transport = TestTransportGuard::lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    f.ctx
+        .update_config(|config| config.remote_exec.enabled = true);
+    let linked = add_linked_worktree(&f, &f.head_root);
+    let run = |corr| {
+        let arguments = json!({"command":"make report","runon":"linux","workdir":linked,
+            "return_paths":["report.txt"]});
+        f.checkout_tool(&f.head, "bash", arguments, corr, |req, ctx| {
+            crate::commands::bash::handle(&req, ctx)
+        })
+    };
+    set_outside(&f, OutsideProject::Refuse);
+    let refused = run(1).await;
+    assert_eq!(refusal(&refused), "return_paths_refused", "{refused}");
+    assert!(cards(&f).is_empty());
+
+    set_outside(&f, OutsideProject::Ask);
+    let pending = run(2).await;
+    assert_eq!(code(&pending), "access_pending", "{pending}");
+    let filed = cards(&f);
+    assert_eq!(filed.len(), 1);
+    assert_eq!(filed[0]["operation"], "write", "{filed:?}");
+    let target = linked.join("report.txt");
+    assert!(
+        filed[0].to_string().contains(target.to_str().unwrap()),
+        "{filed:?}"
+    );
+    f.fake.answer(
+        filed[0]["call_key"].as_str().unwrap(),
+        json!({"state":"settled","outcome":"allow_once","answered_by":"user"}),
+    );
+    let mut reply = run(3).await;
+    for corr in 4..12 {
+        if code(&reply) != "access_retry" && code(&reply) != "access_pending" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reply = run(corr).await;
+    }
+    // The approved call gets as far as the build service, which is missing.
+    assert_eq!(refusal(&reply), "remote_unavailable", "{reply}");
+    assert_eq!(cards(&f).len(), 1);
+}
+
+/// Some tools finish on a thread of their own. They must know the head's other
+/// checkouts as the plain tools do, and still ask about any other folder.
+#[tokio::test]
+async fn tools_that_finish_later_read_the_heads_other_checkouts_unasked() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    set_outside(&f, OutsideProject::Ask);
+    // `inspect` refuses a session whose harness it doesn't know.
+    f.ctx.set_harness(aft_engine::harness::Harness::Runner);
+    let root = f.worker.project_root.clone();
+    let linked = add_linked_worktree(&f, &root);
     let mut head = identity(&root, Some(stamp("head", "head", None)));
     Arc::get_mut(&mut head.0).unwrap().session = "linked-head".into();
     let inspect = |path: PathBuf, corr| {

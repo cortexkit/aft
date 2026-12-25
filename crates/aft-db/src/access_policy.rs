@@ -343,6 +343,27 @@ pub fn is_access_request(response: &crate::protocol::Response) -> bool {
     )
 }
 
+/// Whether `response` keeps the caller away from the path it is about, by a
+/// refusal or by a question. A listing leaves such a match out and counts it:
+/// nobody named the file, so it must not fail the listing or put a card for
+/// each file in front of the person. A read that failed is something else.
+pub fn closes_path(response: &crate::protocol::Response) -> bool {
+    is_access_request(response)
+        || matches!(
+            response
+                .data
+                .get("code")
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "denied_floor"
+                    | "unsafe_temp_path"
+                    | "path_outside_root"
+                    | "path_access_denied"
+                    | PERMISSION_ASK_UNAVAILABLE
+            )
+        )
+}
+
 thread_local! {
     static ASK_ROUTE: std::cell::RefCell<Option<AskRoute>> = const { std::cell::RefCell::new(None) };
     static ASK_ROUTE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1825,10 +1846,13 @@ impl AccessPolicy {
 
     /// Select held shell capabilities without widening file grants to directories.
     /// A subtree must be usable in full; a denied descendant cannot be delegated.
+    /// The built-in library folders are for a worker's shell. A main agent reads
+    /// them with its file tools only.
     pub fn shell_grants(&self, operation: AccessOperation) -> Vec<PathBuf> {
+        let libraries = self.library_read_grants.iter().filter(|_| self.worker);
         self.grants
             .iter()
-            .chain(&self.library_read_grants)
+            .chain(libraries)
             .filter(|grant| {
                 grant.covers(operation, &grant.path)
                     && match operation {

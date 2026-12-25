@@ -3174,10 +3174,11 @@ fn parse_scope(
 
     roots.sort();
     roots.dedup();
-    Ok(ParsedScope {
-        job: JobScope::from_roots(project_root.to_path_buf(), roots.clone()).without_denied(),
-        roots,
-    })
+    let mut job = JobScope::from_roots(project_root.to_path_buf(), roots.clone()).without_denied();
+    if roots.iter().any(|root| !root.starts_with(project_root)) {
+        job = job.with_outside_check(ctx.found_file_check(&req.id, req.session())?);
+    }
+    Ok(ParsedScope { job, roots })
 }
 
 fn scope_root_display(project_root: &Path, root: &Path) -> String {

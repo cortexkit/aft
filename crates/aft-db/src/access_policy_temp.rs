@@ -71,7 +71,7 @@ pub(crate) fn roots() -> Vec<PathBuf> {
 test_support_visibility! {
 pub(crate) fn roots_for(own: Option<PathBuf>, macos: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    roots.extend(own);
+    roots.extend(own.filter(|root| !holds_home(&super::policy_path(root))));
     #[cfg(unix)]
     if !macos {
         roots.extend(["/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"].map(PathBuf::from));
@@ -84,6 +84,26 @@ pub(crate) fn roots_for(own: Option<PathBuf>, macos: bool) -> Vec<PathBuf> {
         .map(|root| super::policy_path(&root))
         .collect()
 }
+}
+
+/// Whether `root` is this account's home folder or a folder above it. A
+/// `TMPDIR` that points there would open every file of the person as
+/// temporary. `HOME` can name another folder than the account's own home; it
+/// counts only if it is `root` itself, because isolated runs often keep a home
+/// of their own in the real temporary folder.
+fn holds_home(root: &Path) -> bool {
+    use crate::policy_path::{permission_reaches, same_permission_path};
+    static ACCOUNT_HOME: std::sync::LazyLock<Option<PathBuf>> = std::sync::LazyLock::new(|| {
+        aft_base::production_storage::resolve_account_home_dir()
+            .map(|home| super::policy_path(&home))
+    });
+    ACCOUNT_HOME
+        .as_deref()
+        .is_some_and(|home| permission_reaches(home, root))
+        || ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(aft_base::environment::non_empty_os_var)
+            .is_some_and(|home| same_permission_path(&super::policy_path(Path::new(&home)), root))
 }
 
 /// Whether `path`, or its nearest existing folder below one of `roots`,
@@ -353,6 +373,27 @@ mod tests {
         let own = temp.path().join("own.txt");
         std::fs::write(&own, "own").unwrap();
         assert!(entry_is_own(&own, &[temp.path().to_path_buf()]));
+    }
+
+    #[test]
+    fn the_home_folder_is_no_temporary_folder() {
+        let policy_path = crate::access_policy::policy_path;
+        let mut homes: Vec<_> = aft_base::production_storage::resolve_account_home_dir()
+            .into_iter()
+            .collect();
+        for home in homes.clone() {
+            homes.extend(home.parent().map(Path::to_path_buf));
+        }
+        homes.extend(aft_base::environment::non_empty_os_var("HOME").map(PathBuf::from));
+        assert!(!homes.is_empty());
+        for home in homes {
+            assert!(roots_for(Some(home.clone()), true).is_empty(), "{home:?}");
+            let below = home.join("no-such-folder/tmp");
+            assert_eq!(roots_for(Some(below.clone()), true), [policy_path(&below)]);
+        }
+        // Without a usable `TMPDIR`, the shared folders stay.
+        #[cfg(unix)]
+        assert!(!roots_for(Some(PathBuf::from("/")), false).is_empty());
     }
 
     #[test]

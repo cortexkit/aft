@@ -82,6 +82,42 @@ pub(super) fn follows_approval(
         )
 }
 
+/// Whether the person may have to allow the files that this remote run copies
+/// back: they go to a checkout outside the project, and the person's setting is
+/// to be asked. Such a call is submitted as one that can wait for a card.
+/// Whether it needs one is checked when it starts.
+pub(super) fn may_ask_about_returned_files(
+    executor: &Executor,
+    identity: &RouteIdentity,
+    root: &ProjectRootId,
+    arguments: &Value,
+) -> bool {
+    use crate::path_identity::normalize_path;
+    let args = arguments.get("params").unwrap_or(arguments);
+    let given = |name: &str| args.get(name).is_some_and(|value| !value.is_null());
+    let Some(workdir) = args
+        .get("workdir")
+        .and_then(Value::as_str)
+        .filter(|_| given("runon") && given("return_paths"))
+    else {
+        return false;
+    };
+    let project = normalize_path(&identity.project_root);
+    !normalize_path(&identity.project_root.join(workdir)).starts_with(&project)
+        && matches!(identity.trust, BindTrust::FirstParty)
+        && matches!(
+            access_grants::ask_route(identity),
+            crate::access_policy::AskRoute::Consent { .. }
+        )
+        // If the project is busy, assume that the person must be asked.
+        && executor
+            .try_actor_context(root)
+            .flatten()
+            .is_none_or(|ctx| {
+                ctx.config().file_access.outside_project == crate::config::OutsideProject::Ask
+            })
+}
+
 /// The refusal of a call that needs the person but can't be held for them.
 fn consent_refusal(response: Response) -> Response {
     #[cfg(unix)]
@@ -201,10 +237,11 @@ pub(super) fn submit(
         // Keep the worker's display capture for the matching task reply only.
         let display_handoff = StdMutex::new(None);
         let launch = |ask_route: crate::access_policy::AskRoute, permissions: Vec<String>| {
-            let approved_budget = if permissions.is_empty() {
-                reply_budget
-            } else {
+            // The card can wait longer than the caller's first reply window.
+            let approved_budget = if follows_approval(Some(&permissions), &ask_route) {
                 crate::blocking_wait::ReplyBudget::new(Instant::now(), None)
+            } else {
+                reply_budget
             };
             let rx = approval.launch(|| {
                 let (tx, rx) = mpsc::channel(2);
@@ -346,11 +383,13 @@ pub(super) fn submit(
         let sudo_card = consent::sudo::plan(&first.0).is_some();
         #[cfg(not(unix))]
         let sudo_card = false;
-        let needs_permission = needs_permission || sudo_card;
+        // A program's question about a file has its own handling already.
+        let file_card = identity.run_owner.is_none() && consent::requested_ask(&first.0).is_some();
+        let needs_permission = needs_permission || sudo_card || file_card;
         // The held reply tells the caller that the result comes later. A
         // caller that never announced support for it would take it for the
         // command's result, so its request stays open while the card waits.
-        let reply_held = call_key.is_some() && (!sudo_card || identity.held_reply);
+        let reply_held = call_key.is_some() && (!(sudo_card || file_card) || identity.held_reply);
         if needs_permission {
             if let Err(terminal_owned) = approval.wait_for_permission() {
                 let result = (!terminal_owned).then(|| {
