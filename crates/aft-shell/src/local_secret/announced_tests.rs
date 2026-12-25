@@ -143,7 +143,21 @@ fn a_message_gives_the_connection_and_its_process() {
     let nothing = receive(&own).unwrap_err();
     assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
     drop(launchers);
-    assert!(matches!(receive(&own).unwrap(), Message::End));
+    // Another test's new process can hold a copy of that end until its program starts.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let end = loop {
+        match receive(&own) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the channel never ended"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            received => break received.unwrap(),
+        }
+    };
+    assert!(matches!(end, Message::End));
 }
 
 #[test]

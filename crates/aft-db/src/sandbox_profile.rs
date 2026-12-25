@@ -437,6 +437,7 @@ mod local_secret_profile_tests {
         .unwrap();
         profile.local_secret = Some(LocalSecretProfile {
             helper_socket: Some(socket.clone()),
+            agent_channel: None,
             proxy: Some(LocalSecretProxy {
                 port: 45678,
                 ca_bundle: bundle.clone(),
