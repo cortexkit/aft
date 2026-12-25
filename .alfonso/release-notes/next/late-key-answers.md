@@ -1,1 +1,0 @@
-- When a command ends before you answer its request for a saved key, the agent now learns that it was waiting for you. With the newest Approvals, it also hears of your late answer.

@@ -342,9 +342,9 @@ Commands that agents run can send data on their own. AFT doesn't check that.
 
 ### macOS privacy questions
 
-macOS protects some folders itself: Desktop, Documents, Downloads, Pictures, Music and Movies. When an agent opens a file there for the first time, macOS may ask whether `ck-aft` may access the folder. Allow it only if you want your agents to work there.
+macOS protects some folders itself: Desktop, Documents, Downloads, Pictures, Music and Movies. When an agent opens a file there for the first time, macOS may ask whether Code Tools may access the folder. That is AFT's name in macOS. Allow it only if you want your agents to work there.
 
-If the answer was no, AFT shows a card with the way to change it: **System Settings > Privacy & Security > Files and Folders**. Allow `ck-aft` for the folder, and try again. AFT doesn't ask for Full Disk Access, the camera, the microphone or control of other apps.
+If the answer was no, AFT shows a card with the way to change it: **System Settings > Privacy & Security > Files and Folders**. Allow Code Tools for the folder, and try again. AFT doesn't ask for Full Disk Access, the camera, the microphone or control of other apps.
 
 Shell commands use the same permissions as AFT. To stop that, turn on `/bash/disclaim_privacy`.
 
