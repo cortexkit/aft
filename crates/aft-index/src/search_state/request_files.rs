@@ -72,9 +72,9 @@ pub struct RequestFile {
     bytes: Vec<u8>,
     stat: Option<FileStat>,
     digest: OnceLock<blake3::Hash>,
-    /// The lossy decoding when the bytes are not valid UTF-8; `None` when they
-    /// are, and the text is the bytes themselves.
-    lossy: OnceLock<Option<String>>,
+    /// The lossy decoding, built only when the bytes are not valid UTF-8.
+    /// Valid bytes are the text themselves.
+    lossy: OnceLock<String>,
 }
 
 impl RequestFile {
@@ -119,20 +119,18 @@ impl RequestFile {
         std::str::from_utf8(&self.bytes).ok()
     }
 
-    /// The bytes decoded as `String::from_utf8_lossy` decodes them, built
-    /// once.
+    /// The bytes decoded as `String::from_utf8_lossy` decodes them. That
+    /// decoder is several times slower than a plain check, even on text that
+    /// is valid as it stands, so it runs only when the check fails.
     #[doc(hidden)]
     pub fn lossy_text(&self) -> &str {
-        let lossy = self
-            .lossy
-            .get_or_init(|| match String::from_utf8_lossy(&self.bytes) {
-                std::borrow::Cow::Borrowed(_) => None,
-                std::borrow::Cow::Owned(text) => Some(text),
-            });
-        match lossy {
-            Some(text) => text,
-            None => std::str::from_utf8(&self.bytes).unwrap_or_default(),
+        if let Some(text) = self.lossy.get() {
+            return text;
         }
+        self.utf8().unwrap_or_else(|| {
+            self.lossy
+                .get_or_init(|| String::from_utf8_lossy(&self.bytes).into_owned())
+        })
     }
 
     fn retained_bytes(&self) -> usize {
