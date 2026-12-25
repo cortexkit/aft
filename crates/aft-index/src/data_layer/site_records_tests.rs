@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use super::callgraph::{resolve_checkout_bounded, CheckoutInputs, FileResolution, KeyOrderBudget};
 use super::incremental::LiveCheckout;
 use super::incremental_tests::checkout;
+use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
 
 /// Resolves `inputs` reading files, as the live engine does, and from
 /// projected records in key order on 1 and 4 threads, checking every
@@ -20,8 +21,10 @@ use super::incremental_tests::checkout;
 /// and bound again when read again. The pass-4 record cache gets the bound
 /// files' budget, so with one byte no record is kept: each is read through,
 /// held only by the resolver reading it, and read from disk again when
-/// needed again. Returns the file-reading resolution.
+/// needed again. Every call is also resolved by the old rules. Returns the
+/// file-reading resolution.
 pub(super) fn records_match_files(inputs: &CheckoutInputs) -> BTreeMap<String, FileResolution> {
+    let _compared = ComparingOldRules::start();
     let reference = LiveCheckout::cold(inputs.clone())
         .unwrap()
         .resolved
@@ -392,36 +395,47 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
     assert!(answer.protected.iter().all(|(file, _)| file == "lib/b.js"));
 }
 
-/// The same comparison on a real tree, named by `AFT_SITE_RECORDS_ROOT`:
-/// every file's resolution from records against reading files.
+/// The same comparison on real trees, whose folders `AFT_SITE_RECORDS_ROOT`
+/// lists separated by commas: every file's resolution from records against
+/// reading files, and every call on both ways against the old rules. Prints a
+/// digest of all stored fragments, to compare two versions of the code.
 #[test]
-#[ignore = "needs AFT_SITE_RECORDS_ROOT naming a checkout"]
+#[ignore = "needs AFT_SITE_RECORDS_ROOT naming checkouts"]
 fn records_match_files_on_a_real_tree() {
-    let root = std::env::var("AFT_SITE_RECORDS_ROOT").unwrap();
-    let built = super::trace_measure::build(std::path::Path::new(&root), 8).unwrap();
-    let reference = LiveCheckout::cold(built.inputs.clone())
-        .unwrap()
-        .resolved
-        .to_map();
-    assert_eq!(
-        built.resolved.keys().collect::<Vec<_>>(),
-        reference.keys().collect::<Vec<_>>()
-    );
-    let mut differing = Vec::new();
-    let mut sites = 0;
-    for (path, ours) in &built.resolved {
-        sites += ours.sites.len();
-        if ours != &reference[path]
-            || super::fragment::encode(ours) != super::fragment::encode(&reference[path])
-        {
-            differing.push(path.clone());
+    let _compared = ComparingOldRules::start();
+    for root in std::env::var("AFT_SITE_RECORDS_ROOT").unwrap().split(',') {
+        let before = ComparingOldRules::compared();
+        let built = super::trace_measure::build(std::path::Path::new(root), 8).unwrap();
+        let reference = LiveCheckout::cold(built.inputs.clone())
+            .unwrap()
+            .resolved
+            .to_map();
+        assert_eq!(
+            built.resolved.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>()
+        );
+        let mut differing = Vec::new();
+        let mut sites = 0;
+        let mut digest = blake3::Hasher::new();
+        for (path, ours) in &built.resolved {
+            sites += ours.sites.len();
+            let bytes = super::fragment::encode(ours);
+            if ours != &reference[path] || bytes != super::fragment::encode(&reference[path]) {
+                differing.push(path.clone());
+            }
+            digest.update(path.as_bytes());
+            digest.update(blake3::hash(&bytes).as_bytes());
         }
+        let after = ComparingOldRules::compared();
+        let [all, projected, hits] = std::array::from_fn(|index| after[index] - before[index]);
+        println!(
+            "records_match_files_on_a_real_tree: {root}: {} files, {sites} kept sites, {} differing {:?}; compared with the old rules: {all} calls, {projected} from records, {hits} from a memo; fragments {}",
+            built.resolved.len(),
+            differing.len(),
+            differing.iter().take(20).collect::<Vec<_>>(),
+            digest.finalize().to_hex()
+        );
+        assert!(differing.is_empty());
+        assert!(projected > 0 && hits > 0 && all > projected + hits);
     }
-    println!(
-        "records_match_files_on_a_real_tree: {} files, {sites} kept sites, {} differing {:?}",
-        built.resolved.len(),
-        differing.len(),
-        differing.iter().take(20).collect::<Vec<_>>()
-    );
-    assert!(differing.is_empty());
 }
