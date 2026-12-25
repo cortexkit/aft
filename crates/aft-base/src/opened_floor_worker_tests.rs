@@ -3,13 +3,22 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 const WATCHDOG: Duration = Duration::from_secs(15);
-type Build = Box<dyn FnOnce(&Roots) -> Index + Send>;
+type Build = Box<dyn FnOnce(&Roots, Duration, &AtomicBool) -> Index + Send>;
+
+/// Walk with limits no test folder reaches.
+fn walk(roots: &Roots) -> Index {
+    walk_entries(roots, WALK_ENTRY_LIMIT)
+}
+
+fn walk_entries(roots: &Roots, entry_limit: usize) -> Index {
+    Index::build(roots, entry_limit, WATCHDOG, &AtomicBool::new(false))
+}
 
 // Gate the real worker just before walking and just after publishing. The
 // opener tests can then observe a wait while no build is able to complete.
 struct Harness {
     worker: Arc<IndexWorker>,
-    started: Receiver<Roots>,
+    started: Receiver<(Roots, Duration)>,
     build: Sender<Build>,
     published: Receiver<()>,
     resume: Sender<()>,
@@ -17,19 +26,52 @@ struct Harness {
 
 impl Harness {
     fn started(&self) -> Roots {
+        self.started_with_limit().0
+    }
+
+    fn started_with_limit(&self) -> (Roots, Duration) {
         self.started
             .recv_timeout(WATCHDOG)
             .expect("walk did not start")
     }
 
     fn finish(&self, entry_limit: usize) {
+        self.finish_with(move |roots, _| walk_entries(roots, entry_limit));
+    }
+
+    /// Finish the walk that started with a result made from its roots and
+    /// time limit.
+    fn finish_with(&self, build: impl FnOnce(&Roots, Duration) -> Index + Send + 'static) {
+        self.send(Box::new(move |roots, limit, _| build(roots, limit)));
+        self.published();
+    }
+
+    fn send(&self, build: Build) {
         self.build
-            .send(Box::new(move |roots| {
-                Index::build(roots, entry_limit, WALK_TIME_LIMIT)
-            }))
+            .send(build)
             .ok()
             .expect("worker stopped before the walk");
-        self.published();
+    }
+
+    /// Finish a walk that fails for `reason` after finding what is there.
+    fn fail(&self, reason: WalkStop) {
+        self.finish_with(move |roots, _| Index {
+            stopped: Some(reason),
+            ..walk(roots)
+        });
+    }
+
+    /// Let the worker go on after a publish and walk again without a pause.
+    /// Returns the time limit of the new walk.
+    fn walk_again(&self) -> Duration {
+        self.worker.state.lock().next_build = Some(Instant::now());
+        self.resume.send(()).unwrap();
+        self.started_with_limit().1
+    }
+
+    /// Judge a file without waiting for any walk.
+    fn check_now(&self, path: &Path, metadata: &Metadata) -> io::Result<()> {
+        self.worker.check(path, metadata, Some(Instant::now()))
     }
 
     fn published(&self) {
@@ -71,19 +113,17 @@ fn with_worker(test: impl FnOnce(&Harness)) {
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
                 self.0.worker.stop();
-                let _ = self.0.build.send(Box::new(|roots| {
-                    Index::build(roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT)
-                }));
+                let _ = self.0.build.send(Box::new(|roots, _, _| walk(roots)));
                 let _ = self.0.resume.send(());
             }
         }
         let worker = &harness.worker;
         let _stop = Stop(&harness);
         scope.spawn(move || {
-            while worker.run_one(|roots| {
-                starting.send(roots.clone()).unwrap();
+            while worker.run_one(|roots, time_limit, interrupted| {
+                starting.send((roots.clone(), time_limit)).unwrap();
                 let build = entry_limits.recv_timeout(WATCHDOG).unwrap();
-                build(roots)
+                build(roots, time_limit, interrupted)
             }) {
                 publishing.send(()).unwrap();
                 if resuming.recv_timeout(WATCHDOG).is_err() {
@@ -401,7 +441,7 @@ fn incomplete_walks_back_off_to_at_most_fifteen_seconds() {
     let mut state = State::default();
     let now = Instant::now();
     for seconds in [2, 4, 8, 15, 15] {
-        state.schedule_retry(now);
+        state.schedule_retry(now, Duration::ZERO, WalkStop::TimeLimit);
         assert_eq!(state.next_build, Some(now + Duration::from_secs(seconds)));
     }
 }
@@ -415,12 +455,12 @@ fn panicked_walk_refuses_until_its_background_retry_completes() {
         h.started();
         assert!(h
             .build
-            .send(Box::new(|_| panic!("injected walk panic")))
+            .send(Box::new(|_, _, _| panic!("injected walk panic")))
             .is_ok());
         h.published();
         {
             let state = h.worker.state.lock();
-            assert!(!state.building);
+            assert!(state.building.is_none());
             assert_eq!(
                 state.index.as_ref().unwrap().1.stopped,
                 Some(WalkStop::Panicked)
@@ -453,8 +493,8 @@ fn walk_started_before_a_recent_open_cannot_clear_it() {
         h.started();
         let (walked, ready) = mpsc::channel();
         let (release, released) = mpsc::channel();
-        let build: Build = Box::new(move |roots| {
-            let mut index = Index::build(roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT);
+        let build: Build = Box::new(move |roots, _, _| {
+            let mut index = walk(roots);
             // Make the test independent of wall-clock changes and timestamp granularity.
             index.built_at = SystemTime::UNIX_EPOCH;
             assert!(index.summary().0);
@@ -513,7 +553,7 @@ fn unlistable_directory_owned_by_euid_makes_the_walk_incomplete() {
         let permissions = std::fs::metadata(&hidden).unwrap().permissions();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o300)).unwrap();
         let result = std::fs::read_dir(&hidden);
-        let index = Index::build(&roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT);
+        let index = walk(&roots);
         std::fs::set_permissions(&hidden, permissions).unwrap();
 
         assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EACCES));
@@ -540,10 +580,10 @@ fn symlink_root_walks_the_resolved_target_within_the_entry_cap() {
         data_roots: BTreeSet::new(),
     };
 
-    let capped = Index::build(&roots, 1, WALK_TIME_LIMIT);
+    let capped = walk_entries(&roots, 1);
     assert_eq!(capped.stopped, Some(WalkStop::EntryCap));
     assert_eq!(capped.verdict(identity), Some(None));
-    let complete = Index::build(&roots, 2, WALK_TIME_LIMIT);
+    let complete = walk_entries(&roots, 2);
     assert_eq!(complete.summary(), (true, 2));
     assert_eq!(
         complete.verdict(identity),
@@ -563,8 +603,373 @@ fn dangling_symlink_at_a_registered_root_makes_the_walk_incomplete() {
         } else {
             roots.trees.insert(root.clone());
         }
-        let index = Index::build(&roots, WALK_ENTRY_LIMIT, WALK_TIME_LIMIT);
+        let index = walk(&roots);
         assert_eq!(index.stopped, Some(WalkStop::UnresolvedRoot));
         assert_eq!(index.verdict((0, 0)), Some(None));
     }
+}
+
+/// A complete walk that started long enough after `metadata`'s change to
+/// judge that file, without sleeping through the clock slack.
+fn walk_after(roots: &Roots, metadata: &Metadata) -> Index {
+    Index {
+        built_at: change_time(metadata) + CLOCK_SLACK + Duration::from_secs(1),
+        ..walk(roots)
+    }
+}
+
+/// Finish the started walk as a folder would that takes `needed` to walk.
+fn finish_slow_folder(h: &Harness, metadata: &Metadata, needed: Duration) {
+    let metadata = metadata.clone();
+    h.finish_with(move |roots, time_limit| Index {
+        stopped: (time_limit < needed).then_some(WalkStop::TimeLimit),
+        ..walk_after(roots, &metadata)
+    });
+}
+
+/// `gcloud` keeps its logs beside its logins, tens of thousands of them.
+#[test]
+fn many_files_in_a_protected_folder_keep_no_other_file_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    for log in 0..20_100 {
+        File::create(protected.join(log.to_string())).unwrap();
+    }
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([protected], []);
+        h.started();
+        let unchanged = metadata.clone();
+        h.finish_with(move |roots, _| Index {
+            // The files are new, so only a later index can clear them.
+            built_at: change_time(&unchanged) + 2 * CLOCK_SLACK,
+            ..Index::build(roots, WALK_ENTRY_LIMIT, WATCHDOG, &AtomicBool::new(false))
+        });
+        h.check_now(&path, &metadata).unwrap();
+    });
+}
+
+#[test]
+fn walks_at_the_entry_limit_repeat_ever_more_rarely() {
+    let mut state = State::default();
+    let now = Instant::now();
+    let mut delays = Vec::new();
+    for _ in 0..10 {
+        state.schedule_retry(now, Duration::ZERO, WalkStop::EntryCap);
+        delays.push(state.next_build.unwrap().duration_since(now).as_secs());
+    }
+    assert_eq!(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
+}
+
+#[test]
+fn slow_folder_becomes_readable_once_the_time_limit_has_grown() {
+    const NEEDED: Duration = Duration::from_secs(5);
+    let temp = tempfile::tempdir().unwrap();
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        assert_eq!(h.started_with_limit().1, Duration::from_secs(2));
+        finish_slow_folder(h, &metadata, NEEDED);
+        h.check_now(&path, &metadata).unwrap_err();
+
+        assert_eq!(h.walk_again(), Duration::from_secs(4));
+        finish_slow_folder(h, &metadata, NEEDED);
+        h.check_now(&path, &metadata).unwrap_err();
+
+        assert_eq!(h.walk_again(), Duration::from_secs(8));
+        finish_slow_folder(h, &metadata, NEEDED);
+        h.check_now(&path, &metadata).unwrap();
+    });
+}
+
+#[test]
+fn learned_time_limit_outlives_complete_walks_and_added_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    with_worker(|h| {
+        h.worker.register([temp.path().join("first")], []);
+        h.started();
+        h.fail(WalkStop::TimeLimit);
+        assert_eq!(h.walk_again(), Duration::from_secs(4));
+        h.finish(WALK_ENTRY_LIMIT);
+        assert_eq!(h.walk_again(), Duration::from_secs(4));
+        h.finish(WALK_ENTRY_LIMIT);
+
+        h.worker.register([temp.path().join("second")], []);
+        assert_eq!(h.walk_again(), Duration::from_secs(4));
+        h.finish(WALK_ENTRY_LIMIT);
+    });
+}
+
+#[test]
+fn time_limit_grows_to_at_most_sixty_seconds() {
+    let temp = tempfile::tempdir().unwrap();
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        h.started();
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            h.fail(WalkStop::TimeLimit);
+            assert_eq!(h.walk_again(), Duration::from_secs(seconds));
+        }
+        h.finish(WALK_ENTRY_LIMIT);
+    });
+}
+
+#[test]
+fn walks_stopped_for_another_reason_keep_the_time_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    std::fs::write(protected.join("credential"), "secret").unwrap();
+    with_worker(|h| {
+        h.worker.register([protected], []);
+        h.started();
+        h.finish(1);
+        assert_eq!(
+            h.worker.state.lock().index.as_ref().unwrap().1.stopped,
+            Some(WalkStop::EntryCap)
+        );
+        assert_eq!(h.walk_again(), WALK_TIME_LIMIT);
+        for reason in [
+            WalkStop::Panicked,
+            WalkStop::UnreadableDirectory,
+            WalkStop::UnresolvedRoot,
+        ] {
+            h.fail(reason);
+            assert_eq!(h.walk_again(), WALK_TIME_LIMIT);
+        }
+        h.finish(WALK_ENTRY_LIMIT);
+    });
+}
+
+#[test]
+fn complete_index_outlives_an_incomplete_walk_for_unchanged_files_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        h.started();
+        let unchanged = metadata.clone();
+        h.finish_with(move |roots, _| walk_after(roots, &unchanged));
+        h.check_now(&path, &metadata).unwrap();
+
+        h.walk_again();
+        h.fail(WalkStop::TimeLimit);
+        h.check_now(&path, &metadata).unwrap();
+
+        // An index built before the file's last change cannot clear it.
+        h.worker.state.lock().index.as_mut().unwrap().1.built_at = SystemTime::UNIX_EPOCH;
+        let error = h.check_now(&path, &metadata).unwrap_err();
+        assert_eq!(protected_alias(&error).unwrap().protected(), None);
+
+        h.walk_again();
+        let changed = metadata.clone();
+        h.finish_with(move |roots, _| walk_after(roots, &changed));
+        h.check_now(&path, &metadata).unwrap();
+    });
+}
+
+#[test]
+fn file_found_by_an_incomplete_walk_is_refused_until_a_complete_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    let folder = temp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("credential"), "secret").unwrap();
+    let alias = temp.path().join("alias.txt");
+    std::fs::hard_link(folder.join("credential"), &alias).unwrap();
+    let metadata = std::fs::metadata(&alias).unwrap();
+    with_worker(|h| {
+        h.worker.register([protected.clone()], []);
+        h.started();
+        let unchanged = metadata.clone();
+        h.finish_with(move |roots, _| walk_after(roots, &unchanged));
+        h.check_now(&alias, &metadata).unwrap();
+
+        // Moving the folder leaves its files' change times alone, so the
+        // complete index still seems able to judge them.
+        std::fs::rename(&folder, protected.join("moved")).unwrap();
+        h.walk_again();
+        h.fail(WalkStop::TimeLimit);
+        let error = h.check_now(&alias, &metadata).unwrap_err();
+        assert_eq!(
+            protected_alias(&error).unwrap().protected(),
+            Some(protected.join("moved/credential").as_path())
+        );
+
+        // The next incomplete walk stops before it reaches the folder.
+        h.walk_again();
+        h.finish_with(|roots, _| Index {
+            stopped: Some(WalkStop::TimeLimit),
+            entries: HashMap::new(),
+            ..walk(roots)
+        });
+        h.check_now(&alias, &metadata).unwrap_err();
+    });
+}
+
+#[test]
+fn complete_index_of_fewer_roots_clears_nothing_after_an_incomplete_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([temp.path().join("old")], []);
+        h.started();
+        let unchanged = metadata.clone();
+        h.finish_with(move |roots, _| walk_after(roots, &unchanged));
+        h.check_now(&path, &metadata).unwrap();
+
+        h.worker.register([temp.path().join("new")], []);
+        h.check_now(&path, &metadata).unwrap_err();
+        h.walk_again();
+        h.fail(WalkStop::TimeLimit);
+        h.check_now(&path, &metadata).unwrap_err();
+    });
+}
+
+#[test]
+fn complete_index_stops_clearing_files_when_incomplete_walks_add_too_many() {
+    let index = |first: u64, count: usize, stopped| Index {
+        built_at: SystemTime::now(),
+        walk_started: Instant::now(),
+        stopped,
+        examined: count,
+        entries: (first..)
+            .take(count)
+            .map(|inode| ((0, inode), PathBuf::new()))
+            .collect(),
+    };
+    let unknown = (1, 0);
+    let mut state = State::default();
+    state.record(1, index(0, WALK_ENTRY_LIMIT, None));
+    let added = WALK_ENTRY_LIMIT as u64;
+    state.record(1, index(added, WALK_ENTRY_LIMIT, Some(WalkStop::TimeLimit)));
+    assert_eq!(state.index.as_ref().unwrap().1.verdict(unknown), None);
+    state.record(1, index(2 * added, 1, Some(WalkStop::TimeLimit)));
+    assert_eq!(state.index.as_ref().unwrap().1.verdict(unknown), Some(None));
+}
+
+/// A walk that lasts until it is interrupted, then goes on to the real walk,
+/// which has to stop at once. Reports how that walk stopped.
+fn walk_until_interrupted(running: Sender<()>, stopped: Sender<Option<WalkStop>>) -> Build {
+    Box::new(move |roots, _, interrupted| {
+        running.send(()).unwrap();
+        let end = Instant::now() + WATCHDOG;
+        while !interrupted.load(Ordering::Relaxed) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let index = Index::build(roots, WALK_ENTRY_LIMIT, WATCHDOG, interrupted);
+        stopped.send(index.stopped).unwrap();
+        index
+    })
+}
+
+#[test]
+fn added_root_ends_a_long_walk_early_without_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    let (running, walking) = mpsc::channel();
+    let (stopping, stopped) = mpsc::channel();
+    with_worker(|h| {
+        h.worker.register([old.clone()], []);
+        h.started();
+        h.send(walk_until_interrupted(running, stopping));
+        walking.recv_timeout(WATCHDOG).unwrap();
+        h.worker.register([new.clone()], []);
+        assert_eq!(
+            stopped.recv_timeout(WATCHDOG).unwrap(),
+            Some(WalkStop::Interrupted)
+        );
+        h.published();
+        {
+            let state = h.worker.state.lock();
+            assert!(state.index.is_none());
+            // Neither a pause nor a longer limit holds back the new walk.
+            assert!(state.next_build.unwrap() <= Instant::now());
+            assert_eq!(state.time_limit, None);
+        }
+        h.resume.send(()).unwrap();
+        assert_eq!(h.started().trees, [old, new].into());
+        // The old request must not stop the walk of the new roots.
+        h.send(Box::new(|roots, time_limit, interrupted| {
+            Index::build(roots, WALK_ENTRY_LIMIT, time_limit, interrupted)
+        }));
+        h.published();
+        assert_ne!(
+            h.worker.state.lock().index.as_ref().unwrap().1.stopped,
+            Some(WalkStop::Interrupted)
+        );
+        assert!(!h.worker.interrupted.load(Ordering::Relaxed));
+    });
+}
+
+#[test]
+fn stop_ends_a_long_walk_early_without_publishing() {
+    let temp = tempfile::tempdir().unwrap();
+    let (running, walking) = mpsc::channel();
+    let (stopping, stopped) = mpsc::channel();
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        h.started();
+        h.send(walk_until_interrupted(running, stopping));
+        walking.recv_timeout(WATCHDOG).unwrap();
+        h.worker.stop();
+        assert_eq!(
+            stopped.recv_timeout(WATCHDOG).unwrap(),
+            Some(WalkStop::Interrupted)
+        );
+        h.published();
+        let state = h.worker.state.lock();
+        assert!(state.index.is_none());
+        assert_eq!(state.next_build, None);
+    });
+}
+
+#[test]
+fn pause_after_an_incomplete_walk_is_at_least_as_long_as_the_walk() {
+    const WALKED: Duration = Duration::from_secs(40);
+    let temp = tempfile::tempdir().unwrap();
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        h.started();
+        let finished = Instant::now();
+        h.finish_with(move |roots, _| Index {
+            walk_started: finished.checked_sub(WALKED).unwrap(),
+            stopped: Some(WalkStop::TimeLimit),
+            ..walk(roots)
+        });
+        assert!(h.worker.state.lock().next_build.unwrap() >= finished + WALKED);
+    });
+}
+
+#[test]
+fn open_waits_for_a_young_walk_but_not_for_a_long_one_after_an_incomplete_walk() {
+    let temp = tempfile::tempdir().unwrap();
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([temp.path().join("protected")], []);
+        h.started();
+        h.fail(WalkStop::TimeLimit);
+        h.walk_again();
+        thread::scope(|scope| {
+            let worker = &h.worker;
+            let mut state = worker.state.lock();
+            state.building = Instant::now().checked_sub(WALK_TIME_LIMIT);
+            drop(state);
+            let opened = Instant::now();
+            worker.check(&path, &metadata, None).unwrap_err();
+            // Waiting for the walk would take the whole budget.
+            assert!(opened.elapsed() < crate::bounded_io::IO_BUDGET / 2);
+
+            // Keep the walk young for as long as the test takes.
+            worker.state.lock().building = Some(Instant::now() + WATCHDOG);
+            let opened = scope.spawn(|| worker.check(&path, &metadata, None));
+            h.wait_for_open();
+            let unchanged = metadata.clone();
+            h.finish_with(move |roots, _| walk_after(roots, &unchanged));
+            opened.join().unwrap().unwrap();
+        });
+    });
 }

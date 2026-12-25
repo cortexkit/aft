@@ -40,7 +40,8 @@ fn refusal_lines_match_the_exact_user_facing_copy() {
         (Reason::KeyNotFilled(Some(NotFoundReason::UnknownName)), "The vault has no key with this name for you."),
         (Reason::KeyNotFilled(Some(NotFoundReason::OtherDestination)), "The key isn't allowed for this site."),
         (Reason::KeyNotFilled(Some(NotFoundReason::NoFonso)), "This command belongs to no Fonso, so nobody can be asked."),
-        (Reason::HttpsPortOnly, "AFT fills keys in only on HTTPS port 443."),
+        (Reason::PortNotAllowed, "The key isn't allowed for this port."),
+        (Reason::HttpsOnly, "AFT fills keys in only over HTTPS."),
     ];
     for (reason, explanation) in cases {
         let line = refusal_line(reason, "models-import", "models.example");

@@ -10,6 +10,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(target_os = "macos")]
+mod app_folder;
+#[cfg(all(
+    target_os = "macos",
+    any(test, feature = "test-support", feature = "test-hooks")
+))]
+pub use app_folder::fixture as app_fixture;
 #[cfg(target_os = "linux")]
 mod linux_image;
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
@@ -26,6 +33,13 @@ struct PinnedExecutable {
     pub directory: PathBuf,
     #[cfg(not(any(test, feature = "test-support")))]
     directory: PathBuf,
+    /// The pinned app folder, held open, when the program lies in one.
+    #[cfg(target_os = "macos")]
+    app: Option<app_folder::AppFolder>,
+    /// Held shared while a task takes a lease on the app, and exclusively
+    /// while the exiting daemon decides whether the pin may go.
+    #[cfg(target_os = "macos")]
+    leases: std::sync::RwLock<()>,
     state: Mutex<PinState>,
 }
 }
@@ -49,14 +63,75 @@ static PINNED: OnceLock<PinnedExecutable> = OnceLock::new();
 }
 
 thread_local! {
-    static TASK_IMAGE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static TASK_IMAGE: std::cell::RefCell<Option<TaskImage>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What a task keeps of its daemon's pin, so that it can outlive the daemon.
+#[derive(Clone)]
+struct TaskImage {
+    /// The task's own `startup-image` folder.
+    directory: PathBuf,
+    /// The program that the daemon starts for the task. It was resolved when
+    /// the image was made, and no link that a task could change is followed
+    /// again. On Linux the daemon always starts the pin itself.
+    #[cfg(not(target_os = "linux"))]
+    program: PathBuf,
 }
 
 const OWNER_LOCK: &str = "owner.lock";
+/// An empty file in the folder of a pinned app. Every task that uses the pin
+/// holds a hard link to it, so the pin is in use while it has several names.
+/// Files of the app itself must never get a second name: macOS can then take a
+/// running program for the other name and find its signature broken.
+#[cfg(target_os = "macos")]
+const TASK_LEASE: &str = "task.lease";
 /// The daemon's own second name for the program it was started from.
 #[cfg(windows)]
 const PIN_IMAGE: &str = "aft.exe";
 pub const TASK_IMAGE_DIR: &str = "startup-image";
+/// The program in the folder of a daemon or of a task, unless it lies in an
+/// app folder there.
+const BARE_PROGRAM: &str = if cfg!(windows) { "aft.exe" } else { "aft" };
+
+/// The program's name in messages when it doesn't lie in an app folder.
+const MODULE_NAME: &str = "ck-aft";
+
+/// The macOS app folder that a program started through `path` belongs to, with
+/// all links resolved. A policy that lets a command run the program must also
+/// let it read this folder.
+pub fn app_folder(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return app_folder::enclosing(&path.canonicalize().ok()?).map(Path::to_path_buf);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The name under which macOS lists this program in System Settings: the app's,
+/// when it was started from an app folder, else `ck-aft`. The daemon's path is
+/// the one that it resolved at its start, so a placement that replaces the
+/// program meanwhile doesn't change the name.
+pub fn listed_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| app_name().unwrap_or_else(|| MODULE_NAME.to_owned()))
+}
+
+#[cfg(target_os = "macos")]
+fn app_name() -> Option<String> {
+    let program = match SOURCE.get() {
+        Some(Ok(source)) => source.path.clone(),
+        _ => std::env::current_exe().ok()?.canonicalize().ok()?,
+    };
+    let app = app_folder::enclosing(&program)?;
+    Some(app.file_stem()?.to_string_lossy().into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn app_name() -> Option<String> {
+    None
+}
 
 /// Directories used by the initialized pin. The image may live separately
 /// from the owner directory on Linux. Looking these up never initializes or
@@ -72,20 +147,50 @@ pub fn initialized_pin_directories() -> impl Iterator<Item = &'static Path> {
 struct StartupSource {
     path: PathBuf,
     file: std::fs::File,
+    /// The app folder around the program, or why it can't be copied.
+    app: Option<Result<app_folder::AppFolder, String>>,
 }
 #[cfg(target_os = "macos")]
 static SOURCE: OnceLock<Result<StartupSource, String>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+impl StartupSource {
+    /// Open the program at `path` and the app folder around it. A placement
+    /// can be replacing the folder just now, so a failure is tried again.
+    fn open(path: &Path) -> io::Result<Self> {
+        const TRIES: usize = 10;
+        for _ in 1..TRIES {
+            if let Ok(source) = Self::open_once(path) {
+                return Ok(source);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Self::open_once(path)
+    }
+
+    fn open_once(path: &Path) -> io::Result<Self> {
+        use app_folder::{AppFolder, HoldError};
+        let path = path.canonicalize()?;
+        let (file, app) = match AppFolder::around(&path) {
+            None => (std::fs::File::open(&path)?, None),
+            Some(Ok(app)) => (app.program_file().try_clone()?, Some(Ok(app))),
+            Some(Err(HoldError::Unsuitable(reason))) => {
+                (std::fs::File::open(&path)?, Some(Err(reason)))
+            }
+            Some(Err(HoldError::Changed(reason))) => return Err(io::Error::other(reason)),
+        };
+        Ok(Self { path, file, app })
+    }
+}
 
 /// On macOS, hold the startup executable open without creating a persistent
 /// pin. Metadata-only CLI modes may call this; other platforms need no handle.
 pub fn capture_at_startup() {
     #[cfg(target_os = "macos")]
     SOURCE.get_or_init(|| {
-        let path = std::env::current_exe()
-            .and_then(|path| path.canonicalize())
-            .map_err(|error| error.to_string())?;
-        let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
-        Ok(StartupSource { path, file })
+        std::env::current_exe()
+            .and_then(|path| StartupSource::open(&path))
+            .map_err(|error| error.to_string())
     });
 }
 
@@ -105,8 +210,6 @@ pub fn initialize() -> io::Result<()> {
 test_support_visibility! {
 
 fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
-    // Resolve the image before touching storage. Keep an open source when a
-    // copy is needed so a concurrent placement cannot change the copied bytes.
     #[cfg(target_os = "macos")]
     capture_at_startup();
     #[cfg(target_os = "macos")]
@@ -115,10 +218,22 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         .expect("startup source captured")
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
+    prepare_from(
+        storage,
+        #[cfg(target_os = "macos")]
+        source,
+    )
+}
+}
+
+fn prepare_from(
+    storage: &Path,
+    #[cfg(target_os = "macos")] source: &StartupSource,
+) -> io::Result<PinnedExecutable> {
+    // Resolve the image before touching storage. Keep an open source when a
+    // copy is needed so a concurrent placement cannot change the copied bytes.
     #[cfg(target_os = "macos")]
-    let mut source_file = source.file.try_clone()?;
-    #[cfg(target_os = "macos")]
-    let source_path = source.path.clone();
+    let source_file = source.file.try_clone()?;
     // Landlock shells cannot dereference an unsandboxed daemon's procfs exe
     // link. Materialize that kernel-held image once, rather than per command.
     #[cfg(target_os = "linux")]
@@ -157,11 +272,27 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         #[cfg(target_os = "linux")]
         let (executable, pin_identity) = image_key.pin(&run, &source_file)?;
         #[cfg(target_os = "macos")]
-        let executable = {
-            let destination = directory.join("aft");
-            materialize(&source_path, &mut source_file, &destination, link_image)?;
-            warm_new_image(&destination);
-            destination
+        let (executable, app) = {
+            let (executable, app) = match &source.app {
+                Some(Ok(app)) => {
+                    let app = app.publish_in(&directory)?;
+                    create_task_lease(&directory)?;
+                    (directory.join(app.program_in_copy()), Some(app))
+                }
+                app => {
+                    if let Some(Err(reason)) = app {
+                        note(
+                            log::Level::Warn,
+                            format!("pinned the program without its app folder: {reason}"),
+                        );
+                    }
+                    let destination = directory.join(BARE_PROGRAM);
+                    materialize(&source.path, &source_file, &destination, link_image)?;
+                    (destination, None)
+                }
+            };
+            warm_new_image(&executable);
+            (executable, app)
         };
         // Windows holds the executable image open without write/delete sharing;
         // placement cannot replace a running .exe at its deployment pathname.
@@ -175,6 +306,10 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         Ok(PinnedExecutable {
             executable,
             directory: directory.clone(),
+            #[cfg(target_os = "macos")]
+            app,
+            #[cfg(target_os = "macos")]
+            leases: std::sync::RwLock::new(()),
             state: Mutex::new(PinState {
                 owner: Some(owner),
                 #[cfg(windows)]
@@ -192,7 +327,6 @@ fn prepare(storage: &Path) -> io::Result<PinnedExecutable> {
         let _ = std::fs::remove_dir_all(directory);
     }
     result
-}
 }
 
 fn cleanup(run: &Path) -> io::Result<()> {
@@ -237,6 +371,24 @@ fn cleanup(run: &Path) -> io::Result<()> {
                 }
                 None
             };
+            #[cfg(target_os = "macos")]
+            match task_lease(&entry.path()) {
+                TaskLease::InUse => {
+                    note(
+                        log::Level::Info,
+                        format!(
+                            "kept the old pin {}: a task still uses it",
+                            entry.path().display()
+                        ),
+                    );
+                    continue;
+                }
+                TaskLease::Free => note(
+                    log::Level::Info,
+                    format!("removing the old pin {}", entry.path().display()),
+                ),
+                TaskLease::None => {}
+            }
             // Windows cannot unlink an open lock file.
             #[cfg(not(target_os = "linux"))]
             drop(lease);
@@ -255,6 +407,56 @@ fn cleanup(run: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+enum TaskLease {
+    /// The pin has no lease file: it holds a bare program, of which every
+    /// task has a copy or a link of its own.
+    None,
+    Free,
+    InUse,
+}
+
+#[cfg(target_os = "macos")]
+fn task_lease(pin: &Path) -> TaskLease {
+    use std::os::unix::fs::MetadataExt;
+    match pin.join(TASK_LEASE).symlink_metadata() {
+        Ok(metadata) if metadata.nlink() == 1 => TaskLease::Free,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => TaskLease::None,
+        // What can't be read is not proof that no task uses the pin.
+        Ok(_) | Err(_) => TaskLease::InUse,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn create_task_lease(pin: &Path) -> io::Result<()> {
+    crate::private_storage::options()
+        .write(true)
+        .create_new(true)
+        .open(pin.join(TASK_LEASE))
+        .map(drop)
+}
+
+/// The daemon pins its program before its log is open, so these lines wait
+/// for [`log_startup_notes`].
+#[cfg(target_os = "macos")]
+static NOTES: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+fn note(level: log::Level, line: String) {
+    NOTES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push((level, line));
+}
+
+/// Write what the pin had to say before the log was open.
+pub fn log_startup_notes() {
+    #[cfg(target_os = "macos")]
+    for (level, line) in std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner())) {
+        log::log!(level, "{line}");
+    }
 }
 
 fn owner_lock(directory: &Path) -> io::Result<std::fs::File> {
@@ -288,6 +490,21 @@ fn publish_owner_directory(directory: &Path) -> io::Result<std::fs::File> {
 }
 
 impl PinnedExecutable {
+    #[cfg(not(target_os = "linux"))]
+    fn has_image(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Some(app) = &self.app {
+            return app.is_whole_in(&self.directory)
+                && self.directory.join(TASK_LEASE).is_file()
+                // No part of the path may lead out of this storage by a link.
+                && self
+                    .executable
+                    .canonicalize()
+                    .is_ok_and(|path| path == self.executable);
+        }
+        self.executable.is_file()
+    }
+
     fn path(&self) -> io::Result<PathBuf> {
         self.path_observed(|_| {})
     }
@@ -299,7 +516,7 @@ impl PinnedExecutable {
             // pin needs no mutable state and must not queue behind another
             // task's probe. The locked recheck still serializes repair.
             enter(TaskImageStep::PinCheck);
-            if self.executable.is_file() && self.directory.is_dir() {
+            if self.has_image() && self.directory.is_dir() {
                 return Ok(self.executable.clone());
             }
         }
@@ -312,7 +529,7 @@ impl PinnedExecutable {
             .symlink_metadata()
             .is_ok_and(|metadata| state.pin_identity.matches(&metadata));
         #[cfg(not(target_os = "linux"))]
-        let has_image = self.executable.is_file();
+        let has_image = self.has_image();
         if has_image && self.directory.is_dir() {
             return Ok(self.executable.clone());
         }
@@ -338,12 +555,22 @@ impl PinnedExecutable {
             )?;
         }
         #[cfg(target_os = "macos")]
-        {
+        if let Some(app) = &self.app {
+            if !self.directory.join(TASK_LEASE).try_exists()? {
+                create_task_lease(&self.directory)?;
+            }
+            if !app.is_whole_in(&self.directory) {
+                app.restore_in(&self.directory)?;
+            }
+            if !self.has_image() {
+                return Err(io::Error::other("the pinned app could not be restored"));
+            }
+        } else {
             let temporary = self.directory.join("aft.repin");
             let _ = std::fs::remove_file(&temporary);
             // The deployment pathname may now contain a different build. Only
             // the held startup image is a valid source for repair.
-            materialize(&self.executable, &mut state.source, &temporary, |_, _| {
+            materialize(&self.executable, &state.source, &temporary, |_, _| {
                 Err(io::Error::other("repair from held startup image"))
             })?;
             std::fs::rename(temporary, &self.executable)?;
@@ -357,7 +584,14 @@ impl PinnedExecutable {
 
     fn cleanup_at_exit(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        #[cfg(target_os = "macos")]
+        let _leases = self.leases.write().unwrap_or_else(|e| e.into_inner());
         state.owner.take();
+        // A later start removes the pin when its last task is gone.
+        #[cfg(target_os = "macos")]
+        if matches!(task_lease(&self.directory), TaskLease::InUse) {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.directory);
     }
     }
@@ -366,23 +600,20 @@ impl PinnedExecutable {
         &self,
         task_io: &Path,
         mut enter: impl FnMut(TaskImageStep),
-    ) -> io::Result<PathBuf> {
+    ) -> io::Result<TaskImage> {
         let executable = self.path_observed(&mut enter)?;
         enter(TaskImageStep::Retain);
         let directory = task_io.join(TASK_IMAGE_DIR);
         crate::private_storage::create_dir(&directory)?;
-        let destination = task_executable(task_io);
+        let destination = directory.join(BARE_PROGRAM);
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let program = self.place_for_task(&executable, &directory, &mut enter)?;
+        #[cfg(windows)]
+        let program = destination.clone();
         #[cfg(unix)]
         {
             #[cfg(target_os = "linux")]
             std::os::unix::fs::symlink(&executable, &destination)?;
-            #[cfg(not(target_os = "linux"))]
-            {
-                let mut source = std::fs::File::open(&executable)?;
-                materialize(&executable, &mut source, &destination, |from, to| {
-                    std::fs::hard_link(from, to)
-                })?;
-            }
             let entry = self.directory.join("shims/gh");
             let retained = directory.join("shims/gh");
             match std::fs::symlink_metadata(&entry) {
@@ -416,7 +647,72 @@ impl PinnedExecutable {
             self.place_image(&destination)?;
             self.retain_windows_entries(&directory.join("shims"))?;
         }
-        Ok(directory)
+        Ok(TaskImage {
+            directory,
+            #[cfg(not(target_os = "linux"))]
+            program,
+        })
+    }
+
+    /// Put the program into the task's folder and return the path from which
+    /// the daemon starts it.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn place_for_task(
+        &self,
+        executable: &Path,
+        directory: &Path,
+        enter: impl FnMut(TaskImageStep),
+    ) -> io::Result<PathBuf> {
+        let destination = directory.join(BARE_PROGRAM);
+        #[cfg(target_os = "macos")]
+        if let Some(app) = &self.app {
+            let program = self.lease_for_task(app, directory, enter, |from, to| {
+                std::fs::hard_link(from, to)
+            })?;
+            std::os::unix::fs::symlink(&program, &destination)?;
+            return Ok(program);
+        }
+        let _ = enter;
+        let source = std::fs::File::open(executable)?;
+        materialize(executable, &source, &destination, |from, to| {
+            std::fs::hard_link(from, to)
+        })?;
+        Ok(destination)
+    }
+
+    /// Let the task use the pinned app where it is, and return its program.
+    ///
+    /// macOS assesses every new file once at its first start, which takes
+    /// about two seconds for a program of this size. A copy for each task
+    /// would make every command pay that. It is only the way out where a lease
+    /// can't be taken, because a task must not depend on a pin that can go.
+    #[cfg(target_os = "macos")]
+    fn lease_for_task(
+        &self,
+        app: &app_folder::AppFolder,
+        directory: &Path,
+        mut enter: impl FnMut(TaskImageStep),
+        link: impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<PathBuf> {
+        let lease = directory.join(TASK_LEASE);
+        for _ in 0..3 {
+            let program = self.path_observed(&mut enter)?;
+            enter(TaskImageStep::Retain);
+            let _leases = self.leases.read().unwrap_or_else(|e| e.into_inner());
+            match link(&self.directory.join(TASK_LEASE), &lease) {
+                // From here on nobody removes the pin. Somebody may have done
+                // so just before, and then it is repaired once more.
+                Ok(()) if self.has_image() => return Ok(program),
+                Ok(()) => std::fs::remove_file(&lease)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    crate::slog_warn!("copying the pinned app for a task: no lease: {error}");
+                    break;
+                }
+            }
+        }
+        app.copy_into(directory)?;
+        Ok(directory.join(app.program_in_copy()))
     }
 
     /// Give this daemon's program another name. Without a link (another drive,
@@ -550,8 +846,8 @@ pub fn with_task_image_observed<R>(
     let Some(pin) = PINNED.get() else {
         return Ok(run());
     };
-    let directory = pin.task_image(task_io, enter)?;
-    struct Scope(Option<PathBuf>);
+    let image = pin.task_image(task_io, enter)?;
+    struct Scope(Option<TaskImage>);
     impl Drop for Scope {
         fn drop(&mut self) {
             TASK_IMAGE.with(|slot| {
@@ -559,14 +855,47 @@ pub fn with_task_image_observed<R>(
             });
         }
     }
-    let _scope = Scope(TASK_IMAGE.with(|slot| slot.replace(Some(directory))));
+    let _scope = Scope(TASK_IMAGE.with(|slot| slot.replace(Some(image))));
     Ok(run())
 }
 
 pub fn task_executable(task_io: &Path) -> PathBuf {
-    task_io
-        .join(TASK_IMAGE_DIR)
-        .join(if cfg!(windows) { "aft.exe" } else { "aft" })
+    task_io.join(TASK_IMAGE_DIR).join(BARE_PROGRAM)
+}
+
+/// The task's own name for the program, when the daemon starts launchers from
+/// another path: the pin itself. `None` when both are the same file.
+pub fn task_launcher(task_io: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let from_pin = PINNED.get().is_some_and(|pin| pin.app.is_some());
+    #[cfg(not(target_os = "macos"))]
+    let from_pin = cfg!(target_os = "linux");
+    from_pin.then(|| task_executable(task_io))
+}
+
+/// Whether a link to `target` in the `startup-image` folder `directory` is one
+/// that this daemon made for the program.
+#[cfg(target_os = "macos")]
+pub fn is_task_program(directory: &Path, target: &Path) -> bool {
+    PINNED
+        .get()
+        .and_then(|pin| pin.app.as_ref().map(|app| (pin, app)))
+        .is_some_and(|(pin, app)| {
+            target == pin.executable || target == directory.join(app.program_in_copy())
+        })
+}
+
+/// What no sandboxed command may change while a launch is prepared: a changed
+/// file here would be started by a later one.
+#[cfg(target_os = "macos")]
+pub fn launch_folders() -> Vec<PathBuf> {
+    let task = TASK_IMAGE.with(|slot| slot.borrow().as_ref().map(|image| image.directory.clone()));
+    PINNED
+        .get()
+        .map(|pin| pin.directory.clone())
+        .into_iter()
+        .chain(task)
+        .collect()
 }
 
 /// Non-launcher plans have no launcher pathname to carry the retained image.
@@ -680,7 +1009,7 @@ fn link_image(source: &Path, destination: &Path) -> io::Result<()> {
 #[cfg(all(unix, not(target_os = "linux")))]
 fn materialize(
     source_path: &Path,
-    source: &mut std::fs::File,
+    source: &std::fs::File,
     destination: &Path,
     link: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -854,8 +1183,8 @@ pub fn path() -> io::Result<PathBuf> {
     // On Linux the task-local path is only for the task's environment. The
     // daemon always launches the private pin, not a mutable task artifact.
     #[cfg(not(target_os = "linux"))]
-    if let Some(directory) = TASK_IMAGE.with(|slot| slot.borrow().clone()) {
-        return Ok(directory.join(if cfg!(windows) { "aft.exe" } else { "aft" }));
+    if let Some(image) = TASK_IMAGE.with(|slot| slot.borrow().clone()) {
+        return Ok(image.program);
     }
     if let Some(pin) = PINNED.get() {
         return pin.path();
@@ -875,8 +1204,8 @@ pub fn linux_task_pin() -> io::Result<Option<PathBuf>> {
 }
 
 pub fn shims_dir(storage: &Path) -> PathBuf {
-    if let Some(directory) = TASK_IMAGE.with(|slot| slot.borrow().clone()) {
-        return directory.join("shims");
+    if let Some(image) = TASK_IMAGE.with(|slot| slot.borrow().clone()) {
+        return image.directory.join("shims");
     }
     match PINNED.get() {
         // A shared, mutable `shims/gh` could be retargeted by a second daemon
@@ -1051,7 +1380,7 @@ pub mod tests {
         let pin = prepare(storage.path()).unwrap();
         std::fs::create_dir(pin.directory.join("shims")).unwrap();
         std::os::unix::fs::symlink(&pin.executable, pin.directory.join("shims/gh")).unwrap();
-        let image = pin.task_image(task.path(), |_| {}).unwrap();
+        let image = pin.task_image(task.path(), |_| {}).unwrap().directory;
         pin.cleanup_at_exit();
         assert!(!pin.directory.exists());
         assert_eq!(
@@ -1076,7 +1405,7 @@ pub mod tests {
         std::fs::create_dir(&shims).unwrap();
         link_or_copy(&pin.executable, &shims.join("gh.exe")).unwrap();
         std::fs::write(shims.join("gh.refuses"), b"").unwrap();
-        let image = pin.task_image(task.path(), |_| {}).unwrap();
+        let image = pin.task_image(task.path(), |_| {}).unwrap().directory;
         pin.cleanup_at_exit();
         for program in [image.join("shims/gh.exe"), image.join("aft.exe")] {
             let output = std::process::Command::new(&program)
@@ -1188,7 +1517,7 @@ pub mod tests {
             };
             assert_eq!(first.join().unwrap(), pin.executable);
             second.join().unwrap();
-            assert!(image.join("aft").is_file());
+            assert!(image.directory.join("aft").is_file());
             eprintln!(
                 "second task image: finished_before_release={finished_before_release}, held_probe_ms={:.3}, total_ms={:.3}",
                 held_for.as_secs_f64() * 1000.0,

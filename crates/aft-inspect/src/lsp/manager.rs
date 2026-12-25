@@ -48,9 +48,9 @@ use crate::lsp::registry::{
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
-    find_project_typescript_package, native_server_misidentified_reason,
+    find_project_typescript_package, is_native_server_name, native_server_misidentified_reason,
     native_server_unavailable_reason, resolve_native_binary, typescript_dependency_declared,
-    ProjectTypeScript, NATIVE_SERVER_INFO_NAME,
+    ProjectTypeScript,
 };
 use crate::lsp::LspError;
 use crate::slog_info;
@@ -4127,25 +4127,13 @@ impl LspManager {
             == wait.expected_versions.len()
     }
 
+    /// Report what the last poll found. Call it with the manager still locked
+    /// from that poll, so its fresh reports are still the current ones.
     pub(crate) fn finish_post_edit_diagnostics_wait(
         &mut self,
-        mut wait: PostEditDiagnosticsWait,
+        wait: PostEditDiagnosticsWait,
     ) -> PostEditWaitOutcome {
-        self.deliver_pending_watched_backlog();
-        self.apply_ingress_overflows();
         self.post_edit_waiters.remove(&wait.waiter_id);
-        wait.fresh.retain(|key, diagnostics| {
-            self.diagnostics
-                .entries_for_file(&wait.lookup_path)
-                .into_iter()
-                .any(|(stored, entry)| {
-                    stored == key
-                        && entry.push_settled_by(wait.deadline)
-                        && self.report_matches_current_content(key, &wait.lookup_path, entry)
-                        && reused_content_matches(&wait.reused_content, key, entry)
-                        && entry.diagnostics == *diagnostics
-                })
-        });
         // A notification requires no reply. Missing diagnostics leave a gap,
         // but only transport or request failures can establish unresponsiveness.
         let unresponsive_servers = wait
@@ -7430,7 +7418,7 @@ impl PreparedSpawn {
         // diagnostics for the project.
         if let (ServerKind::TypeScriptNative(_), Ok(result)) = (&self.kind, &initialize) {
             let reported = result.server_info.as_ref().map(|info| info.name.as_str());
-            if reported != Some(NATIVE_SERVER_INFO_NAME) {
+            if !is_native_server_name(reported) {
                 let reason = native_server_misidentified_reason(
                     self.project_typescript.as_ref(),
                     self.project_typescript

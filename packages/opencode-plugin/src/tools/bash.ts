@@ -21,6 +21,7 @@ import {
   formatUnknownPtyExit,
   groupBashPermissionAsks,
   isLiveBackgroundTaskReply,
+  isTerminalStatus,
   LONGEST_TIMER_DELAY_MS,
   maybeAppendGrepSearchHint,
   refuseAftModuleOptionWithoutFallback,
@@ -29,19 +30,25 @@ import {
   sleep,
   type WatchCallerRole,
   withBashPermissionLoop,
+  withWokenWorkerNote,
   workerBackgroundTaskNote,
 } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
-import { trackBgTask } from "../bg-notifications.js";
+import {
+  consumeBgCompletion,
+  markBgCompletionDelivered,
+  trackBgTask,
+} from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
+import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
-import { trackV2BackgroundTask, v2StopEpoch } from "../v2-session-lifecycle.js";
+import { trackV2BackgroundTask, v2StopEpoch, v2SubagentIsWoken } from "../v2-session-lifecycle.js";
 import {
   callBashBridge,
   coerceOptionalInt,
@@ -745,7 +752,9 @@ export function createBashTool(
         // the worker wait limit hands back a still-running task the worker
         // must know how to wait on.
         if (isSubagent) {
-          rendered += workerBackgroundTaskNote(taskId);
+          rendered = (await v2SubagentIsWoken(ctx.client, context.sessionID))
+            ? withWokenWorkerNote(rendered, taskId)
+            : rendered + workerBackgroundTaskNote(taskId);
         }
         const metadataPayload = { description, output: rendered, status: "running", taskId };
         await metadata(metadataPayload);
@@ -849,6 +858,20 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
           outputMode,
           isSubagent ? "worker" : "primary",
         );
+        // This reply is the result, so the command's end must not start a turn.
+        if (
+          isSubagent &&
+          v2HostReportsEverySubagentTurn(ctx.client) &&
+          isTerminalStatus(data.status) &&
+          !context.abort?.aborted
+        ) {
+          const finished = typeof data.task_id === "string" ? data.task_id : taskId;
+          consumeBgCompletion(context.sessionID, finished);
+          await markBgCompletionDelivered(
+            { ctx, directory: projectRootFor(context), sessionID: context.sessionID },
+            finished,
+          );
+        }
       }
       return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
         .filter((line) => typeof line === "string" && line.length > 0)

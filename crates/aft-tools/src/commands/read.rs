@@ -2388,8 +2388,9 @@ fn handle_read_local(
     let owned_req = req.clone();
     // Hold the general temp allowance's open checks for every open below,
     // including those the filesystem helpers make.
-    let _general_temp =
-        crate::task_temp_reads::admit_general_temp(opened_checks::general_temp_root(ctx, &path));
+    let _general_temp = crate::task_temp_reads::admit_general_temp(
+        opened_checks::general_temp_root(ctx, &req.id, &path),
+    );
     #[cfg(test)]
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]

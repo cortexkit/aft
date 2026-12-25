@@ -41,7 +41,7 @@ pub(super) fn dispatch(
             "repository secret metadata is available only to the operator, not to workers",
         );
     }
-    let manifest = match declared(paths, now) {
+    let manifest = match declared(paths) {
         Ok(manifest) => manifest,
         Err(status) => return status,
     };
@@ -72,18 +72,18 @@ pub(super) fn dispatch(
         &manifest.detectors,
         paths,
         now,
-        |args| match declared(paths, unix_seconds()) {
+        |args| match declared(paths) {
             Ok(_) => delegate(args),
             Err(status) => status,
         },
     )
 }
 
-fn declared(paths: &StatePaths, now: u64) -> Result<Manifest, i32> {
-    let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
+fn declared(paths: &StatePaths) -> Result<Manifest, i32> {
+    let Some(manifest) = list_in_force(paths) else {
         return Err(refuse(
             RefusalCode::ManifestUnavailable,
-            "a valid signed manifest declaring \"secret list\" is required",
+            command_list::texts::NO_LIST_FOR_SECRET_LIST,
         ));
     };
     if !matches!(
@@ -92,7 +92,7 @@ fn declared(paths: &StatePaths, now: u64) -> Result<Manifest, i32> {
     ) {
         return Err(refuse(
             RefusalCode::Unclassified,
-            &command_list::texts::undeclared_read(TUPLE, &manifest),
+            &command_list::texts::undeclared_read(TUPLE),
         ));
     }
     Ok(manifest)

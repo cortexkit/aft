@@ -94,12 +94,43 @@ impl SandboxRequirement {
             SandboxRequirementReason::SecretPlaceholder if plan.protects_secret_memory() => None,
             SandboxRequirementReason::SecretPlaceholder => plan.secret_memory_unavailable(),
         };
-        if let Some(cause) = cause {
-            plan.cleanup_unspawned();
-            self.refused(cause)
-        } else {
-            plan
+        let Some(cause) = cause else {
+            return plan;
+        };
+        plan.cleanup_unspawned();
+        match cause {
+            SecretMemoryRefusal::Cause(cause) => self.refused(cause),
+            SecretMemoryRefusal::Message(message) => SpawnPlan::Refused {
+                code: self.refusal_code(),
+                message,
+                mismatch_class: None,
+            },
         }
+    }
+}
+
+/// Why a command with a saved key can't run under a plan.
+#[cfg(unix)]
+#[derive(Debug)]
+pub(super) enum SecretMemoryRefusal {
+    /// Completes the sentence about the strict sandbox.
+    Cause(String),
+    /// Everything that the agent reads.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Message(String),
+}
+
+/// What the agent reads when other programs could read a saved key in AFT's
+/// memory.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(super) fn open_memory_refusal(
+    memory: aft_base::program_memory::ProgramMemory,
+) -> Option<String> {
+    use aft_base::program_memory::{ProgramMemory, PROTECT_COMMAND};
+    match memory {
+        ProgramMemory::Protected => None,
+        ProgramMemory::Open => Some(format!("This command uses a saved key, but this computer lets programs read each other's memory, so saved keys stay closed. No command was started. Ask the person to run this once: `{PROTECT_COMMAND}`. After that, try again.")),
+        ProgramMemory::NoProtection => Some("This command uses a saved key, but this Linux system can't keep programs from reading each other's memory, so saved keys stay closed. No command was started.".into()),
     }
 }
 
@@ -155,6 +186,21 @@ pub(crate) fn resolve_command_sandbox_spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_key_stays_closed_where_programs_read_each_others_memory() {
+        use aft_base::program_memory::ProgramMemory;
+        assert_eq!(open_memory_refusal(ProgramMemory::Protected), None);
+        assert_eq!(
+            open_memory_refusal(ProgramMemory::Open).unwrap(),
+            "This command uses a saved key, but this computer lets programs read each other's memory, so saved keys stay closed. No command was started. Ask the person to run this once: `echo 'kernel.yama.ptrace_scope = 1' | sudo tee /etc/sysctl.d/60-cortexkit.conf && sudo sysctl -p /etc/sysctl.d/60-cortexkit.conf`. After that, try again."
+        );
+        assert_eq!(
+            open_memory_refusal(ProgramMemory::NoProtection).unwrap(),
+            "This command uses a saved key, but this Linux system can't keep programs from reading each other's memory, so saved keys stay closed. No command was started."
+        );
+    }
 
     #[test]
     fn secret_bash_sandbox_raise_requirement_never_lowers_and_names_request_causes() {

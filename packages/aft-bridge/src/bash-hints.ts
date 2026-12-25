@@ -474,6 +474,20 @@ export function workerBackgroundTaskNote(taskId: string, taskIdArg = "taskId"): 
 }
 
 /**
+ * AFT's reply and the note for a subagent that AFT wakes with the result after
+ * its turn, on a host that passes the answer of that later turn to the parent
+ * too. AFT itself tells every subagent that the task won't wake it
+ * (`format_background_handoff_tail` and the wait limit message in
+ * `bash_orchestrate.rs`), which isn't true there, so that part is left out.
+ */
+export function withWokenWorkerNote(reply: string, taskId: string): string {
+  const kept = reply
+    .replace(/ It won't wake you when it finishes, so [^;\n]*; use /, " Use ")
+    .replace(" It won't wake you when it finishes.", "");
+  return `${kept}\n\nNOTE (subagent session): Continue with other work if you have it. If your answer needs this result, call bash_watch({ taskId: "${taskId}" }) before you return to the parent. If you end your turn first, the result wakes you when the command finishes, and your parent gets that later answer too.`;
+}
+
+/**
  * Line a bash_status snapshot of a still-running task ends with. A primary is
  * woken by the completion reminder; a delegated worker is not, so it is
  * pointed at bash_watch instead.

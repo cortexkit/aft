@@ -4,6 +4,10 @@
 use super::*;
 use std::path::Path;
 
+#[cfg(unix)]
+#[path = "scope_revocation_test/quick_session.rs"]
+mod quick_session;
+
 async fn open_scope_daemon_session(input: FakeDaemonInput) -> FakeDaemonSession {
     open_fake_daemon_session_with_ops(input, &[subc_protocol::scope::SCOPE_DESCRIBE_OP])
         .await

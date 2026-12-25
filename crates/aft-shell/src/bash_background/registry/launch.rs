@@ -431,7 +431,13 @@ impl BgTaskRegistry {
         let local_proxy = if host_sudo {
             None
         } else {
-            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?
+            super::super::secrets::prepare_local(
+                &mut spawn_plan,
+                &task_layout,
+                command,
+                &env,
+                &workdir,
+            )?
         };
         let mut secret_launch = SecretLaunchGuard::new(
             self,
@@ -809,6 +815,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),
@@ -1383,6 +1390,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pty),

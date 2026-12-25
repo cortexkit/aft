@@ -29,8 +29,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
@@ -57,19 +55,15 @@ mod renamed;
 #[path = "gh_shim/windows_shells.rs"]
 mod windows_shells;
 
-/// Seed of the dev manifest-signing key compiled into debug builds; see
-/// `crates/aft/tests/fixtures/gh_shim/README.md`.
-const DEV_MANIFEST_SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
 const REGEN_ENV: &str = "AFT_GH_SHIM_WIRE_GOLDENS_REGEN";
 const REPOSITORY: &str = "cortexkit/aft";
-/// Bound in the test manifest next to `REPOSITORY`, and never the origin of
+/// The number of AFT's own list of commands in every request.
+const LIST_VERSION: u64 = 33;
+/// It has a bot like `REPOSITORY`, and it is never the origin of
 /// any checkout a test runs in.
 const OTHER_BOUND_REPOSITORY: &str = "cortexkit/magic-context";
 const OTHER_BOUND_AGENT: &str = "alfonso-magic-context";
-/// Named by no binding in the test manifest.
+/// It has no bot.
 const UNBOUND_REPOSITORY: &str = "someone/unbound";
 /// Route channel the fake holder hands out on `route.open`; a request frame on
 /// this channel is the governed `gh.route` payload.
@@ -501,8 +495,7 @@ impl CapturingHolder {
     }
 
     /// Like `spawn`, answering the relay's bindings read with
-    /// `bindings_reply`, so a manifest with other bindings passes the shim's
-    /// manifest-versus-holder check.
+    /// `bindings_reply`.
     fn spawn_with_bindings(reply: Option<Vec<u8>>, bindings_reply: Vec<u8>) -> Self {
         Self::spawn_with_binding_override(reply, Some(bindings_reply))
     }
@@ -742,99 +735,12 @@ async fn serve_connection(
 // Isolated shim environment
 // ---------------------------------------------------------------------------
 
-/// The v12 manifest fixture plus the three v14 speech rows (`issue create`,
-/// own-issue `issue edit`, the own-comment PATCH) and the two v14 admin-tier
-/// operator rows (label-only `pr edit`, `label create`), signed with the dev
-/// key and published as version 14, so one manifest admits every governed
-/// family exercised here (v1, v10 `--edit-last`, v12, v14).
-fn v14_manifest(now: u64) -> Value {
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v12-manifest.json"))
-            .expect("parse v12 manifest fixture");
-    manifest["manifest_version"] = json!(14);
-    manifest["issued_at_unix_secs"] = json!(now);
-    manifest["tiers"]["governed"]
-        .as_array_mut()
-        .expect("governed tier")
-        .push(json!({"tuple": "issue create", "platform": ["macos", "linux"]}));
-    manifest["canonicalization"]["issue create"] = json!({
-        "argv_forms": ["fields-only"],
-        "target_fields": [],
-        "body_fields": ["title", "body", "labels"]
-    });
-    manifest["tiers"]["governed"]
-        .as_array_mut()
-        .expect("governed tier")
-        .push(json!({"tuple": "issue edit", "platform": ["macos", "linux"]}));
-    manifest["canonicalization"]["issue edit"] = json!({
-        "argv_forms": ["target-and-fields"],
-        "target_fields": ["number"],
-        "body_fields": [
-            "title",
-            "body",
-            "add_labels",
-            "remove_labels",
-            "add_assignees",
-            "remove_assignees"
-        ]
-    });
-    manifest["api_rules"]
-        .as_array_mut()
-        .expect("api rules")
-        .push(json!({
-            "method": "PATCH",
-            "path_glob": "/repos/*/*/issues/comments/*",
-            "tier": "governed",
-            "platform": ["macos", "linux"],
-            "rationale": "Own-comment edit: body-only speech; the holder verifies authorship"
-        }));
-    for tuple in ["pr edit", "label create"] {
-        manifest["tiers"]["admin"]
-            .as_array_mut()
-            .expect("admin tier")
-            .push(json!({"tuple": tuple, "platform": ["macos", "linux"]}));
-    }
-    // A second bound repository, so a command can target a bound repository
-    // other than the checkout it runs in.
-    manifest["bindings"][OTHER_BOUND_REPOSITORY] = json!(OTHER_BOUND_AGENT);
-    manifest
-}
-
-/// The list as it would be signed for the system the test runs on. The fixtures
-/// name macOS and Linux only.
-fn on_this_system(mut manifest: Value) -> Vec<u8> {
-    fn add(rows: &mut Value) {
-        for row in rows.as_array_mut().into_iter().flatten() {
-            if let Some(platforms) = row.get_mut("platform").and_then(Value::as_array_mut) {
-                platforms.push(json!("windows"));
-            }
-        }
-    }
-    if cfg!(windows) {
-        let tiers = manifest["tiers"].as_object_mut().into_iter().flatten();
-        tiers.for_each(|(_, rows)| add(rows));
-        add(&mut manifest["api_rules"]);
-    }
-    serde_json::to_vec(&manifest).expect("serialize manifest")
-}
-
-fn write_signed_manifest(state_dir: &Path, now: u64) {
-    let manifest_bytes = on_this_system(v14_manifest(now));
-    let key = Ed25519KeyPair::from_seed_unchecked(&DEV_MANIFEST_SEED).expect("dev signing key");
-    let envelope = json!({
-        "artifact_id": "gh-routing-manifest",
-        "envelope_version": 2,
-        "key_id": "21fe31dfa154a261",
-        "fetched_at_unix_secs": now,
-        "signature": base64::engine::general_purpose::STANDARD.encode(key.sign(&manifest_bytes).as_ref()),
-        "manifest_bytes": String::from_utf8(manifest_bytes).expect("manifest is UTF-8"),
-    });
-    crate::test_helpers::write_gh_fixture_pin(state_dir, &key, now);
-    fs::write(
-        state_dir.join("gh-routing-manifest.json"),
-        serde_json::to_vec(&envelope).expect("serialize envelope"),
-    )
-    .expect("write manifest envelope");
+fn connect_both_bots(state_dir: &Path) {
+    let bots = [
+        (REPOSITORY, "alfonso-aft"),
+        (OTHER_BOUND_REPOSITORY, OTHER_BOUND_AGENT),
+    ];
+    crate::test_helpers::connect_gh_bots(state_dir, &bots);
 }
 
 /// A fresh R3 rung record lets the shim skip discovery and go straight to the
@@ -854,7 +760,7 @@ fn write_fresh_r3_cache(state_dir: &Path, now: u64) {
                 "manifest": "ready",
                 "agent_credentials_present": "absent"
             },
-            "manifest_version": 14
+            "owners": crate::test_helpers::gh_owners_fingerprint(state_dir)
         }))
         .expect("serialize rung cache"),
     )
@@ -890,11 +796,14 @@ fn write_upstream_gh(bin: &Path) {
     #[cfg(unix)]
     let gh = bin.join("gh");
     #[cfg(unix)]
-    crate::test_helpers::executable_cache::link_cached_executable(
-        &gh,
-        b"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nexit 73\n",
-    )
-    .expect("cache upstream gh stand-in");
+    let same_name = crate::test_helpers::GH_SAME_NAME;
+    #[cfg(unix)]
+    let script = format!(
+        "#!/bin/sh\n{same_name}printf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nexit 73\n"
+    );
+    #[cfg(unix)]
+    crate::test_helpers::executable_cache::link_cached_executable(&gh, script.as_bytes())
+        .expect("cache upstream gh stand-in");
 }
 
 fn write_user_config(config_home: &Path, connection_file: &Path) {
@@ -949,7 +858,7 @@ fn run_shim(verb: &Verb, reply: &HolderReply) -> Run {
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_signed_manifest(&state_dir, now);
+    connect_both_bots(&state_dir);
     write_fresh_r3_cache(&state_dir, now);
 
     let inherited_path = std::env::var_os("PATH").expect("test PATH");
@@ -966,7 +875,6 @@ fn run_shim(verb: &Verb, reply: &HolderReply) -> Run {
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
-        .env("AFT_GH_SHIM_TRUST_ANCHOR", crate::test_helpers::gh_fixture_anchor())
         .env("AFT_STORAGE_DIR", state_home.join("aft-test-storage"))
         .env("PATH", path)
         .env("GH_SHIM_TEST_RECORD", &recorder)
@@ -1319,7 +1227,7 @@ fn run_targeting(
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_signed_manifest(&state_dir, now);
+    connect_both_bots(&state_dir);
     match governance {
         Governance::Available => write_fresh_r3_cache(&state_dir, now),
         Governance::Unavailable => drop(holder.take()),
@@ -1340,7 +1248,6 @@ fn run_targeting(
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
-        .env("AFT_GH_SHIM_TRUST_ANCHOR", crate::test_helpers::gh_fixture_anchor())
         .env("AFT_STORAGE_DIR", state_home.join("aft-test-storage"))
         .env("PATH", path)
         .env("GH_SHIM_TEST_RECORD", &recorder)
@@ -1620,7 +1527,9 @@ fn speech_whose_url_and_repo_flag_disagree_refuses_instead_of_guessing() {
 /// even when the command targets an unbound repository.
 #[test]
 fn admin_from_a_bound_checkout_aimed_at_an_unbound_repository_still_needs_the_bypass() {
-    let argv = ["pr", "merge", "7", "-R", UNBOUND_REPOSITORY];
+    // Without a merge method the same command puts the pull request in the merge
+    // queue, and that is the bot's.
+    let argv = ["pr", "merge", "7", "--squash", "-R", UNBOUND_REPOSITORY];
     let refused = run_targeting(&argv, RunFrom::BoundCheckout, &[], Governance::Available);
     assert_refused(&refused, "gh_shim_admin_tier");
     assert!(refused.bypass_audit.is_empty());
@@ -1897,83 +1806,6 @@ fn v22_rows() -> Vec<V22Row> {
     rows
 }
 
-/// The tracked v20 manifest fixture with the v22 additions applied the way
-/// `scripts/prepare-gh-shim-v22.py` applies them, bound only to this test's
-/// repository.
-fn synthetic_v22_manifest(now: u64) -> Vec<u8> {
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v20-manifest.json"))
-            .expect("parse v20 manifest fixture");
-    let additions: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v22-additions.json"))
-            .expect("parse v22 additions");
-    for removed in additions["removed_from_admin"].as_array().unwrap() {
-        manifest["tiers"]["admin"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|row| &row["tuple"] != removed);
-    }
-    for (tier, rows) in additions["tiers"].as_object().unwrap() {
-        manifest["tiers"][tier]
-            .as_array_mut()
-            .unwrap()
-            .extend(rows.as_array().unwrap().iter().cloned());
-    }
-    manifest["api_rules"]
-        .as_array_mut()
-        .unwrap()
-        .extend(additions["api_rules"].as_array().unwrap().iter().cloned());
-    for (tuple, canonical) in additions["canonicalization"].as_object().unwrap() {
-        manifest["canonicalization"][tuple] = canonical.clone();
-    }
-    manifest["manifest_version"] = json!(22);
-    manifest["issued_at_unix_secs"] = json!(now);
-    manifest["bindings"] = json!({ REPOSITORY: "alfonso-aft" });
-    serde_json::to_vec(&manifest).expect("serialize synthetic v22 manifest")
-}
-
-fn synthetic_v23_manifest(now: u64) -> Vec<u8> {
-    let mut manifest: Value = serde_json::from_slice(&synthetic_v22_manifest(now)).unwrap();
-    let additions: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v23-additions.json")).unwrap();
-    manifest["tiers"]["governed"]
-        .as_array_mut()
-        .unwrap()
-        .extend(
-            additions["tiers"]["governed"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .cloned(),
-        );
-    manifest["canonicalization"]
-        .as_object_mut()
-        .unwrap()
-        .extend(additions["canonicalization"].as_object().unwrap().clone());
-    manifest["manifest_version"] = json!(23);
-    serde_json::to_vec(&manifest).unwrap()
-}
-
-fn write_signed_manifest_bytes(state_dir: &Path, manifest_bytes: &[u8], now: u64) {
-    let manifest = serde_json::from_slice(manifest_bytes).expect("manifest is JSON");
-    let manifest_bytes = &on_this_system(manifest)[..];
-    let key = Ed25519KeyPair::from_seed_unchecked(&DEV_MANIFEST_SEED).expect("dev signing key");
-    let envelope = json!({
-        "artifact_id": "gh-routing-manifest",
-        "envelope_version": 2,
-        "key_id": "21fe31dfa154a261",
-        "fetched_at_unix_secs": now,
-        "signature": base64::engine::general_purpose::STANDARD.encode(key.sign(manifest_bytes).as_ref()),
-        "manifest_bytes": std::str::from_utf8(manifest_bytes).expect("manifest is UTF-8"),
-    });
-    crate::test_helpers::write_gh_fixture_pin(state_dir, &key, now);
-    fs::write(
-        state_dir.join("gh-routing-manifest.json"),
-        serde_json::to_vec(&envelope).expect("serialize envelope"),
-    )
-    .expect("write manifest envelope");
-}
-
 /// Everything one v22 row produced.
 struct V22Run {
     exit_code: Option<i32>,
@@ -1985,68 +1817,34 @@ struct V22Run {
     routed_wire_bodies: Vec<Vec<u8>>,
 }
 
-/// Run one row through the real shim with the given signed manifest bytes,
-/// governance reachable through the loopback stand-in holder, and the
+/// Run one row through the real shim, governance reachable through the loopback stand-in holder, and the
 /// recording stand-in for upstream `gh` first on PATH.
-fn run_v22_row(row: &V22Row, manifest_bytes: &[u8], agent_id: &str) -> V22Run {
+fn run_v22_row(row: &V22Row, agent_id: &str) -> V22Run {
     let reply = fs::read(goldens_dir().join("responses/success-result.response.json"))
         .expect("read success response");
-    run_v22_row_with_reply(row, manifest_bytes, agent_id, reply)
+    run_v22_row_with_reply(row, agent_id, reply)
 }
 
-fn run_v22_row_with_reply(
-    row: &V22Row,
-    manifest_bytes: &[u8],
-    agent_id: &str,
-    reply: Vec<u8>,
-) -> V22Run {
-    run_v22_row_with_input(row, manifest_bytes, agent_id, reply, "")
+fn run_v22_row_with_reply(row: &V22Row, agent_id: &str, reply: Vec<u8>) -> V22Run {
+    run_v22_row_with_input(row, agent_id, reply, "")
 }
 
-fn run_v22_row_with_input(
-    row: &V22Row,
-    manifest_bytes: &[u8],
-    agent_id: &str,
-    reply: Vec<u8>,
-    input: &str,
-) -> V22Run {
-    run_row_with_options(
-        row,
-        manifest_bytes,
-        agent_id,
-        reply,
-        input,
-        false,
-        true,
-        5000,
-        1,
-    )
+fn run_v22_row_with_input(row: &V22Row, agent_id: &str, reply: Vec<u8>, input: &str) -> V22Run {
+    run_row_with_options(row, agent_id, reply, input, false, true, 5000, 1)
 }
 
 fn run_queue_row(
     row: &V22Row,
-    manifest_bytes: &[u8],
     agent_id: &str,
     reply: Vec<u8>,
     worker: bool,
     provisioned: bool,
 ) -> V22Run {
-    run_row_with_options(
-        row,
-        manifest_bytes,
-        agent_id,
-        reply,
-        "",
-        worker,
-        provisioned,
-        5000,
-        1,
-    )
+    run_row_with_options(row, agent_id, reply, "", worker, provisioned, 5000, 1)
 }
 
 fn run_v22_row_with_timing(
     row: &V22Row,
-    manifest_bytes: &[u8],
     agent_id: &str,
     reply: Vec<u8>,
     input: &str,
@@ -2055,7 +1853,6 @@ fn run_v22_row_with_timing(
 ) -> V22Run {
     run_row_with_options(
         row,
-        manifest_bytes,
         agent_id,
         reply,
         input,
@@ -2071,7 +1868,6 @@ fn run_v22_row_with_timing(
 /// it says nothing about the row.
 fn run_row_with_options(
     row: &V22Row,
-    manifest_bytes: &[u8],
     agent_id: &str,
     reply: Vec<u8>,
     input: &str,
@@ -2085,7 +1881,6 @@ fn run_row_with_options(
         tries += 1;
         let run = run_row_once(
             row,
-            manifest_bytes,
             agent_id,
             reply.clone(),
             input,
@@ -2104,7 +1899,6 @@ fn run_row_with_options(
 
 fn run_row_once(
     row: &V22Row,
-    manifest_bytes: &[u8],
     agent_id: &str,
     reply: Vec<u8>,
     input: &str,
@@ -2130,12 +1924,11 @@ fn run_row_once(
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    let now = unix_seconds();
     if provisioned {
         let connection_file = temp.path().join("subc-connection.json");
         holder.write_connection_file(&connection_file);
         write_user_config(&config_home, &connection_file);
-        write_signed_manifest_bytes(&state_dir, manifest_bytes, now);
+        crate::test_helpers::connect_gh_bots(&state_dir, &[(REPOSITORY, agent_id)]);
     }
 
     let inherited_path = std::env::var_os("PATH").expect("test PATH");
@@ -2153,10 +1946,6 @@ fn run_row_once(
         .env("XDG_CONFIG_HOME", &config_home)
         .env("XDG_STATE_HOME", &state_home)
         .env("AFT_GH_SHIM_STATE_DIR", &state_dir)
-        .env(
-            "AFT_GH_SHIM_TRUST_ANCHOR",
-            crate::test_helpers::gh_fixture_anchor(),
-        )
         .env("AFT_STORAGE_DIR", state_home.join("aft-test-storage"))
         .env("PATH", path)
         .env("GH_SHIM_TEST_RECORD", &recorder)
@@ -2230,7 +2019,12 @@ fn check_v22_row(row: &V22Row, run: &V22Run, agent_id: &str) {
             assert_eq!(run.exit_code, Some(0), "{}: {}", row.name, run.stderr);
             assert_eq!(request["operation"], json!("gh.route"), "{}", row.name);
             assert_eq!(request["gh_route_schema"], json!(1), "{}", row.name);
-            assert_eq!(request["manifest_version"], json!(22), "{}", row.name);
+            assert_eq!(
+                request["manifest_version"],
+                json!(LIST_VERSION),
+                "{}",
+                row.name
+            );
             assert_eq!(
                 request["metadata"]["agent_id"],
                 json!(agent_id),
@@ -2431,7 +2225,7 @@ fn write_v23_transcript(section: &str) {
               The real shim ran against the strict Plexus-contract stand-in, not live GitHub.\n\
               Each sent JSON block preserves the received frame body byte for byte; the newline before its closing fence is not part of the payload.\n\
               The frame wraps the governed request in `params.request` and carries a fresh `params.request_nonce`.\n\
-              Request comparisons substitute the rig repository (`cortexkit/aft`) and manifest version (23), and ignore runtime metadata and rung timestamps.\n\
+              Request comparisons substitute the rig repository (`cortexkit/aft`) and list number (33), and ignore runtime metadata and rung timestamps.\n\
               Vector requests below are the unmodified vendored expectations. GitHub read/write counts come from those vectors, not live traffic.\n\
               Ownership and head-moved refusals reach Plexus by design: only Plexus can read PR ownership and head. Their vectors record no GitHub write.\n\n",
         )
@@ -2463,11 +2257,6 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
             vector["request"]["action"].as_str(),
             Some("pr enqueue" | "pr dequeue")
         );
-        let manifest = if queue {
-            synthetic_v23_manifest(unix_seconds())
-        } else {
-            synthetic_v22_manifest(unix_seconds())
-        };
         let row = reply_contract_row(&vector);
         let native = serde_json::to_vec(&vector["reply"]).unwrap();
         let wrapped: Value = serde_json::from_slice(
@@ -2478,7 +2267,6 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
         let retry = row.name == "comment-edit-pre-read-unknown";
         let run = run_v22_row_with_timing(
             &row,
-            &manifest,
             "alfonso-aft",
             native,
             "",
@@ -2531,13 +2319,11 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
         let mut routed = run.routed_request.expect("at least one routed request");
         let mut expected = vector["request"].clone();
         expected["repository"] = json!(REPOSITORY);
-        if queue {
-            // Plexus vectors pin the facade contract, not manifest activation.
-            expected["manifest_version"] = json!(23);
-        }
+        // Plexus vectors pin the facade contract, not the number of AFT's list.
+        expected["manifest_version"] = json!(LIST_VERSION);
         if row.name == "comment-edit-pre-read-unknown" {
-            // Plexus accepts comment edits without author_scope, but the signed
-            // shim manifest requires own-comment targeting and stamps it explicitly.
+            // Plexus accepts comment edits without author_scope, but AFT's list
+            // requires own-comment targeting and stamps it explicitly.
             expected["author_scope"] = json!("own");
         }
         if expected["action"] == "pr create" && expected["body"].get("draft").is_none() {
@@ -2607,9 +2393,8 @@ fn every_plexus_reply_vector_round_trips_through_the_real_shim() {
 
 #[test]
 fn v22_speech_rows_route_exactly_the_declared_requests_and_lookalikes_never_route() {
-    let manifest = synthetic_v22_manifest(unix_seconds());
     for row in v22_rows() {
-        let run = run_v22_row(&row, &manifest, "alfonso-aft");
+        let run = run_v22_row(&row, "alfonso-aft");
         check_v22_row(&row, &run, "alfonso-aft");
     }
 }
@@ -2619,7 +2404,6 @@ fn v23_queue_cli_goldens_route_only_the_pinned_queue_actions() {
     let goldens: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/gh_shim/v23-cli-goldens.json")).unwrap();
     let replies = plexus_contract_judge::load_reply_vectors();
-    let manifest = synthetic_v23_manifest(unix_seconds());
     assert_eq!(goldens.len(), 18);
     let mut stderr_mismatches = Vec::new();
     for golden in goldens {
@@ -2643,7 +2427,7 @@ fn v23_queue_cli_goldens_route_only_the_pinned_queue_actions() {
                 serde_json::to_vec(&vector["reply"]).unwrap()
             })
             .unwrap_or_else(|| b"{}".to_vec());
-        let run = run_v22_row_with_reply(&row, &manifest, "alfonso-aft", native);
+        let run = run_v22_row_with_reply(&row, "alfonso-aft", native);
         if golden.get("request").is_none() {
             write_v23_transcript(&format!(
                 "## Local CLI refusal: {}\n\nCommand line:\n\n```sh\ngh {}\n```\n\nOutcome:\n\n```json\n{}\n```\n\n",
@@ -2677,7 +2461,7 @@ fn v23_queue_cli_goldens_route_only_the_pinned_queue_actions() {
             let mut routed = run.routed_request.expect("one queue request");
             assert_eq!(routed["operation"], "gh.route");
             assert_eq!(routed["gh_route_schema"], 1);
-            assert_eq!(routed["manifest_version"], 23);
+            assert_eq!(routed["manifest_version"], LIST_VERSION);
             assert!(routed["metadata"]["pid"]
                 .as_u64()
                 .is_some_and(|pid| pid > 0));
@@ -2706,7 +2490,6 @@ fn v23_queue_cli_goldens_route_only_the_pinned_queue_actions() {
 
 #[test]
 fn queue_pre_read_refusals_and_uncertain_writes_keep_their_retry_boundaries() {
-    let manifest = synthetic_v23_manifest(unix_seconds());
     for vector in plexus_contract_judge::load_reply_vectors()
         .into_iter()
         .filter(|vector| {
@@ -2753,7 +2536,6 @@ fn queue_pre_read_refusals_and_uncertain_writes_keep_their_retry_boundaries() {
             reply["result"] = result.clone();
             let run = run_v22_row_with_timing(
                 &row,
-                &manifest,
                 "alfonso-aft",
                 serde_json::to_vec(&reply).unwrap(),
                 "",
@@ -2774,7 +2556,6 @@ fn queue_pre_read_refusals_and_uncertain_writes_keep_their_retry_boundaries() {
 
 #[test]
 fn queue_writes_from_worker_shells_keep_the_approved_refusal() {
-    let manifest = synthetic_v23_manifest(unix_seconds());
     for argv in [
         vec![
             "pr",
@@ -2790,58 +2571,12 @@ fn queue_writes_from_worker_shells_keep_the_approved_refusal() {
             argv,
             expect: V22Expect::Refused("gh_shim_worker_write_refused"),
         };
-        let run = run_queue_row(&row, &manifest, "alfonso-aft", b"{}".to_vec(), true, true);
+        let run = run_queue_row(&row, "alfonso-aft", b"{}".to_vec(), true, true);
         assert_eq!(run.exit_code, Some(86));
         assert_eq!(run.stderr, "gh-shim: gh_shim_worker_write_refused: workers cannot write to GitHub; report what should be posted to your parent instead\n");
         assert!(run.stdout.is_empty());
         assert!(run.routed_request.is_none());
         assert!(run.upstream_invocations.is_none());
-    }
-}
-
-#[test]
-fn queue_actions_never_route_under_v22_even_with_v23_rows_signed() {
-    let mut premature: Value =
-        serde_json::from_slice(&synthetic_v23_manifest(unix_seconds())).unwrap();
-    premature["manifest_version"] = json!(22);
-    let mut absent: Value =
-        serde_json::from_slice(&synthetic_v22_manifest(unix_seconds())).unwrap();
-    absent["manifest_version"] = json!(23);
-    for manifest in [
-        synthetic_v22_manifest(unix_seconds()),
-        serde_json::to_vec(&premature).unwrap(),
-        serde_json::to_vec(&absent).unwrap(),
-    ] {
-        for argv in [
-            vec![
-                "pr",
-                "merge",
-                "7",
-                "--match-head-commit",
-                "0123456789abcdef0123456789abcdef01234567",
-            ],
-            vec!["pr", "dequeue", "7"],
-        ] {
-            let row = V22Row {
-                name: "queue not activated",
-                argv,
-                expect: V22Expect::Refused("unused"),
-            };
-            let run = run_v22_row_with_reply(&row, &manifest, "alfonso-aft", b"{}".to_vec());
-            assert_eq!(run.exit_code, Some(86), "{}", run.stderr);
-            assert!(run.routed_request.is_none());
-            assert!(run.upstream_invocations.is_none());
-            let code = if row.argv[1] == "merge" {
-                "gh_shim_admin_tier"
-            } else {
-                "gh_shim_unclassified"
-            };
-            assert!(
-                run.stderr.starts_with(&format!("gh-shim: {code}: ")),
-                "{}",
-                run.stderr
-            );
-        }
     }
 }
 
@@ -2856,7 +2591,7 @@ fn standalone_head_shell_keeps_unknown_dequeue_and_merge_passthrough() {
             argv,
             expect: V22Expect::Refused("unused"),
         };
-        let run = run_queue_row(&row, &[], "alfonso-aft", b"{}".to_vec(), false, false);
+        let run = run_queue_row(&row, "alfonso-aft", b"{}".to_vec(), false, false);
         assert_eq!(run.exit_code, Some(73), "{}", run.stderr);
         assert!(run.routed_request.is_none());
         let recorded = run.upstream_invocations.expect("delegated unchanged to gh");
@@ -2887,7 +2622,7 @@ fn api_typed_patch_body_file_reaches_the_real_relay_as_contents() {
             true,
         ),
     };
-    let run = run_v22_row(&row, &synthetic_v22_manifest(unix_seconds()), "alfonso-aft");
+    let run = run_v22_row(&row, "alfonso-aft");
     check_v22_row(&row, &run, "alfonso-aft");
 }
 
@@ -2903,7 +2638,6 @@ fn api_comment_field_wire_goldens_preserve_file_stdin_and_raw_semantics() {
         serde_json::to_vec(&json!({"body": contents})).unwrap(),
     )
     .expect("write JSON fixture");
-    let manifest = synthetic_v22_manifest(unix_seconds());
     for (method, endpoint, action, target, own) in [
         (
             "PATCH",
@@ -2941,7 +2675,7 @@ fn api_comment_field_wire_goldens_preserve_file_stdin_and_raw_semantics() {
             };
             let reply = fs::read(goldens_dir().join("responses/success-result.response.json"))
                 .expect("success response");
-            let run = run_v22_row_with_input(&row, &manifest, "alfonso-aft", reply, input);
+            let run = run_v22_row_with_input(&row, "alfonso-aft", reply, input);
             check_v22_row(&row, &run, "alfonso-aft");
         }
         for source in [temp.path().join("missing.md"), temp.path().to_path_buf()] {
@@ -2957,7 +2691,7 @@ fn api_comment_field_wire_goldens_preserve_file_stdin_and_raw_semantics() {
                 ],
                 expect: V22Expect::Refused("gh_shim_unclassified"),
             };
-            let run = run_v22_row(&row, &manifest, "alfonso-aft");
+            let run = run_v22_row(&row, "alfonso-aft");
             check_v22_row(&row, &run, "alfonso-aft");
             assert!(
                 run.stderr.contains("could not read body file"),
@@ -2978,7 +2712,7 @@ fn api_comment_field_wire_goldens_preserve_file_stdin_and_raw_semantics() {
                 ],
                 expect: V22Expect::Refused("gh_shim_unclassified"),
             };
-            let run = run_v22_row(&row, &manifest, "alfonso-aft");
+            let run = run_v22_row(&row, "alfonso-aft");
             check_v22_row(&row, &run, "alfonso-aft");
             assert!(
                 run.stderr.contains("needs body as a string"),
@@ -3003,7 +2737,7 @@ fn api_comment_field_wire_goldens_preserve_file_stdin_and_raw_semantics() {
                 argv,
                 expect: V22Expect::Refused("gh_shim_unclassified"),
             };
-            let run = run_v22_row(&row, &manifest, "alfonso-aft");
+            let run = run_v22_row(&row, "alfonso-aft");
             check_v22_row(&row, &run, "alfonso-aft");
             assert!(run.stderr.contains("--input cannot"), "{}", run.stderr);
         }
@@ -3015,7 +2749,6 @@ fn api_other_governed_rows_keep_types_or_refuse_before_relay() {
     let temp = tempfile::tempdir().expect("API fixtures");
     let path = temp.path().join("title.md");
     fs::write(&path, "true").expect("write string-looking scalar fixture");
-    let manifest = synthetic_v22_manifest(unix_seconds());
     let mut rows = vec![
         V22Row {
             name: "pull-edit-typed-file-is-still-a-string",
@@ -3154,7 +2887,7 @@ fn api_other_governed_rows_keep_types_or_refuse_before_relay() {
         });
     }
     for row in rows {
-        let run = run_v22_row(&row, &manifest, "alfonso-aft");
+        let run = run_v22_row(&row, "alfonso-aft");
         check_v22_row(&row, &run, "alfonso-aft");
     }
 }
@@ -3165,7 +2898,6 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
     let path = temp.path().join("command-body.md");
     let contents = "Command body from file or stdin.\n";
     fs::write(&path, contents).expect("write command body");
-    let manifest = synthetic_v22_manifest(unix_seconds());
     for (head, action, target, own, extra) in [
         (
             vec!["issue", "comment", "1"],
@@ -3236,7 +2968,7 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
             };
             let reply = fs::read(goldens_dir().join("responses/success-result.response.json"))
                 .expect("success response");
-            let run = run_v22_row_with_input(&row, &manifest, "alfonso-aft", reply, input);
+            let run = run_v22_row_with_input(&row, "alfonso-aft", reply, input);
             check_v22_row(&row, &run, "alfonso-aft");
         }
         let mut argv = head.clone();
@@ -3249,7 +2981,7 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
             argv,
             expect: V22Expect::Refused("gh_shim_unclassified"),
         };
-        let run = run_v22_row(&row, &manifest, "alfonso-aft");
+        let run = run_v22_row(&row, "alfonso-aft");
         check_v22_row(&row, &run, "alfonso-aft");
         assert!(
             run.stderr.contains("could not read body file"),
@@ -3257,68 +2989,4 @@ fn command_body_file_wire_goldens_read_paths_and_stdin_not_api_fields() {
             run.stderr
         );
     }
-}
-
-/// The same rows against an unsigned v22 manifest payload (the bytes that
-/// will later be signed for production), signed here with the dev key byte
-/// for byte, to record each routed request before the production signing.
-/// Run with
-/// `AFT_GH_SHIM_V22_RIG_PAYLOAD=<unsigned payload>` and
-/// `AFT_GH_SHIM_V22_RIG_EVIDENCE=<directory>`; each row's argv, exit code,
-/// output and routed request are written to the evidence directory.
-#[test]
-#[ignore = "manual evidence run: needs an unsigned v22 payload path"]
-fn v22_payload_draft_round_trip_records_each_routed_request() {
-    let payload_path = std::env::var_os("AFT_GH_SHIM_V22_RIG_PAYLOAD")
-        .map(PathBuf::from)
-        .expect("AFT_GH_SHIM_V22_RIG_PAYLOAD");
-    let evidence = std::env::var_os("AFT_GH_SHIM_V22_RIG_EVIDENCE")
-        .map(PathBuf::from)
-        .expect("AFT_GH_SHIM_V22_RIG_EVIDENCE");
-    fs::create_dir_all(&evidence).expect("create evidence directory");
-    let payload = fs::read(&payload_path).expect("read payload");
-    let digest = |bytes: &[u8]| {
-        use sha2::Digest;
-        format!("{:x}", sha2::Sha256::digest(bytes))
-    };
-    let before = digest(&payload);
-    let parsed: Value = serde_json::from_slice(&payload).expect("payload is JSON");
-    assert_eq!(parsed["manifest_version"], json!(22));
-    let agent_id = parsed["bindings"][REPOSITORY]
-        .as_str()
-        .expect("the payload binds the test repository")
-        .to_string();
-    let mut index = Vec::new();
-    for row in v22_rows() {
-        let run = run_v22_row(&row, &payload, &agent_id);
-        let record = json!({
-            "row": row.name,
-            "argv": std::iter::once("gh").chain(row.argv.iter().copied()).collect::<Vec<_>>(),
-            "exit_code": run.exit_code,
-            "stdout": run.stdout,
-            "stderr": run.stderr,
-            "upstream_gh_invoked": run.upstream_invocations.is_some(),
-            "routed_request": run.routed_request,
-        });
-        let mut text = serde_json::to_string_pretty(&record).expect("serialize record");
-        text.push('\n');
-        fs::write(evidence.join(format!("{}.json", row.name)), text).expect("write record");
-        check_v22_row(&row, &run, &agent_id);
-        index.push(row.name);
-        assert_eq!(
-            digest(&fs::read(&payload_path).expect("re-read payload")),
-            before,
-            "{}: the payload changed",
-            row.name
-        );
-    }
-    fs::write(
-        evidence.join("payload.sha256"),
-        format!("{before}  {}\n", payload_path.display()),
-    )
-    .expect("write payload digest");
-    println!(
-        "V22_ROUND_TRIP rows={} payload_sha256={before}",
-        index.len()
-    );
 }

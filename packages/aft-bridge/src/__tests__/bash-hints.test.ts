@@ -23,6 +23,7 @@ import {
   type WatchCallerRole,
   watchPollDelayMs,
   watchTimeoutSteer,
+  withWokenWorkerNote,
   workerBackgroundTaskNote,
   workerWatchStillRunning,
 } from "../bash-hints.js";
@@ -365,6 +366,25 @@ describe("worker still-running texts", () => {
       "Omit the wait duration. If the task is still running when the watch returns, watch again or stop it with bash_kill.",
     );
     expect(note).not.toContain("waits until the command finishes");
+  });
+
+  test("a subagent that is woken later reads so", () => {
+    const note =
+      '\n\nNOTE (subagent session): Continue with other work if you have it. If your answer needs this result, call bash_watch({ taskId: "bash-3" }) before you return to the parent. If you end your turn first, the result wakes you when the command finishes, and your parent gets that later answer too.';
+    // AFT's own replies, without the part that says the opposite.
+    for (const [reply, kept] of [
+      [
+        'Background task started: bash-3. It won\'t wake you when it finishes, so wait for it before you report a result; use bash_status({ taskId: "bash-3" }) to inspect output.',
+        'Background task started: bash-3. Use bash_status({ taskId: "bash-3" }) to inspect output.',
+      ],
+      [
+        "bash-3 is still running. It won't wake you when it finishes. Wait for it again.",
+        "bash-3 is still running. Wait for it again.",
+      ],
+      ["Command output", "Command output"],
+    ]) {
+      expect(withWokenWorkerNote(reply, "bash-3")).toBe(kept + note);
+    }
   });
 });
 

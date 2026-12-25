@@ -86,6 +86,41 @@ pub(crate) fn roots_for(own: Option<PathBuf>, macos: bool) -> Vec<PathBuf> {
 }
 }
 
+/// Whether `path`, or its nearest existing folder below one of `roots`,
+/// belongs to this account. On Linux all accounts share `/tmp`, and a file of
+/// another account there is not the agent's to use without a question. What
+/// lies directly in a root and doesn't exist yet will be this account's.
+pub(crate) fn entry_is_own(path: &Path, roots: &[PathBuf]) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let account = unsafe { libc::geteuid() };
+        let below_root = path
+            .ancestors()
+            .take_while(|entry| !roots.iter().any(|root| root.as_path() == *entry))
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
+        crate::bounded_io::run(path, None, move |_| {
+            for entry in below_root {
+                match std::fs::symlink_metadata(&entry) {
+                    Ok(metadata) => return Ok(metadata.uid() == account),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Ok(false),
+                }
+            }
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+    // Windows gives each account its own temporary folder.
+    #[cfg(not(unix))]
+    {
+        let _ = (path, roots);
+        true
+    }
+}
+
 /// Folders whose contents are task scratch, wherever a temp folder may be.
 /// Another account's scratch is not listed: its own permissions protect it.
 pub fn managed_roots() -> Vec<PathBuf> {
@@ -297,6 +332,27 @@ mod tests {
         std::fs::remove_dir_all(&old).unwrap();
         std::os::unix::fs::symlink(&base, &old).unwrap();
         assert_eq!(roots(), [own]);
+    }
+
+    /// `/etc` stands for the shared `/tmp`: both belong to root.
+    #[cfg(unix)]
+    #[test]
+    fn entries_of_another_account_are_not_own() {
+        // SAFETY: geteuid has no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: every file here belongs to this account");
+            return;
+        }
+        let root = std::fs::canonicalize("/etc").unwrap();
+        let roots = [root.clone()];
+        assert!(!entry_is_own(&root.join("hosts"), &roots));
+        // A new file in a folder of another account.
+        assert!(!entry_is_own(&root.join("ssl/no-such-file"), &roots));
+        assert!(entry_is_own(&root.join("no-such-file"), &roots));
+        let temp = tempfile::tempdir().unwrap();
+        let own = temp.path().join("own.txt");
+        std::fs::write(&own, "own").unwrap();
+        assert!(entry_is_own(&own, &[temp.path().to_path_buf()]));
     }
 
     #[test]

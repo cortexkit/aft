@@ -80,7 +80,7 @@ async fn agent_selected_bindings_without_a_row_refuse_with_a_specific_detail() {
 }
 
 #[tokio::test]
-async fn agent_selected_bindings_reject_even_a_signed_row_for_another_agent() {
+async fn agent_selected_bindings_reject_a_row_for_another_agent() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = Fixture::new_with_options(false, subconscious_options(false)).await;
     let mut reply = fixture.plex.bindings();
@@ -209,18 +209,14 @@ async fn scoped_mint_posts_after_transient_storage_busy() {
         let writer = Mutex::new(Some(writer));
         *partners.bindings_mut() = Arc::new(move |project, session| {
             let reply = binding_read(project, session)?;
-            // Policy registration has finished. Hold a second writer lock so
-            // inserting the captured authority also has to wait.
+            // Inserting the captured authority has to wait for this writer.
             if let Some(writer) = writer.lock().unwrap().take() {
                 *capture_writer.lock().unwrap() = Some(hold_mint_writer(writer));
             }
             Ok(reply)
         });
     });
-    let writer = fixture.service.store.test_connect().unwrap();
-    let (ticket, policy_writer) =
-        call_ticket_after(&fixture, move || hold_mint_writer(writer)).await;
-    policy_writer.join().unwrap();
+    let ticket = call_ticket(&fixture).await;
     let capture_writer = capture_writer.lock().unwrap().take();
     let held_during_capture = capture_writer.is_some();
     if let Some(writer) = capture_writer {
@@ -453,10 +449,8 @@ async fn foreground_call_rejects_each_rebound_launch_identity_field() {
 async fn current_policy_withdrawal_is_enforced_by_the_production_relay() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = Fixture::new(false).await;
-    let mut current = SpeechManifest::new();
-    current.bump_version();
-    current.remove_issue_comment();
-    current.sign_and_load(fixture._dir.path().join("shim"));
+    let _current =
+        aft_engine::gh_shim::command_list::OtherVersionForTest::with("issue comment", None);
     for bound in [false, true] {
         let answer = fixture.post(bound, "current-withdrawn").await;
         assert_eq!(
@@ -521,11 +515,13 @@ async fn foreground_call_cannot_acquire_a_current_only_repository() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = Fixture::new(false).await;
     let ticket = call_ticket(&fixture).await;
-    let mut current = SpeechManifest::new();
-    let agent = current.bindings().values().next().unwrap().clone();
-    current.insert_binding("new-owner/new-repo".into(), agent);
-    current.bump_version();
-    current.sign_and_load(fixture._dir.path().join("shim"));
+    let manifest = SpeechManifest::new();
+    let (repo, agent) = manifest.bindings().iter().next().unwrap();
+    aft_engine::gh_shim::live_owners::decide_for_test(
+        &fixture._dir.path().join("shim"),
+        Some(&json!({"format_version":1,"generation":4,"repositories":{
+            repo.as_str():agent, "new-owner/new-repo":agent}})),
+    );
     let mut params = fixture.params.clone();
     params["ticket"] = json!(ticket.value().unwrap());
     params["request"]["repository"] = json!("new-owner/new-repo");
@@ -534,11 +530,11 @@ async fn foreground_call_cannot_acquire_a_current_only_repository() {
     args[repo] = json!("new-owner/new-repo");
     let answer = post_params(&fixture, &params, &fixture.routes(true)).await;
     assert_eq!(
-        answer.data["refusal_code"], "task_gh_identity_conflict",
+        answer.data["refusal_code"], "task_gh_policy_denied",
         "{:?}",
         answer.data
     );
-    assert_eq!(answer.data["reason"], "binding_changed");
+    assert_eq!(answer.data["reason"], "repository_denied");
     assert_eq!(fixture.plex.state.lock().unwrap().sends, 0);
 }
 

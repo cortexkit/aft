@@ -1,4 +1,5 @@
 use crate::prelude::*;
+use aft_base::config::OutsideProject;
 use aft_engine::access_policy::{AccessDecision, AccessDenial};
 use aft_engine::db::access_grants::ScopeKey;
 use aft_subc::testing::access_grants::*;
@@ -22,6 +23,9 @@ fn operation(
 #[cfg(unix)]
 #[path = "access_grants_restore_tests.rs"]
 mod slow_restore;
+
+#[path = "outside_setting_tests.rs"]
+mod outside_setting;
 
 fn identity(root: &Path, name: &str, kind: &str, parent: Option<&str>) -> RouteIdentity {
     let stamp = serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":name,"scope_epoch":7,"kind":kind,"parent":parent.map(|name|json!({"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":name,"scope_epoch":7})),"owner_authorized":true,"attributes":{"agent_id":match kind {"head"=>Some(name),"ephemeral" if parent.is_none()=>Some("head"),_=>None}}})).unwrap();
@@ -164,6 +168,15 @@ fn default_fixture() -> (tempfile::TempDir, AppContext, RouteIdentity, RouteIden
     register(&head, &ctx).unwrap();
     register(&worker, &ctx).unwrap();
     (dir, ctx, head, worker)
+}
+/// A head without a stored mode whose person allows access outside the project.
+fn allow_fixture() -> (tempfile::TempDir, AppContext, RouteIdentity, RouteIdentity) {
+    let result = default_fixture();
+    set_outside(&result.1, OutsideProject::Allow);
+    result
+}
+fn set_outside(ctx: &AppContext, setting: OutsideProject) {
+    ctx.update_config(|config| config.file_access.outside_project = setting);
 }
 fn fixture() -> (tempfile::TempDir, AppContext, RouteIdentity, RouteIdentity) {
     let result = default_fixture();
@@ -778,8 +791,9 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
     let ctx = context(&main, &base.join("store"));
     let head = identity(&main, "head", "head", None);
     let reverse = identity(&linked, "reverse", "head", None);
+    let unstored = identity(&main, "unstored", "head", None);
     let worker = identity(&main, "worker", "worker", Some("head"));
-    for route in [&head, &reverse, &worker] {
+    for route in [&head, &reverse, &unstored, &worker] {
         register(route, &ctx).unwrap();
     }
     let db = ctx.db().unwrap();
@@ -797,6 +811,8 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
         config.semantic.subc_connection_file = Some(connection.clone());
     });
 
+    // These checkouts lie in the temporary folder, which a head may use.
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
     let check = |route: &RouteIdentity, trust, path: &Path, operation, expected: Option<&str>| {
         let _io = crate::fixture_io::enter();
         let req = "linked-worktree-read";
@@ -856,6 +872,8 @@ fn linked_worktree_reads_follow_only_the_authenticated_heads_repository() {
     let ask = Some(aft_engine::access_policy::ACCESS_ASK_REQUIRED);
     let linked_file = linked.join("file.txt");
     read(&head, &linked_file, None);
+    read(&unstored, &linked_file, None);
+    read(&unstored, &impostor.join("file.txt"), ask);
     read(&basal_session_run(&head, false), &linked_file, None);
     read(&worker, &linked_file, ask);
     read(
@@ -1072,6 +1090,7 @@ fn outside_project_root_matrix_and_untrusted_bind_decisions() {
     use aft_base::config::OutsideProject;
 
     let (dir, ctx, head, _) = fixture();
+    let _temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
     let outside = policy_path(&dir.path().join("undecided.txt"));
     std::fs::write(&outside, "no saved grants").unwrap();
     for has_root in [true, false] {
@@ -1276,7 +1295,9 @@ fn grants_head_policy_tombstone_returns_no_scope_and_refuses_surviving_authority
             1
         );
         assert!(store::scope_config(&conn, &key).unwrap().is_none());
-        assert!(policy_snapshot(&conn, &key, false, None).unwrap().is_none());
+        assert!(policy_snapshot(&conn, &key, &ctx, false, None)
+            .unwrap()
+            .is_none());
         let retained_project_root: String = conn
             .query_row(
                 "SELECT json_extract(config, '$.project_root') FROM access_scopes
@@ -2823,32 +2844,47 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
 }
 
 #[test]
-fn modes_unstored_head_defaults_to_full_access_but_worker_still_asks() {
+fn modes_unstored_head_follows_the_setting_but_worker_still_asks() {
     use aft_engine::access_policy::ApprovalMode;
     let (dir, ctx, head, worker) = default_fixture();
     let outside = policy_path(&dir.path().join("outside"));
+    let run = identity(&head.project_root, "head-run", "ephemeral", None);
+    register(&run, &ctx).unwrap();
     let db = ctx.db().unwrap();
     let conn = db.lock().unwrap();
+    for (setting, mode, decision) in [
+        (
+            OutsideProject::Allow,
+            ApprovalMode::FullAccess,
+            AccessDecision::Allow,
+        ),
+        (OutsideProject::Ask, ApprovalMode::Ask, AccessDecision::Ask),
+        (
+            OutsideProject::Refuse,
+            ApprovalMode::Ask,
+            AccessDecision::Deny(AccessDenial::OutsideRoots),
+        ),
+    ] {
+        set_outside(&ctx, setting);
+        for route in [&head, &run] {
+            let key = scope_key(route);
+            assert_eq!(store::mode(&conn, &key, setting).unwrap(), mode);
+            let policy = policy_for_scope(&conn, &key, &ctx).unwrap().unwrap();
+            for operation in [AccessOperation::Read, AccessOperation::Write] {
+                assert_eq!(policy.decide(operation, &outside, false), decision);
+            }
+        }
+        assert_eq!(
+            store::mode(&conn, &scope_key(&worker), setting).unwrap(),
+            ApprovalMode::Ask
+        );
+    }
+    set_outside(&ctx, OutsideProject::Ask);
     assert_eq!(
-        store::mode(&conn, &scope_key(&head)).unwrap(),
-        ApprovalMode::FullAccess
-    );
-    assert_eq!(
-        store::mode(&conn, &scope_key(&worker)).unwrap(),
-        ApprovalMode::Ask
-    );
-    let head_policy = policy_for_scope(&conn, &scope_key(&head), &ctx)
-        .unwrap()
-        .unwrap();
-    let worker_policy = policy_for_scope(&conn, &scope_key(&worker), &ctx)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        head_policy.decide(AccessOperation::Read, &outside, false),
-        AccessDecision::Allow
-    );
-    assert_eq!(
-        worker_policy.decide(AccessOperation::Read, &outside, false),
+        policy_for_scope(&conn, &scope_key(&worker), &ctx)
+            .unwrap()
+            .unwrap()
+            .decide(AccessOperation::Read, &outside, false),
         AccessDecision::Ask
     );
     assert!(matches!(
@@ -2934,15 +2970,15 @@ fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
         let db = ctx.db().unwrap();
         let conn = db.lock().unwrap();
         assert_eq!(
-            store::mode(&conn, &scope_key(&head)).unwrap(),
+            store::mode(&conn, &scope_key(&head), OutsideProject::Ask).unwrap(),
             ApprovalMode::FullAccess
         );
         assert_eq!(
-            store::mode(&conn, &scope_key(&head_run)).unwrap(),
+            store::mode(&conn, &scope_key(&head_run), OutsideProject::Ask).unwrap(),
             ApprovalMode::FullAccess
         );
         assert_eq!(
-            store::mode(&conn, &scope_key(&worker)).unwrap(),
+            store::mode(&conn, &scope_key(&worker), OutsideProject::Ask).unwrap(),
             ApprovalMode::FullAccess
         );
     }
@@ -2955,7 +2991,12 @@ fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
     {
         let db = ctx.db().unwrap();
         assert_eq!(
-            store::mode(&db.lock().unwrap(), &scope_key(&worker)).unwrap(),
+            store::mode(
+                &db.lock().unwrap(),
+                &scope_key(&worker),
+                OutsideProject::Ask
+            )
+            .unwrap(),
             ApprovalMode::Ask
         );
     }
@@ -2972,12 +3013,12 @@ fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
     let db = ctx.db().unwrap();
     let conn = db.lock().unwrap();
     assert_eq!(
-        store::mode(&conn, &scope_key(&worker)).unwrap(),
+        store::mode(&conn, &scope_key(&worker), OutsideProject::Ask).unwrap(),
         ApprovalMode::ReadOnly
     );
     let run = identity(&worker.project_root, "run", "ephemeral", Some("worker"));
     assert_eq!(
-        store::mode(&conn, &policy_scope_key(&run)).unwrap(),
+        store::mode(&conn, &policy_scope_key(&run), OutsideProject::Ask).unwrap(),
         ApprovalMode::ReadOnly
     );
     drop(conn);
@@ -2992,7 +3033,7 @@ fn modes_worker_inherits_live_head_until_plan_override_and_survives_restart() {
 #[test]
 fn modes_full_access_head_holds_outside_allow_paths_except_denied_floor() {
     use aft_engine::access_policy::ApprovalMode;
-    let (dir, ctx, head, worker) = default_fixture();
+    let (dir, ctx, head, worker) = allow_fixture();
     let outside = dir.path().join("scratch-checkout");
     std::fs::create_dir(&outside).unwrap();
     let outside = policy_path(&outside);
@@ -3000,7 +3041,12 @@ fn modes_full_access_head_holds_outside_allow_paths_except_denied_floor() {
     {
         let db = ctx.db().unwrap();
         assert_eq!(
-            store::mode(&db.lock().unwrap(), &scope_key(&head)).unwrap(),
+            store::mode(
+                &db.lock().unwrap(),
+                &scope_key(&head),
+                OutsideProject::Allow
+            )
+            .unwrap(),
             ApprovalMode::FullAccess
         );
     }
@@ -3076,7 +3122,7 @@ fn a_plan_with_a_foreign_network_folder_is_refused_without_a_look() {
 #[cfg(unix)]
 #[test]
 fn grants_allow_paths_refuse_folders_that_differ_per_process() {
-    let (dir, ctx, head, worker) = default_fixture();
+    let (dir, ctx, head, worker) = allow_fixture();
     let me = dir.path().join("me");
     std::os::unix::fs::symlink("/proc/self", &me).unwrap();
     for path in [

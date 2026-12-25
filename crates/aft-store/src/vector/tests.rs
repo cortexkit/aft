@@ -388,7 +388,7 @@ fn search_equals_brute_force_and_bounds_hold() {
             exported: rng.below(3) == 0,
         })
         .collect();
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     let mut rescored = 0;
     for round in 0..40 {
         let query: Vec<f32> = if round % 2 == 0 {
@@ -452,7 +452,7 @@ fn members_outside_the_set_are_never_returned() {
             exported: false,
         })
         .collect();
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     let result = index.search(&set, &request(&query, 20)).unwrap();
     assert!(result.hits.iter().all(|hit| !excluded.contains(&hit.unit)));
     assert_same(
@@ -487,7 +487,7 @@ fn equal_scores_rank_by_member_position() {
             });
         }
     }
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     assert_eq!(set.units(), vectors.len());
     let negative: Vec<f32> = base.iter().map(|v| -v).collect();
     for query in [&base, &negative] {
@@ -514,6 +514,67 @@ fn equal_scores_rank_by_member_position() {
     );
 }
 
+/// A subset is what preparing its members on their own gives, over segments
+/// it uses and ones it doesn't, and a set takes eight bytes per member.
+#[test]
+fn a_subset_equals_a_set_prepared_for_its_members() {
+    let mut store = Store::new();
+    let mut rng = TestRng::new(17);
+    let vectors = clustered(&mut rng, 120, 16);
+    let mut segments = Vec::new();
+    for range in [0..50, 50..90, 90..120] {
+        let mut builder = VectorSectionsBuilder::new(model(16)).unwrap();
+        for i in range {
+            builder.add_vector(text(i), &vectors[i]).unwrap();
+        }
+        let path = store.write(builder);
+        segments.push(store.open(&path));
+    }
+    let index = index_of(&segments, 16);
+    // Members in an order of their own, some sharing a vector.
+    let members: Vec<Member> = (0..400)
+        .map(|i| Member {
+            unit: index.locate(text((i * 77) % 120)).unwrap(),
+            exported: i % 3 == 0,
+        })
+        .collect();
+    let set = index.member_set(&members).unwrap();
+    assert_eq!(set.members(), members);
+    assert!((0..members.len()).all(|position| set.member(position) == members[position]));
+    let lists =
+        crate::heap::heap_bytes_of(&set) - segments.len() * size_of::<std::ops::Range<usize>>();
+    assert_eq!(lists, 4 * members.len() + 4 * vectors.len());
+
+    let in_middle = |member: &Member| member.unit.segment == 1;
+    let middle = (0..members.len())
+        .filter(|position| in_middle(&members[*position]))
+        .map(|position| position..position + 1)
+        .collect::<Vec<_>>();
+    for kept in [vec![], vec![0..400], vec![3..4, 4..60, 200..390], middle] {
+        let expected: Vec<Member> = kept
+            .iter()
+            .flat_map(|r| &members[r.clone()])
+            .copied()
+            .collect();
+        let subset = set.subset(&kept);
+        let alone = index.member_set(&expected).unwrap();
+        assert_eq!(subset.members(), expected);
+        assert_eq!(subset.units(), alone.units());
+        assert_eq!(
+            crate::heap::heap_bytes_of(&subset),
+            crate::heap::heap_bytes_of(&alone)
+        );
+        for query in clustered(&mut rng, 4, 16) {
+            for k in [1, 7, 500] {
+                let found = index.search(&subset, &request(&query, k)).unwrap();
+                let same = index.search(&alone, &request(&query, k)).unwrap();
+                assert_eq!(found.hits, same.hits);
+                assert_eq!(found.report, same.report);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_large_guaranteed_set_falls_back_to_a_full_scan() {
     let mut store = Store::new();
@@ -531,7 +592,7 @@ fn a_large_guaranteed_set_falls_back_to_a_full_scan() {
             exported: unit.ordinal % 2 == 0,
         })
         .collect();
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     let query = clustered(&mut rng, 1, 24).remove(0);
     let expected = reference(&by_unit, &members, &query, 25);
     let bounded = index.search(&set, &bounded_request(&query, 25)).unwrap();
@@ -577,7 +638,7 @@ fn a_large_guaranteed_set_falls_back_to_a_full_scan() {
         .iter()
         .map(|m| (m.unit, vectors[0].clone()))
         .collect();
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     let result = index.search(&set, &request(&query, 10)).unwrap();
     assert!(matches!(
         result.report.full_scan,
@@ -626,7 +687,7 @@ fn vectors_in_older_segments_serve_newer_chunk_maps() {
     let by_unit: HashMap<UnitRef, Vec<f32>> = (0..90)
         .map(|i| (index.locate(text(i)).unwrap(), vectors[i].clone()))
         .collect();
-    let set = index.member_set(found.members.clone()).unwrap();
+    let set = index.member_set(&found.members).unwrap();
     // A file's best chunk, as today's per-file cosine asks for it.
     let query = vectors[55].clone();
     for k in [1, 5, 20] {
@@ -670,7 +731,7 @@ fn a_damaged_vector_block_is_refused() {
     // A search that has to rescore the damaged row fails rather than
     // answering from bad bytes.
     let set = index
-        .member_set(vec![Member {
+        .member_set(&[Member {
             unit,
             exported: false,
         }])
@@ -687,7 +748,7 @@ fn missing_vectors_are_not_an_empty_answer() {
     let mut store = Store::new();
     let segments: [Segment; 0] = [];
     let index = index_of(&segments, 8);
-    let set = index.member_set(Vec::new()).unwrap();
+    let set = index.member_set(&[]).unwrap();
     let query = vec![0.5; 8];
     assert!(matches!(
         index.search(&set, &request(&query, 10)),
@@ -709,7 +770,7 @@ fn missing_vectors_are_not_an_empty_answer() {
     )
     .unwrap();
     assert_eq!(index.vectors(), 0);
-    let set = index.member_set(Vec::new()).unwrap();
+    let set = index.member_set(&[]).unwrap();
     assert!(matches!(
         index.search(&set, &request(&query, 10)),
         Err(VectorError::NoVectors(id)) if id == other.id()
@@ -717,7 +778,7 @@ fn missing_vectors_are_not_an_empty_answer() {
 
     // With vectors, no members is a real, empty answer.
     let index = index_of(&segments, 8);
-    let set = index.member_set(Vec::new()).unwrap();
+    let set = index.member_set(&[]).unwrap();
     let result = index.search(&set, &request(&query, 10)).unwrap();
     assert!(result.hits.is_empty());
     assert_eq!(result.report, SearchReport::default());
@@ -735,7 +796,7 @@ fn queries_and_members_the_index_cannot_use_are_refused() {
     let index = index_of(&segments, 4);
     let unit = index.locate(text(0)).unwrap();
     let set = index
-        .member_set(vec![Member {
+        .member_set(&[Member {
             unit,
             exported: false,
         }])
@@ -752,7 +813,7 @@ fn queries_and_members_the_index_cannot_use_are_refused() {
         Err(VectorError::NonFinite)
     ));
     assert!(matches!(
-        index.member_set(vec![Member {
+        index.member_set(&[Member {
             unit: UnitRef {
                 segment: 0,
                 ordinal: 1
@@ -785,7 +846,7 @@ fn concurrent_searches_share_the_block_cache() {
             exported: false,
         })
         .collect();
-    let set = index.member_set(members.clone()).unwrap();
+    let set = index.member_set(&members).unwrap();
     let queries = clustered(&mut rng, 16, 64);
     std::thread::scope(|scope| {
         for query in &queries {
@@ -991,8 +1052,8 @@ fn a_shared_index_lends_indexes_that_answer_as_a_built_one() {
     for (i, member) in members.iter().enumerate() {
         assert_eq!(built.locate(text(i)), Some(member.unit), "vector {i}");
     }
-    let set = lent.member_set(members.clone()).unwrap();
-    let built_set = built.member_set(members.clone()).unwrap();
+    let set = lent.member_set(&members).unwrap();
+    let built_set = built.member_set(&members).unwrap();
     // Members prepared through one lent index serve another, even from
     // another thread; the built index refuses them.
     let again = shared.index();
@@ -1043,14 +1104,14 @@ fn a_shared_index_lends_indexes_that_answer_as_a_built_one() {
         &answer(
             &rebuilt_index
                 .search(
-                    &rebuilt_index.member_set(newer.clone()).unwrap(),
+                    &rebuilt_index.member_set(&newer).unwrap(),
                     &request(query, 5),
                 )
                 .unwrap(),
         ),
         &answer(
             &fresh_index
-                .search(&fresh_index.member_set(newer).unwrap(), &request(query, 5))
+                .search(&fresh_index.member_set(&newer).unwrap(), &request(query, 5))
                 .unwrap(),
         ),
         "rebuilt",

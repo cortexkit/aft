@@ -1,0 +1,34 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "rm -r ../archive/$X",
+        "argv": [
+          "rm",
+          "-r",
+          null
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive",
+        "access": "write",
+        "of": "folder"
+      }
+    ],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "../archive/$X"
+      }
+    ]
+  }
+}

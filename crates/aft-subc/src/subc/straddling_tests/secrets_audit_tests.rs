@@ -367,6 +367,33 @@ fn authorized(f: &Fixture) -> Launch {
     })
 }
 #[test]
+fn audit_a_workers_proxy_knows_the_ports_its_sandbox_forbids() {
+    isolated(
+        "audit_a_workers_proxy_knows_the_ports_its_sandbox_forbids",
+        || {
+            let f = Fixture::new();
+            // A worker may write to the build folder, so AFT's own program must
+            // not be this test's, which stands there.
+            let program = f._storage.path().join("operator-aft");
+            std::fs::write(&program, "operator executable fixture").unwrap();
+            f.ctx
+                .update_config(|config| config.gh_shim.binary_path = Some(program));
+            let check = || {
+                for worker in [false, true] {
+                    let ports = crate::sandbox_spawn::with_worker_jail(worker, || {
+                        let launch = authorized(&f);
+                        let runtime = launch.runtime().lock().unwrap();
+                        runtime.forbidden_loopback_ports()
+                    });
+                    assert_eq!(ports.contains(&4226), worker, "{ports:?}");
+                }
+            };
+            with_safe_ptrace(|| with_isolated_account(2, check));
+        },
+    );
+}
+
+#[test]
 fn audit_task_limit_cleans_unarmed_proxy_and_scratch() {
     isolated("audit_task_limit_cleans_unarmed_proxy_and_scratch", || {
         let f = Fixture::new();

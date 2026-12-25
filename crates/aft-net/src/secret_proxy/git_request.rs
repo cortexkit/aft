@@ -55,6 +55,7 @@ pub(super) async fn forward(
     // nor escape onto an endpoint outside the approved Smart HTTP operation.
     parts.headers.remove("authorization");
     super::response::strip_hop_headers(&mut parts.headers, websocket);
+    super::request_headers::drop_other_forms(&mut parts.headers);
     parts.headers.insert(
         "host",
         hyper::header::HeaderValue::from_str(&authority.authority())
@@ -125,6 +126,9 @@ pub(super) async fn forward(
             operations[index].header.take();
         }
         route(&mut outbound, authority, upstream.http2())?;
+        if state.holds_a_key() {
+            super::request_headers::drop_parts(outbound.headers_mut());
+        }
         upstream.send(outbound)
     };
     let mut response = reply
@@ -248,6 +252,8 @@ fn dispatch(
     let mut value = hyper::header::HeaderValue::from_maybe_shared(super::secret_bytes(header))
         .map_err(|_| ProxyRefusal::new(Reason::InvalidRequest))?;
     value.set_sensitive(true);
+    super::request_headers::drop_parts(request.headers_mut());
+    super::request_headers::drop_other_paths(request.headers_mut());
     request.headers_mut().insert("authorization", value);
     Ok(upstream.send(request))
 }

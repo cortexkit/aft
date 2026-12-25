@@ -8,7 +8,6 @@ import {
   type CacheDirChoice,
   ConfigRejectedError,
   type ConfigTier,
-  cardCheckDropReason,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_OUTSIDE_PROJECT,
@@ -919,12 +918,7 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const { harnesses: _harnesses, ...base } = config;
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
-  const { approvals, ...harnessSettings } = override;
-  const merged = { ...base, ...harnessSettings } as AftConfigFields;
-  const cardCheckReason = cardCheckDropReason(approvals, trusted ? "user_harness" : "project");
-  if (cardCheckReason) {
-    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.approvals.card_check (${cardCheckReason})`);
-  }
+  const merged = { ...base, ...override } as AftConfigFields;
   if (!trusted && override.file_access?.outside_project !== undefined) {
     warn(
       `Ignoring harnesses.${ACTIVE_HARNESS}.file_access.outside_project (${USER_ONLY_CONFIG_REASON})`,
@@ -2468,12 +2462,6 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     if (escapeReason) {
       warn(`Ignoring sandbox.escape from project config ${projectConfigPath} (${escapeReason})`);
     }
-    const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
-    if (cardCheckReason) {
-      warn(
-        `Ignoring approvals.card_check from project config ${projectConfigPath} (${cardCheckReason})`,
-      );
-    }
     if (
       projectConfig.semantic?.backend !== undefined ||
       projectConfig.semantic?.base_url !== undefined ||
@@ -2503,7 +2491,8 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     disabled_tools: sortedUnique(config.disabled_tools ?? []),
     indexes: resolveIndexes(config.indexes),
   };
-  if (resolved.approvals?.card_check === undefined) delete resolved.approvals;
+  // Approvals decides which cards need a check, so the old setting has no reader.
+  delete resolved.approvals;
   if (config.disabled_tools === undefined) {
     // Unreachable by construction; reject rather than silently enable every tool.
     throw new ConfigRejectedError(["invalid_resolved_config:missing:disabled_tools"]);

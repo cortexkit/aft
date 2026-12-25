@@ -1,7 +1,7 @@
-//! GitHub policy and attribution wiring for an attached AFT module.
+//! GitHub shim and attribution wiring for an attached AFT module.
 
 use super::*;
-use crate::gh_shim::{manifest_sync, trust_root};
+use crate::gh_shim::switched_on;
 
 pub(super) fn route_scopes(
     routes: &HashMap<RouteChannel, RouteIdentity>,
@@ -42,10 +42,10 @@ pub(super) fn route_scopes_with_speech(
     scopes
 }
 
-pub(super) fn with_refresh_worker(
+/// Prepare the gh shim and commit attribution for this daemon connection.
+pub(super) fn attach(
     a0: A0Egress,
     connection_file: &Path,
-    control: Arc<readiness::DaemonControl>,
     app: &Arc<App>,
     storage_dir: &Path,
 ) -> A0Egress {
@@ -54,22 +54,7 @@ pub(super) fn with_refresh_worker(
         app,
         storage_dir.join("aft.db"),
     );
-    a0.with_manifest_sync(manifest_sync::start(
-        connection_file.to_path_buf(),
-        move || {
-            let control = control.clone();
-            Box::pin(async move {
-                let op = trust_root::GET;
-                if !control.advertises(op) {
-                    return Err(());
-                }
-                control
-                    .config_request(&json!({"op": op}))
-                    .await
-                    .map_err(|_| ())
-            })
-        },
-    ))
+    a0.with_gh_shim_use(switched_on::attach(connection_file))
 }
 
 pub(super) fn speech_launch_seed(

@@ -12,7 +12,6 @@ pub(super) struct ReadHolder {
     pub binds: HashMap<String, ScopeStamp>,
     pub calls: Vec<Value>,
     pub dials: Vec<Value>,
-    pub manifest_dials: usize,
     pub hold_reads: Option<Arc<tokio::sync::Notify>>,
     pub results: VecDeque<Value>,
 }
@@ -98,11 +97,6 @@ async fn connection(mut stream: TcpStream, holder: Arc<Mutex<ReadHolder>>) {
             FrameType::Request => {
                 let body: Value = serde_json::from_slice(&frame.body).unwrap();
                 if header.channel == 0 && body["op"] == "route.open" {
-                    if body["target"]
-                        == json!({"kind":"management_surface","module_id":"claustrum"})
-                    {
-                        holder.lock().unwrap().manifest_dials += 1;
-                    }
                     let selector = &body["scope"];
                     let plexus = body["target"]
                         == serde_json::to_value(RouteTarget::ToolProvider {
@@ -190,23 +184,7 @@ async fn connection(mut stream: TcpStream, holder: Arc<Mutex<ReadHolder>>) {
     }
 }
 
-pub(super) const TRUST_ANCHOR: &str = r#"{"key_id":"21fe31dfa154a261","public_key_hex":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a","generation":1}"#;
-
-pub(super) fn policy_root_reply() -> Value {
-    let mut pin: Value = serde_json::from_str(TRUST_ANCHOR).unwrap();
-    let generation = pin.as_object_mut().unwrap().remove("generation").unwrap();
-    pin["retired_key_ids"] = json!([]);
-    json!({"op":"policy_root.get","pin":pin,"generation":generation})
-}
-
 pub(super) fn configure(base: &Path, command: &mut Command) {
-    use base64::Engine;
-    use ring::signature::Ed25519KeyPair;
-    const SEED: [u8; 32] = [
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ];
     git(
         &base.join("main"),
         &[
@@ -218,20 +196,11 @@ pub(super) fn configure(base: &Path, command: &mut Command) {
     );
     let state = base.join("xdg/state/cortexkit/aft/gh-shim");
     std::fs::create_dir_all(&state).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v20-manifest.json")).unwrap();
-    manifest["issued_at_unix_secs"] = json!(now);
-    let bytes = serde_json::to_vec(&manifest).unwrap();
-    let key = Ed25519KeyPair::from_seed_unchecked(&SEED).unwrap();
-    let envelope = json!({"artifact_id":"gh-routing-manifest","envelope_version":2,"key_id":"21fe31dfa154a261","fetched_at_unix_secs":now,
-        "signature":base64::engine::general_purpose::STANDARD.encode(key.sign(&bytes).as_ref()),"manifest_bytes":String::from_utf8(bytes).unwrap()});
+    // The daemon starts with the bots that Service Connections named before.
     std::fs::write(
-        state.join("gh-routing-manifest.json"),
-        serde_json::to_vec(&envelope).unwrap(),
+        state.join("gh-live-owners.json"),
+        json!({"format_version":1,"generation":1,"repositories":{"cortexkit/aft":"worker-read-principal"}})
+            .to_string(),
     )
     .unwrap();
     let config = base.join("xdg/config/cortexkit/aft.jsonc");

@@ -164,7 +164,9 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
     for phase in ["open", "reply", "disconnect", "no-daemon"] {
         let daemon = FakeClaustrum::start();
         let mut transport = transport(&daemon);
-        transport.timeout = Duration::from_millis(150);
+        // Long enough for a busy computer to connect first: a call that ends
+        // before its route is asked for says that there is no route.
+        transport.timeout = Duration::from_secs(1);
         {
             let mut state = daemon.state.lock().unwrap();
             state.hold_open = phase == "open";
@@ -176,9 +178,14 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
         }
         let started = std::time::Instant::now();
         let error = transport.dispatch(golden(0), principal("aft")).unwrap_err();
-        assert_eq!(error, UNAVAILABLE, "{phase}");
+        let expected = if phase == "no-daemon" {
+            NO_ROUTE
+        } else {
+            UNAVAILABLE
+        };
+        assert_eq!(error, expected, "{phase}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(10),
             "{phase} exceeded the call deadline"
         );
         assert!(!error.contains("sk-example"));
@@ -186,20 +193,57 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
     }
 }
 
+/// Calls share one connection, so a vault that hangs on the ports would hold up
+/// the next key too.
 #[test]
-fn secret_use_sender_never_sends_a_non_https_or_non_443_target() {
+fn a_vault_silent_about_ports_holds_the_next_key_only_for_a_moment() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().hold_open = true;
+    let mut transport = transport(&daemon);
+    transport.timeout = Duration::from_secs(60);
+    transport.test_principal = Some(principal("aft"));
+    let started = std::time::Instant::now();
+    let params = json!({"names": ["test"], "stamp": golden(0)["stamp"]});
+    assert_eq!(transport.secret_targets(params).unwrap_err(), UNAVAILABLE);
+    daemon.state.lock().unwrap().hold_open = false;
+    assert_eq!(
+        call(&transport, golden(0)),
+        json!({"result":golden(5)}),
+        "the key's own ask goes through"
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn secret_use_sender_never_sends_a_non_https_target_or_a_nameless_one_off_port_443() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);
-    for (scheme, port) in [("http", 443), ("https", 8443)] {
+    for (scheme, port, named) in [
+        ("http", 443, true),
+        ("http", 8443, true),
+        ("https", 0, true),
+        ("https", 8443, false),
+    ] {
         let mut params = golden(0);
         params["target"]["scheme"] = json!(scheme);
         params["target"]["port"] = json!(port);
+        if !named {
+            params.as_object_mut().unwrap().remove("name");
+        }
         assert_eq!(
             transport.dispatch(params, principal("aft")).unwrap_err(),
             UNAVAILABLE
         );
     }
     assert_eq!(daemon.state.lock().unwrap().opens.len(), 0);
+    // The vault decides about a named key on any port.
+    let mut params = golden(0);
+    params["target"]["port"] = json!(8443);
+    assert_eq!(
+        call(&transport, params.clone()),
+        refusal("not_found", "permanent")
+    );
+    assert_eq!(daemon.state.lock().unwrap().params, [params]);
 }
 
 // Negative contract inputs deliberately bypass the sender's typed construction.
@@ -357,7 +401,17 @@ fn assert_failure_log(
     expected: &str,
 ) -> String {
     let (result, lines) = aft_base::logging::capture_log_lines(call);
-    assert_eq!(result.unwrap_err(), UNAVAILABLE);
+    let unreachable = [
+        "stage=connect",
+        "stage=route_open",
+        "stage=identity_missing",
+    ]
+    .iter()
+    .any(|stage| expected.starts_with(stage));
+    assert_eq!(
+        result.unwrap_err(),
+        if unreachable { NO_ROUTE } else { UNAVAILABLE }
+    );
     assert_eq!(lines.len(), 1, "one WARN per failed call: {lines:?}");
     let line = &lines[0];
     assert!(
@@ -540,6 +594,7 @@ async fn secret_use_skips_expired_queue_jobs_without_discarding_the_connection()
             let (reply, answer) = std::sync::mpsc::channel();
             assert!(sender
                 .try_send(Work {
+                    method: SECRET_USE,
                     params: golden(0),
                     test_principal: Some(principal("aft")),
                     local_use: None,
@@ -645,7 +700,12 @@ fn local_use_lane_preserves_tagged_sudo_bytes_and_refuses_proxy_targets() {
     let daemon = FakeClaustrum::start();
     let transport = transport(&daemon);
     let _reply = transport
-        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .dispatch_typed(
+            SECRET_USE,
+            Value::Null,
+            Some(request),
+            Some(principal("aft")),
+        )
         .unwrap_or_else(|_| panic!("tagged local-use request must reach the transport"));
     let bytes = serde_json::to_vec(&daemon.state.lock().unwrap().params[0]).unwrap();
     assert_eq!(
@@ -669,7 +729,12 @@ fn local_use_lane_preserves_tagged_sudo_bytes_and_refuses_proxy_targets() {
     )
     .unwrap();
     assert!(transport
-        .dispatch_typed(Value::Null, Some(request), Some(principal("aft")))
+        .dispatch_typed(
+            SECRET_USE,
+            Value::Null,
+            Some(request),
+            Some(principal("aft"))
+        )
         .is_err());
     assert_eq!(daemon.state.lock().unwrap().calls, 1);
 }

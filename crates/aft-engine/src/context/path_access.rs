@@ -10,6 +10,7 @@ use crate::policy_path::{
     ReadPathResolution,
 };
 use crate::protocol::Response;
+use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
@@ -41,6 +42,25 @@ impl AppContext {
             return None;
         }
         super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// Let the call on this thread treat its project as ordinary project code
+    /// when that is, or lies in, the working folder of an agent without a
+    /// project folder. Only the entry points of a call use this: a call can
+    /// also search another project's context, and that one must not open its
+    /// folder to the caller.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn own_workspace_guard(&self) -> Option<super::confinement::OwnWorkspaceGuard> {
+        let config = self.config();
+        let own = config.project_root.as_deref().and_then(|root| {
+            AgentWorkspace::of_project(
+                root,
+                || self.resolved_path_restriction_root(root),
+                &home_folder(),
+            )
+        });
+        super::confinement::own_workspace_guard(own)
     }
 
     /// `sandbox.read_deny` as published at the time of asking, not as a
@@ -587,7 +607,7 @@ impl super::AppContext {
         let StoredPolicy {
             grants,
             mode,
-            worker,
+            role,
             person_could_cover,
         } = self.stored_policy_for_revoke_gate(req_id, requested)?;
         let elicitation = matches!(
@@ -600,32 +620,51 @@ impl super::AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
-        let worker_control_mode = worker_control_mode(self, worker);
+        let worker_control_mode =
+            worker_control_mode(self, role == crate::db::access_grants::ScopeRole::Worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
-        let linked_worktrees =
-            if outside_exemptions && access_policy::linked_worktree::in_head_scope() {
-                roots
-                    .first()
-                    .map(|root| self.linked_worktree_projects.for_root(root, &home))
-            } else {
-                None
-            };
+        let head_session = access_policy::linked_worktree::head_session();
+        let in_head_scope = head_session.is_some();
+        // Published per session for first-party heads with a project only.
+        let project_folders = head_session
+            .filter(|_| outside_exemptions)
+            .map(|session| self.approved_project_folder_identities(&session))
+            .unwrap_or_default();
+        let linked_worktrees = if outside_exemptions && in_head_scope {
+            roots
+                .first()
+                .map(|root| self.linked_worktree_projects.for_root(root, &home))
+        } else {
+            None
+        };
+        // Full access opens the temporary folder already, without the guards
+        // that come with this allowance.
+        let head_temp = in_head_scope
+            && mode != access_policy::ApprovalMode::FullAccess
+            && OutsideRoots::for_request(&config, force_restrict) == OutsideRoots::Ask;
         let build = move || {
             let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
             let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
             policy.standalone_main_roots = main_roots;
             policy.set_linked_worktrees(linked_worktrees);
+            policy.set_project_folders(access_policy::project_folders::readable(
+                &project_folders,
+                &home,
+            ));
             if guarded {
                 policy.standalone_temp_guard_roots =
                     crate::access_policy::temp::guard_roots(temp_override.as_deref());
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
-            policy.install_scope_grants(grants, worker);
+            policy.install_scope_grants(grants, role);
             policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;
             if standalone && outside_exemptions {
                 policy.standalone_temp_roots =
                     crate::access_policy::temp::allowed_roots(temp_override.as_deref());
+            }
+            if head_temp {
+                policy.allow_head_temp(temp_override.as_deref());
             }
             if force_restrict {
                 if !elicitation {

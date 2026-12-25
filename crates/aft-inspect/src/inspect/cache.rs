@@ -356,6 +356,8 @@ struct Tier1MemoState<T> {
     lru: VecDeque<LruNode>,
     next_generation: u64,
     capacity: usize,
+    /// The bytes of the paths in `entries`, for the memory census.
+    path_bytes: usize,
 }
 
 impl<T> Default for Tier1MemoState<T> {
@@ -365,6 +367,7 @@ impl<T> Default for Tier1MemoState<T> {
             lru: VecDeque::new(),
             next_generation: 0,
             capacity: TIER1_FILE_MEMO_MAX_ENTRIES,
+            path_bytes: 0,
         }
     }
 }
@@ -373,15 +376,24 @@ impl<T> Tier1MemoState<T> {
     fn insert(&mut self, path: PathBuf, mut entry: Tier1MemoEntry<T>) {
         let generation = self.allocate_generation();
         entry.generation = generation;
-        self.entries.insert(path.clone(), entry);
+        let path_bytes = path.as_os_str().len();
+        if self.entries.insert(path.clone(), entry).is_none() {
+            self.path_bytes += path_bytes;
+        }
         self.lru.push_back(LruNode { path, generation });
         self.compact_lru_if_needed();
         self.evict_lru();
     }
 
     fn remove(&mut self, path: &Path) {
-        self.entries.remove(path);
+        self.remove_entry(path);
         self.compact_lru_if_needed();
+    }
+
+    fn remove_entry(&mut self, path: &Path) {
+        if self.entries.remove(path).is_some() {
+            self.path_bytes -= path.as_os_str().len();
+        }
     }
 
     fn touch(&mut self, path: &Path) {
@@ -454,7 +466,7 @@ impl<T> Tier1MemoState<T> {
                 .get(&node.path)
                 .is_some_and(|entry| entry.generation == node.generation)
             {
-                self.entries.remove(&node.path);
+                self.remove_entry(&node.path);
             }
         }
         self.compact_lru_if_needed();
@@ -494,9 +506,15 @@ impl<T> Tier1FileMemo<T> {
             .map(PathBuf::as_path)
             .collect::<HashSet<_>>();
         if let Ok(mut state) = self.state.lock() {
+            let mut gone = 0;
             state.entries.retain(|path, _| {
-                !path.starts_with(project_root) || live_paths.contains(path.as_path())
+                let kept = !path.starts_with(project_root) || live_paths.contains(path.as_path());
+                if !kept {
+                    gone += path.as_os_str().len();
+                }
+                kept
             });
+            state.path_bytes -= gone;
             // These memos are process-wide. Finishing a small checkout must
             // not evict the retained corpus of a concurrently scanned root.
             state.capacity = state
@@ -507,6 +525,33 @@ impl<T> Tier1FileMemo<T> {
             state.retain_live_lru_nodes();
             state.evict_lru();
         }
+    }
+}
+
+impl<T> Tier1FileMemo<T> {
+    /// What the memo holds for the memory census, without walking it: its
+    /// tables, and each path once in its entry, once for each place in the
+    /// order of use and `paths_in_value` times in the entry's value. What else
+    /// the values own is not counted. Never waits.
+    pub(crate) fn memory(&self, paths_in_value: usize) -> crate::memory::MemoryEstimate {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return crate::memory::MemoryEstimate::busy();
+            }
+        };
+        let entries = state.entries.len();
+        let mean_path = state.path_bytes.checked_div(entries).unwrap_or(0);
+        let bytes = aft_store::heap::hash_table_bytes(
+            state.entries.capacity(),
+            size_of::<(PathBuf, Tier1MemoEntry<T>)>(),
+        ) + state.path_bytes * (1 + paths_in_value)
+            + state.lru.capacity() * size_of::<LruNode>()
+            + state.lru.len() * mean_path;
+        crate::memory::MemoryEstimate::partial(crate::memory::usize_to_u64(bytes))
+            .count("entries", entries)
+            .gap("values")
     }
 }
 
@@ -3212,6 +3257,44 @@ pub(crate) mod tests {
         })));
         ensure_cache_version(&mut conn, reader.project_key()).unwrap();
     }
+    /// The census reads the memo's figure without walking it, so the running
+    /// total has to follow every way an entry comes and goes.
+    #[test]
+    fn a_file_memos_memory_follows_its_entries() {
+        let memo = Tier1FileMemo::<usize>::default();
+        assert_eq!(memo.memory(0).estimated_bytes, Some(0));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        let entry = |value| Tier1MemoEntry {
+            freshness: SourceStamp::new(&metadata, blake3::hash(b"")),
+            value,
+            generation: 0,
+        };
+        let paths = (0..50)
+            .map(|index| PathBuf::from(format!("/root/src/file_{index}.rs")))
+            .collect::<Vec<_>>();
+        for path in paths.iter().chain(&paths[..10]) {
+            memo.state.lock().unwrap().insert(path.clone(), entry(1));
+        }
+        memo.state.lock().unwrap().remove(&paths[49]);
+        memo.state.lock().unwrap().remove(&paths[49]);
+        memo.prune_to_scope(Path::new("/root"), &paths[..20]);
+        let state = memo.state.lock().unwrap();
+        let expected = paths[..20].iter().map(|path| path.as_os_str().len());
+        assert_eq!(state.path_bytes, expected.sum::<usize>());
+        assert_eq!(state.entries.len(), 20);
+        assert_eq!(memo.memory(0).status, "busy", "the census never waits");
+        drop(state);
+        let [memory, with_paths] = [0, 1].map(|paths| memo.memory(paths));
+        assert_eq!(memory.counts["entries"], 20);
+        let bytes = memory.estimated_bytes.unwrap();
+        assert!(bytes > 20 * 100);
+        assert_eq!(
+            with_paths.estimated_bytes.unwrap() - bytes,
+            20 * "/root/src/file_0.rs".len() as u64 + 10
+        );
+    }
+
     #[test]
     fn audit05_memo_refresh_does_not_replace_a_newer_generation() {
         let temp = tempfile::tempdir().unwrap();

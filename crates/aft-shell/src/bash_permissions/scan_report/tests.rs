@@ -74,6 +74,11 @@ fn slashes(path: &Path) -> String {
     }
 }
 
+fn texts(report: &Report) -> Vec<&str> {
+    let commands = report.commands.iter();
+    commands.map(|command| command.text.as_str()).collect()
+}
+
 fn reasons(report: &Report) -> Vec<Reason> {
     report.unreadable.iter().map(|part| part.reason).collect()
 }
@@ -107,6 +112,23 @@ const LINES: &[&str] = &[
     "PATH=. cat x",
     "export A=1; [[ -f x ]]",
     "git -C @/archive reset --hard",
+    "timeout 5 git stash $(ls)",
+    "D=/srv/x; timeout 5 bash -c 'cat ../archive/a.log'",
+    "cat ../archive/$X",
+    "cat < ../archive/$X > ../drafts/$X",
+    "cd ../archive/$X && cat a.log",
+    "cd ../archive/../archive/$X && cat a.log",
+    "git -C ../archive/$X status",
+    "git --git-dir=../archive/$X --work-tree ../drafts/$X status",
+    "tar -C ../archive -C old/$X -xf a.tar",
+    "tar -xf a.tar -C ../archive/$X",
+    "cat /proc/$P/cmdline",
+    "cat /$X",
+    "rm -r ~/$X $HOME/a/$X \"$PWD/../archive/$X\"",
+    "A=1; cat ../archive/$X; ln -s $X ../archive/$X",
+    "PATH=\"$P\"; cat @/archive/a.log; timeout 5 cat @/drafts/plan.txt",
+    "cp ../archive/$X .",
+    "echo `rm \\$x`",
 ];
 
 #[test]
@@ -144,10 +166,13 @@ fn commands_are_the_parts_of_the_line_as_written() {
         ("> out", vec!["> out"]),
         ("A=1", vec!["A=1"]),
         ("A=1 make", vec!["A=1 make"]),
-        ("bash -c 'ls; rm x'", vec!["bash -c 'ls; rm x'"]),
+        (
+            "bash -c 'ls; rm x'",
+            vec!["bash -c 'ls; rm x'", "ls", "rm x"],
+        ),
         ("eval \"$CMD\"; ls", vec!["eval \"$CMD\"", "ls"]),
     ] {
-        assert_eq!(world.report(line).commands, commands, "{line}");
+        assert_eq!(texts(&world.report(line)), commands, "{line}");
     }
 }
 
@@ -302,8 +327,49 @@ fn a_full_report_says_so() {
     );
     let endless = world.report(&format!("rm /{}", "a/".repeat(30_000)));
     assert_eq!(reasons(&endless), [Reason::Limit]);
-    let kept: usize = report.commands.iter().map(String::len).sum();
+    let kept: usize = texts(&report).iter().map(|text| text.len()).sum();
     assert!(kept <= super::MAX_TEXT);
+}
+
+/// Commands that others start count toward the same limits.
+#[test]
+fn a_started_command_does_not_escape_the_limits() {
+    let world = world();
+    let many = format!("bash -c '{}'", "true;".repeat(MAX_ENTRIES + 1));
+    let report = world.report(&many);
+    assert_eq!(report.commands.len(), MAX_ENTRIES);
+    assert_eq!(reasons(&report), [Reason::Limit]);
+
+    let lines = [
+        // Each launcher repeats the words of the ones it starts.
+        format!("{}echo {}", "env ".repeat(11), "x".repeat(60_000)),
+        // Words without text fill a report too.
+        format!("{}echo {}", "env ".repeat(11), "$a ".repeat(20_000)),
+        format!("{}echo {}", "env ".repeat(11), "'' ".repeat(20_000)),
+    ];
+    for line in lines {
+        let report = world.report(&line);
+        assert!(reasons(&report).contains(&Reason::Limit), "{}", &line[..60]);
+        let words = report.commands.iter().flat_map(|command| &command.argv);
+        let words = words
+            .flatten()
+            .map(|word| word.as_ref().map_or(4, |w| w.len() + 4));
+        let kept =
+            texts(&report).iter().map(|text| text.len()).sum::<usize>() + words.sum::<usize>();
+        assert!(kept <= super::MAX_TEXT, "{kept}");
+    }
+
+    // The scan follows only so many commands that start each other.
+    let deep = (0..14).fold("git stash".to_owned(), |line, _| {
+        format!("bash -c '{}'", line.replace('\'', "'\\''"))
+    });
+    if deep.len() <= 65_536 {
+        assert!(reasons(&world.report(&deep)).contains(&Reason::TooComplex));
+    }
+    let deep = format!("{}git stash", "env ".repeat(14));
+    let report = world.report(&deep);
+    assert!(reasons(&report).contains(&Reason::TooComplex), "{report:?}");
+    assert_eq!(report.commands.len(), 13);
 }
 
 /// Lines of 64 KiB in the shapes that keep each part of the scanner busy.
@@ -326,6 +392,13 @@ fn long_lines() -> Vec<(&'static str, String)> {
         ("paths", format!("rm /{}", fill("a/"))),
         ("functions", fill("f(){ a;};")),
         ("launchers", fill("env a b;")),
+        (
+            "launched words",
+            format!("env env env a {}", fill("$b '' ")),
+        ),
+        ("launched code", format!("bash -c '{}'", fill("env a;"))),
+        ("known starts", format!("cat {}", fill("../q/$a "))),
+        ("nested groups", format!("bash -c '{}'", fill("$(a)"))),
         ("one word", fill("x")),
         ("unreadable", format!("eval \"$X\";{}", fill("rm /q/r;"))),
     ]
@@ -376,11 +449,8 @@ fn powershell_lines_are_read_as_powershell() {
     let report = read("Get-Content @/archive/a.log; Get-Date");
     assert_eq!(report.shell, Shell::PowerShell);
     assert_eq!(
-        report.commands,
-        [
-            world.line("Get-Content @/archive/a.log"),
-            "Get-Date".to_owned()
-        ]
+        texts(&report),
+        [&world.line("Get-Content @/archive/a.log"), "Get-Date"]
     );
     assert_eq!(
         world.places(&report.outside),
@@ -391,3 +461,6 @@ fn powershell_lines_are_read_as_powershell() {
     assert_eq!(reasons(&read("Get-Content @/archive/*")), [Reason::Dynamic]);
     assert_eq!(reasons(&read("bash -c 'ls'")), [Reason::StartsOtherShell]);
 }
+
+mod commands;
+mod known_starts;

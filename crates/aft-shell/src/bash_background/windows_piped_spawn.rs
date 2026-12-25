@@ -241,8 +241,13 @@ impl BgTaskRegistry {
                 .map_err(|error| format!("failed to create background task layout: {error}"))?,
         };
         let layout_cleanup = UncommittedLayout::new(&task_layout);
-        let local_proxy =
-            super::super::secrets::prepare_local(&mut spawn_plan, &task_layout, &env, &workdir)?;
+        let local_proxy = super::super::secrets::prepare_local(
+            &mut spawn_plan,
+            &task_layout,
+            command,
+            &env,
+            &workdir,
+        )?;
         let mut secret_launch =
             SecretLaunchGuard::new(self, &task_layout.paths.task_id, local_proxy.clone());
         crate::pinned_executable::retain_task_environment(&task_layout.paths.io_dir, &mut env)
@@ -498,6 +503,7 @@ impl BgTaskRegistry {
                 child_exit_observed: false,
                 descendant_sampling_started: false,
                 descendant_sample_pending: false,
+                launch_failure_written: false,
                 root_reclaim_group_unowned: false,
                 kill_in_flight: false,
                 buffer: BgBuffer::registered(&paths, BgMode::Pipes),

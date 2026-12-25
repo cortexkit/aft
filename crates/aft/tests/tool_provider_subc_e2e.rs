@@ -1471,25 +1471,30 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
         "fixtures/basal-flow-head-read-v1/request.json"
     ))
     .unwrap();
-    let head_identity = serde_json::from_value(capture["route_open"]["identity"].clone()).unwrap();
-    let _head_route = head
-        .open_route_scoped(
+    let open_head = |scope_ref: &'static str, epoch| {
+        head.open_route_scoped(
             RouteTarget::ToolProvider {
                 module_id: "aft".into(),
             },
-            head_identity,
+            serde_json::from_value(capture["route_open"]["identity"].clone()).unwrap(),
             subc_protocol::scope::ScopeSelector::new(
                 subc_protocol::Principal::Reserved {
                     module_id: "prefrontal".into(),
                 },
-                "head/fixture",
-                Some(37),
+                scope_ref,
+                Some(epoch),
             ),
             options(None),
         )
+    };
+    let _head_route = open_head("head/fixture", 37).await.unwrap();
+    // A runner closes a Fonso's route when it has the tool list, and AFT keeps
+    // the policy that it stored for the scope. A read that carries the scope
+    // itself still works then, and one for a flow below it doesn't.
+    let closed = open_head("head/other", 38).await.unwrap();
+    head.close_handle(&closed, subc_client_rs::CloseRouteOptions::default())
         .await
         .unwrap();
-    // No head AFT route is opened for head/other, even though the scope is live.
     std::fs::write(home.join("basal-flow-read.start"), b"ready").unwrap();
 
     let result = home.join("basal-flow-read.result");
@@ -1502,6 +1507,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
     for (name, bytes) in [
         ("head-script", script.as_slice()),
         ("head-manifest", manifest.as_slice()),
+        ("other-head", script.as_slice()),
         ("flow-read", script.as_slice()),
     ] {
         assert_eq!(results[name]["stage"], "file.read_exact", "{results}");
@@ -1515,7 +1521,7 @@ async fn basal_flow_head_read_capture_uses_real_route_open() {
             })
         );
     }
-    let refused = &results["other-head"];
+    let refused = &results["orphan"];
     assert_eq!(refused["stage"], "file.read_exact", "{results}");
     assert_eq!(refused["success"], false, "{results}");
     assert_eq!(

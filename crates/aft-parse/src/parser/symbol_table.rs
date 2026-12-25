@@ -1,10 +1,6 @@
 //! The hash table behind [`SymbolCache`]: its size, and giving it back.
 
-use std::path::PathBuf;
-
-use aft_store::heap::hash_table_bytes;
-
-use super::{CachedSymbols, SymbolCache};
+use super::SymbolCache;
 use crate::memory::MemoryEstimate;
 
 impl SymbolCache {
@@ -31,22 +27,17 @@ impl SymbolCache {
     }
 
     /// Estimate the resident hot symbol map from its table, the cached paths
-    /// and the strings owned by each symbol. Tree-sitter parse trees are
-    /// request-local and are therefore not part of this long-lived estimate.
+    /// and the strings owned by each symbol. The names of files below the
+    /// root and shared symbols are left out: the process counts them once.
+    /// Tree-sitter parse trees are request-local and are therefore not part of
+    /// this long-lived estimate.
     pub fn estimated_memory(&self) -> MemoryEstimate {
-        let root_bytes = self
-            .project_root
-            .as_deref()
-            .map_or(0, crate::memory::path_bytes);
-        self.memory_of(
-            self.entry_bytes.saturating_add(root_bytes),
-            self.symbol_count,
-        )
+        self.memory_of(self.entries.totals())
     }
 
     /// The table is counted by its capacity: a cache that was emptied without
     /// a reset still holds it.
-    pub(super) fn memory_of(&self, payload_bytes: u64, symbols: usize) -> MemoryEstimate {
+    fn memory_of(&self, (symbols, payload_bytes): (usize, u64)) -> MemoryEstimate {
         let table_bytes = self.table_bytes();
         let bytes = if table_bytes == 0 {
             0
@@ -62,10 +53,33 @@ impl SymbolCache {
     /// The bytes of the entry table itself, occupied slots and free ones,
     /// without what the entries own elsewhere.
     pub fn table_bytes(&self) -> u64 {
-        crate::memory::usize_to_u64(hash_table_bytes(
-            self.entries.capacity(),
-            std::mem::size_of::<(PathBuf, CachedSymbols)>(),
-        ))
+        crate::memory::usize_to_u64(self.entries.table_bytes())
+    }
+}
+
+/// What tests of other crates look at.
+#[cfg(any(test, feature = "test-support"))]
+impl SymbolCache {
+    /// [`Self::estimated_memory`] from a walk over every entry instead of the
+    /// running totals.
+    pub fn recounted_memory_for_test(&self) -> MemoryEstimate {
+        self.memory_of(self.entries.recounted_totals())
+    }
+
+    /// The names of the files below the root, in path order.
+    pub fn names_for_test(&self) -> Vec<aft_store::names::PathName> {
+        self.entries.names()
+    }
+
+    pub fn has_modules_for_test(&self, path: &std::path::Path) -> bool {
+        self.cached(path)
+            .is_some_and(|cached| cached.modules.is_some())
+    }
+
+    pub fn set_mtime_for_test(&mut self, path: &std::path::Path, mtime: std::time::SystemTime) {
+        self.entries
+            .update(path, |entry| entry.mtime = mtime.into())
+            .expect("the file is cached");
     }
 }
 
@@ -77,11 +91,12 @@ mod tests {
     fn reset_frees_the_table_and_refuses_older_writers() {
         let mut cache = SymbolCache::new();
         assert_eq!(cache.table_bytes(), 0);
-        cache.set_project_root(std::env::temp_dir());
+        let root = std::env::temp_dir();
+        cache.set_project_root(root.clone());
         let insert = |cache: &mut SymbolCache, generation, file: usize| {
             cache.insert_for_generation(
                 generation,
-                PathBuf::from(format!("src/file_{file}.rs")),
+                root.join(format!("src/file_{file}.rs")),
                 std::time::SystemTime::UNIX_EPOCH,
                 file as u64,
                 blake3::hash(&file.to_le_bytes()),
@@ -93,7 +108,7 @@ mod tests {
             assert!(insert(&mut cache, before, file));
         }
         let held = cache.table_bytes();
-        assert!(held > 1_000_000, "{held} bytes");
+        assert!(held > 500_000, "{held} bytes");
 
         let after = cache.reset();
         assert_ne!(after, before);
@@ -105,7 +120,7 @@ mod tests {
         assert_eq!(cache.len(), 1);
 
         // Removing the last entry keeps the table, and the estimate says so.
-        cache.invalidate(std::path::Path::new("src/file_1.rs"));
+        cache.invalidate(&root.join("src/file_1.rs"));
         let memory = cache.estimated_memory();
         assert_eq!(memory.counts["entries"], 0);
         assert_eq!(memory.estimated_bytes, Some(cache.table_bytes()));

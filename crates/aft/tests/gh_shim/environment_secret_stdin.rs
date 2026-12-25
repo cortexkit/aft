@@ -17,18 +17,11 @@ fn environment_secret_input_is_not_in_argv_diagnostics_or_audit() {
     test_helpers::executable_cache::write_executable(
         &upstream.join("gh"),
         format!(
-            "#!/bin/sh\n[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 70\n[ \"$GH_PROMPT_DISABLED\" = 1 ] && [ -z \"${{GH_DEBUG+x}}\" ] || exit 71\nprintf '%s\\n' \"$@\" > \"$GH_SHIM_TEST_RECORD\"\nIFS= read -r value || exit 72\n[ \"$value\" = {VALUE} ] || exit 73\nprintf '%s\\n' \"$value\"\nprintf '%s\\n' \"$value\" >&2\nexit 74\n"
+            "#!/bin/sh\n{}[ -s \"$GH_SHIM_TEST_AUDIT\" ] || exit 70\n[ \"$GH_PROMPT_DISABLED\" = 1 ] && [ -z \"${{GH_DEBUG+x}}\" ] || exit 71\nprintf '%s\\n' \"$@\" > \"$GH_SHIM_TEST_RECORD\"\nIFS= read -r value || exit 72\n[ \"$value\" = {VALUE} ] || exit 73\nprintf '%s\\n' \"$value\"\nprintf '%s\\n' \"$value\" >&2\nexit 74\n",
+            crate::test_helpers::GH_SAME_NAME
         ).as_bytes(),
     ).unwrap();
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v10-manifest.json")).unwrap();
-    let additions: Value =
-        serde_json::from_str(include_str!("../fixtures/gh_shim/v30-additions.json")).unwrap();
-    manifest["tiers"]["admin"]
-        .as_array_mut()
-        .unwrap()
-        .extend(additions["tiers"]["admin"].as_array().unwrap().clone());
-    write_manifest_value(&state, unix_seconds(), manifest, 30);
+    connect_bot(&state);
     write_user_config(&config, &write_dead_connection_file(temp.path()), None);
 
     let shell = |args: &[&str]| {

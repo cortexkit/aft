@@ -40,7 +40,8 @@ pub(super) enum Reason {
     ApprovalNotGranted,
     ApprovalPendingAtDeadline,
     KeyNotFilled(Option<crate::secret::NotFoundReason>),
-    HttpsPortOnly,
+    PortNotAllowed,
+    HttpsOnly,
 }
 
 impl Reason {
@@ -80,7 +81,8 @@ impl Reason {
             Self::ApprovalNotGranted => "approval_not_granted",
             Self::ApprovalPendingAtDeadline => "approval_pending_at_deadline",
             Self::KeyNotFilled(_) => "key_not_filled",
-            Self::HttpsPortOnly => "https_port_only",
+            Self::PortNotAllowed => "port_not_allowed",
+            Self::HttpsOnly => "https_only",
         }
     }
 }
@@ -128,7 +130,11 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
             sentence = sentence_start(super::unfilled::no_key_sentence(reason));
             &sentence
         }
-        Reason::HttpsPortOnly => "AFT fills keys in only on HTTPS port 443.",
+        Reason::PortNotAllowed => {
+            sentence = sentence_start(super::unfilled::PORT_NOT_ALLOWED);
+            &sentence
+        }
+        Reason::HttpsOnly => super::unfilled::HTTPS_ONLY,
     };
     format!("AFT's secret proxy refused the request: {label} ({host}). {explanation}")
 }
@@ -154,11 +160,21 @@ pub(super) struct Refusal {
     pub(super) label: String,
     pub(super) approval: Option<crate::secret::requests::ApprovalMetadata>,
     pub(super) outcome: Option<&'static str>,
+    /// Why the vault released nothing: its own error code or a fixed word.
+    pub(super) vault_code: Option<String>,
     /// Every key of the request that wasn't filled in, when that is the reason.
     pub(super) unfilled: Vec<(String, super::unfilled::Cause)>,
 }
 
 impl Refusal {
+    /// The vault released nothing for `label`, for the reason `code` names.
+    pub(super) fn vault_unavailable(label: &str, code: &str) -> Self {
+        Self {
+            vault_code: Some(code.to_owned()),
+            ..Self::for_label(Reason::VaultUnavailable, label)
+        }
+    }
+
     pub(super) fn new(reason: Reason) -> Self {
         Self::for_label(reason, "")
     }
@@ -169,13 +185,14 @@ impl Refusal {
             label: label.to_owned(),
             approval: None,
             outcome: None,
+            vault_code: None,
             unfilled: Vec::new(),
         }
     }
 }
 
 pub(super) fn log_refusal(state: &State, reason: Reason, label: &str, host: &str) {
-    log_approval_refusal(state, reason, label, host, None, None);
+    log_approval_refusal(state, reason, label, host, None, None, None);
 }
 
 pub(super) fn log_approval_refusal(
@@ -185,6 +202,7 @@ pub(super) fn log_approval_refusal(
     host: &str,
     approval: Option<&crate::secret::requests::ApprovalMetadata>,
     outcome: Option<&str>,
+    vault_code: Option<&str>,
 ) {
     // Even a syntactically valid label or host can spell an installed key.
     // Scrub permitted metadata fields and quote them to keep one line.
@@ -195,12 +213,22 @@ pub(super) fn log_approval_refusal(
         safe(label),
         safe(host),
     );
+    if let Some(code) = vault_code {
+        // A code has a fixed alphabet, but that alphabet can spell a key too.
+        line.push_str(&format!(" code={}", safe(code)));
+    }
     if let Some(outcome) = outcome {
-        line.push_str(&format!(
-            " request_id={:?} outcome={} ",
-            safe(approval.map(|a| a.request_id.as_str()).unwrap_or("")),
-            outcome
-        ));
+        let request_id = match approval {
+            Some(approval) => approval.request_id.as_deref(),
+            None => Some(""),
+        };
+        if let Some(request_id) = request_id {
+            line.push_str(&format!(" request_id={:?}", safe(request_id)));
+        }
+        if approval.is_some_and(|approval| approval.filed_by_vault) {
+            line.push_str(" filed_by=vault");
+        }
+        line.push_str(&format!(" outcome={outcome} "));
         if reason == Reason::ApprovalNotGranted {
             let code = approval.and_then(|a| a.outcome_code).unwrap_or("unlisted");
             line.push_str(&format!("code={code}"));

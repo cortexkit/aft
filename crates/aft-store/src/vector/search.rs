@@ -220,39 +220,42 @@ impl<'s> VectorIndex<'s> {
     /// # Errors
     ///
     /// When a member names a vector the index does not have.
-    pub fn member_set(&self, members: Vec<Member>) -> Result<MemberSet, VectorError> {
-        if u32::try_from(members.len()).is_err() {
+    pub fn member_set(&self, members: &[Member]) -> Result<MemberSet, VectorError> {
+        if members.len() > PackedMember::MOST {
             return Err(VectorError::TooManyMembers);
         }
-        for member in &members {
+        for member in members {
             self.segment_of(member.unit)?;
         }
         let mut order: Vec<u32> = (0..members.len())
             .map(|index| u32::try_from(index).expect("checked above"))
             .collect();
         order.sort_unstable_by_key(|index| members[*index as usize].unit);
-        let mut slot_of = vec![0; members.len()];
-        let mut slots: Vec<UnitRef> = Vec::new();
-        for index in order {
-            let unit = members[index as usize].unit;
-            if slots.last() != Some(&unit) {
-                slots.push(unit);
-            }
-            slot_of[index as usize] = u32::try_from(slots.len() - 1).expect("checked above");
-        }
+        let mut packed = vec![PackedMember::new(0, false); members.len()];
+        let mut ordinals = Vec::new();
         let mut segment_slots = vec![0..0; self.segments.len()];
+        let mut last = None;
+        for index in order {
+            let Member { unit, exported } = members[index as usize];
+            if last != Some(unit) {
+                last = Some(unit);
+                ordinals.push(unit.ordinal);
+                segment_slots[unit.segment as usize].end = ordinals.len();
+            }
+            packed[index as usize] = PackedMember::new(ordinals.len() - 1, exported);
+        }
+        ordinals.shrink_to_fit();
+        // A segment's run starts where the one before it ends, also when it
+        // is empty.
         let mut start = 0;
-        while start < slots.len() {
-            let segment = slots[start].segment;
-            let end = start + slots[start..].partition_point(|unit| unit.segment == segment);
-            segment_slots[segment as usize] = start..end;
-            start = end;
+        for slots in &mut segment_slots {
+            *slots = start..slots.end.max(start);
+            start = slots.end;
         }
         Ok(MemberSet {
             index_token: self.token,
-            members,
-            slot_of,
-            slots,
+            members: packed,
+            ordinals,
             segment_slots,
         })
     }
@@ -287,7 +290,7 @@ impl<'s> VectorIndex<'s> {
         }
         let terms = QueryTerms::new(query);
         let bounds = self.scan(members, &terms, query, &mut report)?;
-        report.units_scanned = members.slots.len();
+        report.units_scanned = members.units();
         let (lower, upper, bounded) = member_bounds(members, &terms, &bounds);
         if !bounded {
             report.full_scan = Some(FullScan::Unbounded);
@@ -309,7 +312,7 @@ impl<'s> VectorIndex<'s> {
             .collect();
         report.guaranteed = guaranteed.len();
         let limit = request.rescore_limit.unwrap_or_else(|| {
-            default_rescore_limit(members.slots.len(), self.model.dimensions as usize, k)
+            default_rescore_limit(members.units(), self.model.dimensions as usize, k)
         });
         if guaranteed.len() > limit {
             report.full_scan = Some(FullScan::GuaranteedSetTooLarge { limit });
@@ -322,7 +325,7 @@ impl<'s> VectorIndex<'s> {
                 .then(a.cmp(b))
         });
         let mut top: BinaryHeap<Ranked> = BinaryHeap::with_capacity(k + 1);
-        let mut exact_dots: HashMap<u32, f32> = HashMap::new();
+        let mut exact_dots: HashMap<usize, f32> = HashMap::new();
         let mut bytes = vec![0; query.len() * 4];
         for index in guaranteed {
             let position = index as usize;
@@ -332,20 +335,21 @@ impl<'s> VectorIndex<'s> {
             {
                 break;
             }
-            let slot = members.slot_of[position];
+            let member = members.members[position];
+            let slot = member.slot();
             let dot = match exact_dots.entry(slot) {
                 Entry::Occupied(entry) => *entry.get(),
                 Entry::Vacant(entry) => {
-                    let unit = members.slots[slot as usize];
+                    let unit = members.unit(slot);
                     self.segments[unit.segment as usize].read_vector(unit.ordinal, &mut bytes)?;
                     report.rescored += 1;
                     report.f32_bytes_read += bytes.len() as u64;
                     *entry.insert(dot_product(query, &f32s(&bytes)))
                 }
             };
-            let denom = terms.norm * bounds[slot as usize].norm;
+            let denom = terms.norm * bounds[slot].norm;
             let ranked = Ranked {
-                score: score(dot, denom, members.members[position].exported),
+                score: score(dot, denom, member.exported()),
                 position: index,
             };
             if top.len() < k {
@@ -423,7 +427,7 @@ impl<'s> VectorIndex<'s> {
         let dimensions = query.len();
         let row_len = scan_row_len(dimensions);
         let approx_dot = approx_kernel();
-        let mut bounds = Vec::with_capacity(members.slots.len());
+        let mut bounds = Vec::with_capacity(members.units());
         let mut buf = Vec::new();
         for (segment, range) in self.segments.iter().zip(&members.segment_slots) {
             if range.is_empty() {
@@ -431,16 +435,16 @@ impl<'s> VectorIndex<'s> {
             }
             let center = terms.center(query, segment.center());
             for_each_window(
-                &members.slots[range.clone()],
+                &members.ordinals[range.clone()],
                 (READ_BYTES / row_len).max(1),
                 |window| {
-                    let first = window[0].ordinal;
-                    let rows = (window[window.len() - 1].ordinal - first) as usize + 1;
+                    let first = window[0];
+                    let rows = (window[window.len() - 1] - first) as usize + 1;
                     buf.resize(rows * row_len, 0);
                     segment.read_scan_rows(first, &mut buf)?;
                     report.scan_bytes += buf.len() as u64;
-                    for unit in window {
-                        let at = (unit.ordinal - first) as usize * row_len;
+                    for ordinal in window {
+                        let at = (ordinal - first) as usize * row_len;
                         let row = &buf[at..at + row_len];
                         let params = scan_params(row);
                         let approx = approx_dot(query, scan_codes(row, dimensions));
@@ -469,21 +473,21 @@ impl<'s> VectorIndex<'s> {
         mut report: SearchReport,
     ) -> Result<SearchResult, VectorError> {
         let row_bytes = query.len() * 4;
-        let mut dots = Vec::with_capacity(members.slots.len());
-        let mut norms = Vec::with_capacity(members.slots.len());
+        let mut dots = Vec::with_capacity(members.units());
+        let mut norms = Vec::with_capacity(members.units());
         let mut buf = Vec::new();
         for (segment, range) in self.segments.iter().zip(&members.segment_slots) {
             for_each_window(
-                &members.slots[range.clone()],
+                &members.ordinals[range.clone()],
                 (READ_BYTES / row_bytes).max(1),
                 |window| {
-                    let first = window[0].ordinal;
-                    let rows = (window[window.len() - 1].ordinal - first) as usize + 1;
+                    let first = window[0];
+                    let rows = (window[window.len() - 1] - first) as usize + 1;
                     buf.resize(rows * row_bytes, 0);
                     segment.read_vectors(first, &mut buf)?;
                     report.f32_bytes_read += buf.len() as u64;
-                    for unit in window {
-                        let at = (unit.ordinal - first) as usize * row_bytes;
+                    for ordinal in window {
+                        let at = (ordinal - first) as usize * row_bytes;
                         let vector = f32s(&buf[at..at + row_bytes]);
                         dots.push(dot_product(query, &vector));
                         norms.push(super::score::vector_norm(&vector));
@@ -492,16 +496,15 @@ impl<'s> VectorIndex<'s> {
                 },
             )?;
         }
-        report.rescored = members.slots.len();
+        report.rescored = members.units();
         let mut scored: Vec<(f32, u32)> = members
             .members
             .iter()
-            .zip(&members.slot_of)
             .enumerate()
-            .map(|(index, (member, slot))| {
-                let denom = terms.norm * norms[*slot as usize];
+            .map(|(index, member)| {
+                let denom = terms.norm * norms[member.slot()];
                 (
-                    score(dots[*slot as usize], denom, member.exported),
+                    score(dots[member.slot()], denom, member.exported()),
                     u32::try_from(index).expect("member count fits in u32"),
                 )
             })
@@ -666,11 +669,11 @@ fn member_bounds(
     let mut lower = Vec::with_capacity(members.members.len());
     let mut upper = Vec::with_capacity(members.members.len());
     let mut bounded = terms.norm.is_finite();
-    for (member, slot) in members.members.iter().zip(&members.slot_of) {
-        let unit = &bounds[*slot as usize];
+    for member in &members.members {
+        let unit = &bounds[member.slot()];
         let denom = terms.norm * unit.norm;
-        let low = score(unit.low, denom, member.exported);
-        let high = score(unit.high, denom, member.exported);
+        let low = score(unit.low, denom, member.exported());
+        let high = score(unit.high, denom, member.exported());
         bounded &= high.is_finite() && low.is_finite() && denom.is_finite();
         lower.push(low);
         upper.push(high);
@@ -678,20 +681,20 @@ fn member_bounds(
     (lower, upper, bounded)
 }
 
-/// Splits ascending `units` of one segment into runs whose ordinals span at
-/// most `rows`, and calls `each` with every run, so consecutive members are
-/// read together and isolated ones alone.
+/// Splits one segment's ascending `ordinals` into runs that span at most
+/// `rows`, and calls `each` with every run, so consecutive members are read
+/// together and isolated ones alone.
 fn for_each_window<E>(
-    units: &[UnitRef],
+    ordinals: &[u32],
     rows: usize,
-    mut each: impl FnMut(&[UnitRef]) -> Result<(), E>,
+    mut each: impl FnMut(&[u32]) -> Result<(), E>,
 ) -> Result<(), E> {
     let mut start = 0;
-    while start < units.len() {
-        let first = units[start].ordinal as usize;
+    while start < ordinals.len() {
+        let first = ordinals[start] as usize;
         let end =
-            start + units[start..].partition_point(|unit| (unit.ordinal as usize) < first + rows);
-        each(&units[start..end])?;
+            start + ordinals[start..].partition_point(|ordinal| (*ordinal as usize) < first + rows);
+        each(&ordinals[start..end])?;
         start = end;
     }
     Ok(())
@@ -766,37 +769,162 @@ pub struct Member {
     pub exported: bool,
 }
 
+/// A [`Member`] of a [`MemberSet`] in four bytes: which of the set's
+/// distinct vectors it uses, and in the top bit whether it is exported.
+#[derive(Clone, Copy, Debug)]
+struct PackedMember(u32);
+
+impl PackedMember {
+    const EXPORTED: u32 = 1 << 31;
+    /// The most members, and so distinct vectors, a set can hold.
+    const MOST: usize = Self::EXPORTED as usize;
+
+    fn new(slot: usize, exported: bool) -> Self {
+        let slot = u32::try_from(slot).expect("a set holds at most `MOST` vectors");
+        debug_assert!(slot < Self::EXPORTED);
+        Self(slot | if exported { Self::EXPORTED } else { 0 })
+    }
+
+    const fn slot(self) -> usize {
+        (self.0 & !Self::EXPORTED) as usize
+    }
+
+    const fn exported(self) -> bool {
+        self.0 & Self::EXPORTED != 0
+    }
+}
+
 /// Members prepared for searching one [`VectorIndex`]: the chunks a
 /// checkout may return, in tie-break order. Built once per checkout state
-/// and shared by its searches.
+/// and shared by its searches. Every open checkout keeps one, with an entry
+/// per chunk, so it holds four bytes per member and four per distinct vector.
 #[derive(Clone, Debug)]
 pub struct MemberSet {
     index_token: u64,
-    members: Vec<Member>,
-    /// The distinct vector each member uses.
-    slot_of: Vec<u32>,
-    /// Distinct vectors, ascending.
-    slots: Vec<UnitRef>,
-    /// Each segment's run of `slots`.
+    members: Vec<PackedMember>,
+    /// The distinct vectors, ascending by segment and ordinal: each one's
+    /// ordinal in its segment. A vector's position here is its slot.
+    ordinals: Vec<u32>,
+    /// Each segment's run of `ordinals`, one after another.
     segment_slots: Vec<Range<usize>>,
 }
 
 impl MemberSet {
+    /// How many members the set has.
     #[must_use]
-    pub fn members(&self) -> &[Member] {
-        &self.members
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    /// Every member, in order.
+    #[must_use]
+    pub fn members(&self) -> Vec<Member> {
+        let units = (0..)
+            .zip(&self.segment_slots)
+            .flat_map(|(segment, slots)| {
+                self.ordinals[slots.clone()]
+                    .iter()
+                    .map(move |&ordinal| UnitRef { segment, ordinal })
+            })
+            .collect::<Vec<_>>();
+        self.members
+            .iter()
+            .map(|member| Member {
+                unit: units[member.slot()],
+                exported: member.exported(),
+            })
+            .collect()
+    }
+
+    /// The member at `position`.
+    ///
+    /// # Panics
+    ///
+    /// When the set has no member there.
+    #[must_use]
+    pub fn member(&self, position: usize) -> Member {
+        let member = self.members[position];
+        Member {
+            unit: self.unit(member.slot()),
+            exported: member.exported(),
+        }
+    }
+
+    /// The set of the members at the positions in `kept`, ascending ranges
+    /// that don't overlap: what [`VectorIndex::member_set`] would prepare for
+    /// them. It neither sorts nor checks them again.
+    ///
+    /// # Panics
+    ///
+    /// When a range reaches past the set.
+    #[must_use]
+    pub fn subset(&self, kept: &[Range<usize>]) -> Self {
+        debug_assert!(kept.is_sorted_by(|a, b| a.end <= b.start));
+        const UNUSED: u32 = u32::MAX;
+        let kept = || {
+            kept.iter()
+                .flat_map(|positions| &self.members[positions.clone()])
+        };
+        // Each slot's new one, for the slots the kept members use.
+        let mut slots = vec![UNUSED; self.ordinals.len()];
+        let mut used = 0;
+        let mut members = 0;
+        for member in kept() {
+            members += 1;
+            let slot = &mut slots[member.slot()];
+            used += usize::from(*slot == UNUSED);
+            *slot = 0;
+        }
+        let mut ordinals = Vec::with_capacity(used);
+        let mut segment_slots = Vec::with_capacity(self.segment_slots.len());
+        for run in &self.segment_slots {
+            let start = ordinals.len();
+            for (slot, ordinal) in slots[run.clone()]
+                .iter_mut()
+                .zip(&self.ordinals[run.clone()])
+            {
+                if *slot != UNUSED {
+                    *slot = u32::try_from(ordinals.len()).expect("no more slots than before");
+                    ordinals.push(*ordinal);
+                }
+            }
+            segment_slots.push(start..ordinals.len());
+        }
+        let mut subset = Vec::with_capacity(members);
+        subset.extend(
+            kept()
+                .map(|member| PackedMember::new(slots[member.slot()] as usize, member.exported())),
+        );
+        Self {
+            index_token: self.index_token,
+            members: subset,
+            ordinals,
+            segment_slots,
+        }
     }
 
     /// How many distinct vectors the members use.
     #[must_use]
     pub fn units(&self) -> usize {
-        self.slots.len()
+        self.ordinals.len()
+    }
+
+    /// The vector in `slot`.
+    fn unit(&self, slot: usize) -> UnitRef {
+        let segment = self
+            .segment_slots
+            .partition_point(|slots| slots.end <= slot);
+        UnitRef {
+            segment: u32::try_from(segment).expect("an index holds below 2^32 segments"),
+            ordinal: self.ordinals[slot],
+        }
     }
 
     fn hit(&self, ranked: Ranked) -> Hit {
         Hit {
             member: ranked.position,
-            unit: self.members[ranked.position as usize].unit,
+            unit: self.member(ranked.position as usize).unit,
             score: ranked.score,
         }
     }
@@ -879,7 +1007,7 @@ pub struct SearchResult {
     pub report: SearchReport,
 }
 
-crate::heap_bytes_none!(UnitRef, Member);
+crate::heap_bytes_none!(UnitRef, PackedMember);
 crate::heap_bytes_of_fields!(SharedVectorIndex {
     token,
     model,
@@ -890,7 +1018,6 @@ crate::heap_bytes_of_fields!(SharedVectorIndex {
 crate::heap_bytes_of_fields!(MemberSet {
     index_token,
     members,
-    slot_of,
-    slots,
+    ordinals,
     segment_slots,
 });

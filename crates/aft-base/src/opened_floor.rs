@@ -25,7 +25,10 @@
 //! A more recent change time triggers a background walk before the file is
 //! judged. An incomplete index refuses every unknown multi-link file because
 //! the walk may have missed a protected name. The worker retries incomplete
-//! walks on its own; adding a root also schedules a walk.
+//! walks on its own, with more time when the last one ran out of it, so that a
+//! slow folder is covered eventually; adding a root also schedules a walk.
+//! While retries fail, the last complete index of the same roots still judges
+//! the files that have not changed since it was built.
 //!
 //! Windows lists a file's names directly (`FindFirstFileNameW`), so it keeps
 //! no index and judges each name by location.
@@ -180,25 +183,55 @@ thread_local! {
 
 /// Whether `path` itself names a protected location. A caller that opened a
 /// protected file by its protected name was already judged by that name, so
-/// the alias check leaves it alone.
-fn is_protected_location(path: &Path, roots: &Roots) -> bool {
-    let Ok(path) = std::path::absolute(path) else {
+/// the alias check leaves it alone. In an agent's working folder a credential
+/// name proves nothing: the agent's own session may open it, so there the file
+/// can still be an alias of a protected one.
+fn was_judged_by_name(path: &Path, roots: &Roots) -> bool {
+    is_protected_tree(path, roots)
+        || is_protected_data(path, roots, |root, path| {
+            !crate::cortexkit_data::in_agent_workspace(root, path)
+        })
+}
+
+/// Whether a file with the name `path` may not be opened under another one.
+#[cfg(windows)]
+fn is_protected_name(path: &Path, roots: &Roots) -> bool {
+    is_protected_tree(path, roots)
+        || is_protected_data(path, roots, |_, path| {
+            // Both names are the agent's own.
+            !crate::project_content::own_agent_workspace().is_some_and(|own| own.holds(path))
+        })
+}
+
+fn protected_spelling(path: &Path) -> Option<PathBuf> {
+    let path = std::path::absolute(path).ok()?;
+    Some(crate::path_identity::normalize_path(&path))
+}
+
+fn is_protected_tree(path: &Path, roots: &Roots) -> bool {
+    let Some(path) = protected_spelling(path) else {
         return false;
     };
-    let path = crate::path_identity::normalize_path(&path);
     roots
         .trees
         .iter()
         .any(|tree| crate::policy_path::contains_resolved(&path, tree))
-        || roots.data_roots.iter().any(|root| {
-            matches!(
-                crate::cortexkit_data::floor(root, &path, false),
-                Some(
-                    crate::cortexkit_data::Floor::Closed(_)
-                        | crate::cortexkit_data::Floor::Credential
-                )
-            )
-        })
+}
+
+/// Whether `path` is in a closed folder of a data root, or has a credential
+/// name there and `counts` accepts it.
+fn is_protected_data(path: &Path, roots: &Roots, counts: impl Fn(&Path, &Path) -> bool) -> bool {
+    use crate::cortexkit_data::{floor, Floor};
+
+    let Some(path) = protected_spelling(path) else {
+        return false;
+    };
+    roots.data_roots.iter().any(|root| {
+        matches!(
+            floor(root, &path, false),
+            Some(Floor::Closed(_) | Floor::Credential)
+        ) && counts(root, &path)
+    })
 }
 
 #[cfg(unix)]
@@ -214,7 +247,7 @@ mod windows {
             return Ok(());
         }
         let roots = ROOTS.lock().clone();
-        if is_protected_location(path, &roots) {
+        if was_judged_by_name(path, &roots) {
             return Ok(());
         }
         // A file whose names cannot be listed cannot be shown to be outside
@@ -225,7 +258,7 @@ mod windows {
         match names
             .into_iter()
             .map(|name| crate::path_identity::normalize_path(&name))
-            .find(|name| is_protected_location(name, &roots))
+            .find(|name| is_protected_name(name, &roots))
         {
             Some(protected) => Err(refusal(path, Some(protected))),
             None => Ok(()),

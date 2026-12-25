@@ -42,18 +42,8 @@ fi
 ck_aft_sign_release "$binary" "$identity"
 ck_aft_check_release_signature "$binary" release-sign
 
-# Debug symbols are found by the program's UUID, which signing must not change.
-uuids() {
-  xcrun dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | sort
-}
 ditto -x -k "$work/dsym.zip" "$work/dsym"
-binary_uuid="$(uuids "$binary")"
-dsym_uuid="$(uuids "$work/dsym/aft.dSYM")"
-if [ -z "$binary_uuid" ] || [ "$binary_uuid" != "$dsym_uuid" ]; then
-  echo "::error::the dSYM doesn't match the signed program: program ${binary_uuid:-has no UUID}, dSYM ${dsym_uuid:-has no UUID}" >&2
-  exit 1
-fi
-echo "    dSYM matches the signed program: $binary_uuid"
+ck_aft_check_dsym "$binary" "$work/dsym/aft.dSYM"
 
 # Apple accepts a ZIP, not a bare program. This ZIP is only for the submission.
 ditto -c -k "$binary" "$work/ck-aft.zip"

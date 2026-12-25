@@ -143,13 +143,13 @@ pub(crate) fn use_current_secret_labels(
                                     ));
                                 }
                                 let authority = secret_rules::target::ConnectAuthority {
-                                    host: target.host.clone(),
+                                    host: super::port_targets::url_host(&target.host),
                                     port: target.port.unwrap_or(443),
                                 };
                                 let rule = secret_rules::location::LabelRule {
                                     label: label.clone(),
-                                    host: target.host.clone(),
-                                    port: 443,
+                                    host: authority.host.clone(),
+                                    port: authority.port,
                                     path_prefix: target.path.clone(),
                                     location,
                                 };
@@ -197,7 +197,7 @@ pub(crate) fn use_current_secret_labels(
                                         )
                                     })
                             },
-                            || async { Ok(()) },
+                            |_| async { Ok(()) },
                         )
                         .await,
                 )

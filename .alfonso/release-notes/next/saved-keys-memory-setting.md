@@ -1,0 +1,1 @@
+- On Debian, Red Hat and related Linux systems, a refused saved key and `ck doctor` now name the one command that makes saved keys work there.

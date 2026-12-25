@@ -31,8 +31,8 @@ with open(os.environ["CERTIFICATE_PATH"], "wb") as out:
 
   password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
   security create-keychain -p "$password" "$keychain"
-  # Lock again after an hour, which is longer than the job may run.
-  security set-keychain-settings -lut 3600 "$keychain"
+  # Lock again after two hours, which is longer than the job may run.
+  security set-keychain-settings -lut 7200 "$keychain"
   security unlock-keychain -p "$password" "$keychain"
   security import "$certificate" -k "$keychain" -P "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" -A
   rm -f "$certificate"

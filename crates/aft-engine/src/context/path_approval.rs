@@ -341,7 +341,7 @@ mod access_policy_tests {
             vec![own],
             &home,
         );
-        policy.install_scope_grants(Vec::new(), true);
+        policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
         let missing_file = sibling.join("src/file.rs");
         let refusal = worker_checkout_refusal("test", &missing_file, &policy).unwrap();
@@ -377,7 +377,7 @@ mod access_policy_tests {
             vec![own],
             &home,
         );
-        policy.install_scope_grants(Vec::new(), true);
+        policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
         let missing_file = sibling.join("src/new.rs");
         assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
@@ -410,7 +410,7 @@ mod access_policy_tests {
                 vec![root.clone()],
                 &home,
             );
-            policy.install_scope_grants(Vec::new(), true);
+            policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
             let refusal = worker_checkout_refusal("test", &typo, &policy).unwrap();
             assert_eq!(refusal.data["code"], "path_outside_checkout");

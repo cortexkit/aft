@@ -458,7 +458,7 @@ fn worker_read_repository_scope_still_denies_protected_and_configured_paths() {
     let mut config = aft_base::config::Config::default();
     config.sandbox.read_deny = vec![repo.join("private")];
     let mut policy = AccessPolicy::from_config(&config, &dir.path().join("store"), vec![], &repo);
-    policy.install_scope_grants(vec![scope], true);
+    policy.install_scope_grants(vec![scope], store::ScopeRole::Worker);
     assert_eq!(
         policy.decide(AccessOperation::Read, &repo.join("Cargo.toml"), false),
         AccessDecision::Allow

@@ -1980,36 +1980,6 @@
       }
     },
     {
-      "github": [],
-      "name": "not-supported-yet",
-      "reply": {
-        "repo_binding_generation": 1,
-        "result": {
-          "code": "action_digest_unsupported",
-          "refusal_code": "action_digest_unsupported",
-          "retry_same_nonce": false,
-          "retryable": false,
-          "status": "refused",
-          "transmission": "not_sent"
-        }
-      },
-      "request": {
-        "action": "run cancel",
-        "gh_route_schema": 1,
-        "manifest_version": 23,
-        "metadata": {
-          "agent_id": "alfonso-aft",
-          "pid": 4242
-        },
-        "operation": "gh.route",
-        "repository": "org/repo",
-        "rung_as_of_unix_secs": 1793066213,
-        "target": {
-          "run_id": 123
-        }
-      }
-    },
-    {
       "github": [
         {
           "request_body": {

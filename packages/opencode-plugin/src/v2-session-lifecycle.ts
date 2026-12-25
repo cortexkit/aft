@@ -1,5 +1,5 @@
 import { Cause, Effect, Stream } from "effect";
-import { markHeldBgCompletions } from "./bg-notifications.js";
+import { bgCompletionConsumed, markHeldBgCompletions } from "./bg-notifications.js";
 import { error as logError, warn } from "./logger.js";
 import { releaseSessionState } from "./shared/session-cleanup.js";
 import {
@@ -7,14 +7,25 @@ import {
   closeDeletedSessionRoutes,
   getSessionDirectoryForDeletedEvent,
   getSessionDirectoryForEvent,
+  V2_SESSION_LOOKUP_TIMEOUT_MS,
 } from "./shared/session-directory.js";
 import { resolveSubagentStatus } from "./shared/subagent-detect.js";
+import { v2HostReportsEverySubagentTurn, v2SubagentIsUnreported } from "./shared/v2-context.js";
 import { callBashBridge } from "./tools/_shared.js";
 import type { PluginContext } from "./types.js";
 
 interface SessionWatches {
   stopped: boolean;
   stopEpoch: number;
+  /** A turn is running, as far as the host's execution events have said. */
+  running: boolean;
+  /** AFT started the current or next turn with a background result. */
+  woken: boolean;
+  /**
+   * Tasks a deliberate stop killed, or that ended while the subagent was
+   * stopped. Their results wait for a tool result even after it is resumed.
+   */
+  stoppedTasks: Set<string>;
   tasks: Map<string, () => Promise<void>>;
   settling?: { promise: Promise<void>; resolve: () => void };
   wakes: Set<string>;
@@ -80,6 +91,19 @@ export function _v2SessionCountForTest(client: object): number {
   return locations.get(client)?.size ?? 0;
 }
 
+function newSessionWatches(): SessionWatches {
+  return {
+    stopped: false,
+    stopEpoch: 0,
+    running: false,
+    woken: false,
+    stoppedTasks: new Set(),
+    tasks: new Map(),
+    wakes: new Set(),
+    watches: new Map(),
+  };
+}
+
 function stateFor(client: unknown, sessionID: string, create = true): SessionWatches | undefined {
   if (!client || typeof client !== "object") return;
   const sessions = locations.get(client);
@@ -89,18 +113,10 @@ function stateFor(client: unknown, sessionID: string, create = true): SessionWat
     // A deleted session gets a detached, already-stopped state: late task and
     // watch registrations see `stopped` and kill or cancel what they started,
     // and the state is never stored, so it cannot leak.
-    return create
-      ? { stopped: true, stopEpoch: 0, tasks: new Map(), wakes: new Set(), watches: new Map() }
-      : undefined;
+    return create ? { ...newSessionWatches(), stopped: true } : undefined;
   }
   if (!state && create) {
-    state = {
-      stopped: false,
-      stopEpoch: 0,
-      tasks: new Map(),
-      wakes: new Set(),
-      watches: new Map(),
-    };
+    state = newSessionWatches();
     sessions.set(sessionID, state);
   }
   return state;
@@ -119,6 +135,7 @@ async function killBackgroundTask(
   runtime: { sessionID: string; directory: string },
   taskId: string,
 ): Promise<void> {
+  stateFor(ctx.client, runtime.sessionID, false)?.stoppedTasks.add(taskId);
   const result = await callBashBridge(
     ctx,
     runtime,
@@ -235,6 +252,75 @@ export function v2WatchWakeAllowed(client: unknown, sessionID: string, taskId: s
   return state !== undefined && !state.stopped && state.wakes.has(taskId);
 }
 
+/**
+ * Decides what happens to a background result or watch match of a subagent:
+ * "wake" admits it to the session, which starts a turn if none is running;
+ * "hold" keeps it for the next tool result; "read" means the agent already has
+ * the result, so it only needs acknowledging.
+ *
+ * Unless the agent asked for the wake with a watch, a subagent is woken only
+ * where OpenCode passes the new turn's answer to its parent. Otherwise nobody
+ * would read that turn. Rejects when the host can't look up the session, so the
+ * caller retries as it does for a failed admission.
+ */
+export async function decideV2SubagentNotice(
+  client: unknown,
+  sessionID: string,
+  taskId: string,
+): Promise<"wake" | "hold" | "read"> {
+  // No state means this process hasn't seen the session run, for example after
+  // a restart, so it can't tell whether the subagent was stopped on purpose.
+  const state = stateFor(client, sessionID, false);
+  if (!state) return "hold";
+  if (v2WatchWakeAllowed(client, sessionID, taskId)) {
+    if (!state.running) state.woken = true;
+    return "wake";
+  }
+  if (!v2HostReportsEverySubagentTurn(client)) return "hold";
+  const decide = () => {
+    if (state.stopped) state.stoppedTasks.add(taskId);
+    if (state.stoppedTasks.has(taskId)) return "hold";
+    // While a turn runs, a consumed task can also be one a watch still waits for.
+    if (bgCompletionConsumed(sessionID, taskId)) return state.running ? "hold" : "read";
+    // A running turn gets the result with its next tool result. A turn AFT
+    // started takes it at once, so results that end together share that turn.
+    return state.running && !state.woken ? "hold" : "wake";
+  };
+  const early = decide();
+  if (early !== "wake") return early;
+  if (await isUnreportedSubagent(client, sessionID)) return "hold";
+  // The subagent may have started a turn or been stopped during the lookup.
+  const decision = decide();
+  if (decision === "wake") state.woken = true;
+  return decision;
+}
+
+async function isUnreportedSubagent(client: unknown, sessionID: string): Promise<boolean> {
+  const host = client as {
+    session: {
+      get(input: {
+        sessionID: string;
+      }): Effect.Effect<{ metadata?: Record<string, unknown> } | undefined, unknown>;
+    };
+  };
+  const session = await Effect.runPromise(
+    Effect.timeout(host.session.get({ sessionID }), V2_SESSION_LOOKUP_TIMEOUT_MS),
+  );
+  return v2SubagentIsUnreported(sessionID, session);
+}
+
+/**
+ * Whether a background result wakes this subagent after its turn, so that it
+ * may be told so. False when the host can't say.
+ */
+export async function v2SubagentIsWoken(client: unknown, sessionID: string): Promise<boolean> {
+  if (!v2HostReportsEverySubagentTurn(client)) return false;
+  return isUnreportedSubagent(client, sessionID).then(
+    (unreported) => !unreported,
+    () => false,
+  );
+}
+
 export function forgetV2Watch(client: unknown, sessionID: string, taskId: string): void {
   const state = stateFor(client, sessionID, false);
   if (!state) return;
@@ -271,8 +357,16 @@ export async function trackV2Watch(
   state.watches.set(watchId, { taskId, cancel });
 }
 
-/** Own the lazy host subscription before any tool can register a watch. */
-export function registerV2SessionLifecycle(context: unknown, ctx?: PluginContext) {
+/**
+ * Own the lazy host subscription before any tool can register a watch.
+ * `onTurnEnd` runs when a session's turn succeeds or fails, on hosts where a
+ * subagent can be woken: a result held during the turn may now start a new one.
+ */
+export function registerV2SessionLifecycle(
+  context: unknown,
+  ctx?: PluginContext,
+  onTurnEnd?: (sessionID: string) => Promise<void>,
+) {
   const host = context as {
     event?: {
       subscribe?: () => Stream.Stream<
@@ -385,19 +479,35 @@ export function registerV2SessionLifecycle(context: unknown, ctx?: PluginContext
                   if (!state) return;
                   if (event.type === "session.execution.started") {
                     state.stopped = false;
+                    state.running = true;
                     return;
                   }
+                  const ended =
+                    event.type === "session.execution.failed" ||
+                    event.type === "session.execution.succeeded" ||
+                    event.type === "session.execution.interrupted";
+                  if (ended) state.woken = false;
                   const deliberateStop =
                     event.type === "session.execution.interrupted" &&
                     (event.data.reason === "user" || event.data.reason === "inactivity");
                   if (!deliberateStop) {
-                    if (
-                      event.type === "session.execution.failed" ||
-                      event.type === "session.execution.succeeded" ||
-                      event.type === "session.execution.interrupted"
-                    ) {
+                    if (ended) {
+                      state.running = false;
                       state.settling?.resolve();
                       state.settling = undefined;
+                    }
+                    // Other interruptions mean the host is shutting down or
+                    // another turn takes over, so there is no idle session to wake.
+                    if (
+                      ended &&
+                      event.type !== "session.execution.interrupted" &&
+                      v2HostReportsEverySubagentTurn(context)
+                    ) {
+                      void onTurnEnd?.(sessionID).catch((error) =>
+                        warn(
+                          `[bash_completion] delivering held results of session ${sessionID} failed: ${String(error)}`,
+                        ),
+                      );
                     }
                     return;
                   }
@@ -408,6 +518,9 @@ export function registerV2SessionLifecycle(context: unknown, ctx?: PluginContext
                     state.settling = undefined;
                     return;
                   }
+                  // Clear `running` only now: while the role lookup above was
+                  // pending, it kept a result from waking the stopped session.
+                  state.running = false;
                   state.stopped = true;
                   state.stopEpoch += 1;
                   state.wakes.clear();

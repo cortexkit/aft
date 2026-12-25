@@ -92,7 +92,7 @@ fn dispatch_action(
         );
     }
     let now = unix_seconds();
-    let manifest = match declared(action, args, paths, now) {
+    let manifest = match declared(action, args, paths) {
         Ok(manifest) => manifest,
         Err(status) => return status,
     };
@@ -150,29 +150,24 @@ fn dispatch_action(
             );
         }
     }
-    match declared(action, args, paths, unix_seconds()) {
+    match declared(action, args, paths) {
         Ok(_) => delegate(&invocation.argv(action, &repository)),
         Err(status) => status,
     }
 }
 
-fn declared(
-    action: Action,
-    args: &[OsString],
-    paths: &StatePaths,
-    now: u64,
-) -> Result<Manifest, i32> {
-    let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
+fn declared(action: Action, args: &[OsString], paths: &StatePaths) -> Result<Manifest, i32> {
+    let Some(manifest) = list_in_force(paths) else {
         return Err(refuse(
             RefusalCode::ManifestUnavailable,
-            "variable list and set require a valid signed routing manifest",
+            command_list::texts::NO_LIST_FOR_VARIABLES,
         ));
     };
     if !action.declared(&manifest, current_platform()) {
         let text = if action == Action::List {
-            command_list::texts::undeclared_read(action.tuple(), &manifest)
+            command_list::texts::undeclared_read(action.tuple())
         } else {
-            command_list::texts::undeclared(args, &manifest)
+            command_list::texts::undeclared(args)
         };
         return Err(refuse(RefusalCode::Unclassified, &text));
     }

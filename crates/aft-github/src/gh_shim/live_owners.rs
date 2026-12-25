@@ -1,10 +1,8 @@
 //! The bot of each repository, as Service Connections (module `plexus`) lists it.
 //!
-//! The signed command list names an owner per repository, but nobody signs a
-//! new list when a bot is connected or moved. When Service Connections offers
-//! [`CAPABILITY`], its list is therefore the only source of ownership. The
-//! commands and their classes come from the list built into AFT then, and the
-//! signed list has no effect.
+//! While Service Connections offers [`CAPABILITY`], its list is the only source
+//! of ownership, and the commands and their classes come from the list built
+//! into AFT. While it doesn't, nobody decides, and the shim refuses every write.
 //!
 //! The daemon keeps the list in memory and writes it to [`FILE_NAME`] beside
 //! the shim's other state, for the short-lived shim processes and for its own
@@ -23,8 +21,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    canonical_repository_key, resolve_manifest, target_or_checkout_binding, Manifest, R2Reason,
-    Rung, RungRecord, StatePaths, TargetRepository,
+    canonical_repository_key, list_in_force, target_or_checkout_binding, Manifest, R2Reason, Rung,
+    RungRecord, StatePaths, TargetRepository,
 };
 use crate::gh_shim_relay::facade_reply;
 
@@ -33,8 +31,8 @@ pub(super) mod known;
 mod texts;
 mod unread;
 pub(super) use texts::{
-    auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    other_remote, owner_unread, target_unread, unusable_bot,
+    auth_status_bound, auth_status_unbound, former_name_unread, no_bot_for_ticket, not_bot_bound,
+    other_remote, owner_unread, target_unread, unusable_bot, NO_POSSIBLE_BOT,
 };
 pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;
@@ -44,7 +42,7 @@ pub(super) use unread::owner_required;
 pub(crate) const CAPABILITY: &str = "plexus:github.bindings-authority/v1";
 pub(super) const FILE_NAME: &str = "gh-live-owners.json";
 const FORMAT_VERSION: u64 = 1;
-/// The same limit as the copy of the signed list a worker's shell gets.
+/// AFT never writes a longer list, and reads no longer file as one.
 const MAX_FILE_BYTES: u64 = 1_048_576;
 /// How long a difference between the two answers of Service Connections is
 /// taken as settled. Enabling a disabled bot again changes neither the
@@ -57,12 +55,19 @@ const DESCRIBE_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// serialized.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum OwnerSource {
-    #[default]
-    SignedList,
     ServiceConnections,
     /// Service Connections decides, but no valid list of it is at hand. No
     /// repository has a known owner then, so every bot write is refused.
+    #[default]
     Unreadable,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl OwnerSource {
+    /// The fixtures of the classifier's tests name the owners themselves.
+    pub(super) fn named_by_a_fixture() -> Self {
+        Self::ServiceConnections
+    }
 }
 
 /// One complete, valid list from Service Connections.
@@ -184,8 +189,10 @@ fn valid_agent(agent: &str) -> bool {
 /// Who decides ownership now.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum OwnerView {
+    /// Nobody does: Service Connections isn't there or is too old, or it hasn't
+    /// answered yet.
     #[default]
-    SignedList,
+    Undecided,
     /// Service Connections decides. `None` until a valid list was read.
     Live(Option<Arc<OwnerList>>),
 }
@@ -198,7 +205,7 @@ impl OwnerView {
     /// Put the live owners into a list of commands.
     pub(super) fn apply(&self, manifest: &mut Manifest) {
         match self {
-            Self::SignedList => {}
+            Self::Undecided => {}
             Self::Live(Some(list)) => {
                 manifest.bindings = list.owners.clone();
                 manifest.owner_source = OwnerSource::ServiceConnections;
@@ -214,14 +221,14 @@ impl OwnerView {
     /// left out: it also moves when no owner changed.
     pub(super) fn decision_basis(&self) -> Option<Option<BTreeMap<String, String>>> {
         match self {
-            Self::SignedList => None,
+            Self::Undecided => None,
             Self::Live(list) => Some(list.as_ref().map(|list| list.owners.clone())),
         }
     }
 
     /// Names the owners in force, for a record that must not outlive them. The
     /// generation cannot do that: a permission given or taken away changes the
-    /// owners and leaves it alone. `None` while the signed list decides.
+    /// owners and leaves it alone. `None` while nobody decides.
     pub(super) fn fingerprint(&self) -> Option<String> {
         let owners = self.decision_basis()?;
         let bytes = serde_json::to_vec(&owners).unwrap_or_default();
@@ -253,14 +260,14 @@ impl OwnerView {
     }
 
     fn decode(bytes: &[u8]) -> Self {
-        // Only a file in a format this build does not know is ignored. Any
-        // other damage must not bring the signed owners back.
+        // A file in a format this build doesn't know says nothing to it. Any
+        // other damage is a list that can't be read.
         let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
             return Self::Live(None);
         };
         match value["format_version"].as_u64() {
             Some(FORMAT_VERSION) => {}
-            Some(_) => return Self::SignedList,
+            Some(_) => return Self::Undecided,
             None => return Self::Live(None),
         }
         let list = serde_json::from_value::<FileRecord>(value)
@@ -309,10 +316,10 @@ struct FileRecord {
     unusable: Option<BTreeMap<String, String>>,
 }
 
-/// The owners for whoever resolves the signed list under `paths`. The daemon
-/// answers from memory, because a shell can change the file.
+/// The owners for whoever asks under `paths`. The daemon answers from memory,
+/// because a shell can change the file.
 pub(super) fn view(paths: &StatePaths) -> OwnerView {
-    if paths.daemon_trust {
+    if paths.daemon {
         for_root(&paths.root).view()
     } else if super::automatic::owner_unread() {
         OwnerView::Live(None)
@@ -327,15 +334,12 @@ pub(super) fn view(paths: &StatePaths) -> OwnerView {
 /// A record that no bot was bound there would refuse a bot connected a moment
 /// later until the record expires. A record made under other owners is already
 /// left out (`rung_cache::for_target`), but this one may also come from another
-/// checkout, and only this one has a bot. The signed list has always waited for
-/// the expiry then; an owner from Service Connections counts at once. So does
-/// the built-in list, which an older AFT without a signed list did not have.
+/// checkout, and only this one has a bot. A new owner takes effect at once.
 pub(super) fn cached_rung_holds(
     paths: &StatePaths,
     record: &RungRecord,
     target: &TargetRepository,
     cwd: &Path,
-    now: u64,
 ) -> bool {
     let unbound = record
         .inputs
@@ -343,12 +347,11 @@ pub(super) fn cached_rung_holds(
         || record
             .inputs
             .contains_key(R2Reason::ManifestUnavailable.diagnostic());
-    if record.rung != Rung::R3 && !(unbound && view(paths).is_live()) {
+    if record.rung != Rung::R3 && !unbound {
         return true;
     }
-    let bound = resolve_manifest(paths, now)
-        .manifest()
-        .and_then(|manifest| target_or_checkout_binding(manifest, target, cwd))
+    let bound = list_in_force(paths)
+        .and_then(|manifest| target_or_checkout_binding(&manifest, target, cwd))
         .is_some();
     bound == (record.rung == Rung::R3)
 }
@@ -469,13 +472,13 @@ pub fn forget_for_test(root: &Path) {
         .remove(root);
 }
 
-/// Make the daemon's memory and file say what `file` says, or that the signed
-/// list decides, as an answer from Service Connections does.
+/// Make the daemon's memory and file say what `file` says, or that nobody
+/// decides, as an answer from Service Connections does.
 #[cfg(any(test, feature = "test-support"))]
 pub fn decide_for_test(root: &Path, file: Option<&Value>) {
     let owners = for_root(root);
     let mut state = owners.state();
-    state.view = file.map_or(OwnerView::SignedList, |file| {
+    state.view = file.map_or(OwnerView::Undecided, |file| {
         OwnerView::decode(file.to_string().as_bytes())
     });
     if let OwnerView::Live(Some(list)) = state.view.clone() {
@@ -544,15 +547,15 @@ impl LiveOwners {
             state.withdrawals += 1;
             if state.view.is_live() {
                 crate::slog_info!(
-                    "gh_shim: Service Connections no longer decides who owns a repository; the signed list does"
+                    "gh_shim: Service Connections no longer decides who owns a repository; GitHub writes are refused until it does"
                 );
-                state.view = OwnerView::SignedList;
+                state.view = OwnerView::Undecided;
                 state.settled.clear();
                 self.publish(&mut state);
             }
         } else if !state.view.is_live() {
             // Say so before the first list is read: until then, the owner of a
-            // repository isn't known and must not come from the signed list.
+            // repository isn't known.
             state.view = OwnerView::Live(None);
             self.publish(&mut state);
         }
@@ -565,34 +568,16 @@ impl LiveOwners {
         state.describe_failed = state.describe_failed.max(number);
     }
 
-    /// Whether a shell start should ask for a description again: the newest
-    /// answer was a failure, so whether Service Connections decides ownership
-    /// by now is not known. Live ownership stays as it was last known, so there
-    /// is nothing to find out then. A `true` counts as the attempt.
-    pub(crate) fn describe_again(&self, now: Instant) -> bool {
-        self.describe_due(now, false)
-    }
-
-    /// The same where nothing else asks: without a signed list, or in a session
-    /// that has no agent and so never reads that agent's bots. There, the state
-    /// also counts as unknown while nothing was answered since this process
-    /// started, whatever the stored list of an earlier process says, and while
-    /// the list never came.
-    pub(crate) fn describe_first(&self, now: Instant) -> bool {
-        self.describe_due(now, true)
-    }
-
-    fn describe_due(&self, now: Instant, first: bool) -> bool {
+    /// Whether a start of a command should ask for a description: the newest
+    /// answer was a failure, nothing was answered since this process started
+    /// (whatever the stored list of an earlier process says), or the list never
+    /// came. Nothing else would ask then. A `true` counts as the attempt.
+    pub(crate) fn describe_due(&self, now: Instant) -> bool {
         let mut state = self.state();
-        let failed = state.describe_failed > state.describe_applied;
-        let unknown = if first {
-            failed
-                || state.describe_applied == 0
-                || state.read_again
-                || state.view == OwnerView::Live(None)
-        } else {
-            failed && !state.view.is_live()
-        };
+        let unknown = state.describe_failed > state.describe_applied
+            || state.describe_applied == 0
+            || state.read_again
+            || state.view == OwnerView::Live(None);
         let waited = state
             .described_again
             .is_none_or(|last| now.saturating_duration_since(last) >= DESCRIBE_AGAIN_AFTER);
@@ -610,7 +595,7 @@ impl LiveOwners {
     fn needs_list_at(&self, observed: &Observed, now: Instant) -> bool {
         let state = self.state();
         match &state.view {
-            OwnerView::SignedList => false,
+            OwnerView::Undecided => false,
             OwnerView::Live(None) => true,
             OwnerView::Live(Some(list)) => {
                 state.known == known::Known::Lost

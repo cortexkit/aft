@@ -147,7 +147,7 @@ impl Clock {
             ticks,
         })
     }
-    fn advance(&self, ms: u64) {
+    pub fn advance(&self, ms: u64) {
         let now = self.now.fetch_add(ms, Ordering::SeqCst) + ms;
         self.ticks.send_replace(now);
     }
@@ -329,6 +329,7 @@ pub fn live_config(daemon: &FakeClaustrum, port: u16, clock: Arc<Clock>) -> Prox
         lifetime_scope: scope("run"),
         scanned_labels: vec!["test".into()],
         consent_context: Some((std::path::PathBuf::from("project"), "session".into())),
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: Some(port),
         approval_clock: Some(clock),
         origin: "live-proxy-task".into(),
@@ -703,13 +704,13 @@ async fn pending_label_does_not_block_an_immediate_vault_answer_for_another_targ
     ));
     let held = secrets.clone();
     let first = tokio::spawn(async move {
-        held.use_in_request("test", &addressed("localhost"), || async { Ok(()) })
+        held.use_in_request("test", &addressed("localhost"), |_| async { Ok(()) })
             .await
     });
     phone.phone.card(1).await;
     let answer = tokio::time::timeout(
         Duration::from_millis(500),
-        secrets.use_in_request("test", &addressed("other.test"), || async { Ok(()) }),
+        secrets.use_in_request("test", &addressed("other.test"), |_| async { Ok(()) }),
     )
     .await
     .expect("a pending card must not lock another vault lookup")
@@ -726,7 +727,7 @@ async fn pending_label_does_not_block_an_immediate_vault_answer_for_another_targ
     daemon.state.lock().unwrap().approve(&statement);
     let released = tokio::time::timeout(
         Duration::from_millis(500),
-        secrets.use_in_request("test", &addressed("localhost"), || async { Ok(()) }),
+        secrets.use_in_request("test", &addressed("localhost"), |_| async { Ok(()) }),
     )
     .await
     .expect("an already-covered request must not wait on the older card")
@@ -757,7 +758,7 @@ async fn dropping_all_waiters_keeps_the_pending_card_for_an_identical_retry() {
         let secrets = secrets.clone();
         tokio::spawn(async move {
             secrets
-                .use_in_request("test", &addressed("localhost"), || async { Ok(()) })
+                .use_in_request("test", &addressed("localhost"), |_| async { Ok(()) })
                 .await
         })
     };

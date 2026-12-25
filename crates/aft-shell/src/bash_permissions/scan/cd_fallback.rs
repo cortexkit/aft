@@ -9,12 +9,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::{
-    cd_joined, cd_operands, cd_physical, cd_words, expanded_text, push_external_path,
-    pushd_directory_word, resolve_physical, searches_cdpath, CdWord, Part, PermissionAsk,
-    ProcessPath,
+    cd_joined, cd_operands, cd_physical, cd_words, expanded_text, known_start, path_args,
+    push_external_path, pushd_directory_word, resolve_physical, searches_cdpath,
+    unreadable_paths::KnownVars, CdWord, Part, PermissionAsk, ProcessPath,
 };
 use crate::access_policy::{AccessOperation, GrantKind};
-use crate::bash_parse::decode_literal_word;
+use crate::bash_parse::{decode_literal_prefix, decode_literal_word};
 
 /// Whether the shell can enter the folder `folder` now. A folder can exist
 /// and still refuse this; looking up `.` in it needs the same right. Any
@@ -86,10 +86,33 @@ impl Entry<'_> {
         };
         if !cwd.as_deref().is_some_and(&mut ask) {
             *cwd = None;
+            self.report_start();
         }
         for folder in either.iter().flatten() {
             ask(folder);
         }
+    }
+
+    /// Tell the report of the scan the certain start of a folder that the scan
+    /// can't follow.
+    fn report_start(&self) {
+        let command = |part: &&Part| decode_literal_word(&part.text).as_deref() == Some("command");
+        let start = self.parts.iter().take_while(command).count();
+        let call = &self.parts[start..];
+        let head = call
+            .first()
+            .and_then(|part| decode_literal_word(&part.text));
+        let Some(word) = path_args(call)
+            .next()
+            .filter(|_| matches!(head.as_deref(), Some("cd" | "pushd")))
+        else {
+            return;
+        };
+        if self.cdpath && searches_cdpath(&decode_literal_prefix(word)) {
+            return;
+        }
+        let vars = KnownVars::ALL;
+        known_start::entered(word, self.before.as_deref(), vars, self.operation);
     }
 
     /// The shortened folder and the operand as written, when bash may enter

@@ -60,7 +60,7 @@ pub(super) fn values() -> Value {
         "git": config.git,
         "pi": {"tool_presentation": "top_level", "external_access_ask": true},
         "sandbox": config.sandbox,
-        "approvals": config.approvals,
+        "approvals": {"card_check": "tap"},
         "bash": bash,
         "shell": config.shell,
         "experimental": {"lsp_ty": config.experimental_lsp_ty},

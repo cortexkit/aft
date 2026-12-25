@@ -1,0 +1,33 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "cat /proc/$P/cmdline",
+        "argv": [
+          "cat",
+          null
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/proc",
+        "access": "read",
+        "of": "folder"
+      }
+    ],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "/proc/$P/cmdline"
+      }
+    ]
+  }
+}

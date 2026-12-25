@@ -6,9 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use secret_rules::audit::AuditRecordV1;
 
+use super::port_targets::{self, PortTargets};
+use super::vault_card::VaultFault;
 use super::wire::{
-    self, ApiKeyTarget, ApprovalRequest, NotFoundReason, ReleasedApiKey, SecretUseAnswer,
-    SecretUseReply, SecretUseRequest,
+    self, ApiKeyTarget, ApprovalRequest, FiledCard, NotFoundReason, ReleasedApiKey,
+    SecretUseAnswer, SecretUseReply, SecretUseRequest,
 };
 
 /// Key bytes for one request or fetch hop.
@@ -74,12 +76,17 @@ pub enum UseAnswer {
     Released(ReleasedApiKey),
     /// The vault is waiting for the user's answer.
     ApprovalRequired(ApprovalRequest),
+    /// The vault filed the approval card itself, and it is open: repeat the
+    /// same request.
+    CardFiled(FiledCard),
     /// The vault has no key for this use. Forwarding the literal placeholder
     /// reveals no key. A vault that gives no reason, or one that AFT doesn't
     /// know, leaves it out here.
     NotFound(Option<NotFoundReason>),
-    /// Transport, grammar, setup, and store failures never permit substitution.
+    /// No vault can be asked. Never permits substitution.
     Unavailable,
+    /// Transport, grammar, setup, and store failures never permit substitution.
+    Failed(VaultFault),
 }
 
 /// Why `audit` did not take a record.
@@ -111,6 +118,16 @@ pub trait SecretVault: Send + Sync {
         label: &str,
         target: &ApiKeyTarget,
     ) -> UseAnswer;
+
+    /// The hosts on other ports than 443 that the named keys may go to. Without
+    /// an answer AFT opens no connection to such a port.
+    fn port_targets(
+        &self,
+        _scope: &crate::secret::SecretScope,
+        _names: &[String],
+    ) -> Result<PortTargets, VaultFault> {
+        Err(VaultFault::NoRoute)
+    }
 
     /// Hand one record to the vault's audit sink.
     fn audit(&self, record: &AuditRecordV1) -> Result<(), AuditError>;
@@ -182,6 +199,14 @@ pub trait SecretUseTransport: Send + Sync {
     /// `{"result": …}` or an error object (§15, §1a).
     fn secret_use(&self, params: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, String>;
 
+    /// Send `params` as a `secret.targets` call and return the reply body.
+    fn secret_targets(
+        &self,
+        _params: serde_json::Value,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+        Err("secret.targets unavailable".into())
+    }
+
     /// Send one `secret.ssh_sign` request and return only that call's reply.
     /// The signed reply has no key member, so transports must preserve this
     /// request/reply association. Unimplemented routes fail closed.
@@ -240,13 +265,13 @@ impl SubcSecretVault {
         scope: &crate::secret::SecretScope,
         label: &str,
         target: wire::Target,
-    ) -> Result<SecretUseAnswer, wire::ReplyError> {
+    ) -> Result<SecretUseAnswer, VaultFault> {
         let request = SecretUseRequest::new(label, scope.stamp(), target);
         let body = self
             .transport
             .secret_use(request.to_params())
-            .map_err(|detail| wire::ReplyError::Malformed { detail })?;
-        super::wire_owned::parse(&body)
+            .map_err(|detail| VaultFault::from_transport(&detail))?;
+        super::wire_owned::parse(&body).map_err(|_| VaultFault::UnreadableReply)
     }
 }
 
@@ -285,11 +310,42 @@ impl SecretVault for SubcSecretVault {
             Ok(SecretUseAnswer::Reply(SecretUseReply::ApprovalRequired(request))) => {
                 UseAnswer::ApprovalRequired(request)
             }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card))) if card.is_open() => {
+                UseAnswer::CardFiled(card)
+            }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(_))) => {
+                UseAnswer::Failed(VaultFault::NoCardSaved)
+            }
+            Ok(SecretUseAnswer::Reply(SecretUseReply::ReleasedLogin(_))) => {
+                UseAnswer::Failed(VaultFault::UnreadableReply)
+            }
             Ok(SecretUseAnswer::Refused(error)) if error.code == "not_found" => {
                 UseAnswer::NotFound(error.reason)
             }
-            _ => UseAnswer::Unavailable,
+            Ok(SecretUseAnswer::Refused(error)) => UseAnswer::Failed((&error).into()),
+            Ok(SecretUseAnswer::Rejected(error)) => UseAnswer::Failed(VaultFault::Refused {
+                code: wire::vault_code(&error.code).to_owned(),
+                transient: false,
+                reason: None,
+            }),
+            Err(fault) => UseAnswer::Failed(fault),
         }
+    }
+
+    fn port_targets(
+        &self,
+        scope: &crate::secret::SecretScope,
+        names: &[String],
+    ) -> Result<PortTargets, VaultFault> {
+        let mut targets = PortTargets::default();
+        for names in names.chunks(port_targets::NAMES) {
+            let body = self
+                .transport
+                .secret_targets(port_targets::params(names, scope.stamp()))
+                .map_err(|detail| VaultFault::from_transport(&detail))?;
+            targets.extend(port_targets::parse(&body)?);
+        }
+        Ok(targets)
     }
 
     fn audit(&self, _record: &AuditRecordV1) -> Result<(), AuditError> {

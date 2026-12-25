@@ -6,7 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -17,6 +17,16 @@ from zipfile import BadZipFile, ZipFile
 BINARIES = ("ck-aft",)
 TARGETS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "windows-arm64", "windows-x64")
 NOTICE = "THIRD-PARTY-NOTICES.md"
+# The one ZIP that can hold a macOS app in place of the bare program.
+APP_TARGET = "darwin-arm64"
+# Every file of that app, below the app folder. CortexKit's shared step wrote and
+# checked their contents on a Mac. The last file is Apple's notarization ticket.
+APP_PROGRAM = "Contents/MacOS/ck-aft"
+APP_NOTICE = f"Contents/Resources/{NOTICE}"
+APP_MEMBERS = (
+    "Contents/Info.plist", APP_PROGRAM, "Contents/Resources/CortexKit.icns", APP_NOTICE,
+    "Contents/_CodeSignature/CodeResources", "Contents/CodeResources",
+)
 # The page about AFT on docs.cortexkit.io. The site takes it from the release.
 PAGE = Path(__file__).resolve().parents[1] / "docs/module/aft.md"
 PAGE_ASSET = "module-aft.md"
@@ -37,7 +47,28 @@ FORMATS = ("backup_meta", "bash_task")
 MAX_FORMAT = 2**31 - 1
 
 
-def check_archives(directory: Path) -> list[Path]:
+def find_app(archive: ZipFile) -> str | None:
+    """The name of the app folder in a ZIP that holds nothing else, if it is such a ZIP."""
+    tops = {name.split("/")[0] for name in archive.namelist()}
+    top = tops.pop() if len(tops) == 1 else ""
+    return top if top.endswith(".app") and top != ".app" else None
+
+
+def check_app(path: Path, archive: ZipFile) -> None:
+    app = find_app(archive)
+    if app is None:
+        raise ValueError(f"{path}: expected one app folder and nothing beside it")
+    files = {f"{app}/{name}" for name in APP_MEMBERS}
+    folders = {f"{parent}/" for name in files for parent in PurePosixPath(name).parents if parent.name}
+    entries = [entry for entry in archive.infolist() if entry.filename not in folders]
+    if (len(entries) != len(files) or {entry.filename for entry in entries} != files
+            or any(not entry.file_size or stat.S_IFMT(entry.external_attr >> 16) not in (0, stat.S_IFREG) for entry in entries)):
+        raise ValueError(f"{path}: expected only these nonempty files in {app}: {', '.join(sorted(APP_MEMBERS))}")
+    if not archive.getinfo(f"{app}/{APP_PROGRAM}").external_attr >> 16 & stat.S_IXUSR:
+        raise ValueError(f"{path}: {APP_PROGRAM} must be executable")
+
+
+def check_archives(directory: Path, macos_app: bool) -> list[Path]:
     archives = {
         directory / f"{binary}-{target}.zip": (target, binary)
         for target in TARGETS
@@ -61,6 +92,11 @@ def check_archives(directory: Path) -> list[Path]:
         members = {f"{binary}.exe", "aft-mxc-launch.exe"} if windows else {binary}
         members.add(NOTICE)
         with ZipFile(path) as archive:
+            if macos_app and target == APP_TARGET:
+                check_app(path, archive)
+                if archive.testzip() is not None:
+                    raise ValueError(f"{path}: ZIP integrity check failed")
+                continue
             entries = archive.infolist()
             if (len(entries) != len(members) or {entry.filename for entry in entries} != members
                     or any(not entry.file_size or stat.S_ISLNK(entry.external_attr >> 16) for entry in entries)):
@@ -159,11 +195,13 @@ def write_notices(directory: Path, output: Path) -> None:
         # The bare binaries and npm packages say win32 where the ZIPs say windows.
         platform = target.replace("windows-", "win32-")
         with ZipFile(directory / f"{BINARIES[0]}-{target}.zip") as archive:
-            (output / f"THIRD-PARTY-NOTICES-{platform}.md").write_bytes(archive.read(NOTICE))
+            (output / f"THIRD-PARTY-NOTICES-{platform}.md").write_bytes(
+                archive.read(f"{app}/{APP_NOTICE}" if (app := find_app(archive)) else NOTICE)
+            )
 
 
-def assemble(directory: Path, output: Path, tag: str | None) -> None:
-    assets = check_archives(directory)
+def assemble(directory: Path, output: Path, tag: str | None, macos_app: bool = False) -> None:
+    assets = check_archives(directory, macos_app)
     page = read_page(PAGE)
     # Renaming the packaged executable to ck-aft does not change its version output.
     reports = subprocess.check_output([output / "aft-linux-x64", "--version"], text=True, timeout=15).rstrip("\n")
@@ -200,12 +238,15 @@ def main() -> None:
     version = assembly.add_mutually_exclusive_group(required=True)
     version.add_argument("--tag", help="the release tag the program's version must match")
     version.add_argument("--rehearsal", action="store_true", help="take the version from the program")
+    # The release workflow passes its switch, so a ZIP of the other form is refused.
+    assembly.add_argument("--macos-app", choices=("true", "false"), default="false",
+                          help=f"whether the {APP_TARGET} ZIP holds an app instead of the bare program")
     check = commands.add_parser("check-manifest")
     check.add_argument("manifest", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "assemble":
-            assemble(args.directory, args.output, args.tag)
+            assemble(args.directory, args.output, args.tag, args.macos_app == "true")
         else:
             check_manifest(args.manifest)
             print(f"Validated {args.manifest}")

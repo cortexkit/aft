@@ -53,6 +53,9 @@ mod line_order;
 mod link_regions;
 pub(crate) mod locale;
 mod msys_path;
+mod negated_compound;
+#[cfg(test)]
+mod negated_compound_tests;
 mod network_words;
 mod option_paths;
 #[cfg(all(test, unix))]

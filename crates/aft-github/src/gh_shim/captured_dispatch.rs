@@ -4,18 +4,14 @@ use crate::gh_shim_speech::{Code, Refusal};
 pub(super) fn run_captured_protected(
     args: &[OsString],
     paths: &StatePaths,
-    manifest_guard: &manifest_guard::ManifestGuard<'_>,
     target: &TargetRepository,
     cwd: &Path,
     now: u64,
 ) -> i32 {
-    // Background writes retain a signed policy snapshot from command launch,
-    // but still require the current manifest. Report its absence before dispatch.
-    if matches!(
-        resolve_manifest(paths, now),
-        ManifestResolution::Invalid(_) | ManifestResolution::Dormant
-    ) {
-        if let Some(status) = manifest_guard.unavailable_refusal(args) {
+    // A background write keeps the list its command started under, but the list
+    // in force must allow it too. Without one, say so before anything else.
+    if list_in_force(paths).is_none() {
+        if let Some(status) = manifest_guard::without_a_list_refusal(args) {
             return status;
         }
     }
@@ -23,13 +19,13 @@ pub(super) fn run_captured_protected(
         args, paths, target, cwd, now,
     ) {
         Ok(plan) => plan,
-        Err(PlanError::Undeclared { built_in }) => {
+        Err(PlanError::Undeclared) => {
             return refuse(
                 RefusalCode::SeamRefusal,
                 &format!(
                     "{}: {}",
                     Code::PolicyDenied.as_str(),
-                    command_list::texts::undeclared_bot_write(built_in)
+                    command_list::texts::undeclared_bot_write()
                 ),
             );
         }
@@ -87,7 +83,7 @@ pub(super) fn captured_rung_refusal(rung: &RungRecord) -> Refusal {
 }
 
 pub(super) enum PlanError {
-    Undeclared { built_in: bool },
+    Undeclared,
     Refusal(Refusal),
 }
 
@@ -101,7 +97,7 @@ impl PlanError {
     #[cfg(test)]
     pub(super) fn refusal(self) -> Refusal {
         match self {
-            Self::Undeclared { .. } => Refusal::new(Code::PolicyDenied, "not_governed"),
+            Self::Undeclared => Refusal::new(Code::PolicyDenied, "not_governed"),
             Self::Refusal(error) => error,
         }
     }
@@ -120,18 +116,12 @@ pub(super) fn captured_plan(
     if operator_bypass_requested() || operator_credential_use(args).is_some() {
         return Err(Refusal::new(Code::PolicyDenied, "not_governed").into());
     }
-    let manifest = match command_list::in_force(&live_owners::view(paths)) {
-        Some(manifest) => manifest,
-        None => signed_manifest(paths, now)?,
-    };
+    let manifest = list_in_force(paths)
+        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
     let classification = classify(args, &manifest, current_platform());
     match classification {
         Classification::Governed { .. } => {}
-        Classification::Unclassified => {
-            return Err(PlanError::Undeclared {
-                built_in: manifest.is_built_in(),
-            })
-        }
+        Classification::Unclassified => return Err(PlanError::Undeclared),
         _ => return Err(Refusal::new(Code::PolicyDenied, "not_governed").into()),
     }
     let binding =
@@ -148,15 +138,4 @@ pub(super) fn captured_plan(
         return Err(captured_rung_refusal(&determination.record).into());
     }
     Ok((manifest, classification, binding, determination.record))
-}
-
-/// The signed list in force, read as the daemon reads it for a bot write.
-fn signed_manifest(paths: &StatePaths, now: u64) -> Result<Manifest, Refusal> {
-    let unverifiable =
-        |_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable");
-    load_manifest(paths, now).map_err(unverifiable)?;
-    let (snapshot, _, _) = speech_policy::capture_speech_policy_at(paths)?
-        .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))?;
-    speech_policy::verified_speech_manifest_at(&snapshot.signed_envelope, paths)
-        .map_err(|_| Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable"))
 }

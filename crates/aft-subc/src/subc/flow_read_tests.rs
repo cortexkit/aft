@@ -816,6 +816,40 @@ fn flow_read_parent_root_and_grants() {
     );
 }
 
+/// Installing an automation and running one read files under the head's scope.
+/// Both work in its project whatever the person chose for access outside it,
+/// and neither leaves the project, not even for the temporary folder that the
+/// head's own tools may use.
+#[test]
+fn flow_read_stays_in_the_heads_project_under_every_outside_setting() {
+    use crate::config::OutsideProject;
+    let (dir, ctx, head, flow) = read_fixture();
+    let outside = dir.path().join("script-in-temp");
+    std::fs::write(&outside, "abc").unwrap();
+    let install = identity(&head.project_root, head_stamp(), "reserved:basal");
+    for setting in [
+        OutsideProject::Ask,
+        OutsideProject::Allow,
+        OutsideProject::Refuse,
+    ] {
+        ctx.update_config(|config| config.file_access.outside_project = setting);
+        // The head can have a route of its own, or none.
+        for (carrier, parent) in [(&install, &head), (&install, &install), (&flow, &head)] {
+            assert_eq!(
+                read_as_parent(carrier, parent, &json!({"path":"script"}), &ctx, limit()).unwrap()
+                    ["bytes_base64"],
+                "YWJj",
+                "{setting:?}"
+            );
+            assert_eq!(
+                read_as_parent(carrier, parent, &json!({"path":outside}), &ctx, limit()),
+                Err(Refusal::AccessDenied),
+                "{setting:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn flow_read_parent_floor_from_stored_policy() {
     let dir = tempfile::tempdir().unwrap();
@@ -1493,6 +1527,45 @@ async fn flow_read_dispatch_normal_read_succeeds_once() {
     let body: Value = serde_json::from_slice(&answer.body).unwrap();
     assert_eq!(body["bytes_base64"], "YWJj");
     no_second_frame(&mut output).await;
+}
+
+/// A runner closes the head's route when it has the tool list. An automation
+/// that the head installs as its next step is still read, from the folder that
+/// core stamped on the head's scope.
+#[tokio::test]
+async fn flow_read_head_stamp_reads_without_an_open_head_route() {
+    let (_dir, ctx, parent, _) = read_fixture();
+    let root = parent.project_root.clone();
+    let executor = Arc::new(Executor::new());
+    executor.register_actor(parent.root.clone(), ctx);
+    let mut scope = head_stamp();
+    scope["workdir"] = json!(root);
+    let carrier = identity(&root, scope.clone(), "reserved:basal");
+    let mut output = start_live_read(
+        &executor,
+        &carrier,
+        carrier.clone(),
+        Duration::from_secs(10),
+    )
+    .await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(answer.header.ty, FrameType::Response, "{body}");
+    assert_eq!(body["bytes_base64"], "YWJj");
+    no_second_frame(&mut output).await;
+
+    // The carrier can't choose another folder than the stamped one.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("script"), "abc").unwrap();
+    let answer = wire(
+        identity(elsewhere.path(), scope, "reserved:basal"),
+        json!({"op":"file.read_exact","path":"script"}),
+    )
+    .await;
+    assert_eq!(answer["code"], "file_read_exact_route_not_admitted");
 }
 
 /// No answer may arrive within `quiet`: the read is still waiting.

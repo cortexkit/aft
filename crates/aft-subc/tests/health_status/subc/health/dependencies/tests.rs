@@ -64,3 +64,34 @@ fn fleet_health_checks_only_features_used_in_the_current_mode() {
         ]
     );
 }
+
+/// A service may offer more than AFT uses. `policy_root.get` is an operation that
+/// older services have and newer ones don't.
+#[test]
+fn fleet_health_is_complete_with_and_without_the_policy_root_operation() {
+    let used = [
+        MODULE_TO_SUBC_OP_CATALOG_UPDATE,
+        SCOPE_DESCRIBE_OP,
+        subc_control::ops::SCOPE_WATCH,
+        AGENT_COMMANDS_OP,
+    ];
+    for more in [&[][..], &["policy_root.get"]] {
+        let ack = ModuleHelloAckBody {
+            negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+            subc_ops: used.iter().chain(more).map(|op| op.to_string()).collect(),
+            subc_capabilities: vec![
+                CONFIG_GATE_CAPABILITY.into(),
+                PROJECT_SETTINGS_CAPABILITY.into(),
+            ],
+            storage: None,
+            machine_id: None,
+            resume_token: None,
+        };
+        let mut dependencies = Dependencies::from_hello_ack(Some(&ack), true);
+        dependencies.agent_commands = true;
+        let mut report = HealthReport::ok();
+        Dependencies::apply_conditions(dependencies.conditions_for(None), &mut report);
+        assert_eq!(report.status, HealthStatus::Ok, "{more:?}: {report:?}");
+        assert_eq!(report.detail, None, "{more:?}");
+    }
+}

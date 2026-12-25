@@ -2549,12 +2549,10 @@ fn rename_task_to_tombstone(task: &ResolvedTask) -> io::Result<OsString> {
 /// Removes the metadata last, so that a failed cleanup can still find the task.
 #[cfg(unix)]
 fn remove_control_contents(control: &PinnedDir) -> io::Result<()> {
-    // The only folder here. It is still there if AFT stopped before the call ended.
-    remove_optional_task_directory(
-        control,
-        crate::local_secret::ssh_starter::FOLDER,
-        remove_tree_contents,
-    )?;
+    // The only folders here. They are still there if AFT stopped before the call ended.
+    for folder in crate::local_secret::ssh_starter::FOLDERS {
+        remove_optional_task_directory(control, folder, remove_tree_contents)?;
+    }
     let mut names = control.list_names()?;
     names.sort_by_key(|name| name == OsStr::new(METADATA_FILE));
     for name in names {

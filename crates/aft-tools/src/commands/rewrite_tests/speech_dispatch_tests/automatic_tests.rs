@@ -25,7 +25,7 @@ fn customer() -> LaunchOptions {
         foreground: true,
         repository: Some(REPO.into()),
         agent: Some(AGENT.into()),
-        no_signed_list: true,
+        undecided: true,
         automatic: true,
         description: Some(json!({"capabilities":["plexus:github.bindings-authority/v1"]})),
         ..Default::default()

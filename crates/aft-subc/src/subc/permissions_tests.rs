@@ -227,13 +227,15 @@ fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
         GrantKind::File,
         AccessOperation::Read,
     );
-    let snapshot = policy_snapshot(&conn, &head(), true, Some(&file))
+    let ctx = super::super::test_support::test_ctx();
+    let snapshot = policy_snapshot(&conn, &head(), &ctx, true, Some(&file))
         .unwrap()
         .unwrap();
     assert!(snapshot.person_could_cover);
     let snapshot_no_cover = policy_snapshot(
         &conn,
         &head(),
+        &ctx,
         true,
         Some(&grant(
             &folder.join("other"),

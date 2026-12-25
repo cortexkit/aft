@@ -19,8 +19,8 @@ Copied byte-for-byte from the Plexus repository (`cortexkit/plexus`),
   tag `bot-request-replies-v1`), Service Connections' replies for a bot write
   held for approval and for an expired approval.
 - `bot-request-runs-v1/` (`README.md`, `SHA256SUMS` and `samples.json`):
-  the same handover of 2026-12-24. Requests on workflow runs with GitHub's
-  answers and Service Connections' replies.
+  Service Connections commit `91cf3a156e2a` (2026-12-24). Requests on workflow
+  runs with GitHub's answers and Service Connections' replies.
 - `requests-contract/` (203 vectors): base import of 159 vectors from commit
   `3a702b4dc39eca2013407c8bed82b2adc5bc968b` (2026-10-29,
   "mason: add owned bot pull request merge queue operations"), with four
@@ -82,9 +82,9 @@ The hashes below cover the exact Git blob bytes at the pinned Plexus commit;
 | `replies-contract/stack-unstack-pr-not-own.json` | `3ac6c70c153772efeeec861640ad85689e84176b08a037806b8595fc5ff502d5` |
 | `replies-contract/stack-unstack-stack-read-incomplete.json` | `bf81bb341d8fa14d83140bccb98e1877635a787da8f51d6665fc255f52c88bee` |
 | `replies-contract/unresolve-thread-repository-mismatch.json` | `fa00db99df7a386d17e23ffabe5cc7f563137c51b3adcdd0b02fc77028578e46` |
-| `bot-request-runs-v1/README.md` | `25a241083fc4524c5ca1dd082fa5f67f4bd67df15589a4e618537efabfde27e0` |
-| `bot-request-runs-v1/SHA256SUMS` | `17cdacf778cefdd9bf242996e2acdd8c7648d6a394094699114c45cb7e110688` |
-| `bot-request-runs-v1/samples.json` | `e0825b902d491fc81652bf9e0b9c80def69195c9370c63b49506f8c2eb5d2ea9` |
+| `bot-request-runs-v1/README.md` | `cb6419ae35b1d25351995b80574f66ef5aff2f4449439dd543552c898b1d303e` |
+| `bot-request-runs-v1/SHA256SUMS` | `59a1aaee98f95a656c24dd582159693dcdad9bd8375e1ef7a7301d4b27e65e22` |
+| `bot-request-runs-v1/samples.json` | `5661f6da9f7879c174b4e0364dc9d6d359716102596e26a8c7368a5af7214c3a` |
 | `requests-contract/accepted-close-issue.json` | `84724715a3bcbad824af0fb9efd60216cedef4986b6b89f8020b5e51c14fba62` |
 | `requests-contract/accepted-close-pr.json` | `b21a42f6b45f435ef533f39b23634dbb80791c53224a4d6050762ddc7b3ea95a` |
 | `requests-contract/accepted-comment-edit-last-issue.json` | `e21be35c07cfe8410aff80ccd68e68701c09e58ae4360821dff76c302190fc43` |

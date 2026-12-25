@@ -34,6 +34,7 @@ fn config() -> ProxyConfig {
         lifetime_scope: scope,
         scanned_labels: Vec::new(),
         consent_context: None,
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: None,
         approval_clock: None,
         origin: "local-proxy-test".into(),
@@ -524,6 +525,11 @@ fn local_proxy_masks_basic_payload_for_the_largest_token_and_rejects_one_more_by
         .state
         .install_basic_payload("git", &vec![b'x'; 5637])
         .is_err());
+}
+
+#[test]
+fn only_windows_guards_the_other_ports_of_gits_proxy() {
+    assert_eq!(LocalDelivery::new(None).guards_other_ports, cfg!(windows));
 }
 
 #[test]

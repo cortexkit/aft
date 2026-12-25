@@ -7,13 +7,24 @@ use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 
 /// The general temp root that admitted `identity`, when the access policy
-/// applied its temp guard to this read: a standalone plugin route, or a
-/// known plugin host whose route went missing, the same condition under which
-/// the policy installs its temp guard roots. Reads below that root must open
-/// the exact file the guard checked.
-pub(super) fn general_temp_root(ctx: &AppContext, identity: &Path) -> Option<PathBuf> {
+/// applied its temp guard to this read: a standalone plugin route, a known
+/// plugin host whose route went missing, or a main agent that reads the path
+/// through its temp allowance only. Those are the conditions under which the
+/// policy installs its temp guard roots. Reads below that root must open the
+/// exact file the guard checked.
+pub(super) fn general_temp_root(
+    ctx: &AppContext,
+    req_id: &str,
+    identity: &Path,
+) -> Option<PathBuf> {
     let standalone = matches!(current_ask_route(), AskRoute::Plugin { .. });
-    if !standalone && !ctx.missing_plugin_route() {
+    let head_temp = || {
+        crate::access_policy::linked_worktree::head_session().is_some()
+            && ctx.access_policy(req_id).is_ok_and(|policy| {
+                policy.reads_through_head_temp(&crate::path_identity::normalize_path(identity))
+            })
+    };
+    if !standalone && !ctx.missing_plugin_route() && !head_temp() {
         return None;
     }
     let overridden = crate::access_policy::temp::roots_override();

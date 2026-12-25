@@ -56,7 +56,8 @@ jobs:
     name: E2E binary (Linux x64)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Without stored build results a slow runner needs more than 25 minutes.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -107,7 +108,8 @@ jobs:
     name: E2E binary (OpenCode 2, Linux x64)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Without stored build results a slow runner needs more than 25 minutes.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache

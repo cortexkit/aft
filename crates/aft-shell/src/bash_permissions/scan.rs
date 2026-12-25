@@ -64,6 +64,7 @@ pub(super) mod escape_arguments;
 mod expanded_line;
 #[cfg(unix)]
 mod home_words;
+pub(super) mod known_start;
 mod launch_shell;
 #[cfg(unix)]
 mod list_arguments;
@@ -91,6 +92,7 @@ use named_directories::may_name_outside_path;
 pub(super) use named_directories::name_directories;
 use operands::{copy_path, copy_tar_reader, file_operands, symbolic_link_path};
 pub(super) use process_path::ProcessPath;
+pub(super) use unreadable_paths::KnownVars;
 
 pub(super) const FILE_COMMANDS: &[&str] = &[
     "rm", "cp", "mv", "mkdir", "touch", "chmod", "chown", "chgrp", "cat", "cd", "source", ".",
@@ -460,7 +462,7 @@ fn scan_with_cdpath(
         scan_report::shares(&shares, || {
             if let Some((tree, repaired)) = permission_tree(command) {
                 let source = repaired.as_deref().unwrap_or(command);
-                scan_report::parts(0, tree.root_node(), command, source);
+                scan_report::parts(tree.root_node(), command, source);
             }
         });
         return shares;
@@ -487,7 +489,7 @@ fn scan_with_cdpath(
                         names,
                         launch_names,
                         cdpath,
-                        unreadable_paths::KnownVars::ALL,
+                        KnownVars::ALL,
                     )
                 },
                 || vec![parse_failed_ask(true)],
@@ -544,7 +546,7 @@ fn scan_at_depth(
     names: ExecutableNames,
     launch_names: Option<&HashSet<String>>,
     cdpath: bool,
-    known_vars: unreadable_paths::KnownVars,
+    known_vars: KnownVars,
 ) -> Vec<PermissionAsk> {
     let too_deep = depth > super::indirect::MAX_DEPTH;
     if too_deep || scan_limit::expired() {
@@ -583,7 +585,7 @@ fn scan_at_depth(
     if !super::readability::trusted_boundaries(root, source, syntax) {
         return vec![parse_failed_ask(true)];
     }
-    scan_report::parts(depth, root, command, source);
+    scan_report::parts(root, command, source);
     let recover_permission_ask = || {
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
@@ -607,6 +609,14 @@ fn scan_at_depth(
             ask.directories = folders;
         }
         ask
+    };
+    // The ask of a scan that ends before it has read each command. It names no
+    // place, but a report still tells the ones that are known.
+    let give_up = || {
+        if scan_report::active() {
+            recover_permission_ask();
+        }
+        parse_failed_ask(true)
     };
     let Some(readable) = super::readability::check(
         root,
@@ -918,7 +928,7 @@ fn scan_at_depth(
             super::created_links::at(position);
         }
     };
-    for node in command_nodes {
+    for node in command_nodes.iter().copied() {
         if scan_limit::expired() {
             break;
         }
@@ -938,7 +948,7 @@ fn scan_at_depth(
         // Readability already refused unclear boundaries after a redirect
         // target; check again so argv can't silently lose a word.
         if super::redirect_args::arguments(node, source).is_none() {
-            return vec![parse_failed_ask(true)];
+            return vec![give_up()];
         }
         let mut parts = command_parts(source, node);
         let recovered = heredoc_args.get(&node);
@@ -1231,6 +1241,7 @@ fn scan_at_depth(
                     for (word, operation, kind) in
                         file_operands(head, &parts, &words, cwd, &settled)
                     {
+                        word.report_start(cwd, KnownVars::ALL, operation);
                         let exemption = if head == "cat" { read_exemption } else { None };
                         let mut report = |path: &Path| {
                             push_scoped_external_path(
@@ -1309,6 +1320,8 @@ fn scan_at_depth(
                         continue;
                     }
                     for cwd in tracked.bases() {
+                        let vars = KnownVars::ALL;
+                        super::folder_options::report_start(&folder, cwd, vars);
                         let mut report = |path: &Path| {
                             push_external_path(
                                 &mut asks,
@@ -1542,7 +1555,7 @@ fn scan_at_depth(
         }) {
             match path_changes.lookup(node) {
                 super::path_lookup::Lookup::Unchanged => {}
-                super::path_lookup::Lookup::Unknown => return vec![parse_failed_ask(true)],
+                super::path_lookup::Lookup::Unknown => return vec![give_up()],
                 super::path_lookup::Lookup::Folders(folders) => {
                     for (folder, cwd) in folders.iter().flat_map(|folder| {
                         tracked.bases().into_iter().map(move |cwd| (folder, cwd))
@@ -1556,7 +1569,7 @@ fn scan_at_depth(
                             .as_deref()
                             .and_then(resolve_physical)
                         else {
-                            return vec![parse_failed_ask(true)];
+                            return vec![give_up()];
                         };
                         if !within(&place, project_root) && !super::path_lookup::writable(&place) {
                             continue;
@@ -1579,7 +1592,7 @@ fn scan_at_depth(
             }
         }
 
-        for script in readable.delegated(node) {
+        for (number, script) in readable.delegated(node).iter().enumerate() {
             let local_project = local_project.filter(|_| !script.remote);
             // A launcher that moves to a folder (`env -C`, `sudo -D`) runs
             // the code there, so the nested scan starts in it and checks it
@@ -1621,7 +1634,7 @@ fn scan_at_depth(
                 None => path_syntax,
                 Some(own) => own,
             };
-            let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
+            let scan = || {
                 scan_at_depth(
                     &script.code,
                     local_project,
@@ -1643,6 +1656,9 @@ fn scan_at_depth(
                     *nested_vars
                         .get_or_init(|| known_vars.after(&super::heredoc::preorder(root), source)),
                 )
+            };
+            let nested = super::path_lookup::inheriting(path_changes.launch(node), || {
+                scan_report::started(node, number, script, scan)
             });
             for ask in nested {
                 if ask.copy_budget_only {
@@ -3378,13 +3394,41 @@ enum RedirectTarget {
         input_only: bool,
         descriptor: Option<u32>,
     },
-    RelativeToUnknown,
-    /// A target the scan can't spell out; `input_only` and `descriptor` as
-    /// for `Path`.
-    Dynamic {
+    /// A target in an unknown folder: the word as written, and `input_only` and
+    /// `descriptor` as for `Path`.
+    RelativeToUnknown {
+        word: String,
         input_only: bool,
         descriptor: Option<u32>,
     },
+    /// A target the scan can't spell out, with the same members.
+    Dynamic {
+        word: String,
+        input_only: bool,
+        descriptor: Option<u32>,
+    },
+}
+
+impl RedirectTarget {
+    /// Tell the report of the scan the certain start of a target whose rest is
+    /// unknown. `cwd` is the folder in which the shell opens it.
+    fn report_start(&self, cwd: Option<&Path>, vars: KnownVars) {
+        let (Self::RelativeToUnknown {
+            word,
+            input_only,
+            descriptor,
+        }
+        | Self::Dynamic {
+            word,
+            input_only,
+            descriptor,
+        }) = self
+        else {
+            return;
+        };
+        let reads_only = *input_only && !super::descriptor_aliases::reopens(*descriptor);
+        known_start::report(word, cwd, vars, redirect_operation(reads_only));
+    }
 }
 
 pub(super) enum PathArgTarget {
@@ -3438,7 +3482,7 @@ fn push_redirect_target(
             let operation = redirect_operation(reads_only(input_only, descriptor));
             path.push(asks, seen, operation, GrantKind::File);
         }
-        RedirectTarget::RelativeToUnknown => *unknown_cwd = true,
+        RedirectTarget::RelativeToUnknown { .. } => *unknown_cwd = true,
         // A target the scan can't spell out (`echo hi > "$FOO/bar"`) may be
         // anywhere, so a write to it asks for the exact command. Reading
         // one asks nothing more, unless the line may write its input files
@@ -3446,6 +3490,7 @@ fn push_redirect_target(
         RedirectTarget::Dynamic {
             input_only,
             descriptor,
+            ..
         } if !reads_only(input_only, descriptor) => *unknown_cwd = true,
         RedirectTarget::Dynamic { .. } => scan_report::note(Reason::Dynamic, None),
     }
@@ -3567,7 +3612,11 @@ fn collect_redirection_targets_from_node(
     cwd: Option<&Path>,
     on_target: &mut impl FnMut(RedirectTarget),
 ) {
-    collect_redirect_targets_with(source, node, &|text| path_arg_target(text, cwd), on_target);
+    let resolve = |text: &str| path_arg_target(text, cwd);
+    collect_redirect_targets_with(source, node, &resolve, &mut |target| {
+        target.report_start(cwd, KnownVars::ALL);
+        on_target(target);
+    });
 }
 
 fn collect_redirect_targets_with(
@@ -3616,6 +3665,7 @@ fn collect_redirect_targets_with(
                 // text is input.
                 if file_redirect {
                     on_target(RedirectTarget::Dynamic {
+                        word: node_text(source, child).to_owned(),
                         input_only,
                         descriptor,
                     });
@@ -3651,9 +3701,16 @@ fn collect_redirect_targets_with(
                         }
                     }
                     PathArgTarget::RelativeToUnknown => {
-                        on_target(RedirectTarget::RelativeToUnknown);
+                        // The text of a here-string names no file.
+                        let word = if file_redirect { text } else { "" };
+                        on_target(RedirectTarget::RelativeToUnknown {
+                            word: word.to_owned(),
+                            input_only,
+                            descriptor,
+                        });
                     }
                     PathArgTarget::Dynamic if file_redirect => on_target(RedirectTarget::Dynamic {
+                        word: text.to_owned(),
                         input_only,
                         descriptor,
                     }),

@@ -2,9 +2,9 @@
 
 pub(crate) mod approval;
 #[cfg(all(test, unix))]
-mod bash_ssh_tests;
+pub(crate) mod bash_ssh_tests;
 #[cfg(all(test, unix))]
-mod finished_result_tests;
+pub(crate) mod finished_result_tests;
 #[cfg(all(test, unix))]
 mod git_tests;
 #[cfg(all(test, unix))]

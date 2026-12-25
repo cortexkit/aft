@@ -76,7 +76,9 @@ impl App {
 
 impl AppContext {
     /// Project folders published for this origin and session, even when no
-    /// separate index is held. This does not grant read access to any path.
+    /// separate index is held. The list alone grants nothing: the access policy
+    /// opens these folders to the file tools of the session's main agent only,
+    /// for reading, after it has checked each directory again.
     #[doc(hidden)]
     pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
         self.approved_project_folder_identities(session)
@@ -400,6 +402,7 @@ impl AppContext {
 use crate::data_layer::checkout::DataError;
 use crate::data_layer::runtime::{DataCheckout, SideCopyFamily};
 use aft_store::ids::FamilyId;
+use aft_store::names::PathName;
 use parking_lot::{Mutex, MutexGuard};
 
 type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
@@ -500,7 +503,7 @@ pub struct ViewAdmission {
     /// Each member's verdict, and what the next view reuses of it.
     pub verdicts: Arc<MemberVerdicts>,
     /// Members to check live on every request.
-    pub dynamic: Vec<Vec<u8>>,
+    pub dynamic: Vec<PathName>,
     /// How many static members the policy refuses.
     pub static_denied: usize,
     /// How many of those are call-graph members.

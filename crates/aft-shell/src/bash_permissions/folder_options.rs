@@ -105,6 +105,37 @@ pub(super) fn target(folder: &FolderWord, cwd: Option<&Path>) -> PathArgTarget {
     target
 }
 
+/// Tell the report of the scan the certain start of a folder that [`target`]
+/// can't place.
+pub(super) fn report_start(folder: &FolderWord, cwd: Option<&Path>, vars: super::scan::KnownVars) {
+    let words = match folder {
+        FolderWord::Raw(raw) | FolderWord::Parent(raw) => std::slice::from_ref(raw),
+        FolderWord::Chain(words) => words.as_slice(),
+        FolderWord::Unknown | FolderWord::Unreadable => return,
+    };
+    // After the first unknown folder a relative word has no known start, and
+    // only the last word is the folder that the tool writes in.
+    let Some((last, before)) = words.split_last() else {
+        return;
+    };
+    let mut base = cwd.map(Path::to_path_buf);
+    if !super::scan_report::active() {
+        return;
+    }
+    for word in before {
+        let text = decode_literal_word(word);
+        base =
+            text.and_then(
+                |text| match super::scan::literal_path_target(&text, base.as_deref()) {
+                    PathArgTarget::Path(path) => Some(path),
+                    _ => None,
+                },
+            );
+    }
+    let operation = crate::access_policy::AccessOperation::Write;
+    super::scan::known_start::report_from(last, cwd, base.as_deref(), vars, operation);
+}
+
 /// Where the folder of the file the shell word `raw` names leads. The
 /// file's own name is dropped before the folder is followed, since a link
 /// by that name is not where the new files go.

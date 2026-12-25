@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    aliases, cmdlets,
+    aliases, argv, cmdlets,
     heads::{self, Head},
     native, paths, scan_with_effects, Command, Opaque,
 };
@@ -23,8 +23,15 @@ use crate::bash_permissions::{
 /// Give a report the commands of a line without looking up any path.
 pub(in crate::bash_permissions) fn report_commands(source: &str) {
     if let Ok(scan) = scan_with_effects(source) {
-        scan_report::commands(scan.commands.iter().map(|command| &*command.resource));
+        report_scanned(&scan);
     }
+}
+
+fn report_scanned(scan: &super::Scan) {
+    scan_report::commands(scan.commands.iter().map(|command| scan_report::Command {
+        text: command.resource.clone(),
+        argv: argv::of(command),
+    }));
 }
 
 pub(in crate::bash_permissions) fn permission_asks(
@@ -45,7 +52,7 @@ pub(in crate::bash_permissions) fn permission_asks(
             return vec![parse_failed_ask(true)];
         }
     };
-    scan_report::commands(scan.commands.iter().map(|command| &*command.resource));
+    report_scanned(&scan);
     if escape_arguments::active() {
         super::escape_arguments::collect(&scan, cwd, Some(project_root), legacy);
     }

@@ -73,18 +73,45 @@ pub(super) mod opener;
 /// every byte outside a token is a blank or a safe line continuation.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     let mut copy = command.to_owned();
+    let mut lookups = Vec::new();
     loop {
         let tree = parse_uncut(command, &copy)?;
-        let cuts: Vec<_> = preorder(tree.root_node())
-            .into_iter()
-            .filter(|node| cuts_word(*node))
+        if super::scan_limit::expired() {
+            return None;
+        }
+        let nodes = preorder(tree.root_node());
+        let cuts: Vec<_> = nodes
+            .iter()
+            .filter(|node| cuts_word(**node))
             .map(|node| node.start_byte())
             .collect();
-        if cuts.is_empty() {
-            return Some(tree);
+        // With a heredoc on the line, a newline can also start its body.
+        let joins: Vec<_> = if command.contains("<<") || !copy.contains('\n') {
+            Vec::new()
+        } else {
+            nodes
+                .iter()
+                .flat_map(|node| joined_lines(*node, &copy))
+                .collect()
+        };
+        if cuts.is_empty() && joins.is_empty() {
+            return lookups
+                .iter()
+                .all(|lookup| is_lookup(&tree, lookup))
+                .then_some(tree);
+        }
+        // Each repair takes a newline, a `\` or a byte behind a name out of
+        // the copy and puts none back, so the loop ends.
+        for at in joins {
+            copy.replace_range(at..at + 1, ";");
         }
         for at in cuts {
-            // Each repair takes a `\` out of the copy, so the loop ends.
+            if copy[..at].ends_with('$') {
+                let lookup = lookup_before_text(&copy, at)?;
+                copy.replace_range(lookup.end..lookup.end + 1, "%");
+                lookups.push(lookup);
+                continue;
+            }
             let escaped = copy[at..].strip_prefix('\\')?.chars().next()?;
             let length = 1 + escaped.len_utf8();
             if escaped == '\n' {
@@ -93,6 +120,63 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
             copy.replace_range(at..at + length, &"_".repeat(length));
         }
     }
+}
+
+/// The newlines that `node`, a simple command, holds between its words. The
+/// shell ends the command at the first of them. After a pipeline of three or
+/// more stages the grammar reads on, and takes the next line's command for
+/// arguments. With `;` in place of the newline it reads two commands.
+fn joined_lines(node: Node<'_>, source: &str) -> Vec<usize> {
+    if node.kind() != "command" {
+        return Vec::new();
+    }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children
+        .windows(2)
+        .filter(|pair| pair[0].kind() != "comment")
+        .filter_map(|pair| {
+            let gap = source.get(pair[0].end_byte()..pair[1].start_byte())?;
+            // Anything but blanks before the newline may be a `\` that
+            // joins the lines.
+            let blanks = gap.len() - gap.trim_start_matches([' ', '\t']).len();
+            gap[blanks..]
+                .starts_with('\n')
+                .then_some(pair[0].end_byte() + blanks)
+        })
+        .collect()
+}
+
+/// The `$name` whose name starts at `at`, when plain text follows it in the
+/// same word. After another expansion in that word the grammar ends the word
+/// at this `$` and reads `name.log` as the next one. It reads one word when
+/// `%` follows the name.
+fn lookup_before_text(source: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let bytes = source.as_bytes();
+    // `$$` is a lookup of its own, and `\$` is text.
+    if at < 2 || matches!(bytes[at - 2], b'$' | b'\\') {
+        return None;
+    }
+    let name = bytes[at..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+        .count();
+    // The shell takes one digit only: `$12` is `$1` and the text `2`.
+    if name == 0 || (bytes[at].is_ascii_digit() && name > 1) {
+        return None;
+    }
+    let end = at + name;
+    matches!(
+        bytes.get(end),
+        Some(b'.' | b'/' | b'-' | b':' | b',' | b'@' | b'+' | b'=')
+    )
+    .then_some(at - 1..end)
+}
+
+fn is_lookup(tree: &Tree, range: &std::ops::Range<usize>) -> bool {
+    tree.root_node()
+        .descendant_for_byte_range(range.start, range.end)
+        .is_some_and(|node| node.kind() == "simple_expansion" && node.byte_range() == *range)
 }
 
 /// [`parse_checked`] for a `copy` of `command` with some bytes replaced, which

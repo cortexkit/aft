@@ -11,6 +11,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
 use aft_store::checkout::{PathKind, PathRecord};
+use aft_store::names::PathName;
 
 /// What is known about one member under one policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +53,9 @@ pub struct MemberVerdicts {
 /// The outcome of [`MemberVerdicts::settle`].
 pub struct Settled {
     pub verdicts: MemberVerdicts,
-    /// Members to check live on every request, in path order.
-    pub dynamic: Vec<Vec<u8>>,
+    /// Members to check live on every request, in path order. For some
+    /// sessions that is every member.
+    pub dynamic: Vec<PathName>,
     /// How many members the policy refuses by path.
     pub denied: usize,
     /// Members whose path cannot be checked at all (not UTF-8).
@@ -159,7 +161,7 @@ impl MemberVerdicts {
             };
             match admitted {
                 Some(admitted) => denied += usize::from(!admitted),
-                None => dynamic.push(record.path.to_vec()),
+                None => dynamic.push(record.path.clone()),
             }
             let index = members
                 .binary_search(&member)

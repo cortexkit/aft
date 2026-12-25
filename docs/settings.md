@@ -220,13 +220,11 @@ Values: `allow`, `ask`. This setting must be at the top level of the user settin
 
 ## approvals
 
-**Approvals.** Settings for AFT approval cards.
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ## approvals.card_check
 
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets. Default: `tap`.
-
-Values: `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve). This setting must be at the top level of the user settings file.
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ## bash
 

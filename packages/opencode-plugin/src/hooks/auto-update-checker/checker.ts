@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { execFile, getOpenCodeCacheRoot } from "@cortexkit/aft-bridge";
+import { execFile, getOpenCodeCacheRoot, outboundFetch } from "@cortexkit/aft-bridge";
 import { parse as parseJsonc } from "comment-json";
 
 import { debug, log, warn } from "../../logger.js";
@@ -386,7 +386,7 @@ export async function getLatestVersion(
       options.registryUrl ?? (await resolveRegistry(options.directory ?? process.cwd())),
     );
     if (controller.signal.aborted) return null;
-    const response = await fetch(buildRegistryUrl(registry), {
+    const response = await outboundFetch(buildRegistryUrl(registry), {
       signal: controller.signal,
       headers: { Accept: "application/json" },
     });

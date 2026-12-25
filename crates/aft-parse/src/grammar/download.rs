@@ -31,6 +31,7 @@ impl HttpsTransport {
             client: reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
+                .proxy(aft_base::outbound_proxy::for_reqwest())
                 .use_preconfigured_tls(crate::platform_tls::client_config()?)
                 .build()
                 .map_err(|e| e.to_string())?,

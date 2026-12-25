@@ -740,6 +740,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             aft::logging::init();
         }
         aft::effective_path::log_startup_probe_result();
+        aft::pinned_executable::log_startup_notes();
     }
     startup_phase("logging_done");
 
@@ -1874,6 +1875,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     ) && ctx.config().sandbox.close_cortexkit_data;
     let _read_deny = ctx.read_deny_guard();
     let _shares = ctx.network_share_guard(&req.id);
+    let _own_workspace = ctx.own_workspace_guard();
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {

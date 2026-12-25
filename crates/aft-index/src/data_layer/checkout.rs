@@ -1177,7 +1177,7 @@ impl Checkout {
                     let Ok(relative) = std::str::from_utf8(path) else {
                         continue;
                     };
-                    let Ok(bytes) = crate::project_content::read(self.root.join(relative)) else {
+                    let Ok(bytes) = crate::project_content::read_for(&self.root, relative) else {
                         continue;
                     };
                     if ContentKey::of(&bytes) == record.content {

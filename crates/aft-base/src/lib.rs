@@ -127,6 +127,7 @@ pub mod no_follow_file;
 pub mod opened_floor;
 pub mod ort_lifecycle;
 pub mod os_metadata;
+pub mod outbound_proxy;
 pub mod path_aliases;
 pub mod path_identity;
 pub mod path_resolution;
@@ -152,6 +153,7 @@ pub mod process_identity;
 pub mod process_io;
 pub mod process_spawn;
 pub mod production_storage;
+pub mod program_memory;
 #[doc(hidden)]
 pub mod progress_sender;
 pub mod project_content;
@@ -190,6 +192,8 @@ pub mod test_allocations;
 pub mod test_env;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_gate;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_proxy;
 #[cfg(all(any(test, feature = "test-support"), windows))]
 pub mod test_read_denial;
 #[cfg(any(test, feature = "test-support"))]

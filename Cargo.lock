@@ -2040,9 +2040,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5266d1700d977d4e36b61cbd0ec2d8a1c3c34d59ed9130532b16899319b543b9"
+checksum = "bc8fef88c58628111df1be90ec6239e1aef1c592f95f74245a5cc89cf5675003"
 dependencies = [
  "chrono",
  "cortexkit-log",
@@ -2060,9 +2060,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-doctor-conformance"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7960efc4c2b74f97beab8f2876c1c1366161805c0f0293ea8f2f702a2b92a0c"
+checksum = "583b40ff96c3730ea4a91fc148594f46cc102062bcd189855a213c635bf82165"
 dependencies = [
  "cortexkit-doctor",
  "rustix",
@@ -2278,9 +2278,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-sandbox"
-version = "0.3.8"
+version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cd1b08f5aad82738d0f8d1e489c7f71092f452dcbb5c1f4c47b2e621f20ce65"
+checksum = "2389e572b61a56abd48c211132ccf11034a85c0f6b60a9aee984554f9e5d67c3"
 dependencies = [
  "landlock",
  "libc",
@@ -2314,15 +2314,21 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-tls"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8ca04837b02394e2692eb281e1c3dab499b1b224d1692bab501483947f9123"
+checksum = "086701ef9d9603f858eaf49668b7a34c83025b6274795ed4159e8313f6ba31b7"
 dependencies = [
+ "base64 0.22.1",
+ "percent-encoding",
  "rustls",
  "rustls-native-certs",
+ "system-configuration",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "webpki-root-certs",
  "webpki-roots 1.0.12",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,5 +1,7 @@
 //! Request-addressed vault use and shared, cancellable approval cards.
 
+use super::consent::VaultCardScope;
+use super::vault_card::{Step, VaultCardWait, VaultFault, ASK_INTERVAL};
 use super::{
     ApiKeyTarget, ApprovalRequest, ConsentOutcome, SecretConsentRequest, SecretScope, SecretVault,
     UseAnswer,
@@ -15,7 +17,24 @@ aft_base::test_support_visibility! {
 /// The phone's approval window is independent of upstream network deadlines.
 pub(crate) trait ApprovalClock: Send + Sync {
     fn deadline(&self) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Wall time, to compare with the expiry the vault gave its card.
+    fn now_ms(&self) -> u64 {
+        super::vault::now_ms()
+    }
 }
+}
+/// How long a wait looks for the target again before it gives up. It stays
+/// below the 30 seconds without an ask after which the vault has the person's
+/// answer reported to the chat, although this command still waits for it.
+const RECONNECT_LIMIT: Duration = Duration::from_secs(15);
+
+/// Which connection to the target the next ask needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Connection {
+    /// A new one: the person's answer took an unknown time.
+    New,
+    /// The current one, unless it is closed or too old.
+    Fresh,
 }
 struct WallClock;
 impl ApprovalClock for WallClock {
@@ -57,9 +76,11 @@ pub(crate) enum UseError {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ApprovalMetadata {
-    pub(crate) request_id: String,
+    /// Absent when the vault filed the card and didn't name it.
+    pub(crate) request_id: Option<String>,
     pub(crate) outcome_code: Option<&'static str>,
-    pub(crate) granted: bool,
+    /// The vault filed the card, not AFT.
+    pub(crate) filed_by_vault: bool,
 }
 
 /// The approved local refusal text, shared by fetches and proxy requests.
@@ -138,6 +159,12 @@ pub(crate) struct RequestSecrets {
 struct Waiting<'a> {
     owner: &'a RequestSecrets,
     sequence: u64,
+}
+/// A wait for a card the vault filed: it is shown like every other wait, and
+/// the end of its scope stops it.
+struct VaultWaiting<'a> {
+    _status: Waiting<'a>,
+    scope: VaultCardScope,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -247,6 +274,19 @@ impl RequestSecrets {
         .unwrap_or(UseAnswer::Unavailable)
     }
 
+    /// Which services on other ports the named keys may go to.
+    pub(crate) async fn port_targets(
+        &self,
+        names: &[String],
+    ) -> Result<super::PortTargets, VaultFault> {
+        let (vault, scope, names) = (self.vault.clone(), self.scope.clone(), names.to_vec());
+        let ask = tokio::task::spawn_blocking(move || vault.port_targets(&scope, &names));
+        match tokio::time::timeout(super::port_targets::TIMEOUT, ask).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => Err(VaultFault::Transport),
+        }
+    }
+
     #[rustfmt::skip]
     aft_base::test_support_visibility! {
     #[cfg(any(test, feature = "test-support"))]
@@ -261,27 +301,12 @@ impl RequestSecrets {
     }
 }
 
-    async fn approve_with_metadata(
-        &self,
-        label: &str,
-        target: &ApiKeyTarget,
-        pending: ApprovalRequest,
-        observe: &(impl Fn(ApprovalMetadata) + Sync),
-    ) -> Result<ConsentOutcome, UseError> {
-        let request_id = pending.request_id.clone();
-        observe(ApprovalMetadata {
-            request_id: request_id.clone(),
-            outcome_code: None,
-            granted: false,
-        });
-        let Some((project_root, session)) = &self.context else {
-            return Err(UseError::Unavailable);
-        };
+    fn begin_waiting(&self, label: &str, target: &ApiKeyTarget) -> Waiting<'_> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
         self.activity.begin_wait();
         // Drop also runs when a client cancels, the command stops, or another
         // label refuses; none of those paths may leave a waiting status behind.
-        let _waiting = Waiting {
+        let waiting = Waiting {
             owner: self,
             sequence,
         };
@@ -304,6 +329,66 @@ impl RequestSecrets {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(sequence, lines);
+        waiting
+    }
+
+    /// Repeat an ask while the vault's own card is open: pause, then make sure
+    /// that the target can take the key, because any ask can release it.
+    async fn before_next_ask<F, Fut>(
+        &self,
+        waiting: Option<&VaultWaiting<'_>>,
+        connect: &mut F,
+    ) -> Result<(), UseError>
+    where
+        F: FnMut(Connection) -> Fut,
+        Fut: Future<Output = Result<(), UseError>>,
+    {
+        let next = async {
+            tokio::time::sleep(ASK_INTERVAL).await;
+            // One failed connection during a long wait must not end it.
+            let started = tokio::time::Instant::now();
+            loop {
+                if self.cancelled() {
+                    return Err(UseError::Unavailable);
+                }
+                let left = RECONNECT_LIMIT.saturating_sub(started.elapsed());
+                match tokio::time::timeout(left, connect(Connection::Fresh)).await {
+                    Ok(Ok(())) => return Ok(()),
+                    Ok(Err(_)) if started.elapsed() + ASK_INTERVAL < RECONNECT_LIMIT => {
+                        tokio::time::sleep(ASK_INTERVAL).await;
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) => return Err(UseError::HostNotReached),
+                }
+            }
+        };
+        match waiting {
+            Some(waiting) => tokio::select! {
+                biased;
+                () = waiting.scope.ended() => Err(UseError::Cancelled),
+                result = next => result,
+            },
+            None => next.await,
+        }
+    }
+
+    async fn approve_with_metadata(
+        &self,
+        label: &str,
+        target: &ApiKeyTarget,
+        pending: ApprovalRequest,
+        observe: &(impl Fn(Option<ApprovalMetadata>) + Sync),
+    ) -> Result<ConsentOutcome, UseError> {
+        let request_id = pending.request_id.clone();
+        observe(Some(ApprovalMetadata {
+            request_id: Some(request_id.clone()),
+            outcome_code: None,
+            filed_by_vault: false,
+        }));
+        let Some((project_root, session)) = &self.context else {
+            return Err(UseError::Unavailable);
+        };
+        let _waiting = self.begin_waiting(label, target);
         let (answer, outcome_code) = super::consent::wait_consent_with_code(
             SecretConsentRequest {
                 scope: self.scope.clone(),
@@ -317,14 +402,15 @@ impl RequestSecrets {
             self.local_approval_cancel.as_ref(),
         )
         .await;
-        observe(ApprovalMetadata {
-            request_id,
+        let granted = matches!(
+            answer,
+            ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
+        );
+        observe((!granted).then_some(ApprovalMetadata {
+            request_id: Some(request_id),
             outcome_code,
-            granted: matches!(
-                answer,
-                ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce
-            ),
-        });
+            filed_by_vault: false,
+        }));
         match answer {
             ConsentOutcome::Answered | ConsentOutcome::AnsweredOnce => Ok(answer),
             ConsentOutcome::Declined => Err(UseError::Declined),
@@ -346,7 +432,7 @@ impl RequestSecrets {
         before_retry: F,
     ) -> Result<UseAnswer, UseError>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Connection) -> Fut,
         Fut: Future<Output = Result<(), UseError>>,
     {
         self.use_planned_in_request(label, target, |_| Ok(()), |_| Ok(()), before_retry)
@@ -362,7 +448,7 @@ impl RequestSecrets {
         before_retry: F,
     ) -> Result<UseAnswer, UseError>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Connection) -> Fut,
         Fut: Future<Output = Result<(), UseError>>,
         P: Fn(&str) -> Result<(), UseError>,
         O: Fn(&[u8]) -> Result<(), UseError>,
@@ -371,6 +457,8 @@ impl RequestSecrets {
             .await
     }
 
+    /// `metadata` gets the card this use waits for, or `None` once no card
+    /// matters to it: a person allowed it, or the vault lost it.
     pub(crate) async fn use_planned_with_metadata<F, Fut, P, O, M>(
         &self,
         label: &str,
@@ -381,21 +469,77 @@ impl RequestSecrets {
         metadata: M,
     ) -> Result<UseAnswer, UseError>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Connection) -> Fut,
         Fut: Future<Output = Result<(), UseError>>,
         P: Fn(&str) -> Result<(), UseError>,
         O: Fn(&[u8]) -> Result<(), UseError>,
-        M: Fn(ApprovalMetadata) + Sync,
+        M: Fn(Option<ApprovalMetadata>) + Sync,
     {
         let mut answered = std::collections::HashSet::new();
         let mut once = false;
+        let mut vault_card = VaultCardWait::default();
+        let mut waiting: Option<VaultWaiting<'_>> = None;
+        let mut card_id = None;
         loop {
             if self.cancelled() {
                 return Err(UseError::Unavailable);
             }
-            let answer = self.ask(label, target).await;
+            let answer = match &waiting {
+                Some(waiting) => tokio::select! {
+                    biased;
+                    () = waiting.scope.ended() => return Err(UseError::Cancelled),
+                    answer = self.ask(label, target) => answer,
+                },
+                None => self.ask(label, target).await,
+            };
             if self.cancelled() {
                 return Err(UseError::Unavailable);
+            }
+            let step = match &answer {
+                UseAnswer::CardFiled(card) => {
+                    let step = vault_card.card(card, self.clock.now_ms());
+                    if step == Step::AskAgain
+                        && (waiting.is_none()
+                            || (card.request_id.is_some() && card.request_id != card_id))
+                    {
+                        card_id.clone_from(&card.request_id);
+                        let named = card_id
+                            .as_ref()
+                            .map_or(String::new(), |id| format!(" request_id={id:?}"));
+                        aft_base::slog_info!("secret consent card filed by the vault{named}");
+                        metadata(Some(ApprovalMetadata {
+                            request_id: card_id.clone(),
+                            outcome_code: None,
+                            filed_by_vault: true,
+                        }));
+                    }
+                    step
+                }
+                UseAnswer::Failed(fault) => vault_card.fault(fault),
+                UseAnswer::Unavailable => vault_card.fault(&VaultFault::NoRoute),
+                _ => Step::GiveUp,
+            };
+            match step {
+                Step::AskAgain => {
+                    if !vault_card.waiting() {
+                        // The card is gone, so nobody is asked any more.
+                        if waiting.take().is_some() {
+                            card_id = None;
+                            metadata(None);
+                        }
+                    } else if waiting.is_none() {
+                        waiting = Some(VaultWaiting {
+                            _status: self.begin_waiting(label, target),
+                            scope: VaultCardScope::watch(&self.scope),
+                        });
+                    }
+                    self.before_next_ask(waiting.as_ref(), &mut before_retry)
+                        .await?;
+                    continue;
+                }
+                Step::Declined => return Err(UseError::Declined),
+                Step::Expired => return Err(UseError::Expired),
+                Step::GiveUp => {}
             }
             let UseAnswer::ApprovalRequired(pending) = answer else {
                 if let UseAnswer::Released(released) = &answer {
@@ -407,6 +551,9 @@ impl RequestSecrets {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .insert(label.into(), once);
+                    if waiting.is_some() {
+                        metadata(None);
+                    }
                 }
                 return Ok(answer);
             };
@@ -437,7 +584,7 @@ impl RequestSecrets {
                 .approve_with_metadata(label, target, pending, &metadata)
                 .await?
                 == ConsentOutcome::AnsweredOnce;
-            before_retry().await?;
+            before_retry(Connection::New).await?;
         }
     }
 }

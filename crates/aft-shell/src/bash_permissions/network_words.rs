@@ -413,6 +413,9 @@ mod tests {
             "cat <<EOF > //server/share/a\nx\nEOF",
             "f() { cat //server/share/a; }; f",
             "git ls-remote file://server/share/a",
+            "! if cat //server/share/a; then false; fi",
+            "! for f in a; do cat //server/share/a; done",
+            "true | true | true\ncat //server/share/a",
             "curl FILE:////server/share/a",
             "cat '//wsl$/x/../../server/share/a'",
         ] {

@@ -63,7 +63,6 @@ When an agent needs your approval, a card appears in the Alfonso apps on your de
 | Question | What your answer covers |
 | --- | --- |
 | Read or change files outside the project | This one call, or the shown file or folder until that agent's session ends. |
-| Run a command that works outside the project, or that AFT can't check | This one command. |
 | Run a command outside the sandbox | This one command, with the folders outside the project that the card shows. On macOS and Linux, the card can also offer **Always allow these programs for this project**. |
 | Use a saved secret | The use that the card describes. |
 | Let a Fonso on another of your computers work in a folder here | What the card shows. |
@@ -140,6 +139,8 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 ### Use a secret in a command
 
 An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests on the usual port 443, and only to the web address that the secret is meant for. If AFT couldn't put the value in, the agent sees that in the command's result.
+
+If your company inspects encrypted traffic, it can read these keys, too.
 
 ### Run commands on a build server
 
@@ -221,11 +222,12 @@ On the phone, you answer cards and remove permissions. AFT itself runs on your c
 
 AFT runs in your user account, so AFT itself can open every file that you can open. It limits what it does for an agent:
 
-- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you. A Fonso can read the other checkouts (working copies) of its own Git project without a question. Workers can't.
+- **File tools** work in the project and in the temporary folder. For any other place, AFT asks you, unless you chose `allow` or `refuse` for `/file_access/outside_project`. With `ask`, a worker needs your permission for the temporary folder, too.
+- **Some places are open for reading without a question.** Fonsos and workers can read the downloaded source code of Rust libraries. A Fonso can also read the other checkouts (working copies) of its own Git project, and the folders that you approved for its project. Workers can't. With `refuse`, these places are closed to a Fonso.
 - **Saved logins are closed to sandboxed commands.** They can't open the usual places for passwords and keys. Examples are SSH and GPG keys, and the logins of the GitHub, cloud, Docker, npm, Python, Kubernetes and Cargo tools.
 - **File tools always refuse your saved logins, too:** those of SSH, GPG, AWS, Google Cloud, Azure, GitHub's `gh`, Git, npm, Docker, Kubernetes, Cargo and Python, and `.netrc`. This also counts if you chose `allow` for `/file_access/outside_project` or saved a permission. Searches leave these files out. Edit such a file yourself. Files with the same names inside a project, such as its own `.npmrc`, are not closed.
 - **The most sensitive CortexKit data is closed to file tools:** databases, keys, connection files, saved state and AFT's own storage. They can't change the Message Bus's files. For other files of a module, AFT asks you, as for any place outside the project. To close almost all of the CortexKit data folder, turn on `/sandbox/close_cortexkit_data`.
-- **The CortexKit settings folder is open.** Agents may read and change settings there. If you turned on approval for settings, a change to the settings of a CortexKit module waits for you. Never keep a secret there; use Credential Vault.
+- **The CortexKit settings folder needs your permission.** Agents may read and change settings there after you allow it, or without a question if `/file_access/outside_project` is `allow`. If you turned on approval for settings, a change to the settings of a CortexKit module waits for you instead. Keys and other secrets never belong there; use Credential Vault.
 - **Secrets inside a project are not protected.** An agent can read a file such as `.env` in its own project. To close such a file, add it to `/sandbox/read_deny`. File tools then always refuse it. Commands can't read it either, except at the level Off.
 - **Apps that you connect with MCP Gateway get less.** Their file tools stay inside the project. They have no GitHub tools and no build server, and can never leave the sandbox. They can run a command only if the app itself can ask you and you agree. On macOS, such a command can still read most of your files, but not your saved logins.
 
@@ -281,7 +283,7 @@ The Windows sandbox needs Windows 11, build 26100.9278 or a later 26100 build, o
 On every system:
 
 - **Protect your other projects.** Put the folder that holds them in `/sandbox/write_deny`. Then commands at `credentials` and `standard` can change only their own project in it, and folders that you approved.
-- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network.
+- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network. If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for AFT, commands in the sandbox get the proxy's address without its name and password.
 - **On macOS, and on Linux with bubblewrap, a command in a sandbox can't open apps, files or links on your desktop.**
 - **On macOS, `ps` and `top` don't work in a sandbox.** `pgrep` does.
 - **A project can choose a stricter level than you, never a looser one.**
@@ -404,7 +406,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/file_access/outside_project`
 
-**Access outside the project.** Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. In a shell command, AFT sees only the paths that are written in the command. The sandbox level is the real limit for commands.
+**Access outside the project.** Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.
 
 - **Values:** `allow`, `ask` (Ask me), `refuse`
 - **Default:** `ask`
@@ -467,7 +469,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/sandbox/close_cortexkit_data`
 
-**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder. This doesn't change what shell commands can reach.
+**Keep file tools out of the CortexKit data folder.** When on, file tools refuse every path in the CortexKit data folder. A session can still read its own command output, worker checkouts and the staging folder. A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach.
 
 - **Values:** `true` or `false`
 - **Default:** `false`
@@ -1597,16 +1599,11 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/approvals`
 
-**Approvals.** Settings for AFT approval cards.
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ### `/approvals/card_check`
 
-**Verify it's you for approvals.** Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.
-
-- **Values:** `tap` (Tap to approve), `tap_and_check` (Verify it's you to approve)
-- **Default:** `tap`
-- **Set in:** your user settings only
-- **Applies:** at once
+An old setting. Use the "Verify it's you" switch in the settings of Approvals instead.
 
 ### `/auto_update`
 

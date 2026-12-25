@@ -302,6 +302,9 @@ const COMMANDS: &[&str] = &[
     "X={s}/a.rs; echo set",
     "find {s} -name a.rs",
     "echo \"$(cat {s}/a.rs)\"",
+    "! if cat {s}/a.rs; then false; fi",
+    "true | true | true\ncat {s}/a.rs",
+    "D=sub; N=b; cat {s}/$D/$N.txt",
 ];
 
 /// Calls `name` until it asks nothing more, and returns what went wrong.

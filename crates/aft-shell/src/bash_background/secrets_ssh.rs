@@ -1,8 +1,6 @@
 //! The task runtime owns both the listener and its deferred, session-bound agent.
 
 use super::{git_trust_plan, GIT_CONTEXT};
-#[cfg(unix)]
-use crate::local_secret::ssh_starter::Starter;
 use crate::local_secret::{
     approval,
     caller::CallSession,
@@ -13,6 +11,8 @@ use crate::local_secret::{
     ssh_sources::{SocketAgent, Sources, UnavailableEnrolledKeys},
     trusted_binary,
 };
+#[cfg(unix)]
+use crate::local_secret::{ssh_host_failure::HostFailure, ssh_key_copies, ssh_starter::Starter};
 use crate::sandbox_spawn::SpawnPlan;
 use std::{
     collections::HashMap,
@@ -31,6 +31,8 @@ pub(super) struct Runtime {
     ssh: Option<trusted_binary::TrustedBinary>,
     #[cfg(unix)]
     starter: Option<Arc<Starter>>,
+    #[cfg(unix)]
+    host_failure: HostFailure,
     #[cfg(windows)]
     paths: super::super::persistence::TaskPaths,
     #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -84,6 +86,7 @@ impl Runtime {
     pub(super) fn prepare(
         plan: &mut SpawnPlan,
         call: &crate::local_secret::eligibility::EligibleCall,
+        command: &str,
         environment: &HashMap<String, String>,
         workdir: &Path,
         paths: &super::super::persistence::TaskPaths,
@@ -219,19 +222,26 @@ impl Runtime {
             ssh,
             #[cfg(unix)]
             starter: None,
+            #[cfg(unix)]
+            host_failure: HostFailure::in_output_of(paths.clone()),
             #[cfg(windows)]
             paths: paths.clone(),
             #[cfg(all(unix, any(test, feature = "test-support")))]
             test_login: None,
         };
+        #[cfg(not(unix))]
+        let _ = command;
         #[cfg(unix)]
         let mut runtime = runtime;
+        #[cfg(unix)]
+        let mut keys = ssh_key_copies::named_in(command, &runtime.home, &trust_plan);
         #[cfg(all(unix, any(test, feature = "test-support")))]
         TEST_SETUP.with(|slot| {
             if let Some(setup) = slot.borrow().as_ref() {
                 runtime.home = setup.home.clone();
                 let plan = setup.known_hosts_plan.as_ref().unwrap_or(&runtime.plan);
                 runtime.known_hosts = Arc::new(KnownHosts::read(&setup.home, plan));
+                keys = ssh_key_copies::named_in(command, &setup.home, plan);
                 if let Some((image, login)) = &setup.client {
                     runtime.ssh = Some(image.clone());
                     runtime.plan =
@@ -241,11 +251,11 @@ impl Runtime {
             }
         });
         #[cfg(unix)]
-        if let Some(ssh) = runtime
-            .ssh
-            .as_ref()
-            .filter(|_| plan.local_secret_closes_ssh_folder())
-        {
+        if let (Some(ssh), Some(temp), true) = (
+            &runtime.ssh,
+            plan.temp_dir(),
+            plan.local_secret_closes_ssh_folder(),
+        ) {
             // scp and sftp start the ssh of their own installation. The agent
             // accepts it only if it is the ssh that AFT verified.
             let copying = ["scp", "sftp"]
@@ -253,9 +263,15 @@ impl Runtime {
                 .filter_map(|name| Some((name, trusted(name)?)))
                 .filter(|(_, program)| program.path().parent() == ssh.path().parent())
                 .collect::<Vec<_>>();
-            runtime.starter =
-                Starter::write(&paths.control_dir, &runtime.known_hosts, ssh, &copying)
-                    .map(Arc::new);
+            runtime.starter = Starter::write(
+                &paths.control_dir,
+                temp,
+                &runtime.known_hosts,
+                ssh,
+                &copying,
+                &keys,
+            )
+            .map(Arc::new);
             if let Some(starter) = &runtime.starter {
                 plan.enable_local_secret_files(starter.files())?;
             }
@@ -326,12 +342,27 @@ impl Runtime {
     }
 
     pub(super) fn status(&self) -> Vec<String> {
-        self.backend
+        let refusals = self
+            .backend
             .refusals
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .lines()
-            .to_vec()
+            .unwrap_or_else(|p| p.into_inner());
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut lines = refusals.lines().to_vec();
+        #[cfg(unix)]
+        if !refusals.say_unknown_server() && self.ssh_refused_server() {
+            lines.push(Refusal::SshHostUnknown { host: None }.render());
+        }
+        lines
+    }
+
+    /// Whether an ssh with the copy of the known servers refused its server, so that it
+    /// never asked AFT's agent.
+    #[cfg(unix)]
+    fn ssh_refused_server(&self) -> bool {
+        self.starter
+            .as_ref()
+            .is_some_and(|starter| self.host_failure.printed(|| starter.one_missed_agent()))
     }
 
     pub(super) fn stop(&self) {

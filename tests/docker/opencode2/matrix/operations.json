@@ -32,6 +32,10 @@
     {
       "operation": "bash:host-fallback",
       "classification": "applicable"
+    },
+    {
+      "operation": "bash_write",
+      "classification": "applicable"
     }
   ]
 }

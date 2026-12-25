@@ -93,7 +93,8 @@ fn outside_project_read_and_write_matrix() {
             access_grants::set_mode(&conn, &key, ApprovalMode::Ask).unwrap();
         }
         let _scope = access_policy::scope_guard(Some(key.clone()));
-        let _head = access_policy::linked_worktree::head_scope_guard(role == "head");
+        let _head =
+            access_policy::linked_worktree::head_scope_guard((role == "head").then_some("session"));
         let _route = if role == "plugin" {
             plugin_route(&owner)
         } else {
@@ -140,6 +141,102 @@ fn outside_project_read_and_write_matrix() {
             assert!(f.write().is_ok());
         }
     }
+}
+
+/// A session that stays open: its scope is registered once, and only the
+/// setting changes between the calls.
+#[test]
+fn outside_project_counts_at_once_for_scopes_without_a_stored_mode() {
+    let f = Fixture::new();
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let db = Arc::new(crate::db::DbMutex::new(
+        crate::db::open(&f.ctx.storage_dir().join("aft.db")).unwrap(),
+    ));
+    f.ctx.set_db(db.clone());
+    for role in ["head", "run"] {
+        let key = ScopeKey {
+            owner: "test-owner".into(),
+            scope_ref: role.into(),
+            epoch: 1,
+        };
+        {
+            let conn = db.lock().unwrap();
+            access_grants::register_scope(&conn, &key, None, &f.ctx.config()).unwrap();
+            access_grants::register_agent(&conn, &key, "agent", role == "head").unwrap();
+        }
+        let _scope = access_policy::scope_guard(Some(key));
+        let _route = access_policy::ask_route_guard(Some(consent()));
+        for (setting, mode, code) in [
+            (OutsideProject::Allow, ApprovalMode::FullAccess, None),
+            (
+                OutsideProject::Ask,
+                ApprovalMode::Ask,
+                Some(access_policy::ACCESS_ASK_REQUIRED),
+            ),
+            (
+                OutsideProject::Refuse,
+                ApprovalMode::Ask,
+                Some("path_outside_root"),
+            ),
+        ] {
+            f.set(setting);
+            assert_eq!(f.ctx.access_policy("outside").unwrap().mode, mode);
+            for result in [f.read(), f.write()] {
+                assert_eq!(
+                    result
+                        .err()
+                        .map(|response| response.data["code"].as_str().unwrap().to_owned())
+                        .as_deref(),
+                    code,
+                    "{role} {setting:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The head of a worker can run on another harness, whose own value counts for
+/// it, and an update of the approved settings must reach it at once.
+#[test]
+fn outside_project_of_another_harness_follows_the_approved_settings() {
+    use crate::config_live::{finish_configure, stage_configure_sources, ConfigSources};
+    use crate::config_resolve::ConfigTier;
+    use crate::harness::Harness;
+    use crate::subc_config::ApprovedUser;
+
+    let f = Fixture::new();
+    let tier = |base: &str, pi: &str| ConfigTier {
+        tier: "user".into(),
+        source: "approved settings".into(),
+        doc: serde_json::json!({
+            "file_access": {"outside_project": base},
+            "harnesses": {"pi": {"file_access": {"outside_project": pi}}},
+        })
+        .to_string(),
+    };
+    f.ctx
+        .update_config(|config| config.harness = Some(Harness::Opencode));
+    f.set(OutsideProject::Ask);
+    let current = |harness: Harness| f.ctx.current_outside_project(Some(&harness));
+    // Without recorded settings only the published value is known.
+    assert_eq!(current(Harness::Pi), OutsideProject::Ask);
+
+    let first = tier("ask", "allow");
+    let approved = ApprovedUser::new(first.clone());
+    let config = f.ctx.config();
+    let mut sources = ConfigSources::from_configure(
+        None,
+        config.project_root.as_deref().unwrap(),
+        &[first],
+        &config,
+    );
+    sources.approved_user = Some(approved.clone());
+    stage_configure_sources(sources);
+    finish_configure(&f.ctx, true);
+    assert_eq!(current(Harness::Opencode), OutsideProject::Ask);
+    assert_eq!(current(Harness::Pi), OutsideProject::Allow);
+    approved.replace(tier("allow", "refuse"));
+    assert_eq!(current(Harness::Pi), OutsideProject::Refuse);
 }
 
 #[test]

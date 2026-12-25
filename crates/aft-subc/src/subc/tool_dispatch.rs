@@ -1739,6 +1739,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(&identity_for_run),
             );
+            let _head = call_policy::head_scope_guard(&identity_for_run, bind_trust);
             let _ask_route = crate::access_policy::ask_route_guard(Some(fork_call::ask_route(
                 fork_tool.as_deref(),
                 access_grants::ask_route_for_call(
@@ -1768,6 +1769,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _config_pin = ctx.pin_config();
             let _read_deny = ctx.read_deny_guard();
             let _shares = ctx.network_share_guard(&request_id_for_force);
+            let _own_workspace = ctx.own_workspace_guard();
             // A search is the only call of a confined session that is deferred.
             // It gets the same path checks as a call that is not.
             let admission = if bare_name_for_run == "search" {

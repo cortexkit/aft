@@ -23,6 +23,14 @@ pub fn handle_first_index_search_deferred(
     wait_fields: Option<Arc<std::sync::Mutex<Option<String>>>>,
 ) -> crate::response_finalize::DispatchOutcome {
     use crate::response_finalize::{DispatchOutcome, PendingResponse};
+    // Find out whether a main agent needs a permission before the search leaves
+    // for its own thread: a deferred answer is sent as it is, so the person
+    // would never be asked.
+    if crate::access_policy::linked_worktree::head_session().is_some() {
+        if let Some(response) = super::folder_scope::access_request(req, &ctx) {
+            return DispatchOutcome::Immediate(response);
+        }
+    }
     let request = req.clone();
     let cancellation = crate::executor::current_job_cancellation()
         .unwrap_or_else(crate::executor::JobCancellation::new);
@@ -31,7 +39,7 @@ pub fn handle_first_index_search_deferred(
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let admitted_config = ctx.config();
     let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
+    let ask_route = crate::access_policy::capture_ask_route();
     let io_budget = Some(
         crate::bounded_io::current()
             .unwrap_or_else(|| {
@@ -57,7 +65,7 @@ pub fn handle_first_index_search_deferred(
         test_signals::BEFORE_WAIT.set(before_wait);
         let _owner = aft_base::spend_usage::enter_owner(owner);
         let _io = crate::bounded_io::enter(io_budget);
-        let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+        let _ask_route = ask_route.install();
         let _grant_scope = crate::access_policy::scope_guard(grant_scope);
         let _config_pin = ctx.pin_config_to(admitted_config);
         let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
@@ -237,6 +245,54 @@ mod tests {
             );
             assert_eq!(reply.success, !refused, "{reply:?}");
         }
+    }
+
+    #[test]
+    fn a_heads_first_search_asks_for_a_folder_before_it_is_deferred() {
+        use crate::access_policy::{
+            ask_route_guard, linked_worktree::head_scope_guard, temp, AskRoute, ACCESS_ASK_REQUIRED,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // The folders below lie in the temporary folder, which a head may use.
+        let _temp = temp::override_roots_for_test(Vec::new());
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for folder in [&root, &outside] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("lib.rs"), "fn needle() {}\n").unwrap();
+        }
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(base.join("storage")),
+                ..Default::default()
+            },
+        ));
+        let _route = ask_route_guard(Some(AskRoute::Consent {
+            once: Vec::new(),
+            launch: None,
+        }));
+        let _head = head_scope_guard(Some("head"));
+        let search = |path: &std::path::Path| {
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "head-first-search", "command": "semantic_search",
+                "query": "needle", "path": path,
+            }))
+            .unwrap();
+            handle_first_index_search_deferred(
+                &req,
+                Arc::clone(&ctx),
+                false,
+                Instant::now() + Duration::from_secs(60),
+                None,
+            )
+        };
+        let DispatchOutcome::Immediate(asked) = search(&outside) else {
+            panic!("a deferred answer can't become a card");
+        };
+        assert_eq!(asked.data["code"], ACCESS_ASK_REQUIRED, "{asked:?}");
+        assert!(matches!(search(&root), DispatchOutcome::Deferred(_)));
     }
 }
 

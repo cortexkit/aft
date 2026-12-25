@@ -9,7 +9,12 @@
     "readable": true,
     "commands": [
       {
-        "text": "ls -la src"
+        "text": "ls -la src",
+        "argv": [
+          "ls",
+          "-la",
+          "src"
+        ]
       }
     ],
     "outside": [],

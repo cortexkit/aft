@@ -30,6 +30,7 @@ pub struct FakeVaultScript {
 #[derive(Clone, Debug)]
 pub enum FakeReply {
     Rule(LabelRule),
+    Rules(Vec<LabelRule>),
     ApprovalRequired(ApprovalRequest),
     NotFound(Option<crate::secret::NotFoundReason>),
     Unavailable,
@@ -183,24 +184,30 @@ impl SecretVault for FakeVault {
                 .cloned()
                 .unwrap_or(FakeReply::Unavailable)
         };
+        let answer = match answer {
+            FakeReply::Rule(rule) => FakeReply::Rules(vec![rule]),
+            answer => answer,
+        };
         match answer {
-            FakeReply::Rule(rule) => {
+            FakeReply::Rule(_) => unreachable!("one rule became a list above"),
+            FakeReply::Rules(rules) => {
                 let request = secret_rules::target::RequestTarget {
                     host: target.host.clone(),
                     port: target.port.unwrap_or(443),
                     scheme: &target.scheme,
                     target: &target.path,
                 };
-                if request
-                    .matches(&secret_rules::target::RuleTarget {
-                        host: &rule.host,
-                        port: rule.port,
-                        path_prefix: &rule.path_prefix,
-                    })
-                    .is_err()
-                {
+                let Some(rule) = rules.iter().find(|rule| {
+                    request
+                        .matches(&secret_rules::target::RuleTarget {
+                            host: &rule.host,
+                            port: rule.port,
+                            path_prefix: &rule.path_prefix,
+                        })
+                        .is_ok()
+                }) else {
                     return UseAnswer::NotFound(None);
-                }
+                };
                 self.material_count.fetch_add(1, Ordering::SeqCst);
                 match self.next_material(label) {
                     Some(material) => UseAnswer::Released(ReleasedApiKey::new(

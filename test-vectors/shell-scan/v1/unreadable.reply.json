@@ -9,7 +9,11 @@
     "readable": false,
     "commands": [
       {
-        "text": "eval \"$CMD\""
+        "text": "eval \"$CMD\"",
+        "argv": [
+          "eval",
+          null
+        ]
       }
     ],
     "outside": [],
