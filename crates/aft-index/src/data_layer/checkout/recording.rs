@@ -53,6 +53,25 @@ pub(super) fn changed_members(before: &CheckoutState, after: &CheckoutState) -> 
     changed.into_iter().collect()
 }
 
+/// How many paths [`changed_members`] would list, counted no further than
+/// `limit`.
+pub(super) fn differing_members(a: &CheckoutState, b: &CheckoutState, limit: usize) -> usize {
+    use std::cmp::Ordering;
+    let (a, b) = (a.paths(), b.paths());
+    let (mut i, mut j, mut differing) = (0, 0, 0);
+    while differing < limit && (i < a.len() || j < b.len()) {
+        let order = match (a.get(i), b.get(j)) {
+            (Some(a), Some(b)) => a.path.cmp(&b.path),
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        differing += usize::from(order != Ordering::Equal || !same_member(&a[i], &b[j]));
+        i += usize::from(order != Ordering::Greater);
+        j += usize::from(order != Ordering::Less);
+    }
+    differing
+}
+
 /// Whether two records of one path describe the same member: the same
 /// content, kind, mode and link target, whatever their stat says.
 pub(super) fn same_member(a: &PathRecord, b: &PathRecord) -> bool {

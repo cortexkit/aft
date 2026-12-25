@@ -1,1 +1,0 @@
-- An agent without a project folder can now use its own working folder like any project: files such as `design-tokens.css` or `notes.db` open there without a refusal, and search works with `sandbox.close_cortexkit_data` on. The folder stays protected from every other session.

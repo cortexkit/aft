@@ -1,1 +1,0 @@
-- Hard-linked files stay readable when a protected folder holds tens of thousands of files, as the logs of `gcloud` do.

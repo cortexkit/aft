@@ -29,6 +29,7 @@ pub(super) mod admission_close;
 mod late_results;
 pub(super) use late_results::project_free_custody;
 use late_results::{late_custody_request, run_late_custody};
+mod argument_checker;
 mod attach;
 mod catalog_contract;
 #[cfg(test)]
@@ -497,7 +498,7 @@ static ADMISSION_READY: LazyLock<()> = LazyLock::new(|| {
                             count.set((catalogs, validators + 1));
                         });
                         let validator = schema_memory::measured(|| {
-                            jsonschema::validator_for(&versions::validator_schema(tool))
+                            argument_checker::compile(&versions::validator_schema(tool))
                                 .expect("embedded schemas are valid JSON schemas")
                         });
                         #[cfg(test)]

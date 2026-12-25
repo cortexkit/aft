@@ -276,8 +276,67 @@ fn outside_project_keeps_routes_that_cannot_ask() {
     }
 }
 
+/// OpenCode and Pi ask about outside folders themselves and send what the
+/// person approved with the call. That approval reaches the files below it and
+/// no others, and a project's settings file can't open the rest.
 #[test]
-fn outside_project_static_index_members_still_need_a_grant() {
+fn outside_project_index_members_beyond_a_host_approval_stay_closed() {
+    use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
+    use crate::config_resolve::{resolve_config_for_harness, ConfigTier};
+    use crate::data_layer::host::IndexHost;
+    use crate::harness::Harness;
+
+    let f = Fixture::new();
+    let folder = crate::policy_path::policy_path(f.target.parent().unwrap());
+    let approved = folder.join("approved");
+    std::fs::create_dir(&approved).unwrap();
+    std::fs::write(approved.join("inside.txt"), "approved").unwrap();
+    let beyond = folder.join("outside.txt");
+    let owner = Arc::new(());
+    let _temp = access_policy::temp::override_roots_for_test(Vec::new());
+    let _route = access_policy::ask_route_guard(Some(AskRoute::Plugin {
+        scope: access_policy::plugin::Scope::new(&owner, "session"),
+        once: vec![AccessGrant {
+            path: approved.clone(),
+            kind: GrantKind::Subtree,
+            operation: AccessOperation::Read,
+        }],
+    }));
+    let readable = |path: &std::path::Path| {
+        let check = f
+            .ctx
+            .external_grep_member_check("members", "session", Some(&folder));
+        [check(path, true), check(path, false)]
+    };
+    let settings = |tier: &str| {
+        let doc = r#"{"file_access":{"outside_project":"allow"},"harnesses":{"opencode":{"file_access":{"outside_project":"allow"}}}}"#;
+        let resolved = resolve_config_for_harness(
+            &[ConfigTier {
+                tier: tier.into(),
+                source: "settings file".into(),
+                doc: doc.into(),
+            }],
+            Some(&Harness::Opencode),
+        );
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        f.set(resolved.config.file_access.outside_project);
+    };
+    f.set(OutsideProject::Ask);
+    assert_eq!(readable(&approved.join("inside.txt")), [true, true]);
+    assert_eq!(readable(&beyond), [false, false]);
+    settings("project");
+    assert_eq!(readable(&beyond), [false, false]);
+    settings("user");
+    assert_eq!(readable(&beyond), [true, true]);
+    assert_eq!(readable(&approved.join("inside.txt")), [true, true]);
+}
+
+/// Files that a call finds by itself in an index. `allow` opens them by name
+/// and by a live check, as a saved grant would, and protected and denied
+/// files stay closed.
+/// Under `ask` a one-time approval has to cover them.
+#[test]
+fn outside_project_index_members_open_under_allow_and_need_a_grant_under_ask() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
     use crate::data_layer::host::IndexHost;
 
@@ -286,19 +345,38 @@ fn outside_project_static_index_members_still_need_a_grant() {
     let owner = Arc::new(());
     let _temp = access_policy::temp::override_roots_for_test(Vec::new());
     let _route = plugin_route(&owner);
-    for setting in [OutsideProject::Ask, OutsideProject::Allow] {
+    let assert_reads = |setting, by_name, readable| {
         f.set(setting);
         let policy = f.ctx.access_policy("members").unwrap();
         assert_eq!(
             f.ctx.static_read_decision("members", &policy, &identity),
-            None
+            by_name,
+            "{setting:?}"
         );
         let check = f
             .ctx
             .external_grep_member_check("members", "session", identity.parent());
-        assert!(!check(&identity, true), "static read under {setting:?}");
-        assert!(!check(&identity, false), "live read under {setting:?}");
+        for single_name in [true, false] {
+            assert_eq!(
+                check(&identity, single_name),
+                readable,
+                "{setting:?}, single name: {single_name}"
+            );
+        }
+    };
+    assert_reads(OutsideProject::Ask, None, false);
+    assert_reads(OutsideProject::Allow, Some(true), true);
+    {
+        // A route that can't ask keeps its refusal under `allow`.
+        let _route = access_policy::ask_route_guard(Some(AskRoute::Deny));
+        assert_reads(OutsideProject::Allow, None, false);
     }
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.push(f.target.clone()));
+    assert_reads(OutsideProject::Allow, Some(false), false);
+    f.ctx
+        .update_config(|config| config.sandbox.read_deny.clear());
+    f.set(OutsideProject::Ask);
     let _approved = access_policy::ask_route_guard(Some(AskRoute::Plugin {
         scope: access_policy::plugin::Scope::new(&owner, "session"),
         once: vec![AccessGrant {

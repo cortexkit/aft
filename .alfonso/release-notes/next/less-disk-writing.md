@@ -1,0 +1,1 @@
+- AFT writes less to the disk and makes the drive flush far less often, most of all while many commands run that may write on GitHub as a bot.

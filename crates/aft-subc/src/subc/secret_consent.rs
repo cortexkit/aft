@@ -25,7 +25,7 @@
 //! why [`CallScopes`] holds plain data rather than borrowing a route.
 
 use super::{carrier_read_only, flow_read, tool_provider, RouteIdentity};
-use crate::secret::consent::{CancellationReason, CardKey};
+use crate::secret::consent::{CancellationReason, CardKey, Detached};
 use crate::secret::eligibility::{alfonso_of_kind, COMMAND_SCOPE_KINDS};
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::secret::file_consent;
@@ -682,8 +682,22 @@ mod sealed_text_transport_tests {
 pub struct SubcSecretConsent {
     pub transport: Arc<dyn super::consent::ConsentTransport>,
     pub runtime: tokio::runtime::Handle,
-    pub cards:
-        tokio::sync::Mutex<std::collections::HashMap<CardKey, Arc<tokio::sync::Mutex<Card>>>>,
+    pub cards: tokio::sync::Mutex<std::collections::HashMap<CardKey, Arc<CardSlot>>>,
+}
+
+/// A card and, once it is filed, its id. The wait for an answer locks the card
+/// for minutes, so the id can be read without that lock.
+pub struct CardSlot {
+    card: tokio::sync::Mutex<Card>,
+    filed: tokio::sync::watch::Sender<Option<String>>,
+}
+
+impl std::ops::Deref for CardSlot {
+    type Target = tokio::sync::Mutex<Card>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.card
+    }
 }
 
 pub struct Card {
@@ -698,6 +712,15 @@ pub struct Card {
 pub fn consent_unavailable(detail: &str) -> ConsentOutcome {
     ConsentOutcome::Unavailable {
         detail: detail.into(),
+    }
+}
+
+/// The only part of a failed call that may be logged.
+fn error_code(error: &super::consent::ConsentError) -> &str {
+    match error {
+        super::consent::ConsentError::Refused { code, .. } => code,
+        super::consent::ConsentError::ScopeGone(_) => "scope_gone",
+        super::consent::ConsentError::Unavailable(_) => "unavailable",
     }
 }
 
@@ -914,25 +937,19 @@ impl SubcSecretConsent {
         ConsentOutcome::Cancelled
     }
 
-    pub async fn file_cancellable(
-        &self,
-        request: &SecretConsentRequest,
-        hold: Duration,
-        cancel: Option<&crate::secret::consent::Cancellation>,
-    ) -> ConsentOutcome {
-        let key = CardKey(request.scope.clone(), request.request_id.clone());
-        let entry = {
-            let mut cards = self.cards.lock().await;
-            cards.retain(|_, card| {
-                Arc::strong_count(card) > 1
-                    || card
-                        .try_lock()
-                        .is_ok_and(|card| tokio::time::Instant::now() < card.expiry)
-            });
-            cards
-                .entry(key.clone())
-                .or_insert_with(|| {
-                    Arc::new(tokio::sync::Mutex::new(Card {
+    async fn slot(&self, key: &CardKey, request: &SecretConsentRequest) -> Arc<CardSlot> {
+        let mut cards = self.cards.lock().await;
+        cards.retain(|_, card| {
+            Arc::strong_count(card) > 1
+                || card
+                    .try_lock()
+                    .is_ok_and(|card| tokio::time::Instant::now() < card.expiry)
+        });
+        cards
+            .entry(key.clone())
+            .or_insert_with(|| {
+                Arc::new(CardSlot {
+                    card: tokio::sync::Mutex::new(Card {
                         expiry: tokio::time::Instant::now()
                             + Duration::from_millis(request.expires_at_ms.map_or(
                                 600_000,
@@ -947,10 +964,116 @@ impl SubcSecretConsent {
                         answered: None,
                         warned_unreadable: false,
                         bus_watch: None,
-                    }))
+                    }),
+                    filed: Default::default(),
                 })
-                .clone()
+            })
+            .clone()
+    }
+
+    /// The id of the card for `request`. A command can end while the card is
+    /// still being filed, so this waits for the filing.
+    async fn filed_id(&self, request: &SecretConsentRequest) -> Option<String> {
+        let key = CardKey(request.scope.clone(), request.request_id.clone());
+        let mut filed = self.slot(&key, request).await.filed.subscribe();
+        let id = tokio::time::timeout(SECRET_CONSENT_TIMEOUT, filed.wait_for(Option::is_some))
+            .await
+            .ok()?
+            .ok()?
+            .clone();
+        id
+    }
+
+    async fn detach_card(&self, request: &SecretConsentRequest) -> Detached {
+        if !self
+            .transport
+            .tells_late_answers(SECRET_CONSENT_TIMEOUT)
+            .await
+        {
+            return Detached::Unsupported;
+        }
+        let Some(id) = self.filed_id(request).await else {
+            crate::slog_warn!(
+                "secret consent detach skipped, the card was never filed: request_id={:?}",
+                request.request_id
+            );
+            return Detached::Unsupported;
         };
+        let reply = self
+            .call(
+                request,
+                "consent.detach",
+                serde_json::json!({"elicitation_id": id}),
+                SECRET_CONSENT_TIMEOUT,
+            )
+            .await;
+        let failure = match &reply {
+            Ok(card) if card["detached"] == true => {
+                crate::slog_info!(
+                    "secret consent card detached, a late answer goes to the chat: request_id={:?} card_id={id:?}",
+                    request.request_id
+                );
+                return Detached::Confirmed;
+            }
+            // A card that the person just answered comes back as it is.
+            Ok(card) => match decode_secret_record(card, &request.request_id) {
+                outcome @ (ConsentOutcome::Answered
+                | ConsentOutcome::AnsweredOnce
+                | ConsentOutcome::Declined
+                | ConsentOutcome::Expired
+                | ConsentOutcome::Cancelled) => return Detached::Settled(outcome),
+                _ => "unreadable_reply",
+            },
+            Err(error) => error_code(error),
+        };
+        crate::slog_warn!(
+            "secret consent detach failed, the card stays open: code={failure} request_id={:?} card_id={id:?}",
+            request.request_id
+        );
+        Detached::Failed
+    }
+
+    /// File the same card again: Cingulate knows it by its content, keeps the
+    /// one card, and no longer reports its answer to the chat.
+    async fn refile_card(&self, request: &SecretConsentRequest) {
+        let known = self.filed_id(request).await;
+        let reply = self
+            .call(
+                request,
+                "consent.request",
+                crate::secret::request_params(request),
+                SECRET_CONSENT_TIMEOUT,
+            )
+            .await;
+        let failure = match &reply {
+            Ok(reply) => match decode_secret_elicitation(reply) {
+                Some(id) if Some(id) == known.as_deref() => return,
+                // The first card has just ended, and its answer reaches the
+                // command. Don't ask the person a second time.
+                Some(id) => {
+                    log_secret_card(request, id, None);
+                    return self
+                        .withdraw_card(request, id, CancellationReason::Cancelled)
+                        .await;
+                }
+                None => "unreadable_reply",
+            },
+            Err(error) => error_code(error),
+        };
+        crate::slog_warn!(
+            "secret consent card not taken back, its answer also goes to the chat: code={failure} request_id={:?}",
+            request.request_id
+        );
+    }
+
+    pub async fn file_cancellable(
+        &self,
+        request: &SecretConsentRequest,
+        hold: Duration,
+        cancel: Option<&crate::secret::consent::Cancellation>,
+    ) -> ConsentOutcome {
+        let key = CardKey(request.scope.clone(), request.request_id.clone());
+        let entry = self.slot(&key, request).await;
         let mut card = entry.lock().await;
         if card.statement != request.statement_b64url {
             return consent_unavailable("Cingulate could not file the secret-use card");
@@ -990,11 +1113,7 @@ impl SubcSecretConsent {
                     // line is the only record of why no card reached the phone.
                     // Log the code alone: a refusal message can quote request
                     // fields, and the label, host and scope identify the call.
-                    let code = match &error {
-                        super::consent::ConsentError::Refused { code, .. } => code.as_str(),
-                        super::consent::ConsentError::ScopeGone(_) => "scope_gone",
-                        super::consent::ConsentError::Unavailable(_) => "unavailable",
-                    };
+                    let code = error_code(&error);
                     crate::slog_warn!(
                         "secret consent filing refused: code={code} request_id={} scope={:?}",
                         request.request_id,
@@ -1022,6 +1141,7 @@ impl SubcSecretConsent {
                     .await;
             };
             card.elicitation = Some(id.to_owned());
+            entry.filed.send_replace(Some(id.to_owned()));
             log_secret_card(request, id, None);
             card.bus_watch = Some(crate::late_result_bus::readers::watch_card(id));
             card.answered = None;
@@ -1243,6 +1363,20 @@ impl crate::secret::SecretConsentTransport for SubcSecretConsent {
             Ok(_) => consent_unavailable("secret consent cannot block a single-threaded runtime"),
             Err(_) => self.runtime.block_on(future),
         }
+    }
+
+    fn detach(
+        self: Arc<Self>,
+        request: SecretConsentRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Detached> + Send>> {
+        Box::pin(async move { self.detach_card(&request).await })
+    }
+
+    fn wait_again(
+        self: Arc<Self>,
+        request: SecretConsentRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async move { self.refile_card(&request).await })
     }
 
     fn forget_expired(

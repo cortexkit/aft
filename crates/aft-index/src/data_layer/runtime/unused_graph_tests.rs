@@ -122,3 +122,232 @@ fn a_worker_root_without_a_published_index_builds_at_its_bind() {
     let handle = DataCheckout::open_bound(&root, storage.path(), None, Planes::ALL, false).unwrap();
     wait_until(|| handle.checkout().status().callgraph == PlaneStatus::Ready);
 }
+
+/// A repository whose main folder is published, and a new worktree of it that
+/// adds a file, changes one and removes one.
+struct NewWorktree {
+    root: PathBuf,
+    storage: PathBuf,
+    _main: Arc<DataCheckout>,
+    _sandbox: tempfile::TempDir,
+}
+
+const DIFFERING: usize = 3;
+
+impl NewWorktree {
+    fn new() -> Self {
+        let sandbox = tempfile::tempdir().unwrap();
+        let folder = std::fs::canonicalize(sandbox.path()).unwrap();
+        let (main, root) = (folder.join("main"), folder.join("worker"));
+        let storage = folder.join("store");
+        std::fs::create_dir_all(main.join("src")).unwrap();
+        std::fs::write(main.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(main.join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        for name in 0..16 {
+            let text = format!("pub fn call{name}() {{ crate::target(); }}\n");
+            std::fs::write(main.join(format!("src/file{name}.rs")), text).unwrap();
+        }
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(["-c", "user.name=AFT Test"])
+                .args(["-c", "user.email=aft@example.test"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(&main)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "Initial commit"]);
+        // Named from the main folder: Git refuses the `\\?\` form of a canonical
+        // Windows path here.
+        git(&["worktree", "add", "--detach", "../worker"]);
+        let main = DataCheckout::open(&main, &storage, None).unwrap();
+        assert!(matches!(
+            main.fresh_view(Duration::from_secs(60)),
+            Fresh::Ready(_)
+        ));
+        wait_until(|| !main.work.running());
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn target() {}\npub fn more() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/added.rs"),
+            "pub fn added() { crate::more(); }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("src/file0.rs")).unwrap();
+        Self {
+            root,
+            storage,
+            _main: main,
+            _sandbox: sandbox,
+        }
+    }
+
+    fn open(&self, background_refresh: bool) -> Arc<DataCheckout> {
+        DataCheckout::open_bound(
+            &self.root,
+            &self.storage,
+            None,
+            Planes::ALL,
+            background_refresh,
+        )
+        .unwrap()
+    }
+
+    /// Opened for a worker, with its first build over.
+    fn opened_by_a_worker(&self) -> Arc<DataCheckout> {
+        let handle = self.open(false);
+        wait_until(|| handle.checkout().status().callgraph_published && !handle.work.running());
+        self.assert_left(&handle);
+        handle
+    }
+
+    fn resolutions(&self) -> usize {
+        crate::data_layer::checkout::source_work_for_test(&self.root).resolutions
+    }
+
+    fn assert_left(&self, handle: &DataCheckout) {
+        assert_left_pending(handle);
+        assert_eq!(handle.checkout().status().callgraph_pending, DIFFERING);
+        assert_eq!(self.resolutions(), 0, "nobody asked for the call graph");
+        let view = handle.view().unwrap();
+        let state = view.current_state();
+        assert!(state.get(b"src/added.rs").is_some() && state.get(b"src/file0.rs").is_none());
+    }
+
+    fn assert_current(&self, handle: &DataCheckout) {
+        wait_until(|| handle.checkout().status().callgraph == PlaneStatus::Ready);
+        let view = handle.view().unwrap();
+        assert!(view.callgraph_has_file("src/added.rs"));
+        assert!(!view.callgraph_has_file("src/file0.rs"));
+    }
+}
+
+#[test]
+fn a_new_worktree_of_workers_resolves_its_graph_for_the_first_reader() {
+    let worktree = NewWorktree::new();
+    let handle = worktree.opened_by_a_worker();
+    bind_again(&handle);
+    worktree.assert_left(&handle);
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    worktree.assert_current(&handle);
+    assert_eq!(refreshes(&handle), 1);
+}
+
+#[test]
+fn a_new_worktree_embeds_the_files_whose_graph_it_left_pending() {
+    let worktree = NewWorktree::new();
+    let _model = crate::data_layer::meaning::fill_with_constant_vectors_for_test(&worktree.root, 2);
+    let hold = hold_builds_for_test(&worktree.root);
+    let handle = worktree.open(false);
+    handle.configure_meaning(Some(&crate::config::SemanticBackendConfig::default()));
+    drop(hold);
+    let coverage = || match handle.meaning_status() {
+        MeaningState::Serving { snapshot, .. } => {
+            let coverage = snapshot.coverage();
+            Some((coverage.files, coverage.files_embedded))
+        }
+        _ => None,
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !coverage().is_some_and(|(files, embedded)| files > 0 && files == embedded) {
+        assert!(Instant::now() < deadline, "{:?}", coverage());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Every source file, the added one included.
+    let sources = std::fs::read_dir(worktree.root.join("src")).unwrap();
+    assert!(coverage().unwrap().0 >= sources.count(), "{:?}", coverage());
+    wait_until(|| !handle.work.running());
+    worktree.assert_left(&handle);
+}
+
+#[test]
+fn a_restart_finds_the_files_a_new_worktree_left_pending() {
+    let worktree = NewWorktree::new();
+    drop(worktree.opened_by_a_worker());
+    let handle = worktree.opened_by_a_worker();
+    assert!(matches!(
+        handle.fresh_view(Duration::from_secs(60)),
+        Fresh::Ready(_)
+    ));
+    worktree.assert_current(&handle);
+}
+
+#[test]
+fn a_reader_during_a_new_worktrees_build_gets_its_graph() {
+    let read = |handle: &Arc<DataCheckout>| {
+        let reader = Arc::clone(handle);
+        let read = std::thread::spawn(move || {
+            matches!(reader.fresh_view(Duration::from_secs(60)), Fresh::Ready(_))
+        });
+        wait_until(|| handle.checkout().graph_was_read());
+        read
+    };
+    // Before the build starts: the build itself resolves the graph.
+    let worktree = NewWorktree::new();
+    let hold = hold_builds_for_test(&worktree.root);
+    let handle = worktree.open(false);
+    let reader = read(&handle);
+    drop(hold);
+    assert!(reader.join().unwrap());
+    worktree.assert_current(&handle);
+
+    // Once the build has left the files pending, and still runs.
+    let worktree = NewWorktree::new();
+    let hold = crate::data_layer::checkout::hold_build_publication_for_test(&worktree.root);
+    let handle = worktree.open(false);
+    hold.wait_until_held();
+    assert_eq!(worktree.resolutions(), 0);
+    let reader = read(&handle);
+    drop(hold);
+    assert!(reader.join().unwrap());
+    worktree.assert_current(&handle);
+}
+
+#[test]
+fn a_session_that_joins_a_new_worktree_of_workers_gets_its_graph_at_once() {
+    // Before the build, while it runs with the files left pending, and after.
+    let before = NewWorktree::new();
+    let hold = hold_builds_for_test(&before.root);
+    let handle = before.open(false);
+    handle.set_background_refresh(true);
+    drop(hold);
+    before.assert_current(&handle);
+
+    let during = NewWorktree::new();
+    let hold = crate::data_layer::checkout::hold_build_publication_for_test(&during.root);
+    let handle = during.open(false);
+    hold.wait_until_held();
+    assert_eq!(during.resolutions(), 0);
+    handle.set_background_refresh(true);
+    drop(hold);
+    during.assert_current(&handle);
+
+    let after = NewWorktree::new();
+    let handle = after.opened_by_a_worker();
+    handle.set_background_refresh(true);
+    after.assert_current(&handle);
+}
+
+#[test]
+fn a_new_worktree_of_another_session_resolves_its_graph_in_its_first_build() {
+    let worktree = NewWorktree::new();
+    let handle = worktree.open(true);
+    worktree.assert_current(&handle);
+    wait_until(|| !handle.work.running());
+    assert_eq!(refreshes(&handle), 0);
+    assert_eq!(
+        handle.checkout().changed_paths(),
+        0,
+        "published by the build"
+    );
+}

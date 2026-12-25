@@ -43,11 +43,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: beta-pin-gate
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          folder: linux-dev
 
       - uses: ./.github/actions/setup-bun
         with:

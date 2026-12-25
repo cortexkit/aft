@@ -54,10 +54,6 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_INCREMENTAL: "0"
-  # Preserve the compiler cache daemon and its statistics between build steps.
-  SCCACHE_IDLE_TIMEOUT: "0"
-  # Other refs and the soak can still read main's shared compiler cache.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && inputs.cache_write && 'READ_WRITE' || 'READ_ONLY' }}
   AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
   AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}
   # Line tables retain named frames for the native backtrace/dSYM probes without
@@ -65,7 +61,6 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_PROFILE_TEST_DEBUG: line-tables-only
   AFT_CACHE_FEATURES: wasm-grammars,test-hooks
-  AFT_CACHE_PROFILE: test
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -79,13 +74,8 @@ jobs:
     name: Cargo test archive (Linux)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
-    # Warm builds from main's cache take 16-19 minutes. A run whose crate
-    # layout or manifests differ from main's cache key compiles cold and needs
-    # about 26-30 minutes on this runner, so the budget covers a cold build.
+    # Without stored dependencies a slow runner needs 26-30 minutes.
     timeout-minutes: 45
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
 
@@ -102,26 +92,17 @@ jobs:
           python3 scripts/check-path-deps.py
           python3 scripts/check-path-deps.py --self-test
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
       - uses: ./.github/actions/setup-nextest
 
-      - uses: ./.github/actions/workspace-cache-restore
-        id: workspace-cache
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: linux-archive
+          folder: linux-dev
 
       - name: Build nextest archive (Linux Rust suite)
-        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --cargo-message-format json --archive-file "$LINUX_NEXTEST_ARCHIVE" > "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
+        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
-
-      - name: Verify the Cargo archive build's freshness
-        run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
       - name: Stage the fake LSP server for archive shards
         run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
@@ -152,19 +133,11 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - uses: ./.github/actions/workspace-cache-save
-        with:
-          key: ${{ steps.workspace-cache.outputs.key }}
-          hit: ${{ steps.workspace-cache.outputs.hit }}
-
   unit-linux-native-inputs:
     name: Audit native Rust inputs (Linux)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -173,15 +146,11 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
       - uses: ./.github/actions/setup-nextest
-      - uses: ./.github/actions/workspace-cache-restore
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: linux-archive
+          folder: linux-dev
       - name: Audit native compiler inputs (Linux)
         run: |
           cargo test --locked --workspace --no-run --features wasm-grammars,test-hooks --message-format=json > "$RUNNER_TEMP/aft-engine-build.jsonl"
@@ -217,9 +186,6 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -228,15 +194,11 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
       - uses: ./.github/actions/setup-nextest
-      - uses: ./.github/actions/workspace-cache-restore
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: linux-archive
+          folder: linux-dev
       - name: Engine source and shell registration guards (default features)
         run: |
           output="$RUNNER_TEMP/engine-source-guards.txt"
@@ -405,9 +367,6 @@ jobs:
     # unit suites). 35 left about five minutes of margin, and a slow runner on
     # 18 Dec was cancelled at 35 while its conformance tests were still passing.
     timeout-minutes: 45
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
 
@@ -419,19 +378,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-conformance-dev-test-wasm-timing-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-dev
 
       - uses: ./.github/actions/setup-nextest
 
@@ -460,19 +410,18 @@ jobs:
       - name: Bun lint
         run: bun run lint
 
-      - name: CI workflow and compiler-cache invariant guards
+      - name: CI workflow and stored-dependency invariant guards
         run: |
-          bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
-          python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
@@ -587,25 +536,17 @@ jobs:
     name: Real-daemon tool-provider tests (Linux)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 19
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
+    # Usually 10 minutes; fetching the code from GitHub alone has taken 10 more.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-linux-real-daemon
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-dev
       - uses: ./.github/actions/setup-nextest
       - name: Run ignored real-daemon tool-provider tests
         run: bash scripts/ci-real-daemon-tests.sh
@@ -650,13 +591,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-plugin-e2e-dev-wasm
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-dev
       - uses: ./.github/actions/setup-bun
         with:
           bun-version-file: .bun-version
@@ -768,13 +706,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-worker-landlock-dev-test-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-dev
       - name: Build real AFT for the worker-read jail gate
         run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
       - name: Run worker broker host policy and rendered socket rule regressions
@@ -848,13 +783,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-sandbox-landlock-dev-test-wasm-timing-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-dev
 
       - name: Build aft binary for sandbox probes
         run: cargo build --features wasm-grammars -p agent-file-tools --bin aft
@@ -892,8 +824,6 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_PROFILE_CI_STORM_LTO: "false"
     steps:
       - uses: actions/checkout@v5
@@ -902,19 +832,10 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-storm-ci-storm-off-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: linux-ci-storm
 
       - uses: ./.github/actions/setup-nextest
 
@@ -926,26 +847,12 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_PROFILE_CI_STORM_LTO: thin
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-storm-ci-storm-thin-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
       - uses: ./.github/actions/setup-nextest
       - uses: ./.github/actions/storm-suite
 
@@ -965,9 +872,6 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
 
@@ -976,20 +880,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-msrv-dev-check-wasm-hooks
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # Library and binaries as shipped (no test hooks), then every target
       # with the hooks the test suites need.
@@ -1004,9 +894,6 @@ jobs:
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -1018,20 +905,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-posix
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-windows-gnu-test-check
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       - name: Check Windows GNU workspace test targets
         run: cargo check --locked --target x86_64-pc-windows-gnu --tests --workspace --features test-hooks
@@ -1068,9 +941,6 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 80
     env:
-      SCCACHE_IDLE_TIMEOUT: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -1098,23 +968,12 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
       - uses: ./.github/actions/setup-nextest
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: macos-dev
 
       # Split compilation as well as archive contents: a nextest filter alone
       # still builds the large lib/bin harnesses owned by the other archive jobs.
@@ -1169,9 +1028,6 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 140
     env:
-      SCCACHE_IDLE_TIMEOUT: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       # Non-incremental Cargo builds default to 16 codegen units. Split the
       # large library harness more finely without changing dependency profiles,
@@ -1203,23 +1059,12 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
       - uses: ./.github/actions/setup-nextest
 
-      - uses: ./.github/actions/workspace-cache-restore
-        id: workspace-cache
-        env:
-          AFT_CACHE_BUILD_CONFIG: ${{ env.LIBTEST_CARGO_CONFIG }}
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: macos-libtest
-          lib-only: "true"
+          folder: macos-dev
 
       - name: Build nextest archive (macOS lib tests)
         # The selected integration probe makes Cargo build the real aft CLI.
@@ -1232,7 +1077,7 @@ jobs:
           }
           trap report_timing EXIT
           # Native time reports resident-memory and paging counters for the build.
-          /usr/bin/time -l cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace --lib --test sandbox_launch_probe -E 'kind(lib)' --config "$LIBTEST_CARGO_CONFIG" --timings --cargo-message-format json --archive-file "$MACOS_LIBTEST_ARCHIVE" > "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
+          /usr/bin/time -l cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace --lib --test sandbox_launch_probe -E 'kind(lib)' --config "$LIBTEST_CARGO_CONFIG" --timings --archive-file "$MACOS_LIBTEST_ARCHIVE"
         env:
           MACOS_LIBTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
 
@@ -1245,9 +1090,6 @@ jobs:
           name: macos-libtest-timings
           path: target/cargo-timings/
           if-no-files-found: error
-
-      - name: Verify the Cargo archive build's freshness
-        run: python3 scripts/ci-workspace-cache.py verify --log "$RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
       - name: Capture lib source inventory
         run: cargo nextest list --features wasm-grammars --workspace --lib --features test-hooks --profile gate -T json --cargo-quiet --config "$LIBTEST_CARGO_CONFIG" > "$AFT_CI_ARCHIVE_DIR/macos-libtest-inventory.json"
@@ -1276,11 +1118,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - uses: ./.github/actions/workspace-cache-save
-        with:
-          key: ${{ steps.workspace-cache.outputs.key }}
-          hit: ${{ steps.workspace-cache.outputs.hit }}
-
   unit-macos-native-checks:
     # Each check runs on its own runner so neither blocks archive upload.
     name: ${{ matrix.check == 'inputs' && 'Audit native Rust inputs (macOS)' || 'Serial backtrace probe (macOS)' }}
@@ -1292,8 +1129,6 @@ jobs:
       matrix:
         check: [inputs, backtrace]
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
       LIBTEST_CARGO_CONFIG: profile.test.package.agent-file-tools.codegen-units=256
     steps:
@@ -1317,18 +1152,11 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
       - uses: ./.github/actions/setup-nextest
-      - uses: ./.github/actions/workspace-cache-restore
-        env:
-          AFT_CACHE_BUILD_CONFIG: ${{ env.LIBTEST_CARGO_CONFIG }}
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: macos-libtest
-          lib-only: "true"
+          folder: macos-dev
       - name: Audit native compiler inputs (macOS)
         if: matrix.check == 'inputs'
         run: |
@@ -1347,9 +1175,6 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 75
     env:
-      SCCACHE_IDLE_TIMEOUT: "0"
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -1377,23 +1202,12 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
       - uses: ./.github/actions/setup-nextest
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: macos-dev
 
       - name: Build nextest archive (macOS bin tests)
         # Keep the real CLI alongside the binary test harness without compiling
@@ -1671,8 +1485,6 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 70
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     strategy:
       fail-fast: false
@@ -1704,14 +1516,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1778,8 +1582,6 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 70
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -1807,21 +1609,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: macos-dev
 
       - uses: ./.github/actions/setup-nextest
 
@@ -1875,8 +1666,6 @@ jobs:
     # Leave room for a cold Cargo build followed by conformance and Bun tests.
     timeout-minutes: 95
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -1909,21 +1698,10 @@ jobs:
           python3 scripts/check-path-deps.py
           python3 scripts/check-path-deps.py --self-test
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        if: runner.environment == 'github-hosted'
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        if: runner.environment == 'github-hosted'
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-macos
-          cache-bin: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: macos-dev
 
       - uses: ./.github/actions/setup-nextest
 
@@ -2049,12 +1827,9 @@ jobs:
     name: Cargo test archive (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    # Leave room for cold builds when main's target cache cannot be restored.
+    # Leave room for a build without stored dependencies.
     timeout-minutes: 60
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -2085,29 +1860,18 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-        with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
       - uses: ./.github/actions/setup-nextest
 
-      - uses: ./.github/actions/workspace-cache-restore
-        id: workspace-cache
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: ${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}
+          folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
 
       - name: Build nextest archive (Windows Rust suite)
-        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --cargo-message-format json --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE" > "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
+        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
         shell: pwsh
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
-
-      - name: Verify the Cargo archive build's freshness
-        run: python scripts/ci-workspace-cache.py verify --log "$env:RUNNER_TEMP/workspace-cache-cargo.jsonl"
 
       - name: Stage the fake LSP server for archive shards
         if: runner.environment == 'github-hosted'
@@ -2156,20 +1920,12 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
-      - uses: ./.github/actions/workspace-cache-save
-        with:
-          key: ${{ steps.workspace-cache.outputs.key }}
-          hit: ${{ steps.workspace-cache.outputs.hit }}
-
   unit-windows-native-inputs:
     name: Audit native Rust inputs (Windows)
     if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -2194,17 +1950,11 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-        with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
       - uses: ./.github/actions/setup-nextest
-      - uses: ./.github/actions/workspace-cache-restore
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          lane: ${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}
+          folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
       - name: Audit native engine compiler inputs (Windows)
         shell: pwsh
         run: |
@@ -2283,9 +2033,6 @@ jobs:
     # passing shard off mid-run.
     timeout-minutes: 30
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     strategy:
       fail-fast: false
@@ -2320,14 +2067,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-        with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
 
       - uses: ./.github/actions/setup-nextest
 
@@ -2395,16 +2134,10 @@ jobs:
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
-    # On x64 the gate itself takes about 18 minutes, and a main run then saves
-    # the Rust cache in a post step, which ran past a 20-minute limit.
-    # On arm64, main runs took 26 to 29 minutes with that save, and one passed
-    # its tests and was then cancelled at 30 minutes while finishing. On x64 the
-    # same happened at 25 minutes when no build results were stored.
+    # Without stored dependencies, x64 jobs that had passed their tests were
+    # cancelled at 25 minutes and arm64 jobs at 30 minutes.
     timeout-minutes: 40
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -2435,21 +2168,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
-          shared-key: unit-windows-cargo
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
 
       # The gate script checks for cargo-nextest before running any phase.
       - uses: ./.github/actions/setup-nextest
@@ -2587,9 +2309,6 @@ jobs:
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 45
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -2619,21 +2338,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-        with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
 
       # Library and binaries as shipped (no test hooks), then every target
       # with the hooks the test suites need. pwsh doesn't stop on a failing
@@ -2684,14 +2388,11 @@ jobs:
     name: Bash permission e2e (Windows)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
-    # A change low in the crate stack misses the compiler cache, and the arm64
-    # runner then spends about 16 minutes building aft before the tests start.
+    # Without stored dependencies the arm64 runner spends about 16 minutes
+    # building aft before the tests start.
     timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_GHA_VERSION: ${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}
-      RUSTC_WRAPPER: sccache
       CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
@@ -2722,20 +2423,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          version: ${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: runner.environment == 'github-hosted'
-        with:
-          prefix-key: ${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && inputs.cache_write }}
+          folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
 
       - name: Install workspace deps
         uses: ./.github/actions/bun-install-retry

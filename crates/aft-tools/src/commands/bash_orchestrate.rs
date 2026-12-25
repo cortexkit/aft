@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::bash_background::registry::remote::{RemotePhase, RemoteProgress};
 use crate::bash_background::registry::{BgTaskSnapshot, HardKillDeadline, HardKillSource};
-use crate::bash_background::{app_launch_block, BashHintNames};
+use crate::bash_background::{sandbox_refusal, BashHintNames};
 use crate::bash_rewrite::bash_hints::split_reply_tail;
 use crate::context::AppContext;
 use crate::protocol::BgTaskStatus;
@@ -1438,9 +1438,12 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
             }
-            if snapshot.app_launch_blocked {
-                app_launch_block::append_notice(&mut output, None);
-            }
+            sandbox_refusal::append_notices(
+                &mut output,
+                snapshot.app_launch_blocked,
+                snapshot.missed_login,
+                None,
+            );
             push_line(&mut output, &task_line);
             // Formatting may add exit diagnostics, which are not command output lines.
             if !output.is_empty() && !output.ends_with('\n') {
@@ -1453,9 +1456,12 @@ fn finished_reply(request_id: &str, snapshot: BgTaskSnapshot, service: bool) -> 
             if let Some(refusal) = &snapshot.sudo_refusal {
                 refusal.append_notice(&mut output, None);
             }
-            if snapshot.app_launch_blocked {
-                app_launch_block::append_notice(&mut output, None);
-            }
+            sandbox_refusal::append_notices(
+                &mut output,
+                snapshot.app_launch_blocked,
+                snapshot.missed_login,
+                None,
+            );
             push_line(&mut output, &task_line);
             (output, None)
         };
@@ -1978,6 +1984,7 @@ mod tests {
             execution_mode: None,
             sudo_refusal: None,
             app_launch_blocked: false,
+            missed_login: None,
             changed_files: None,
             exit_marker_unavailable: None,
             info: BgTaskInfo {
@@ -2060,6 +2067,38 @@ mod tests {
         assert!(output.contains(&format!("{NOTICE}\n[task bash-test]")));
         crate::commands::bash_status::append_ending_notices(&mut snapshot);
         assert_eq!(snapshot.output_preview, format!("command output\n{NOTICE}"));
+    }
+
+    #[test]
+    fn closed_login_notice_renders_once_in_foreground_and_status_below_the_output() {
+        use crate::bash_background::closed_login::{MissedLogin, NOTICE, WAY_OUT};
+        assert_eq!(NOTICE, "AFT's sandbox keeps the person's saved logins closed to this shell, so `{program}` finds none, even if they are logged in.");
+        assert_eq!(
+            WAY_OUT,
+            "If you need that login, run the command again with escape_sandbox."
+        );
+        let program = aft_db::login_files::LoginProgram::Gh;
+        let closed = "AFT's sandbox keeps the person's saved logins closed to this shell, so `gh` finds none, even if they are logged in.";
+        for can_ask in [true, false] {
+            let missed = MissedLogin { program, can_ask };
+            let line = if can_ask {
+                format!("{closed} {WAY_OUT}")
+            } else {
+                closed.to_owned()
+            };
+            let mut snapshot =
+                snapshot("command output", false, None, BgTaskStatus::Failed, Some(4));
+            snapshot.missed_login = Some(missed);
+            let foreground = foreground_result_response("closed", snapshot.clone());
+            let output = foreground.data["output"].as_str().unwrap();
+            assert_eq!(output.matches(closed).count(), 1, "{output}");
+            assert!(
+                output.contains(&format!("{line}\n[task bash-test]")),
+                "{output}"
+            );
+            crate::commands::bash_status::append_ending_notices(&mut snapshot);
+            assert_eq!(snapshot.output_preview, format!("command output\n{line}"));
+        }
     }
 
     #[test]

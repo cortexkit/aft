@@ -1938,8 +1938,17 @@ pub(super) fn compared_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// How long the write check of one remote command may ask Git which files the
+/// build server copies. A file that Git doesn't tell about in time isn't refused
+/// here; the server keeps its copy of the tracked files read-only anyway.
+#[cfg(not(any(test, feature = "test-support")))]
+const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(2);
+// Tests check the refusal itself, also where starting Git takes seconds.
+#[cfg(any(test, feature = "test-support"))]
+const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(30);
+
 fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SNAPSHOT_LOOK_LIMIT;
     let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
     let checkout = checkout.as_path();
     let cwd = compared_path(PathBuf::from(&request.cwd));
@@ -4613,13 +4622,26 @@ async fn send_owed_cancel(session_dir: &Path, task_id: &str) -> OwedCancelSend {
             )
         }
         Some(job_id) => match cancel_with_backoff(&metadata, remote, task_id, job_id).await {
+            Ok(CancelSent::NoSuchJob) => (
+                true,
+                "failed: the runner has no record of this job, so nothing is left to cancel"
+                    .to_string(),
+            ),
             // A receipt by itself does not prove the job stopped.
-            Ok(()) if terminal_proof::awaiting_proof(&metadata) => return OwedCancelSend::Kept,
-            Ok(()) => (true, "sent".to_string()),
+            Ok(CancelSent::Received) if terminal_proof::awaiting_proof(&metadata) => {
+                return OwedCancelSend::Kept
+            }
+            Ok(CancelSent::Received) => (true, "sent".to_string()),
             Err(error) => (false, format!("failed: {error}")),
         },
     };
     OwedCancelSend::Done { cleared, outcome }
+}
+
+/// The runner's answer to an owed cancel.
+enum CancelSent {
+    Received,
+    NoSuchJob,
 }
 
 /// Connect to the task's runner and send `exec.cancel` for `job_id`,
@@ -4629,7 +4651,7 @@ async fn cancel_with_backoff(
     remote: &RemoteTask,
     task_id: &str,
     job_id: Uuid,
-) -> Result<(), String> {
+) -> Result<CancelSent, String> {
     let Some(connection) = remote.connection_file.as_ref() else {
         crate::slog_warn!(
             "owed runner cancel for task {task_id} job {job_id}: no runner connection was saved"
@@ -4653,7 +4675,13 @@ async fn cancel_with_backoff(
                 crate::slog_info!(
                     "owed runner cancel for task {task_id} job {job_id}: sent (attempt {attempt})"
                 );
-                return Ok(());
+                return Ok(CancelSent::Received);
+            }
+            Err(error) if error.is_unknown_job() => {
+                crate::slog_info!(
+                    "owed runner cancel for task {task_id} job {job_id}: nothing left to cancel: {error}"
+                );
+                return Ok(CancelSent::NoSuchJob);
             }
             Err(error) => {
                 last_error = error.to_string();

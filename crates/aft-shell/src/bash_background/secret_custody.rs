@@ -49,6 +49,19 @@ impl BgTaskRegistry {
             .store(enabled, Ordering::Release);
     }
 
+    /// Keep what the end of a command needs to know about the logins that its
+    /// sandbox closes. Git's approval cards for logins come with the setting
+    /// for local secrets.
+    pub(super) fn note_closed_logins(
+        &self,
+        metadata: &mut PersistedTask,
+        plan: &SpawnPlan,
+        env: &HashMap<String, String>,
+    ) {
+        let git_cards = self.inner.local_secret_scrubbing.load(Ordering::Acquire);
+        crate::bash_background::closed_login::note_launch(metadata, plan, env, git_cards);
+    }
+
     #[cfg(unix)]
     pub(super) fn local_secret_pipe_masks(&self) -> Option<&crate::local_secret::scrub::Sessions> {
         self.inner
@@ -201,6 +214,7 @@ impl BgTaskRegistry {
                             && stamp.scope_epoch == scope.scope_epoch
                     })
                 {
+                    self.begin_proxy_stop(task_id, runtime);
                     stopped.push((task_id.clone(), runtime.clone()));
                     false
                 } else {
@@ -252,6 +266,7 @@ impl BgTaskRegistry {
                 && auth.scope_ref == scope.scope_ref
                 && auth.scope_epoch == scope.scope_epoch
             {
+                self.begin_proxy_stop(task_id, runtime);
                 stopped.push((task_id.clone(), runtime.clone()));
                 false
             } else {
@@ -333,18 +348,40 @@ impl BgTaskRegistry {
 
     pub(crate) fn stop_secret_proxy(&self, task_id: &str) {
         // Save the lines before the proxy leaves the registry, so a reader that
-        // already sees the ended command never misses them.
+        // already sees the ended command never misses them. If another thread
+        // is stopping this proxy, this waits for its last lines: a client that
+        // loses its proxy can end the command before the stop is complete.
         self.save_live_secret_lines(task_id);
-        let runtime = self
-            .inner
-            .secret_proxies
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(task_id);
+        let runtime = {
+            let mut proxies = self
+                .inner
+                .secret_proxies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let runtime = proxies.remove(task_id);
+            if let Some(runtime) = &runtime {
+                self.begin_proxy_stop(task_id, runtime);
+            }
+            runtime
+        };
         if let Some(runtime) = runtime {
             self.stop_removed_proxy(task_id, &runtime);
             aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
         }
+    }
+
+    /// Keep a proxy findable until its lines are saved. Call this while the
+    /// registry's proxies are locked, so that a reader finds it in one place.
+    fn begin_proxy_stop(
+        &self,
+        task_id: &str,
+        runtime: &crate::bash_background::secrets::SharedRuntime,
+    ) {
+        self.inner
+            .stopping_secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id.to_owned(), runtime.clone());
     }
 
     /// Stop a proxy that has left the registry and keep its lines with the task.
@@ -360,6 +397,11 @@ impl BgTaskRegistry {
             SecretLines::of(&runtime)
         };
         self.save_secret_lines(task_id, lines);
+        self.inner
+            .stopping_secret_proxies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(task_id);
     }
 
     /// Commands keep running when AFT stops, but their proxies don't. Save what
@@ -386,14 +428,16 @@ impl BgTaskRegistry {
     }
 
     pub(super) fn live_secret_lines(&self, task_id: &str) -> Option<SecretLines> {
-        let runtime = self
-            .inner
-            .secret_proxies
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(task_id)
-            .cloned();
-        let runtime = runtime?;
+        let find =
+            |proxies: &Mutex<HashMap<String, crate::bash_background::secrets::SharedRuntime>>| {
+                proxies
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(task_id)
+                    .cloned()
+            };
+        let runtime = find(&self.inner.secret_proxies)
+            .or_else(|| find(&self.inner.stopping_secret_proxies))?;
         let runtime = runtime.lock().unwrap_or_else(|p| p.into_inner());
         Some(SecretLines::of(&runtime))
     }

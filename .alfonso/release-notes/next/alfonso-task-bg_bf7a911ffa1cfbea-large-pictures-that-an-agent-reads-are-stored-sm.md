@@ -1,0 +1,1 @@
+- Large pictures that an agent reads take less than half the space in the chat, with no visible change.

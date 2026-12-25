@@ -643,7 +643,6 @@ enum FloorView {
 enum PathCheck {
     Unresolved,
     Resolved,
-    StaticMember,
     DelegatedCapability,
 }
 
@@ -683,6 +682,11 @@ pub(crate) use crate::error::aft_storage_denial_message;
 pub struct AccessPolicy {
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
+    /// The rule for paths outside every root. `Allow` only ever comes from the
+    /// person's own `file_access.outside_project` setting: the default is to
+    /// ask, and a project's settings file can't set it. A host that asks about
+    /// outside folders itself (OpenCode, Pi) is an [`AskRoute`], and what it
+    /// approved for one call is there too, not here.
     pub outside: AccessDecision,
     pub absolute_floor: Vec<PathBuf>,
     /// Every listed login of the person, for file tools only.
@@ -786,10 +790,11 @@ impl AccessPolicy {
                 aft_base::path_aliases::fold(crate::path_identity::normalize_path(&root))
             })
             .collect::<Vec<_>>();
-        let logins = LoginFloor::load(home, &roots);
+        let mut resolved = crate::policy_path::PolicyPaths::default();
+        let logins = LoginFloor::load(home, &roots, &mut resolved);
         let shell_write_floor = closed_to_escapes(home, |key| std::env::var_os(key))
             .map(|path| {
-                let path = policy_path(&path);
+                let path = resolved.resolve(&path);
                 floor_rules.push(PolicyFloor {
                     path: path.clone(),
                     rule: FloorRule::CredentialPath,
@@ -808,7 +813,7 @@ impl AccessPolicy {
                 ]
                 .into_iter()
                 .map(|path| {
-                    let path = policy_path(&path);
+                    let path = resolved.resolve(&path);
                     floor_rules.push(PolicyFloor {
                         path: path.clone(),
                         rule: FloorRule::CredentialPath,
@@ -819,7 +824,7 @@ impl AccessPolicy {
             .collect::<Vec<_>>();
         let mut absolute_floor = shell_write_floor.clone();
         absolute_floor.extend(config.sandbox.read_deny.iter().map(|path| {
-            let path = policy_path(&expand_home(path, home));
+            let path = resolved.resolve(&expand_home(path, home));
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule: FloorRule::ConfiguredReadDeny,
@@ -843,7 +848,7 @@ impl AccessPolicy {
         ]
         .into_iter()
         .map(|(path, rule)| {
-            let path = policy_path(&path);
+            let path = resolved.resolve(&path);
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule,
@@ -852,7 +857,7 @@ impl AccessPolicy {
         })
         .collect();
         if config.cache_dir.is_some() {
-            let path = policy_path(&crate::cache_location::cache_root(config));
+            let path = resolved.resolve(&crate::cache_location::cache_root(config));
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule: FloorRule::AftStorage,
@@ -861,7 +866,7 @@ impl AccessPolicy {
         }
         if let Some(path) = &config.semantic.subc_connection_file {
             let path = expand_home(path, home);
-            let path = policy_path(&if path.is_absolute() {
+            let path = resolved.resolve(&if path.is_absolute() {
                 path
             } else {
                 home.join(path)
@@ -899,7 +904,7 @@ impl AccessPolicy {
         );
         let private_store_carveouts = cortexkit_data::data_roots(home)
             .into_iter()
-            .map(|data| policy_path(&data.join(cortexkit_data::WORKTREES)))
+            .map(|data| resolved.resolve(&data.join(cortexkit_data::WORKTREES)))
             .collect();
         // The roots hold the session's project alone, already resolved.
         let own_workspace = roots.first().and_then(|resolved| {
@@ -912,7 +917,7 @@ impl AccessPolicy {
             managed_paths
                 .into_iter()
                 .filter(|path| path.exists())
-                .map(|path| policy_path(&path)),
+                .map(|path| resolved.resolve(&path)),
         );
         Self {
             standalone_temp_roots: Vec::new(),
@@ -954,7 +959,7 @@ impl AccessPolicy {
             own_workspace,
             saved_outputs: cortexkit_data::saved_output_roots(home)
                 .iter()
-                .map(|root| policy_path(root))
+                .map(|root| resolved.resolve(root))
                 .collect(),
         }
     }
@@ -1130,23 +1135,18 @@ impl AccessPolicy {
     /// The read decision for `path`, a resolved location, judged by its name
     /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
     /// read that names no owned artifact, except that nothing is read from
-    /// disk. Index members may use an existing grant, but the name-only check
-    /// does not ask about a new path or let `Allow` bypass that question.
+    /// disk. A saved grant and `file_access.outside_project: "allow"` both
+    /// answer here, for a file that the call found by itself as for one that it
+    /// named: `allow` opens every folder that a saved grant could open, under
+    /// the same floors. A one-time approval doesn't answer here. It belongs to
+    /// one call, not to this policy, so the caller gets `Ask`.
     /// It does not ask whether the file is a live database by its file
     /// identity, so the caller must check registered database names and files
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
     pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
-        let (decision, needs_file) = by_path_alone(|| {
-            self.decide_inner(
-                AccessOperation::Read,
-                path,
-                false,
-                PathCheck::StaticMember,
-                self.linked_worktrees.as_ref(),
-                FloorView::FileTools,
-            )
-        });
+        let (decision, needs_file) =
+            by_path_alone(|| self.decide_resolved(AccessOperation::Read, path, false));
         (!needs_file).then_some(decision)
     }
 
@@ -1195,7 +1195,7 @@ impl AccessPolicy {
         linked_worktrees: Option<&linked_worktree::Project>,
         view: FloorView,
     ) -> AccessDecision {
-        let resolved = matches!(check, PathCheck::Resolved | PathCheck::StaticMember);
+        let resolved = matches!(check, PathCheck::Resolved);
         let floor = self.floor_for_path_using(operation, path, owned_artifact, resolved, view);
         if floor.is_some() {
             return AccessDecision::Deny(AccessDenial::Floor);
@@ -1254,16 +1254,11 @@ impl AccessPolicy {
         {
             AccessDecision::Allow
         } else {
-            // Allow skips a question for a named path. It doesn't stand in
-            // for a grant on an index member or a capability to delegate.
-            // Callers denied saved grants or unable to ask also keep their
-            // existing Ask behavior.
+            // Allow skips the question that a grant would answer. It doesn't
+            // stand in for a capability to delegate. Callers denied saved
+            // grants or unable to ask also keep their existing Ask behavior.
             let outside = if self.outside == AccessDecision::Allow
-                && (matches!(
-                    check,
-                    PathCheck::StaticMember | PathCheck::DelegatedCapability
-                ) || scope_denial.is_some()
-                    || route_requires_ask_refusal())
+                && (delegated || scope_denial.is_some() || route_requires_ask_refusal())
             {
                 AccessDecision::Ask
             } else {

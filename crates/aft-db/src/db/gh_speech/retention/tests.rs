@@ -814,3 +814,96 @@ fn bench_full_pass_against_revocation_walk() {
         (10, 10, true)
     );
 }
+
+fn command_list_digests(conn: &Connection) -> Vec<u8> {
+    conn.prepare("SELECT digest FROM gh_speech_command_lists ORDER BY digest")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0).map(|digest| digest[0]))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn name_list(conn: &Connection, incarnation: &str, digest: u8) {
+    let record = serde_json::json!({"policy": {"digest": vec![digest; 32]}}).to_string();
+    let changed = conn
+        .execute(
+            "UPDATE gh_speech_authorities SET record_json=?2 WHERE incarnation=?1",
+            params![incarnation, record],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+#[test]
+fn old_command_lists_go_only_when_no_live_authority_names_them() {
+    use crate::db::gh_speech::store_command_list;
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    // List 1 is the oldest.
+    for n in 1..=16_u8 {
+        assert!(store_command_list(&conn, &[n; 32], &[n], i64::from(n)).unwrap());
+    }
+    assert_eq!(prune_command_lists(&mut conn).unwrap(), 0);
+    for n in 17..=20_u8 {
+        assert!(store_command_list(&conn, &[n; 32], &[n], i64::from(n)).unwrap());
+    }
+    insert(&conn, "active", "active", None);
+    name_list(&conn, "active", 1);
+    insert(&conn, "candidate", "candidate", None);
+    name_list(&conn, "candidate", 3);
+    insert(&conn, "revoked", "revoked", Some(NOW_MS));
+    name_list(&conn, "revoked", 2);
+
+    assert_eq!(prune_command_lists(&mut conn).unwrap(), 2);
+    let mut left = vec![1, 3];
+    left.extend(5..=20);
+    assert_eq!(command_list_digests(&conn), left);
+
+    conn.execute(
+        "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES('active','terminal',1)",
+        [],
+    )
+    .unwrap();
+    assert_eq!(prune_command_lists(&mut conn).unwrap(), 1);
+    assert_eq!(command_list_digests(&conn)[0], 3);
+}
+
+/// An authority is saved with its list in one transaction. A retention run at
+/// that moment either waits for it or finds the authority that names the list.
+#[test]
+fn an_authority_being_saved_does_not_lose_its_command_list() {
+    use crate::db::gh_speech::store_command_list;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let mut conn = crate::db::open(&path).unwrap();
+    for n in 1..=17_u8 {
+        assert!(store_command_list(&conn, &[n; 32], &[n], i64::from(n)).unwrap());
+    }
+    conn.busy_timeout(Duration::ZERO).unwrap();
+    let saving = crate::db::open(&path).unwrap();
+    saving.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store_command_list(&saving, &[1; 32], &[1], 99).unwrap());
+    insert(&saving, "starting", "candidate", None);
+    name_list(&saving, "starting", 1);
+    let error = prune_command_lists(&mut conn).unwrap_err();
+    assert!(crate::db::is_busy_error(&error), "{error}");
+    saving.execute_batch("COMMIT").unwrap();
+    assert_eq!(prune_command_lists(&mut conn).unwrap(), 0);
+    assert_eq!(command_list_digests(&conn).len(), 17);
+}
+
+/// Writable opens add the table without a schema version, so an older AFT
+/// still opens the database.
+#[test]
+fn the_command_list_table_needs_no_schema_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let conn = crate::db::open(&path).unwrap();
+    conn.execute_batch("DROP TABLE gh_speech_command_lists")
+        .unwrap();
+    drop(conn);
+    let conn = crate::db::open(&path).unwrap();
+    assert!(command_list_digests(&conn).is_empty());
+    assert_eq!(crate::db::current_schema_version(&conn).unwrap(), 29);
+}

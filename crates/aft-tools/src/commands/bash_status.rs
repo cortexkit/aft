@@ -565,12 +565,12 @@ pub(crate) fn append_ending_notices(
     if let Some(refusal) = &snapshot.sudo_refusal {
         refusal.append_notice(&mut snapshot.output_preview, trailer.as_deref());
     }
-    if snapshot.app_launch_blocked {
-        crate::bash_background::app_launch_block::append_notice(
-            &mut snapshot.output_preview,
-            trailer.as_deref(),
-        );
-    }
+    crate::bash_background::sandbox_refusal::append_notices(
+        &mut snapshot.output_preview,
+        snapshot.app_launch_blocked,
+        snapshot.missed_login,
+        trailer.as_deref(),
+    );
 }
 
 fn timeout_extension_error(

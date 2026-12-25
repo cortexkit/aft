@@ -25,6 +25,7 @@
 //! segment without them derives the slice itself.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 mod scratch;
 mod spill;
@@ -32,7 +33,7 @@ pub use scratch::Scratch;
 pub use spill::{GraphSectionsSpill, PackedFragment};
 
 use crate::ids::Digest128;
-use crate::packed::{self, PackedBuilder};
+use crate::packed::{self, PackedBuilder, StoredUnit};
 use crate::postings::{BLOCK_ENTRIES, PostingCursor, PostingLayout, PostingList, PostingsBuilder};
 use crate::segment::{
     Alignment, ErrorKind, KeySpace, KnownSection, Requirement, SectionHandle, SectionId,
@@ -215,9 +216,111 @@ fn fits(list: PostingList, section_len: u64) -> bool {
         .is_some_and(|end| end <= section_len)
 }
 
-/// A fragment's bytes, its slice record's bytes (empty for none), and the
-/// hashes of its terms.
-type PendingFragment = (Vec<u8>, Vec<u8>, Vec<(TermKind, u64)>);
+/// A fragment's terms as the graph sections store them: hashed, each once, in
+/// ascending order of kind and hash. A caller that builds fragments ahead of
+/// the segment keeps these in place of the terms' text, which takes several
+/// times the memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FragmentTerms {
+    hashes: Box<[u64]>,
+    /// Where each kind's hashes end, in the order of [`TermKind::ALL`].
+    ends: [u32; TermKind::ALL.len()],
+}
+
+impl FragmentTerms {
+    #[must_use]
+    pub fn of<'t>(terms: impl IntoIterator<Item = (TermKind, &'t [u8])>) -> Self {
+        let mut hashed = terms
+            .into_iter()
+            .map(|(kind, term)| (kind, term_hash(term)))
+            .collect::<Vec<_>>();
+        hashed.sort_unstable();
+        hashed.dedup();
+        let ends = TermKind::ALL.map(|kind| {
+            u32::try_from(hashed.partition_point(|(of, _)| *of <= kind))
+                .expect("a file has fewer than 2^32 terms")
+        });
+        Self {
+            hashes: hashed.into_iter().map(|(_, hash)| hash).collect(),
+            ends,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (TermKind, u64)> + '_ {
+        let mut start = 0;
+        TermKind::ALL
+            .into_iter()
+            .zip(self.ends)
+            .flat_map(move |(kind, end)| {
+                let hashes = &self.hashes[start..end as usize];
+                start = end as usize;
+                hashes.iter().map(move |hash| (kind, *hash))
+            })
+    }
+}
+
+impl crate::heap::HeapBytes for FragmentTerms {
+    fn heap_bytes(&self, seen: &mut crate::heap::Seen) -> usize {
+        self.hashes.heap_bytes(seen)
+    }
+}
+
+/// Bytes a [`GraphSectionsBuilder`] writes: its own, shared with a caller that
+/// built them earlier and still reads them, or packed already.
+enum UnitBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<dyn AsRef<[u8]> + Send + Sync>),
+    Packed(StoredUnit),
+}
+
+impl UnitBytes {
+    fn pack(&mut self) {
+        let packed = match self {
+            Self::Owned(bytes) => StoredUnit::packed(bytes),
+            Self::Shared(bytes) => StoredUnit::packed((**bytes).as_ref()),
+            Self::Packed(_) => return,
+        };
+        *self = Self::Packed(packed);
+    }
+
+    fn push_to(&self, section: &mut PackedBuilder) {
+        match self {
+            Self::Owned(bytes) => section.push(bytes),
+            Self::Shared(bytes) => section.push((**bytes).as_ref()),
+            Self::Packed(unit) => section.push_stored(unit),
+        }
+    }
+
+    /// Shared bytes count for the caller that built them.
+    fn own_bytes(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            Self::Shared(_) => 0,
+            Self::Packed(unit) => unit.parts().2.len(),
+        }
+    }
+}
+
+impl std::fmt::Debug for UnitBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(bytes) => f.debug_tuple("Owned").field(&bytes.len()).finish(),
+            Self::Shared(bytes) => {
+                let len = (**bytes).as_ref().len();
+                f.debug_tuple("Shared").field(&len).finish()
+            }
+            Self::Packed(unit) => f.debug_tuple("Packed").field(unit).finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PendingFragment {
+    bytes: UnitBytes,
+    /// The fragment's slice record, empty for none.
+    slice: UnitBytes,
+    terms: Arc<FragmentTerms>,
+}
 
 /// Collects fragments for the graph sections of one segment.
 #[derive(Debug, Default)]
@@ -226,16 +329,16 @@ pub struct GraphSectionsBuilder {
 }
 
 impl crate::heap::HeapBytes for GraphSectionsBuilder {
-    fn heap_bytes(&self, _seen: &mut crate::heap::Seen) -> usize {
+    fn heap_bytes(&self, seen: &mut crate::heap::Seen) -> usize {
         let entry = std::mem::size_of::<FragmentKey>() + std::mem::size_of::<PendingFragment>();
         crate::heap::btree_bytes(self.fragments.len(), entry)
             + self
                 .fragments
                 .values()
-                .map(|(bytes, slice, terms)| {
-                    bytes.capacity()
-                        + slice.capacity()
-                        + terms.capacity() * std::mem::size_of::<(TermKind, u64)>()
+                .map(|pending| {
+                    pending.bytes.own_bytes()
+                        + pending.slice.own_bytes()
+                        + pending.terms.heap_bytes(seen)
                 })
                 .sum::<usize>()
     }
@@ -267,15 +370,31 @@ impl GraphSectionsBuilder {
         slice: Vec<u8>,
         terms: impl IntoIterator<Item = (TermKind, &'t [u8])>,
     ) {
-        self.fragments.entry(key).or_insert_with(|| {
-            let mut hashed = terms
-                .into_iter()
-                .map(|(kind, term)| (kind, term_hash(term)))
-                .collect::<Vec<_>>();
-            hashed.sort_unstable();
-            hashed.dedup();
-            (bytes, slice, hashed)
-        });
+        self.fragments
+            .entry(key)
+            .or_insert_with(|| PendingFragment {
+                bytes: UnitBytes::Owned(bytes),
+                slice: UnitBytes::Owned(slice),
+                terms: Arc::new(FragmentTerms::of(terms)),
+            });
+    }
+
+    /// [`Self::add_with_slice`] for a fragment the caller built earlier. Its
+    /// bytes and terms are shared with the caller, not copied.
+    pub fn add_shared(
+        &mut self,
+        key: FragmentKey,
+        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        slice: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        terms: Arc<FragmentTerms>,
+    ) {
+        self.fragments
+            .entry(key)
+            .or_insert_with(|| PendingFragment {
+                bytes: UnitBytes::Shared(bytes),
+                slice: UnitBytes::Shared(slice),
+                terms,
+            });
     }
 
     #[must_use]
@@ -294,6 +413,17 @@ impl GraphSectionsBuilder {
         self.fragments.retain(|key, _| keep(*key));
     }
 
+    /// Packs the fragments `wanted` accepts as [`Self::write`] stores them, so
+    /// a caller can do that work before it takes the store's writer.
+    pub fn pack(&mut self, mut wanted: impl FnMut(FragmentKey) -> bool) {
+        for (key, pending) in &mut self.fragments {
+            if wanted(*key) {
+                pending.bytes.pack();
+                pending.slice.pack();
+            }
+        }
+    }
+
     /// Writes the graph sections into `writer`.
     ///
     /// # Errors
@@ -304,13 +434,13 @@ impl GraphSectionsBuilder {
         let mut data = PackedBuilder::with_capacity(self.fragments.len());
         let mut slices = PackedBuilder::with_capacity(self.fragments.len());
         let mut lists = BTreeMap::<(TermKind, u64), Vec<u32>>::new();
-        for (key, (bytes, slice, terms)) in self.fragments {
+        for (key, pending) in self.fragments {
             // A fragment's bytes are found through the packed index by
             // ordinal, so the unit table carries no location.
             let ordinal = table.push(key.0.as_bytes(), UnitLocation { offset: 0, len: 0 });
-            data.push(&bytes);
-            slices.push(&slice);
-            for term in terms {
+            pending.bytes.push_to(&mut data);
+            pending.slice.push_to(&mut slices);
+            for term in pending.terms.iter() {
                 lists.entry(term).or_default().push(ordinal);
             }
         }
@@ -716,6 +846,9 @@ mod tests {
         let mut streamed =
             GraphSectionsSpill::new(workspace, config, WriteGuard::new(|| Ok(()))).unwrap();
         let mut buffered = GraphSectionsBuilder::new();
+        // The same fragments shared by their caller, most of them packed
+        // before the write.
+        let mut shared = GraphSectionsBuilder::new();
         for n in (0..100u8).rev() {
             let bytes = vec![n; 16000 + usize::from(n)];
             let slice = if n % 2 == 0 { vec![n; 1000] } else { vec![] };
@@ -736,6 +869,12 @@ mod tests {
                 )
                 .unwrap();
             buffered.add_with_slice(key(n), bytes.clone(), slice.clone(), terms.iter().copied());
+            shared.add_shared(
+                key(n),
+                Arc::new(bytes.clone()),
+                Arc::new(slice.clone()),
+                Arc::new(FragmentTerms::of(terms.iter().copied())),
+            );
             // Duplicate pushes must keep the original bytes and term set.
             streamed
                 .add(
@@ -750,7 +889,14 @@ mod tests {
         }
         streamed.retain(|fragment| fragment != key(19));
         buffered.retain(|fragment| fragment != key(19));
+        shared.pack(|fragment| fragment != key(7));
+        shared.retain(|fragment| fragment != key(19));
+        write(&dir.path().join("shared"), Some(shared));
         let expected = write(&dir.path().join("buffered"), Some(buffered));
+        assert_eq!(
+            std::fs::read(dir.path().join("buffered")).unwrap(),
+            std::fs::read(dir.path().join("shared")).unwrap(),
+        );
         let path = dir.path().join("streamed");
         let mut writer = create(&path);
         streamed.write(&mut writer).unwrap();

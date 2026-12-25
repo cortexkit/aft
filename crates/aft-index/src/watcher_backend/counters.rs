@@ -632,6 +632,19 @@ impl WatcherCounters {
         }
     }
 
+    /// Free the folder lists of a watcher that has stopped. The generation of
+    /// the rules it last read stays, so the next watcher's first plan still
+    /// tells whether the rules changed in between.
+    #[doc(hidden)]
+    pub fn release_exclusion_paths(&self) {
+        let mut exclusions = self
+            .backend_exclusions
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        exclusions.paths = Vec::new();
+        exclusions.candidates_dropped = Vec::new();
+    }
+
     #[cfg(any(
         target_os = "macos",
         target_os = "linux",
