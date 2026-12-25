@@ -6,9 +6,6 @@ mod file_page_samples;
 #[path = "tests/hashline_samples.rs"]
 mod hashline_samples;
 #[cfg(unix)]
-#[path = "tests/read_side_cost.rs"]
-mod read_side_cost;
-#[cfg(unix)]
 #[path = "tests/read_side_samples.rs"]
 mod read_side_samples;
 #[path = "tests/writer_route.rs"]

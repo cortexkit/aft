@@ -1,24 +1,4 @@
 #[test]
-#[ignore = "release health probe sizing measurement"]
-fn bench_daemon_edge_health_probe_sizing() {
-    let input = serde_json::json!({
-        "roots": (0..8).map(|i| serde_json::json!({"path":i,"detail":"é\\\"".repeat(2000)})).collect::<Vec<_>>()
-    }).as_object().unwrap().clone();
-    super::HEALTH_SIZE_WORK.with(|work| *work.borrow_mut() = (0, 0));
-    let start = std::time::Instant::now();
-    for _ in 0..100 {
-        let mut metrics = input.clone();
-        super::budget_health_metrics(std::hint::black_box(&mut metrics));
-        std::hint::black_box(metrics);
-    }
-    eprintln!(
-        "health probes=100 wall_us={} work={:?}",
-        start.elapsed().as_micros(),
-        super::HEALTH_SIZE_WORK.with(|work| *work.borrow())
-    );
-}
-
-#[test]
 fn health_self_size_uses_one_borrowed_traversal() {
     let mut metrics = serde_json::json!({"roots":[{"path":"é\\\"","detail":"x".repeat(4096)}]})
         .as_object()
@@ -2903,26 +2883,6 @@ fn cold_build_holder_census_renders_one_row_per_root_with_sharers() {
     assert_eq!(holders[0]["sharers"], 2);
 
     drop((first, second));
-}
-
-fn cached_reply_median(
-    cache: &HealthRollupCache,
-    executor: &Executor,
-    metrics: &DispatchPathMetrics,
-    app: &App,
-) -> Duration {
-    let mut samples = Vec::with_capacity(31);
-    for _ in 0..31 {
-        let started = Instant::now();
-        let report = build_health_report(cache, executor, &HashMap::new(), metrics, app);
-        let response = subc_protocol::session::ModuleControlResponse::from(report);
-        std::hint::black_box(
-            serde_json::to_vec(&response).expect("serialize health.check response"),
-        );
-        samples.push(started.elapsed());
-    }
-    samples.sort_unstable();
-    samples[samples.len() / 2]
 }
 
 #[test]
