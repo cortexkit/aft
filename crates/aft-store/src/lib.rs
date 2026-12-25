@@ -33,6 +33,7 @@ mod fold;
 mod fs;
 mod io_error;
 mod le;
+mod member_file;
 mod packed;
 #[cfg(test)]
 mod test_rng;

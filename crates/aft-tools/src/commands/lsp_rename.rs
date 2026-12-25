@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
 use lsp_types::request::Rename;
 use lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, Range, RenameParams, WorkspaceEdit,
@@ -425,7 +427,7 @@ fn rollback_rename(
             .lock()
             .discard_operation_entries(session, &rollback.op_id);
         for path in rollback.files.iter().rev() {
-            if let Ok(content) = std::fs::read_to_string(path) {
+            if let Ok(content) = call_places::read_to_string(path) {
                 ctx.lsp_notify_file_changed(path, &content);
             }
         }
@@ -455,11 +457,11 @@ fn apply_collected_changes(
                 })?
                 .to_owned()
         } else {
-            std::fs::read_to_string(path).map_err(LspError::Io)?
+            call_places::read_to_string(path).map_err(LspError::Io)?
         };
         let updated_content = apply_text_edits(&original_content, edits)?;
 
-        std::fs::write(path, &updated_content).map_err(LspError::Io)?;
+        HeldEntry::overwrite(path, updated_content.as_bytes()).map_err(LspError::Io)?;
         ctx.lsp_notify_file_changed(path, &updated_content);
 
         results.push(FileChange {

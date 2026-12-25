@@ -89,9 +89,8 @@ fn with_canonical_paths<T>(paths: Option<Arc<CanonicalPaths>>, run: impl FnOnce(
 }
 
 fn with_job_canonical_paths<T>(run: impl FnOnce() -> T) -> T {
-    // Rayon can execute an independent job while a parent job is waiting.
-    // Only explicitly dispatched file items inherit the canonical-path memo;
-    // other Rayon jobs do not.
+    // Rayon can execute an independent job while a parent job is waiting. Only explicitly
+    // dispatched file items inherit the canonical-path memo; other Rayon jobs do not.
     with_canonical_paths(Some(Arc::default()), run)
 }
 
@@ -684,6 +683,7 @@ fn gather_file_contribution(
     file_analyzer: &mut DeadCodeFileAnalyzer,
     source: FactSource<'_>,
 ) -> FileContribution {
+    let _work = aft_base::call_places::project_work(&job.project_root).enter();
     let file_name = relative_path(&job.project_root, file);
     let before_classifying = super::source_text::metadata_freshness(file);
     if super::source_text::graph_source_excluded(&job.project_root, file) {

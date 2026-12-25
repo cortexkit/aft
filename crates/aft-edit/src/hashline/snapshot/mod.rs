@@ -1661,7 +1661,7 @@ fn capture_tagless_read_with_options(
 ) -> io::Result<ReadPublication> {
     let canonical_path = canonical_path.as_ref();
     let requested_path = requested_path.into();
-    let bytes = fs::read(canonical_path)?;
+    let bytes = aft_base::call_places::read(canonical_path)?;
     let snapshot = scan_bytes_with_request(&bytes, selection.scan_request())
         .snapshot
         .expect("in-memory scans always observe EOF");

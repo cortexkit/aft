@@ -11,6 +11,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use aft_base::call_places;
+
 use crate::backup::{new_op_id, BackupStore};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
@@ -842,7 +844,7 @@ fn execute_mutate(
     }
 
     // Authoritative post-barrier bytes.
-    let on_disk = match fs::read(&file.canonical_path) {
+    let on_disk = match call_places::read(&file.canonical_path) {
         Ok(bytes) => bytes,
         Err(_) => {
             return StepExec::Applied(vec![FileOutcome {
@@ -1054,7 +1056,7 @@ fn execute_mv(
             // Renaming back does not repair bytes left by a failed in-place write.
             if filename_restore_failed
                 || (renamed
-                    && !fs::read(&mv.source_canonical)
+                    && !call_places::read(&mv.source_canonical)
                         .is_ok_and(|bytes| bytes == mv.source_baseline_bytes))
             {
                 *journaled |= source_backup_id.is_some();
@@ -1083,7 +1085,8 @@ fn execute_mv(
         };
     }
 
-    let dest_on_disk = fs::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone());
+    let dest_on_disk =
+        call_places::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone());
 
     if !case_only
         && (fault_is(ctx, ExecuteFault::SourceUnlink { step: step_index })
@@ -1250,7 +1253,7 @@ fn path_exists(path: &Path) -> bool {
 }
 
 fn baseline_matches(path: &Path, expected: &[u8]) -> bool {
-    match fs::read(path) {
+    match call_places::read(path) {
         Ok(bytes) => bytes == expected,
         Err(error) if error.kind() == io::ErrorKind::NotFound => expected.is_empty(),
         Err(_) => false,
@@ -1258,12 +1261,7 @@ fn baseline_matches(path: &Path, expected: &[u8]) -> bool {
 }
 
 fn ensure_parent_dirs(path: &Path) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    Ok(())
+    aft_base::held_entry::HeldEntry::create_folders_above(path)
 }
 
 /// Use the shared source writer's replacement-or-in-place decision so hashline

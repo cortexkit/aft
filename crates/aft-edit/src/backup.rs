@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::db::TrackedConnection;
 use crate::db::{DbGuard, DbMutex};
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
 use aft_base::settings_approval::{before_link, before_remove};
 use rusqlite::Connection;
 
@@ -19,7 +21,7 @@ mod bridge_fixture;
 mod capture_reads;
 #[cfg(test)]
 mod interrupted_step_tests;
-mod keys;
+pub mod keys;
 mod locks;
 use locks::*;
 pub mod latency;
@@ -34,6 +36,7 @@ mod ordinary_format_tests;
 pub(crate) mod portable;
 mod post_state;
 pub mod purge;
+pub(crate) mod restore_files;
 pub mod retention;
 mod skipped_undo;
 mod stack_discovery;
@@ -44,6 +47,7 @@ pub use capture_reads::{capture_read_count, reset_capture_read_count};
 use keys::canonicalize_key;
 pub use post_state::{external_change_warning, with_expected_content};
 use post_state::{PendingPostState, PostStateDurability};
+use restore_files::*;
 #[cfg(test)]
 use tests::{rollback_cleanup_now, AFTER_BACKUP_NAMESPACE_ADMISSION, BEFORE_BACKUP_STACK_LEASE};
 
@@ -461,7 +465,7 @@ impl PathFingerprint {
             Ok(metadata) if metadata.is_file() => {
                 #[cfg(any(test, feature = "test-support"))]
                 A03_LIVE_FINGERPRINT_READS.with(|count| count.set(count.get() + 1));
-                std::fs::read(path)
+                call_places::read(path)
                     .map(|bytes| Self::of_bytes(&bytes))
                     .unwrap_or(Self::Other)
             }
@@ -1993,15 +1997,16 @@ impl BackupStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if let Some(parent) = key.parent() {
                         if !parent.as_os_str().is_empty() && !operation_dirs.contains(parent) {
-                            let missing = missing_parent_dirs(parent);
-                            if let Err(error) = std::fs::create_dir_all(parent) {
-                                rollback.created_dirs.extend(missing);
+                            if let Err(error) =
+                                create_folders_above(key, &mut rollback.created_dirs)
+                            {
                                 return Err(rollback.abort(parent, error.to_string()));
                             }
-                            rollback.created_dirs.extend(missing);
                         }
                     }
-                    if let Err(error) = std::fs::create_dir(key) {
+                    if let Err(error) =
+                        HeldEntry::of(key).and_then(|entry| entry.create_folder(None))
+                    {
                         return Err(rollback.abort(key, error.to_string()));
                     }
                     rollback.created_dirs.push(key.clone());
@@ -2025,12 +2030,9 @@ impl BackupStore {
             if parent.as_os_str().is_empty() || operation_dirs.contains(parent) {
                 continue;
             }
-            let missing = missing_parent_dirs(parent);
-            if let Err(error) = std::fs::create_dir_all(parent) {
-                rollback.created_dirs.extend(missing);
+            if let Err(error) = create_folders_above(key, &mut rollback.created_dirs) {
                 return Err(rollback.abort(parent, error.to_string()));
             }
-            rollback.created_dirs.extend(missing);
         }
 
         for (key, entry, existing_state) in &content_targets {
@@ -2066,7 +2068,7 @@ impl BackupStore {
             .iter()
             .flat_map(|(_, entry, _)| entry.created_dirs.iter().cloned())
             .collect::<Vec<_>>();
-        remove_created_dirs_best_effort(&tombstone_created_dirs);
+        let _ = rollback_created_dirs(&tombstone_created_dirs);
 
         let mut warnings = self
             .skipped_backups
@@ -3562,7 +3564,7 @@ impl BackupStore {
                     path: path.display().to_string(),
                     message: e.to_string(),
                 })?;
-                remove_created_dirs_best_effort(&entry.created_dirs);
+                let _ = rollback_created_dirs(&entry.created_dirs);
             }
         }
 
@@ -5689,21 +5691,6 @@ fn file_mode(metadata: &std::fs::Metadata) -> Option<u32> {
     }
 }
 
-fn set_file_mode(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(mode) = mode {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
-    Ok(())
-}
-
 fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -5727,7 +5714,7 @@ fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
         })?;
         Ok(RestorePathState::Symlink { target })
     } else if metadata.is_file() {
-        let content_bytes = std::fs::read(path).map_err(|error| AftError::IoError {
+        let content_bytes = call_places::read(path).map_err(|error| AftError::IoError {
             path: path.display().to_string(),
             message: error.to_string(),
         })?;
@@ -5737,158 +5724,6 @@ fn capture_path_state(path: &Path) -> Result<RestorePathState, AftError> {
         })
     } else {
         Ok(RestorePathState::Directory)
-    }
-}
-
-fn restore_entry_to_path(path: &Path, entry: &BackupEntry) -> std::io::Result<()> {
-    match entry.kind {
-        BackupEntryKind::Content => restore_regular_file(path, &entry.content_bytes()?, entry.mode),
-        BackupEntryKind::Symlink => {
-            let target = entry.link_target.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "symlink backup entry missing target",
-                )
-            })?;
-            restore_symlink(path, target)
-        }
-        BackupEntryKind::Tombstone => remove_tombstone_path(path),
-        BackupEntryKind::Directory => restore_directory(path, entry.mode),
-        BackupEntryKind::HardLink => {
-            let source = entry.link_to.as_ref().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "hard-link backup entry missing link_to",
-                )
-            })?;
-            restore_hard_link(path, source)
-        }
-    }
-}
-
-/// Recreate a directory for a single-path undo. An existing real directory
-/// is left as it is; anything else at the path is an error.
-fn restore_directory(path: &Path, mode: Option<u32>) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(()),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "a file or symlink now stands where the directory was",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
-            }
-            std::fs::create_dir(path)?;
-            set_file_mode(path, mode)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Recreate `path` as a hard link to `source`, replacing a file or symlink
-/// already there. `source` must already be restored.
-fn restore_hard_link(path: &Path, source: &Path) -> std::io::Result<()> {
-    refuse_storage_path(source).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    remove_file_or_symlink_if_present(path)?;
-    before_link(path).and_then(|()| std::fs::hard_link(source, path))
-}
-
-fn restore_path_state(path: &Path, state: &RestorePathState) -> bool {
-    match state {
-        RestorePathState::Missing => remove_file_or_symlink_if_present(path).is_ok(),
-        RestorePathState::Regular {
-            content_bytes,
-            mode,
-        } => restore_regular_file(path, content_bytes, *mode).is_ok(),
-        RestorePathState::Symlink { target } => restore_symlink(path, target).is_ok(),
-        RestorePathState::Directory => true,
-    }
-}
-
-fn restore_regular_file(
-    path: &Path,
-    content_bytes: &[u8],
-    mode: Option<u32>,
-) -> std::io::Result<()> {
-    refuse_storage_path(path).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    if std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        before_remove(path).and_then(|()| std::fs::remove_file(path))?;
-    }
-    let write = crate::edit::case_rename::restore_source(path, content_bytes, mode)?;
-    for warning in write.warnings {
-        crate::slog_warn!("undo restore {}: {warning}", path.display());
-    }
-    #[cfg(not(unix))]
-    if mode.is_some() {
-        let file = std::fs::OpenOptions::new().write(true).open(path)?;
-        crate::durability::sync_file(&file, path)?;
-    }
-    Ok(())
-}
-
-fn restore_symlink(path: &Path, target: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    remove_file_or_symlink_if_present(path)?;
-    before_link(path).and_then(|()| create_symlink(target, path))
-}
-
-#[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-fn remove_tombstone_path(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            before_remove(path).and_then(|()| std::fs::remove_file(path))
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::IsADirectory,
-            "tombstone target is a directory",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn remove_file_or_symlink_if_present(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
-            before_remove(path).and_then(|()| std::fs::remove_file(path))
-        }
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::IsADirectory,
-            "path is a directory",
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
     }
 }
 
@@ -5957,52 +5792,6 @@ fn rollback_deleted_tombstones(deleted: &[(PathBuf, RestorePathState)]) -> bool 
         ok &= restore_path_state(path, state);
     }
     ok
-}
-
-fn missing_parent_dirs(parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = Some(parent);
-
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir.exists() {
-            break;
-        }
-        dirs.push(dir.to_path_buf());
-        current = dir.parent();
-    }
-
-    dirs
-}
-
-fn rollback_created_dirs(dirs: &[PathBuf]) -> bool {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    let mut ok = true;
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
-    }
-
-    ok
-}
-
-fn remove_created_dirs_best_effort(dirs: &[PathBuf]) {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => {}
-        }
-    }
 }
 
 fn dir_has_entries(path: &Path) -> bool {

@@ -219,6 +219,7 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         (1usize, total, matches, None)
     };
+    let judged = crate::context::confinement::judged_call();
     // A single producer owns the opted-in byte budget, retaining a deterministic
     // prefix while still counting every match. Legacy searches keep their parallel path.
     let per_file: Vec<_> = if bounded || lang.is_hdl() {
@@ -231,7 +232,10 @@ pub fn handle_ast_search(req: &RawRequest, ctx: &AppContext) -> Response {
         scope
             .files
             .par_iter()
-            .map(|path| search(path, &mut MatchBudget::default()))
+            .map_init(
+                || crate::context::confinement::carry_judged_call(judged.clone()),
+                |_judged, path| search(path, &mut MatchBudget::default()),
+            )
             .collect()
     };
 

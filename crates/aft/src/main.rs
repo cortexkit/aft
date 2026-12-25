@@ -1876,6 +1876,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let _read_deny = ctx.read_deny_guard();
     let _shares = ctx.network_share_guard(&req.id);
     let _own_workspace = ctx.own_workspace_guard();
+    let _judged = ctx.judged_call_guard(false);
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {

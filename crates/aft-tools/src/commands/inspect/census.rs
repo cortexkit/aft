@@ -206,7 +206,7 @@ fn capture_root_stats(
         if !has_work_budget() {
             return Err(timeout_detail());
         }
-        let contents = crate::bounded_io::read(manifest, None).map_err(|error| {
+        let contents = crate::bounded_io::read_config(manifest).map_err(|error| {
             format!(
                 "failed to stat {} during inspect verification: {error}",
                 manifest.display()

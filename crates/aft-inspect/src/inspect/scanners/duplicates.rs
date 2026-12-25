@@ -175,10 +175,14 @@ struct NodeDigest {
 pub fn run_duplicates_scan(job: &InspectJob) -> InspectResult {
     let started = Instant::now();
     let progress = crate::tool_progress::FileProgress::current();
+    let work = aft_base::call_places::project_work(&job.project_root);
     let file_scans = job
         .scope_files
         .par_iter()
-        .map(|path| scan_file(job, path))
+        .map(|path| {
+            let _work = work.enter();
+            scan_file(job, path)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();

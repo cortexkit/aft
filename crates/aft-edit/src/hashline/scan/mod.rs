@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{File, Metadata};
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -829,7 +829,7 @@ impl From<ScanError> for CaptureError {
 }
 
 fn capture_path_once(path: &Path, request: &ScanRequest) -> Result<Snapshot, CaptureError> {
-    let mut file = File::open(path)?;
+    let mut file = aft_base::call_places::open(path)?;
     let before = CaptureProvenance::from_metadata(path.to_path_buf(), &file.metadata()?);
     let result = scan_reader_with_provenance(&mut file, request.clone(), before.clone())?;
     let after_descriptor = CaptureProvenance::from_metadata(path.to_path_buf(), &file.metadata()?);
