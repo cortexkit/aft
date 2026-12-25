@@ -131,7 +131,6 @@ crates/aft/doctor-manifest.json text eol=lf
 # Package-local fixture copies must retain the originals' checkout bytes.
 crates/aft-shell/fixtures/bash/synapse-cargo-test/** text eol=lf
 crates/aft-shell/fixtures/bash/rune-cargo-prologue/** text eol=lf
-crates/aft-shell/fixtures/gh_shim/** -text
 crates/aft-shell/fixtures/status-kv/** -text
 crates/aft-github/fixtures/gh_shim/** -text
 crates/aft-github/fixtures/gh_shim/plexus-contract/** text eol=lf
