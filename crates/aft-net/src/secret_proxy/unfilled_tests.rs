@@ -305,9 +305,22 @@ async fn a_later_try_that_gets_the_key_removes_the_line() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_does_not_wait_for_a_person_who_was_asked_about_another_key() {
+    // The vault is asked about the two keys in either order. If it refuses the
+    // second one first, nobody is asked about the first any more.
+    for _ in 0..40 {
+        if refused_beside_a_key_a_person_is_asked_about().await {
+            return;
+        }
+    }
+    panic!("the person was never asked");
+}
+
+/// One request with a key that a person has to allow and one that the vault
+/// refuses. Returns whether the person was asked.
+async fn refused_beside_a_key_a_person_is_asked_about() -> bool {
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().record = Some(record("authorization_bearer"));
-    let _phone = PhoneGuard::install();
+    let guard = PhoneGuard::install();
     let server = Server::new("echo-request").await;
     let mut cfg = live_config(&daemon, server.address.port(), Clock::new());
     cfg.scanned_labels.push("second".into());
@@ -322,15 +335,29 @@ async fn a_refusal_does_not_wait_for_a_person_who_was_asked_about_another_key() 
     let reply = client.request("/approved", headers, "");
     assert_eq!(reply["status"], 403, "{reply}");
     assert!(server.seen.lock().is_empty());
-    // The card about the first key stays open, so the agent learns of it too.
-    assert_eq!(
-        proxy.saved_key_lines(),
-        [
-            line("test", "localhost", Cause::Open { notice: false }, false),
-            REFUSED.replace("`test`", "`second`")
-        ]
-    );
+    let mut lines = proxy.saved_key_lines();
+    let refused = lines.pop();
+    assert_eq!(refused, Some(REFUSED.replace("`test`", "`second`")));
+    let asked = !lines.is_empty();
+    if asked {
+        // The card about the first key stays open, so the agent learns of it too.
+        assert_eq!(
+            lines,
+            [line(
+                "test",
+                "localhost",
+                Cause::Open { notice: false },
+                false
+            )]
+        );
+        guard.phone.card(1).await;
+    }
     condition(|| proxy.approval_status().is_empty()).await;
+    assert_eq!(
+        !guard.phone.state.lock().unwrap().requests.is_empty(),
+        asked
+    );
+    asked
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
