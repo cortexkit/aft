@@ -314,10 +314,14 @@ async fn released_without_a_place(path: &str, headers: Value, body: &'static str
     client.connect(false);
     let case = format!("{path} {headers} {body}");
     let sent = path.to_owned();
-    let worker = std::thread::spawn(move || client.request(&sent, headers, body));
+    let worker = std::thread::spawn(move || {
+        let reply = client.request(&sent, headers, body);
+        (reply, client)
+    });
     condition(|| proxy.approval_status().len() == 1).await;
     daemon.state.lock().unwrap().allow_filed("test");
-    let reply = worker.join().unwrap();
+    // The proxy forgets its keys when the client ends, so keep it running.
+    let (reply, _client) = worker.join().unwrap();
     assert_eq!(reply["status"], 403, "{case}: {reply}");
     assert_eq!(reply["body"], NO_PLACE, "{case}");
     assert!(!reply.to_string().contains(key()), "{case}: {reply}");
