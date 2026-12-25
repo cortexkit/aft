@@ -172,7 +172,7 @@ pub fn nearest_names<'a>(
                 let Ok(fetched) =
                     super::request_files::read_through(request_files.as_deref(), path, |path| {
                         use std::io::Read;
-                        let file = std::fs::File::open(path)?;
+                        let file = aft_base::call_places::open(path)?;
                         let stat = file
                             .metadata()
                             .ok()

@@ -2704,6 +2704,8 @@ fn open_content_file_opened(
     _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::call_places::test_hook::run(crate::call_places::test_hook::Step::Open, path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2739,6 +2741,9 @@ fn open_content_file_opened(
     // Path floors judged the name; a hard link can give a protected file this
     // name too. Judge the opened file before the caller reads any byte.
     crate::opened_floor::check(path, &file, &metadata, at)?;
+    // A folder on the way can have been replaced since the running call's
+    // check, so compare where the opened file really is with what was judged.
+    crate::call_places::check_opened(path, &file)?;
     Ok((file, metadata.len()))
 }
 

@@ -375,10 +375,14 @@ fn luau_s3_complexity_spec_scores_the_fixture() {
 pub fn run_complexity_scan(job: &InspectJob) -> InspectResult {
     let started = Instant::now();
     let progress = crate::tool_progress::FileProgress::current();
+    let work = aft_base::call_places::project_work(&job.project_root);
     let scans = job
         .scope_files
         .par_iter()
-        .map(|path| scan_file(&job.project_root, path))
+        .map(|path| {
+            let _work = work.enter();
+            scan_file(&job.project_root, path)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();
@@ -1216,6 +1220,44 @@ mod tests {
             source_scan.freshness,
             SourceStamp::collect(&source).unwrap()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_replaced_after_the_scan_was_planned_adds_no_outside_content() {
+        use aft_base::call_places::test_hook::{before, is_waiting, Step};
+        let dir = tempfile::tempdir().expect("project");
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for folder in [root.join("folder"), outside.clone()] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("file.rs"), "fn found() {}\n").unwrap();
+        }
+        let file = root.join("folder/file.rs");
+        let scope = crate::inspect::JobScope::for_project(&root);
+        let job = InspectJob {
+            job_id: 1,
+            key: crate::inspect::JobKey::for_category_scope(InspectCategory::Complexity, &scope),
+            category: InspectCategory::Complexity,
+            scope_files: vec![file.clone()],
+            project_root: root.clone(),
+            inspect_dir: base.join("inspect"),
+            config: std::sync::Arc::new(crate::config::Config::default()),
+            symbol_cache: std::sync::Arc::new(std::sync::RwLock::new(
+                crate::parser::SymbolCache::new(),
+            )),
+            inspect_writer: true,
+            callgraph_writer: true,
+            callgraph_snapshot: None,
+        };
+        let scanned = || run_complexity_scan(&job).outcome.unwrap().scanned_files;
+        assert_eq!(scanned(), [file.clone()]);
+        before(Step::Open, &file, move || {
+            fs::rename(root.join("folder"), base.join("kept")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("folder")).unwrap();
+        });
+        assert!(scanned().is_empty());
+        assert!(!is_waiting(Step::Open, &file));
     }
 
     #[cfg(unix)]

@@ -1741,6 +1741,7 @@ impl SearchIndexSnapshot {
         let io_budget = crate::bounded_io::capture();
         let alloc_label = crate::alloc_trace::carry();
         let floor_disclosure = aft_db::read_fence::capture();
+        let judged = aft_db::read_fence::judged_call();
         let verification_claims = AtomicUsize::new(0);
         let claim_verification = || {
             let Some(max_files) = max_files else {
@@ -1777,6 +1778,7 @@ impl SearchIndexSnapshot {
                             (
                                 crate::bounded_io::enter(io_budget.clone()),
                                 alloc_label.enter(),
+                                aft_db::read_fence::carry_judged_call(judged.clone()),
                             )
                         },
                         |_scope, file| {
@@ -1870,6 +1872,7 @@ impl SearchIndexSnapshot {
                         (
                             crate::bounded_io::enter(io_budget.clone()),
                             alloc_label.enter(),
+                            aft_db::read_fence::carry_judged_call(judged.clone()),
                         )
                     },
                     |_scope, file| {

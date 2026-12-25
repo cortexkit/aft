@@ -239,6 +239,33 @@ mod replaced {
     }
 
     #[test]
+    fn a_read_is_judged_by_the_opened_file() {
+        let f = Fixture::new();
+        fs::write(f.outside.join("file"), "outside").unwrap();
+        let path = f.root.join("folder/file");
+        fs::write(&path, "inside").unwrap();
+        let _call = f.call();
+        assert_eq!(crate::call_places::read(&path).unwrap(), b"inside");
+        let mut reader = crate::bounded_io::reader(&path, None).unwrap();
+        assert_eq!(reader.chunk(Vec::new(), 10).unwrap(), b"inside");
+
+        let (folder, outside) = (f.root.join("folder"), f.outside.clone());
+        use crate::call_places::test_hook::{before, Step};
+        before(Step::Open, &path, move || {
+            fs::rename(&folder, folder.with_file_name("moved")).unwrap();
+            symlink(&outside, &folder).unwrap();
+        });
+        for result in [
+            crate::call_places::read(&path),
+            crate::bounded_io::read(&path, None),
+            crate::project_content::read(&path),
+        ] {
+            let error = result.unwrap_err();
+            assert!(protected_alias(&error).is_some(), "{error}");
+        }
+    }
+
+    #[test]
     fn a_file_replaced_while_it_is_open_can_still_be_read() {
         let f = Fixture::new();
         let path = f.root.join("folder/file");
@@ -251,5 +278,33 @@ mod replaced {
         fs::write(&path, "inside").unwrap();
         fs::hard_link(&path, f.root.join("second")).unwrap();
         assert_eq!(crate::call_places::read(&path).unwrap(), b"inside");
+    }
+
+    /// Reading for an index, which belongs to no call.
+    #[test]
+    fn project_work_reads_a_member_only_where_its_name_says() {
+        let f = Fixture::new();
+        for folder in [&f.outside, &f.root.join("folder"), &f.root.join("other")] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("file"), "content").unwrap();
+        }
+        let linked_root = f.root.with_file_name("linked");
+        symlink(&f.root, &linked_root).unwrap();
+        for root in [&f.root, &linked_root] {
+            let path = root.join("folder/file");
+            let _work = crate::call_places::project_work(root).enter();
+            assert_eq!(crate::project_content::read(&path).unwrap(), b"content");
+            for target in [&f.outside, &f.root.join("other")] {
+                fs::rename(f.root.join("folder"), f.root.join("kept")).unwrap();
+                symlink(target, f.root.join("folder")).unwrap();
+                let error = crate::project_content::read(&path).unwrap_err();
+                assert!(protected_alias(&error).is_some(), "{error}");
+                assert!(crate::bounded_io::read(&path, None).is_err());
+                crate::call_places::for_itself(|| crate::project_content::read(&path)).unwrap();
+                fs::remove_file(f.root.join("folder")).unwrap();
+                fs::rename(f.root.join("kept"), f.root.join("folder")).unwrap();
+            }
+        }
+        assert!(crate::call_places::current().is_none());
     }
 }

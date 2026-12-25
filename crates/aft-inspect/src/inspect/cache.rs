@@ -2448,7 +2448,7 @@ fn visit_resolver_config_fingerprint_entries(
             .unwrap_or(config.as_path())
             .to_string_lossy()
             .replace('\\', "/");
-        let content_hash = blake3::hash(&crate::bounded_io::read(&config, None)?);
+        let content_hash = blake3::hash(&crate::bounded_io::read_config(&config)?);
         visit(&relative_path, content_hash);
     }
     Ok(())
@@ -2751,7 +2751,7 @@ fn update_manifest_fingerprint_hash(
             .unwrap_or(manifest.as_path())
             .to_string_lossy()
             .replace('\\', "/");
-        let content_hash = blake3::hash(&crate::bounded_io::read(&manifest, None)?);
+        let content_hash = blake3::hash(&crate::bounded_io::read_config(&manifest)?);
         hasher.update(relative_path.as_bytes());
         hasher.update(b"\0");
         hasher.update(content_hash.as_bytes());

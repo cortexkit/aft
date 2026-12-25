@@ -9875,8 +9875,8 @@ fn collect_semantic_file_uncached(
 
         #[cfg(test)]
         crate::search_test_counts::record_file_read();
-        let source =
-            crate::project_content::read_to_string(file).map_err(SemanticCollectError::Io)?;
+        let source = crate::project_content::read_member_to_string(project_root, file)
+            .map_err(SemanticCollectError::Io)?;
         indexed_metadata.content_hash = if size <= cache_freshness::CONTENT_HASH_SIZE_CAP {
             cache_freshness::hash_bytes(source.as_bytes())
         } else {

@@ -3463,6 +3463,7 @@ fn contribution_from_record(
 fn run_tier2_scan(job: &InspectJob, oxc_result: Option<&OxcEngineResult>) -> InspectResult {
     use super::scanners;
 
+    let _work = aft_base::call_places::project_work(&job.project_root).enter();
     let mut result = match job.category {
         InspectCategory::DeadCode => {
             scanners::dead_code::run_dead_code_scan_with_oxc(job, oxc_result)

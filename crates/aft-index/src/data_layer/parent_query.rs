@@ -491,12 +491,14 @@ pub fn grep_fan_out(
         let row_budget = crate::search_index::PATH_ORDER_BATCH_ROW_BUDGET / sources.len().max(1);
         use rayon::prelude::*;
         let own_workspace = crate::project_content::own_agent_workspace();
+        let judged = crate::data_layer::read_fence::judged_call();
         let answers = sources
             .par_iter()
             .map(|(child, text)| {
                 // Rayon's threads know nothing about the call they work for.
                 let _own_workspace =
                     crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
+                let _judged = crate::data_layer::read_fence::carry_judged_call(judged.clone());
                 let has_files = text.has_files_matching(search_root, filters);
                 let snapshot = match text.candidates(pattern) {
                     Ok(snapshot) => snapshot,

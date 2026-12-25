@@ -222,6 +222,7 @@ fn defer_lsp_navigation(
     let grant_scope = crate::access_policy::current_scope();
     let ask_route = crate::access_policy::capture_ask_route();
     let io_budget = crate::bounded_io::current().map(|budget| budget.capped(deadline));
+    let judged = crate::context::confinement::judged_call();
 
     // Cold initialization and its first query run after the scheduler job returns,
     // so an LSP handshake cannot serialize unrelated work on the same root.
@@ -233,6 +234,7 @@ fn defer_lsp_navigation(
         let _worker = DeferredNavigationWorkerGuard::new();
         let _config_pin = ctx.pin_config_to(admitted_config);
         let _read_deny = ctx.read_deny_guard();
+        let _judged = crate::context::confinement::carry_judged_call(judged);
         let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
         let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
         wait_at_deferred_navigation_gate_for_test();

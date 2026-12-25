@@ -1,5 +1,5 @@
 //! A folder that is replaced by a link after a tool checked its path. The tool
-//! must not change what the link leads to.
+//! must neither read nor change what the link leads to.
 use super::*;
 use aft_base::call_places::test_hook::{before, is_waiting, Step};
 use aft_engine::protocol::{RawRequest, Response};
@@ -119,6 +119,68 @@ impl Fixture {
             std::fs::read_to_string(self.outside().join("file.py")).unwrap(),
             SECRET,
             "{tool}"
+        );
+    }
+}
+
+#[test]
+fn a_replaced_folder_never_leads_a_reading_tool_out() {
+    let file = |f: &Fixture| f.file();
+    let folder = |f: &Fixture| f.folder();
+    type Target = fn(&Fixture) -> PathBuf;
+    let tools: [(&str, Value, &str, Target); 9] = [
+        ("read", json!({}), "file", file),
+        ("zoom", json!({"symbol": "SECRET_NAME"}), "file", file),
+        ("outline", json!({}), "file", file),
+        ("outline", json!({}), "directory", folder),
+        ("grep", json!({"pattern": "SECRET"}), "path", file),
+        ("grep", json!({"pattern": "SECRET"}), "path", folder),
+        // Without a path it searches the project, and no path is checked.
+        ("grep", json!({"pattern": "SECRET"}), "", folder),
+        (
+            "ast_search",
+            json!({"pattern": "def $F(): $$$B", "lang": "python"}),
+            "paths",
+            folder,
+        ),
+        (
+            "ast_replace",
+            json!({"pattern": "return $X", "rewrite": "return 1", "lang": "python", "dry_run": true}),
+            "paths",
+            folder,
+        ),
+    ];
+    for (tool, params, key, target) in tools {
+        let f = Fixture::new();
+        let named = |mut params: Value| {
+            let target = target(&f);
+            match key {
+                "" => {}
+                "paths" => params[key] = json!([target]),
+                _ => params[key] = json!(target),
+            }
+            params
+        };
+        let reply = f.call_while_replacing(Step::Open, &f.file(), tool, named(params.clone()));
+        let text = reply.data.to_string();
+        assert!(!text.contains("return 'SECRET"), "{tool} {text}");
+        assert!(!text.contains("def SECRET_NAME"), "{tool} {text}");
+
+        // Nothing is refused once the folder is back.
+        std::fs::remove_file(f.folder()).unwrap();
+        std::fs::rename(f.kept(), f.folder()).unwrap();
+        let mut params = named(params);
+        if tool == "zoom" {
+            params["symbol"] = json!("harmless");
+        } else if tool == "grep" {
+            params["pattern"] = json!("before");
+        }
+        let reply = f.call(tool, params);
+        assert!(reply.success, "{tool} {reply:?}");
+        assert!(
+            reply.data.to_string().contains("harmless")
+                || reply.data.to_string().contains("before"),
+            "{tool} {reply:?}"
         );
     }
 }
@@ -371,6 +433,21 @@ fn race(folder: &Path, target: &Path, attempts: usize, mut attempt: impl FnMut()
 #[test]
 fn a_folder_replaced_all_the_time_leads_no_tool_out() {
     let f = Fixture::new();
+    for (tool, params) in [
+        ("read", json!({"file": f.file()})),
+        ("zoom", json!({"file": f.file(), "symbol": "SECRET_NAME"})),
+        ("grep", json!({"pattern": "SECRET_NAME", "path": f.file()})),
+        ("outline", json!({"file": f.file()})),
+    ] {
+        race(&f.folder(), &f.outside(), 40, || {
+            let reply = f.call(tool, params.clone());
+            let text = reply.data.to_string();
+            assert!(
+                !reply.success || !text.contains("def SECRET_NAME"),
+                "{tool} {text}"
+            );
+        });
+    }
     race(&f.folder(), &f.outside(), 80, || {
         let file = f.folder().join("planted.txt");
         f.call("write", json!({"file": file, "content": "PLANTED"}));

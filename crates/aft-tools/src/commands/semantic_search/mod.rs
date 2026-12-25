@@ -8652,7 +8652,7 @@ fn read_bounded_snippet_lines(path: &Path, plan: SnippetReadPlan) -> Option<Snip
         return bounded_snippet_lines_from(&mut file.bytes(), plan);
     }
     let _read = waits::time(waits::SearchWait::FileRead);
-    let file = fs::File::open(path).ok()?;
+    let file = aft_base::call_places::open(path).ok()?;
     #[cfg(test)]
     crate::search_hot_path_measurements::record_file_read_path(path);
     #[cfg(test)]

@@ -112,10 +112,12 @@ fn run_metrics_scan_with_memo(
     let generation = job.symbol_cache.read().ok().map(|cache| cache.generation());
     let census = crate::inspect::inventory::current(&job.project_root);
     let census = census.as_deref();
+    let work = aft_base::call_places::project_work(&job.project_root);
     let cached_files = job
         .scope_files
         .par_iter()
         .map(|path| {
+            let _work = work.enter();
             let mut hdl_symbols = None;
             let cached = memo.get_or_insert_in_census(path, census, |path| {
                 scan_file(path, deadline, |source, metadata, tree| {

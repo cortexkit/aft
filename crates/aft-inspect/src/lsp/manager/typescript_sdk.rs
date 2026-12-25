@@ -76,7 +76,7 @@ pub(super) fn typescript_runtime_options(
             (lib, true)
         }
     };
-    let version = crate::bounded_io::read(&lib.parent().unwrap().join("package.json"), None)
+    let version = crate::bounded_io::read_config(&lib.parent().unwrap().join("package.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .and_then(|json| {
