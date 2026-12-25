@@ -259,7 +259,7 @@ fn files_can_be_used_where_windows_gives_no_usual_name() {
         let _call = judged(&f, &path);
         replace(&path).unwrap();
         assert_eq!(crate::call_places::read(&path).unwrap(), b"after");
-        HeldEntry::overwrite(&path, b"again").unwrap();
+        overwrite(&path, b"again").unwrap();
         let file = File::open(&path).unwrap();
         crate::call_places::check_member(&path, &file).unwrap();
         HeldEntry::with_folders(&f.root.join("new").join("file"), &mut Vec::new()).unwrap();

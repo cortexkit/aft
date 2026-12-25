@@ -73,14 +73,6 @@ impl HeldEntry {
         Self::with_folders(path, &mut Vec::new()).map(|_| ())
     }
 
-    /// Replace the content of the existing file `path` in place.
-    pub fn overwrite(path: &Path, content: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        let mut file = Self::for_content(path)?.open(false, true)?;
-        file.set_len(0)?;
-        file.write_all(content)
-    }
-
     /// Copy the regular file at this name to the new file `to`, with its
     /// permissions and whatever else the system's own copy keeps.
     pub fn copy_to(&self, to: &Self) -> io::Result<()> {
