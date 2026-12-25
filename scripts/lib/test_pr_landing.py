@@ -491,7 +491,7 @@ class PRFixture(unittest.TestCase):
         for file in ("merge-pr.sh", "land-pr.sh", "landing-policy.py", "merge-queue-search.py",
                      "release.sh", "release-ci-gate.sh", "lib/land_pr.py", "lib/landing_policy.py",
                      "lib/release_queue.py", "lib/release_retry.py", "lib/operator-gh.sh",
-                     "lib/legacy-ci-gate.py", "lib/merge_pr_gates.py", "lib/merge_pr_tree.py"):
+                     "lib/legacy-ci-gate.py", "lib/train_result.py", "lib/merge_pr_gates.py", "lib/merge_pr_tree.py"):
             dest = self.repo / "scripts" / file
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts" / file, dest)

@@ -730,7 +730,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
             job = suite["jobs"][f"e2e-{suffix}"]
             self.assertEqual(job["name"], name)
             self.assertNotIn("needs", job)
-            self.assertEqual(job["if"], "${{ github.event_name != 'pull_request' }}")
+            self.assertEqual(parser.landing_condition(job["if"]), "${{ github.event_name != 'pull_request' }}")
             self.assertNotIn("pack-binary", commands(job))
 
     def test_macos_landing_e2e_uses_debug_without_changing_publication(self):
