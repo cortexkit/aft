@@ -117,7 +117,9 @@ fn a_rebind_waits_while_walks_are_taken_but_not_while_they_are_freed() {
 fn a_walk_that_outlives_its_folder_releases_its_result() {
     let ask: [(&str, fn(&AppContext)); 3] = [
         ("a file change", |ctx| {
-            ctx.refresh_applicability_after_change(ctx.config())
+            ctx.refresh_applicability_after_change(ctx.config());
+            // Without a language server only a waiting caller starts the walk.
+            ctx.wait_for_project_applicability(Duration::ZERO);
         }),
         ("a configuration", |ctx| {
             ctx.refresh_applicability_for_config(ctx.config(), false)

@@ -1706,7 +1706,7 @@ fn stop_failed_project_watcher(
 
 fn begin_watcher_loss_rescan(ctx: &AppContext, source: &crate::context::WatcherDrainSource) {
     if source.repair.pending_native_loss().is_none() {
-        ctx.data_rescan();
+        ctx.data_rescan_after_loss();
     } else {
         // The checkouts compare again once the watch is repaired.
         ctx.note_lost_parent_events();
@@ -1943,7 +1943,14 @@ pub fn drain_watcher_events_bounded(ctx: &AppContext, max_paths: usize) -> Drain
         return outcome;
     }
 
-    if let Some((sequence, reason)) = source.repair.pending_native_recovery() {
+    // While the rest of a burst that lost events still arrives, the watcher
+    // filter holds the recovery back, so the backend's own note of that loss
+    // starts none either.
+    if let Some((sequence, reason)) = source
+        .repair
+        .pending_native_recovery()
+        .filter(|_| state.rescan_required || !ctx.watcher_counters().loss_burst_open())
+    {
         if !state.rescan_required {
             // A replacement may have lost native events whose notification
             // was coalesced behind the retiring watcher. Recover those too.
@@ -3697,6 +3704,51 @@ pub(crate) mod tests {
         );
     }
 
+    /// The drain only asks for the comparison that finds lost changes. No
+    /// answer may count as complete between the two.
+    #[test]
+    fn answers_are_incomplete_until_the_index_holds_what_the_watcher_lost() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("seed.rs"), "fn seed() {}\n").unwrap();
+        let (ctx, watcher_tx) = watcher_context(&root);
+        ctx.update_config(|config| config.indexes.trigram = true);
+        crate::index_test_binding::serve_text_index_for_test(&ctx);
+        let checkout = ctx.data_checkout().unwrap();
+        // Enough files that the comparison outlasts the drain that asks for it.
+        for index in 0..500 {
+            std::fs::write(root.join(format!("lost{index}.rs")), "fn lost() {}\n").unwrap();
+        }
+        assert!(!ctx.watcher_query_has_pending_changes());
+        watcher_tx
+            .send(WatcherDispatchEvent::RescanRequired(
+                RescanReason::UserDropped,
+            ))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut pending = 0;
+        loop {
+            drain_watcher_events_bounded(&ctx, usize::MAX);
+            // Asked first: what is missing afterwards was missing then.
+            let complete = !ctx.watcher_query_has_pending_changes();
+            let view = checkout.view().unwrap();
+            let missing = (0..500)
+                .filter(|index| {
+                    let path = format!("lost{index}.rs");
+                    view.current_state().get(path.as_bytes()).is_none()
+                })
+                .count();
+            if complete {
+                assert_eq!(missing, 0, "an answer without them counts as complete");
+                break;
+            }
+            pending += 1;
+            assert!(Instant::now() < deadline, "the comparison never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pending > 0);
+    }
+
     #[test]
     fn events_lost_during_a_recovery_reach_the_index_store() {
         let temp = tempfile::tempdir().unwrap();
@@ -3769,6 +3821,43 @@ pub(crate) mod tests {
     #[test]
     fn watcher_review_native_rescan_holds_checkout_views_until_covered() {
         assert!(watcher_gap_during_rescan(true));
+    }
+
+    /// The backend's own note of a loss must not start the recovery that the
+    /// filter holds back until the burst has ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_native_loss_waits_for_the_end_of_its_burst() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let (ctx, _) = watcher_context(&root);
+        let (watcher, _inbox) = review_native_watcher(&ctx, &root);
+        let (watcher_tx, rx) = crossbeam_channel::unbounded();
+        let slot = install_review_native_watcher(&ctx, &watcher, rx);
+        let counters = ctx.watcher_counters();
+        counters.begin_loss_burst();
+        slot.note_native_loss_for_test();
+        for _ in 0..5 {
+            drain_watcher_events_bounded(&ctx, usize::MAX);
+        }
+        // Taking up the loss would open a gap at once.
+        assert!(!ctx.watcher_gap_pending(), "the recovery started early");
+        assert_eq!(counters.snapshot().rescans_user_dropped_total, 0);
+        assert!(ctx.watcher_query_has_pending_changes());
+
+        watcher_tx
+            .send(WatcherDispatchEvent::RescanRequired(
+                RescanReason::UserDropped,
+            ))
+            .unwrap();
+        counters.end_loss_burst(true);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while slot.pending_native_loss().is_some() {
+            assert!(Instant::now() < deadline, "the loss was never recovered");
+            drain_watcher_events_bounded(&ctx, usize::MAX);
+            std::thread::yield_now();
+        }
+        assert_eq!(counters.snapshot().rescans_user_dropped_total, 1);
     }
 
     fn watcher_gap_during_rescan(native: bool) -> bool {
@@ -4693,10 +4782,23 @@ mod watcher_slice_tests {
             .is_some_and(crossbeam_channel::Receiver::is_empty));
         release_rescan.send(()).unwrap();
         drain.join().unwrap();
+        // The filter asks for the followup once the burst has ended. The
+        // losses stay unrecovered until then.
+        assert!(counters.snapshot().loss_unrecovered);
+        assert!(ctx.watcher_query_has_pending_changes());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while counters.snapshot().rescans_unknown_total != 2 && Instant::now() < deadline {
+            drain_watcher_events_bounded(&ctx, usize::MAX);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while drain_watcher_events_bounded(&ctx, usize::MAX).has_more {
+            assert!(Instant::now() < deadline, "the followup did not converge");
+        }
 
         let snapshot = counters.snapshot();
         assert_eq!(snapshot.overflows_during_rescan, 2);
         assert_eq!(snapshot.rescans_unknown_total, 2);
+        assert!(!snapshot.loss_unrecovered);
         assert!(!counters.rescan_in_progress());
         assert!(ctx
             .watcher_rx()
@@ -4716,7 +4818,8 @@ mod watcher_slice_tests {
             1,
             "one warning per burst, not per lost-event flag"
         );
-        assert!(lines[0].contains("count=3"), "{}", lines[0]);
+        // The first loss had a burst, and a line, of its own.
+        assert!(lines[0].contains("count=2"), "{}", lines[0]);
     }
 
     #[test]

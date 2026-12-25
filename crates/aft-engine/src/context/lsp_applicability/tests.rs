@@ -74,6 +74,18 @@ impl Fixture {
         path
     }
 
+    /// A report of a language server, whose counts the status bar shows.
+    fn report_diagnostics(&self) {
+        self.ctx
+            .lsp()
+            .diagnostics_store_mut_for_test()
+            .publish_with_kind(
+                crate::lsp::registry::ServerKind::Python,
+                self.root.join("reported.py"),
+                Vec::new(),
+            );
+    }
+
     fn walk_finds_rust(&self) -> bool {
         // Readers use the published configuration. Publishing gives a test its
         // own storage folder, which is part of the walk cache's key when
@@ -153,8 +165,14 @@ fn diagnostics_complete(fixture: &Fixture) -> bool {
 #[test]
 fn a_walk_that_ended_before_the_watcher_attached_is_followed_by_one_more() {
     // The walk goes first for a caller that waits, or because the watcher takes
-    // longer than the walk waits for it.
-    for (watcher_at_most, caller_waits) in [(NEVER, true), (Duration::from_millis(10), false)] {
+    // longer than the walk waits for it. The one that follows is made for the
+    // counts of a language server, or once somebody asks.
+    for (watcher_at_most, caller_waits, reported) in [
+        (NEVER, true, true),
+        (Duration::from_millis(10), false, true),
+        (NEVER, true, false),
+        (Duration::from_millis(10), false, false),
+    ] {
         let fixture = fixture();
         fixture.waits(|waits| waits.watcher_at_most = watcher_at_most);
         fixture.ctx.set_config(fixture.config.clone());
@@ -168,12 +186,21 @@ fn a_walk_that_ended_before_the_watcher_attached_is_followed_by_one_more() {
         }
         assert_eq!(fixture.started(), 1);
         assert!(diagnostics_complete(&fixture));
+        if reported {
+            fixture.report_diagnostics();
+        }
         // Written before anything reports changes, so no event names them.
         fixture.write("Cargo.toml", "[package]\nname = \"late\"\n");
         fixture.write("src/lib.rs", "pub fn late() {}\n");
 
         watcher.attached();
         fixture.finished_unasked();
+        if !reported {
+            assert_eq!(fixture.started(), 1, "nobody reads another walk");
+            assert!(fixture
+                .ctx
+                .wait_for_project_applicability(Duration::from_secs(60)));
+        }
         assert_eq!(fixture.started(), 2);
         assert!(
             !diagnostics_complete(&fixture),
@@ -224,6 +251,7 @@ fn a_burst_of_changes_is_walked_once_and_a_waiting_caller_does_not_wait_it_out()
         .ctx
         .wait_for_project_applicability(Duration::from_secs(60)));
     assert!(!fixture.walk_finds_rust());
+    fixture.report_diagnostics();
     let walks = applicability_metrics(&fixture.root).full_walks;
     let started = fixture.started();
 
@@ -254,11 +282,79 @@ fn changes_that_never_pause_are_still_walked() {
         .ctx
         .wait_for_project_applicability(Duration::from_secs(60)));
     let started = fixture.started();
+    fixture.report_diagnostics();
     fixture.waits(|waits| waits.settle_at_most = Duration::from_millis(10));
     let path = fixture.write("Cargo.toml", "[package]\nname = \"busy\"\n");
     fixture.ctx.lsp_note_watcher_batch(&[path], false);
     fixture.finished_unasked();
     assert_eq!(fixture.started(), started + 1);
+}
+
+/// A project with a finished first walk that found no language server.
+fn walked_fixture() -> Fixture {
+    let fixture = fixture();
+    // Changes settle at once, so a held back walk cannot pass for none.
+    fixture.waits(|waits| waits.settle = Duration::ZERO);
+    fixture.ctx.set_config(fixture.config.clone());
+    assert!(fixture
+        .ctx
+        .wait_for_project_applicability(Duration::from_secs(60)));
+    assert!(diagnostics_complete(&fixture));
+    fixture
+}
+
+#[test]
+fn a_change_without_a_language_server_is_walked_when_somebody_asks() {
+    let fixture = walked_fixture();
+    let started = fixture.started();
+    let threads = fixture.progress().refresh_spawns.load(Ordering::SeqCst);
+
+    let manifest = fixture.write("Cargo.toml", "[package]\nname = \"unread\"\n");
+    let source = fixture.write("src/lib.rs", "pub fn unread() {}\n");
+    fixture
+        .ctx
+        .lsp_note_watcher_batch(&[manifest, source], false);
+    fixture
+        .ctx
+        .lsp_reload_rust_workspaces_after_lost_watcher_events();
+    assert!(!fixture.ctx.project_applicability_walk_running());
+    assert_eq!(
+        fixture.progress().refresh_spawns.load(Ordering::SeqCst),
+        threads
+    );
+
+    assert!(fixture
+        .ctx
+        .wait_for_project_applicability(Duration::from_secs(60)));
+    assert_eq!(fixture.started(), started + 1);
+    assert!(
+        !diagnostics_complete(&fixture),
+        "the result still names no server after the change was asked for"
+    );
+    // The result is current now, so asking again walks nothing.
+    assert!(fixture
+        .ctx
+        .wait_for_project_applicability(Duration::from_secs(60)));
+    assert_eq!(fixture.started(), started + 1);
+}
+
+#[test]
+fn a_change_left_out_is_walked_once_a_language_server_reports() {
+    let fixture = walked_fixture();
+    let started = fixture.started();
+    let manifest = fixture.write("Cargo.toml", "[package]\nname = \"later\"\n");
+    let source = fixture.write("src/lib.rs", "pub fn later() {}\n");
+    fixture
+        .ctx
+        .lsp_note_watcher_batch(&[manifest, source], false);
+    fixture.ctx.status_bar_count_values();
+    assert!(!fixture.ctx.project_applicability_walk_running());
+
+    fixture.report_diagnostics();
+    fixture.ctx.status_bar_count_values();
+    fixture.finished_unasked();
+    assert_eq!(fixture.started(), started + 1);
+    assert!(!diagnostics_complete(&fixture));
 }
 
 #[test]

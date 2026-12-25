@@ -167,6 +167,16 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     FAILURES.get_or_init(Default::default)
 }
 
+/// Whether the last bind of `root` failed and is not due to be tried again.
+#[doc(hidden)]
+pub fn bind_failed(root: &Path) -> bool {
+    bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .is_some_and(|failure| Instant::now() < failure.retry_at)
+}
+
 /// A committed Git recovery makes a failed family lookup retryable immediately.
 /// Keep the backoff for unrelated failures, in particular a refused store.
 #[doc(hidden)]
@@ -595,6 +605,9 @@ struct Work {
     /// A comparison with the files is queued, running or waiting to be tried
     /// again (see [`gap_retry`]).
     rescanning: AtomicBool,
+    /// The watcher lost events and no comparison made since has recorded what
+    /// changed, so an answer may lack changes that nothing else reports.
+    lost_changes: AtomicBool,
     retry: std::sync::Mutex<BuildRetry>,
     /// When a refresh that was refused as busy is tried again.
     busy_retry: parking_lot::Mutex<busy_retry::BusyRetry>,
@@ -2043,6 +2056,8 @@ impl DataCheckout {
                         error: error.clone(),
                     },
                 );
+                drop(failures);
+                super::bound_checkouts::note_bind_change();
                 return Err(error);
             }
         };
@@ -2091,6 +2106,7 @@ impl DataCheckout {
             #[cfg(any(test, feature = "test-support"))]
             publications_started: std::sync::atomic::AtomicUsize::new(0),
             rescanning: AtomicBool::new(false),
+            lost_changes: AtomicBool::new(false),
             retry: std::sync::Mutex::default(),
             busy_retry: parking_lot::Mutex::default(),
             gap_retry: parking_lot::Mutex::default(),
@@ -2237,6 +2253,20 @@ impl DataCheckout {
     #[doc(hidden)]
     pub fn rescan(&self) {
         self.work.start_rescan(false);
+    }
+
+    /// [`Self::rescan`] after the watcher lost events. Until the comparison
+    /// has recorded what it found, [`Self::may_lack_lost_changes`] says so.
+    #[doc(hidden)]
+    pub fn rescan_after_loss(&self) {
+        self.work.start_rescan_after_loss();
+    }
+
+    /// Whether the watcher lost events whose changes no comparison has
+    /// recorded yet.
+    #[doc(hidden)]
+    pub fn may_lack_lost_changes(&self) -> bool {
+        self.work.lost_changes.load(Ordering::Acquire)
     }
 
     /// A new watcher is already live. Compare disk on the owning maintenance
