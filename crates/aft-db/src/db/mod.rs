@@ -760,6 +760,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
         ensure_additive_indexes(&conn)?;
         call_ledger::ensure_first_reply_held(&conn)?;
         display_records::install(&conn)?;
+        gh_speech::install(&conn)?;
         sandbox_escape_records::install(&conn)?;
         program_grants::install(&conn)?;
         crate::local_secret::install(&conn)?;
@@ -800,6 +801,7 @@ pub fn open_with_mode(path: &Path, mode: OpenMode) -> Result<TrackedConnection, 
             ensure_additive_indexes(&conn)?;
             call_ledger::ensure_first_reply_held(&conn)?;
             display_records::install(&conn)?;
+            gh_speech::install(&conn)?;
             sandbox_escape_records::install(&conn)?;
             program_grants::install(&conn)?;
             crate::local_secret::install(&conn)?;

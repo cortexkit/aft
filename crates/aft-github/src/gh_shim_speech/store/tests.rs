@@ -29,34 +29,209 @@ fn speech_sqlite_sync_pragmas() {
     }
 }
 
-#[test]
-fn speech_authority_row_matches_legacy_write_bytes() {
-    let (_old_dir, old, record) = fixture();
-    let (_new_dir, new, _) = fixture();
-    let text = serde_json::to_string(&record).unwrap();
-    let digest = blake3::hash(text.as_bytes()).as_bytes().to_vec();
-    let mut conn = old.connect().unwrap();
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .unwrap();
-    tx.execute(
-        "INSERT INTO gh_speech_authorities(incarnation,minting_run,harness,session_id,task_id,record_json,record_digest,phase)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,'candidate')",
-        params![record.incarnation,record.minting_run,record.harness,record.session_id,record.task_id,text,digest],
-    ).unwrap();
-    tx.commit().unwrap();
-    new.capture(&record).unwrap();
-    // SQLite TEXT is read as a string before comparing its exact UTF-8 bytes.
-    let read =
-        |store: &Store| {
-            let (text, digest): (String, Vec<u8>) = store.connect().unwrap().query_row(
+fn saved_text(store: &Store, incarnation: &str) -> (String, Vec<u8>) {
+    store
+        .connect()
+        .unwrap()
+        .query_row(
             "SELECT record_json,record_digest FROM gh_speech_authorities WHERE incarnation=?1",
-            [&record.incarnation], |row| Ok((row.get(0)?, row.get(1)?)),
-        ).unwrap();
-            (text.into_bytes(), digest)
-        };
-    assert_eq!(read(&old), read(&new));
-    assert_eq!(new.get(&record.incarnation).unwrap().record, record);
+            [incarnation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// Save `record` as AFT versions did that kept the command list inside it.
+fn keep_list_inside(store: &Store, record: &AuthorityRecord) {
+    let (text, digest) = encoded(record).unwrap();
+    let changed = store
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE gh_speech_authorities SET record_json=?2,record_digest=?3 WHERE incarnation=?1",
+            params![record.incarnation, text, digest],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn command_lists(store: &Store) -> i64 {
+    store
+        .connect()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM gh_speech_command_lists", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// Prepare and send one write of `record` through the last check.
+fn send(store: &Store, record: &AuthorityRecord, nonce: &str) -> Result<(), String> {
+    let conn = store.connect().unwrap();
+    let generation = conn
+        .query_row(
+            "SELECT generation FROM gh_speech_authorities WHERE incarnation=?1",
+            [&record.incarnation],
+            |row| row.get(0),
+        )
+        .unwrap();
+    store
+        .prepare_request(nonce, &record.incarnation, &[3; 32], "expect")
+        .unwrap();
+    let sent = AtomicBool::new(false);
+    let result = store.final_gate(
+        &record.incarnation,
+        nonce,
+        generation,
+        &crate::gh_shim::command_list::snapshot(),
+        || {
+            sent.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert_eq!(sent.load(Ordering::SeqCst), result.is_ok());
+    match result {
+        Ok(()) => Ok(()),
+        Err(GateError::BeforeSend(refusal)) => Err(refusal.reason),
+        Err(GateError::AfterSend) => panic!("nothing failed after the send"),
+    }
+}
+
+/// A saved record is byte for byte the older form, except that the bytes of
+/// the command list are left out, and it reads as the same record.
+#[test]
+fn speech_authority_row_matches_legacy_write_bytes_without_the_list() {
+    let (_dir, store, record) = fixture();
+    store.capture(&record).unwrap();
+    let (text, digest) = saved_text(&store, &record.incarnation);
+    let mut without_list = record.clone();
+    without_list.policy.as_mut().unwrap().signed_envelope = Vec::new();
+    assert_eq!(text, serde_json::to_string(&without_list).unwrap());
+    assert_eq!(digest, blake3::hash(text.as_bytes()).as_bytes());
+    assert_eq!(store.get(&record.incarnation).unwrap().record, record);
+
+    // An older AFT decodes the row. Before a send it checks the list's bytes
+    // as below, so it refuses the write.
+    let read: AuthorityRecord = serde_json::from_str(&text).unwrap();
+    assert!(!policy_bytes_valid(&read.policy.unwrap()));
+}
+
+/// Records saved with the list inside need no stored one.
+#[test]
+fn a_record_with_the_list_inside_stays_valid() {
+    let (_dir, store, record) = fixture();
+    let active = activate(&store, &record);
+    keep_list_inside(&store, &active.record);
+    let conn = store.connect().unwrap();
+    conn.execute("DELETE FROM gh_speech_command_lists", [])
+        .unwrap();
+    assert_eq!(
+        store.get(&record.incarnation).unwrap().record,
+        active.record
+    );
+    send(&store, &record, "inside").unwrap();
+    assert_eq!(command_lists(&store), 0);
+}
+
+#[test]
+fn two_records_name_one_stored_list_and_neither_loses_it_to_the_other() {
+    let (_dir, store, first) = fixture();
+    let mut second = first.clone();
+    second.incarnation = "inc-b".into();
+    second.task_id = "bash-second".into();
+    activate(&store, &first);
+    store.capture(&second).unwrap();
+    store
+        .seal(
+            &second.incarnation,
+            &ExecutionSeal {
+                child_pid: 124,
+                child_start_time_ms: 456,
+                birth_identity: "second".into(),
+            },
+        )
+        .unwrap();
+    store
+        .activate(&second.incarnation, &[8; 32], &second.minting_run)
+        .unwrap();
+    assert_eq!(command_lists(&store), 1);
+    for record in [&first, &second] {
+        assert!(saved_text(&store, &record.incarnation).0.len() < 4 * 1024);
+        assert_eq!(
+            store.get(&record.incarnation).unwrap().record.policy,
+            record.policy
+        );
+        send(&store, record, &record.incarnation).unwrap();
+    }
+    store.revoke(&first.incarnation, "terminal").unwrap();
+    assert_eq!(send(&store, &first, "revoked").unwrap_err(), "revoked");
+    send(&store, &second, "still-active").unwrap();
+}
+
+/// The last check before a send reads the stored list itself. Without it, or
+/// with other bytes under its digest, nothing is sent.
+#[test]
+fn a_missing_or_changed_stored_list_refuses_the_send() {
+    for (damage, check) in [
+        (
+            "DELETE FROM gh_speech_command_lists",
+            Some("command_list_missing"),
+        ),
+        (
+            "UPDATE gh_speech_command_lists SET list=CAST(list || ' ' AS BLOB)",
+            Some("command_list_digest_mismatch"),
+        ),
+        (
+            "UPDATE gh_speech_command_lists SET list=x''",
+            Some("command_list_digest_mismatch"),
+        ),
+        ("DROP TABLE gh_speech_command_lists", None),
+    ] {
+        let (_dir, store, record) = fixture();
+        activate(&store, &record);
+        send(&store, &record, "before").unwrap();
+        store.connect().unwrap().execute_batch(damage).unwrap();
+        assert_eq!(
+            send(&store, &record, "after").unwrap_err(),
+            "snapshot_invalid",
+            "{damage}"
+        );
+        if let Some(check) = check {
+            crate::gh_shim_speech::tests::assert_snapshot_warning(
+                || store.get(&record.incarnation).unwrap_err(),
+                "db::gh_speech::load",
+                check,
+                serde_json::json!({"incarnation": record.incarnation}),
+            );
+        }
+        // Withdrawing the permission needs no list.
+        store.revoke(&record.incarnation, "terminal").unwrap();
+        assert_eq!(
+            store.get(&record.incarnation).unwrap_err().reason,
+            "revoked"
+        );
+    }
+}
+
+/// Damage to the stored list must not stop commands that start later: they
+/// keep their list inside their own record.
+#[test]
+fn a_record_saved_beside_a_damaged_list_keeps_its_own() {
+    let (_dir, store, record) = fixture();
+    let policy = record.policy.as_ref().unwrap();
+    store
+        .connect()
+        .unwrap()
+        .execute(
+            "INSERT INTO gh_speech_command_lists(digest,list,stored_at_ms) VALUES(?1,x'00',1)",
+            [&policy.digest],
+        )
+        .unwrap();
+    activate(&store, &record);
+    let (text, _) = saved_text(&store, &record.incarnation);
+    let saved: AuthorityRecord = serde_json::from_str(&text).unwrap();
+    assert_eq!(&saved.policy.unwrap(), policy);
+    send(&store, &record, "own-list").unwrap();
 }
 
 #[test]
@@ -1113,6 +1288,8 @@ fn revocation_drops_the_start_policy_copy_and_keeps_what_refusals_read() {
     // so 20 KiB of envelope becomes most of the record.
     record.policy = Some(other_list(&vec![0xA5; 20 * 1024]));
     let active = activate(&store, &record);
+    // Older AFT versions kept it there.
+    keep_list_inside(&store, &active.record);
     assert!(record_bytes(&store, &record.incarnation) > 60 * 1024);
 
     store.revoke(&record.incarnation, "terminal").unwrap();

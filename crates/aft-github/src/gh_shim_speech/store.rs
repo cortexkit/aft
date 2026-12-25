@@ -162,6 +162,71 @@ fn encoded(record: &AuthorityRecord) -> Result<(String, Vec<u8>), Refusal> {
     })
 }
 
+/// The form in which a record is saved. A list of commands that came with AFT
+/// is most of a record's size and the same for every command, so it is stored
+/// once and the record keeps its digest beside empty bytes. An older AFT
+/// decodes such a record, finds that the empty bytes don't match the digest,
+/// and refuses its writes.
+///
+/// Call it in the transaction that saves the record, so that no other one can
+/// remove the list in between.
+fn encoded_for_row(
+    tx: &Transaction<'_>,
+    record: &AuthorityRecord,
+) -> Result<(String, Vec<u8>), Refusal> {
+    let shared = match &record.policy {
+        Some(policy) if policy.is_built_in() && policy_bytes_valid(policy) => {
+            rows::store_command_list(
+                tx,
+                &policy.digest,
+                &policy.signed_envelope,
+                crate::db::call_ledger::now_ms(),
+            )
+            .map_err(db_error)?
+        }
+        _ => false,
+    };
+    if !shared {
+        return encoded(record);
+    }
+    let mut short = record.clone();
+    if let Some(policy) = &mut short.policy {
+        policy.signed_envelope.clear();
+    }
+    encoded(&short)
+}
+
+/// Put the list that a record names by its digest back into the record. The
+/// digest is part of the record and covered by the record's own digest.
+fn read_command_list(
+    conn: &rusqlite::Connection,
+    record: &mut AuthorityRecord,
+) -> Result<(), Refusal> {
+    let invalid = |check| {
+        unavailable(
+            "db::gh_speech::load",
+            check,
+            serde_json::json!({"incarnation": record.incarnation}),
+        )
+    };
+    let Some(policy) = &mut record.policy else {
+        return Ok(());
+    };
+    if !policy.is_built_in() || !policy.signed_envelope.is_empty() {
+        return Ok(());
+    }
+    policy.signed_envelope = rows::command_list(conn, &policy.digest)
+        .map_err(db_error)?
+        .ok_or_else(|| invalid("command_list_missing"))?;
+    if !policy_bytes_valid(policy) {
+        return Err(invalid("command_list_digest_mismatch"));
+    }
+    Ok(())
+}
+
+/// Every use of a saved authority comes through here. The last check before a
+/// send does so inside its write transaction, so it reads the stored command
+/// list then, not earlier.
 fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthority, Refusal> {
     let invalid = |check| {
         unavailable(
@@ -188,7 +253,7 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
     if digest.as_slice() != blake3::hash(text.as_bytes()).as_bytes() {
         return Err(invalid("record_digest_mismatch"));
     }
-    let record: AuthorityRecord =
+    let mut record: AuthorityRecord =
         serde_json::from_str(&text).map_err(|_| invalid("record_decode"))?;
     record.launch.validate()?;
     if record.incarnation != incarnation
@@ -209,6 +274,7 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
             "task_mismatch"
         }));
     }
+    read_command_list(conn, &mut record)?;
     Ok(StoredAuthority {
         record,
         ticket_digest,
@@ -218,9 +284,9 @@ fn load(conn: &rusqlite::Connection, incarnation: &str) -> Result<StoredAuthorit
 }
 
 /// The stored record of a row about to be revoked, re-encoded without its start
-/// policy. The policy holds a full copy of the list of commands, most of the
-/// record's size, and only the send gate of a live row reads it. A revoked row
-/// is refused before any policy check. Every field a refused lookup still
+/// policy. The policy names a list of commands, or holds a full copy of it in
+/// records of older AFT versions, and only the send gate of a live row reads
+/// it. A revoked row is refused before any policy check. Every field a refused lookup still
 /// verifies (identity columns, launch scopes, seal) is kept.
 ///
 /// `None` leaves the record as it is: the row is absent or already revoked, or
@@ -477,10 +543,9 @@ impl Store {
                 serde_json::json!({"incarnation": record.incarnation, "session_id": record.session_id, "task_id": record.task_id}),
             ));
         }
-        let (text, digest) = encoded(record)?;
-        let row = AuthorityRow {
-            record_json: text,
-            record_digest: digest,
+        let mut row = AuthorityRow {
+            record_json: String::new(),
+            record_digest: Vec::new(),
             ticket_digest: None,
             phase: "candidate".into(),
             generation: 0,
@@ -492,6 +557,7 @@ impl Store {
         self.immediate_write(|tx| {
             check_scopes(tx, &record.launch)?;
             check_not_revoked(tx, &record.incarnation)?;
+            (row.record_json, row.record_digest) = encoded_for_row(tx, record)?;
             rows::capture(tx, &record.incarnation, &row).map_err(db_error)
         })
     }
@@ -526,7 +592,7 @@ impl Store {
             ));
         }
         stored.record.seal = Some(seal.clone());
-        let (text, digest) = encoded(&stored.record)?;
+        let (text, digest) = encoded_for_row(&tx, &stored.record)?;
         tx.execute("UPDATE gh_speech_authorities SET record_json=?2,record_digest=?3,generation=generation+1 WHERE incarnation=?1",
             params![incarnation,text,digest]).map_err(db_error)?;
         tx.commit().map_err(db_error)
