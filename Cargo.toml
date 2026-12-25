@@ -87,6 +87,16 @@ debug = 1
 # catch_unwind in configure.rs catches it and degrades gracefully.
 panic = "unwind"
 
+# Third-party crates in dev and test builds. They change rarely, and CI and the
+# build servers store them compiled, so the longer compile is paid once.
+# opt-level 1 makes our tests about a sixth shorter. Without debug information
+# builds are a fifth shorter and the stored crates a quarter smaller; a crash
+# trace still shows these crates' function names, but not their lines. Our own
+# crates keep the default settings.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
 # The latency harness keeps release optimization and absolute bounds, but does
 # not ship its binaries. Parallel codegen without LTO avoids the fat-LTO link
 # paid by production artifacts; CI also checks delayed-response controls.
