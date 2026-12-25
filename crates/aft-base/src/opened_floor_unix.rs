@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 /// Clock difference allowed between filesystem change times and the system clock.
@@ -64,6 +64,14 @@ pub(super) fn check(path: &Path, metadata: &Metadata, at: Option<Instant>) -> io
         .map_or(Ok(()), |worker| worker.check(path, metadata, at))
 }
 
+/// A file was refused without an answer. A walk that starts after this and is
+/// complete tells the listeners.
+pub(super) fn note_unanswered() {
+    if let Some(worker) = WORKER.get() {
+        worker.note_unanswered();
+    }
+}
+
 #[derive(Default)]
 struct IndexWorker {
     state: Mutex<State>,
@@ -90,6 +98,8 @@ struct State {
     /// never lowered: the root set only grows, so later walks need as long.
     time_limit: Option<Duration>,
     stopped: bool,
+    /// A scan left a file out that may be an ordinary one.
+    unanswered: bool,
     #[cfg(test)]
     waiting_opens: usize,
 }
@@ -176,6 +186,15 @@ impl IndexWorker {
         }
     }
 
+    fn note_unanswered(&self) {
+        let mut state = self.state.lock();
+        state.unanswered = true;
+        if state.building.is_none() && state.next_build.is_none() {
+            state.next_build = Some(Instant::now());
+            self.changed.notify_all();
+        }
+    }
+
     fn stop(&self) {
         let mut state = self.state.lock();
         state.stopped = true;
@@ -242,9 +261,16 @@ impl IndexWorker {
                 state.retry_delay = None;
             }
             let old = state.record(generation, index);
+            let has_answers = stopped.is_none() && std::mem::take(&mut state.unanswered);
             self.changed.notify_all();
             drop(state);
             drop(old);
+            if has_answers {
+                let listeners: Vec<_> = LISTENERS.lock().iter().filter_map(Weak::upgrade).collect();
+                for listener in listeners {
+                    listener();
+                }
+            }
         } else {
             // The worker is stopping, or a root was added during the walk.
             // Registration already scheduled a new walk; do not publish a

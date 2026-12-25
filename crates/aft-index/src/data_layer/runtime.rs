@@ -1885,6 +1885,8 @@ pub struct DataCheckout {
     disk_measurement: Arc<super::surfaces::DiskMeasurement>,
     /// Kept so the edit-intent listener lives as long as the checkout.
     _listener: Option<Arc<dyn WriteIntentListener>>,
+    /// Kept so that unread files are read again as long as the checkout lives.
+    _unread: Option<aft_base::opened_floor::Listener>,
     owner: super::owner_memory::LiveOwner,
 }
 
@@ -2190,6 +2192,7 @@ impl DataCheckout {
                 work.catch_up_after_bind();
                 listener
             });
+        let unread = timers.map(|_| work.read_again_when_answered());
         let checkout = Arc::new(Self {
             disk_measurement: super::surfaces::DiskMeasurement::for_family(
                 work.checkout.family_dir(),
@@ -2202,6 +2205,7 @@ impl DataCheckout {
             memory_figure: std::sync::Mutex::new(None),
             owner: super::owner_memory::CHECKOUTS.track(size_of::<Self>() as u64),
             _listener: listener,
+            _unread: unread,
         });
         super::bound_checkouts::note_bound(&checkout);
         Ok(checkout)
