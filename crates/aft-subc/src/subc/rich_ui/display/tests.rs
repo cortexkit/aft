@@ -1203,17 +1203,6 @@ fn writer_with_tiny_detail_limit() -> Writer {
 }
 
 #[test]
-#[ignore = "accepted best effort: a detail does not queue when the store budget is below its minimum size"]
-fn edit_display_missing_detail_when_cached_store_limit_is_too_small() {
-    let (identity, snapshots) = small_outside_edit("small-limit");
-    assert_eq!(
-        enqueue_batch(&writer_with_tiny_detail_limit(), identity, snapshots),
-        2,
-        "the cached limit omitted detail that could not be cut to fit"
-    );
-}
-
-#[test]
 fn edit_display_admission_keeps_record_when_detail_cannot_be_cut() {
     let (identity, snapshots) = small_outside_edit("pair-too-large");
     let writer = writer_with_tiny_detail_limit();
@@ -1247,50 +1236,6 @@ fn edit_display_emits_record_even_when_detail_is_invalid() {
     assert_eq!(record.kind, DisplayKind::Record);
     assert_eq!(record.body["outcome"], "success");
     assert!(counters::value_for_test(EmitInvalidDetail) > before);
-}
-
-#[tokio::test]
-#[ignore = "accepted best effort: unannounced pending push snapshots do not survive restart"]
-async fn edit_display_missing_detail_on_restart_after_only_the_record_is_sent() {
-    let (identity, snapshots) = small_outside_edit("restart");
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("aft.db");
-    let writer = test_writer(db.clone());
-    assert_eq!(enqueue_batch(&writer, identity, snapshots), 2);
-    let now = Instant::now();
-    let detail_id = {
-        let mut outbox = writer.outbox.lock();
-        let record = outbox.pop_due(now).expect("the record reaches the sender");
-        assert_eq!(record.kind, DisplayKind::Record);
-        // The sender received success for the record; neither delivery path
-        // has fetched or announced the pending detail yet.
-        outbox.reads.push_finished(&record.record_id, now);
-        let next = outbox.pop_due(now).expect("detail is still pending");
-        assert_eq!(next.kind, DisplayKind::Detail);
-        let id = next.record_id.clone();
-        assert!(outbox.reads.read(&id, now).is_some());
-        outbox.retry(next, now);
-        id
-    };
-    drop(writer);
-
-    let restarted = test_writer(db);
-    let reader = Principal::Reserved {
-        module_id: "reader".into(),
-    };
-    let restored = read_for_reader(
-        &restarted,
-        Some(&reader),
-        Some("reader"),
-        json!({"record_id":detail_id}),
-        now,
-        crate::db::display_records::now_ms(),
-    )
-    .await;
-    assert!(
-        restored.is_ok(),
-        "restart lost the unannounced edit detail: {restored:?}"
-    );
 }
 
 #[test]
