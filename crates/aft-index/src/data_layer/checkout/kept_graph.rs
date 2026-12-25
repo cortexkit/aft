@@ -28,7 +28,17 @@ mod tests;
 struct Slot {
     dir: PathBuf,
     pending: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that AFT starts meanwhile
+        // has a copy of it until it runs, and the lock lives as long as any
+        // copy. The next user would find the slot taken and go without the
+        // kept graph.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Slot {
@@ -43,7 +53,7 @@ impl Slot {
             Ok(()) => Ok(Some(Self {
                 dir: parent.join(name),
                 pending: parent.join(format!("{name}.pending")),
-                _lock: lock,
+                lock,
             })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),

@@ -51,7 +51,7 @@ impl fmt::Display for RefreshWork<'_> {
 
 /// How a refresh ended.
 pub(super) enum RefreshEnd {
-    /// Nothing waits to be resolved, or a running build covers it.
+    /// Nothing waits to be resolved, or a running build resolves what does.
     Nothing,
     Applied(UpdateStats),
     /// It went over its limit on `paths` paths and changed nothing. The
