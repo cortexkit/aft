@@ -93,20 +93,19 @@ impl HeldEntry {
             #[cfg(target_os = "macos")]
             {
                 use std::os::fd::AsRawFd;
-                let _ = &mut source;
+                let _ = (&mut source, &mut copy);
                 // SAFETY: both descriptors are open for the whole call.
                 if unsafe {
                     libc::fcopyfile(
                         source.as_raw_fd(),
                         copy.as_raw_fd(),
                         std::ptr::null_mut(),
-                        libc::COPYFILE_ALL,
+                        libc::COPYFILE_DATA | libc::COPYFILE_METADATA,
                     )
                 } != 0
                 {
                     return Err(io::Error::last_os_error());
                 }
-                let _ = &mut copy;
                 Ok(())
             }
             #[cfg(not(target_os = "macos"))]
