@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use super::diagnostics::{
     log_approval_refusal, refusal_line, scrubbed_refusal_body, Reason, Refusal,
 };
-use super::unfilled::{named_in_head, Cause};
+use super::unfilled::{named_in_head, Cause, Unsettled};
 use super::{full, refusal, Body, State};
 
 pub(super) async fn forward(
@@ -84,6 +84,7 @@ pub(super) async fn forward(
                 Some(outcome),
                 None,
             );
+            state.approval_refused(label, &authority.host, error.reason);
         } else {
             log_approval_refusal(
                 &state,
@@ -315,14 +316,14 @@ async fn prepare_and_send(
     // renew the connection before each further ask, because every ask can
     // release a key: the target must then be ready to take the request.
     let upstream = ReadyUpstream::new(connect_upstream(authority, state, ws).await?);
-    let approval_metadata = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut unsettled = Unsettled::new(state, &authority.host, labels.clone());
     // Set once a key that a header or the target needs can't be filled in.
     let refusing = AtomicBool::new(false);
     let mut pending = futures_util::stream::FuturesUnordered::new();
     for label in &labels {
         let addressed = &addressed;
         let upstream = &upstream;
-        let approval_metadata = &approval_metadata;
+        let approval_metadata = &unsettled.approvals;
         let refusing = &refusing;
         let (target, headers) = (&target, &parts.headers);
         pending.push(async move {
@@ -380,16 +381,20 @@ async fn prepare_and_send(
     }
     let mut rules = Vec::new();
     let mut materials = Vec::new();
-    let mut unsettled = labels.clone();
     let mut unfilled = Vec::new();
     while !pending.is_empty() {
         // The refusal names every key that the vault can't fill in, so it waits
         // for the vault's answers, but never for a person's.
         if refusing.load(Ordering::Acquire) {
-            let waiting = approval_metadata
+            let waiting = unsettled
+                .approvals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if unsettled.iter().all(|label| waiting.contains_key(label)) {
+            if unsettled
+                .labels
+                .iter()
+                .all(|label| waiting.contains_key(label))
+            {
                 break;
             }
         }
@@ -399,8 +404,9 @@ async fn prepare_and_send(
                 if refusing.load(Ordering::Acquire) {
                     break;
                 }
-                let metadata = approval_metadata.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let label = unsettled.first().map(String::as_str).unwrap_or("");
+                let metadata = unsettled.approvals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let label = unsettled.labels.first().map(String::as_str).unwrap_or("");
+                unsettled.refused = Some(label.to_owned());
                 return Ok(not_approved(label, &authority.host, state, Reason::ApprovalPendingAtDeadline, "pending_at_deadline", metadata.get(label)));
             },
             result = pending.next() => result.ok_or_else(fail)?,
@@ -408,7 +414,7 @@ async fn prepare_and_send(
             () = tokio::time::sleep(std::time::Duration::from_millis(20)),
                 if refusing.load(Ordering::Acquire) => continue,
         };
-        unsettled.retain(|name| name != label);
+        unsettled.labels.retain(|name| name != label);
         if let Ok(crate::secret::UseAnswer::NotFound(reason)) = answer {
             let cause = Cause::not_found(reason, state.vault_port(authority.port));
             unfilled.push((label.clone(), cause));
@@ -428,7 +434,8 @@ async fn prepare_and_send(
                 | crate::secret::requests::UseError::Cancelled
                 | crate::secret::requests::UseError::Unavailable),
             ) => {
-                let metadata = approval_metadata
+                let metadata = unsettled
+                    .approvals
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let (log_reason, outcome) = match reason {
@@ -468,7 +475,8 @@ async fn prepare_and_send(
                 return Err(Refusal::vault_unavailable(label, "approval_required"))
             }
             Err(_) => {
-                let metadata = approval_metadata
+                let metadata = unsettled
+                    .approvals
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(label)
@@ -521,6 +529,7 @@ async fn prepare_and_send(
                 state
                     .install(label, material.expose())
                     .map_err(|_| Refusal::for_label(Reason::MaterialInstall, label))?;
+                state.key_released(label, &authority.host);
                 rules.push(rule);
                 materials.push(Some(material));
             }
