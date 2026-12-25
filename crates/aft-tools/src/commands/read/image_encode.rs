@@ -10,9 +10,13 @@ use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder};
 
 use super::ImageKind;
 
-/// PNG compression level for resized non-JPEG images. The release timing test
-/// below measures this level and its neighbours on a 1024x640 screenshot.
-pub(super) const PNG_COMPRESSION: CompressionType = CompressionType::Best;
+/// PNG compression level for resized non-JPEG images. Measured in an optimized
+/// release build on a 1024x640 screenshot-like picture: level 9 (`Best`) took
+/// 135-163 ms on textured window-plus-wallpaper shots and 228-517 ms on denser
+/// gradients and dithered screens (over the ~150 ms target), while level 6 took
+/// 16 ms on flat text-and-panel UI and 58-69 ms on those textured shots for only
+/// ~4% larger PNGs than level 9.
+pub(super) const PNG_COMPRESSION: CompressionType = CompressionType::Level(6);
 
 /// Broca's transport-attested carrier principal on the route bind. Other
 /// runners (OpenCode 2, Claude Code and Pi hosted by Thalamus) share the
@@ -544,6 +548,82 @@ pub(super) mod fixtures {
         })
     }
 
+    /// A terminal window with flat panels and text sitting over a smooth color
+    /// gradient with fine luminance texture (like a photograph wallpaper). This
+    /// mixture compresses smaller as lossless WebP than as PNG.
+    pub fn webp_smaller_screenshot(
+        width: u32,
+        height: u32,
+        grain_amplitude: i32,
+        window_percent: u32,
+    ) -> DynamicImage {
+        let mut buf = RgbImage::new(width, height);
+        let mut state = 0x9abc_def0u32;
+        for y in 0..height {
+            for x in 0..width {
+                let t = y as f32 / height as f32;
+                let u = x as f32 / width as f32;
+                let wave = (u * 9.0 + t * 5.0).sin() * 18.0;
+                let r = 90.0 + 120.0 * t + wave;
+                let g = 80.0 + 100.0 * (1.0 - t) - wave * 0.5;
+                let b = 140.0 + 70.0 * u + wave * 0.3;
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let span = 2 * grain_amplitude + 1;
+                let grain = ((state >> 27) as i32 % span) - grain_amplitude;
+                let channel = |v: f32| (v + grain as f32).clamp(0.0, 255.0) as u8;
+                buf.put_pixel(x, y, image::Rgb([channel(r), channel(g), channel(b)]));
+            }
+        }
+
+        let tx = width * 3 / 100;
+        let ty = height * 4 / 100;
+        let tw = width * window_percent / 100;
+        let th = height * 88 / 100;
+        fill_rect(&mut buf, tx, ty, tw, th, [26, 28, 34]);
+        fill_rect(&mut buf, tx, ty, tw, height * 24 / 640, [52, 55, 64]);
+
+        let s = (width / 1024).max(1);
+        let tokens = [
+            "cargo test -p aft-tools --lib read",
+            "test commands::read::tests ... ok",
+            "result: ok. 142 passed; 0 failed",
+            "let image = encode_scaled(&source)?;",
+        ];
+        for row in 0..27u32 {
+            let y = ty
+                + height * 34 / 640
+                + row * (th.saturating_sub(height * 48 / 640) / 28).max(12 * s);
+            if y + 8 * s >= ty + th {
+                break;
+            }
+            let fg = TEXT_PALETTE[(row as usize) % TEXT_PALETTE.len()];
+            for tok in 0..3u32 {
+                let x = tx + (16 + tok * 150) * s;
+                if x + 60 * s < tx + tw {
+                    draw_text(
+                        &mut buf,
+                        x,
+                        y,
+                        tokens[(row as usize + tok as usize) % tokens.len()],
+                        s,
+                        fg,
+                        [26, 28, 34],
+                    );
+                }
+            }
+        }
+        DynamicImage::ImageRgb8(buf)
+    }
+
+    const TEXT_PALETTE: [[u8; 3]; 6] = [
+        [220, 200, 150],
+        [130, 200, 255],
+        [210, 215, 225],
+        [120, 220, 140],
+        [255, 130, 120],
+        [180, 150, 240],
+    ];
+
     pub fn noisy_rgb_fixture(
         width: u32,
         height: u32,
@@ -572,7 +652,9 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::{noisy_rgb_fixture, screenshot_like_rgb, screenshot_like_rgba};
+    use super::fixtures::{
+        noisy_rgb_fixture, screenshot_like_rgb, screenshot_like_rgba, webp_smaller_screenshot,
+    };
     use super::*;
     use crate::bash_background::task_identity_scope;
     use crate::protocol::{RawRequest, Response, TaskIdentity};
@@ -627,10 +709,13 @@ mod tests {
     }
 
     fn read_file_response(root: &std::path::Path, path: &std::path::Path) -> Response {
-        let req: RawRequest = serde_json::from_value(json!({
-            "id": "img-read", "command": "read", "params": { "file": path.to_string_lossy() }
-        }))
-        .unwrap();
+        let req = RawRequest {
+            id: "img-read".to_string(),
+            command: "read".to_string(),
+            lsp_hints: None,
+            session_id: None,
+            params: json!({ "file": path.to_string_lossy() }),
+        };
         super::super::handle_read(&req, &ctx_for(root))
     }
 
@@ -702,7 +787,7 @@ mod tests {
     fn broca_opaque_large_png_becomes_webp_with_todays_pixels_and_metadata() {
         let _decoder_guard = guard_decoders();
         let dir = tempfile::tempdir().unwrap();
-        let original = DynamicImage::ImageRgba8(screenshot_like_rgba(2048, 1280));
+        let original = webp_smaller_screenshot(2048, 1280, 4, 50);
         let source = png_source(&original);
         let path = dir.path().join("screenshot.png");
         std::fs::write(&path, &source).unwrap();
@@ -990,46 +1075,45 @@ mod tests {
 
     #[test]
     fn smaller_of_lossless_webp_and_png_wins_for_broca_only() {
-        let screenshot = DynamicImage::ImageRgb8(screenshot_like_rgb(1024, 640));
-        let webp = encode_webp_lossless_native(&screenshot).unwrap();
-        let png = encode_png(&screenshot).unwrap();
+        // WebP-favorable fixture: WebP beats level-6 PNG.
+        let webp_fixture = webp_smaller_screenshot(1024, 640, 2, 50);
+        let webp = encode_webp_lossless_native(&webp_fixture).unwrap();
+        let png = encode_png(&webp_fixture).unwrap();
         assert!(
             webp.len() < png.len(),
-            "screenshot fixture should favor WebP: webp={} png={}",
+            "fixture should favor WebP: webp={} png={}",
             webp.len(),
             png.len()
         );
-        let (chosen, mime) = encode_webp_or_png(&screenshot, true).unwrap();
+        let (chosen, mime) = encode_webp_or_png(&webp_fixture, true).unwrap();
         assert_eq!(mime, "image/webp");
         assert_eq!(chosen, webp);
-        assert!(chosen.len() < png.len());
+        assert_eq!(
+            image::load_from_memory(&chosen).unwrap().to_rgb8(),
+            webp_fixture.to_rgb8()
+        );
 
         // Non-Broca never receives WebP even when WebP is smaller.
-        let (non_broca, non_broca_mime) = encode_webp_or_png(&screenshot, false).unwrap();
+        let (non_broca, non_broca_mime) = encode_webp_or_png(&webp_fixture, false).unwrap();
         assert_eq!(non_broca_mime, "image/png");
         assert_eq!(non_broca, png);
 
-        // Find a deterministic fixture where PNG beats lossless WebP and verify
-        // Broca's encoder switches to PNG there.
-        let mut found = None;
-        for seed in 1u32..=64 {
-            let candidate = noisy_rgb_fixture(192, 192, seed.wrapping_mul(7919), false);
-            let c_png = encode_png(&candidate).unwrap();
-            let c_webp = encode_webp_lossless_native(&candidate).unwrap();
-            if c_png.len() < c_webp.len() {
-                found = Some((candidate, c_png, c_webp));
-                break;
-            }
-        }
-        let (fixture, c_png, c_webp) =
-            found.expect("a fixture where PNG beats lossless WebP exists");
-        assert!(c_png.len() < c_webp.len());
-        let (chosen, mime) = encode_webp_or_png(&fixture, true).unwrap();
+        // PNG-favorable flat UI fixture: PNG is smaller, so Broca also gets PNG.
+        let png_fixture = DynamicImage::ImageRgb8(screenshot_like_rgb(1024, 640));
+        let p_png = encode_png(&png_fixture).unwrap();
+        let p_webp = encode_webp_lossless_native(&png_fixture).unwrap();
+        assert!(
+            p_png.len() < p_webp.len(),
+            "png={} webp={}",
+            p_png.len(),
+            p_webp.len()
+        );
+        let (chosen, mime) = encode_webp_or_png(&png_fixture, true).unwrap();
         assert_eq!(mime, "image/png", "PNG is smaller so Broca must get PNG");
-        assert_eq!(chosen, c_png);
+        assert_eq!(chosen, p_png);
         assert_eq!(
             image::load_from_memory(&chosen).unwrap().to_rgb8(),
-            fixture.to_rgb8()
+            png_fixture.to_rgb8()
         );
     }
 
@@ -1091,10 +1175,14 @@ mod tests {
         let _decoder_guard = guard_decoders();
         let original = DynamicImage::ImageRgb8(screenshot_like_rgb(2048, 1280));
         let (w, h) = super::super::resized_dimensions(2048, 1280);
-        let resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
 
         // JPEG input stays JPEG at quality 85 even for Broca.
         let jpeg_bytes = encode_jpeg(&original).unwrap();
+        let expected_jpeg_resized = image::load_from_memory(&jpeg_bytes).unwrap().resize_exact(
+            w,
+            h,
+            image::imageops::FilterType::Lanczos3,
+        );
         {
             let _identity = task_identity_scope(Some(broca_identity()));
             let jpeg_plain = super::super::process_image_with_budget_timeout(
@@ -1105,7 +1193,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(jpeg_plain.mime, "image/jpeg");
-            assert_eq!(jpeg_plain.bytes, encode_jpeg(&resized).unwrap());
+            assert_eq!(
+                jpeg_plain.bytes,
+                encode_jpeg(&expected_jpeg_resized).unwrap()
+            );
             let fitted = super::super::process_image_with_budget_timeout(
                 jpeg_bytes.clone(),
                 ImageKind::Jpeg,
@@ -1114,10 +1205,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(fitted.mime, "image/jpeg");
-            assert_eq!(fitted.bytes, encode_jpeg(&resized).unwrap());
+            assert_eq!(fitted.bytes, encode_jpeg(&expected_jpeg_resized).unwrap());
         }
 
         // WebP input for non-Broca keeps today's smallest-of-three choice.
+        let resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
         let webp_bytes = encode_webp_lossless(&original).unwrap();
         {
             let _identity = task_identity_scope(Some(other_runner_identity()));
@@ -1207,7 +1299,7 @@ mod tests {
     #[test]
     fn github_images_use_the_same_encoder_for_broca_and_others() {
         let _decoder_guard = guard_decoders();
-        let original = DynamicImage::ImageRgba8(screenshot_like_rgba(2048, 1280));
+        let original = webp_smaller_screenshot(2048, 1280, 4, 50);
         let source = png_source(&original);
         let url = "https://github.com/user-attachments/files/7/screenshot.png";
         let (w, h) = super::super::resized_dimensions(2048, 1280);
@@ -1216,10 +1308,13 @@ mod tests {
             .unwrap()
             .to_rgba8();
 
-        let req: RawRequest = serde_json::from_value(json!({
-            "id": "gh-img", "command": "read", "params": { "file": "issue://7" }
-        }))
-        .unwrap();
+        let req = RawRequest {
+            id: "gh-img".to_string(),
+            command: "read".to_string(),
+            lsp_hints: None,
+            session_id: None,
+            params: json!({ "file": "issue://7" }),
+        };
 
         for (identity, expected_mime, expected_encoding) in [
             (broca_identity(), "image/webp", "webp"),
@@ -1256,12 +1351,21 @@ mod tests {
             assert_eq!(attachment["width"], 1024);
             assert_eq!(attachment["height"], 640);
             assert_eq!(response.data["content"], "canonical text\n");
-            let bytes = attachment_bytes(attachment);
             assert_eq!(
-                image::load_from_memory(&bytes).unwrap().to_rgba8(),
+                today_pixels,
+                resized.to_rgba8(),
+                "opaque fixture keeps alpha 255"
+            );
+            let bytes = attachment_bytes(attachment);
+            let decoded = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(
+                decoded.to_rgba8(),
                 today_pixels,
                 "GitHub picture pixels must match today's scaled PNG"
             );
+            if expected_mime == "image/png" {
+                assert_eq!(decoded.color(), ColorType::Rgb8, "non-Broca gets RGB PNG");
+            }
         }
 
         // A GitHub picture up to 1024 goes in byte for byte with the same path.
@@ -1290,72 +1394,79 @@ mod tests {
 
     #[test]
     fn screenshot_png_and_webp_levels_roundtrip_and_report() {
-        let rgba = DynamicImage::ImageRgba8(screenshot_like_rgba(1024, 640));
-        let expected_rgb = rgba.to_rgb8();
+        let flat_ui = DynamicImage::ImageRgba8(screenshot_like_rgba(1024, 640));
+        let textured = webp_smaller_screenshot(1024, 640, 2, 50);
 
         // Dropping alpha means opaque RGBA8 and RGB8 produce identical PNG bytes.
+        let rgba = &flat_ui;
         let rgb_only = DynamicImage::ImageRgb8(rgba.to_rgb8());
-        assert_eq!(encode_png(&rgba).unwrap(), encode_png(&rgb_only).unwrap());
+        assert_eq!(encode_png(rgba).unwrap(), encode_png(&rgb_only).unwrap());
 
-        let cases: Vec<(&str, Box<dyn Fn() -> Result<Vec<u8>, String>>)> = vec![
-            (
-                "today RGBA8 CompressionType::Fast",
-                Box::new(|| Ok(today_rgba_fast_png(&rgba))),
-            ),
-            (
-                "PNG CompressionType::Default (level 6)",
-                Box::new(|| encode_png_with_compression(&rgba, CompressionType::Default)),
-            ),
-            (
-                "PNG CompressionType::Level(6)",
-                Box::new(|| encode_png_with_compression(&rgba, CompressionType::Level(6))),
-            ),
-            (
-                "PNG CompressionType::Level(7)",
-                Box::new(|| encode_png_with_compression(&rgba, CompressionType::Level(7))),
-            ),
-            (
-                "PNG CompressionType::Level(8)",
-                Box::new(|| encode_png_with_compression(&rgba, CompressionType::Level(8))),
-            ),
-            (
-                "PNG CompressionType::Best (level 9)",
-                Box::new(|| encode_png_with_compression(&rgba, CompressionType::Best)),
-            ),
-            (
-                "WebP lossless (native pixels)",
-                Box::new(|| encode_webp_lossless_native(&rgba)),
-            ),
-        ];
+        for (fixture_name, image) in [
+            ("flat text UI", &flat_ui),
+            ("wallpaper + terminal", &textured),
+        ] {
+            let expected_rgb = image.to_rgb8();
+            let cases: Vec<(&str, Box<dyn Fn() -> Result<Vec<u8>, String>>)> = vec![
+                (
+                    "today RGBA8 CompressionType::Fast",
+                    Box::new(|| Ok(today_rgba_fast_png(image))),
+                ),
+                (
+                    "PNG CompressionType::Level(5)",
+                    Box::new(|| encode_png_with_compression(image, CompressionType::Level(5))),
+                ),
+                (
+                    "PNG CompressionType::Level(6)",
+                    Box::new(|| encode_png_with_compression(image, CompressionType::Level(6))),
+                ),
+                (
+                    "PNG CompressionType::Level(7)",
+                    Box::new(|| encode_png_with_compression(image, CompressionType::Level(7))),
+                ),
+                (
+                    "PNG CompressionType::Level(8)",
+                    Box::new(|| encode_png_with_compression(image, CompressionType::Level(8))),
+                ),
+                (
+                    "PNG CompressionType::Best (level 9)",
+                    Box::new(|| encode_png_with_compression(image, CompressionType::Best)),
+                ),
+                (
+                    "WebP lossless (native pixels)",
+                    Box::new(|| encode_webp_lossless_native(image)),
+                ),
+            ];
 
-        let mut baseline_len = 0usize;
-        eprintln!("[image-encode-timing] 1024x640 screenshot-like image (release timings need --release):");
-        for (label, encode) in cases {
-            let mut best = Duration::from_secs(3600);
-            let mut out = Vec::new();
-            for _ in 0..3 {
-                let started = Instant::now();
-                out = encode().unwrap();
-                let elapsed = started.elapsed();
-                if elapsed < best {
-                    best = elapsed;
+            let mut baseline_len = 0usize;
+            eprintln!("[image-encode-timing] 1024x640 {fixture_name}:");
+            for (label, encode) in cases {
+                let mut best = Duration::from_secs(3600);
+                let mut out = Vec::new();
+                for _ in 0..3 {
+                    let started = Instant::now();
+                    out = encode().unwrap();
+                    let elapsed = started.elapsed();
+                    if elapsed < best {
+                        best = elapsed;
+                    }
                 }
+                let decoded = image::load_from_memory(&out).unwrap().to_rgb8();
+                assert_eq!(
+                    decoded, expected_rgb,
+                    "{fixture_name} {label} must be pixel-exact lossless"
+                );
+                if baseline_len == 0 {
+                    baseline_len = out.len();
+                }
+                eprintln!(
+                    "[image-encode-timing] {fixture_name} | {label}: {:.1} ms, {} bytes ({:.1} KiB, {:.0}% of today)",
+                    best.as_secs_f64() * 1000.0,
+                    out.len(),
+                    out.len() as f64 / 1024.0,
+                    out.len() as f64 * 100.0 / baseline_len as f64,
+                );
             }
-            let decoded = image::load_from_memory(&out).unwrap().to_rgb8();
-            assert_eq!(
-                decoded, expected_rgb,
-                "{label} must be pixel-exact lossless"
-            );
-            if baseline_len == 0 {
-                baseline_len = out.len();
-            }
-            eprintln!(
-                "[image-encode-timing] {label}: {:.1} ms, {} bytes ({:.1} KiB, {:.0}% of today)",
-                best.as_secs_f64() * 1000.0,
-                out.len(),
-                out.len() as f64 / 1024.0,
-                out.len() as f64 * 100.0 / baseline_len as f64,
-            );
         }
         eprintln!(
             "[image-encode-timing] chosen PNG_COMPRESSION: {:?}",
