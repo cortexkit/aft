@@ -1278,6 +1278,8 @@ pub(crate) struct RegistryInner {
     local_secret_masks: Arc<crate::local_secret::scrub::Sessions>,
     local_secret_scrubbing: AtomicBool,
     secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
+    /// Proxies that left `secret_proxies` and whose last lines aren't saved yet.
+    stopping_secret_proxies: Mutex<HashMap<String, super::secrets::SharedRuntime>>,
     revoked_secret_authorizations: Mutex<HashSet<(String, String, u64)>>,
     memory_monitors: Mutex<HashMap<String, super::memory_limit::Monitor>>,
     task_scopes: super::task_scope::TaskScopes,
@@ -2270,6 +2272,7 @@ impl BgTaskRegistry {
                 memory_monitors: Mutex::new(HashMap::new()),
                 task_scopes: super::task_scope::TaskScopes::default(),
                 secret_proxies: Mutex::new(HashMap::new()),
+                stopping_secret_proxies: Mutex::new(HashMap::new()),
                 revoked_secret_authorizations: Mutex::new(HashSet::new()),
                 #[cfg(unix)]
                 db_hint_jobs: Mutex::new(HashMap::new()),
