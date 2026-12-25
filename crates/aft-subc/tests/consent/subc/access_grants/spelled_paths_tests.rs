@@ -29,6 +29,7 @@ pub(super) fn call(
             "grep" => c::grep::handle_grep(&req, ctx),
             "outline" => c::outline::handle_outline(&req, ctx),
             "zoom" => c::zoom::handle_zoom(&req, ctx),
+            "semantic_search" => c::semantic_search::handle_semantic_search(&req, ctx),
             "ast_search" => c::ast_search::handle_ast_search(&req, ctx),
             "ast_replace" => c::ast_replace::handle_ast_replace(&req, ctx),
             "write" => c::write::handle_write(&req, ctx),

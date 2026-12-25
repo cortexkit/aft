@@ -5,20 +5,20 @@ use super::*;
 use aft_base::call_places::test_hook::{before, is_waiting, Step};
 use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
 
-const SECRET: &str = "def SECRET_NAME():\n    return 'SECRET'\n";
+pub(super) const SECRET: &str = "def SECRET_NAME():\n    return 'SECRET'\n";
 const HARMLESS: &str = "def harmless():\n    return 'before'\n";
 
-struct Fixture {
-    dir: tempfile::TempDir,
-    ctx: AppContext,
-    worker: RouteIdentity,
+pub(super) struct Fixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) ctx: AppContext,
+    pub(super) worker: RouteIdentity,
     _temp: Box<dyn std::any::Any>,
 }
 
 impl Fixture {
     /// A worker that may use its checkout only. Outside it lies a folder with
     /// a file of the same name as the one in the checkout.
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (dir, ctx, _, worker) = default_fixture();
         let temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
         ctx.update_config(|config| config.project_root = Some(worker.project_root.clone()));
@@ -37,24 +37,24 @@ impl Fixture {
         f
     }
 
-    fn outside(&self) -> PathBuf {
+    pub(super) fn outside(&self) -> PathBuf {
         policy_path(self.dir.path()).join("outside")
     }
 
-    fn folder(&self) -> PathBuf {
+    pub(super) fn folder(&self) -> PathBuf {
         self.worker.project_root.join("folder")
     }
 
-    fn file(&self) -> PathBuf {
+    pub(super) fn file(&self) -> PathBuf {
         self.folder().join("file.py")
     }
 
     /// Where the checkout's own folder is while a link stands in its place.
-    fn kept(&self) -> PathBuf {
+    pub(super) fn kept(&self) -> PathBuf {
         self.worker.project_root.join("kept")
     }
 
-    fn call(&self, command: &str, params: Value) -> Response {
+    pub(super) fn call(&self, command: &str, params: Value) -> Response {
         call(&self.ctx, &self.worker, command, params)
     }
 
@@ -91,7 +91,10 @@ fn a_replaced_folder_never_leads_a_reading_tool_out() {
     let file = |f: &Fixture| f.file();
     let folder = |f: &Fixture| f.folder();
     type Target = fn(&Fixture) -> PathBuf;
-    let tools: [(&str, Value, &str, Target); 9] = [
+    let tools: [(&str, Value, &str, Target); 10] = [
+        // Searched twice, so that the second search checks what the first one
+        // remembers.
+        ("semantic_search", json!({"query": "return"}), "", folder),
         ("read", json!({}), "file", file),
         ("zoom", json!({"symbol": "SECRET_NAME"}), "file", file),
         ("outline", json!({}), "file", file),
@@ -124,6 +127,11 @@ fn a_replaced_folder_never_leads_a_reading_tool_out() {
             }
             params
         };
+        if tool == "semantic_search" {
+            aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&f.ctx);
+            let first = f.call(tool, named(params.clone()));
+            assert!(first.data.to_string().contains("before"), "{first:?}");
+        }
         let reply = f.call_while_replacing(Step::Open, &f.file(), tool, named(params.clone()));
         let text = reply.data.to_string();
         assert!(!text.contains("return 'SECRET"), "{tool} {text}");
