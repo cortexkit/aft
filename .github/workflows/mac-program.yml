@@ -45,10 +45,10 @@ jobs:
         run: |
           set -euo pipefail
           cat > work.py <<'PY'
-          import json, os, pathlib, subprocess, tempfile
+          import json, os, pathlib, subprocess, tempfile, time
           program = next(p for p in pathlib.Path("package/program").rglob("ck-aft") if p.is_file()).resolve()
           root = pathlib.Path(tempfile.mkdtemp()).resolve()
-          home, project = root / "home", root / "project"
+          home, project = pathlib.Path.home() / "aft-start-home", root / "project"
           (home / ".config/cortexkit").mkdir(parents=True); project.mkdir()
           (home / ".config/cortexkit/aft.jsonc").write_text(json.dumps({"sandbox": {"profile": {"head": "strict"}}}))
           (project / "a.rs").write_text("fn first() { second() }\nfn second() {}\n")
@@ -69,7 +69,14 @@ jobs:
           assert call("write", file=str(project / "b.txt"), content="written\n")["success"]
           assert "first" in json.dumps(call("outline", file=str(project / "a.rs")))
           reply = call("bash", params={"command": f"cat b.txt; echo no > {home}/outside; ls {home}/outside; sw_vers", "timeout": 30000})
-          assert "written" in json.dumps(reply)
+          for _ in range(100):
+              status = call("bash_status", params={"task_id": reply["task_id"]})
+              if status.get("status") not in ("running", "starting"):
+                  break
+              time.sleep(0.2)
+          text = json.dumps(status)
+          assert "written" in text and "ProductVersion" in text, text
+          assert not (home / "outside").exists(), "the sandbox let a command write to the home folder"
           aft.stdin.close(); print("exit", aft.wait(30))
           PY
           python3 work.py
