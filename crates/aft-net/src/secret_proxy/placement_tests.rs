@@ -213,9 +213,9 @@ async fn nobody_is_asked_about_a_key_that_has_no_place_in_the_request() {
         let wire = format!("GET /approved HTTP/1.1\r\nHost: {authority}\r\nAuthorization: token {MARKER}\r\nAuthorization: {second}\r\nConnection: close\r\n\r\n");
         let reply = client.command(json!({"op":"raw","wire":wire}));
         let wire = reply["wire"].as_str().unwrap();
-        let (head, body) = wire.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with("HTTP/1.1 403"), "{wire}");
-        refused(&json!({"status":403,"body":body}), "two headers");
+        assert!(wire.starts_with("HTTP/1.1 403"), "{wire}");
+        assert!(wire.contains(NO_PLACE), "{wire}");
+        refused(&json!({"status":403,"body":NO_PLACE}), "two headers");
     }
     assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
     assert!(server.seen.lock().is_empty());
@@ -225,7 +225,7 @@ async fn nobody_is_asked_about_a_key_that_has_no_place_in_the_request() {
 /// request, and a person has nothing to decide about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_that_only_talks_about_a_key_goes_out_without_a_question() {
-    let server = Server::new("echo-request").await;
+    let server = Server::new("binary-request").await;
     let vault = Vault::new();
     let (proxy, mut client) = start(&server, vault.clone());
     let json_type = "application/json";
@@ -254,9 +254,9 @@ async fn a_body_that_only_talks_about_a_key_goes_out_without_a_question() {
         ] {
             let reply = client.request("/approved", json!({"content-type":content_type}), &body);
             let start = &body[..body.len().min(80)];
-            assert_eq!(reply["status"], 200, "h2={h2} {start}");
-            let seen = server.seen.lock().pop().unwrap();
-            assert!(seen["body"] == *body, "h2={h2} {start} was changed");
+            assert_eq!(reply["status"], 204, "h2={h2} {start}: {reply}");
+            assert_eq!(vault.calls.load(Ordering::SeqCst), 0, "{start}");
+            assert_received_body(&server.seen.lock().pop().unwrap(), &body);
             let audits = std::mem::take(&mut *vault.audits.lock());
             assert_eq!(audits.len(), audited, "{start}");
             assert!(audits
@@ -264,7 +264,6 @@ async fn a_body_that_only_talks_about_a_key_goes_out_without_a_question() {
                 .all(|record| record.decision == Decision::Literal));
         }
     }
-    assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
     assert!(proxy.state.test_refusals.lock().is_empty());
     assert!(proxy.saved_key_lines().is_empty());
 }
