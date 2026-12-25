@@ -199,8 +199,12 @@ pub(super) fn configure(base: &Path, command: &mut Command) {
     // The daemon starts with the bots that Service Connections named before.
     std::fs::write(
         state.join("gh-live-owners.json"),
-        json!({"format_version":1,"generation":1,"repositories":{"cortexkit/aft":"worker-read-principal"}})
-            .to_string(),
+        json!({"format_version":1,"generation":1,"repositories":{
+            "cortexkit/aft":"worker-read-principal",
+            // The repository of another worker, which must not reach this one's bot.
+            "cortexkit/common-auth":"other-read-principal"
+        }})
+        .to_string(),
     )
     .unwrap();
     let config = base.join("xdg/config/cortexkit/aft.jsonc");
