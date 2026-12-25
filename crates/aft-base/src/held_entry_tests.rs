@@ -357,7 +357,8 @@ mod replaced {
         crate::call_places::check_opened(&path, &file).unwrap();
     }
 
-    /// Reading for an index, which belongs to no call.
+    /// Reading for an index. That a call may read elsewhere changes nothing,
+    /// because other calls are answered from the index too.
     #[test]
     fn project_work_reads_a_member_only_where_its_name_says() {
         let f = Fixture::new();
@@ -367,7 +368,19 @@ mod replaced {
         }
         let linked_root = f.root.with_file_name("linked");
         symlink(&f.root, &linked_root).unwrap();
-        for root in [&f.root, &linked_root] {
+        for (root, in_call) in [
+            (&f.root, false),
+            (&linked_root, false),
+            (&f.root, true),
+            (&linked_root, true),
+        ] {
+            let _call = in_call.then(|| {
+                InCall::enter(Places {
+                    root: PathBuf::from("/"),
+                    content: None,
+                    entry: None,
+                })
+            });
             let path = root.join("folder/file");
             let _work = crate::call_places::project_work(root).enter();
             assert_eq!(crate::project_content::read(&path).unwrap(), b"content");

@@ -94,6 +94,8 @@ pub fn refused(path: &Path) -> io::Error {
 struct Project {
     named: PathBuf,
     real: PathBuf,
+    /// Judges files outside the project if the work is part of a call.
+    call: Option<Arc<dyn CallPlaces>>,
 }
 
 impl CallPlaces for Project {
@@ -110,10 +112,16 @@ impl CallPlaces for Project {
     }
 
     fn admits_read(&self, named: &Path, opened: &Path) -> bool {
-        [&self.named, &self.real]
+        let member = [&self.named, &self.real]
             .into_iter()
-            .find_map(|root| named.strip_prefix(root).ok())
-            .is_none_or(|member| self.real.join(member) == opened)
+            .find_map(|root| named.strip_prefix(root).ok());
+        match member {
+            Some(member) => self.real.join(member) == opened,
+            None => self
+                .call
+                .as_ref()
+                .is_none_or(|call| call.admits_read(named, opened)),
+        }
     }
 }
 
@@ -122,14 +130,19 @@ impl CallPlaces for Project {
 #[derive(Clone)]
 pub struct ProjectWork(Option<Arc<dyn CallPlaces>>);
 
-/// Work for the running call if there is one, and otherwise for the project at
-/// `root` alone.
+/// Work for the project at `root` whose results are stored for every session.
+/// What the running call may read elsewhere must not decide about its files.
+/// This resolves the root, so ask once for many files.
 pub fn project_work(root: &Path) -> ProjectWork {
-    ProjectWork(current().or_else(|| {
-        let named = crate::path_identity::normalize_path(&std::path::absolute(root).ok()?);
-        let real = plain(&std::fs::canonicalize(root).ok()?);
-        Some(Arc::new(Project { named, real }))
-    }))
+    let call = current();
+    let resolved = std::path::absolute(root).and_then(|named| {
+        let real = plain(&std::fs::canonicalize(root)?);
+        Ok((crate::path_identity::normalize_path(&named), real))
+    });
+    ProjectWork(match resolved {
+        Ok((named, real)) => Some(Arc::new(Project { named, real, call })),
+        Err(_) => call,
+    })
 }
 
 impl ProjectWork {

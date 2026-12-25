@@ -509,6 +509,7 @@ fn scan_dead_code_facts_body(
 
     let cancellation = crate::executor::current_job_cancellation();
     let canonical_paths = current_canonical_paths();
+    let work = aft_base::call_places::project_work(&job.project_root);
     let progress = crate::tool_progress::FileProgress::current();
     let contributions = job
         .scope_files
@@ -520,7 +521,7 @@ fn scan_dead_code_facts_body(
             {
                 return None;
             }
-            let mut file_analyzer = DeadCodeFileAnalyzer::default();
+            let _work = work.enter();
             Some(with_canonical_paths(canonical_paths.clone(), || {
                 gather_file_contribution(
                     job,
@@ -529,7 +530,7 @@ fn scan_dead_code_facts_body(
                     &oxc_facts_by_file,
                     &oxc_parse_errors_by_file,
                     &oxc_skipped_files,
-                    &mut file_analyzer,
+                    &mut DeadCodeFileAnalyzer::default(),
                     source,
                 )
             }))
@@ -683,7 +684,6 @@ fn gather_file_contribution(
     file_analyzer: &mut DeadCodeFileAnalyzer,
     source: FactSource<'_>,
 ) -> FileContribution {
-    let _work = aft_base::call_places::project_work(&job.project_root).enter();
     let file_name = relative_path(&job.project_root, file);
     let before_classifying = super::source_text::metadata_freshness(file);
     if super::source_text::graph_source_excluded(&job.project_root, file) {
