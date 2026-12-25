@@ -328,12 +328,6 @@ fn linked_worktree_controls(root: &Path, expect_fallback: bool) {
     );
 }
 
-#[test]
-#[ignore = "run once the local-secrets git proxy lands"]
-fn production_per_call_git_proxy() {
-    panic!("the production git proxy is not yet available");
-}
-
 fn isolated(test_name: &str, credential_env: bool, run: impl FnOnce(&Path)) {
     // Role resolution reads the daemon's environment. Set it only in a fresh
     // process; neither Cargo's HOME nor another test's credentials are fixtures.
