@@ -77,7 +77,7 @@ use crate::protocol::{
     ConfigureWarningsFrame, ProgressFrame, PushFrame, StatusChangedFrame, StatusPayload,
 };
 use crate::watcher_filter::WatcherJoinOutcome;
-use crate::watcher_filter::{SharedGitignore, WatcherDispatchEvent, WatcherThreadHandle};
+use crate::watcher_filter::{WatcherDispatchEvent, WatcherThreadHandle};
 
 use crate::data_layer::ignore_rules as gitignore_state;
 mod cache_recovery;
@@ -2297,7 +2297,7 @@ pub struct AppContext {
     /// path-changes are interesting to AFT's caches. `None` when no project
     /// root is configured or when the project has no gitignore files; in that
     /// case the watcher falls back to a small hardcoded infra-directory skip.
-    gitignore: SharedGitignore,
+    gitignore: watcher_matcher::IgnoreRules,
     gitignore_generation: Arc<AtomicU64>,
     gitignore_inputs: parking_lot::Mutex<Option<gitignore_state::IgnoreInputSnapshot>>,
     gitignore_matcher_rebuilds: AtomicU64,
@@ -2737,7 +2737,7 @@ impl AppContext {
             filter_registry_released: std::sync::atomic::AtomicBool::new(false),
             filter_release_deferred: AtomicBool::new(false),
             bash_compress_flag: Arc::new(std::sync::atomic::AtomicBool::new(bash_compress_enabled)),
-            gitignore: Arc::new(std::sync::RwLock::new(None)),
+            gitignore: Default::default(),
             gitignore_generation: Arc::new(AtomicU64::new(0)),
             gitignore_inputs: parking_lot::Mutex::new(None),
             gitignore_matcher_rebuilds: AtomicU64::new(0),
@@ -3154,33 +3154,10 @@ impl AppContext {
         self.tsconfig_membership.lock().generation()
     }
 
-    /// Borrow the cached project gitignore matcher. Returns `None` when no
-    /// project_root is configured or when the project has no gitignore files.
-    pub fn gitignore(&self) -> Option<Arc<gitignore_state::IgnoreMatcher>> {
-        self.gitignore
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    /// Shared gitignore matcher handle for the watcher filter thread.
-    pub fn shared_gitignore(&self) -> SharedGitignore {
-        Arc::clone(&self.gitignore)
-    }
-
-    fn set_gitignore(&self, matcher: Option<Arc<gitignore_state::IgnoreMatcher>>) {
-        *self
-            .gitignore
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = matcher;
-        let generation = self.gitignore_generation.load(Ordering::SeqCst) + 1;
-        self.retire_ignored_pending_paths(generation);
-        self.bump_gitignore_generation();
-    }
-
     fn retire_ignored_pending_paths(&self, generation: u64) {
+        let rules = self.shared_gitignore();
         let keep = |path: &PathBuf| {
-            !crate::watcher_filter::queued_path_is_ignored_by_matcher(&self.gitignore, path)
+            !crate::watcher_filter::queued_path_is_ignored_by_matcher(&rules, path)
         };
         let retire = |pending: &mut BTreeSet<PathBuf>| {
             let before = pending.len();
@@ -3215,17 +3192,6 @@ impl AppContext {
     ///
     /// Stores `None` if there's no project_root or no matchable gitignore
     /// files. Logs build errors but never fails configure.
-    /// Clear any cached gitignore matcher without rebuilding.
-    ///
-    /// Used by `handle_configure` in degraded mode (e.g. `project_root == $HOME`)
-    /// where running the gitignore-discovery walk would exceed the configure
-    /// budget. The watcher event filter falls back to the hardcoded infra-dir
-    /// skip list when no matcher is present.
-    pub fn clear_gitignore(&self) {
-        *self.gitignore_inputs.lock() = None;
-        self.set_gitignore(None);
-    }
-
     pub fn rebuild_gitignore(&self) {
         let _ = self.rebuild_gitignore_inner(None);
     }
@@ -3247,7 +3213,7 @@ impl AppContext {
             .expect("configured watcher root");
         let common_dir = self.git_common_dir.lock().clone();
         let previous = self.gitignore_inputs.lock().clone();
-        let old_matcher = self.gitignore();
+        let old_matcher = self.loaded_ignore_rules();
         let (tx, rx) = crossbeam_channel::bounded(1);
         std::thread::Builder::new()
             .name("aft-ignore-snapshot".into())
@@ -3338,7 +3304,7 @@ impl AppContext {
 
         self.gitignore_matcher_rebuilds
             .fetch_add(1, Ordering::SeqCst);
-        let old_matcher = self.gitignore();
+        let old_matcher = self.loaded_ignore_rules();
         let matcher = inputs.build_matcher();
         if let Some(matcher) = &matcher {
             crate::slog_info!(
@@ -7212,7 +7178,7 @@ impl AppContext {
                 ctx.filter_release_deferred
                     .store(deferred, Ordering::Release);
                 let filters = (!deferred).then(|| ctx.take_filter_registry());
-                (watches, model, filters)
+                (watches, model, filters, ctx.release_ignore_rules())
             });
             // Dropped after the lifecycle check releases, so their shutdown
             // never holds up a rebind.
