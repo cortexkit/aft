@@ -100,6 +100,61 @@ fn loss_reported_while_a_comparison_runs_is_compared_again() {
     );
 }
 
+/// Nothing but the comparison finds what the watcher lost, so the checkout
+/// says that it may lack changes until the comparison has recorded them.
+#[test]
+fn lost_changes_are_missing_until_a_comparison_made_after_the_loss_ends() {
+    let fixture = fixture();
+    let checkout = fixture.checkout_handle();
+    let hold = || {
+        let (entered_tx, entered) = channel();
+        let (release, release_rx) = channel();
+        FINISHED_SCANS
+            .lock()
+            .insert(fixture.root().to_path_buf(), (entered_tx, release_rx));
+        (entered, release)
+    };
+    // A comparison for another reason is no sign of a loss.
+    let (entered, release) = hold();
+    checkout.rescan();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(!checkout.may_lack_lost_changes());
+
+    // It began before this loss, so its end proves nothing about it.
+    std::fs::write(fixture.root().join("src/lost.rs"), "pub fn lost() {}\n").unwrap();
+    checkout.rescan_after_loss();
+    assert!(checkout.may_lack_lost_changes());
+    let (entered, release_second) = hold();
+    release.send(()).unwrap();
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(checkout.may_lack_lost_changes());
+    release_second.send(()).unwrap();
+    wait_until(|| !checkout.may_lack_lost_changes());
+    assert!(holds(&checkout, "src/lost.rs"));
+}
+
+/// A comparison made during a build is made once more after it. The first one
+/// has recorded the lost changes, so answers need not wait for the build.
+#[test]
+fn lost_changes_are_found_while_a_build_runs() {
+    let fixture = fixture();
+    let checkout = fixture.checkout_handle();
+    let reservation = checkout.work.checkout.reserve_build().unwrap();
+    // The start of a watcher asks for a comparison made after the build.
+    let (done_tx, done_rx) = channel();
+    checkout.rescan_watcher_gap(move |scanned| done_tx.send(scanned).unwrap());
+    wait_until(|| checkout.work.gap_retry.lock().waiting_for_build.is_some());
+    std::fs::write(fixture.root().join("src/lost.rs"), "pub fn lost() {}\n").unwrap();
+    checkout.rescan_after_loss();
+    wait_until(|| !checkout.may_lack_lost_changes());
+    assert!(holds(&checkout, "src/lost.rs"));
+    assert!(checkout.work.checkout.is_building());
+    assert!(done_rx.try_recv().is_err(), "the build has not ended");
+    drop(reservation);
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(30)), Ok(true));
+    wait_until(|| compared(&checkout));
+}
+
 /// Losses that keep coming while the scan runs must not keep it running
 /// without a pause, and nothing is ready while the next one waits.
 #[test]

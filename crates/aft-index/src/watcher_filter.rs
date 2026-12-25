@@ -15,6 +15,9 @@ mod directory_arrival;
 mod heard_tests;
 mod held;
 mod intake;
+mod loss_burst;
+#[cfg(test)]
+mod loss_burst_tests;
 mod permissions;
 pub mod raw_inbox;
 pub(crate) mod watch_error;
@@ -2768,6 +2771,7 @@ struct WatcherFilterThread {
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
     overflow_burst: Option<(RescanReason, u64, Instant, Instant, bool)>,
+    loss_burst: loss_burst::LossBurst,
     #[cfg(test)]
     delay_before_rescan_for_test: Duration,
     /// Waits that ended without an event (timeouts and wakes).
@@ -2811,6 +2815,7 @@ impl WatcherFilterThread {
             next_root_check: Instant::now(),
             backlog: VecDeque::new(),
             overflow_burst: None,
+            loss_burst: loss_burst::LossBurst::default(),
             #[cfg(test)]
             delay_before_rescan_for_test: Duration::ZERO,
             #[cfg(test)]
@@ -2839,7 +2844,7 @@ impl WatcherFilterThread {
                 self.flush_pending();
                 return;
             }
-            if !self.retry_backlog() {
+            if !self.retry_backlog() || !self.finish_ended_loss_burst() {
                 return;
             }
             if self.stop_for_deleted_root(false) {
@@ -2891,6 +2896,16 @@ impl WatcherFilterThread {
                     if self.config.counters.bash_changes().get().is_some()
                         && self.config.counters.bash_flush.observe(&event)
                     {
+                        continue;
+                    }
+                    if self.loss_burst.is_open() && !event.need_rescan() {
+                        self.note_event_in_loss_burst(&event);
+                        // Whoever waits for a cookie hears that reporting broke
+                        // off. For the others it proves nothing, as in
+                        // `hold_event`.
+                        for cookie in cookies {
+                            self.config.counters.cookie_arrived(&cookie);
+                        }
                         continue;
                     }
                     let arrival_counters = (event.info() == Some(DIRECTORY_ARRIVAL_INFO))
@@ -2950,24 +2965,7 @@ impl WatcherFilterThread {
                         // ignore-file edit. Neither set of paths proves that
                         // the ignore-rule scan can be skipped.
                         self.config.counters.note_overflow_ignore_relevance(true);
-                        let during_rescan = self.log_overflow(reason);
-                        self.finish_intake_batch("overflow", None);
-                        self.raw_paths.clear();
-                        self.content_only_paths.clear();
-                        self.removed_paths.clear();
-                        self.flush_deadline = None;
-                        // Dropped events may include a config file edit; the
-                        // reload compares contents, so asking is cheap.
-                        if let Some(signal) = self.config.config_reload.as_ref() {
-                            signal.request();
-                        }
-                        if !during_rescan
-                            && self.send_dispatch(WatcherDispatchEvent::RescanRequired(reason))
-                                == Dispatch::Closed
-                        {
-                            return;
-                        }
-                        self.config.counters.clear_directory_files_queued();
+                        self.note_loss(reason);
                         continue;
                     }
                     // Config file edits are recognised on the raw event, before
@@ -3023,8 +3021,11 @@ impl WatcherFilterThread {
                         self.folder_warnings.report(root, &error);
                         self.config.counters.note_reporting_break();
                         // The index reads the named folders again and drops
-                        // the records of files it can no longer reach.
-                        if !self.push_raw_paths_with_removals(error.paths, false, 0) {
+                        // the records of files it can no longer reach. The
+                        // recovery after a loss does the same.
+                        if !self.loss_burst.is_open()
+                            && !self.push_raw_paths_with_removals(error.paths, false, 0)
+                        {
                             return;
                         }
                         continue;
@@ -3041,6 +3042,9 @@ impl WatcherFilterThread {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if !self.shutdown.load(Ordering::SeqCst) {
                         if self.stop_for_deleted_root(true) {
+                            return;
+                        }
+                        if !self.finish_loss_burst() {
                             return;
                         }
                         let _ = self.send_dispatch_final(WatcherDispatchEvent::Error(
@@ -3241,12 +3245,26 @@ impl WatcherFilterThread {
     }
 
     fn log_overflow(&mut self, reason: RescanReason) -> bool {
-        self.config.counters.note_reporting_break();
-        let prefixes = self.overflow_prefixes();
         self.config
             .counters
             .set_observed_exclusion_prefixes(self.observed_exclusion_prefixes());
-        let during_rescan = self.config.counters.note_overflow(reason, prefixes);
+        self.count_loss(reason, |counters, prefixes| {
+            counters.note_overflow(reason, prefixes)
+        })
+    }
+
+    /// Counts one loss with `note` and adds it to the log line of its burst.
+    /// Returns whether a recovery is running.
+    fn count_loss(
+        &mut self,
+        reason: RescanReason,
+        note: impl FnOnce(
+            &crate::watcher_backend::counters::WatcherCounters,
+            Vec<crate::watcher_backend::counters::WatcherOverflowPrefix>,
+        ) -> bool,
+    ) -> bool {
+        self.config.counters.note_reporting_break();
+        let during_rescan = note(&self.config.counters, self.overflow_prefixes());
         let now = Instant::now();
         let burst = self
             .overflow_burst
@@ -3402,6 +3420,9 @@ impl WatcherFilterThread {
         });
         if !self.backlog.is_empty() {
             timeout = timeout.min(DISPATCH_BACKLOG_RETRY_INTERVAL);
+        }
+        if let Some(end) = self.loss_burst.ends_at() {
+            timeout = timeout.min(end.saturating_duration_since(Instant::now()));
         }
         match self.flush_deadline {
             Some(deadline) => deadline
@@ -3761,6 +3782,7 @@ impl Drop for WatcherFilterThread {
     fn drop(&mut self) {
         // Held events end with the thread; stop reporting them as pending.
         self.config.counters.set_dispatch_backlog(0);
+        self.drop_loss_burst();
     }
 }
 
@@ -8126,7 +8148,7 @@ mod tests {
     /// A full inbox drops further events without blocking the backend, and
     /// the filter turns the drop into one rescan request.
     #[test]
-    fn a_full_inbox_drops_events_and_requests_one_rescan() {
+    fn a_full_inbox_drops_events_and_requests_one_rescan_for_all() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let (dispatch_tx, dispatch_rx) = watcher_dispatch_channel();
@@ -8144,7 +8166,7 @@ mod tests {
         assert_eq!(raw_rx.len(), 4, "the inbox holds at most its capacity");
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut filter = WatcherFilterThread::new(
-            WatcherFilterConfig::new(root, None),
+            WatcherFilterConfig::new(root.clone(), None),
             Arc::new(RwLock::new(None)),
             Arc::new(AtomicU64::new(0)),
             dispatch_tx,
@@ -8158,13 +8180,18 @@ mod tests {
             first,
             WatcherDispatchEvent::RescanRequired(RescanReason::UserDropped)
         );
-        // The queued events still arrive after the rescan request.
-        let queued = dispatch_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the queued events are dispatched");
-        assert!(
-            matches!(queued, WatcherDispatchEvent::Paths(_)),
-            "{queued:?}"
+        // It covers the queued events too, and later ones are reported again.
+        let later = root.join("later.rs");
+        std::fs::write(&later, "").unwrap();
+        raw_tx
+            .send(Ok(notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Any,
+            ))
+            .add_path(later.clone())))
+            .unwrap();
+        assert_eq!(
+            dispatch_rx.recv_timeout(Duration::from_secs(60)),
+            Ok(WatcherDispatchEvent::Paths(vec![later]))
         );
         shutdown.store(true, Ordering::SeqCst);
         drop(raw_tx);

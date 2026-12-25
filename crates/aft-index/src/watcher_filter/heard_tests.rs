@@ -183,18 +183,19 @@ fn a_drop_before_a_cookie_is_a_break_by_the_time_the_cookie_is_reported() {
                 .set_flag(notify::event::Flag::Rescan)
                 .set_info(info)))
             .unwrap();
-        let events = fixture.up_to_a_cookie();
-        assert!(
-            matches!(
-                events[..],
-                [
-                    WatcherDispatchEvent::RescanRequired(_),
-                    WatcherDispatchEvent::CookieObserved(_)
-                ]
-            ),
-            "{events:?}"
+        // The recovery is still to be asked for, but whoever waits for the
+        // cookie learns now that events were lost.
+        let cookie = crate::watcher_backend::cookie::new_path(&fixture.counters, &fixture.root);
+        let (tx, arrived) = mpsc::channel();
+        fixture.counters.expect_cookie(
+            cookie.clone(),
+            Box::new(move |breaks| tx.send(breaks).unwrap()),
         );
-        assert!(fixture.counters.reporting_breaks().unwrap() > before);
+        fs::write(&cookie, "").unwrap();
+        fixture.event(EventKind::Create(CreateKind::File), cookie);
+        let breaks = arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(breaks.unwrap() > before);
+        assert!(fixture.dispatched.is_empty());
     }
 }
 

@@ -3785,7 +3785,7 @@ impl AppContext {
     /// catches any drain that moved work between those reads.
     /// Events the watcher thread holds for a full dispatch channel are
     /// pending too, even while the channel itself is momentarily empty.
-    pub fn watcher_query_has_pending_changes(&self) -> bool {
+    pub fn watcher_has_undelivered_changes(&self) -> bool {
         let activity = self.watcher_drain_activity.load(Ordering::Acquire);
         // Directory discovery publishes children to the flush window before
         // ending its pending guard; dispatch publishes before clearing that
