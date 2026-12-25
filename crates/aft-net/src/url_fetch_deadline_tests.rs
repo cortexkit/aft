@@ -556,26 +556,31 @@ fn a_stalled_connect_ends_at_the_connect_limit() {
 fn a_retry_stopped_by_the_deadline_while_connecting_is_named_the_connect_phase() {
     let storage = tempfile::tempdir().unwrap();
     let address = serve(|_, _stream| thread::sleep(SERVER_STALL));
+    let scope = timing::begin();
     let options = UrlFetchOptions {
         connect_delay: Some(SERVER_STALL),
+        connect_timeout_for_test: Some(Duration::from_secs(3)),
         ..local()
     };
+    // The fetch deadline is 5.5 s of this budget. That leaves the retry its
+    // minimum of 1 s, with 1.3 s to spare on a loaded machine.
     let (result, elapsed) = fetch_within(
-        Duration::from_secs(30),
+        Duration::from_millis(8_500),
         &url(address, "/unreachable.md"),
         storage.path(),
         options,
     );
     let error = result.expect_err("a connect that never finishes must fail");
-    // The first attempt ends at the 10 s connect limit and is retried; the
-    // retry has less than 10 s left, so the fetch deadline ends it while it
+    let times = scope.finish().expect("the fetch was counted");
+    assert_eq!(times.retries, 1, "{times:?}");
+    // The first attempt ends at the 3 s connect limit and is retried; the
+    // retry has less than 3 s left, so the fetch deadline ends it while it
     // is still connecting, and it must still be named the connect phase.
     assert_eq!(error.code(), "url_fetch_timeout", "{error}");
     assert_eq!(error.phase(), Some(FetchPhase::Connect), "{error}");
     assert!(error.to_string().contains("fetch deadline"), "{error}");
     assert!(
-        elapsed >= URL_FETCH_CEILING - Duration::from_millis(500)
-            && elapsed < URL_FETCH_CEILING + Duration::from_secs(2),
+        elapsed >= Duration::from_secs(5) && elapsed < Duration::from_millis(7_500),
         "{elapsed:?}"
     );
 }

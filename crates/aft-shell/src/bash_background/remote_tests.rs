@@ -7321,6 +7321,8 @@ async fn fresh_reply_loss_never_runs_locally(restored: bool) {
     let dir = tempfile::tempdir().unwrap();
     ensure_git_fixture(dir.path());
     let _loss = LostSubmissionReplies::new(dir.path());
+    let clock = PausedReattachClock::new(dir.path());
+    let mut pauses = clock.control_pauses();
     if restored {
         stopped_draining_roots()
             .lock()
@@ -7356,7 +7358,20 @@ async fn fresh_reply_loss_never_runs_locally(restored: bool) {
     } else {
         old
     };
-    let done = terminal(&registry, &task_id).await;
+    let done = {
+        let done = terminal(&registry, &task_id);
+        tokio::pin!(done);
+        loop {
+            tokio::select! {
+                done = &mut done => break done,
+                changed = pauses.changed() => {
+                    changed.unwrap();
+                    let pause = *pauses.borrow_and_update();
+                    clock.advance(pause);
+                }
+            }
+        }
+    };
     let local_spawns = match fs::read(&counter) {
         Ok(bytes) => bytes.len(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
