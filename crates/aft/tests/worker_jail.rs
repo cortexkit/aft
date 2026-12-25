@@ -1949,6 +1949,10 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
             let mut value: Value =
                 serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
             value["sandbox"]["profile"]["head"] = json!("standard");
+            // Without this, only the temporary folder that holds the fixture
+            // would open these folders to the head, and a head can't pass that
+            // on to a worker.
+            value["file_access"]["outside_project"] = json!("allow");
             std::fs::write(config, value.to_string()).unwrap();
         })
         .await;
