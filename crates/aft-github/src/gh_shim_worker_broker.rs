@@ -30,7 +30,6 @@ pub const CHILD_KEYS: [&str; 5] = [
 #[cfg(unix)]
 #[doc(hidden)]
 pub const MAX_FRAME: usize = 65_536;
-#[cfg(unix)]
 // Largest single unchunked reply frame; larger replies use chunked framing.
 #[cfg(unix)]
 const MAX_RESPONSE: usize = 2_097_152;
