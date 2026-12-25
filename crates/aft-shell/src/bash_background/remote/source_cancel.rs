@@ -1,6 +1,5 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
-use futures_util::FutureExt as _;
 use remote_types::CallerCancel;
 use std::cell::Cell;
 
@@ -314,21 +313,28 @@ impl BgTaskRegistry {
                         let _ = original_ready.wait_for(|ready| *ready).await;
                     }
                     read_cancel_terminal(stream, Some(&observed)).await.ok()
-                }
-                .fuse();
-                tokio::pin!(original);
+                };
+                tokio::pin!(original, cancel_and_attach);
                 // Consume ready original records before an attach terminal can
                 // claim no start. The cancel reply itself is not terminal proof.
+                let attached = tokio::select! {
+                    biased;
+                    record = &mut original => match record {
+                        Some(record) => return Some(record),
+                        None => return cancel_and_attach.await.ok(),
+                    },
+                    record = &mut cancel_and_attach => record.ok(),
+                };
+                let Some(attached) = attached else {
+                    return original.await;
+                };
+                // Both streams share one connection, so what the original had
+                // to say has arrived by now, but perhaps only after it was last
+                // read above.
                 tokio::select! {
                     biased;
-                    Some(record) = &mut original => Some(record),
-                    // Both streams share one connection, so what the original
-                    // had to say has arrived by now, but perhaps only after it
-                    // was last read above.
-                    Ok(record) = cancel_and_attach => {
-                        Some((&mut original).now_or_never().flatten().unwrap_or(record))
-                    }
-                    else => None,
+                    record = &mut original => record.or(Some(attached)),
+                    () = std::future::ready(()) => Some(attached),
                 }
             });
             let proof = tokio::time::timeout(REMOTE_PLACEMENT_CANCEL_ACK_WAIT, read_proof)
