@@ -532,3 +532,25 @@ fn a_confined_reader_opens_only_its_own_saved_outputs() {
         crate::saved_outputs::GONE
     );
 }
+
+#[test]
+fn a_confined_catalog_marks_the_tools_that_open_saved_outputs() {
+    let f = reader_fixture();
+    let marked = |route: &RouteIdentity| {
+        catalog(confine_reader(), route, &f.ctx).unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| {
+                tool["capabilities"]
+                    .as_array()
+                    .is_some_and(|tags| tags.contains(&json!("output.read/v1")))
+            })
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(marked(&f.route), ["read", "grep"]);
+    let mut untrusted = module_route(&f.pin, 7, "ephemeral");
+    Arc::get_mut(&mut untrusted.0).unwrap().trust = BindTrust::Untrusted;
+    assert!(marked(&untrusted).is_empty());
+}
