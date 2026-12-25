@@ -414,10 +414,9 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
 /// Aliases and extensions run code the shim cannot inspect (`native_commands`).
 /// `operator_credential_use` handles `gh auth` before this list is consulted.
 const UNBOUND_SAFE_COMMANDS: &[&str] = &[
-    // Reads beyond `READ_ONLY_ACTION_TUPLES`. They only fetch from GitHub.
-    // (That table also feeds classification on bound repositories, so these
-    // stay here instead of widening it.) `status` takes no subcommand; a
-    // value flag such as `status -o org` reads as a subcommand and is refused.
+    // Reads beyond `READ_ONLY_ACTION_TUPLES`, which also feeds classification on
+    // bound repositories. `status` takes no subcommand; a value flag such as
+    // `status -o org` reads as a subcommand and is refused.
     "search issues",
     "search prs",
     "search repos",
@@ -428,6 +427,7 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "gist list",
     "gist view",
     "variable get",
+    "variable list",
     "ruleset list",
     "ruleset view",
     "ruleset check",

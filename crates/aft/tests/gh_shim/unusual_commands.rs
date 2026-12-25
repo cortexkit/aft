@@ -444,6 +444,8 @@ fn reads_and_help_run_in_every_state_and_every_shell_of_the_person() {
                     &["status"][..],
                     &["gist", "list"],
                     &["variable", "get", "X", "-R", "example/project"],
+                    &["variable", "list", "-R", "example/project"],
+                    &["variable", "ls", "-R", "example/other"],
                     &["api", "-X", "GET", "search/issues", "-f", "q=x"],
                     &["api", "-X", "HEAD", "repos/example/project"],
                     &["api", "graphql", "-f", "query={viewer{login}}"],

@@ -304,7 +304,7 @@ unapproved:
 
 - reads: `issue`/`pr`/`release`/`repo`/`run`/`workflow`/`label`/`cache`
   views, lists and downloads, `search` `issues`/`prs`/`repos`/`code`/`commits`,
-  `status`, `org list`, `gist` `list`/`view`, `variable get`,
+  `status`, `org list`, `gist` `list`/`view`, `variable` `get`/`list`,
   `ruleset` `list`/`view`/`check`, `project`
   `list`/`view`/`field-list`/`item-list`, `ssh-key list`, `gpg-key list`,
   `codespace list`, `release verify`/`verify-asset`, `attestation verify`,
