@@ -75,7 +75,7 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     let mut copy = command.to_owned();
     let mut lookups = Vec::new();
     loop {
-        let tree = parse_uncut(command, &copy)?;
+        let tree = parse_uncut(&copy)?;
         if super::scan_limit::expired() {
             return None;
         }
@@ -231,15 +231,9 @@ fn is_lookup(tree: &Tree, range: &std::ops::Range<usize>) -> bool {
         .is_some_and(|node| node.kind() == "simple_expansion" && node.byte_range() == *range)
 }
 
-/// [`parse_checked`] for a `copy` of `command` with some bytes replaced, which
-/// may still have words cut in two.
-fn parse_uncut(command: &str, copy: &str) -> Option<Tree> {
+/// [`parse_checked`] for a tree that may still have words cut in two.
+fn parse_uncut(command: &str) -> Option<Tree> {
     use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
-    if copy != command {
-        let tree = parse_heredocs_checked(copy, &[])?;
-        return (every_byte_parsed(copy, &tree) && token_boundaries_match(copy, &tree))
-            .then_some(tree);
-    }
     let mut tree = parse_heredocs_checked(command, &[])?;
     if !every_byte_parsed(command, &tree) {
         // A lone `-` argument before a redirect is the one dropped word the

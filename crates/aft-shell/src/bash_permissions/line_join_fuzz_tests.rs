@@ -324,7 +324,8 @@ fn commands(line: &str) -> Option<Vec<String>> {
 }
 
 /// `line` with `;` in place of the newlines at `ends`, except where a comment
-/// would swallow it and after a word that opens a block, where bash refuses it.
+/// would swallow it, after a word that opens a block, where bash refuses it, and
+/// behind a heredoc's last line, which has to stand alone.
 fn separated(line: &str, ends: &[usize]) -> String {
     let mut text = line.as_bytes().to_vec();
     for &end in ends {
@@ -334,7 +335,8 @@ fn separated(line: &str, ends: &[usize]) -> String {
             || ["{", "(", "; do", "; then"]
                 .iter()
                 .any(|opener| before.ends_with(opener));
-        if !before.contains('#') && !opens {
+        let ends_heredoc = before.trim_start_matches('\t') == "E";
+        if !before.contains('#') && !opens && !ends_heredoc {
             text[end] = b';';
         }
     }
