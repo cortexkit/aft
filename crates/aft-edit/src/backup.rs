@@ -7005,11 +7005,12 @@ mod tests {
         assert!(restored < meta, "{events:?}");
         #[cfg(unix)]
         {
+            // The folder is held open and reported at its real location, which
+            // on macOS starts with `/private`.
+            let folder = project.path().canonicalize().unwrap();
             let parent = events
                 .iter()
-                .position(|(kind, path)| {
-                    *kind == EventKind::DirectorySync && path == project.path()
-                })
+                .position(|(kind, path)| *kind == EventKind::DirectorySync && *path == folder)
                 .expect("restored source parent directory must be synced");
             assert!(restored < parent && parent < meta, "{events:?}");
         }

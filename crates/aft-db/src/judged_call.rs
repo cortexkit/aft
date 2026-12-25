@@ -1,6 +1,7 @@
 //! What the path checks of one tool call decided, for the code that opens
 //! files after them (see [`aft_base::call_places`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -32,6 +33,15 @@ pub struct JudgedCall {
     /// Whether the call may use nothing outside the project except the exact
     /// places that its checks allowed.
     confined: bool,
+}
+
+/// `path` in the one spelling under which the record keeps it. On Windows a tool
+/// can check a file as `C:\a` and then open it as `\\?\C:\a`.
+fn key(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    return Cow::Owned(aft_base::windows_path::normalize_windows_path(path));
+    #[cfg(not(windows))]
+    Cow::Borrowed(path)
 }
 
 type BuildPolicy = Box<dyn FnOnce() -> AccessPolicy + Send>;
@@ -120,7 +130,7 @@ impl JudgedCall {
         self.state
             .write()
             .locations
-            .insert(path.to_path_buf(), location);
+            .insert(key(path).into_owned(), location);
     }
 
     /// Remember that `policy`, the policy of the context `context`, allowed
@@ -138,6 +148,7 @@ impl JudgedCall {
         judged_use: JudgedUse,
         member: bool,
     ) {
+        let path = &*key(path);
         if member && {
             let state = self.state.read();
             state.locations.contains_key(path) || state.covering(path).is_some()
@@ -149,7 +160,7 @@ impl JudgedCall {
             Some((_, current)) => *current = Arc::clone(policy),
             None => state.policies.push((context, Arc::clone(policy))),
         }
-        for name in [path, location] {
+        for name in [path, &*key(location)] {
             state
                 .locations
                 .insert(name.to_path_buf(), location.to_path_buf());
@@ -169,6 +180,7 @@ impl JudgedCall {
 impl CallPlaces for JudgedCall {
     fn content_target(&self, path: &Path) -> Option<PathBuf> {
         let state = self.state.read();
+        let path = &*key(path);
         state
             .content
             .get(path)
@@ -177,7 +189,7 @@ impl CallPlaces for JudgedCall {
     }
 
     fn entry_target(&self, path: &Path) -> Option<PathBuf> {
-        self.state.read().entries.get(path).cloned()
+        self.state.read().entries.get(&*key(path)).cloned()
     }
 
     fn admits_write(&self, location: &Path) -> bool {
@@ -196,6 +208,7 @@ impl CallPlaces for JudgedCall {
     }
 
     fn admits_read(&self, named: &Path, opened: &Path) -> bool {
+        let named = &*key(named);
         let state = self.state.read();
         match state.locations.get(named) {
             Some(location) if location == opened => return true,
@@ -261,7 +274,9 @@ mod tests {
         open.outside = AccessDecision::Allow;
         let named = root.join("folder/file.py");
         let elsewhere = Path::new("/elsewhere/file.py");
-        let own = Path::new("/storage-of-this-test/output.txt");
+        // The real path of an open file always has a drive on Windows, so this
+        // one needs a drive too.
+        let own = &crate::policy_path::policy_path(Path::new("/storage-of-this-test/output.txt"));
         for confined in [false, true] {
             let policy = open.clone();
             let call = if confined {
@@ -301,10 +316,33 @@ mod tests {
         );
         assert!(call.admits_read(&member, &member));
         assert!(!call.admits_read(&member, Path::new("/elsewhere/file.py")));
-        let own = Path::new("/storage-of-this-test/page.md");
+        let own = &crate::policy_path::policy_path(Path::new("/storage-of-this-test/page.md"));
         assert!(!call.admits_read(own, own));
         call.record_own(own);
         assert!(call.admits_read(own, own));
+    }
+
+    /// A session's saved output lies in AFT's own storage, so only its check
+    /// opens it, and a tool may open it in the longer spelling.
+    #[cfg(windows)]
+    #[test]
+    fn a_checked_file_can_be_opened_in_the_other_windows_spelling() {
+        let root = Path::new(r"C:\project-of-this-test");
+        let output = Path::new(r"C:\storage-of-this-test\io\stdout");
+        let exact = Path::new(r"\\?\C:\storage-of-this-test\io\stdout");
+        for (checked, opened_as) in [(output, exact), (exact, output), (exact, exact)] {
+            let call = call(root);
+            assert!(!call.admits_read(opened_as, output));
+            call.record(1, &policy(root), checked, output, JudgedUse::Read, false);
+            assert!(call.admits_read(opened_as, output));
+            let other = Path::new(r"C:\storage-of-this-test\io\other");
+            assert!(!call.admits_read(opened_as, other));
+            assert!(!call.admits_read(other, other));
+            let use_of = JudgedUse::WriteEntry;
+            call.record(1, &policy(root), checked, output, use_of, false);
+            assert_eq!(call.entry_target(opened_as).as_deref(), Some(output));
+            assert_eq!(call.content_target(opened_as).as_deref(), Some(output));
+        }
     }
 
     #[test]

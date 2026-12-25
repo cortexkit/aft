@@ -180,8 +180,14 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
         absolute = std::path::absolute(named)?;
         &absolute
     };
+    // Whoever judges knows the project and its files without the prefix that
+    // Windows puts before resolved paths.
+    #[cfg(windows)]
+    let compared = &*crate::windows_path::normalize_windows_path(named);
+    #[cfg(not(windows))]
+    let compared = named;
     match real_location(named, file) {
-        Ok(location) if places.admits_read(named, &location) => Ok(()),
+        Ok(location) if places.admits_read(compared, &location) => Ok(()),
         // The name led to another file meanwhile.
         Err(error) if crate::opened_floor::protected_alias(&error).is_some() => Err(error),
         Ok(_) => Err(refused(named)),

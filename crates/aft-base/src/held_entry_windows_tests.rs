@@ -30,8 +30,77 @@ fn replace(path: &Path) -> io::Result<()> {
     temporary.rename_over(&entry)
 }
 
+/// Turns the rights of this thread to open everything on or off until it is
+/// dropped. With them, as an administrator can have, no denial binds.
+struct BackupRights;
+
+impl BackupRights {
+    /// `None` if this account doesn't have the rights to turn on.
+    fn set(are_on: bool) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SUCCESS};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, ImpersonateSelf, LookupPrivilegeValueW, SecurityImpersonation,
+            SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        // SAFETY: every pointer refers to a value that outlives its call.
+        unsafe {
+            assert_ne!(ImpersonateSelf(SecurityImpersonation), 0);
+            let rights = Self;
+            let mut token = std::ptr::null_mut();
+            let access = TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY;
+            assert_ne!(
+                OpenThreadToken(GetCurrentThread(), access, 1, &mut token),
+                0
+            );
+            let mut has_all = true;
+            for name in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+                let mut wanted: TOKEN_PRIVILEGES = std::mem::zeroed();
+                wanted.PrivilegeCount = 1;
+                wanted.Privileges[0].Attributes = if are_on { SE_PRIVILEGE_ENABLED } else { 0 };
+                let name = wide(Path::new(name));
+                let luid = &mut wanted.Privileges[0].Luid;
+                assert_ne!(
+                    LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), luid),
+                    0
+                );
+                let none = std::ptr::null_mut();
+                let length = std::ptr::null_mut();
+                assert_ne!(AdjustTokenPrivileges(token, 0, &wanted, 0, none, length), 0);
+                has_all &= GetLastError() == ERROR_SUCCESS;
+            }
+            CloseHandle(token);
+            (has_all || !are_on).then_some(rights)
+        }
+    }
+}
+
+impl Drop for BackupRights {
+    fn drop(&mut self) {
+        // SAFETY: takes no arguments and ends what `set` started.
+        unsafe { windows_sys::Win32::Security::RevertToSelf() };
+    }
+}
+
+/// Run `test` without the rights that open everything, and with them if this
+/// account has them. `test` is told which.
+fn with_and_without_backup_rights(test: impl Fn(bool)) {
+    for are_on in [false, true] {
+        let Some(_rights) = BackupRights::set(are_on) else {
+            eprintln!("skipped: this account has no backup rights");
+            continue;
+        };
+        eprintln!("backup rights on: {are_on}");
+        test(are_on);
+    }
+}
+
 #[test]
 fn a_folder_that_may_not_be_listed_can_be_used_and_is_held_in_place() {
+    with_and_without_backup_rights(use_a_folder_that_may_not_be_listed);
+}
+
+fn use_a_folder_that_may_not_be_listed(opens_everything: bool) {
     let f = Fixture::new();
     let (folder, moved) = (f.root.join("folder"), f.root.join("moved"));
     let path = folder.join("file");
@@ -39,7 +108,8 @@ fn a_folder_that_may_not_be_listed_can_be_used_and_is_held_in_place() {
     let _call = judged(&f, &path);
     for denied in ["RD", "X"] {
         icacls(&folder, &["/deny", &format!("*S-1-1-0:({denied})")]);
-        assert_eq!(fs::read_dir(&folder).is_err(), denied == "RD");
+        let is_closed = denied == "RD" && !opens_everything;
+        assert_eq!(fs::read_dir(&folder).is_err(), is_closed);
         let result = replace(&path);
         let entry = HeldEntry::of(&path);
         // The folder can't be renamed while it is held, and can afterwards.
@@ -54,17 +124,31 @@ fn a_folder_that_may_not_be_listed_can_be_used_and_is_held_in_place() {
     }
 }
 
-/// Nothing can hold such a folder in place, so it isn't written to.
+/// Nothing can hold such a folder in place, so it isn't written to. Whoever may
+/// open everything can hold it like any other.
 #[test]
 fn a_folder_that_grants_neither_listing_nor_passage_is_refused() {
+    with_and_without_backup_rights(use_a_folder_that_grants_nothing);
+}
+
+fn use_a_folder_that_grants_nothing(opens_everything: bool) {
     let f = Fixture::new();
     let folder = f.root.join("folder");
     let path = folder.join("file");
     let _call = judged(&f, &path);
     icacls(&folder, &["/deny", "*S-1-1-0:(RD,X)"]);
     let result = HeldEntry::of(&path);
+    let renamed = fs::rename(&folder, f.root.join("moved"));
+    if renamed.is_ok() {
+        fs::rename(f.root.join("moved"), &folder).unwrap();
+    }
     icacls(&folder, &["/remove:d", "*S-1-1-0"]);
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    if opens_everything {
+        result.unwrap();
+        assert!(renamed.is_err(), "the folder was not held in place");
+    } else {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 }
 
 fn junction(at: &Path, target: &Path) {
@@ -349,4 +433,26 @@ fn a_long_path_can_be_renamed() {
         assert!(!from.exists());
     }
     assert_eq!(fs::read(&to).unwrap(), b"text");
+}
+
+/// Tools and scans also open files in the form that Windows gives resolved
+/// paths. They are the same files of the project.
+#[test]
+fn shared_work_compares_paths_with_the_windows_prefix_too() {
+    let f = Fixture::new();
+    let outside = f.root.with_file_name("outside");
+    let folder = f.root.join("folder");
+    for at in [&folder, &outside] {
+        fs::write(at.join("file"), "text").unwrap();
+    }
+    let _work = crate::call_places::project_work(&f.root).enter();
+    let names = [folder.join("file"), exact(&folder.join("file"), true)];
+    for name in &names {
+        assert_eq!(crate::call_places::read(name).unwrap(), b"text");
+    }
+    fs::rename(&folder, f.root.join("kept")).unwrap();
+    junction(&folder, &outside);
+    for name in &names {
+        assert!(crate::call_places::read(name).is_err(), "{name:?}");
+    }
 }
