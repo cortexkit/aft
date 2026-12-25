@@ -463,9 +463,11 @@ impl HeldEntry {
     /// itself is followed by the open and refused here.
     fn checked(&self, file: File) -> io::Result<File> {
         #[cfg(windows)]
-        if plain(&crate::task_temp_reads::opened_location(&file)?)
-            != plain(&self.compared_location())
-            && self.stat_kind()? == EntryKind::Link
+        if self.stat_kind()? == EntryKind::Link
+            && plain(&crate::task_temp_reads::opened_location_as(
+                &file,
+                &self.location(),
+            )?) != plain(&self.compared_location())
         {
             return Err(refused(&self.shown));
         }
@@ -635,7 +637,8 @@ fn judged_folder(
 ) -> io::Result<PinnedDir> {
     // Without an answer nothing can be compared. Linux needs `/proc` for it.
     let actual =
-        crate::task_temp_reads::opened_location(&folder.file).map_err(|_| refused(shown))?;
+        crate::task_temp_reads::opened_location_as(&folder.file, &exact(location, is_exact))
+            .map_err(|_| refused(shown))?;
     let actual = plain(&actual);
     if actual == plain(location) {
         return Ok(folder);

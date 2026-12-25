@@ -127,7 +127,7 @@ pub fn unlink(path: &Path) -> io::Result<()> {
     if aft_db::read_fence::remote_mutation() {
         use super::delete_tree_win::{dispose, location, open_entry};
         let file = open_entry(&entry.location())?;
-        if location(&file)? != entry.compared_location() {
+        if location(&file, &entry.location())? != entry.compared_location() {
             return Err(refused(path));
         }
         check_open(&file, path)?;

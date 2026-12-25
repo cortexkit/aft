@@ -246,3 +246,50 @@ fn a_cloud_folder_is_an_ordinary_folder() {
     result.unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"after");
 }
+
+/// Drives and network folders where Windows can't give the usual name.
+#[test]
+fn files_can_be_used_where_windows_gives_no_usual_name() {
+    use crate::opened_location::unnamed_for_test::{below, Question};
+    for last in [Question::Usual, Question::Device, Question::AsOpened] {
+        let f = Fixture::new();
+        let _unnamed = below(f._temp.path(), last);
+        let path = f.root.join("folder").join("file");
+        fs::write(&path, "before").unwrap();
+        let _call = judged(&f, &path);
+        replace(&path).unwrap();
+        assert_eq!(crate::call_places::read(&path).unwrap(), b"after");
+        HeldEntry::overwrite(&path, b"again").unwrap();
+        let file = File::open(&path).unwrap();
+        crate::call_places::check_member(&path, &file).unwrap();
+        HeldEntry::with_folders(&f.root.join("new").join("file"), &mut Vec::new()).unwrap();
+
+        // What was refused stays refused: a replaced folder and a second name
+        // of a protected file.
+        let outside = f.root.with_file_name("outside");
+        fs::write(outside.join("file"), "outside").unwrap();
+        fs::rename(f.root.join("folder"), f.root.join("kept")).unwrap();
+        junction(&f.root.join("folder"), &outside);
+        assert!(HeldEntry::for_content(&path).is_err());
+        assert!(crate::call_places::read(&path).is_err());
+        let file = File::open(&path).unwrap();
+        assert!(crate::call_places::check_member(&path, &file).is_err());
+        fs::remove_dir(f.root.join("folder")).unwrap();
+
+        let closed = f.root.with_file_name("closed");
+        fs::create_dir(&closed).unwrap();
+        fs::write(closed.join("secret"), "secret").unwrap();
+        crate::opened_floor::register([closed.clone()], []);
+        let second = f.root.join("kept").join("second");
+        fs::hard_link(closed.join("secret"), &second).unwrap();
+        assert!(crate::call_places::read(&second).is_err());
+        assert!(HeldEntry::of(&second).unwrap().open(false, true).is_err());
+    }
+    let f = Fixture::new();
+    let _unnamed = below(f._temp.path(), Question::DeviceAsOpened);
+    let path = f.root.join("folder").join("file");
+    fs::write(&path, "before").unwrap();
+    let _call = judged(&f, &path);
+    assert!(crate::call_places::read(&path).is_err());
+    assert!(HeldEntry::of(&path).is_err());
+}

@@ -810,7 +810,7 @@ impl Capture {
         }
     }
     fn verified_file(&self, path: &Path) -> Result<Option<crate::file_read_exact::OpenedFile>, ()> {
-        use crate::file_read_exact::{open_no_follow, opened_location, ReadExactRefusal};
+        use crate::file_read_exact::{open_no_follow, opened_location_as, ReadExactRefusal};
         let policy = self.read_policy.as_ref().ok_or(())?;
         let root = self.root.canonicalize().map_err(|_| ())?;
         let target = root.join(path);
@@ -831,7 +831,7 @@ impl Capture {
                 {
                     return Err(());
                 }
-                let opened = opened_location(&file).map_err(|_| ())?;
+                let opened = opened_location_as(&file, &target).map_err(|_| ())?;
                 // Compare the descriptor's location, not a second lookup of the
                 // pathname. Reject Windows parent directories that redirect the
                 // path through a junction or other reparse point, too.
@@ -846,7 +846,7 @@ impl Capture {
                 let parent = target.parent().ok_or(())?;
                 let directory = open_no_follow(&root, parent).map_err(|_| ())?;
                 if !directory.metadata().map_err(|_| ())?.is_dir()
-                    || comparison_path(&opened_location(&directory).map_err(|_| ())?)
+                    || comparison_path(&opened_location_as(&directory, parent).map_err(|_| ())?)
                         != comparison_path(parent)
                 {
                     return Err(());

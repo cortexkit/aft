@@ -8,8 +8,12 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
-/// Open `real`, a path without links, and refuse it if a link leads elsewhere.
-pub(crate) fn open(real: &Path) -> io::Result<File> {
+/// A stricter check of a file that was opened as the given path.
+pub type CheckOpened = fn(&Path, &File) -> io::Result<()>;
+
+/// Open `real`, a path without links, and refuse it if a link leads elsewhere
+/// or `check` refuses it.
+pub(crate) fn open(real: &Path, check: Option<CheckOpened>) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -19,6 +23,13 @@ pub(crate) fn open(real: &Path) -> io::Result<File> {
         options.custom_flags(libc::O_NONBLOCK | NO_LINKS);
     }
     let file = options.open(real)?;
+    if let Some(check) = check {
+        check(real, &file)?;
+        // It also knows more ways to ask Windows for the location.
+        if cfg!(windows) {
+            return Ok(file);
+        }
+    }
     if is_at(&file, real)? {
         Ok(file)
     } else {
@@ -91,12 +102,12 @@ mod tests {
             std::fs::write(base.join(folder).join("file"), folder).expect("file");
         }
         let path = base.join("folder/file");
-        assert!(open(&path).is_ok());
+        assert!(open(&path, None).is_ok());
         std::fs::hard_link(&path, base.join("second")).expect("second name");
-        assert!(open(&path).is_ok());
+        assert!(open(&path, None).is_ok());
 
         std::fs::rename(base.join("folder"), base.join("kept")).expect("move");
         std::os::unix::fs::symlink(base.join("outside"), base.join("folder")).expect("link");
-        assert!(open(&path).is_err());
+        assert!(open(&path, None).is_err());
     }
 }

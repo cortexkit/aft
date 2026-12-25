@@ -186,6 +186,17 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
     }
 }
 
+/// Check a file that a scan of a project opened as `real`, a path without
+/// links, before its content is stored for the project.
+pub fn check_member(real: &Path, file: &File) -> io::Result<()> {
+    #[cfg(windows)]
+    if plain(&crate::task_temp_reads::opened_location_as(file, real)?) != plain(real) {
+        return Err(refused(real));
+    }
+    let _ = (real, file);
+    Ok(())
+}
+
 /// Open the regular file `path` for reading and check it with
 /// [`check_opened`].
 pub fn open(path: &Path) -> io::Result<File> {
@@ -255,8 +266,7 @@ fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let _ = named;
-        crate::task_temp_reads::opened_location(file).map(|location| plain(&location))
+        crate::task_temp_reads::opened_location_as(file, named).map(|location| plain(&location))
     }
     #[cfg(not(any(unix, windows)))]
     {

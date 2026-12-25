@@ -963,14 +963,14 @@ mod platform {
         if !metadata.is_dir() {
             return Err(root_changed(req_id, root));
         }
-        let located = location(&root_handle).map_err(|_| root_changed(req_id, root))?;
+        let located = location(&root_handle, root).map_err(|_| root_changed(req_id, root))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged = authorize(&located).map_err(|response| refused(root, response))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::AfterAuthorize);
         if crate::path_identity::normalize_path(&judged) != located
-            || location(&root_handle).ok().as_deref() != Some(located.as_path())
+            || location(&root_handle, root).ok().as_deref() != Some(located.as_path())
         {
             return Err(root_changed(req_id, root));
         }

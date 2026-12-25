@@ -252,7 +252,7 @@ mod windows {
         }
         // A file whose names cannot be listed cannot be shown to be outside
         // every protected folder, so it is refused.
-        let names = crate::task_temp_reads::opened_location(file)
+        let names = crate::task_temp_reads::opened_location_as(file, path)
             .and_then(|opened| link_names(&opened))
             .map_err(|_| refusal(path, None))?;
         match names

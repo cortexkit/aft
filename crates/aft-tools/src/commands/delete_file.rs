@@ -1207,7 +1207,7 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     if entry.metadata().map_err(UnlinkError::Io)?.is_dir() {
         return Err(changed());
     }
-    let located = location(&entry).map_err(|_| changed())?;
+    let located = location(&entry, path).map_err(|_| changed())?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     let (_, judged) = ctx
@@ -1217,7 +1217,7 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     unlink_seam(UnlinkStage::AfterAuthorize);
     // The handle must still be at the location the policy judged.
     if crate::path_identity::normalize_path(&judged) != located
-        || location(&entry).ok().as_deref() != Some(located.as_path())
+        || location(&entry, path).ok().as_deref() != Some(located.as_path())
     {
         return Err(changed());
     }

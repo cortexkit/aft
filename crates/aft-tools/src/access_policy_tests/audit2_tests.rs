@@ -1521,7 +1521,7 @@ fn audit5_windows_location_names_the_opened_entry() {
     let link = f.root.join("link");
     junction(&link, &target);
     assert_eq!(
-        location(&open_entry(&link).unwrap()).unwrap(),
+        location(&open_entry(&link).unwrap(), &link).unwrap(),
         root.join("link")
     );
     let first = f.root.join("first.txt");
@@ -1529,17 +1529,17 @@ fn audit5_windows_location_names_the_opened_entry() {
     let second = f.root.join("second.txt");
     std::fs::hard_link(&first, &second).unwrap();
     assert_eq!(
-        location(&open_entry(&second).unwrap()).unwrap(),
+        location(&open_entry(&second).unwrap(), &second).unwrap(),
         root.join("second.txt")
     );
     assert_eq!(
-        location(&open_entry(&first).unwrap()).unwrap(),
+        location(&open_entry(&first).unwrap(), &first).unwrap(),
         root.join("first.txt")
     );
     let file_link = f.root.join("file-link.txt");
     create_windows_symlink(&first, &file_link);
     assert_eq!(
-        location(&open_entry(&file_link).unwrap()).unwrap(),
+        location(&open_entry(&file_link).unwrap(), &file_link).unwrap(),
         root.join("file-link.txt")
     );
 }
