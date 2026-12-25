@@ -5,8 +5,15 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Job-log byte window on the wire: maximum requested `length`, tail length
+/// bound, and job-log reply body ceiling (1 MiB).
 #[doc(hidden)]
-pub const MAX_REPLY_BYTES: u64 = 1_048_576;
+pub const MAX_JOB_LOG_BYTES: u64 = 1_048_576;
+/// Reply body ceiling for REST (`Get`) and search reads (3 MiB). Kept below the
+/// 4 MiB subc module-to-client delivery limit to leave room for JSON escapes
+/// and the reply envelope.
+#[doc(hidden)]
+pub const MAX_READ_REPLY_BYTES: u64 = 3 * 1024 * 1024;
 
 // Pagination; native renderers' content/run filters; ordinary repository REST
 // filters. Query language, URL/method selection and header keys are not authority
@@ -264,6 +271,16 @@ impl Request {
         Ok(())
     }
 
+    /// Decoded reply body ceiling for this request. Only job logs use the
+    /// 1 MiB wire window; REST and search reads allow up to 3 MiB.
+    #[doc(hidden)]
+    pub fn reply_cap_bytes(&self) -> u64 {
+        match self {
+            Self::JobLog { .. } => MAX_JOB_LOG_BYTES,
+            Self::Get { .. } | Self::Code { .. } | Self::Issues { .. } => MAX_READ_REPLY_BYTES,
+        }
+    }
+
     pub(crate) fn repository(&self) -> &str {
         match self {
             Self::Get { repository, .. }
@@ -311,17 +328,16 @@ impl Request {
                 if args.job_id == 0
                     || args
                         .length
-                        .is_some_and(|size| size == 0 || size > MAX_REPLY_BYTES)
+                        .is_some_and(|size| size == 0 || size > MAX_JOB_LOG_BYTES)
                     || args
                         .offset
                         .unwrap_or(0)
                         .checked_add(args.length.unwrap_or(0))
                         .is_none()
                 {
-                    return Err(
-                        "job log needs a positive job_id and a byte range of at most 1048576 bytes"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "job log needs a positive job_id and a byte range of at most {MAX_JOB_LOG_BYTES} bytes"
+                    ));
                 }
             }
         }
@@ -447,6 +463,13 @@ impl Reply {
             Self::Get(reply) => reply.next_page,
             Self::Search(reply) => reply.next_page,
             Self::JobLog(_) => None,
+        }
+    }
+
+    pub(crate) fn cap_bytes(&self) -> u64 {
+        match self {
+            Self::JobLog(_) => MAX_JOB_LOG_BYTES,
+            Self::Get(_) | Self::Search(_) => MAX_READ_REPLY_BYTES,
         }
     }
 }

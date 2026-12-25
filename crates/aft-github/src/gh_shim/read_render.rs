@@ -17,13 +17,17 @@ fn checked(reply: ReadReply) -> Result<ReadReply, ReadError> {
     if reply.next_page() == Some(0) {
         return Err(refused("governed read returned an invalid next_page"));
     }
+    let cap = reply.cap_bytes();
     if reply
         .bytes()
         .map_err(|error| failed(error.to_string()))?
-        .len()
-        > REPLY_BYTES
+        .len() as u64
+        > cap
     {
-        return Err(refused("governed read reply exceeds the 1 MB limit"));
+        return Err(refused(format!(
+            "governed read reply exceeds the {} MiB limit",
+            cap / (1024 * 1024)
+        )));
     }
     Ok(reply)
 }
@@ -52,8 +56,8 @@ fn list(
     limit: Option<usize>,
     execute: &mut impl FnMut(&ReadRequest) -> Result<ReadReply, ReadError>,
 ) -> Result<Vec<Value>, ReadError> {
-    // GitHub Actions run objects are large; smaller pages help avoid Plexus's
-    // 1 MiB response limit.
+    // GitHub Actions run objects are large; smaller pages help stay under
+    // MAX_READ_REPLY_BYTES.
     let page_cap = if container == Some("workflow_runs") {
         10
     } else {
@@ -1635,9 +1639,9 @@ fn page_path(path: &str, page: u64) -> String {
 /// Raw log bytes requested per job-log page. The reply body is display text
 /// that can grow past the raw byte count: a multibyte character split at either
 /// page edge decodes to U+FFFD (up to +8 bytes per page), and redaction markers
-/// can add a little more. The headroom keeps a full page under the unchanged
-/// REPLY_BYTES bound on the decoded body.
-pub(super) const LOG_WINDOW_BYTES: u64 = REPLY_BYTES as u64 - 1024;
+/// can add a little more. The headroom keeps a full page under the
+/// MAX_JOB_LOG_BYTES bound on the decoded body.
+pub(super) const LOG_WINDOW_BYTES: u64 = read_contract::MAX_JOB_LOG_BYTES - 1024;
 
 /// Request every log window from offset zero; omitting a range means a tail.
 /// Paging advances by the reply's raw `offset + length`, never by the body's

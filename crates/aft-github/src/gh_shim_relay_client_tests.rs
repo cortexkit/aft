@@ -1264,6 +1264,19 @@ impl FakeRelayDaemon {
     /// `handler` answers each relay request (the whole `{op, params}` body)
     /// with the management reply envelope.
     pub(in crate::gh_shim) fn spawn(handler: Handler) -> Self {
+        Self::spawn_with_frame_choice(Arc::new(move |body| (false, handler(body))))
+    }
+
+    /// `handler` returns `(is_error_frame, body)` per channel-42 relay request:
+    /// when `is_error_frame` is true the reply is a subc `Error` frame carrying
+    /// `body` (`ErrorBody` JSON); otherwise a `Response` with `body`.
+    pub(in crate::gh_shim) fn spawn_with_frame_choice(
+        handler: Arc<dyn Fn(&Value) -> (bool, Value) + Send + Sync>,
+    ) -> Self {
+        Self::spawn_inner(handler)
+    }
+
+    fn spawn_inner(handler: Arc<dyn Fn(&Value) -> (bool, Value) + Send + Sync>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1312,6 +1325,7 @@ impl FakeRelayDaemon {
                                         ).unwrap(),
                                         FrameType::Request => {
                                             let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
+                                            let mut reply_type = FrameType::Response;
                                             let response = match body.get("op").and_then(Value::as_str) {
                                                 Some("catalog.list") => json!({
                                                     "op": "catalog.list",
@@ -1338,15 +1352,19 @@ impl FakeRelayDaemon {
                                                 _ if frame.header.channel == 42 => {
                                                     requests.lock().unwrap().push(body.clone());
                                                     // A null reply means "stay silent".
-                                                    match handler(&body) {
-                                                        Value::Null => continue,
-                                                        reply => reply,
+                                                    let (is_error, reply) = handler(&body);
+                                                    if reply.is_null() {
+                                                        continue;
                                                     }
+                                                    if is_error {
+                                                        reply_type = FrameType::Error;
+                                                    }
+                                                    reply
                                                 }
                                                 _ => continue,
                                             };
                                             Frame::build_with_version(
-                                                frame.header.ver, FrameType::Response, frame.header.flags,
+                                                frame.header.ver, reply_type, frame.header.flags,
                                                 frame.header.channel, frame.header.epoch, frame.header.corr,
                                                 serde_json::to_vec(&response).unwrap(),
                                             ).unwrap()
