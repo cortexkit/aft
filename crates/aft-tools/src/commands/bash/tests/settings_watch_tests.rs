@@ -201,7 +201,11 @@ fn settings_watch_leaves_out_a_file_that_the_command_does_not_name() {
         format!("cat {settings}/aft.jsonc"),
         format!("python3 -c \"open('{settings}/aft.jsonc').read()\""),
     ] {
-        assert_eq!(changed_meanwhile(&command), [""; 0], "{command}");
+        assert_eq!(
+            changed_meanwhile(&command),
+            [PathBuf::new(); 0],
+            "{command}"
+        );
     }
     // This one can have changed any of them.
     let whole = changed_meanwhile(&format!("cat {settings}/*.jsonc"));
