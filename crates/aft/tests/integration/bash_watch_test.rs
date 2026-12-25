@@ -151,7 +151,7 @@ fn release_guard_unblocks_gated_child_after_panic() {
     // seconds to notice the sentinel and exit. Without the guard the child
     // polls for its full 300 s gate, so 30 s still proves the guard fired.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while aft_inspect::process::is_process_alive(child_pid) {
+    while aft_base::process::is_process_alive(child_pid) {
         assert!(
             Instant::now() < deadline,
             "gated child {child_pid} survived ReleaseOnDrop"
@@ -737,11 +737,11 @@ fn bash_status_reports_running_task_after_its_row_is_erased() {
     // seconds to notice and exit, so the bound is generous; a child that never
     // exits still fails here.
     let child_deadline = Instant::now() + Duration::from_secs(30);
-    while aft_inspect::process::is_process_alive(child_pid) && Instant::now() < child_deadline {
+    while aft_base::process::is_process_alive(child_pid) && Instant::now() < child_deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
-        !aft_inspect::process::is_process_alive(child_pid),
+        !aft_base::process::is_process_alive(child_pid),
         "gated child {child_pid} did not exit after release"
     );
     assert!(aft.shutdown().success());

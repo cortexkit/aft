@@ -20,6 +20,14 @@ pub enum Reason {
     TimeLimit,
 }
 
+/// Classification of a reason: whether the traversal stopped (`Bounding`)
+/// or a selector chose which of an enumerated set to retain (`Selecting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReasonKind {
+    Bounding,
+    Selecting,
+}
+
 impl Reason {
     /// Numerical precedence rank: higher value means higher precedence.
     pub const fn precedence(self) -> u8 {

@@ -1,8 +1,7 @@
+pub use aft_base::list_envelope::ReasonKind;
 use aft_base::list_envelope::{Reason, Unit};
 
-pub mod bash;
-#[cfg(test)]
-mod bash_compression_tests;
+pub use aft_compress::bash_list_surface as bash;
 pub mod call_tree;
 pub mod callers;
 pub mod callgraph;
@@ -35,16 +34,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_annotations_and_rendered_grep_rows_keep_their_counts() {
-        assert!(super::bash::is_foreground_task_line("[task bash-1]"));
-        assert!(super::bash::is_foreground_task_line(
-            "[task bash-1 (job job-2)]"
-        ));
-        assert!(!super::bash::is_foreground_task_line("[task ]"));
-        assert_eq!(
-            super::bash::count_output_lines("one\n[task bash-1]\ntwo\n"),
-            2
-        );
+    fn rendered_grep_rows_keep_their_counts() {
         let mut data = serde_json::json!({"matches": [1, 2, 3]});
         assert_eq!(super::grep::rendered_grep_match_count(&data), 3);
         data["rendered_matches"] = serde_json::json!(2);
@@ -71,14 +61,6 @@ pub fn ast_search_envelope(
         vec![Reason::Budget],
         &["paths", "globs", "pattern"],
     )
-}
-
-/// Classification of a reason: whether the traversal stopped (`Bounding`)
-/// or a selector chose which of an enumerated set to retain (`Selecting`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReasonKind {
-    Bounding,
-    Selecting,
 }
 
 /// A registered reason on a surface with its kind and the name of the function or constant where the condition is evaluated.

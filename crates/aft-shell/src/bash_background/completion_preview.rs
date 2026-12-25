@@ -119,7 +119,7 @@ pub(super) fn append_ending_notices(
     output_preview: &mut String,
     envelope: Option<&ListEnvelope>,
 ) {
-    let trailer = envelope.map(crate::list_surfaces::bash::envelope_trailer);
+    let trailer = envelope.map(aft_compress::bash_list_surface::envelope_trailer);
     if let Some(refusal) = &metadata.sudo_refusal {
         refusal.append_notice(output_preview, trailer.as_deref());
     }

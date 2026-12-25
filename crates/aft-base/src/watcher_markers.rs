@@ -1,10 +1,26 @@
-//! Filename protocols reserved for watcher acknowledgments, not project content.
+//! Filename protocols reserved for watcher acknowledgments, not project content,
+//! and how long a finished command waits for one.
 
 use std::path::Path;
+use std::time::Duration;
 
 pub const MARKER_PREFIX: &str = ".aft-flush-";
 pub const GIT_MARKER_PREFIX: &str = "aft-flush-";
 const PREFIX: &str = ".aft-cookie-";
+
+/// How long a finished command waits for the watcher to acknowledge its flush marker.
+///
+/// Native Windows file notifications are slower and less prompt than inotify or
+/// FSEvents: on a busy machine building the marker file itself can take most of a
+/// second, so a 300 ms cap reports changes as incomplete even though every file was
+/// seen. The larger Windows cap gives the acknowledgement more time without
+/// delaying the usual case where the marker is seen and removed promptly.
+#[cfg(windows)]
+#[doc(hidden)]
+pub const BASH_FLUSH_LIMIT: Duration = Duration::from_millis(1500);
+#[cfg(not(windows))]
+#[doc(hidden)]
+pub const BASH_FLUSH_LIMIT: Duration = Duration::from_millis(300);
 
 pub fn is_cookie_path(path: &Path) -> bool {
     path.file_name()

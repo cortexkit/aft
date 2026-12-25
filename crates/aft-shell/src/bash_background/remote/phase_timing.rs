@@ -2,8 +2,8 @@ use super::RemoteTask;
 use crate::bash_background::notice_text::remote_running_duration;
 use crate::bash_background::persistence::{unix_millis, PersistedTask};
 use crate::exec_remote::types::{Progress, ProgressPhase};
-use crate::lsp::manager::format_retry_delay;
 use crate::protocol::BashRemoteTiming;
+use crate::shell_format::format_retry_delay;
 use std::path::Path;
 use std::time::Duration;
 
