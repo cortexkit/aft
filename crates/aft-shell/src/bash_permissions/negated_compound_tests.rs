@@ -95,7 +95,10 @@ fn a_command_and_its_folder_are_found_in_each_compound_form() {
                         ask.kind == PermissionKind::ExternalDirectory
                             || format!("{:?}", ask.directories).contains("/srv/other")
                     });
+                // PowerShell has a command `select`, so on Windows the line can
+                // be meant for either shell.
                 let opaque = OPAQUE.contains(name)
+                    || (cfg!(windows) && *name == "select")
                     || (["function", "group"].contains(name) && !lead.is_empty());
                 if (readable && !(listed && folder)) || (!folder && !opaque) {
                     failures.push(format!(
