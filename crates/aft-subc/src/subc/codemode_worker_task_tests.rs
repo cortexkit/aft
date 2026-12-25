@@ -281,6 +281,8 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
         let _ = notice_tx.send(frame);
     }) as Box<dyn Fn(PushFrame) + Send + Sync>);
     f.ctx.set_progress_sender(Some(sender));
+    f.ctx
+        .update_config(|config| config.foreground_wait_window_ms = 1_000);
     let executor = Arc::new(Executor::new());
     assert!(executor.register_actor(f.root.clone(), f.ctx.clone()));
     let (done_tx, mut done_rx) = mpsc::channel(4);
@@ -328,8 +330,8 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
             true,
             remote_policy::source(&effective, Some("worker")),
             // Runner workers hold background calls when late results are supported.
-            // End this call's reply budget before releasing the running child.
-            Instant::now() + Duration::from_millis(250),
+            // The launch answers when the window set above ends, while the child runs.
+            Instant::now(),
         );
     }
     let done = tokio::time::timeout(Duration::from_secs(30), done_rx.recv())

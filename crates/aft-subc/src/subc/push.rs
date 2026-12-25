@@ -2886,7 +2886,7 @@ mod tests {
                 false,
                 true,
                 remote_policy::RemoteSource::None,
-                Instant::now() + Duration::from_secs(10),
+                Instant::now(),
             );
         }
         // Both waits below return as soon as their frame arrives. The 30 s
