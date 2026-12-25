@@ -885,6 +885,17 @@ pub fn is_task_program(directory: &Path, target: &Path) -> bool {
         })
 }
 
+/// The link in the task's folder that leads to the pinned app, while a launch
+/// is prepared. A sandboxed command that may read the app must also be allowed
+/// to follow this link. Its folder is resolved, because the sandbox compares
+/// real paths, but the link itself is not.
+#[cfg(target_os = "macos")]
+pub fn task_program_link() -> Option<PathBuf> {
+    PINNED.get()?.app.as_ref()?;
+    let image = TASK_IMAGE.with(|slot| slot.borrow().clone())?;
+    Some(image.directory.canonicalize().ok()?.join(BARE_PROGRAM))
+}
+
 /// What no sandboxed command may change while a launch is prepared: a changed
 /// file here would be started by a later one.
 #[cfg(target_os = "macos")]

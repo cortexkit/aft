@@ -77,9 +77,15 @@ pub(super) fn finish_macos_strict(
     // The `gh` of a task is a link to this daemon's copy of its own program.
     // A copied app folder lies in the private storage, which the shell can't
     // read otherwise. A copy without an app folder lies in the task's folder.
+    // On the way to the app is a second link, and following it needs a right
+    // of its own.
     let program = crate::pinned_executable::path().ok();
     let app = program.and_then(|path| crate::pinned_executable::app_folder(&path));
     profile.data_policy.read_allow.extend(app);
+    profile
+        .data_policy
+        .read_metadata_allow
+        .extend(crate::pinned_executable::task_program_link());
 }
 
 #[cfg(target_os = "linux")]
