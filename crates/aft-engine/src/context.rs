@@ -2789,6 +2789,10 @@ impl AppContext {
             self.try_lsp()?
         };
         let diagnostics_generation = lsp.diagnostics_generation();
+        if lsp.produces_diagnostics() {
+            // A server started after a change nobody had a use for then.
+            self.refresh_outdated_applicability();
+        }
         let (authoritative, producer_gaps) = lsp.project_diagnostics_authority();
         let pending_reason = if lsp.has_project_applicability() {
             "producer_reports_pending"
@@ -7311,14 +7315,6 @@ impl AppContext {
             crate::lsp::manager::InvalidationCause::OverflowLostEvents,
         );
         self.lsp_forward_or_queue_watcher_changes(&[], true);
-    }
-
-    fn invalidate_project_applicability(&self, cause: crate::lsp::manager::InvalidationCause) {
-        let config = self.config();
-        if let Some(root) = &config.project_root {
-            crate::lsp::manager::invalidate_applicability_walk(root, cause);
-            self.refresh_applicability_after_change(config);
-        }
     }
 
     /// Deliver watcher changes to the LSP manager without making the drain
