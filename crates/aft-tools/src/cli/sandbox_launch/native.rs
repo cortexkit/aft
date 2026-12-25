@@ -42,16 +42,13 @@ pub(super) fn launch(
     let backend = NativeBackend::current();
     let translated = native_profile::native_profile(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
-    let mut rules = native_profile::optional_rules(profile, backend)
+    let rules = native_profile::optional_rules(profile, backend)
         .map_err(SandboxLaunchError::unavailable)?;
-    if let Some(channel) = args.agent_channel_fd {
-        native_profile::announce_agent(&mut rules, profile, channel)
-            .map_err(SandboxLaunchError::unavailable)?;
-    }
+    let agent_channel = rules.announced_sockets.as_ref().map(|rule| rule.channel);
     let keep = PASSED_DESCRIPTORS
         .into_iter()
         .filter(|&fd| {
-            Some(fd) != args.failure_fd && Some(fd) != args.agent_channel_fd && descriptor_open(fd)
+            Some(fd) != args.failure_fd && Some(fd) != agent_channel && descriptor_open(fd)
         })
         .collect::<Vec<_>>();
     // The failure channel stays writable in this process for AFT's marker,

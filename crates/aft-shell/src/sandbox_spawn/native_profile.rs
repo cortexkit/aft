@@ -211,6 +211,14 @@ pub fn optional_rules(
     rules.deny_app_launch = true;
     if backend == NativeBackend::Linux {
         rules.local_sockets = Some(local_sockets::reachable(profile));
+        // Over this channel AFT's SSH agent learns who connects to it.
+        rules.announced_sockets = profile.local_secret.as_ref().and_then(|local| {
+            let agent = local.helper_socket.clone()?;
+            Some(native::AnnouncedSockets::new(
+                vec![agent],
+                local.agent_channel?,
+            ))
+        });
     }
     if let Some(mounts) = profile
         .linux_mounts
@@ -246,22 +254,6 @@ pub fn optional_rules(
         .read_only_files
         .extend(local.read_only_files.iter().cloned());
     Ok(rules)
-}
-
-/// Let AFT's SSH agent for this call learn over `channel`, a descriptor of the
-/// launcher, who connects to it where bubblewrap is missing.
-pub fn announce_agent(
-    rules: &mut native::SandboxOptionalRules,
-    profile: &SandboxProfile,
-    channel: i32,
-) -> Result<(), String> {
-    let agent = profile
-        .local_secret
-        .as_ref()
-        .and_then(|local| local.helper_socket.clone())
-        .ok_or("the SSH agent's channel has no socket")?;
-    rules.announced_sockets = Some(native::AnnouncedSockets::new(vec![agent], channel));
-    Ok(())
 }
 
 fn check_local_secret_support(

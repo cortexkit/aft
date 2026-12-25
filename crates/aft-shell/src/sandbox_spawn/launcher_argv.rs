@@ -40,7 +40,17 @@ pub(super) fn launcher_argv(
     prepared: Option<&PreparedTask>,
 ) -> Result<(OsString, Vec<OsString>, Option<LaunchReport>), String> {
     let wire_mode = prepared.map_or(LauncherWireMode::Current, |task| task.1);
-    let profile_json = wire_mode.profile_json(profile)?;
+    // Only a piped launch inherits the channel, so only it names one.
+    let with_channel = marker_fds
+        .and_then(|_| prepared?.agent_channel(profile))
+        .map(|_| {
+            let mut profile = profile.clone();
+            if let Some(local) = &mut profile.local_secret {
+                local.agent_channel = Some(super::CHILD_CHANNEL_FD);
+            }
+            profile
+        });
+    let profile_json = wire_mode.profile_json(with_channel.as_ref().unwrap_or(profile))?;
     // The profile's temporary folder belongs to this task alone.
     let report = (wire_mode == LauncherWireMode::Current)
         .then(|| LaunchReport::create(&profile.temp_dir))
@@ -96,12 +106,6 @@ exit "$code""#,
         OsString::from(failure_fd.to_string()),
     ];
     wrapped.extend(report_option);
-    if prepared.is_some_and(|task| task.agent_channel(profile).is_some()) {
-        wrapped.extend([
-            OsString::from("--agent-channel-fd"),
-            OsString::from(super::CHILD_CHANNEL_FD.to_string()),
-        ]);
-    }
     #[cfg(feature = "test-timing-hooks")]
     if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
         wrapped.extend([OsString::from("--test-start-gate"), gate]);

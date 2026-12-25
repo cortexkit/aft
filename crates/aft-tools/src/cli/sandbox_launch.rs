@@ -176,10 +176,9 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
-            for fd in [args.failure_fd, args.agent_channel_fd]
-                .into_iter()
-                .flatten()
-            {
+            let agent_channel = profile.local_secret.as_ref();
+            let agent_channel = agent_channel.and_then(|local| local.agent_channel);
+            for fd in [args.failure_fd, agent_channel].into_iter().flatten() {
                 seal_channel_fd(fd).map_err(SandboxLaunchError::unavailable)?;
             }
             if let Some(original) = original {
@@ -229,9 +228,6 @@ struct LaunchArgs {
     /// it to tell a launcher failure from a target that exits with the same
     /// status after a successful launch.
     failure_fd: Option<i32>,
-    /// Inherited channel on which AFT learns who connects to the call's SSH agent
-    /// where bubblewrap is missing. The target never gets it.
-    agent_channel_fd: Option<i32>,
     /// File for the report of a launch that wasn't refused. The launcher
     /// deletes it by name before the target starts.
     report_file: Option<PathBuf>,
@@ -264,7 +260,6 @@ enum LaunchOption {
     ProfileJson,
     FailureFd,
     FailureMarker,
-    AgentChannelFd,
     ReportFile,
 }
 
@@ -312,11 +307,6 @@ const LAUNCH_OPTIONS: &[(LaunchOption, &str, ValueSyntax)] = {
             FailureMarker,
             "--failure-marker",
             SeparateOrInline("a path value"),
-        ),
-        (
-            AgentChannelFd,
-            "--agent-channel-fd",
-            Separate("an integer value"),
         ),
         (ReportFile, "--report-file", Separate("a path")),
     ]
@@ -389,9 +379,6 @@ impl LaunchArgs {
                 LaunchOption::FailureFd => parsed.failure_fd = Some(parse_fd(name, &value()?)?),
                 LaunchOption::FailureMarker => {
                     parsed.failure_marker = Some(PathBuf::from(value()?))
-                }
-                LaunchOption::AgentChannelFd => {
-                    parsed.agent_channel_fd = Some(parse_fd(name, &value()?)?)
                 }
                 LaunchOption::ReportFile => parsed.report_file = Some(PathBuf::from(value()?)),
             }

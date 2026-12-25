@@ -3652,7 +3652,7 @@ fn worker_jail_session_dbus_listener_requires_a_worker_probe() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn worker_jail_session_dbus_socket_is_hidden_or_reported_reachable() {
+async fn worker_jail_session_dbus_socket_is_never_reachable() {
     if !native_available() {
         return;
     }
@@ -3703,17 +3703,20 @@ async fn worker_jail_session_dbus_socket_is_hidden_or_reported_reachable() {
             );
             continue;
         }
-        assert!(reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
+        // Without bubblewrap the socket stays visible, but the worker can't connect.
+        assert!(!reply.contains("BUS_REACHABLE_2"), "{profile}: {reply}");
+        assert!(reply.contains("PermissionError"), "{profile}: {reply}");
         assert!(
-            reply.contains("unenforced=[session_dbus_keyring,")
-                && (reply.contains(",app_launch,") || reply.contains(",app_launch]")),
-            "missing named unenforced capability: {reply}"
+            reply.contains("sandbox-launch: local_sockets=")
+                && !reply.contains("session_dbus_keyring")
+                && !reply.contains("app_launch"),
+            "{profile}: {reply}"
         );
-        // A real AF_UNIX connect and payload, not merely an environment check,
-        // demonstrate data exchange at the configured session-bus socket path.
+        // Not even an empty connection of the worker got through.
         let listener = listener.take().unwrap();
-        let bytes = read_worker_session_bus_probe(&listener, Duration::from_secs(30)).unwrap();
-        assert_eq!(&bytes, b"worker-session-bus-probe");
+        let error =
+            read_worker_session_bus_probe(&listener, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
     }
 }
 

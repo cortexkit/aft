@@ -299,6 +299,10 @@ impl LinuxMountPolicy {
 pub struct LocalSecretProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_socket: Option<PathBuf>,
+    /// The launcher's descriptor on which AFT learns who connects to that socket where
+    /// bubblewrap is missing. Set for one launch, and never saved with its policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_channel: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<LocalSecretProxy>,
     /// AFT's other files for the call, which it may read but not change.
@@ -380,6 +384,7 @@ impl LocalSecretProfile {
         }
         Ok(Self {
             helper_socket,
+            agent_channel: self.agent_channel,
             proxy,
             read_only_files: self.read_only_files,
         })

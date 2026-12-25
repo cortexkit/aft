@@ -1,0 +1,358 @@
+//! Which local sockets a command reaches without bubblewrap, and that its end is the
+//! same although the launcher then stays between AFT and the command.
+
+use super::{isolated, launch, path_arg, socket};
+use aft_base::config::SandboxMode;
+use aft_engine::bash_background::BgTaskStatus;
+use aft_engine::sandbox_spawn::SpawnPlan;
+use std::os::linux::net::SocketAddrExt as _;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const LEVELS: [SandboxMode; 3] = [
+    SandboxMode::Credentials,
+    SandboxMode::Standard,
+    SandboxMode::Strict,
+];
+
+/// Stands in for a program outside the sandbox and counts who connects.
+struct Server(Arc<AtomicUsize>);
+
+impl Server {
+    fn at(path: &Path) -> Self {
+        Self::on(UnixListener::bind(path).unwrap())
+    }
+
+    fn on(listener: UnixListener) -> Self {
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = count.clone();
+        std::thread::spawn(move || {
+            while listener.accept().is_ok() {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Self(count)
+    }
+
+    fn connections(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Prints `REACHED <name>` or `REFUSED <name> <error number>`.
+fn connect(name: &str, address: &str) -> String {
+    let program = format!(
+        "import socket\ns = socket.socket(socket.AF_UNIX)\ntry:\n    s.connect('{address}')\n    print('REACHED {name}')\nexcept OSError as error:\n    print('REFUSED {name}', error.errno)"
+    );
+    format!("/usr/bin/python3 -I -B -c {}\n", super::quote(&program))
+}
+
+fn assert_line(transcript: &str, line: &str, label: &str) {
+    assert!(
+        transcript.lines().any(|found| found.trim_end() == line),
+        "{label}: no {line:?} in {transcript}"
+    );
+}
+
+fn assert_backend(transcript: &str, stock: bool, label: &str) {
+    if stock {
+        assert!(
+            transcript.contains("(bubblewrap unavailable; using direct Landlock)"),
+            "{label}: {transcript}"
+        );
+        assert_line(transcript, "sandbox-launch: local_sockets=served", label);
+    } else {
+        assert!(
+            transcript.contains(" backend=bwrap"),
+            "{label}: {transcript}"
+        );
+        assert!(
+            !transcript.contains("local_sockets="),
+            "{label}: {transcript}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_local_sockets_head() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_local_sockets_head",
+        false,
+        |root| reach(root, false),
+    );
+}
+
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_local_sockets_worker() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_local_sockets_worker",
+        false,
+        |root| reach(root, true),
+    );
+}
+
+fn reach(root: &Path, worker: bool) {
+    let shell = launch::Shell::new(root, worker);
+    for folder in ["session", "project2"] {
+        std::fs::create_dir(root.join(folder)).unwrap();
+    }
+    let outside = Server::at(&root.join("session/bus"));
+    let beside = Server::at(&root.join("project2/server"));
+    let project = Server::at(&root.join("project/server"));
+    let link = root.join("project/link");
+    std::os::unix::fs::symlink(root.join("session/bus"), &link).unwrap();
+    let name = format!("aft-outside-{}-{worker}", std::process::id());
+    let address = SocketAddr::from_abstract_name(&name).unwrap();
+    let hidden = Server::on(UnixListener::bind_addr(&address).unwrap());
+
+    for (number, mode) in LEVELS.into_iter().enumerate() {
+        let label = format!("worker={worker} {mode}");
+        let mut script = String::new();
+        for (name, place) in [
+            ("outside", root.join("session/bus")),
+            ("beside", root.join("project2/server")),
+            ("link", link.clone()),
+            ("project", root.join("project/server")),
+        ] {
+            script.push_str(&connect(name, place.to_str().unwrap()));
+        }
+        script.push_str(&connect("abstract", &format!("\\0{name}")));
+        // The rest of the script talks to a server in the task's own folder.
+        let transcript = shell.run_task(mode, &script, true, None);
+        assert_backend(&transcript, true, &label);
+        for refused in ["outside", "beside", "link", "abstract"] {
+            let line = format!("REFUSED {refused} {}", libc::EPERM);
+            assert_line(&transcript, &line, &label);
+        }
+        assert_line(&transcript, "REACHED project", &label);
+        assert_line(&transcript, socket::SUCCESS, &label);
+        assert_eq!(project.connections(), number + 1, "{label}");
+        for closed in [&outside, &beside, &hidden] {
+            assert_eq!(closed.connections(), 0, "{label}");
+        }
+    }
+}
+
+/// The home folder holds the sockets of many programs, so as the project it isn't
+/// opened. The command still runs, and reaches its own folder.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_home_as_the_project() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_home_as_the_project",
+        false,
+        |root| {
+            let home = root.join("home");
+            let server = Server::at(&home.join("agent"));
+            let shell = launch::Shell::in_checkout(root, home.clone(), false);
+            let script = connect("home", home.join("agent").to_str().unwrap());
+            let transcript = shell.run_task(SandboxMode::Standard, &script, true, None);
+            assert_backend(&transcript, true, "home");
+            let line = format!("REFUSED home {}", libc::EPERM);
+            assert_line(&transcript, &line, "home");
+            assert_line(&transcript, socket::SUCCESS, "home");
+            assert_eq!(server.connections(), 0);
+        },
+    );
+}
+
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_missing_project_refuses_with_the_reason() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_missing_project_refuses_with_the_reason",
+        false,
+        |root| {
+            let shell = launch::Shell::new(root, false);
+            let gone = root.join("gone");
+            let task = shell.start_task(SandboxMode::Standard, "echo RAN", false, false, |plan| {
+                let SpawnPlan::Launcher { profile, .. } = plan else {
+                    panic!("{plan:?}")
+                };
+                let mounts = profile.linux_mounts.as_mut().unwrap();
+                mounts.local_sockets.projects.push(gone.clone());
+            });
+            let (snapshot, transcript) = task.finish();
+            assert!(snapshot.sandbox_unavailable, "{snapshot:?} {transcript}");
+            let reason = format!("sandbox_unavailable: local_sockets: {}: ", gone.display());
+            assert!(transcript.contains(&reason), "{transcript}");
+            assert!(!transcript.contains("RAN"), "{transcript}");
+        },
+    );
+}
+
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_command_ends() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_command_ends",
+        false,
+        |root| ends(root, true),
+    );
+}
+
+#[test]
+#[ignore = "run in the native sandbox acceptance CI lane with active bubblewrap"]
+fn role_matrix_command_ends() {
+    isolated("local_sockets::role_matrix_command_ends", false, |root| {
+        ends(root, false);
+    });
+}
+
+fn ends(root: &Path, stock: bool) {
+    let shell = launch::Shell::new(root, false).with_limit(Duration::from_secs(40));
+    for (number, terminal) in [false, true].into_iter().enumerate() {
+        for (script, code) in [
+            ("exit 0", 0),
+            ("exit 7", 7),
+            // The launcher's own code for a refusal, here from the command.
+            ("exit 78", 78),
+            ("kill -TERM $$", 128 + libc::SIGTERM),
+            ("kill -KILL $$", 128 + libc::SIGKILL),
+        ] {
+            let label = format!("terminal={terminal} {script}");
+            let task = shell.start_task(SandboxMode::Standard, script, false, terminal, |_| {});
+            let (snapshot, transcript) = task.finish();
+            assert_eq!(
+                snapshot.exit_code,
+                Some(code.into()),
+                "{label}: {snapshot:?}"
+            );
+            assert!(!snapshot.sandbox_unavailable, "{label}: {snapshot:?}");
+            assert_backend(&transcript, stock, &label);
+            if !terminal {
+                // No part of the launcher counts as left behind by the command.
+                let left = snapshot.live_descendants.as_deref();
+                assert!(left.is_some_and(<[_]>::is_empty), "{label}: {snapshot:?}");
+            }
+        }
+        stop(root, &shell, terminal, number);
+    }
+
+    let left = "sleep 30 >/dev/null 2>&1 & exit 3";
+    let (snapshot, _) = shell.finish_task(SandboxMode::Standard, left, false);
+    assert_eq!(snapshot.exit_code, Some(3), "{snapshot:?}");
+    let left = snapshot.live_descendants.as_deref().unwrap_or_default();
+    let names: Vec<_> = left.iter().map(|process| process.comm.as_str()).collect();
+    assert_eq!(names, ["sleep"], "{snapshot:?}");
+
+    // The time limit ends a command that ignores the polite signal.
+    let limit = Duration::from_secs(3);
+    let shell = shell.with_limit(limit);
+    let started = Instant::now();
+    let pids = root.join("project/limit-pids");
+    let script = format!("{}wait", stubborn(&pids));
+    let task = shell.start_task(SandboxMode::Standard, &script, false, false, |_| {});
+    let session = session_of(&pids);
+    let (snapshot, _) = task.finish();
+    assert_eq!(snapshot.info.status, BgTaskStatus::TimedOut, "{snapshot:?}");
+    assert!(started.elapsed() < limit + Duration::from_secs(6));
+    assert_gone(session, "time limit");
+}
+
+/// Two processes that ignore every signal which can be ignored.
+fn stubborn(pids: &Path) -> String {
+    let temporary = pids.with_extension("part");
+    format!(
+        "trap '' TERM INT HUP QUIT\n\
+         /usr/bin/python3 -I -B -c 'import time; time.sleep(60)' &\n\
+         echo $$ $! > {0} && mv {0} {1}\n",
+        path_arg(&temporary),
+        path_arg(pids)
+    )
+}
+
+/// The session of the processes in the file, once it is there.
+fn session_of(pids: &Path) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(pids) {
+            let pids: Vec<i32> = text
+                .split(' ')
+                .map(|pid| pid.trim().parse().unwrap())
+                .collect();
+            // SAFETY: the calls only ask about processes.
+            let sessions: Vec<_> = pids
+                .iter()
+                .map(|pid| unsafe { libc::getsid(*pid) })
+                .collect();
+            assert!(sessions[0] > 0 && sessions.iter().all(|id| *id == sessions[0]));
+            return sessions[0];
+        }
+        assert!(Instant::now() < deadline, "{} never came", pids.display());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// No process of the session is left, also not the launcher's part of it.
+fn assert_gone(session: i32, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let left: Vec<PathBuf> = std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let pid = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse().ok());
+                // SAFETY: the call only asks about a process.
+                pid.is_some_and(|pid: i32| unsafe { libc::getsid(pid) } == session)
+            })
+            .map(|entry| entry.path())
+            .collect();
+        if left.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{label}: {left:?} still run");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop(root: &Path, shell: &launch::Shell, terminal: bool, number: usize) {
+    let mut endings = vec![("ignores", "wait")];
+    if terminal {
+        // An interactive shell takes a process group of its own.
+        endings.push(("interactive", "exec /bin/bash --norc --noprofile -i"));
+    }
+    for (name, end) in endings {
+        let label = format!("terminal={terminal} {name}");
+        let pids = root.join(format!("project/{name}-{number}"));
+        let script = format!("{}{end}", stubborn(&pids));
+        let task = shell.start_task(SandboxMode::Standard, &script, false, terminal, |_| {});
+        let session = session_of(&pids);
+        // Leave the interactive shell time to take the terminal.
+        std::thread::sleep(Duration::from_millis(300));
+        let started = Instant::now();
+        let snapshot = task.stop();
+        assert!(started.elapsed() < Duration::from_secs(10), "{label}");
+        assert_eq!(snapshot.info.status, BgTaskStatus::Killed, "{label}");
+        assert_gone(session, &label);
+    }
+
+    // A command that cleans up when it is stopped still has its sockets.
+    let label = format!("terminal={terminal} cleanup");
+    let path = root.join(format!("project/cleanup-{number}"));
+    let server = Server::at(&path);
+    let pids = root.join(format!("project/cleanup-pids-{number}"));
+    let done = root.join(format!("project/cleanup-done-{number}"));
+    let script = format!(
+        "cleanup() {{\n{}echo done > {}; exit 0; }}\ntrap cleanup TERM\n\
+         echo $$ $$ > {pids}.part && mv {pids}.part {pids}\n\
+         while :; do sleep 0.05; done",
+        connect("cleanup", path.to_str().unwrap()),
+        path_arg(&done),
+        pids = pids.display(),
+    );
+    let task = shell.start_task(SandboxMode::Standard, &script, false, terminal, |_| {});
+    let session = session_of(&pids);
+    task.stop();
+    assert!(done.exists(), "{label}: the command couldn't clean up");
+    assert_eq!(server.connections(), 1, "{label}");
+    assert_gone(session, &label);
+}
