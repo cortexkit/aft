@@ -2,6 +2,7 @@
 // Copyright (c) 2025 opencode. MIT License; see ../../../licenses/opencode.txt.
 
 mod aliases;
+mod argv;
 mod array_arguments;
 mod cmdlet_table;
 mod cmdlets;
@@ -456,6 +457,7 @@ fn member_operator_end(unit: u16) -> bool {
 }
 
 fn spend(budget: &mut usize) -> Result<(), Opaque> {
+    super::scan_report::checkpoint();
     *budget = budget.checked_sub(1).ok_or(Opaque::InvalidStructure)?;
     Ok(())
 }

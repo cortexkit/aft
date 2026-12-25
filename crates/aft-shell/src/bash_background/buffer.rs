@@ -249,6 +249,7 @@ thread_local! {
 
 impl BgBuffer {
     pub fn registered(paths: &TaskPaths, mode: super::persistence::BgMode) -> Self {
+        let paths = std::sync::Arc::new(paths.clone());
         match mode {
             super::persistence::BgMode::Pipes => Self::Pipes {
                 stdout: ArtifactSource::Registered {
@@ -256,13 +257,13 @@ impl BgBuffer {
                     artifact: TaskArtifact::Stdout,
                 },
                 stderr: ArtifactSource::Registered {
-                    paths: paths.clone(),
+                    paths,
                     artifact: TaskArtifact::Stderr,
                 },
             },
             super::persistence::BgMode::Pty => Self::Pty {
                 combined: ArtifactSource::Registered {
-                    paths: paths.clone(),
+                    paths,
                     artifact: TaskArtifact::Pty,
                 },
             },

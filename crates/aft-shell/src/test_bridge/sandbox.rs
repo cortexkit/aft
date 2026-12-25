@@ -87,6 +87,7 @@ pub fn save_local_launch(
         linux_scope,
         memory_limit_mib,
         linux_scope_max_runtime_secs,
+        true,
     )
 }
 

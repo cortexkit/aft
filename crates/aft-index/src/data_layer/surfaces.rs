@@ -2435,7 +2435,7 @@ pub(crate) mod tests {
             ),
             (
                 MeaningOff::EngineNotInstalled,
-                "The Local AI Engine isn't installed.",
+                "The Local AI Engine isn't installed. Add it with `ck setup synapse`.",
             ),
         ] {
             let report = MeaningReport {

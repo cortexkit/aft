@@ -5,7 +5,9 @@ use std::io;
 use std::process::{Child, Command, ExitStatus, Output};
 
 mod failure;
-pub use failure::format_spawn_failure;
+pub use failure::{
+    format_spawn_failure, names_no_file_handles, NO_FILE_HANDLES, NO_FILE_HANDLES_CODE,
+};
 
 /// Proof that the caller's setup and process creation share one acquisition.
 /// Constructible only by `with_spawn_lock`; use `spawn`, not `spawn_locked`,

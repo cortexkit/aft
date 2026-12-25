@@ -21,6 +21,8 @@ pub(super) mod diagnostics;
 use diagnostics::{Failure, Stage};
 
 const UNAVAILABLE: &str = "secret.use transport unavailable";
+/// The call never reached the vault: no identity, connection or route.
+pub(super) const NO_ROUTE: &str = "secret.use route unavailable";
 // One command's proxy admits at most 32 concurrent requests. Allow one such
 // burst to wait for the serial connection, not an accumulating backlog.
 const QUEUED_WORK_CAPACITY: usize = 32;

@@ -194,6 +194,21 @@ def check_message(value, where):
         raise ValueError(f"closing keyword in {where}: {match.group()!r}")
 
 
+# GitHub lists at most this many commits of a pull request.
+PR_COMMITS_LIMIT = 250
+
+
+def pr_commits(repo, pr, head, info):
+    if info["commits"] <= PR_COMMITS_LIMIT:
+        return pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")
+    # The comparison with the base lists all of them, page by page.
+    data = api(f"repos/{repo}/compare/{info['base']['sha']}...{head}?per_page=100", "--paginate", "--slurp")
+    if not isinstance(data, list) or not data or any(
+            not isinstance(page, dict) or not isinstance(page.get("commits"), list) for page in data):
+        raise ValueError("malformed paginated GitHub response")
+    return [commit for page in data for commit in page["commits"]]
+
+
 def check_pr_messages(repo, pr, head, ci_gate, merge_method):
     info = pull(repo, pr, head)
     title = info["title"]
@@ -212,7 +227,7 @@ def check_pr_messages(repo, pr, head, ci_gate, merge_method):
             subject = f"Merge pull request #{pr} from {source}"
             for text in (title, body):
                 check_message(f"{subject}\n\n{text}", f"PR #{pr} merge message")
-    commits = pages(f"repos/{repo}/pulls/{pr}/commits?per_page=100")
+    commits = pr_commits(repo, pr, head, info)
     if (len(commits) != info["commits"] or not commits or commits[-1]["sha"] != head
             or len({commit["sha"] for commit in commits}) != len(commits)):
         raise ValueError(f"could not verify all commit messages for PR #{pr}")

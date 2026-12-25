@@ -1,0 +1,7 @@
+{
+  "op": "tool.catalog",
+  "preset": "reader",
+  "params": {
+    "confine": "root"
+  }
+}

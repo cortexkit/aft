@@ -262,6 +262,28 @@ async fn settle(running: Running) -> Option<(Response, Option<String>)> {
         .unwrap()
 }
 
+/// Approvals takes over the setting while the head still decides.
+#[tokio::test]
+async fn head_route_forwarded_card_follows_the_setting_at_approvals() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    for (answers, marked) in [([false, true], true), ([true, false], false)] {
+        let s = start(Case {
+            replies: vec![Some(json!({"decision": "forward"}))],
+            ..Case::default()
+        });
+        let approvals = super::everyday::Approvals::install(&s.f, marked);
+        approvals.next_answers.lock().unwrap().extend(answers);
+        let card = s.decline_card(s.run()).await;
+        assert!(
+            card.get("everyday").is_none(),
+            "the older fake never sees it"
+        );
+        let sent = approvals.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].get("everyday"), marked.then_some(&json!(true)));
+    }
+}
+
 fn pending(id: &str) -> Option<Value> {
     Some(json!({"request_id": id, "state": "pending"}))
 }

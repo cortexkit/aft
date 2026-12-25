@@ -188,6 +188,17 @@ fn default_catalog_preset(identity: &RouteIdentity) -> tool_provider::CatalogPre
     }
 }
 
+/// Whether a `preset` catalog fetched on this route may ask for root
+/// confinement. A worker plan may, also when a head previews it. A reader may
+/// on any scope but a head's: a module that reads for itself binds under its
+/// own project scope, not a worker's.
+fn confinable(identity: &RouteIdentity, preset: &str) -> bool {
+    match preset {
+        "reader" => key(identity, Some("worker")).is_some(),
+        preset => policy_key(identity, Some(preset)).is_ok(),
+    }
+}
+
 pub(super) fn take_catalog_routing_params(
     body: &mut Value,
     preset: &str,
@@ -204,7 +215,7 @@ pub(super) fn take_catalog_routing_params(
                 "params.confine accepts only \"root\"",
             ));
         }
-        if !identity.is_some_and(|identity| policy_key(identity, Some(preset)).is_ok()) {
+        if !identity.is_some_and(|identity| confinable(identity, preset)) {
             return Err(subc_protocol::ErrorBody::new(
                 "confine_requires_scoped_worker",
                 "params.confine requires a scoped worker with an authenticated principal",
@@ -308,7 +319,7 @@ fn catalog_inner(
             selected.as_ref(),
         );
     }
-    let mut routing_policy = if preset == "worker" {
+    let mut routing_policy = if matches!(preset.as_str(), "worker" | "reader") {
         decode_catalog_worker_routing(&original)?
     } else {
         None
@@ -326,11 +337,13 @@ fn catalog_inner(
             .with_detail(json!({"retryable": refusal.data["retryable"]})));
         }
     }
-    // Only the worker's own scope saves its routing policy; a head previewing
-    // a worker plan saves nothing.
-    let freeze_key = policy_key(identity, Some(&preset))
-        .ok()
-        .filter(|_| !head_scope(identity));
+    // Only the session's own scope saves its routing policy; a head previewing
+    // a worker plan saves nothing. A reader's only setting, its confinement,
+    // is saved under the worker's key: calls look that one key up whatever
+    // preset they claim.
+    let freeze_key = matches!(preset.as_str(), "worker" | "reader")
+        .then(|| key(identity, Some("worker")))
+        .flatten();
     let is_head_preview = head_scope(identity) && policy_key(identity, Some(&preset)).is_ok();
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
@@ -676,10 +689,21 @@ fn catalog_runon_policy(
     Ok(())
 }
 
-/// A root-confined catalog offers `read`, `grep`, `glob`, and `outline`.
-/// Admission also accepts the `aft_outline` spelling from older catalogs.
-pub(super) fn confined_tool(name: &str) -> bool {
-    matches!(name, "read" | "grep" | "glob" | "outline" | "aft_outline")
+/// The current name of a tool a root-confined session may call, or `None`
+/// for any other tool. The `aft_` spellings come from older catalogs.
+///
+/// This decides calls only: a confined `worker` catalog offers fewer tools
+/// than a confined `reader` catalog (see `tool_provider::confined_tools`).
+pub(super) fn confined_tool(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "read" => "read",
+        "grep" => "grep",
+        "glob" => "glob",
+        "outline" | "aft_outline" => "outline",
+        "zoom" | "aft_zoom" => "zoom",
+        "search" | "aft_search" => "search",
+        _ => return None,
+    })
 }
 
 /// Whether this route's scoped worker saved `confine: "root"` (the root
@@ -895,7 +919,7 @@ pub(super) fn current_confinement(
 }
 
 fn admit_confined_tool(confined: bool, name: &str) -> Result<bool, subc_protocol::ErrorBody> {
-    if confined && !confined_tool(name) {
+    if confined && confined_tool(name).is_none() {
         return Err(subc_protocol::ErrorBody::new(
             "tool_not_offered_confined",
             format!("tool {name:?} is not offered in a confined session"),

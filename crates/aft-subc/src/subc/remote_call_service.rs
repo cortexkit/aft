@@ -156,7 +156,6 @@ impl Service {
         dispatch: DispatchFn,
         max_body: usize,
     ) -> Self {
-        let config_executor = Arc::clone(&executor);
         Self {
             edge: Arc::new(Edge {
                 writer,
@@ -172,15 +171,7 @@ impl Service {
             connection_file: connection_file.to_path_buf(),
             jobs: JoinSet::new(),
             requests: RequestCancels::default(),
-            authorizer: authorization::Authorizer::new(
-                None,
-                connection_file.to_path_buf(),
-                Arc::new(move |root| {
-                    config_executor
-                        .actor_context(root)
-                        .map(|ctx| ctx.config_unpinned().approvals.card_check)
-                }),
-            ),
+            authorizer: authorization::Authorizer::new(None, connection_file.to_path_buf()),
             scopes: scope_lifetime::Tracker::new(control),
             bash: Running::default(),
         }
@@ -528,10 +519,9 @@ impl Service {
                         !ready.call.route_cancel.is_cancelled()
                             && !ready.call.request_cancel.token.is_cancelled()
                     })
-                    .map(|root| {
+                    .map(|_| {
                         self.authorizer.request_with_lifetime(
                             consent,
-                            root,
                             ready.call.lifetime.can_ask(),
                             ready.call.lifetime.clone(),
                         )

@@ -188,6 +188,9 @@ impl PathChanges {
         let again = super::line_order::runs_again(node);
         let mut lookup = self.inherited.clone();
         for change in &self.changes {
+            if super::scan_limit::expired() {
+                break;
+            }
             let applies = again
                 || match change.only_for {
                     Some(command) => command == node.id(),

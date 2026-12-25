@@ -190,7 +190,7 @@ fn unescaped_newlines(
     (range.start..range.end.min(bytes.len()))
         .filter(|&at| bytes[at] == b'\n')
         .filter(|&at| {
-            if comment_ends.contains(&at) {
+            if comment_ends.binary_search(&at).is_ok() {
                 return true;
             }
             let run = bytes[..at]

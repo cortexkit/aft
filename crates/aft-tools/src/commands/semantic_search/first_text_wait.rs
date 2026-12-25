@@ -44,6 +44,10 @@ pub fn handle_first_index_search_deferred(
     let owner = aft_base::spend_usage::current_owner();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     let display = crate::capture::current();
+    // The search runs on its own thread, which must stay inside the root
+    // confinement of the call that started it.
+    let fence = crate::context::confinement::active().then(crate::context::confinement::capture);
+    let force_restrict = force_restrict || fence.is_some();
     #[cfg(test)]
     let before_wait = test_signals::BEFORE_WAIT.take();
     std::thread::spawn(move || {
@@ -62,7 +66,12 @@ pub fn handle_first_index_search_deferred(
         let response = if search_cancellation_requested() {
             cancelled_search_response(&request)
         } else {
-            handle_semantic_search(&request, &ctx)
+            match fence {
+                Some(fence) => crate::context::confinement::inherit(fence, || {
+                    handle_semantic_search(&request, &ctx)
+                }),
+                None => handle_semantic_search(&request, &ctx),
+            }
         };
         if let (Some(fields), Some(waits)) = (wait_fields, search_waits.finish()) {
             *fields
@@ -167,6 +176,68 @@ pub(super) fn wait_for_first_text_index(ctx: &AppContext) -> ReadinessWait {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::confinement;
+    use crate::response_finalize::{DispatchOutcome, PendingResponses};
+
+    /// A deferred search runs after its call has returned, on a thread of its
+    /// own, and stays confined there.
+    #[test]
+    fn a_deferred_search_keeps_the_calls_confinement() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for folder in [&root, &outside] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("lib.rs"), "fn needle() {}\n").unwrap();
+        }
+        let ctx = Arc::new(crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(base.join("storage")),
+                ..Default::default()
+            },
+        ));
+        for (path, refused) in [(&outside, true), (&root, false)] {
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "deferred-fence", "command": "semantic_search",
+                "pattern": "needle", "path": path,
+            }))
+            .unwrap();
+            let outcome = confinement::with_root(&ctx, &req.id, || {
+                Ok(handle_first_index_search_deferred(
+                    &req,
+                    Arc::clone(&ctx),
+                    false,
+                    Instant::now() + Duration::from_secs(60),
+                    None,
+                ))
+            })
+            .unwrap();
+            let DispatchOutcome::Deferred(response) = outcome else {
+                panic!("the search must be deferred");
+            };
+            let mut pending = PendingResponses::default();
+            pending.register(response).ok().unwrap();
+            let reply = loop {
+                if let Some(reply) = pending.poll_ready(&ctx).pop() {
+                    break reply.response;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(
+                reply.data["code"] == "path_outside_confined_root",
+                refused,
+                "{reply:?}"
+            );
+            assert_eq!(reply.success, !refused, "{reply:?}");
+        }
+    }
 }
 
 #[cfg(test)]

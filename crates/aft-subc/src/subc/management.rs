@@ -24,6 +24,9 @@ pub(super) struct ManagementIdentity {
     pub(super) operator_app: Option<OperatorApp>,
     pub(super) stop_session: Option<cortexkit_role_tool_provider::stop_session::SessionKey>,
     pub(super) scope: Option<ScopeStamp>,
+    /// The project folder the bind names, as spelled and not checked. Only
+    /// `shell.scan` uses it: other operations name their target themselves.
+    pub(super) folder: Option<std::path::PathBuf>,
     pub(super) admission: ManagementAdmission,
     pub(super) lifetime: ManagementRouteLifetime,
 }

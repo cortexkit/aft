@@ -1,0 +1,33 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": false,
+    "commands": [
+      {
+        "text": "X=1 git -C \"$D\" stash",
+        "argv": [
+          "git",
+          "-C",
+          null,
+          "stash"
+        ]
+      }
+    ],
+    "outside": [],
+    "unreadable": [
+      {
+        "reason": "dynamic",
+        "text": "X=1 git -C \"$D\" stash"
+      },
+      {
+        "reason": "dynamic",
+        "text": "\"$D\""
+      }
+    ]
+  }
+}

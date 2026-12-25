@@ -56,7 +56,8 @@ jobs:
     name: E2E binary (Linux x64)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Without stored build results a slow runner needs more than 25 minutes.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -64,7 +65,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -105,7 +108,8 @@ jobs:
     name: E2E binary (OpenCode 2, Linux x64)
     if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 25
+    # Without stored build results a slow runner needs more than 25 minutes.
+    timeout-minutes: 45
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -113,7 +117,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt, clippy
 
       - name: Check CMake for wasm-grammars
         shell: bash
@@ -525,7 +531,7 @@ jobs:
       - uses: ./.github/actions/windows-ci-defender
       - uses: ./.github/actions/windows-ci-pagefile
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy, rust-analyzer
           targets: x86_64-pc-windows-msvc
@@ -638,7 +644,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy, rust-analyzer
 

@@ -1,0 +1,8 @@
+{
+  "op": "shell.scan",
+  "status": "error",
+  "data": {
+    "code": "command_too_long",
+    "message": "the command is longer than 65536 bytes"
+  }
+}

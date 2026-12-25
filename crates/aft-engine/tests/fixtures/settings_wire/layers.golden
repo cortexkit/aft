@@ -1,7 +1,7 @@
 : all
 /$schema: all
 /approvals: user
-/approvals/card_check: user raise_only ["tap","tap_and_check"]
+/approvals/card_check: user
 /auto_update: user
 /backup: all
 /backup/enabled: user
@@ -26,6 +26,7 @@
 /bash/match_unreadable_text: user
 /bash/memory_limit_mib: lower_only null
 /bash/powershell_tool: all
+/bash/priority: user
 /bash/project_filters: user raise_only ["always","trusted_only"]
 /bash/rewrite: all
 /bash/runon_env: user

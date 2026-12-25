@@ -57,28 +57,39 @@ impl Shims {
     }
 
     pub(crate) fn grant_execution(&self, plan: &mut SpawnPlan) -> Result<(), String> {
-        if let SpawnPlan::Launcher { profile, .. } = plan {
-            // Grant only the two generated executables, not the rest of AFT's
-            // private storage. The worker must not be able to replace them.
-            let files = PROGRAMS.map(|program| self.0.join(program));
-            #[cfg(target_os = "linux")]
-            match profile.mode {
-                crate::config::SandboxMode::Strict => {
-                    crate::sandbox_spawn::add_linux_payload_read_grants(profile, &files)?;
-                }
-                crate::config::SandboxMode::Standard => {
-                    profile.data_policy.read_files.extend(files)
-                }
-                // Credentials leaves the storage directory readable, so the
-                // shims do not need an exception there.
-                _ => {}
-            }
-            #[cfg(target_os = "macos")]
-            profile.data_policy.read_files.extend(files);
-            profile.write_deny.push(self.0.clone());
-        }
-        Ok(())
+        // Grant only the two generated executables, not the rest of AFT's
+        // private storage. The worker must not be able to replace them.
+        grant_files(&self.0, &PROGRAMS.map(|program| self.0.join(program)), plan)
     }
+}
+
+/// Lets a sandboxed command read `files` in `dir`, a folder in AFT's private
+/// storage, and change nothing there.
+pub(super) fn grant_files(
+    dir: &Path,
+    files: &[PathBuf],
+    plan: &mut SpawnPlan,
+) -> Result<(), String> {
+    if let SpawnPlan::Launcher { profile, .. } = plan {
+        #[cfg(target_os = "linux")]
+        match profile.mode {
+            crate::config::SandboxMode::Strict => {
+                crate::sandbox_spawn::add_linux_payload_read_grants(profile, files)?;
+            }
+            crate::config::SandboxMode::Standard => {
+                profile.data_policy.read_files.extend_from_slice(files)
+            }
+            // Credentials leaves the storage directory readable, so the
+            // files do not need an exception there.
+            _ => {}
+        }
+        #[cfg(target_os = "macos")]
+        profile.data_policy.read_files.extend_from_slice(files);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = files;
+        profile.write_deny.push(dir.to_path_buf());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

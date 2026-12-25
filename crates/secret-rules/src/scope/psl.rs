@@ -15,7 +15,11 @@ pub const PSL_SNAPSHOT: PslSnapshot = PslSnapshot {
     sha256: "7bd9c5479d1ac1a4118b982a3a05b65719e3215cb873474f9799af6222006da4",
 };
 
-const SOURCE: &str = include_str!("public_suffix_list.dat");
+/// The rules of `public_suffix_list.dat` without its comments, which are more
+/// than half of it: every program that links this crate embeds the text. After
+/// an update of the list, write it again with
+/// `cargo test -p aft-secret-rules write_rules -- --ignored`.
+const RULES: &str = include_str!("public_suffix_rules.txt");
 static LIST: OnceLock<PublicSuffixList> = OnceLock::new();
 
 struct PublicSuffixList {
@@ -31,11 +35,7 @@ impl PublicSuffixList {
             wildcard: Vec::new(),
             exception: Vec::new(),
         };
-        for line in SOURCE
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("//"))
-        {
+        for line in RULES.lines() {
             let (rules, text) = if let Some(text) = line.strip_prefix('!') {
                 (&mut list.exception, text)
             } else if let Some(text) = line.strip_prefix("*.") {
@@ -102,12 +102,32 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
 
+    fn rules_of(list: &str) -> String {
+        list.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .flat_map(|line| [line, "\n"])
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "writes the rules file into the source tree"]
+    fn write_rules() {
+        let package =
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets the package folder");
+        let folder = std::path::Path::new(&package).join("src/scope");
+        let list = std::fs::read_to_string(folder.join("public_suffix_list.dat")).unwrap();
+        std::fs::write(folder.join("public_suffix_rules.txt"), rules_of(&list)).unwrap();
+    }
+
     #[test]
     fn pinned_snapshot_bytes_and_parse_cost() {
+        let list = include_str!("public_suffix_list.dat");
         assert_eq!(
-            format!("{:x}", Sha256::digest(SOURCE.as_bytes())),
+            format!("{:x}", Sha256::digest(list.as_bytes())),
             PSL_SNAPSHOT.sha256
         );
+        assert_eq!(RULES, rules_of(list), "write the rules again (see `RULES`)");
         let start = std::time::Instant::now();
         let list = PublicSuffixList::parse();
         let elapsed = start.elapsed();
@@ -120,7 +140,7 @@ mod tests {
                     + set.iter().map(|s| s.len()).sum::<usize>()
             })
             .sum();
-        eprintln!("PSL: {rules} rules parsed in {elapsed:?}; {heap_bytes} retained heap bytes (excluding allocator overhead), {} embedded bytes", SOURCE.len());
+        eprintln!("PSL: {rules} rules parsed in {elapsed:?}; {heap_bytes} retained heap bytes (excluding allocator overhead), {} embedded bytes", RULES.len());
         assert!(rules > 10_000);
         assert!(list.is_public_suffix("github.io"));
         assert!(list.is_public_suffix("xn--55qx5d.cn"));

@@ -718,7 +718,7 @@ fn options_without_build_dir(options: Option<&serde_json::Value>) -> Option<serd
 impl Runtime {
     fn effective_env(&self) -> Option<BTreeMap<String, String>> {
         let mut env = BTreeMap::new();
-        for (key, value) in std::env::vars_os() {
+        for (key, value) in crate::effective_path::environment() {
             env.insert(key.into_string().ok()?, value.into_string().ok()?);
         }
         env.extend(self.env.clone());

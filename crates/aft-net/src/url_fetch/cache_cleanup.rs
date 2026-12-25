@@ -9,12 +9,18 @@ use aft_base::folder_pass::{FolderPass, PassTotals, Visit};
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const META_SUFFIX: &str = ".meta.json";
 /// Files one run looks at, and how long it may take.
 const RUN_LIMIT: usize = 4_000;
 const RUN_BUDGET: Duration = Duration::from_secs(2);
+
+/// Held by a download while it saves its two files, and by the cleanup, for
+/// one document at a time, from checking its age to removing it. Files are
+/// removed by name, so without this a document saved in between would go too.
+pub(super) static CACHE_FILES: RwLock<()> = RwLock::new(());
 
 #[derive(Debug, Default)]
 pub struct UrlCacheCleanup {
@@ -53,6 +59,9 @@ fn visit(storage_dir: &Path, entry: &fs::DirEntry, now: u64) -> Visit {
     if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Visit::Skipped;
     }
+    let _removing = CACHE_FILES
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Reads the name itself, so a link is neither followed nor removed.
     let Some(written) = entry
         .metadata()
@@ -236,6 +245,20 @@ mod tests {
         set_age(&content, 0);
         assert_eq!(cleanup(storage.path()).removed, 0);
         assert!(content.exists() && meta.exists());
+    }
+
+    #[test]
+    fn nothing_is_removed_while_a_download_saves_its_files() {
+        let storage = tempfile::tempdir().unwrap();
+        let files = document(storage.path(), "0123456789abcdef", 48 * HOUR);
+        let saving = CACHE_FILES.read().unwrap();
+        let root = storage.path().to_path_buf();
+        let cleaning = std::thread::spawn(move || cleanup(&root));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(files.iter().all(|file| file.exists()));
+        drop(saving);
+        cleaning.join().unwrap();
+        assert!(files.iter().all(|file| !file.exists()));
     }
 
     #[test]

@@ -8,7 +8,6 @@ import {
   type CacheDirChoice,
   ConfigRejectedError,
   type ConfigTier,
-  cardCheckDropReason,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_OUTSIDE_PROJECT,
@@ -414,6 +413,8 @@ const BashFeaturesSchema = z.object({
     })
     .optional(),
   memory_limit_mib: z.number().int().min(1).max(4_294_967_295).optional(),
+  /** User-only CPU priority of local commands. `low`, the default, gives way to the person's apps. */
+  priority: z.enum(["low", "normal"]).optional(),
   /** Linux daemon scopes are on by default. Projects cannot change this containment. */
   linux_scope: z.boolean().optional(),
   /** User-only scope ceiling without an explicit timeout, in seconds. Default 86400. */
@@ -917,12 +918,7 @@ function applyActiveHarnessOverride(config: AftConfig, trusted: boolean): AftCon
   const { harnesses: _harnesses, ...base } = config;
   const override = config.harnesses?.[ACTIVE_HARNESS];
   if (override === undefined) return base as AftConfigFields;
-  const { approvals, ...harnessSettings } = override;
-  const merged = { ...base, ...harnessSettings } as AftConfigFields;
-  const cardCheckReason = cardCheckDropReason(approvals, trusted ? "user_harness" : "project");
-  if (cardCheckReason) {
-    warn(`Ignoring harnesses.${ACTIVE_HARNESS}.approvals.card_check (${cardCheckReason})`);
-  }
+  const merged = { ...base, ...override } as AftConfigFields;
   if (!trusted && override.file_access?.outside_project !== undefined) {
     warn(
       `Ignoring harnesses.${ACTIVE_HARNESS}.file_access.outside_project (${USER_ONLY_CONFIG_REASON})`,
@@ -2182,6 +2178,7 @@ function getStrippedTopLevelKeys(override: AftConfig, base: AftConfig): string[]
   if (typeof override.bash === "object") {
     for (const key of [
       "match_unreadable_text",
+      "priority",
       "linux_scope",
       "linux_scope_max_runtime_secs",
     ] as const) {
@@ -2278,6 +2275,7 @@ function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {
     if (projectBash.changed_files !== "off") delete projectBash.changed_files;
     delete projectBash.runon_env;
     delete projectBash.match_unreadable_text;
+    delete projectBash.priority;
     delete projectBash.linux_scope;
     delete projectBash.linux_scope_max_runtime_secs;
     delete projectBash.env;
@@ -2464,12 +2462,6 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     if (escapeReason) {
       warn(`Ignoring sandbox.escape from project config ${projectConfigPath} (${escapeReason})`);
     }
-    const cardCheckReason = cardCheckDropReason(projectConfig.approvals, "project");
-    if (cardCheckReason) {
-      warn(
-        `Ignoring approvals.card_check from project config ${projectConfigPath} (${cardCheckReason})`,
-      );
-    }
     if (
       projectConfig.semantic?.backend !== undefined ||
       projectConfig.semantic?.base_url !== undefined ||
@@ -2499,7 +2491,8 @@ export function loadAftConfig(projectDirectory: string): AftConfig {
     disabled_tools: sortedUnique(config.disabled_tools ?? []),
     indexes: resolveIndexes(config.indexes),
   };
-  if (resolved.approvals?.card_check === undefined) delete resolved.approvals;
+  // Approvals decides which cards need a check, so the old setting has no reader.
+  delete resolved.approvals;
   if (config.disabled_tools === undefined) {
     // Unreachable by construction; reject rather than silently enable every tool.
     throw new ConfigRejectedError(["invalid_resolved_config:missing:disabled_tools"]);

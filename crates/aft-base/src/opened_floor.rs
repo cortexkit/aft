@@ -25,13 +25,16 @@
 //! A more recent change time triggers a background walk before the file is
 //! judged. An incomplete index refuses every unknown multi-link file because
 //! the walk may have missed a protected name. The worker retries incomplete
-//! walks on its own; adding a root also schedules a walk.
+//! walks on its own, with more time when the last one ran out of it, so that a
+//! slow folder is covered eventually; adding a root also schedules a walk.
+//! While retries fail, the last complete index of the same roots still judges
+//! the files that have not changed since it was built.
 //!
 //! Windows lists a file's names directly (`FindFirstFileNameW`), so it keeps
 //! no index and judges each name by location.
 //!
-//! Only the small credential floors are covered: the home credential folders,
-//! Linux's runtime credential folders, configured read denies, the subc
+//! Only the small credential floors are covered: the person's login files and
+//! folders, Linux's runtime credential folders, configured read denies, the subc
 //! connection file, and the closed folders and credential-named files of the
 //! CortexKit data folder. AFT's storage and the rest of the CortexKit data
 //! folder hold far too many entries to walk; their live databases are guarded

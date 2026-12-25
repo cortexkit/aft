@@ -1,6 +1,7 @@
 //! Owns approved material until an authorized, synchronous handoff.
 
 use super::authorization::Authorization;
+use super::card_log::{CardEnd, CardLog};
 use super::refusal::{Program, Refusal};
 use super::{AuthorizationStamp, RuleLease};
 use crate::secret::vault::Material;
@@ -34,6 +35,7 @@ pub struct Approved<T> {
     authorization: Arc<Authorization>,
     program: Program,
     card: Option<Box<dyn PendingConsent>>,
+    log: CardLog,
     lost: tokio::sync::watch::Receiver<bool>,
     now_ms: fn() -> i64,
     spawned: bool,
@@ -59,6 +61,7 @@ impl<T> Approved<T> {
             authorization,
             program,
             card,
+            log: CardLog::default(),
             lost,
             now_ms,
             spawned: false,
@@ -73,6 +76,16 @@ impl<T> Approved<T> {
 
     pub fn set_rule(&mut self, rule: Option<RuleLease>) {
         self.rule = rule;
+    }
+
+    pub fn set_card_log(&mut self, log: CardLog) {
+        self.log = log;
+    }
+
+    /// `deliver` can't see whether `send` really handed the secret over, so its
+    /// caller takes this first and records the outcome.
+    pub fn card_log(&self) -> CardLog {
+        self.log.clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -105,11 +118,20 @@ impl<T> Approved<T> {
         if let Some(fetch) = self.deferred.take() {
             match fetch().await {
                 Ok(value) => self.value = Some(value),
-                Err(error) => return self.reject(error).await,
+                Err(error) => {
+                    let end = if self.authorization.is_current(&self.stamp) {
+                        CardEnd::of_vault(&error)
+                    } else {
+                        CardEnd::ScopeEnded
+                    };
+                    let error = self.log.refused(end, error);
+                    return self.reject(error).await;
+                }
             }
         }
         if let Some(card) = &self.card {
             if let Err(error) = card.settle() {
+                let error = self.log.refused(CardEnd::StorageFailed, error);
                 return self.reject(error).await;
             }
         }
@@ -159,6 +181,7 @@ impl<T> Approved<T> {
     }
 
     async fn reject<R>(&mut self, error: Refusal<'static>) -> Result<R> {
+        let error = self.log.refused(CardEnd::of_handoff(&error), error);
         drop(self.value.take());
         drop(self.deferred.take());
         self.spawned = true;

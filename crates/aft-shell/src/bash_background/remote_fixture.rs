@@ -1276,6 +1276,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         linux_scope,
         memory_limit_mib,
         max_runtime_secs,
+        true,
     )
     .unwrap();
     let mut metadata = PersistedTask::starting(

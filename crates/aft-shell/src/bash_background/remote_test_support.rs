@@ -145,6 +145,19 @@ pub(super) fn note_remote_worker_exit(task: &str) {
         .1 += 1;
 }
 
+/// Task ids whose next remote worker panics as it starts.
+#[cfg(test)]
+pub(super) fn panicking_remote_workers() -> &'static Mutex<HashSet<String>> {
+    static TASKS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    TASKS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(super) fn panic_remote_worker(task: &str) {
+    let armed = panicking_remote_workers().lock().unwrap().remove(task);
+    assert!(!armed, "injected remote worker panic");
+}
+
 /// Per task id: remote worker threads started, and those that reached their
 /// last step.
 pub(super) fn remote_worker_counts() -> &'static Mutex<HashMap<String, (usize, usize)>> {

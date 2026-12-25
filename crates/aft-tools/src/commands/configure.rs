@@ -3,9 +3,9 @@ use crate::root_identity::key::bind_git;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
 #[cfg(test)]
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,8 +30,6 @@ use crate::watcher_filter::{
     self, file_watcher_disabled_for_test, WatcherFilterConfig, WatcherThreadHandle,
 };
 use crate::{slog_debug, slog_info, slog_warn};
-
-static WATCHER_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Install the callbacks before admitting database retries. Binary startup and
 /// configure do this automatically; library hosts using the retry API without a
@@ -394,709 +392,17 @@ pub fn ignore_rules_load_pending(ctx: &AppContext) -> bool {
     (ctx.watcher_runtime_active() || ctx.watcher_gap_pending()) && !ctx.gitignore_published()
 }
 
+mod project_watcher;
+use project_watcher::{configure_project_watcher, prepare_project_watcher};
+pub use project_watcher::{ensure_project_watcher, fence_subc_watcher_gap, restore_subc_watcher};
 #[cfg(test)]
-fn start_project_watcher_with<W, E, F>(
-    ctx: &AppContext,
-    root_path: &Path,
-    extra_watch_paths: Vec<PathBuf>,
-    attach: F,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce(PathBuf, Vec<PathBuf>, crate::watcher_filter::RawEventSender) -> Result<W, E>
-        + Send
-        + 'static,
-{
-    start_project_watcher_with_spawn(ctx, root_path, extra_watch_paths, attach, |builder, job| {
-        builder.spawn(job)
-    });
-}
+use project_watcher::{
+    install_project_watcher_with, prepare_project_watcher_runtime,
+    start_project_watcher_with_spawn, WATCHER_GENERATION,
+};
 
 #[cfg(test)]
-fn start_project_watcher_with_spawn<W, E, F, S>(
-    ctx: &AppContext,
-    root_path: &Path,
-    extra_watch_paths: Vec<PathBuf>,
-    attach: F,
-    spawn: S,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce(PathBuf, Vec<PathBuf>, crate::watcher_filter::RawEventSender) -> Result<W, E>
-        + Send
-        + 'static,
-    S: FnOnce(thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
-{
-    if let Some(prepared) =
-        prepare_project_watcher_runtime(ctx, root_path, extra_watch_paths, attach, spawn, false)
-    {
-        prepared.publish(ctx, None, false);
-    }
-}
-
-struct PreparedWatcher {
-    dispatch: crossbeam_channel::Receiver<watcher_filter::WatcherDispatchEvent>,
-    runtime: WatcherThreadHandle,
-    thread_id: thread::ThreadId,
-    sees_config: Option<bool>,
-    attached: Arc<AtomicBool>,
-    start: crate::context::ProjectWatcherStart,
-}
-
-#[cfg(test)]
-#[test]
-fn watcher_preparation_does_not_hold_admission_or_publish_into_a_closed_generation() {
-    let root = tempfile::tempdir().unwrap();
-    let ctx = crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        Config {
-            project_root: Some(root.path().to_path_buf()),
-            storage_dir: Some(root.path().join("state")),
-            ..Config::default()
-        },
-    );
-    ctx.set_canonical_cache_root(root.path().to_path_buf());
-    ctx.mark_subc_bound();
-    let generation = ctx.configure_generation();
-    std::thread::scope(|scope| {
-        let (entered, wait) = mpsc::channel();
-        let (ready, release) = mpsc::channel();
-        let ctx = &ctx;
-        let path = root.path();
-        let restore = scope.spawn(move || {
-            let prepared = prepare_project_watcher_runtime(
-                ctx,
-                path,
-                Vec::new(),
-                move |_, _, tx| {
-                    entered.send(()).unwrap();
-                    release.recv().unwrap();
-                    Ok::<_, &'static str>(tx)
-                },
-                |builder, job| builder.spawn(job),
-                true,
-            )
-            .unwrap();
-            prepared.publish_if_current(ctx, generation, 0, true)
-        });
-        wait.recv_timeout(Duration::from_secs(30)).unwrap();
-        ctx.mark_subc_unbound();
-        ready.send(()).unwrap();
-        assert_eq!(restore.join().unwrap(), None);
-        assert!(!ctx.watcher_runtime_active());
-    });
-}
-
-impl PreparedWatcher {
-    fn publish(
-        self,
-        ctx: &AppContext,
-        expected_gap_epoch: Option<u64>,
-        reconcile_on_attach: bool,
-    ) -> bool {
-        self.start.installing();
-        if !ctx.install_watcher_runtime_with_thread_id(
-            self.dispatch,
-            self.runtime,
-            self.thread_id,
-            expected_gap_epoch,
-            reconcile_on_attach.then_some(self.attached),
-        ) {
-            return false;
-        }
-        self.start.installed();
-        if let Some(sees_config) = self.sees_config {
-            ctx.config_live()
-                .set_project_watcher_sees_config(sees_config);
-        }
-        true
-    }
-
-    fn publish_if_current(
-        self,
-        ctx: &AppContext,
-        generation: u64,
-        gap_epoch: u64,
-        replace: bool,
-    ) -> Option<bool> {
-        self.publish_if_current_with(ctx, generation, gap_epoch, replace, || {})
-    }
-
-    fn publish_if_current_with(
-        self,
-        ctx: &AppContext,
-        generation: u64,
-        gap_epoch: u64,
-        replace: bool,
-        before_install: impl FnOnce(),
-    ) -> Option<bool> {
-        ctx.run_if_subc_bound_generation(generation, || {
-            if ctx.watcher_gap_epoch() != gap_epoch || (!replace && ctx.watcher_runtime_active()) {
-                return false;
-            }
-            before_install();
-            self.publish(ctx, Some(gap_epoch), false)
-        })
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn watcher_review3_gap_change_before_install_refuses_publication() {
-    let root = tempfile::tempdir().unwrap();
-    let ctx = crate::test_context(
-        Box::new(crate::parser::TreeSitterProvider::new()),
-        Config {
-            project_root: Some(root.path().to_path_buf()),
-            ..Config::default()
-        },
-    );
-    ctx.set_canonical_cache_root(root.path().to_path_buf());
-    ctx.mark_subc_bound();
-    let generation = ctx.configure_generation();
-    let epoch = ctx.watcher_gap_epoch();
-    let prepare = || {
-        prepare_project_watcher_runtime(
-            &ctx,
-            root.path(),
-            Vec::new(),
-            |_, _, tx| Ok::<_, &'static str>(tx),
-            |builder, job| builder.spawn(job),
-            true,
-        )
-        .unwrap()
-    };
-    let initial = prepare();
-    let initial_id = initial.thread_id;
-    assert_eq!(
-        initial.publish_if_current(&ctx, generation, epoch, true),
-        Some(true)
-    );
-    let published = prepare().publish_if_current_with(&ctx, generation, epoch, true, || {
-        ctx.mark_watcher_gap_pending();
-    });
-    assert_eq!(
-        published,
-        Some(false),
-        "a replacement published against a superseded gap epoch"
-    );
-    assert_eq!(ctx.watcher_runtime_thread_id_for_test(), Some(initial_id));
-    assert!(ctx.watcher_gap_pending());
-}
-
-fn prepare_project_watcher_runtime<W, E, F, S>(
-    ctx: &AppContext,
-    root_path: &Path,
-    extra_watch_paths: Vec<PathBuf>,
-    attach: F,
-    spawn: S,
-    await_backend: bool,
-) -> Option<PreparedWatcher>
-where
-    W: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce(PathBuf, Vec<PathBuf>, crate::watcher_filter::RawEventSender) -> Result<W, E>
-        + Send
-        + 'static,
-    S: FnOnce(thread::Builder, Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
-{
-    let generation = WATCHER_GENERATION
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    let (dispatch_tx, dispatch_rx) = watcher_filter::watcher_dispatch_channel();
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let thread_shutdown = Arc::clone(&shutdown);
-    let attached = Arc::new(AtomicBool::new(false));
-    let thread_attached = Arc::clone(&attached);
-    let start = ctx.project_watcher_start(root_path);
-    let thread_start = start.clone();
-
-    let root_path = root_path.to_path_buf();
-    let watcher_counters = crate::context::watcher_counters_for_root(&root_path);
-    let db = ctx.database_for_background_observation();
-    watcher_filter::load_watcher_observations(&root_path, &watcher_counters, db.as_ref());
-    let watched_root = root_path.clone();
-    let check_config_on_attach = ctx.config_live().project_config_attach_check();
-    let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
-        .with_config_reload_signal(ctx.config_live().signal());
-    let shared_gitignore = ctx.shared_gitignore();
-    let gitignore_generation = ctx.gitignore_generation();
-    let session_id_for_bg = log_ctx::current_session();
-    let sync_start = await_backend || file_watcher_sync_start_for_test();
-    let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
-    let start_tx = sync_start.then_some(start_tx);
-
-    let join = spawn(
-        thread::Builder::new().name("aft-watcher-filter".to_string()),
-        Box::new(move || {
-            log_ctx::with_session(session_id_for_bg, || {
-                let attach_with_start =
-                    move |root: PathBuf,
-                          extra_watch_paths: Vec<PathBuf>,
-                          tx: crate::watcher_filter::RawEventSender| {
-                        // The watcher thread holds both until the watch ends.
-                        // The session hears of the attachment first, so a
-                        // watched folder never misses that walk.
-                        let result = attach(root, extra_watch_paths, tx).map(|watcher| {
-                            crate::parent_search::watcher_attached(&watched_root);
-                            let live =
-                                crate::watcher_backend::counters::LiveWatch::new(watcher_counters);
-                            (live, watcher)
-                        });
-                        if result.is_ok() {
-                            thread_attached.store(true, Ordering::Release);
-                            thread_start.attached();
-                        } else {
-                            thread_start.failed();
-                        }
-                        if let Some(start_tx) = start_tx {
-                            let _ = start_tx.send(
-                                result
-                                    .as_ref()
-                                    .map(|_| ())
-                                    .map_err(|error| format!("watcher init failed: {error}")),
-                            );
-                        }
-                        if result.is_ok() {
-                            // The backend cannot report edits made before its
-                            // shared config directory watch attached.
-                            if let Some(check) = check_config_on_attach {
-                                check();
-                            }
-                        }
-                        result
-                    };
-                watcher_filter::run_watcher_thread(
-                    filter_config,
-                    extra_watch_paths,
-                    shared_gitignore,
-                    gitignore_generation,
-                    dispatch_tx,
-                    thread_shutdown,
-                    attach_with_start,
-                );
-            });
-        }),
-    );
-    let join = match join {
-        Ok(join) => join,
-        Err(error) => {
-            slog_warn!(
-                "watcher filter thread could not start for generation {generation}: {error}"
-            );
-            return None;
-        }
-    };
-
-    let thread_id = join.thread().id();
-    let mut runtime = WatcherThreadHandle::new(shutdown, join);
-    runtime.set_attached_flag(Arc::clone(&attached));
-    let prepared = PreparedWatcher {
-        dispatch: dispatch_rx,
-        thread_id,
-        runtime,
-        sees_config: None,
-        attached,
-        start,
-    };
-    if sync_start {
-        let ready = match start_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => true,
-            Ok(Err(error)) => {
-                slog_warn!("{error}");
-                false
-            }
-            Err(error) => {
-                slog_warn!(
-                    "timed out waiting for watcher startup for generation {generation}: {error}"
-                );
-                false
-            }
-        };
-        if await_backend && !ready {
-            return None;
-        }
-    }
-    Some(prepared)
-}
-
-#[cfg(test)]
-fn install_project_watcher_with<W, E, F>(
-    ctx: &AppContext,
-    root_path: &Path,
-    extra_watch_paths: Vec<PathBuf>,
-    attach: F,
-) where
-    W: Send + 'static,
-    E: std::fmt::Display + Send + 'static,
-    F: FnOnce(PathBuf, Vec<PathBuf>, crate::watcher_filter::RawEventSender) -> Result<W, E>
-        + Send
-        + 'static,
-{
-    // The OS watcher is owned by its runtime thread. Join it before installing
-    // the replacement so stale filter threads cannot accumulate.
-    ctx.stop_watcher_runtime();
-    start_project_watcher_with(ctx, root_path, extra_watch_paths, attach);
-}
-
-fn file_watcher_sync_start_for_test() -> bool {
-    std::env::var("AFT_TEST_SYNC_FILE_WATCHER_START").is_ok_and(|value| value == "1")
-}
-
-fn prepare_project_watcher(
-    ctx: &AppContext,
-    root_path: &Path,
-    await_backend: bool,
-) -> Option<PreparedWatcher> {
-    if ctx.root_too_broad() || file_watcher_disabled_for_test() {
-        return None;
-    }
-    let mut extra_watch_paths = external_ignore_watch_paths(ctx, root_path);
-    // Watch `<root>/.cortexkit/` directly as well, so an edit to the project
-    // config file is seen even when the project ignores `.cortexkit` (the
-    // recursive watch may then exclude it). Without the directory, the root's
-    // own config file watch covers it until the next watcher start.
-    let config_dir = root_path.join(".cortexkit");
-    let sees_config = config_dir.is_dir();
-    if sees_config {
-        extra_watch_paths.push(config_dir);
-    }
-    let matcher = ctx.shared_gitignore();
-    let matcher_generation = ctx.gitignore_generation();
-    #[cfg(target_os = "linux")]
-    let repair_slot = crate::watcher_backend::watch_repair::WatchRepairSlot::default();
-    #[cfg(target_os = "linux")]
-    let native_repair_slot = repair_slot.clone();
-    let mut prepared = prepare_project_watcher_runtime(
-        ctx,
-        root_path,
-        extra_watch_paths,
-        move |root, extra_watch_paths, tx| {
-            let watcher = crate::watcher_backend::create_project_watcher(
-                root,
-                extra_watch_paths,
-                tx,
-                matcher,
-                matcher_generation,
-            )?;
-            #[cfg(target_os = "linux")]
-            watcher.install_watch_repair_slot(&native_repair_slot);
-            Ok::<_, notify::Error>(watcher)
-        },
-        |builder, job| builder.spawn(job),
-        await_backend,
-    )?;
-    prepared.sees_config = Some(sees_config);
-    #[cfg(target_os = "linux")]
-    prepared.runtime.set_watch_repair_slot(repair_slot);
-    Some(prepared)
-}
-
-fn configure_project_watcher(
-    ctx: &AppContext,
-    generation: u64,
-    prepare: impl FnOnce(bool) -> Option<PreparedWatcher>,
-) -> Option<bool> {
-    let gap_epoch = ctx.watcher_gap_epoch();
-    // A real gap waits for the replacement backend before requesting its
-    // scan. Standalone startup installs asynchronously and scans on attach.
-    let gap_pending = gap_epoch & 1 != 0;
-    let reconcile_on_attach = !gap_pending && ctx.standalone_watcher_reconcile_pending();
-    let Some(prepared) = prepare(gap_pending) else {
-        return ctx.run_if_subc_bound_generation(generation, || false);
-    };
-    // The lifecycle gate covers installation, not backend preparation.
-    let published = ctx.run_if_subc_bound_generation(generation, || {
-        prepared.publish(ctx, Some(gap_epoch), reconcile_on_attach)
-    });
-    if published == Some(true) && gap_pending {
-        ctx.rescan_after_watcher_gap(generation, gap_epoch);
-    }
-    published
-}
-
-#[cfg(test)]
-mod initial_watcher_tests {
-    use super::*;
-    use crate::data_layer::host::{IndexHost, TextView};
-
-    fn standalone(root: &Path, storage: &Path) -> AppContext {
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            Config {
-                project_root: Some(root.to_path_buf()),
-                storage_dir: Some(storage.to_path_buf()),
-                ..Config::default()
-            },
-        );
-        ctx.set_canonical_cache_root(root.to_path_buf());
-        let checkout = ctx.data_checkout().unwrap();
-        checkout.wait_for_memory_profile_idle_for_test();
-        assert!(checkout.view().is_some());
-        assert!(!ctx.watcher_runtime_active());
-        crate::runtime_drain::standalone_root_configured(&ctx);
-        ctx
-    }
-
-    /// The watch attaches after the session walked its folder, and again after
-    /// a restart. A repository added before either one has no event of its own.
-    #[test]
-    fn attaching_a_parent_folders_watcher_looks_for_repositories_added_before() {
-        use crate::parent_search as parent;
-        let project = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("first/.git")).unwrap();
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            Config {
-                project_root: Some(root.clone()),
-                storage_dir: Some(storage.path().to_path_buf()),
-                ..Config::default()
-            },
-        );
-        ctx.set_canonical_cache_root(root.clone());
-        let planes = parent::RequestedPlanes {
-            trigram: true,
-            semantic: false,
-            callgraph: false,
-        };
-        assert!(parent::prepare_with_budget(
-            &root,
-            planes,
-            Duration::from_secs(30)
-        ));
-        assert!(parent::activate(
-            &ctx,
-            &root,
-            storage.path(),
-            &ctx.config().semantic
-        ));
-        let session = parent::session_for_root(&root).unwrap();
-        assert!(session.wait_rounds(1, Duration::from_secs(30)));
-        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !done() {
-                assert!(Instant::now() < deadline, "{what} never happened");
-                thread::sleep(Duration::from_millis(5));
-            }
-        };
-
-        for (added, children) in [("second", 2), ("third", 3)] {
-            // Held here, a walk cannot find the new repository first, and
-            // what the attachment told the session stays visible.
-            let hold = parent::hold_discovery_for_test(&root);
-            fs::create_dir_all(root.join(added).join(".git")).unwrap();
-            assert!(session.coverage().unchecked.is_empty(), "before {added}");
-            let result = configure_project_watcher(&ctx, ctx.configure_generation(), |wait| {
-                prepare_project_watcher_runtime(
-                    &ctx,
-                    &root,
-                    Vec::new(),
-                    |_, _, tx| Ok::<_, &'static str>(tx),
-                    |builder, job| builder.spawn(job),
-                    wait,
-                )
-            });
-            assert_eq!(result, Some(true));
-            wait_for("the attachment's request to look again", &|| {
-                session.coverage().unchecked == [root.clone()]
-            });
-            drop(hold);
-            wait_for("the added repository", &|| {
-                session.children().len() == children
-            });
-            wait_for("the end of the gap", &|| {
-                session.coverage().unchecked.is_empty()
-            });
-        }
-        ctx.stop_watcher_runtime();
-        parent::deactivate(&root);
-    }
-
-    #[test]
-    fn initial_standalone_watcher_spawn_refusal_leaves_text_ready() {
-        let project = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
-        fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
-        let ctx = standalone(&root, storage.path());
-        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-            prepare_project_watcher_runtime(
-                &ctx,
-                &root,
-                Vec::new(),
-                |_, _, tx| Ok::<_, &'static str>(tx),
-                |_, _| Err(std::io::Error::other("thread spawn refused")),
-                await_backend,
-            )
-        });
-        assert_eq!(result, Some(false));
-        assert!(!ctx.watcher_runtime_active());
-        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
-    }
-
-    #[test]
-    fn initial_standalone_watcher_native_attach_failure_leaves_text_ready() {
-        let project = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
-        fs::write(root.join("kept.ts"), "export const marker = true;\n").unwrap();
-        let ctx = standalone(&root, storage.path());
-        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-            prepare_project_watcher_runtime(
-                &ctx,
-                &root,
-                Vec::new(),
-                |_, _, _| Err::<(), _>("native attach refused"),
-                |builder, job| builder.spawn(job),
-                await_backend,
-            )
-        });
-        assert_eq!(result, Some(true));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !ctx
-            .degraded_reasons()
-            .iter()
-            .any(|reason| reason == "watcher_unavailable")
-        {
-            crate::runtime_drain::drain_watcher_events(&ctx);
-            assert!(
-                Instant::now() < deadline,
-                "native attach failure was not drained"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!ctx.watcher_runtime_active());
-        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
-    }
-
-    #[test]
-    fn initial_standalone_watcher_reconciles_delete_before_attach() {
-        let project = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        let root = project.path().canonicalize().unwrap();
-        let deleted = root.join("deleted.ts");
-        fs::write(&deleted, "export const deletionMarker = true;\n").unwrap();
-        let ctx = standalone(&root, storage.path());
-        let checkout = ctx.data_checkout().unwrap();
-        let contains_deleted = || {
-            checkout
-                .view()
-                .unwrap()
-                .current_state()
-                .get(b"deleted.ts")
-                .is_some()
-        };
-        assert!(contains_deleted());
-        let (entered, attaching) = mpsc::channel();
-        let (release, arm) = mpsc::channel();
-        let result = configure_project_watcher(&ctx, ctx.configure_generation(), |await_backend| {
-            prepare_project_watcher_runtime(
-                &ctx,
-                &root,
-                Vec::new(),
-                move |_, _, tx| {
-                    entered.send(()).unwrap();
-                    arm.recv().map_err(|_| "attachment cancelled")?;
-                    Ok::<_, &'static str>(tx)
-                },
-                |builder, job| builder.spawn(job),
-                await_backend,
-            )
-        });
-        assert_eq!(result, Some(true));
-        attaching.recv_timeout(Duration::from_secs(30)).unwrap();
-        // Attachment is held through configure and a maintenance pass. A
-        // synchronous startup would time out waiting for the release below.
-        // The text view already saw this file, but the delete emits no event.
-        fs::remove_file(&deleted).unwrap();
-        crate::runtime_drain::drain_watcher_events(&ctx);
-        assert!(matches!(IndexHost::text_view(&ctx), TextView::Ready(_)));
-        assert!(
-            contains_deleted(),
-            "the attachment reconcile must not start before the watcher arms"
-        );
-        release.send(()).unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while contains_deleted() {
-            crate::runtime_drain::drain_watcher_events(&ctx);
-            assert!(
-                Instant::now() < deadline,
-                "delete before native attach stayed in the text view"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-fn begin_watcher_restore(ctx: &AppContext) -> Option<(u64, u64)> {
-    if ctx.root_too_broad() || ctx.subc_unbound_quiesced() {
-        ctx.stop_watcher_runtime();
-        return None;
-    }
-    if ctx.watcher_runtime_active() || file_watcher_disabled_for_test() {
-        return None;
-    }
-    if ctx.take_finished_watcher_runtime() {
-        // A dead but installed watcher lost events before quiescence could
-        // clear the cached artifacts. Fence them before exposing the route.
-        ctx.invalidate_artifacts_after_watcher_gap();
-    } else if !ctx.watcher_gap_pending() {
-        ctx.mark_watcher_gap_pending();
-    }
-    Some((ctx.configure_generation(), ctx.watcher_gap_epoch()))
-}
-
-fn restore_watcher(ctx: &AppContext, generation: u64, gap_epoch: u64) {
-    let Some(root_path) = ctx.canonical_cache_root_opt() else {
-        return;
-    };
-    if !root_path.is_dir() {
-        return;
-    }
-    let Some(prepared) = prepare_project_watcher(ctx, &root_path, true) else {
-        return;
-    };
-    if prepared.publish_if_current(ctx, generation, gap_epoch, false) == Some(true) {
-        ctx.rescan_after_watcher_gap(generation, gap_epoch);
-        // Config edits made while nothing watched the files are picked up
-        // now; the reload compares file contents, so it is a no-op otherwise.
-        crate::config_live::sync_config_watches(ctx);
-        ctx.config_live().signal().request_now();
-    }
-}
-
-/// Fence cached views before acknowledging a rebind, without any filesystem
-/// or database work on the daemon frame loop.
-#[doc(hidden)]
-pub fn fence_subc_watcher_gap(ctx: &AppContext) {
-    let _ = begin_watcher_restore(ctx);
-}
-
-/// Restore after the route is installed: only a bound root may rescan its
-/// indexes. Filesystem and SQLite work never runs on the frame loop.
-#[doc(hidden)]
-pub fn restore_subc_watcher(ctx: Arc<AppContext>) {
-    let Some((generation, epoch)) = begin_watcher_restore(&ctx) else {
-        return;
-    };
-    if let Err(error) = thread::Builder::new()
-        .name("aft-watcher-restore".into())
-        .spawn(move || restore_watcher(&ctx, generation, epoch))
-    {
-        slog_warn!("watcher restoration could not start: {error}");
-    }
-}
-
-/// Synchronous watcher restoration for callers outside the daemon frame loop.
-#[doc(hidden)]
-pub fn ensure_project_watcher(ctx: &AppContext) {
-    if let Some((generation, epoch)) = begin_watcher_restore(ctx) {
-        restore_watcher(ctx, generation, epoch);
-    }
-}
+mod initial_watcher_tests;
 
 fn normalize_absolute_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
@@ -1133,9 +439,13 @@ fn validate_storage_dir(raw: &str) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+#[path = "configure/superseded_replay.rs"]
+mod superseded_replay;
 #[path = "configure/worktree.rs"]
 mod worktree;
+#[cfg(test)]
 use worktree::detect_worktree_bridge;
+use worktree::GitLayout;
 
 fn semantic_fingerprint_config_changed(
     previous: &SemanticBackendConfig,
@@ -2816,7 +2126,7 @@ fn configure_prepared(
     managed_indexes: Option<crate::config::IndexesConfig>,
 ) -> Response {
     // The configuration active before a connect, kept only to recognise a
-    // refused connect that left it in place.
+    // connect that left it in place.
     let active_before = prepared.is_none().then(|| ctx.config_unpinned());
     if prepared.is_none() {
         ctx.config_live().clear_applied_bind_snapshot();
@@ -2829,14 +2139,22 @@ fn configure_prepared(
     crate::lsp::typescript_project::clear_typescript_selection();
     let response =
         bind_git::foreground(|| handle_configure_inner(req, ctx, prepared, managed_indexes));
-    crate::provisional_identity_retry::note_configure_outcome(ctx, req, response.success);
+    // Every configure that sets the root up publishes a new configuration.
+    let published_nothing =
+        active_before.is_some_and(|before| Arc::ptr_eq(&before, &ctx.config_unpinned()));
+    crate::provisional_identity_retry::note_bind_outcome(
+        ctx,
+        req,
+        response.success,
+        published_nothing,
+    );
     // A successful configure applied the files it read; record them so a live
     // config reload can tell later edits apart and knows what is deferred.
     ctx.begin_configure_ack_step("finish_configure");
     crate::config_live::finish_configure(ctx, response.success);
     if response.success {
         ctx.retain_cache_recovery_request(req);
-    } else if active_before.is_some_and(|before| Arc::ptr_eq(&before, &ctx.config_unpinned())) {
+    } else if published_nothing {
         // The refused connect published nothing, so the earlier connect's
         // request still describes the active configuration. Without a new
         // stamp every later cache recovery would be dropped as stale and
@@ -3163,6 +2481,7 @@ fn handle_configure_inner(
         next_config.semantic.local_cache_dir = prepared.semantic.local_cache_dir.clone();
         prepared_cache_warning(prepared, &resolved_storage_dir)
     } else {
+        next_config.cache_lease = previous_config.cache_lease.clone();
         crate::root_cache::prepare_cache_root(&mut next_config)
     };
     if let Some(warning) = warning {
@@ -3381,33 +2700,19 @@ fn handle_configure_inner(
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
-    // A shared pass may have to run again on another worker. Only consume
-    // the Git budget on the final pass, never once per admission.
-    let (is_worktree_bridge, git_common_dir) = if crate::executor::current_bind_gate_is_shared() {
-        match ctx.cached_worktree_bridge(&canonical_cache_root) {
-            Some(cached) => cached,
-            // Plain folders have no successful Git probe to cache. Confirm the
-            // same topology without Git, then run the usual equivalence checks.
-            None if !project_root_changed
-                && !root_too_broad
-                && !needs_identity_bind
-                && !ctx.is_worktree_bridge()
-                && ctx.git_common_dir().is_none()
-                && crate::git_probe::repository_absence_confirmed(&canonical_cache_root) =>
-            {
-                (false, None)
-            }
-            None => return defer_to_exclusive_configure(&req.id).expect("shared bind gate"),
-        }
-    } else {
-        detect_worktree_bridge(ctx, &canonical_cache_root)
+    let git_answer_pending = !recovery
+        && !project_root_changed
+        && !bind_git::replaying()
+        && crate::provisional_identity_retry::git_answer_pending(ctx);
+    let may_be_plain = !project_root_changed && !root_too_broad && !needs_identity_bind;
+    let Some(mut layout) =
+        GitLayout::for_bind(ctx, &canonical_cache_root, git_answer_pending, may_be_plain)
+    else {
+        return defer_to_exclusive_configure(&req.id).expect("shared bind gate");
     };
-    let topology_timed_out = is_worktree_bridge && git_common_dir.is_none() && bind_git::expired();
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
-    let watcher_topology_changed =
-        ctx.is_worktree_bridge() != is_worktree_bridge || ctx.git_common_dir() != git_common_dir;
 
     // `_bypass_size_limits` (set by `aft warmup --force`) lifts the semantic
     // `max_files` cap so a very large repo is fully embedded for measurement.
@@ -3441,6 +2746,7 @@ fn handle_configure_inner(
     // walk for every child runs on the parent session's worker.
     let parent_folder = !root_too_broad
         && crate::parent_search::prepare(
+            ctx,
             &canonical_cache_root,
             crate::parent_search::RequestedPlanes {
                 trigram: next_config.indexes.trigram,
@@ -3473,20 +2779,20 @@ fn handle_configure_inner(
         &canonical_cache_root,
         &next_config,
         root_too_broad,
-        is_worktree_bridge,
+        layout.is_worktree_bridge,
         ctx.shared_artifacts_read_only(),
-        false,
+        git_answer_pending && ctx.artifact_identity_provisional(),
     );
     if ctx.configure_generation() > 0
         && !root_too_broad
         && (!parent_folder || crate::parent_search::held_by(ctx, &canonical_cache_root))
         && !ctx.database_runtime_failed()
-        && !needs_identity_bind
+        && (git_answer_pending || !needs_identity_bind)
         && current_fingerprint.as_ref() == Some(&requested_fingerprint)
         && previous_config.user_formatting == next_config.user_formatting
         && ctx.configure_warm_key_matches(&preflight_warm_key)
-        && ctx.is_worktree_bridge() == is_worktree_bridge
-        && ctx.git_common_dir() == git_common_dir
+        && ctx.is_worktree_bridge() == layout.is_worktree_bridge
+        && ctx.git_common_dir() == layout.git_common_dir
     {
         // Equivalent-configure fast path: same commit boundary as the full
         // path — session binding registration is a state mutation. The seal
@@ -3608,6 +2914,17 @@ fn handle_configure_inner(
         return deferred;
     }
     wait_on_configure_writer_gate_for_test(&canonical_cache_root);
+    if git_answer_pending {
+        // The root changes, so this bind needs Git's own answer after all.
+        layout = GitLayout::ask(ctx, &canonical_cache_root);
+    }
+    let GitLayout {
+        is_worktree_bridge,
+        git_common_dir,
+        timed_out: topology_timed_out,
+    } = layout;
+    let watcher_topology_changed =
+        ctx.is_worktree_bridge() != is_worktree_bridge || ctx.git_common_dir() != git_common_dir;
     if let Some(cancelled) = configure_cancelled(&req.id) {
         return cancelled;
     }
@@ -4947,7 +4264,17 @@ fn run_configure_maintenance_unit_inner(
     let job = &continuation.job;
     match continuation.stage {
         ConfigureMaintenanceStage::Admission => {
+            let session_only = job.run_bash_replay
+                && !job.configure_database_runtime
+                && !job.format_tool_cache_clear_needed
+                && !job.refresh_project_runtime
+                && !job.sync_bash_compress_flag
+                && !job.reset_filter_registry
+                && !job.clear_failed_spawns;
             if ctx.configure_generation() != job.generation {
+                if session_only && superseded_replay::requeue(ctx, job) {
+                    return ConfigureMaintenanceUnitResult::Complete;
+                }
                 slog_info!(
                     "dropping stale configure maintenance for generation {} (current {})",
                     job.generation,
@@ -4961,13 +4288,6 @@ fn run_configure_maintenance_unit_inner(
                 return ConfigureMaintenanceUnitResult::Complete;
             }
 
-            let session_only = job.run_bash_replay
-                && !job.configure_database_runtime
-                && !job.format_tool_cache_clear_needed
-                && !job.refresh_project_runtime
-                && !job.sync_bash_compress_flag
-                && !job.reset_filter_registry
-                && !job.clear_failed_spawns;
             if session_only {
                 if ctx
                     .database_runtime_refusal("configure-session-replay", "bash_drain_completions")
@@ -7068,6 +6388,26 @@ mod tests {
                 },
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_rebind_keeps_a_held_cache_when_its_lock_file_is_busy() {
+        let (_temp, _, ctx, request) = cache_retry_fixture();
+        let first = handle_configure_for_test(&request, &ctx);
+        assert!(first.success, "{first:?}");
+        let generation = ctx.configure_generation();
+        let in_force = ctx.config();
+
+        let rebind = aft_engine::test_bridge::bash_remote::with_openat_file_hook(
+            Box::new(force_cache_coordination_busy),
+            || handle_configure_for_test(&request, &ctx),
+        );
+        assert!(rebind.success, "{rebind:?}");
+        assert!(ctx.cache_unavailable_reason().is_none());
+        assert_eq!(ctx.configure_generation(), generation);
+        assert!(Arc::ptr_eq(&in_force, &ctx.config()));
+        assert!(!ctx.provisional_identity_retry().is_armed());
     }
 
     #[cfg(unix)]
@@ -9502,7 +8842,7 @@ mod tests {
     /// Shared mutex serializing the watcher tests below. They install watcher
     /// runtimes on an `AppContext`, and each test must stop its runtime before
     /// the next one starts.
-    fn watcher_test_mutex() -> &'static std::sync::Mutex<()> {
+    pub(super) fn watcher_test_mutex() -> &'static std::sync::Mutex<()> {
         static M: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         M.get_or_init(|| std::sync::Mutex::new(()))
     }

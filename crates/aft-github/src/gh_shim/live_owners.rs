@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,8 @@ pub(super) mod known;
 mod texts;
 mod unread;
 pub(super) use texts::{
-    auth_status_bound, auth_status_unbound, no_bot_for_ticket, no_possible_bot, not_bot_bound,
-    other_remote, owner_unread, target_unread, unusable_bot,
+    auth_status_bound, auth_status_unbound, former_name_unread, no_bot_for_ticket, no_possible_bot,
+    not_bot_bound, other_remote, owner_unread, target_unread, unusable_bot,
 };
 pub(crate) use texts::{belongs_to_another, unusable_bot as unusable_bot_text};
 pub(super) use unread::owner_required;
@@ -288,16 +288,7 @@ impl OwnerView {
     }
 
     fn read(path: &Path) -> Self {
-        let file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::SignedList,
-            Err(_) => return Self::Live(None),
-        };
-        let mut bytes = Vec::new();
-        match file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes) {
-            Ok(_) if bytes.len() as u64 <= MAX_FILE_BYTES => Self::decode(&bytes),
-            _ => Self::Live(None),
-        }
+        files::Content::of(path).view()
     }
 }
 
@@ -434,6 +425,8 @@ struct State {
 /// The daemon's copy of the owners for one state directory.
 pub(crate) struct LiveOwners {
     path: PathBuf,
+    /// For the thread that writes the files later.
+    this: Weak<LiveOwners>,
     state: Mutex<State>,
     /// Held while the list is read, so shells that start together share one read.
     pub(crate) reading: tokio::sync::Mutex<()>,
@@ -447,8 +440,9 @@ pub(crate) fn for_root(root: &Path) -> Arc<LiveOwners> {
     let mut owners = OWNERS.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(owners.entry(root.to_path_buf()).or_insert_with(|| {
         let disk = files::Disk::load(root);
-        let (view, known) = known::load(root);
-        Arc::new(LiveOwners {
+        let (view, known) = known::of_files(&disk);
+        Arc::new_cyclic(|this| LiveOwners {
+            this: Weak::clone(this),
             state: Mutex::new(State {
                 view,
                 known,

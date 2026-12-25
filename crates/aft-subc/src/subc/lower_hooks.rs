@@ -66,6 +66,7 @@ fn observe_catalog(
     modules: Option<&[subc_client_rs::CatalogEntry]>,
 ) -> Option<std::time::Duration> {
     super::consent::sandbox_escape::head_route::observe_catalog(modules);
+    super::consent::presence::observe_catalog(modules);
     super::remote_builds_presence::observe_catalog(modules)
 }
 

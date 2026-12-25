@@ -1,0 +1,6 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "cp \"$FILE\" /home/ada/archive/copy.txt"
+  }
+}

@@ -1087,6 +1087,13 @@ fn terminate_proven_pgid_until(
     if !group_kill_needed(last_check) {
         return GroupTermination::Signalled;
     }
+    kill_proven_pgid(pgid, proven)
+}
+
+/// SIGKILL a process group if `proven` says, immediately before the signal,
+/// that the number still names the task's group.
+#[cfg(unix)]
+pub fn kill_proven_pgid(pgid: i32, proven: impl FnOnce() -> bool) -> GroupTermination {
     #[cfg(any(test, feature = "test-support"))]
     if test_hooks::sigkill_denied(pgid) {
         return GroupTermination::Signalled;

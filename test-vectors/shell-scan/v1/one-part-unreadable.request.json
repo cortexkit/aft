@@ -1,0 +1,6 @@
+{
+  "op": "shell.scan",
+  "params": {
+    "command": "X=\"$1\" ls; git push origin main"
+  }
+}

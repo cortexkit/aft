@@ -100,12 +100,14 @@ pub fn refuse_ineligible(label: &str, reason: Ineligibility) -> LabelOutcome {
 /// The outcome for one `resolve` answer.
 pub fn outcome_for(label: &str, resolution: &UseAnswer) -> LabelOutcome {
     match resolution {
-        UseAnswer::Released(_) | UseAnswer::NotFound => LabelOutcome::Proceed,
+        UseAnswer::Released(_) | UseAnswer::NotFound(_) => LabelOutcome::Proceed,
         UseAnswer::ApprovalRequired(request) => LabelOutcome::FileConsent {
             request_id: request.request_id.clone(),
             statement_b64url: request.statement_b64url.clone(),
         },
-        UseAnswer::Unavailable => refuse(
+        // Only the repeated request can end a wait for a card the vault filed,
+        // so an answer that still says so releases nothing here.
+        UseAnswer::Unavailable | UseAnswer::Failed(_) | UseAnswer::CardFiled(_) => refuse(
             SECRETS_UNAVAILABLE,
             label,
             "no vault is connected in this build",

@@ -5,7 +5,9 @@
 //! others. Of the refreshes that no call waits for, one runs at a time, and
 //! other work no call waits for (comparing a checkout with its files,
 //! publishing what queries resolved) leaves one place free. So a call finds a
-//! place at once even while every bound checkout has work queued.
+//! place at once even while every bound checkout has work queued. Of the
+//! comparisons that follow a watcher's start, one runs at a time, since a
+//! restart of AFT starts the watchers of many folders together.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,6 +41,9 @@ pub(in crate::data_layer) enum Turn {
         /// publishing.
         refresh: bool,
     },
+    /// The refresh pool's comparison after a watcher's start, which no call
+    /// ever waits for.
+    AfterWatcherStart,
     /// Before the others once a tool call has reached the root.
     Symbols { called: Arc<AtomicBool> },
 }
@@ -47,7 +52,7 @@ impl Turn {
     /// Whether a call wants this job's result.
     fn asked_for(&self) -> bool {
         match self {
-            Turn::InOrder => false,
+            Turn::InOrder | Turn::AfterWatcherStart => false,
             Turn::Checkout { waiters, .. } => waiters.any(),
             Turn::Symbols { called } => called.load(Ordering::SeqCst),
         }
@@ -86,12 +91,17 @@ impl Pool {
     /// returned sender drops. Returns once it is held.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn hold_unasked_refreshes_for_test() -> std::sync::mpsc::Sender<()> {
-        let (holding, held) = std::sync::mpsc::channel();
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let turn = Turn::Checkout {
+        Self::hold_refresh_place_for_test(Turn::Checkout {
             waiters: Arc::default(),
             refresh: true,
-        };
+        })
+    }
+
+    /// The same for a job of the refresh pool with any `turn`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn hold_refresh_place_for_test(turn: Turn) -> std::sync::mpsc::Sender<()> {
+        let (holding, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
         Pool::Refresh.submit(
             turn,
             Box::new(move || {
@@ -100,8 +110,18 @@ impl Pool {
             }),
         );
         held.recv_timeout(std::time::Duration::from_secs(60))
-            .expect("the place for unasked refreshes stayed taken");
+            .expect("the place stayed taken");
         release
+    }
+
+    /// Whether a comparison that follows a watcher's start is queued.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn after_watcher_start_queued_for_test() -> bool {
+        let state = Pool::Refresh.state().lock();
+        state
+            .queue
+            .iter()
+            .any(|(turn, _)| matches!(turn, Turn::AfterWatcherStart))
     }
 
     /// Whether a refresh of the checkout `waiters` belongs to is queued.
@@ -217,16 +237,22 @@ impl PoolState {
         if let Some(asked_for) = self.queue.iter().position(|(turn, _)| turn.asked_for()) {
             return Some(asked_for);
         }
-        let (mut unasked, mut refreshes) = (0, 0);
+        let (mut unasked, mut refreshes, mut after_start) = (0, 0, 0);
         for (_, turn) in &self.running {
-            if let Turn::Checkout { refresh, .. } = turn {
-                if !turn.asked_for() {
+            match turn {
+                Turn::Checkout { refresh, .. } if !turn.asked_for() => {
                     unasked += 1;
                     refreshes += usize::from(*refresh);
                 }
+                Turn::AfterWatcherStart => {
+                    unasked += 1;
+                    after_start += 1;
+                }
+                _ => {}
             }
         }
         self.queue.iter().position(|(turn, _)| match turn {
+            Turn::AfterWatcherStart => unasked + 1 < cap && after_start == 0,
             Turn::Checkout { refresh, .. } => unasked + 1 < cap && (!refresh || refreshes == 0),
             Turn::InOrder | Turn::Symbols { .. } => true,
         })
@@ -311,6 +337,32 @@ mod tests {
         let _waiting = folders[2].enter();
         admit_all(&mut state);
         assert_eq!(running(&state, &folders), [0, 3, 4, 2]);
+    }
+
+    #[test]
+    fn one_comparison_after_a_watcher_start_runs_and_a_waited_for_folder_goes_first() {
+        let mut state = PoolState::new();
+        let folder: Arc<Waiters> = Arc::default();
+        for _ in 0..3 {
+            state
+                .queue
+                .push_back((Turn::AfterWatcherStart, Box::new(|| {})));
+        }
+        state.queue.push_back(work(&folder, true));
+        let running = |state: &PoolState| {
+            state
+                .running
+                .iter()
+                .map(|(_, turn)| matches!(turn, Turn::AfterWatcherStart))
+                .collect::<Vec<_>>()
+        };
+        let waiting = folder.enter();
+        admit_all(&mut state);
+        assert_eq!(running(&state), [false, true]);
+        drop(waiting);
+        state.leave(1);
+        admit_all(&mut state);
+        assert_eq!(running(&state), [false, true], "the next one, alone again");
     }
 
     #[test]

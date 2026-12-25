@@ -108,6 +108,19 @@ impl Broker {
         db: CardDb,
         authorization: Arc<Authorization>,
     ) -> Result<Self> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(fake) = super::sudo_approval::test_support::get(&context.session) {
+            return Ok(Self::new(
+                context,
+                db,
+                authorization,
+                fake.consent,
+                fake.vault,
+                Arc::new(NoSudoSources),
+                Arc::new(NoSudoSources),
+                fake.lost,
+            ));
+        }
         let (consent, lost) = production_consent(&context)?;
         let vault = crate::secret::transport::for_current_command()
             .ok_or(Refusal::SecretApprovalUnavailable)?;

@@ -40,6 +40,7 @@ fn pinned_executable_refuses_legacy_local_fallback_to_task_launcher() {
         linux_scope: false,
         linux_scope_max_runtime_secs: default_scope_max_runtime_secs(),
         memory_limit_mib: None,
+        give_way: true,
     };
     let mut legacy = serde_json::to_value(snapshot).unwrap();
     legacy["policy"]["Launcher"]

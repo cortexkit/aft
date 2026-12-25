@@ -54,6 +54,16 @@ pub fn capture_list_argument_targets(
     (asks, omitted, capture.unknown)
 }
 
+/// Notes that the running capture may miss arguments, as when the scan was
+/// stopped before its end.
+pub(super) fn mark_unknown() {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.unknown = true;
+        }
+    });
+}
+
 pub(super) fn active() -> bool {
     CAPTURE.with_borrow(Option::is_some)
 }

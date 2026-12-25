@@ -450,16 +450,33 @@ fn still_repository(child: &Path) -> bool {
     }
 }
 
+/// What configure's short look at a folder said.
+enum Probe {
+    /// It holds a repository.
+    Parent(PathBuf),
+    /// It holds none, or cannot be a parent folder.
+    Plain,
+    /// The look ended before it found a repository or had seen everything.
+    Unfinished(PathBuf),
+}
+
 /// Configure's decision: does `root` hold a repository? Stops at the first
-/// one found or after `budget`, whichever comes first. A root whose
-/// repositories are not found within the budget keeps its own index.
-fn probe(root: &Path, budget: Duration) -> Option<PathBuf> {
-    let root = candidate_root(root)?;
+/// one found or after `budget`, whichever comes first.
+fn probe(root: &Path, budget: Duration) -> Probe {
+    let Some(root) = candidate_root(root) else {
+        return Probe::Plain;
+    };
     let deadline = Instant::now() + budget;
     let found = walk(&root, MAX_DISCOVERY_ENTRIES, &|found| {
         !found.repositories.is_empty() || Instant::now() >= deadline
     });
-    (!found.repositories.is_empty()).then_some(root)
+    if !found.repositories.is_empty() {
+        Probe::Parent(root)
+    } else if found.root_unread || Instant::now() >= deadline {
+        Probe::Unfinished(root)
+    } else {
+        Probe::Plain
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,13 +501,28 @@ fn registry() -> &'static Mutex<Registry> {
 /// This runs on the configure path, so it only probes: it returns at the
 /// first repository found or after a short wall-clock budget. The full walk
 /// for every child runs later, on the session worker.
-pub fn prepare(root: &Path, planes: RequestedPlanes) -> bool {
-    prepare_with_budget(root, planes, PROBE_BUDGET)
+///
+/// A root whose repositories are not found within the budget keeps its own
+/// index, unless `ctx` already serves it as a parent folder: a slow disk says
+/// nothing new about it, so it stays one until a finished look says otherwise.
+pub fn prepare(ctx: &crate::context::AppContext, root: &Path, planes: RequestedPlanes) -> bool {
+    prepare_known(root, planes, PROBE_BUDGET, |root| held_by(ctx, root))
 }
 
 pub fn prepare_with_budget(root: &Path, planes: RequestedPlanes, budget: Duration) -> bool {
-    let Some(root) = probe(root, budget) else {
-        return false;
+    prepare_known(root, planes, budget, |_| false)
+}
+
+fn prepare_known(
+    root: &Path,
+    planes: RequestedPlanes,
+    budget: Duration,
+    known_parent: impl FnOnce(&Path) -> bool,
+) -> bool {
+    let root = match probe(root, budget) {
+        Probe::Parent(root) => root,
+        Probe::Unfinished(root) if known_parent(&root) => root,
+        Probe::Unfinished(_) | Probe::Plain => return false,
     };
     lock(registry()).prepared.insert(root, planes);
     true

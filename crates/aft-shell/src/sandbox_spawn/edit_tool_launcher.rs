@@ -89,7 +89,7 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
         };
         if clean {
             command.env_clear();
-            if let Some(path) = std::env::var_os("PATH") {
+            if let Some(path) = crate::effective_path::search_path() {
                 command.env("PATH", path);
             }
         } else if matches!(launch.plan.policy(), SpawnPlan::Unsandboxed) {

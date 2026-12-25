@@ -79,9 +79,14 @@ pub(crate) struct SealedTextConsentContext {
 pub(crate) enum SealedTextConsentError {
     Unavailable,
     ScopeGone,
-    Refused { code: String },
+    Refused {
+        code: String,
+    },
     Codec(crate::local_secret::sealed_text::SealedTextError),
     InvalidReply,
+    /// The answer was read, but the approval service didn't confirm that it
+    /// deleted the sealed text. AFT doesn't use such an answer.
+    NotReleased(Box<SealedTextConsentError>),
 }
 
 /// Transport-only access to typed cards. The broker owns the id and key, and
@@ -250,7 +255,8 @@ impl SealedTextConsent {
                 crate::local_secret::sealed_text::release_params(elicitation_id),
                 SECRET_CONSENT_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|error| SealedTextConsentError::NotReleased(Box::new(error)))?;
         }
         Ok(record)
     }
@@ -298,6 +304,13 @@ mod sealed_text_transport_tests {
         release_fails: bool,
     }
     impl super::super::consent::ConsentTransport for StrictCards {
+        fn owns_card_check_setting(
+            &self,
+            _: Duration,
+        ) -> super::super::consent::presence::CapabilityFuture {
+            Box::pin(async { true })
+        }
+
         fn call(
             &self,
             call: super::super::consent::ConsentCall,
@@ -564,6 +577,7 @@ mod sealed_text_transport_tests {
                 ]
             );
             assert_eq!(calls[0].params["inputs"], json!([key.input()]));
+            assert!(calls[0].params.get("everyday").is_none());
             assert_eq!(calls[2].params, json!({"elicitation_id": "el_1"}));
             for call in calls.iter() {
                 assert_eq!(call.scope.scope_epoch, Some(7));
@@ -623,7 +637,8 @@ mod sealed_text_transport_tests {
         let (failed, fake) = client(fixture_record(), true);
         assert!(matches!(
             failed.get("el_1").await,
-            Err(SealedTextConsentError::Refused { .. })
+            Err(SealedTextConsentError::NotReleased(error))
+                if matches!(*error, SealedTextConsentError::Refused { .. })
         ));
         assert_eq!(fake.calls.lock().unwrap().len(), 2);
     }

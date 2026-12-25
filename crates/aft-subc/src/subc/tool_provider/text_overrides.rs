@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use subc_protocol::ErrorBody;
 
 use super::catalog_guides::{self, MAX_GUIDE_BYTES};
-use super::{guidance, legacy_head_tool_alias, versions, CatalogPreset, CatalogTool};
+use super::{guidance, legacy_head_tool_alias, versions, CatalogPreset, CatalogTool, HeadSettings};
 use crate::config_live::ConfigFileWatch;
 
 #[cfg(test)]
@@ -288,6 +288,9 @@ pub(in crate::subc) struct Registry {
     // readers only see complete, immutable snapshots, and never wait on file I/O.
     watches: Mutex<BTreeMap<PathBuf, ConfigFileWatch>>,
     snapshot: RwLock<Arc<Snapshot>>,
+    /// What a catalog without a project follows, kept here because every change
+    /// of the person's own settings already reaches this registry.
+    user_head: RwLock<Option<HeadSettings>>,
 }
 
 #[derive(Default)]
@@ -415,6 +418,17 @@ impl Registry {
             });
         }
         self.publish(paths);
+        *self.user_head.write() = Some(HeadSettings::from_config(config));
+    }
+
+    /// The person's own settings, or an empty settings file's when none were
+    /// published.
+    pub(in crate::subc) fn user_head(&self) -> HeadSettings {
+        let published = *self.user_head.read();
+        published.unwrap_or_else(|| {
+            let config = crate::subc_config::catalog_user_config(None).unwrap_or_default();
+            HeadSettings::from_config(&config)
+        })
     }
 
     fn reload(&self, changed: &Path) {

@@ -117,6 +117,10 @@ pub(super) fn link_targets(
                                 GrantKind::Subtree,
                             );
                             if follows {
+                                // Links the line makes aren't on disk yet.
+                                if super::created_links::holds_links(lookup, base) {
+                                    merge(&mut result, Err(Unknown::Tree));
+                                }
                                 merge(
                                     &mut result,
                                     follow_links(&resolved, AccessOperation::Read, budget),
@@ -205,6 +209,7 @@ fn walk(
     budget: &mut Budget,
     targets: &mut Vec<PathBuf>,
 ) -> Result<(), Unknown> {
+    let known = targets.len();
     let at_link = |entry: &Path| {
         let mut complete = record_target(entry, targets);
         let Ok(target) = std::fs::read_link(entry) else {
@@ -220,7 +225,9 @@ fn walk(
             Err(())
         }
     };
-    walk_with(path, budget, at_link, read_children)
+    let result = walk_with(path, budget, at_link, read_children);
+    super::scan_report::links_below(path, &targets[known..]);
+    result
 }
 
 /// Record every place a link at or below `root` leads to as accessed with
@@ -250,6 +257,18 @@ pub(super) fn follow_links(
     walk_with(root, budget, at_link, read_children)
 }
 
+/// The files that links below `root` lead to, as far as the entry limit goes
+/// and leaving out links that can't be followed.
+pub(super) fn linked_files(root: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let at_link = |entry: &Path| {
+        files.extend(super::path_resolution::resolve(entry, false).filter(|path| path.is_file()));
+        Ok(None)
+    };
+    let _ = walk_with(root, &mut Budget::new(), at_link, read_children);
+    files
+}
+
 fn read_children(path: &Path) -> std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>>> {
     std::fs::read_dir(path).map(|entries| entries.map(|entry| entry.map(|entry| entry.path())))
 }
@@ -271,6 +290,7 @@ where
     let mut incomplete = false;
     let mut exhausted = false;
     while let Some(entry) = pending.pop() {
+        super::scan_report::checkpoint();
         let file_type = match std::fs::symlink_metadata(&entry) {
             Ok(metadata) => metadata.file_type(),
             // A word that names nothing yet copies nothing that is on disk.
@@ -311,6 +331,7 @@ where
     if incomplete {
         Err(Unknown::Tree)
     } else if exhausted {
+        super::scan_report::note(super::scan_report::Reason::TooComplex, None);
         Err(Unknown::Budget)
     } else {
         Ok(())

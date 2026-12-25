@@ -313,7 +313,7 @@ pub(super) fn needs_no_checkout(args: &[OsString]) -> bool {
     acts_on_no_repository(&words) || named()
 }
 
-fn acts_on_no_repository(words: &[&str]) -> bool {
+pub(super) fn acts_on_no_repository(words: &[&str]) -> bool {
     match head(words) {
         Some(("api", _)) => {
             endpoint_shows_its_target(words)
@@ -334,26 +334,26 @@ fn acts_on_no_repository(words: &[&str]) -> bool {
 }
 
 /// The command word and what follows it, without flags in front of it.
-fn head<'a, 'b>(words: &'b [&'a str]) -> Option<(&'a str, &'b [&'a str])> {
+pub(super) fn head<'a, 'b>(words: &'b [&'a str]) -> Option<(&'a str, &'b [&'a str])> {
     let owned: Vec<OsString> = words.iter().map(OsString::from).collect();
     let (_, _, index) = command_head(&owned)?;
     Some((words[index], &words[index + 1..]))
 }
 
-fn gh_repo() -> Option<String> {
+pub(super) fn gh_repo() -> Option<String> {
     std::env::var_os("GH_REPO")
         .map(|value| value.to_string_lossy().trim().to_string())
         .filter(|value| !value.is_empty())
 }
 
-enum Named {
+pub(super) enum Named {
     Repository(String),
     /// A repository on a host that isn't github.com by its name.
     OtherHost(Option<String>),
     Unreadable,
 }
 
-fn read(value: &str) -> Named {
+pub(super) fn read(value: &str) -> Named {
     match address(value) {
         Address::GitHub(path) | Address::Path(path) => {
             repository_path_key(path).map_or(Named::Unreadable, Named::Repository)
@@ -375,7 +375,7 @@ pub(super) fn last_two(path: &str) -> Option<String> {
 
 /// The value of the last `-R` or `--repo`, and whether it surely is that flag
 /// and not the value of another one. The last one counts even if it is empty.
-fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
+pub(super) fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
     let mut found = None;
     let mut index = 0;
     while index < words.len() && words[index] != "--" {
@@ -400,7 +400,7 @@ fn explicit<'a>(words: &[&'a str]) -> Option<(&'a str, bool)> {
 /// Whether the flag in front of this word may take it for its value. A single
 /// `-` stands for standard input and is a value itself. `--comment` takes one
 /// except in `gh pr review`.
-fn may_be_a_value(words: &[&str], index: usize) -> bool {
+pub(super) fn may_be_a_value(words: &[&str], index: usize) -> bool {
     index.checked_sub(1).is_some_and(|before| {
         let before = words[before];
         before.starts_with('-')
@@ -441,7 +441,7 @@ pub(super) fn own_target(args: &[OsString]) -> Option<String> {
 }
 
 /// The first argument behind the subcommand that can't be a flag's value.
-fn first_argument<'a>(rest: &[&'a str]) -> Option<&'a str> {
+pub(super) fn first_argument<'a>(rest: &[&'a str]) -> Option<&'a str> {
     (1..rest.len())
         .find(|&index| !rest[index].starts_with('-') && !may_be_a_value(rest, index))
         .map(|index| rest[index])
@@ -551,7 +551,7 @@ fn bot_in_text(text: &str, bots: &known::Bots) -> Option<String> {
 }
 
 /// The path of an API endpoint that is given as a full address.
-fn api_path(endpoint: &str) -> &str {
+pub(super) fn api_path(endpoint: &str) -> &str {
     match endpoint.split_once("://") {
         Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
         None => endpoint,
@@ -560,7 +560,7 @@ fn api_path(endpoint: &str) -> &str {
 
 /// The endpoint of a `gh api` call, or `None` when a flag in front of it isn't
 /// known: its value would look like the endpoint.
-fn api_endpoint<'a>(words: &[&'a str]) -> Option<&'a str> {
+pub(super) fn api_endpoint<'a>(words: &[&'a str]) -> Option<&'a str> {
     let (_, rest) = head(words)?;
     let mut rest = rest.iter();
     while let Some(word) = rest.next() {

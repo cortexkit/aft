@@ -73,6 +73,9 @@ pub(super) fn arguments<'tree>(command: Node<'tree>, source: &str) -> Option<Vec
             return None;
         }
         for word in words {
+            if super::scan_limit::expired() {
+                return None;
+            }
             let end = word.prev_sibling()?.end_byte();
             let gap = source.as_bytes().get(end..word.start_byte())?;
             if gap.is_empty()

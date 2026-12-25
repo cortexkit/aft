@@ -343,21 +343,83 @@ pub(super) fn taskkill_without_job_note(failure: Option<String>) -> String {
 }
 
 /// SIGTERM the processes in a task's scope and wait the grace period; the
-/// caller then ends the scope with its kill switch. On a kernel without pidfds
-/// the scope's processes cannot be signalled one by one, so the task's process
-/// group is terminated instead, re-proven before each signal. Returns the note
-/// a kill reply should carry, if any.
+/// caller then ends the scope with its kill switch. When none of the scope's
+/// processes could be signalled one by one (no pidfds, a sandbox that refuses
+/// them, a scope that cannot be listed), the task's process group is terminated
+/// instead, re-proven before each signal. Returns the note a kill reply should
+/// carry, if any.
 #[cfg(target_os = "linux")]
 fn terminate_scope_or_group(
     scope: &super::super::task_scope::ScopeHandle,
-    group: impl FnOnce() -> Option<GroupEvidence>,
+    mut evidence: Option<&mut GroupEvidence>,
     before_first_signal: &mut dyn FnMut(),
     reap: impl FnMut(),
 ) -> Option<String> {
+    // SIGTERM can end the leader, whose exit frees the proof that the group is
+    // the task's. Members recorded now still prove it for a later SIGKILL.
+    if let Some(evidence) = evidence.as_deref_mut() {
+        evidence.remember_members();
+    }
     if scope.terminate_members(&mut *before_first_signal, reap) {
         return None;
     }
-    group()?.terminate_with(before_first_signal)
+    let evidence = evidence?;
+    if super::super::process::group_exited(evidence.pgid) {
+        return None;
+    }
+    let note = evidence.terminate_with(before_first_signal);
+    // A group nothing ties to the task is not its command: if the scope is
+    // empty as well, no process of the task is left to signal.
+    note.filter(|note| note != NOTHING_SENT_NOTE || scope.has_members())
+}
+
+/// Check a scope kill's result against the processes themselves. A scope can be
+/// reported ended while the command runs on (its folder is not where AFT looks
+/// for it), and its processes can refuse every signal sent through a pidfd. A
+/// process group that is still running and still proven to be the task's is
+/// therefore sent SIGKILL. The kill succeeded only once that group is gone and
+/// the scope lists no running process.
+#[cfg(target_os = "linux")]
+pub(super) fn confirm_scope_stopped(
+    scope: &super::super::task_scope::ScopeHandle,
+    evidence: Option<&GroupEvidence>,
+    scope_result: Result<(), String>,
+    mut reap: impl FnMut(),
+) -> Result<(), String> {
+    let mut seen_within = |wait: Duration, gone: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + wait;
+        loop {
+            reap();
+            if gone() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut group_stopped = true;
+    if let Some(evidence) = evidence {
+        let group_gone = || super::super::process::group_exited(evidence.pgid);
+        // Processes signalled a moment ago need time to exit. After a failed
+        // scope kill nothing may be on its way out, so the group is killed now.
+        let wait = if scope_result.is_ok() {
+            KILL_GROUP_SETTLEMENT_GRACE
+        } else {
+            Duration::ZERO
+        };
+        // A group nothing ties to the task is not its command: nothing is sent
+        // to it, and only the scope's processes count.
+        if !seen_within(wait, &group_gone) && evidence.proven() {
+            super::super::process::kill_proven_pgid(evidence.pgid, || evidence.proven());
+            group_stopped = seen_within(KILL_GROUP_SETTLEMENT_GRACE, &group_gone);
+        }
+    }
+    if group_stopped && seen_within(KILL_GROUP_SETTLEMENT_GRACE, &|| !scope.has_members()) {
+        return Ok(());
+    }
+    scope_result.and_then(|()| Err(scope.not_killed()))
 }
 
 /// Give the reason a live kill is unconfirmed: either the scope could not be
@@ -536,7 +598,13 @@ impl BgTaskRegistry {
             }
             #[cfg(target_os = "linux")]
             ReplayKill::Scope(scope) => {
-                if !scope.has_members() {
+                let mut evidence = metadata
+                    .pgid
+                    .map(|pgid| GroupEvidence::for_task(metadata, pgid, None));
+                let group_running = evidence.as_ref().is_some_and(|evidence| {
+                    evidence.proven() && !super::super::process::group_exited(evidence.pgid)
+                });
+                if !scope.has_members() && !group_running {
                     // The scope outlived its processes: the command had
                     // already ended, with an outcome nobody observed.
                     let reason = restart_fate_unknown_reason(metadata, paths);
@@ -545,23 +613,16 @@ impl BgTaskRegistry {
                     return;
                 }
                 log_bash_kill(&metadata.task_id, metadata.child_pid, metadata.pgid, reason);
-                let note = terminate_scope_or_group(
-                    &scope,
-                    || {
-                        metadata
-                            .pgid
-                            .map(|pgid| GroupEvidence::for_task(metadata, pgid, None))
-                    },
-                    &mut || {},
-                    || {},
-                );
-                if let Err(error) = self.inner.task_scopes.kill_with_audit(
+                let note = terminate_scope_or_group(&scope, evidence.as_mut(), &mut || {}, || {});
+                let killed = self.inner.task_scopes.kill_with_audit(
                     &metadata.task_id,
                     Some(scope.cgroup()),
                     metadata.child_pid,
                     metadata.pgid,
                     reason,
-                ) {
+                );
+                if let Err(error) = confirm_scope_stopped(&scope, evidence.as_ref(), killed, || {})
+                {
                     let reason = format!("Task outcome is unknown: {error}.");
                     metadata.mark_terminal(BgTaskStatus::FateUnknown, None, Some(reason));
                     super::super::persistence::persist_terminal_exit(paths, metadata);
@@ -663,23 +724,24 @@ impl BgTaskRegistry {
             .map_err(|_| "background task lock poisoned")?
             .metadata
             .clone();
+        let mut evidence = GroupEvidence::for_task(&metadata, pgid, None);
         #[cfg(target_os = "linux")]
-        let scoped = match self.kill_scope_handle(&metadata) {
-            Ok(Some(scope)) => Some(terminate_scope_or_group(
-                &scope,
-                || Some(GroupEvidence::for_task(&metadata, pgid, None)),
-                &mut || {},
-                || {},
-            )),
-            _ => None,
+        let scope = self.kill_scope_handle(&metadata).ok().flatten();
+        #[cfg(target_os = "linux")]
+        let note = match &scope {
+            Some(scope) => terminate_scope_or_group(scope, Some(&mut evidence), &mut || {}, || {}),
+            None => evidence.terminate(),
         };
         #[cfg(not(target_os = "linux"))]
-        let scoped: Option<Option<String>> = None;
-        let note =
-            scoped.unwrap_or_else(|| GroupEvidence::for_task(&metadata, pgid, None).terminate());
+        let note = evidence.terminate();
         let signalled = note.as_deref() != Some(NOTHING_SENT_NOTE);
         // The scope's result is reported after the post-kill check is saved.
         let scope_result = self.kill_task_scope_with_reason(&task.task_id, reason);
+        #[cfg(target_os = "linux")]
+        let scope_result = match &scope {
+            Some(scope) => confirm_scope_stopped(scope, Some(&evidence), scope_result, || {}),
+            None => scope_result,
+        };
         settle_killed_process_group(&task.task_id, Some(pgid));
         let sample = live_process_group_members(pgid);
         let mut db = DeferredDbWrites::new(self, task);
@@ -744,20 +806,18 @@ impl BgTaskRegistry {
         if let Ok(Some(scope)) = self.kill_scope_handle(&metadata) {
             log_bash_kill(&task.task_id, child_pid, pgid, reason);
             let owned_leader = child.as_ref().map(|child| child.id());
-            let note = terminate_scope_or_group(
-                &scope,
-                || pgid.map(|pgid| GroupEvidence::for_task(&metadata, pgid, owned_leader)),
-                before_first_signal,
-                || {
-                    if let Some(child) = child.as_deref_mut() {
-                        let _ = child.try_wait();
-                    }
-                },
-            );
-            return (
-                self.kill_task_scope_with_reason(&task.task_id, reason),
-                note,
-            );
+            let mut evidence =
+                pgid.map(|pgid| GroupEvidence::for_task(&metadata, pgid, owned_leader));
+            let mut reap = || {
+                if let Some(child) = child.as_deref_mut() {
+                    let _ = child.try_wait();
+                }
+            };
+            let note =
+                terminate_scope_or_group(&scope, evidence.as_mut(), before_first_signal, &mut reap);
+            let killed = self.kill_task_scope_with_reason(&task.task_id, reason);
+            let killed = confirm_scope_stopped(&scope, evidence.as_ref(), killed, &mut reap);
+            return (killed, note);
         }
         let note = terminate_piped_task(
             &metadata,
@@ -781,7 +841,7 @@ impl BgTaskRegistry {
         &self,
         task: &Arc<BgTask>,
         pid: u32,
-        evidence: Option<GroupEvidence>,
+        evidence: &mut Option<GroupEvidence>,
     ) -> Option<String> {
         let metadata = task.lock_state().ok()?.metadata.clone();
         // The kill commits when its first signal is sent: from then on an exit
@@ -795,7 +855,7 @@ impl BgTaskRegistry {
         };
         #[cfg(target_os = "linux")]
         if let Ok(Some(scope)) = self.kill_scope_handle(&metadata) {
-            let note = terminate_scope_or_group(&scope, || evidence, &mut commit, || {});
+            let note = terminate_scope_or_group(&scope, evidence.as_mut(), &mut commit, || {});
             // The caller writes the scope's `cgroup.kill` next, which is a
             // signal sent even when no SIGTERM could be.
             commit();
@@ -811,7 +871,33 @@ impl BgTaskRegistry {
                 |pid| !is_process_alive(pid),
             );
         }
-        terminate_pty_task(&metadata, pid, evidence, &mut commit)
+        terminate_pty_task(&metadata, pid, evidence.take(), &mut commit)
+    }
+
+    /// End a PTY task's Linux task scope once its process group was signalled,
+    /// and check that its processes are gone. A task without a scope has
+    /// nothing left to end.
+    #[cfg(not(windows))]
+    pub(super) fn end_pty_scope(
+        &self,
+        task: &Arc<BgTask>,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] evidence: Option<
+            &GroupEvidence,
+        >,
+        reason: &str,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        let scope = task
+            .lock_state()
+            .ok()
+            .map(|state| state.metadata.clone())
+            .and_then(|metadata| self.kill_scope_handle(&metadata).ok().flatten());
+        let killed = self.kill_task_scope_with_reason(&task.task_id, reason);
+        #[cfg(target_os = "linux")]
+        if let Some(scope) = scope {
+            return confirm_scope_stopped(&scope, evidence, killed, || {});
+        }
+        killed
     }
 
     /// Reap a terminal task's own wrapper if a kill handed it back still

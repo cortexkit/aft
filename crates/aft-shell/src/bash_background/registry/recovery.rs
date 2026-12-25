@@ -342,6 +342,9 @@ impl BgTaskRegistry {
             .task_arcs()
             .iter()
             .any(|task| task.paths.dir.starts_with(&root_tasks))
+            || !self
+                .compact_tasks_where(|entry| entry.paths().dir.starts_with(&root_tasks))
+                .is_empty()
         {
             return;
         }
@@ -929,6 +932,10 @@ impl BgTaskRegistry {
             // Another session in this daemon may bind the same project. Keep the
             // authoritative child handle and pinned artifact handles already in memory;
             // replacing them with a disk-only replay would orphan control of a live task.
+            if self.compact_task(&metadata.task_id).is_some() {
+                // Already delivered, so there is no completion to retire.
+                continue;
+            }
             if let Some(task) = self.task(&metadata.task_id) {
                 self.retire_rehydrated_orphaned_completion(&task, session_id)?;
                 continue;
@@ -1131,7 +1138,7 @@ impl BgTaskRegistry {
         harness: Option<&str>,
         accept: impl FnOnce(&PersistedTask) -> bool,
     ) -> Result<(), String> {
-        if validate_task_id(task_id).is_err() || self.task(task_id).is_some() {
+        if validate_task_id(task_id).is_err() || self.holds_registered_task(task_id) {
             return Ok(());
         }
         let _recovering = self.begin_session_recovery(storage_dir, session_id);
@@ -1890,7 +1897,7 @@ impl BgTaskRegistry {
                     .expect("current session")
                     .database_task_ids
                     .contains(task_id)
-                || self.task_for_session(task_id, &session_id).is_some()
+                || self.holds_task_for_session(task_id, &session_id)
             {
                 continue;
             }

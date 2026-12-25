@@ -106,6 +106,11 @@ pub struct BgTask {
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
     #[cfg(unix)]
     pub(super) runon_copy_overlaps: Mutex<runon_capture::Overlaps>,
+    /// Earlier calls of this build-server job's model step that it did not
+    /// wait out, so its copy of the checkout may miss their changes.
+    #[cfg(unix)]
+    pub(super) earlier_step_calls:
+        std::sync::OnceLock<Vec<Arc<crate::bash_background::EarlierStepCall>>>,
     /// Harness namespace the task's aft.db row is keyed under: the harness of
     /// the route that started it (or of the row it was replayed from). The
     /// root context is shared by routes from several harnesses, so this can
@@ -252,6 +257,12 @@ pub struct BgTaskState {
     /// clear (see `finish_terminal_transition`) instead of sending a notice
     /// built before any check.
     pub(crate) descendant_sample_pending: bool,
+    /// The launch reply that carried this task's failure was written, so the
+    /// caller has the result. The saved `completion_delivered` cannot say that:
+    /// a foreground task has it set from the start. In memory only, because
+    /// only a promotion running after that reply reads it, and no promotion of
+    /// the same call outlives the process.
+    pub(super) launch_failure_written: bool,
     /// Reclamation found no saved process identity still in the terminal
     /// task's group. A stale descendant list, or a reused group number, must
     /// not retain the deleted root. Rechecked after a registry restart.

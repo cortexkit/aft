@@ -90,7 +90,7 @@ impl SecretVault for Vault {
             || target.port != Some(443)
             || target.path != "/api"
         {
-            return UseAnswer::NotFound;
+            return UseAnswer::NotFound(None);
         }
         self.materials.fetch_add(1, Ordering::SeqCst);
         assert_eq!(scope.reference(), "secret-bash");

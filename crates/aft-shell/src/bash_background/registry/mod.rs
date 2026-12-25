@@ -2,8 +2,10 @@
 
 mod artifact_access;
 mod child_exit;
+mod compact_tasks;
 mod completion;
 mod database;
+pub mod folder_wait;
 mod foreground_wait;
 mod garbage_collection;
 mod kill;
@@ -160,6 +162,7 @@ mod composition;
 mod git_blob;
 mod recovered_output;
 mod saved_delivery;
+mod saved_task_file;
 mod saved_task_scan;
 mod session_stop;
 use session_stop::scope_remote_cancel;
@@ -170,11 +173,13 @@ mod terminal_preview;
 #[path = "../terminal_transition.rs"]
 mod terminal_transition;
 use saved_delivery::list_delivery_gaps;
-use secret_custody::SecretLaunchGuard;
 #[cfg(test)]
 use secret_custody::AFTER_PROXY_REGISTRATION;
+use secret_custody::{SecretLaunchGuard, SecretLines};
 use terminal_preview::append_bash_output_envelope;
 mod census;
+#[cfg(all(test, unix))]
+mod compact_tasks_tests;
 mod live_delivery;
 mod live_process_count;
 mod task_records;
@@ -208,6 +213,8 @@ pub enum RegistryError {
     TaskNotFound(String),
     TaskLimit(String),
     StartupDeadline(String),
+    /// The process was created, so the command may have run before AFT gave up.
+    AfterStart(String),
     Operation(String),
 }
 
@@ -223,6 +230,7 @@ impl std::fmt::Display for RegistryError {
             Self::TaskNotFound(id) => write!(f, "background task not found: {id}"),
             Self::TaskLimit(message)
             | Self::StartupDeadline(message)
+            | Self::AfterStart(message)
             | Self::Operation(message) => f.write_str(message),
         }
     }
@@ -655,11 +663,23 @@ pub struct RemoteRefusal {
 }
 
 impl RemoteRefusal {
+    /// `data` of a reply with this refusal, marked if the same call can work in
+    /// a moment.
+    pub fn reply_data(&self, mut data: serde_json::Value) -> serde_json::Value {
+        if self.code == crate::process_spawn::NO_FILE_HANDLES_CODE {
+            data["retryable"] = serde_json::Value::Bool(true);
+        }
+        data
+    }
+
     /// Whether an error code names a `runon` task that never started.
     pub fn is_code(code: &str) -> bool {
         matches!(
             code,
-            "remote_unavailable" | "runon_cd_outside_checkout" | "runon_edits_checkout"
+            "remote_unavailable"
+                | "runon_cd_outside_checkout"
+                | "runon_edits_checkout"
+                | crate::process_spawn::NO_FILE_HANDLES_CODE
         )
     }
 }
@@ -1093,6 +1113,7 @@ pub use completion_listener::BgCompletion;
 #[path = "../poll_artifacts.rs"]
 mod poll_artifacts;
 pub use poll_artifacts::WaitCaptureStamp;
+pub(super) mod launch_reply;
 #[path = "../scratch_retention.rs"]
 mod scratch_retention;
 #[path = "../shell_registry.rs"]
@@ -1303,6 +1324,7 @@ pub(crate) struct RegistryInner {
     retired_undelivered_completions: AtomicU64,
     /// Watchdog candidates only; terminal history stays in `tasks` for delivery.
     pub(crate) watchdog_tasks: CountedMutex<HashMap<String, Arc<BgTask>>>,
+    folder_waits: folder_wait::FolderWaits,
     #[cfg(any(test, feature = "test-support"))]
     reclaim_kill_attempts: AtomicUsize,
     #[cfg(test)]
@@ -1600,7 +1622,9 @@ pub(crate) struct DbWriteOrder {
     runner_reminders: Mutex<Option<HashMap<String, Option<String>>>>,
     captured: AtomicU64,
     /// The newest captured row not yet written.
-    pending: Mutex<Option<PendingDbWrite>>,
+    ///
+    /// Boxed because it holds a whole task record and is empty between writes.
+    pending: Mutex<Option<Box<PendingDbWrite>>>,
     /// Sequence number of the last row written. Held for the whole write, so
     /// it also serializes the task's own aft.db writes and fences.
     written: Mutex<u64>,
@@ -1669,6 +1693,29 @@ impl DbWriteOrder {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&(session_id.to_string(), task_id.to_string()))
             .and_then(std::sync::Weak::upgrade)
+    }
+
+    /// Drops the map entry of a task no registry holds any more. A dead weak
+    /// reference would otherwise keep the whole allocation until a later sweep.
+    pub(super) fn forget_if_unused(session_id: &str, task_id: &str) {
+        let mut orders = db_write_orders()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session_id.to_string(), task_id.to_string());
+        if orders
+            .get(&key)
+            .is_some_and(|order| order.strong_count() == 0)
+        {
+            orders.remove(&key);
+        }
+    }
+
+    /// Whether a captured row still waits to be written.
+    pub(super) fn has_pending_write(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Records a kill of this task as in flight until [`Self::end_kill`].
@@ -1820,7 +1867,7 @@ impl<'a> DeferredDbWrites<'a> {
                 metadata: metadata.clone(),
                 ticket: self.registry.task_row_ticket(&self.task.paths, metadata),
             };
-            if let Some(old) = pending.replace(next) {
+            if let Some(old) = pending.replace(Box::new(next)) {
                 if let Some(ticket) = old.ticket {
                     ticket.superseded();
                 }
@@ -2107,6 +2154,9 @@ mod read_only_status;
 use read_only_status::{push_read_only_note, source_read_only_note_for};
 
 #[cfg(all(test, unix))]
+#[path = "../give_way_tests.rs"]
+mod give_way_tests;
+#[cfg(all(test, unix))]
 #[path = "../spawn_tests.rs"]
 mod spawn_tests;
 
@@ -2249,6 +2299,7 @@ impl BgTaskRegistry {
                 persisted_gc_storage: Mutex::new(BTreeSet::new()),
                 retired_undelivered_completions: AtomicU64::new(0),
                 watchdog_tasks: CountedMutex::new(HashMap::new()),
+                folder_waits: Default::default(),
                 #[cfg(any(test, feature = "test-support"))]
                 reclaim_kill_attempts: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -2362,6 +2413,8 @@ impl BgTaskRegistry {
     }
 
     pub fn detach(&self) {
+        // The registry accepts no more task writes once it is detached.
+        self.save_all_live_secret_lines();
         self.inner.detached.store(true, Ordering::SeqCst);
         self.inner.shutdown.store(true, Ordering::SeqCst);
         {

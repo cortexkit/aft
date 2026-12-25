@@ -70,6 +70,7 @@ pub(super) fn log_management_refusal(
         ManagementAdmission::FirstParty => "FirstParty",
         ManagementAdmission::FlowOnly => "FlowOnly",
         ManagementAdmission::PermissionsOnly => "PermissionsOnly",
+        ManagementAdmission::ShellScanOnly => "ShellScanOnly",
         ManagementAdmission::ShellsOnly => "ShellsOnly",
         ManagementAdmission::DisplayOnly => "DisplayOnly",
         ManagementAdmission::Occipital => "Occipital",
@@ -117,6 +118,12 @@ fn metadata_catalog(
             access_grants::validate(paths, None, None)?;
         }
     }
+    let head = tool_provider::HeadSettings {
+        // A hashline catalog needs a session record to decode later edits, and
+        // a route without a project has none.
+        hashline: false,
+        ..overrides.user_head()
+    };
     tool_provider::catalog_for_route_with_override(
         request,
         preset,
@@ -125,7 +132,7 @@ fn metadata_catalog(
         (false, false),
         crate::config::DEFAULT_BASH_WORKER_WAIT_MAX_MS,
         (false, false),
-        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        head,
         selected.as_ref(),
     )
     .map(|rendered| rendered.answer)
@@ -299,6 +306,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn project_free_catalog_follows_the_persons_own_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_dir, root) = test_root("project-free-user-settings");
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "project-free-user-settings");
+        let fetch = |body: Value, overrides: &_| {
+            metadata_catalog(body, &project_free_admission(), overrides).unwrap()
+        };
+        let model = json!({"params":{"model":{"provider":"example","model":"example-model"}}});
+        let watch = json!("bash_watch");
+        for (settings, background) in [
+            (json!({}), true),
+            (json!({"bash":{"background":true}}), true),
+            (json!({"bash":{"background":false}}), false),
+            (json!({"edit_mode":"hashline"}), true),
+        ] {
+            let file = dir.path().join("aft.jsonc");
+            std::fs::write(&file, settings.to_string()).unwrap();
+            let user = crate::subc_config::catalog_user_config(Some(&file)).unwrap();
+            let overrides = Arc::new(tool_provider::text_overrides::Registry::default());
+            overrides.configure(&user);
+            ctx.update_config(|config| {
+                config.experimental_bash_background = user.experimental_bash_background;
+                config.experimental_bash_rewrite = user.experimental_bash_rewrite;
+            });
+
+            for answer in [
+                fetch(model.clone(), &overrides),
+                remote_policy::catalog(model.clone(), &bind, &ctx).unwrap(),
+            ] {
+                let names = catalog_tool_names(&answer);
+                let offered = names.as_array().unwrap().contains(&watch);
+                assert_eq!(offered, background, "{settings}: {names}");
+            }
+            for preset in ["head", "worker", "reader"] {
+                let body = json!({"preset":preset});
+                assert_eq!(
+                    fetch(body.clone(), &overrides),
+                    fetch(body, &Default::default()),
+                    "{settings} {preset}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn head_plan_preflight_matches_the_model_only_catalog() {
         let storage = tempfile::tempdir().unwrap();
@@ -381,6 +434,158 @@ mod tests {
             assert_eq!(metadata_error, serde_json::to_value(expected).unwrap());
             assert_eq!(metadata_error, serde_json::to_value(route_error).unwrap());
         }
+    }
+
+    fn catalog_tool_names(reply: &Value) -> Value {
+        Value::Array(
+            reply["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].clone())
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn catalog_tools_vectors_match_project_and_project_free_routes() {
+        use cortexkit_role_tool_provider::vectors::CATALOG_TOOLS_JSON;
+
+        let vectors: Value = serde_json::from_str(CATALOG_TOOLS_JSON).unwrap();
+        // Use three real reader tools in provider order in place of the vector's
+        // example tools. Leave unserved names and malformed values unchanged.
+        let translate = |names: &Value| {
+            if let Some(names) = names.as_array() {
+                Value::Array(
+                    names
+                        .iter()
+                        .map(|name| match name.as_str() {
+                            Some("example_read") => json!("read"),
+                            Some("example_write") => json!("grep"),
+                            Some("example_find") => json!("glob"),
+                            _ => name.clone(),
+                        })
+                        .collect(),
+                )
+            } else {
+                names.clone()
+            }
+        };
+        let (_dir, root) = test_root("catalog-tools-vectors");
+        let ctx = inspect_context(root.as_path());
+        let bind = route_identity(&root, "catalog-tools-vectors");
+        let storage = tempfile::tempdir().unwrap();
+        let app = ctx.app();
+        let full = remote_policy::catalog(json!({"preset":"reader"}), &bind, &ctx).unwrap();
+        let cases = [
+            &vectors["accept"],
+            &vectors["refuse"],
+            &vectors["omit"]["accept"],
+            &vectors["omit"]["refuse"],
+        ];
+        for case in cases
+            .into_iter()
+            .flat_map(|cases| cases.as_array().unwrap())
+            .chain(std::iter::once(&vectors["unserved"]))
+        {
+            let label = &case["name"];
+            let mut params = case["params"].clone();
+            for key in ["tools", "direct"] {
+                if let Some(names) = params.get_mut(key) {
+                    *names = translate(names);
+                }
+            }
+            let request = json!({
+                "preset":"reader", "params":params, "system_text":{"preset":"reader"},
+            });
+            let project = remote_policy::catalog(request.clone(), &bind, &ctx)
+                .map_err(|error| serde_json::to_value(error).unwrap());
+            let metadata = project_free_catalog(request, &app, storage.path()).await;
+            assert_eq!(metadata, project, "{label}");
+            if let Some(expected) = case.get("error") {
+                let error = metadata.unwrap_err();
+                assert_eq!(error["code"], expected["code"], "{label}");
+                assert_eq!(
+                    error["detail"]["field"], expected["detail"]["field"],
+                    "{label}"
+                );
+            } else {
+                let reply = metadata.unwrap();
+                let expected = if params.get("tools").is_some() {
+                    translate(&case["selected"])
+                } else {
+                    let names = catalog_tool_names(&full);
+                    let vector_tools = translate(&case["selected"]);
+                    let vector_tools = vector_tools.as_array().unwrap();
+                    let actual: Vec<_> = names
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|name| vector_tools.contains(name))
+                        .collect();
+                    assert_eq!(actual, vector_tools.iter().collect::<Vec<_>>(), "{label}");
+                    names
+                };
+                assert_eq!(catalog_tool_names(&reply), expected, "{label}");
+                let mut expected = expected;
+                expected
+                    .as_array_mut()
+                    .unwrap()
+                    .sort_by(|left, right| left.as_str().cmp(&right.as_str()));
+                assert_eq!(reply["system_text"]["tool_names"], expected, "{label}");
+                assert_eq!(reply.get("omitted"), case.get("omitted"), "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_catalog_plan_keeps_all_other_tools_and_guides() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = test_ctx().app();
+        let mut request = json!({"preset":"reader", "system_text":{"preset":"reader"}});
+        let full = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        request["params"] = json!({"tools":catalog_tool_names(&full)});
+        let clean = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(clean["tools"], full["tools"]);
+        assert!(!clean["capability_guides"].as_object().unwrap().is_empty());
+        assert!(clean.get("omitted").is_none());
+
+        request["params"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!("retired_tool"));
+        let strict = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap_err();
+        assert_eq!(strict["code"], "invalid_request");
+        assert_eq!(strict["detail"]["field"], "params.tools[1]");
+        assert_eq!(
+            strict["message"],
+            "this request does not serve the named tool"
+        );
+
+        request["params"]["tools_missing"] = json!("omit");
+        let mut reply = project_free_catalog(request.clone(), &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.as_object_mut().unwrap().remove("omitted"),
+            Some(json!(["retired_tool"]))
+        );
+        assert_eq!(reply, clean);
+
+        request["digest_only"] = json!(true);
+        let digest = project_free_catalog(request, &app, storage.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            digest,
+            json!({"generation":clean["generation"], "catalog_digest":clean["catalog_digest"]})
+        );
     }
 
     #[tokio::test]

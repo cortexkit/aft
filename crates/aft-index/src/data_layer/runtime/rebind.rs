@@ -44,9 +44,17 @@ const WHOLE_COMPARISON_EVERY: Duration = Duration::from_secs(600);
 /// still arrive. Only then is the change known to be unreported.
 const LATE_REPORTS: Duration = Duration::from_secs(5);
 
+/// The executor request of a comparison that follows a watcher's start.
+pub(super) const AFTER_WATCHER_START: &str = "data-layer-watcher-start-compare";
+
 /// What the watcher can vouch for, and who waits for its word.
 #[derive(Default)]
 pub(super) struct Rebind {
+    /// When the last scan of every file that has ended began.
+    scanned: Option<Instant>,
+    /// When the root's newest watcher began to report, until a comparison
+    /// for it starts.
+    pub(super) watching: Option<Instant>,
     /// The last whole comparison, while the watcher may still vouch for it.
     proven: Option<Proof>,
     /// The comparison that waits for its cookie.
@@ -54,6 +62,16 @@ pub(super) struct Rebind {
     /// Reports the changes a background comparison found, once late events
     /// have had time to arrive.
     late_reports: Option<crate::shared_timer::Timer>,
+}
+
+impl Rebind {
+    /// For a checkout whose opening scanned every file from `scanned` on.
+    pub(super) fn scanned_at(scanned: Instant) -> Self {
+        Self {
+            scanned: Some(scanned),
+            ..Self::default()
+        }
+    }
 }
 
 /// A whole comparison, with the circumstances read before it began.
@@ -112,6 +130,76 @@ impl Work {
         let rebind = self.rebind.lock();
         let proven = rebind.proven.as_ref()?;
         (proven.coverage == coverage && proven.rules == rules).then_some(coverage)
+    }
+
+    /// Notes that a scan of every file, begun at `scanned`, has ended.
+    pub(super) fn note_scanned(&self, scanned: Instant) {
+        let mut rebind = self.rebind.lock();
+        rebind.scanned = rebind.scanned.max(Some(scanned));
+    }
+
+    /// Compares every file once the root's watcher reports, from `watching`
+    /// on, unless a scan begun later has: nothing reported a change made
+    /// after the last scan and before the watcher. The comparison waits its
+    /// turn behind those of other roots and holds up no query. It is left out
+    /// when the root is unbound by then, since its next bind compares.
+    pub(super) fn compare_after_watcher_start(self: &Arc<Self>, watching: Instant) {
+        self.rebind.lock().watching = Some(watching);
+        let weak = Arc::downgrade(self);
+        self.runner
+            .run(AFTER_WATCHER_START, Pool::Refresh, move || {
+                let Some(work) = weak.upgrade() else { return };
+                if work.stopped.load(Ordering::Acquire)
+                    || crate::executor::current_job_root_unbound()
+                {
+                    return;
+                }
+                work.run_comparison_after_watcher_start();
+            });
+    }
+
+    fn run_comparison_after_watcher_start(self: &Arc<Self>) {
+        let watching = {
+            let mut rebind = self.rebind.lock();
+            match rebind.watching.take() {
+                Some(watching) if rebind.scanned < Some(watching) => watching,
+                _ => return,
+            }
+        };
+        // The build may have scanned before the watcher began to report, and
+        // before its publication there may be nothing to compare with.
+        let weak = Arc::downgrade(self);
+        if self.checkout.defer_while_building(move || {
+            if let Some(work) = weak.upgrade() {
+                work.compare_after_watcher_start(watching);
+            }
+        }) {
+            return;
+        }
+        let started = Instant::now();
+        match self.checkout.rescan_on_one_thread() {
+            Ok(changed) => {
+                self.note_scanned(started);
+                if changed.is_empty() {
+                    return;
+                }
+                crate::slog_info!(
+                    "data layer found {} change(s) in {} from before its file watcher started",
+                    changed.len(),
+                    self.checkout.root().display()
+                );
+                if let Some(settle) = &self.settle {
+                    settle.note_change();
+                }
+                self.catch_up(Publish::WhenMany, false);
+            }
+            // The next bind compares the files again.
+            Err(DataError::Cancelled) => {}
+            Err(error) => crate::slog_warn!(
+                "data layer could not compare {} with its files after its watcher started: {error}",
+                self.checkout.root().display()
+            ),
+        }
     }
 
     /// Goes on with the comparison that waits for `cookie`, if one does.
@@ -211,6 +299,7 @@ impl Work {
                         return;
                     }
                 };
+                work.note_scanned(started);
                 if let Some(proven) = &mut work.rebind.lock().proven {
                     if proven.coverage == coverage && proven.rules == rules {
                         proven.at = started;

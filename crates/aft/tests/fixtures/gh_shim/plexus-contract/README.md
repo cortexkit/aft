@@ -184,11 +184,12 @@ Coverage: one accepted vector for every request kind in
 `effects::REQUEST_KINDS` (the facade's list of every kind it routes), with both the
 `issue` and `pr` spellings where `map` takes both; for the closed-shape kinds
 (`pr ready` / its `undo` draft form, `pr edit`, the review-comment reply,
-thread resolve/unresolve, stack create/add/unstack) one refused vector per
-rule: an unknown top-level, target and body field, each missing required
+thread resolve/unresolve, stack create/add/unstack, `run cancel`, `run rerun`,
+`workflow run`) one refused vector per rule: an unknown top-level, target and body field, each missing required
 field, each wrong type, and the kind's own rules (`pr edit` refuses `body.base`
 and needs `author_scope: "own"`; the stack `pull_requests` list must be 1-50
-distinct positive integers); the `pr create` head and base rules; the reaction
+distinct positive integers; the run requests' rules are listed with their
+replies in `crates/plexus-module/tests/fixtures/bot-request-runs-v1/`); the `pr create` head and base rules; the reaction
 vocabulary; `pr review` events; `issue edit`'s `state`, `milestone` and list
 fields; close/reopen `comment`, `body` and `title`; the six repository
 selectors refused on every kind (`owner`, `repo`, `full_name`,
@@ -199,14 +200,20 @@ the speech kinds (comments, review, reaction, issue create and edit,
 close/reopen) or for `pr create`'s body: `map` has no closed field list for
 them and copies only each kind's declared fields towards GitHub
 (`resolver::RequestKind::body_fields`), so an unknown field there is dropped,
-not refused. And a target number that is not a number refuses as
-`request_kind_unmapped` on the speech and `pr ready` kinds, but as
-`request_field_forbidden{field: number}` on the closed nested kinds.
+not refused. And a number (top-level or `target.number`) that is not a non-negative
+integer or a string of ASCII digits refuses as
+`request_field_forbidden{field: number}` on every kind, as does a
+non-numeric `target.comment_id` with
+`request_field_forbidden{field: comment_id}`. A digit string with leading
+zeros parses exactly as its numeric value (so `"007"` is 7), and `"0"`
+parses at this gate; the closed-shape kinds additionally require a positive
+identifier and refuse zero there.
 
 What `map` does not decide is not here: the facade looks up the binding for
 `repository` before calling `map`, so an unbound repository refuses earlier
 (`repository_unbound`), and the request nonce is checked outside the request
-body.
+body. An accepted `run rerun` can still be refused with `run_from_a_fork` once
+the facade has read the run; `bot-request-runs-v1/` has those replies.
 
 **A new request kind must add vectors.** The test derives the kind list from
 `effects::REQUEST_KINDS` and fails while any kind lacks an accepted vector; a
@@ -261,6 +268,27 @@ so a same-nonce retry can perform the read and write normally. Other failed
 pre-reads before any write also release the claim, retaining their diagnostic
 code. Successful reads that prove an ownership mismatch remain terminal.
 
+`pr-create-vendor-500-outcome-unknown.json` records a bot `pr create` whose
+stub GitHub answers `POST /repos/{o}/{r}/pulls` with HTTP 500 and an empty
+body. The transport maps any 500 to an unknown outcome, so the facade reply
+is `{"status": "outcome_unknown"}` with no outcome stored beyond the
+receipt state. `pr-create-vendor-500-same-nonce-retry.json` records the same
+request sent again with the same nonce: the receipt replays that outcome and
+the replay sends nothing, so the file records zero GitHub writes while the
+test asserts the stub saw exactly the one POST from the first call.
+
+A null `response` in these vendor-500 samples records an empty vendor body.
+The `v22` harness sends zero bytes when the fixture response is null, and the
+file pins `"response": null`; production saw `body=""` on this 500.
+
+`issue-create-pending-approval.json` records a bot with an agent `allow` but
+no connection-owner `allow`, so the catalog's ask-first default still applies.
+The only normalized field is the generated `action_request_id`, replaced with
+`<action_request_id>`. `issue-create-approval-expired.json` records the same
+request and nonce just after that approval expires, with `refusal_code:
+"approval_expired"` and `retry_same_nonce: false`. Neither call reaches GitHub.
+The SHA-256 pins for these two samples are in `SHA256SUMS`.
+
 Keys in these files are sorted; parse them rather than relying on key order.
 Every refusal code `src/github/facade/vendor_band.rs` writes as a string
 literal must have a reply file, or be listed with its reason in the test's
@@ -270,6 +298,16 @@ Regenerate after an intended reply change, then review the diff:
 
 ```sh
 PLEXUS_REGENERATE_GH_ROUTE_REPLIES=1 cargo test -p plexus-core --test it v22_reply_contract
+```
+
+### `action-digest-replies/<name>.json`
+
+These samples run the stamped `github` bot request and `github_read` relay
+envelopes through the module's actual handler. Matching digests allow dispatch;
+nonmatching digests refuse without sending a GitHub request. Regenerate with:
+
+```sh
+PLEXUS_REGENERATE_GH_ROUTE_REPLIES=1 cargo test --locked -p plexus-module --lib action_digest_reply_contract
 ```
 
 ### `bindings-contract/<name>.request.json` and `<name>.reply.json`
@@ -305,3 +343,59 @@ PLEXUS_REGENERATE_GITHUB_BINDINGS_CONTRACT=1 cargo test -p plexus-module --lib g
 
 Without the variable, the same test only compares. Request files are never
 rewritten. The test refuses missing or unreferenced files in this directory.
+
+## Programmatic bulk GitHub reads
+
+`github.read.bulk` is a non-tool route operation for `reserved:aft`, advertised
+in `role.describe` both as an op and by `plexus:github.read.bulk/v1`. AFT can
+use it when advertised and keep using `github_read` on older providers. It
+uses the same scoped route and daemon stamp as the tool; the acting agent is
+never accepted from the request body. The request is
+`{"method":"github.read.bulk","params":{"action":...,"repository":...,"args":...}}`.
+Only `github.repo.get`, `github.search.code`, `github.search.issues` and the
+byte-range form of `github.actions.job_log` are admitted. The operation keeps
+its original limits and wrapped legacy reply body (including `result`/`error`,
+`content`, `isError` and `structuredContent` when present). The tool intentionally
+differs: it sends only the facade envelope and bounds it to 65,536 canonical
+JSON bytes. Its bot ranges are clamped to 10,000 raw bytes; the operation keeps
+1,048,576. Both paths shorten unknown argument names longer than 256 bytes
+with the existing refusal-echo helper. The operation's legacy reply shape is
+retained for AFT's decoder, not an invitation to expose bulk data as a tool.
+
+`read-bulk-requests-contract/<name>.json` contains `name`, the daemon `scope`,
+the operation `request`, and the fake `github` transport replies and expected
+governed requests. `read-bulk-replies-contract/<name>.json` contains `name`
+and the full `reply` frame body. There is one pair for each action, plus
+`response_too_large`, `endpoint_not_allowed`, `vendor_error`, `job_not_finished`,
+`job_log_unavailable`, `job_log_redirect_refused`, `job_log_read_limit`,
+`job_log_download_failed`, `read_dispatch_failed` (both `unknown` and `not_sent`),
+`read_response_invalid`, `invalid_request` (facade admission), and
+`grant_action_selector` (the module grant allows none of the requested actions).
+Every refusal carries `error.transmission`;
+dispatch failures also keep the same value in `error.outcome.transmission`.
+
+These vectors come from the existing bot-read harness in
+`crates/plexus-module/src/bot_read_vector_tests.rs`, not the HTTP fake used by
+`replies-contract/`. Its `github_read_bulk_tests.rs` child replays them through
+the real scoped frame handler, using the same mock GitHub projections as the
+existing `github-read-bot/` vectors. Additional refusal inputs in
+`source_vector` select incomplete jobs, log transport failures, unknown or
+unsent dispatch outcomes, unusable search responses, malformed arguments, and
+an empty module grant action selector. It compares the operation's pinned wire
+body byte for byte, and compares its facade payload to the lean tool envelope
+for small replies. It checks the exact catalog actions, connection IDs and
+arguments sent to GitHub, verifies read-budget charges, and checks the rendered
+files byte for byte. These Plexus-owned bulk vectors have no checksum manifest:
+the replay test pins their canonical frame bytes and pretty-printed files.
+Only the
+separate budget-refusal test normalizes the clock-dependent retry delay.
+
+Regenerate intentionally, then review the request and reply diff:
+
+```sh
+PLEXUS_REGENERATE_GITHUB_READ_BULK_VECTORS=1 cargo test --locked -p plexus-module github_read_frame_tests::bot_read_vector_tests::bulk_tests::bulk_vectors_replay_byte_for_byte_and_match_tool_payloads -- --exact
+```
+
+The same test without the environment variable checks the pinned files.
+Neither existing `requests-contract/` / `replies-contract/` vectors nor any
+tool catalog fixture is regenerated by this command.

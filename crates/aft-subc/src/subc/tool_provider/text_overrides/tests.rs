@@ -329,6 +329,12 @@ fn overridden_selection_uses_the_full_visible_entries() {
                 Some("params.tools[1]")
             );
         }
+        let omitted = fetch_with_params(json!({
+            "tools":["read", hidden], "direct":[hidden, "read"], "tools_missing":"omit",
+        }))
+        .unwrap();
+        assert_eq!(omitted["tools"], json!([entry]));
+        assert_eq!(omitted["omitted"], json!([hidden]));
     }
 }
 

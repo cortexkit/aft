@@ -393,7 +393,7 @@ fn missing_outlines() {
         .skipped_parses()
         .is_empty());
     wait_meaning(&f.ctx);
-    let response = meaning_query(&f.ctx);
+    let response = luau_meaning_query(&f.ctx);
     assert!(response.success, "{:?}", response.data);
     assert_eq!(response.data["complete"], false, "{:?}", response.data);
     assert_eq!(
@@ -881,7 +881,7 @@ fn meaning_transient() {
         AttemptsExhausted,
     ] {
         let _state = f.registry.force_unavailable_for_test(state);
-        let response = meaning_query(&f.ctx);
+        let response = luau_meaning_query(&f.ctx);
         assert!(response.success, "{:?}", response.data);
         assert_eq!(response.data["complete"], false, "{:?}", response.data);
         assert_eq!(
@@ -1229,7 +1229,7 @@ isolated!(
             },
             "terminal-only fill did not settle",
         );
-        let response = meaning_query(&f.ctx);
+        let response = luau_meaning_query(&f.ctx);
         assert!(response.success, "{:?}", response.data);
         assert_eq!(
             response.data["semantic_status"], "ready",

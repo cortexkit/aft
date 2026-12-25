@@ -681,6 +681,18 @@ impl HeldBashCalls {
     /// Records a client Cancel for a held call. Returns false when no bash
     /// call is held under that id.
     pub(super) fn request_cancel(&self, route: RouteChannel, corr: u64) -> bool {
+        // A call that needs the person's approval is tracked under a new claim
+        // for each of its stages. Tell the approval as well, so that no stage
+        // misses the cancel: neither the card nor a start that still queues.
+        let approval = self
+            .approvals
+            .lock()
+            .unwrap()
+            .get(&(route, corr))
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(approval) = approval {
+            approval.claim.request_cancel();
+        }
         match self.lock().get_mut(&(route, corr)) {
             Some(call) => {
                 call._progress.take();

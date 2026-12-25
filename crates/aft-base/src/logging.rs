@@ -274,6 +274,14 @@ pub fn capture_log_lines_into<R>(capture: Arc<Mutex<Vec<String>>>, f: impl FnOnc
     result
 }
 
+/// Every thread that calls the returned function adds its records to the
+/// calling thread's capture, if there is one, until that thread ends.
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_follower() -> impl Fn() + Send + Sync + 'static {
+    let capture = LOG_LINE_CAPTURE.with(|slot| slot.borrow().clone());
+    move || LOG_LINE_CAPTURE.with(|slot| *slot.borrow_mut() = capture.clone())
+}
+
 #[cfg(any(test, feature = "test-support"))]
 fn capture_log_line(level: log::Level, line: &str) {
     LOG_LINE_CAPTURE.with(|slot| {
@@ -954,6 +962,7 @@ fn init_with_stderr_mode(subc: bool) {
             )
         })
         .init();
+    crate::platform_tls::log_certificate_events();
 
     install_panic_hook(file_path);
 

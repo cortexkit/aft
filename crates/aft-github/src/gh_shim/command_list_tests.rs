@@ -84,7 +84,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             count(Tier::Admin),
             count(Tier::Mechanical)
         ),
-        (17, 21, 12)
+        (20, 18, 12)
     );
     assert_eq!(
         (
@@ -92,7 +92,7 @@ fn the_classifier_admits_every_listed_command_in_its_class() {
             list.canonicalization.len(),
             list.worker_reads.len()
         ),
-        (21, 17, 18)
+        (27, 20, 18)
     );
     for platform in ["macos", "linux", "windows"] {
         for (tier, rows) in &list.tiers {
@@ -177,6 +177,7 @@ fn no_command_the_classifier_knows_is_missing_from_the_list() {
         V19_GOVERNED_TUPLES,
         V22_GOVERNED_TUPLES,
         V23_GOVERNED_TUPLES,
+        actions_runs::TUPLES,
     ]
     .concat();
     let admin = [
@@ -218,7 +219,10 @@ fn no_command_the_classifier_knows_is_missing_from_the_list() {
     let newest = super::super::v23_tests::manifest();
     for (class, rows) in &newest.tiers {
         for row in rows.iter().filter(|row| !extension(row.tuple())) {
-            assert_eq!(tier(row.tuple()), Some(*class), "{}", row.tuple());
+            // Later lists moved the commands on workflow runs to the bot.
+            let moved = actions_runs::TUPLES.contains(&row.tuple());
+            let class = if moved { Tier::Governed } else { *class };
+            assert_eq!(tier(row.tuple()), Some(class), "{}", row.tuple());
         }
     }
     for (tuple, shape) in &newest.canonicalization {
@@ -390,6 +394,97 @@ fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
         &paths.version_high_water,
     ] {
         assert!(!path.exists());
+    }
+}
+
+/// Without a bot the commands on workflow runs stay the person's: refused as
+/// they are, run and audited with the bypass.
+#[test]
+fn commands_on_workflow_runs_in_a_repository_without_a_bot_stay_the_persons() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = empty_computer();
+    let paths = &fixture.paths;
+    owners(paths, Some(&[(REPO, BOT)]));
+    let cancel = format!("repos/{OTHER_REPO}/actions/runs/123/cancel");
+    for (args, command) in [
+        (
+            os(&["run", "cancel", "123", "--repo", OTHER_REPO]),
+            "run cancel",
+        ),
+        (
+            os(&["run", "cancel", "123", "--force", "--repo", OTHER_REPO]),
+            "run cancel",
+        ),
+        (
+            os(&["workflow", "run", "ci.yml", "--repo", OTHER_REPO]),
+            "workflow run",
+        ),
+        (os(&["api", "-X", "POST", &cancel]), "api:POST:"),
+    ] {
+        let (status, native, lines) = run_command(&args);
+        assert_eq!((status, native), (REFUSAL_EXIT_STATUS, false), "{args:?}");
+        assert!(
+            lines[0].starts_with(&format!("gh-shim: gh_shim_unbound_target: `{command}"))
+                && lines[0].contains("re-run with GH_SHIM_BYPASS=operator"),
+            "{lines:?}"
+        );
+        assert_eq!(read_bypass_audit(paths).0.unwrap_or_default().len(), 0);
+
+        let _bypass = Env::set("GH_SHIM_BYPASS", Some(OsStr::new("operator")));
+        assert_eq!(run_command(&args), (0, true, Vec::new()), "{args:?}");
+        let audit = read_bypass_audit(paths).0.unwrap();
+        assert_eq!(audit.len(), 1);
+        assert!(audit[0]["tuple"].as_str().unwrap().starts_with(command));
+        assert_eq!(audit[0]["repository"], OTHER_REPO);
+        fs::remove_file(&paths.bypass_audit).unwrap();
+    }
+}
+
+/// The daemon reads the saved command line again before it sends the request,
+/// with the input that the command read. Both readings must agree.
+#[test]
+fn a_command_on_a_workflow_run_is_read_again_from_its_saved_input() {
+    let _lock = crate::test_env::process_env_lock();
+    let fixture = empty_computer();
+    owners(&fixture.paths, Some(&[(REPO, BOT)]));
+    let url = format!("https://github.com/{REPO}/actions/runs/123");
+    let dispatches = format!("repos/{REPO}/actions/workflows/ci.yml/dispatches");
+    for (args, stdin) in [
+        (os(&["run", "cancel", &url]), ""),
+        (
+            os(&[
+                "workflow", "run", "ci.yml", "--ref", "main", "--json", "--repo", REPO,
+            ]),
+            "{\r\n  \"os\": \"linux\"\r\n}\r\n",
+        ),
+        (
+            os(&["api", "-X", "POST", &dispatches, "--input", "-"]),
+            "{\"ref\": \"main\"}",
+        ),
+    ] {
+        let Classification::Governed { tuple, canonical } =
+            classify(&args, &built_in(), current_platform())
+        else {
+            panic!("{args:?} belongs to the bot");
+        };
+        let version = built_in().manifest_version;
+        let mut stdin = io::Cursor::new(stdin);
+        let (request, inputs) = crate::gh_shim_speech::invocation::record(|| {
+            if is_api_tuple(&tuple) {
+                canonicalize_governed_api_from(&args, &tuple, &canonical, version, &mut stdin)
+            } else {
+                canonicalize_governed_from(&args, &tuple, &canonical, version, &mut stdin)
+            }
+        });
+        let request = attach_invocation(&args, &tuple, request.unwrap(), inputs).unwrap();
+        let invocation = request.invocation.clone().unwrap();
+        let wire = governed_wire_request(&super::super::v22_tests::rung(), BOT, request);
+        let own = snapshot();
+        let checked = validate_speech_policy_for(&own, &own, &wire, &invocation, false);
+        assert!(checked.is_ok(), "{args:?}: {checked:?}");
+        let mut other = wire.clone();
+        other["target"] = json!({"run_id": 124});
+        assert!(validate_speech_policy_for(&own, &own, &other, &invocation, false).is_err());
     }
 }
 

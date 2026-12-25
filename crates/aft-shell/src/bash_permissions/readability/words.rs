@@ -3,7 +3,9 @@ use crate::bash_parse::decode_literal_word;
 use tree_sitter::Node;
 
 pub(super) fn children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..node.child_count()).filter_map(move |index| node.child(index as u32))
+    (0..node.child_count())
+        .take_while(|_| !super::super::scan_limit::expired())
+        .filter_map(move |index| node.child(index as u32))
 }
 
 pub(super) fn fields<'tree>(node: Node<'tree>, field: &str) -> Vec<Node<'tree>> {
@@ -195,6 +197,11 @@ fn parameter(raw: &str) -> bool {
 
 impl Checker<'_> {
     pub(super) fn word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
+        self.check_word(node, local)
+            .or_else(|| super::scan_report::cannot_read(node, self.source))
+    }
+
+    fn check_word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if matches!(node.kind(), "command_name" | "word" | "concatenation") {
             let raw = text(node, self.source);
             if raw.contains('{') {

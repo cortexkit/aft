@@ -11,7 +11,8 @@ use subc_protocol::scope::ScopeStamp;
 
 use super::refusal::{Refusal, SecretRequestInvalidReason};
 use crate::secret::vault::Material;
-use crate::secret::wire::{ApprovalRequest, ReleasedApiKey};
+use crate::secret::vault_card::VaultFault;
+use crate::secret::wire::{ApprovalRequest, FiledCard, ReleasedApiKey};
 
 pub const MAX_COMMAND_BYTES: usize = 2048;
 pub const MAX_WORKDIR_BYTES: usize = 1024;
@@ -472,6 +473,9 @@ pub enum Grant {
 #[derive(Debug)]
 pub enum Answer {
     ApprovalRequired(ApprovalRequest),
+    /// The vault files the approval card itself. If the card is open, repeat
+    /// the same request.
+    CardFiled(FiledCard),
     Granted(Grant),
     NotFound,
     Ambiguous,
@@ -532,6 +536,11 @@ fn decode_material(text: &str) -> Result<Material, Refusal<'static>> {
 /// Decode only the answer to this request, so a released token can never be
 /// mistaken for a sudo password. No reply-supplied detail enters a refusal.
 pub fn decode_answer(request: &Request, bytes: &[u8]) -> Result<Answer, Refusal<'static>> {
+    if let Some(card) = crate::secret::wire::filed_card(bytes)
+        .or_else(|| crate::secret::wire::filed_card_result(bytes))
+    {
+        return Ok(Answer::CardFiled(card));
+    }
     // Explicit null is never an omitted member in either contract.
     // The shape visitor rejects null without retaining string values.
     reject_nulls(bytes)?;
@@ -642,6 +651,51 @@ pub fn decode_answer(request: &Request, bytes: &[u8]) -> Result<Answer, Refusal<
     Ok(Answer::Granted(grant))
 }
 
+/// Why the vault released nothing, for a reply that [`decode_answer`] refused.
+/// It keeps the vault's code only, so the result can be logged.
+pub fn fault(bytes: &[u8]) -> VaultFault {
+    #[derive(Deserialize)]
+    struct Fault {
+        code: WipedText,
+        class: Option<WipedText>,
+        #[serde(default, deserialize_with = "crate::secret::wire::read_reasons")]
+        reason: crate::secret::wire::Reasons,
+    }
+    #[derive(Deserialize)]
+    struct Body {
+        error: Option<Fault>,
+        code: Option<WipedText>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        result: Body,
+    }
+    let body = serde_json::from_slice::<Reply>(bytes)
+        .map(|reply| reply.result)
+        .or_else(|_| serde_json::from_slice::<Body>(bytes));
+    let code = |code: &WipedText| crate::secret::wire::vault_code(&code.0).to_owned();
+    match body {
+        Ok(Body {
+            error: Some(error), ..
+        }) => VaultFault::Refused {
+            code: code(&error.code),
+            transient: error
+                .class
+                .as_ref()
+                .is_some_and(|class| class.0 == "transient"),
+            reason: error.reason.card,
+        },
+        Ok(Body {
+            code: Some(text), ..
+        }) => VaultFault::Refused {
+            code: code(&text),
+            transient: false,
+            reason: None,
+        },
+        _ => VaultFault::UnreadableReply,
+    }
+}
+
 fn reject_nulls(bytes: &[u8]) -> Result<(), Refusal<'static>> {
     struct NonNull;
     impl<'de> Deserialize<'de> for NonNull {
@@ -743,6 +797,8 @@ pub mod fake {
         grants: Vec<GrantState>,
         pending: Vec<Pending>,
         next_id: u64,
+        files_cards: Option<bool>,
+        next_reply: Option<Value>,
     }
 
     #[derive(Default)]
@@ -785,6 +841,27 @@ pub mod fake {
             }
             self.0.lock().unwrap().records.push(record);
             Ok(())
+        }
+
+        /// Behave like a vault that files its cards itself. One that can't
+        /// save a card leaves out the card's id and expiry.
+        pub fn files_cards(&self, saves_them: bool) {
+            self.0.lock().unwrap().files_cards = Some(saves_them);
+        }
+
+        /// The ids of the requests that wait for a person.
+        pub fn open_requests(&self) -> Vec<String> {
+            let state = self.0.lock().unwrap();
+            state
+                .pending
+                .iter()
+                .map(|pending| pending.approval.request_id.clone())
+                .collect()
+        }
+
+        /// Answer the next request with this whole reply.
+        pub fn reply_once(&self, reply: Value) {
+            self.0.lock().unwrap().next_reply = Some(reply);
         }
 
         pub fn approve(&self, id: &str, duration: Duration) -> Result<(), Refusal<'static>> {
@@ -833,6 +910,16 @@ pub mod fake {
             // Selection and the grant check share this lock, just as the real
             // vault selects the unnamed record inside its grant transaction.
             let mut state = self.0.lock().unwrap();
+            if let Some(reply) = state.next_reply.take() {
+                return reply;
+            }
+            let files_cards = state.files_cards;
+            let approval_reply = |approval: &ApprovalRequest| match files_cards {
+                None => approval_reply(approval),
+                Some(false) => json!({"result":{"status":"approval_required"}}),
+                Some(true) => json!({"result":{"status":"approval_required",
+                    "request_id":approval.request_id, "expires_at_ms":approval.expires_at_ms}}),
+            };
             let candidates: Vec<_> = state
                 .records
                 .iter()
@@ -2629,6 +2716,82 @@ mod tests {
             decode_answer(&sudo(), reply).unwrap(),
             Answer::NotFound
         ));
+    }
+
+    #[test]
+    fn a_card_the_vault_filed_reads_for_ssh_git_and_sudo_and_mixed_forms_are_refused() {
+        const ID: &str = "00000000000000000000000001";
+        for request in [sudo(), ssh(ssh_target()).unwrap(), proxy()] {
+            for (result, id, expires) in [
+                (json!({"status":"approval_required"}), None, None),
+                (
+                    json!({"status":"approval_required","request_id":ID,"expires_at_ms":9}),
+                    Some(ID),
+                    Some(9),
+                ),
+                (
+                    json!({"status":"approval_required","later":null}),
+                    None,
+                    None,
+                ),
+            ] {
+                for reply in [json!({"result":result}), result.clone()] {
+                    let Answer::CardFiled(card) =
+                        decode_answer(&request, &serde_json::to_vec(&reply).unwrap()).unwrap()
+                    else {
+                        panic!("{reply}")
+                    };
+                    assert_eq!(card.request_id.as_deref(), id);
+                    assert_eq!(card.expires_at_ms, expires);
+                }
+            }
+            for result in [
+                json!({"status":"approval_required","statement_b64url":"e30"}),
+                json!({"status":"approval_required","statement_b64url":"e30","expires_at_ms":1}),
+                json!({"status":"approval_required","request_id":ID,"statement_b64url":"e30"}),
+                json!({"status":"approval_required","request_id":ID,"statement_b64url":"e30","expires_at_ms":1,"later":1}),
+                json!({"status":"approval_required","request_id":"bad"}),
+                json!({"status":"approval_required","value":"password"}),
+                json!({"status":"approval_required","signature_b64url":"AQ"}),
+            ] {
+                for reply in [json!({"result":result}), result.clone()] {
+                    assert_eq!(
+                        decode_answer(&request, &serde_json::to_vec(&reply).unwrap()).unwrap_err(),
+                        invalid(),
+                        "{reply}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_reply_tells_the_log_a_code_and_nothing_else() {
+        const PRIVATE: &str = "sk-Private-Text";
+        for (reply, code) in [
+            (
+                json!({"result":{"error":{"code":"later_code","class":"transient"}}}),
+                "later_code",
+            ),
+            (
+                json!({"error":{"code":"later_code","class":"permanent"}}),
+                "later_code",
+            ),
+            (
+                json!({"result":{"error":{"code":PRIVATE,"class":"permanent"}}}),
+                "unlisted",
+            ),
+            (
+                json!({"code":"invalid_params","message":PRIVATE}),
+                "invalid_params",
+            ),
+            (json!({"result":{"status":PRIVATE}}), "unreadable_reply"),
+            (json!(PRIVATE), "unreadable_reply"),
+        ] {
+            let fault = fault(&serde_json::to_vec(&reply).unwrap());
+            assert_eq!(fault.code(), code, "{reply}");
+            assert!(!format!("{fault:?}").contains(PRIVATE));
+        }
     }
 
     #[test]

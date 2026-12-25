@@ -101,12 +101,26 @@ impl BgTaskRegistry {
                     // route stays closed. Reuse that connection when possible;
                     // reread the connection file if the daemon itself changed.
                     if client.reopen_route().await.is_err() {
-                        *client = ExecRemoteClient::connect(path, identity).await?;
+                        *client = ExecRemoteClient::connect_shared(path, identity).await?;
                     }
                     Ok::<_, exec::Error>(())
                 });
                 let _ = recovery.wait(point.job_id, reopen).await?;
             }
         }
+    }
+}
+
+impl ReattachBudget {
+    /// Whether [`BgTaskRegistry::attach_remote`] opened this stream after the
+    /// runner acknowledged the job's cancel. Such a stream brings the job's end,
+    /// and attaching once more would only abandon it.
+    pub(super) fn stream_follows_cancel(
+        &self,
+        stream: &exec::RemoteStream,
+        point: Option<&ResumePoint>,
+    ) -> bool {
+        stream.is_attach()
+            && point.is_some_and(|point| self.cancel_acknowledged == Some(point.job_id))
     }
 }

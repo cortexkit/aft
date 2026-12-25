@@ -8,6 +8,7 @@
 //! The list in force is on disk already ([`super::FILE_NAME`]). A second file
 //! exists only while more is known than that list says.
 
+use super::super::automatic::UNWRITTEN_ENV;
 use super::*;
 
 pub(super) const KNOWN_FILE_NAME: &str = "gh-known-bots.json";
@@ -48,10 +49,11 @@ impl Bots {
     /// AFT gives a shell the mark only while it knows a bot. Without a record
     /// here, the two contradict each other, and any repository may have one.
     pub(in crate::gh_shim) fn read(root: &Path) -> Self {
-        let (view, known) = load(root);
-        let known = match known {
-            Known::Never => Known::Lost,
-            known => known,
+        let (view, known) = of_files(&files::Disk::load(root));
+        let known = match (known, Unwritten::of_shell()) {
+            (Known::Never | Known::Lost, _) => Known::Lost,
+            (Known::List(list), Some(unwritten)) => unwritten.known_with(list),
+            (known, None) => known,
         };
         Self { view, known }
     }
@@ -87,6 +89,21 @@ impl Bots {
         }
     }
 
+    /// Only what this list says.
+    pub(in crate::gh_shim) fn of_list(list: &Arc<OwnerList>) -> Self {
+        Self {
+            view: OwnerView::Live(Some(Arc::clone(list))),
+            known: Known::Never,
+        }
+    }
+
+    /// Stands for the names of all repositories with a bot.
+    pub(in crate::gh_shim) fn fingerprint(&self) -> String {
+        let names: BTreeSet<_> = self.names().collect();
+        let names: Vec<_> = names.into_iter().collect();
+        format!("{:x}", Sha256::digest(names.join("\n")))
+    }
+
     /// Only the repositories whose bot can't be used.
     pub(in crate::gh_shim) fn of_unusable(list: &OwnerList) -> Self {
         Self {
@@ -96,6 +113,17 @@ impl Bots {
                 unusable: list.unusable.clone(),
             }))),
             known: Known::Never,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        let listed = match &self.view {
+            OwnerView::Live(Some(list)) => list.generation,
+            _ => 0,
+        };
+        match &self.known {
+            Known::List(list) => listed.max(list.generation),
+            _ => listed,
         }
     }
 
@@ -129,11 +157,89 @@ pub(super) fn any(view: &OwnerView, known: &Known) -> bool {
         }
 }
 
-/// Read both files. Without the second one, everything known is in the first.
-pub(super) fn load(root: &Path) -> (OwnerView, Known) {
-    let path = root.join(FILE_NAME);
-    let view = OwnerView::read(&path);
-    let stored = read(&root.join(KNOWN_FILE_NAME));
+/// The bots that the daemon knew when it started a shell, but couldn't write to
+/// the files yet. The files count alone once they hold a newer list.
+struct Unwritten {
+    generation: u64,
+    /// `None` stands for any repository.
+    names: Option<Vec<String>>,
+}
+
+/// More names than this don't go into the environment of a shell, because the
+/// system limits its size.
+const MAX_UNWRITTEN_NAMES: usize = 8_192;
+const ANY_REPOSITORY: &str = "*";
+
+impl Unwritten {
+    fn of_shell() -> Option<Self> {
+        let value = crate::environment::non_empty_os_var(UNWRITTEN_ENV)?;
+        let value = value.to_string_lossy();
+        let (generation, names) = value.split_once(' ').unwrap_or((&value, ANY_REPOSITORY));
+        Some(Self {
+            generation: generation.parse().unwrap_or(u64::MAX),
+            names: (names != ANY_REPOSITORY)
+                .then(|| names.split(',').map(str::to_string).collect()),
+        })
+    }
+
+    fn known_with(self, on_disk: Arc<OwnerList>) -> Known {
+        if on_disk.generation > self.generation {
+            return Known::List(on_disk);
+        }
+        let Some(names) = self.names else {
+            return Known::Lost;
+        };
+        // Only the names count here, because the shell can't use the bot before
+        // its owner is in the files.
+        let unwritten = OwnerList {
+            generation: self.generation,
+            owners: names
+                .into_iter()
+                .map(|name| (name, String::new()))
+                .collect(),
+            unusable: BTreeMap::new(),
+        };
+        Known::List(Arc::new(joined(&unwritten, &on_disk)))
+    }
+}
+
+impl LiveOwners {
+    /// What a shell that starts now has to know beside the files, as the value
+    /// of [`UNWRITTEN_ENV`].
+    pub(in crate::gh_shim) fn unwritten(&self) -> Option<String> {
+        let state = self.state();
+        if !state.disk.behind {
+            return None;
+        }
+        let bots = |(view, known)| Bots { view, known };
+        let on_disk = bots(of_files(&files::Disk::load(self.path.parent()?)));
+        let on_disk: BTreeSet<_> = on_disk.names().collect();
+        let mine = bots((state.view.clone(), state.known.clone()));
+        let names: BTreeSet<_> = mine
+            .names()
+            .filter(|name| !on_disk.contains(name))
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let mut names = names.into_iter().collect::<Vec<_>>().join(",");
+        if names.len() > MAX_UNWRITTEN_NAMES {
+            names = ANY_REPOSITORY.to_string();
+        }
+        Some(format!("{} {names}", mine.generation()))
+    }
+}
+
+/// What both files say together. Without the second one, everything known is in
+/// the first.
+pub(super) fn of_files(files: &files::Disk) -> (OwnerView, Known) {
+    let view = files.owners.view();
+    let stored = match (&files.known, files.known.list()) {
+        (files::Content::Absent, _) => Known::Never,
+        (_, Some(list)) => Known::List(list),
+        // A damaged file, one in a newer format, or the record of a loss.
+        (_, None) => Known::Lost,
+    };
     let known = match (&view, stored) {
         // The second file exists only while it holds more than the first.
         (OwnerView::Live(Some(list)), Known::List(known))
@@ -144,37 +250,26 @@ pub(super) fn load(root: &Path) -> (OwnerView, Known) {
         // It held more than the first file says, and that can't be read.
         (OwnerView::Live(Some(_)), Known::Lost) => Known::Lost,
         (OwnerView::Live(Some(list)), _) => Known::List(Arc::clone(list)),
-        // A file that is damaged, or in a format this build doesn't know.
-        (_, Known::Never) if !is_absent(&path) && !says_none_was_read(&path) => Known::Lost,
+        (_, Known::Never) if !holds_no_list(&files.owners) => Known::Lost,
         (_, stored) => stored,
     };
     (view, known)
 }
 
-/// Whether the file is intact and says that no list was read yet.
-fn says_none_was_read(path: &Path) -> bool {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<FileRecord>(&bytes).ok())
-        .is_some_and(|record| {
-            record.format_version == FORMAT_VERSION
-                && record.generation.is_none()
-                && record.repositories.is_none()
-        })
-}
-
-/// Only a file that surely isn't there says that nothing was recorded.
-fn is_absent(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-}
-
-pub(super) fn read(path: &Path) -> Known {
-    match OwnerView::read(path) {
-        OwnerView::Live(Some(list)) => Known::List(list),
-        // A damaged file, one in a newer format, or the record of a loss.
-        _ if !is_absent(path) => Known::Lost,
-        _ => Known::Never,
+/// Whether the first file surely isn't there, or is intact and says that no list
+/// was read yet. One that is damaged, or in a format this build doesn't know,
+/// may hold one.
+fn holds_no_list(file: &files::Content) -> bool {
+    match file {
+        files::Content::Absent => true,
+        files::Content::Unreadable => false,
+        files::Content::Bytes(bytes) => {
+            serde_json::from_slice::<FileRecord>(bytes).is_ok_and(|record| {
+                record.format_version == FORMAT_VERSION
+                    && record.generation.is_none()
+                    && record.repositories.is_none()
+            })
+        }
     }
 }
 
@@ -227,6 +322,14 @@ impl State {
         if let (None, OwnerView::Live(Some(list))) = (&self.older, &self.view) {
             self.older = Some((now, Arc::clone(list)));
         }
+    }
+
+    /// A file that can't be read may hold any bot, until the next answer of
+    /// Service Connections.
+    pub(super) fn lose(&mut self) {
+        self.known = Known::Lost;
+        self.older = None;
+        self.read_again = true;
     }
 
     /// Whether an older list has waited long enough to be confirmed.

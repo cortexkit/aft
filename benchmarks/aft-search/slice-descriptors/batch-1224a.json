@@ -1,0 +1,24 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-db/src/lib.rs",
+    "crates/aft-edit/src/lib.rs",
+    "crates/aft-index/src/lib.rs",
+    "crates/aft-index/src/search_state/rerank/onnx.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-shell/src/lib.rs",
+    "crates/aft-tools/src/commands/semantic_search/checkout_gaps.rs",
+    "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs",
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs",
+    "crates/aft-tools/src/commands/semantic_search/meaning_off_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/rerank/tests.rs"
+  ],
+  "note": "Seventh batch: readers confined to one folder may search it, the search model is downloaded with AFT's own TLS settings, one comparison after a file watcher starts, and changes outside search. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
+}

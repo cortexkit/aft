@@ -16,14 +16,19 @@ use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+mod build_job;
+#[cfg(test)]
+mod build_job_tests;
 mod census;
 #[cfg(test)]
 mod tests;
 mod wait_log;
+use build_job::{Limits, Overtaken, Runon};
 pub(super) use census::retained_memory;
 pub(super) use wait_log::BashPhase;
 use wait_log::{Reason, Tool, WaitLog};
 
+// Build-server jobs wait longer for earlier writers; see `build_job`.
 const MAX_WAIT: Duration = Duration::from_secs(2);
 const RECENT_IDLE: Duration = Duration::from_secs(60);
 // Overflow falls back to no-step behavior, without refusing a tool call.
@@ -44,7 +49,7 @@ const UNRECORDED: usize = ACTIVE_CALLS;
 fn changes_files(name: &str, args: &Value) -> Option<bool> {
     Some(match crate::tool_gate::canonical_tool_name(name)? {
         "edit" | "write" | "apply_patch" | "aft_delete" | "aft_move" | "powershell" => true,
-        "bash" => !bash_runs_only_remotely_without_returns(args),
+        "bash" => Runon::of(args).changes_local_files(),
         "ast_grep_replace" => args.get("dryRun").and_then(Value::as_bool) != Some(true),
         "aft_safety" => matches!(
             args.get("op").and_then(Value::as_str),
@@ -55,37 +60,6 @@ fn changes_files(name: &str, args: &Value) -> Option<bool> {
         | "bash_kill" | "bash_write" => false,
         _ => return None,
     })
-}
-
-fn bash_runs_only_remotely_without_returns(args: &Value) -> bool {
-    let Some(args) = args.as_object() else {
-        return false;
-    };
-    // Explicit runon is refused rather than falling back locally. Blank demands
-    // are dropped by shell translation, and implicit routing may run locally.
-    let mut explicit_runon = false;
-    for (key, value) in args {
-        // Shell translation trims argument keys and accepts return_paths as JSON text.
-        match key.trim() {
-            "runon" if !explicit_runon && value.as_str().is_some_and(|s| !s.trim().is_empty()) => {
-                explicit_runon = true;
-            }
-            "runon" => return false,
-            "return_paths" => {
-                let empty = match value {
-                    Value::Null => true,
-                    Value::Array(paths) => paths.is_empty(),
-                    Value::String(text) => serde_json::from_str::<[(); 0]>(text).is_ok(),
-                    _ => false,
-                };
-                if !empty {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    explicit_runon
 }
 
 pub(super) fn shell_starts_in_background(args: &Value) -> bool {
@@ -151,6 +125,10 @@ struct Call {
     tool: Tool,
     writes: bool,
     background_shell: bool,
+    /// A `bash` call that copies its folder to a build server.
+    job: bool,
+    /// The task of a shell command that started on this machine.
+    local_task: Option<Box<str>>,
     handoff: Handoff,
     gate_checked: bool,
 }
@@ -183,7 +161,11 @@ struct Unrecorded {
 struct Waiter {
     frame: DecodedFrame,
     earlier: Vec<u32>,
-    until: Instant,
+    limits: Limits,
+    since: Instant,
+    keepalive_at: Instant,
+    /// See `Call::job`.
+    job: bool,
     owner: RouteIdentity,
     ledger: Option<LedgerCall>,
     log: Option<WaitLog>,
@@ -211,6 +193,8 @@ struct KeyCheck {
     owner: RouteIdentity,
     ledger: LedgerCall,
     until: Instant,
+    /// See `Call::job`.
+    job: bool,
     outcome: Arc<KeyCheckResult>,
 }
 
@@ -269,6 +253,8 @@ pub(super) struct Withdrawal {
 struct WaitCharge {
     session: SessionKey,
     bytes: usize,
+    /// See `Call::job`.
+    job: bool,
 }
 
 pub(super) struct CustodyCompletion {
@@ -318,6 +304,8 @@ struct Registry {
     checks: HashMap<Request, KeyCheck>,
     replays: VecDeque<Withdrawal>,
     withdrawing: HashMap<(super::ProjectRootId, LedgerKey), Vec<WaitCharge>>,
+    /// By job request: earlier calls the job went on without.
+    overtaken: HashMap<Request, (StepKey, Overtaken)>,
 }
 
 fn insert_settled(settled: &mut BTreeSet<u32>, index: u32) -> Option<u32> {
@@ -407,43 +395,46 @@ impl Registry {
                 < ACTIVE_CALLS_PER_SESSION
     }
 
-    fn can_wait(&self, session: &SessionKey, size: usize) -> bool {
-        let in_custody: usize = self.withdrawing.values().map(Vec::len).sum();
-        if self.waiters.len() + self.checks.len() + self.replays.len() + in_custody >= WAITERS
-            || size > WAITER_BYTES_PER_SESSION
-        {
-            return false;
-        }
-        let (mut count, mut local_bytes, mut total_bytes) = (0, size, size);
-        for (request, waiter) in &self.waiters {
-            let bytes = waiter.frame.frame.body.len();
-            total_bytes += bytes;
-            if &self.calls[request].step.0 == session {
-                count += 1;
-                local_bytes += bytes;
-            }
-        }
-        for check in self.checks.values() {
-            let bytes = check.frame.frame.body.len();
-            total_bytes += bytes;
-            if &SessionKey::of(&check.owner) == session {
-                count += 1;
-                local_bytes += bytes;
-            }
-        }
-        for charge in self
+    /// Whether the session may have one more call held here. Build-server jobs
+    /// wait much longer than other calls, so they are counted apart: they never
+    /// use up the room of the others, and each one the registry can track may
+    /// wait.
+    fn can_wait(&self, session: &SessionKey, size: usize, job: bool) -> bool {
+        let (session_limit, limit) = if job {
+            (ACTIVE_CALLS_PER_SESSION, ACTIVE_CALLS)
+        } else {
+            (WAITERS_PER_SESSION, WAITERS)
+        };
+        let waiters = self.waiters.iter().map(|(request, waiter)| {
+            let own = &self.calls[request].step.0 == session;
+            (waiter.job, own, waiter.frame.frame.body.len())
+        });
+        let checks = self.checks.values().map(|check| {
+            let own = &SessionKey::of(&check.owner) == session;
+            (check.job, own, check.frame.frame.body.len())
+        });
+        let charges = self
             .withdrawing
             .values()
             .flatten()
             .chain(self.replays.iter().map(|claim| &claim.charge))
+            .map(|charge| (charge.job, &charge.session == session, charge.bytes));
+        let (mut count, mut total) = (0, 0);
+        let (mut local_bytes, mut total_bytes) = (size, size);
+        for (_, own, bytes) in waiters
+            .chain(checks)
+            .chain(charges)
+            .filter(|(held_job, ..)| *held_job == job)
         {
-            total_bytes += charge.bytes;
-            if &charge.session == session {
+            total += 1;
+            total_bytes += bytes;
+            if own {
                 count += 1;
-                local_bytes += charge.bytes;
+                local_bytes += bytes;
             }
         }
-        count < WAITERS_PER_SESSION
+        total < limit
+            && count < session_limit
             && local_bytes <= WAITER_BYTES_PER_SESSION
             && total_bytes <= WAITER_BYTES
     }
@@ -508,6 +499,7 @@ impl Registry {
         shrink_sparse(&mut self.unrecorded);
         shrink_sparse(&mut self.checks);
         shrink_sparse(&mut self.withdrawing);
+        shrink_sparse(&mut self.overtaken);
         if self.replays.capacity() > 64 && self.replays.capacity() / 4 > self.replays.len() {
             self.replays.shrink_to((self.replays.len() * 2).max(16));
         }
@@ -546,6 +538,7 @@ impl Registry {
             self.observe_position(&call.step, forgotten, now, Reason::Forgotten);
         }
         self.observe_position(&call.step, call.index, now, why);
+        self.finish_overtaken(&call.step, call.index);
         true
     }
 
@@ -587,6 +580,7 @@ impl Registry {
         };
         self.settle_position(step.clone(), index, now);
         self.observe_position(&step, index, now, why);
+        self.finish_overtaken(&step, index);
         true
     }
 
@@ -783,7 +777,8 @@ impl StepOrder {
     ) -> Admission {
         let request = request(&frame.frame);
         let now = Instant::now();
-        let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
+        let limits = Limits::of(&frame);
+        let job = build_job::is_job(&frame);
         registry.expire(now);
         let existing = registry.calls.get(&request);
         if existing.is_some_and(|call| call.gate_checked || !gate) {
@@ -796,11 +791,16 @@ impl StepOrder {
             .copied()
             .filter(|index| step.done.binary_search(index).is_err())
             .collect();
-        let ready = !gate || now >= until || registry.ready(&key, &earlier, writes);
-        if (existing.is_none() && !registry.can_track(&key))
-            || (!ready && !registry.can_wait(&key.0, frame.frame.body.len()))
-        {
-            if existing.is_none() {
+        let settled = !gate || registry.ready(&key, &earlier, writes);
+        let ready = settled || registry.limit_reached(&key, &earlier, limits, now);
+        let existing = existing.is_some();
+        let untracked = !existing && !registry.can_track(&key);
+        let goes_on = ready || untracked || !registry.can_wait(&key.0, frame.frame.body.len(), job);
+        if job && goes_on && !settled {
+            registry.note_overtaken(request, &key, &earlier);
+        }
+        if untracked || (goes_on && !ready) {
+            if !existing {
                 let tool = frame
                     .body()
                     .ok()
@@ -845,6 +845,8 @@ impl StepOrder {
                     tool,
                     writes,
                     background_shell,
+                    job,
+                    local_task: None,
                     handoff: Handoff::default(),
                     gate_checked: gate,
                 },
@@ -868,12 +870,16 @@ impl StepOrder {
                 log.observe_tools(registry, &key, writes);
                 log
             });
+            let keepalive_at = build_job::first_keepalive(&frame);
             registry.waiters.insert(
                 request,
                 Waiter {
                     frame,
                     earlier,
-                    until,
+                    limits,
+                    since: now,
+                    keepalive_at,
+                    job,
                     owner: owner.clone(),
                     ledger,
                     log,
@@ -882,6 +888,8 @@ impl StepOrder {
             Admission::Wait
         };
         registry.observe_arrival(&key, step.index, now, request, new_request);
+        // An earlier call that arrives late may turn out to change no files.
+        registry.finish_overtaken(&key, step.index);
         admission
     }
 
@@ -923,8 +931,9 @@ impl StepOrder {
         ledger: LedgerCall,
     ) -> Result<Arc<KeyCheckResult>, DecodedFrame> {
         let until = Instant::from_std(frame.phase_trace.received_at()) + MAX_WAIT;
+        let job = build_job::is_job(&frame);
         let mut registry = self.registry.lock().unwrap();
-        if !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len()) {
+        if !registry.can_wait(&SessionKey::of(owner), frame.frame.body.len(), job) {
             return Err(frame);
         }
         let outcome = Arc::new(KeyCheckResult::default());
@@ -936,6 +945,7 @@ impl StepOrder {
                 owner: owner.clone(),
                 ledger,
                 until,
+                job,
                 outcome: outcome.clone(),
             },
         );
@@ -1033,7 +1043,9 @@ impl StepOrder {
                 let ready = registry.waiters.iter().find_map(|(&request, waiter)| {
                     let call = &registry.calls[&request];
                     let settled = registry.ready(&call.step, &waiter.earlier, call.writes);
-                    (settled || now >= waiter.until).then_some((request, !settled))
+                    let goes_on = settled
+                        || registry.limit_reached(&call.step, &waiter.earlier, waiter.limits, now);
+                    goes_on.then_some((request, !settled))
                 });
                 if let Some((request, timed_out)) = ready {
                     let why = if timed_out {
@@ -1043,11 +1055,22 @@ impl StepOrder {
                     };
                     // This is the dispatch boundary of the gate. A competing
                     // withdraw can claim only a waiter that is still in the map.
-                    let frame = registry
+                    let mut waiter = registry
                         .release_waiter(request, now, why)
-                        .expect("ready step waiter")
-                        .frame;
+                        .expect("ready step waiter");
                     registry.calls[&request].tool.phase(BashPhase::Starting);
+                    if waiter.job {
+                        let key = registry.calls[&request].step.clone();
+                        if timed_out {
+                            registry.note_overtaken(request, &key, &waiter.earlier);
+                        }
+                        // The step may have been idle for the whole wait. Keep
+                        // it, so the calls the job overtook are still followed.
+                        registry.steps.get_mut(&key).expect("waiting step").touched = now;
+                        let held = now.saturating_duration_since(waiter.since);
+                        waiter.frame.phase_trace.note_step_wait(held);
+                    }
+                    let frame = waiter.frame;
                     return ReadyFrame {
                         frame,
                         resume: Resume::Allowed,
@@ -1056,7 +1079,7 @@ impl StepOrder {
                 registry
                     .waiters
                     .values()
-                    .map(|waiter| waiter.until)
+                    .map(|waiter| waiter.limits.next(now))
                     .chain(registry.checks.values().map(|check| check.until))
                     .chain(
                         registry
@@ -1122,6 +1145,9 @@ impl StepOrder {
         } else {
             Reason::Terminal
         };
+        if let Some((_, record)) = registry.overtaken.get_mut(&request) {
+            record.answered();
+        }
         let settled = !handed_off && registry.settle(request, now, why);
         if settled {
             self.changed.notify_one();
@@ -1150,11 +1176,9 @@ impl StepOrder {
         background: bool,
         task_id: &str,
     ) {
-        if !background && !cfg!(test) && !log::log_enabled!(log::Level::Info) {
-            return;
-        }
         let mut registry = self.registry.lock().unwrap();
         let request = (route, corr);
+        registry.local_shell_started(request, task_id);
         registry.shell_phase(request, BashPhase::Running, Some(task_id));
         if background
             && registry
@@ -1271,6 +1295,7 @@ impl StepOrder {
                         .remove(&self::request(&request.frame))
                         .expect("claimed session"),
                     bytes: request.frame.body.len(),
+                    job: build_job::is_job(&request),
                 },
                 request,
             })
@@ -1376,6 +1401,11 @@ impl StepOrder {
         registry
             .unrecorded
             .retain(|request, entry| request.0 != route || entry.handoff.handed_off);
+        for (request, (_, record)) in &mut registry.overtaken {
+            if request.0 == route {
+                record.answered();
+            }
+        }
         let now = Instant::now();
         for (step, index) in forgotten {
             registry.observe_position(&step, index, now, Reason::Forgotten);

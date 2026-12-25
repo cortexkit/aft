@@ -10,12 +10,12 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use secret_rules::location::{
     evaluate_request_with_connect, HeaderField, LabelOutcome, Location, RequestView,
 };
-use secret_rules::material::{check_admissible, encode_for_location};
+use secret_rules::material::{check_admissible, encode_for_location, MaterialRefusal};
 use secret_rules::target::{authority_matches_connect, normalize_request_target, ConnectAuthority};
 use zeroize::Zeroizing;
 
 use super::diagnostics::{
-    log_approval_refusal, log_refusal, refusal_line, scrubbed_refusal_body, Reason, Refusal,
+    log_approval_refusal, refusal_line, scrubbed_refusal_body, Reason, Refusal,
 };
 use super::unfilled::{named_in_head, Cause};
 use super::{full, refusal, Body, State};
@@ -69,9 +69,8 @@ pub(super) async fn forward(
             &error.label
         };
         if !error.unfilled.is_empty() {
-            let cause = unfilled_cause(&state, &authority);
-            for label in &error.unfilled {
-                state.key_unfilled(label, &authority.host, cause, false);
+            for (label, cause) in &error.unfilled {
+                state.key_unfilled(label, &authority.host, *cause, false);
             }
         } else if let Some(outcome) = error.outcome {
             log_approval_refusal(
@@ -81,9 +80,18 @@ pub(super) async fn forward(
                 &authority.host,
                 error.approval.as_ref(),
                 Some(outcome),
+                None,
             );
         } else {
-            log_refusal(&state, error.reason, label, &authority.host);
+            log_approval_refusal(
+                &state,
+                error.reason,
+                label,
+                &authority.host,
+                None,
+                None,
+                error.vault_code.as_deref(),
+            );
         }
         if result.is_err() {
             audit.refused_for(&error.label);
@@ -263,10 +271,10 @@ async fn prepare_and_send(
     }
     drop(structure);
     let mut budget = state.approvals.budget();
-    // Finish verified TLS before any releasing call. Approval waits reconnect
-    // before their retry; no socket held across a phone wait authorizes a send.
-    let initial = connect_upstream(authority, state, ws).await?;
-    let reconnected = tokio::sync::Mutex::new(Vec::new());
+    // Finish verified TLS before any releasing call. Approval waits check or
+    // renew the connection before each further ask, because every ask can
+    // release a key: the target must then be ready to take the request.
+    let upstream = ReadyUpstream::new(connect_upstream(authority, state, ws).await?);
     let approval_metadata = std::sync::Mutex::new(std::collections::HashMap::new());
     // Set once a key that a header or the target needs can't be filled in.
     let refusing = AtomicBool::new(false);
@@ -274,7 +282,7 @@ async fn prepare_and_send(
     for label in &labels {
         audit.mention(label);
         let addressed = &addressed;
-        let reconnected = &reconnected;
+        let upstream = &upstream;
         let approval_metadata = &approval_metadata;
         let refusing = &refusing;
         let (target, headers) = (&target, &parts.headers);
@@ -304,30 +312,33 @@ async fn prepare_and_send(
                         |key| {
                             state
                                 .install(label, key)
-                                .map_err(|_| crate::secret::requests::UseError::KeyNotUsable)
+                                .map_err(|_| key_not_installed(label, key))
                         },
-                        || async {
-                            let connection = connect_upstream(authority, state, ws)
+                        |needed| async move {
+                            let renewed = upstream
+                                .renew(needed, Upstream::is_closed, || {
+                                    connect_upstream(authority, state, ws)
+                                })
                                 .await
                                 .map_err(|_| crate::secret::requests::UseError::HostNotReached)?;
-                            state.approvals.activity().record_activity();
-                            reconnected.lock().await.push(connection);
+                            if renewed {
+                                state.approvals.activity().record_activity();
+                            }
                             Ok(())
                         },
                         |metadata| {
                             let mut entries = approval_metadata
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if metadata.granted {
-                                entries.remove(label);
-                            } else {
-                                entries.insert(label.clone(), metadata);
-                            }
+                            match metadata {
+                                Some(metadata) => entries.insert(label.clone(), metadata),
+                                None => entries.remove(label),
+                            };
                         },
                     )
                     .await
             } else {
-                Ok(crate::secret::UseAnswer::NotFound)
+                Ok(crate::secret::UseAnswer::NotFound(None))
             };
             (label, answer)
         });
@@ -363,8 +374,13 @@ async fn prepare_and_send(
                 if refusing.load(Ordering::Acquire) => continue,
         };
         unsettled.retain(|name| name != label);
-        if matches!(answer, Ok(crate::secret::UseAnswer::NotFound)) {
-            unfilled.push(label.clone());
+        if let Ok(crate::secret::UseAnswer::NotFound(reason)) = answer {
+            let cause = if state.is_https_port(authority.port) {
+                Cause::NoKey(reason)
+            } else {
+                Cause::Port(authority.port)
+            };
+            unfilled.push((label.clone(), cause));
             if named_in_head(&target, &parts.headers, label) {
                 refusing.store(true, Ordering::Release);
             }
@@ -411,11 +427,14 @@ async fn prepare_and_send(
             Err(crate::secret::requests::UseError::KeyNotUsable) => {
                 return Err(Refusal::for_label(Reason::MaterialInvalid, label))
             }
+            Err(crate::secret::requests::UseError::KeyTooShort) => {
+                return Err(Refusal::for_label(Reason::MaterialTooShort, label))
+            }
             Err(crate::secret::requests::UseError::HostNotReached) => {
                 return Err(Refusal::for_label(Reason::UpstreamConnect, label))
             }
             Err(crate::secret::requests::UseError::NotReleased) => {
-                return Err(Refusal::for_label(Reason::VaultUnavailable, label))
+                return Err(Refusal::vault_unavailable(label, "approval_required"))
             }
             Err(_) => {
                 let metadata = approval_metadata
@@ -469,23 +488,28 @@ async fn prepare_and_send(
                     return Err(Refusal::for_label(Reason::LocationMismatch, label));
                 }
                 check_admissible(material.expose(), label, &rule.location)
-                    .map_err(|_| Refusal::for_label(Reason::MaterialInvalid, label))?;
+                    .map_err(|refusal| Refusal::for_label(material_reason(refusal), label))?;
                 state
                     .install(label, material.expose())
                     .map_err(|_| Refusal::for_label(Reason::MaterialInstall, label))?;
                 rules.push(rule);
                 materials.push(Some(material));
             }
-            _ => return Err(Refusal::for_label(Reason::VaultUnavailable, label)),
+            crate::secret::UseAnswer::Failed(fault) => {
+                return Err(Refusal::vault_unavailable(label, fault.code()))
+            }
+            _ => {
+                return Err(Refusal::vault_unavailable(
+                    label,
+                    crate::secret::VaultFault::NoRoute.code(),
+                ))
+            }
         }
     }
     if refusing.load(Ordering::Acquire) {
-        unfilled.sort_by_key(|label| labels.iter().position(|known| known == label));
-        let reason = match unfilled_cause(state, authority) {
-            Cause::NoKey => Reason::KeyNotFilled,
-            Cause::Port(_) => Reason::HttpsPortOnly,
-        };
-        let mut refusal = Refusal::for_label(reason, &unfilled[0]);
+        unfilled.sort_by_key(|(label, _)| labels.iter().position(|known| known == label));
+        let (label, cause) = &unfilled[0];
+        let mut refusal = Refusal::for_label(cause.reason(), label);
         refusal.unfilled = unfilled;
         return Err(refusal);
     }
@@ -519,7 +543,7 @@ async fn prepare_and_send(
     // Earlier releases belong only to this request and are already spent: any
     // later refusal or deadline drops them without sending or reusing them.
     drop(pending);
-    let upstream = reconnected.into_inner().pop().unwrap_or(initial);
+    let upstream = upstream.into_inner();
     let http2 = matches!(&upstream, Upstream::Http2(_));
     let response = {
         let _gate = state.material_gate.lock();
@@ -537,8 +561,9 @@ async fn prepare_and_send(
                     .as_ref()
                     .ok_or_else(|| Refusal::new(Reason::MaterialInvalid))?;
                 let encoded = Zeroizing::new(
-                    encode_for_location(material.expose(), &rule.label, &rule.location)
-                        .map_err(|_| Refusal::for_label(Reason::MaterialInvalid, &rule.label))?,
+                    encode_for_location(material.expose(), &rule.label, &rule.location).map_err(
+                        |refusal| Refusal::for_label(material_reason(refusal), &rule.label),
+                    )?,
                 );
                 match &rule.location {
                     Location::Query(_) => query_edits.push((*byte_start, *byte_end, encoded)),
@@ -656,20 +681,31 @@ async fn prepare_and_send(
             state.key_filled(&rule.label, &authority.host);
         }
     }
-    let cause = unfilled_cause(state, authority);
-    for label in &unfilled {
-        state.key_unfilled(label, &authority.host, cause, true);
+    for (label, cause) in &unfilled {
+        state.key_unfilled(label, &authority.host, *cause, true);
     }
     super::response::forward(response, state.clone(), client_upgrade, lease)
         .await
         .map_err(|_| Refusal::new(Reason::ResponseInvalid))
 }
 
-fn unfilled_cause(state: &State, authority: &ConnectAuthority) -> Cause {
-    if state.is_https_port(authority.port) {
-        Cause::NoKey
-    } else {
-        Cause::Port(authority.port)
+/// Only the length rule has its own reason: it is the one that the person can
+/// act on, with a longer key.
+fn material_reason(refusal: MaterialRefusal) -> Reason {
+    match refusal {
+        MaterialRefusal::TooShort => Reason::MaterialTooShort,
+        MaterialRefusal::Empty
+        | MaterialRefusal::SubstringOfPlaceholder
+        | MaterialRefusal::NonVisibleHeaderByte => Reason::MaterialInvalid,
+    }
+}
+
+/// Why the proxy couldn't prepare to hide this key. Asks the rules that apply
+/// to every location, because a key is hidden before its location is known.
+fn key_not_installed(label: &str, key: &[u8]) -> crate::secret::requests::UseError {
+    match check_admissible(key, label, &Location::Query(String::new())) {
+        Err(MaterialRefusal::TooShort) => crate::secret::requests::UseError::KeyTooShort,
+        _ => crate::secret::requests::UseError::KeyNotUsable,
     }
 }
 
@@ -811,11 +847,58 @@ pub(super) enum Upstream {
     Http2(hyper::client::conn::http2::SendRequest<Body>),
 }
 
+/// How old a connection may be when an ask can release a key. The connection
+/// closes after 30 idle seconds, and one ask can take 15 seconds, so half of
+/// that time keeps it open until the key arrives.
+const READY_AGE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The one connection a request will use, shared by all of its keys.
+struct ReadyUpstream<C>(tokio::sync::Mutex<(C, tokio::time::Instant)>);
+
+impl<C> ReadyUpstream<C> {
+    fn new(connection: C) -> Self {
+        Self(tokio::sync::Mutex::new((
+            connection,
+            tokio::time::Instant::now(),
+        )))
+    }
+
+    /// Open another connection if the current one can't be used, and say
+    /// whether it did.
+    async fn renew<Fut: std::future::Future<Output = Result<C, Refusal>>>(
+        &self,
+        needed: crate::secret::requests::Connection,
+        closed: impl Fn(&C) -> bool,
+        open: impl FnOnce() -> Fut,
+    ) -> Result<bool, Refusal> {
+        let mut current = self.0.lock().await;
+        if needed == crate::secret::requests::Connection::Fresh
+            && !closed(&current.0)
+            && current.1.elapsed() < READY_AGE
+        {
+            return Ok(false);
+        }
+        *current = (open().await?, tokio::time::Instant::now());
+        Ok(true)
+    }
+
+    fn into_inner(self) -> C {
+        self.0.into_inner().0
+    }
+}
+
 pub(super) type Reply = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Response<Incoming>, hyper::Error>> + Send>,
 >;
 
 impl Upstream {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Http1(sender) => sender.is_closed(),
+            Self::Http2(sender) => sender.is_closed(),
+        }
+    }
+
     pub(super) fn http2(&self) -> bool {
         matches!(self, Self::Http2(_))
     }
@@ -882,5 +965,33 @@ pub(super) async fn connect_upstream(
             let _ = connection.with_upgrades().await;
         });
         Ok(Upstream::Http1(sender))
+    }
+}
+
+#[cfg(test)]
+mod ready_upstream_tests {
+    use super::*;
+    use crate::secret::requests::Connection;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_can_close_before_the_key_arrives_is_replaced() {
+        let slot = ReadyUpstream::new(0);
+        let renew = |needed, closed: bool, next: i32| {
+            slot.renew(needed, move |_| closed, move || async move { Ok(next) })
+        };
+        // Asking every two seconds doesn't open a connection each time.
+        for _ in 0..7 {
+            tokio::time::advance(Duration::from_secs(2)).await;
+            assert!(!renew(Connection::Fresh, false, 9).await.ok().unwrap());
+        }
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(renew(Connection::Fresh, false, 1).await.ok().unwrap());
+        assert!(!renew(Connection::Fresh, false, 9).await.ok().unwrap());
+        assert!(renew(Connection::Fresh, true, 2).await.ok().unwrap());
+        assert!(renew(Connection::New, false, 3).await.ok().unwrap());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(renew(Connection::Fresh, false, 4).await.ok().unwrap());
+        assert_eq!(slot.into_inner(), 4);
     }
 }

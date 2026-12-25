@@ -1,0 +1,27 @@
+{
+  "op": "shell.scan",
+  "status": "ok",
+  "data": {
+    "format": "shell-scan/v1",
+    "shell": "posix",
+    "project": "/home/ada/shop",
+    "cwd": "/home/ada/shop",
+    "readable": true,
+    "commands": [
+      {
+        "text": "make > /home/ada/archive/build.log",
+        "argv": [
+          "make"
+        ]
+      }
+    ],
+    "outside": [
+      {
+        "path": "/home/ada/archive/build.log",
+        "access": "write",
+        "of": "path"
+      }
+    ],
+    "unreadable": []
+  }
+}

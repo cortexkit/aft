@@ -131,6 +131,7 @@ pub(super) fn append_ending_notices(
     if metadata.app_launch_blocked {
         app_launch_block::append_notice(output_preview, trailer.as_deref());
     }
+    secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
     secret_custody::append_lines(output_preview, &metadata.saved_key_lines, envelope);
 }
 

@@ -138,7 +138,10 @@ mod tests {
 
     fn bind(principal: &Option<Principal>, harness: &str, capabilities: &[String]) {
         let (reply, _) = bind_answer(principal, harness, capabilities);
-        if matches!(principal, Some(Principal::Direct)) {
+        if matches!(
+            principal,
+            Some(Principal::Direct | Principal::Reserved { .. })
+        ) {
             let decoded: ModuleControlResponse = serde_json::from_slice(&reply.body).unwrap();
             assert!(matches!(
                 decoded,
@@ -150,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn management_bind_requires_the_catalog_display_declaration() {
+    fn management_bind_for_displays_requires_the_catalog_display_declaration() {
         let entry = |id: &str, provides: Vec<&str>| -> subc_client_rs::CatalogEntry {
             serde_json::from_value(json!({
                 "module_id": id, "roles": [], "control_ops": [],
@@ -174,19 +177,15 @@ mod tests {
             let reader = rich_ui::display::declared_display(&modules);
             aft_engine::test_bridge::display_data::with_test_reader(reader.as_deref(), || {
                 let (reply, route) = bind_answer(&other, "other-module", &[]);
-                assert_eq!(reply.header.ty, FrameType::Error);
-                let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
-                assert_eq!(error.code, "route_refused");
-                assert_eq!(
-                    error.message,
-                    "AFT management routes require a first-party principal"
-                );
-                assert!(route.is_none());
+                assert_eq!(reply.header.ty, FrameType::Response);
+                let route = route.expect("a local module gets a route for shell.scan");
+                assert!(route.admission == ManagementAdmission::ShellScanOnly);
 
                 let (reply, route) = bind_answer(&display, "display-module", &[]);
                 if reader.is_none() {
-                    assert_eq!(reply.header.ty, FrameType::Error);
-                    assert!(route.is_none());
+                    assert_eq!(reply.header.ty, FrameType::Response);
+                    let route = route.expect("a local module gets a route for shell.scan");
+                    assert!(route.admission == ManagementAdmission::ShellScanOnly);
                     return;
                 }
                 assert_eq!(reply.header.ty, FrameType::Response);
@@ -226,6 +225,71 @@ mod tests {
                 .code,
             "flow_scope_not_supported"
         );
+    }
+
+    #[test]
+    fn a_module_route_serves_shell_scan_and_no_other_management_operation() {
+        let module = Some(Principal::Reserved {
+            module_id: "house-rules".into(),
+        });
+        let (_, route) = bind_answer(&module, "house-rules", &[]);
+        let route = route.expect("a local module gets a route for shell.scan");
+        assert!(route.admission == ManagementAdmission::ShellScanOnly);
+        assert_eq!(route.folder.as_deref(), Some(Path::new(".")));
+        let mut operations = 0;
+        for role in manifest::build_manifest().provides {
+            let subc_protocol::manifest::ProviderRole::ManagementSurface {
+                operations: declared,
+                ..
+            } = role
+            else {
+                continue;
+            };
+            for op in declared {
+                operations += 1;
+                for key in ["op", "name", "method"] {
+                    let admitted =
+                        admit_management_flow_request(&route, Some(&json!({ key: op.name })));
+                    assert_eq!(
+                        admitted.is_ok(),
+                        key == "op" && op.name == shell_scan::OPERATION,
+                        "{key}: {}",
+                        op.name
+                    );
+                    if let Err(error) = admitted {
+                        assert_eq!(error.code, "route_not_admitted", "{key}: {}", op.name);
+                    }
+                }
+                // A second name in the same request opens nothing either.
+                if op.name != shell_scan::OPERATION {
+                    let both = json!({"op": shell_scan::OPERATION, "name": op.name});
+                    assert!(admit_management_flow_request(&route, Some(&both)).is_err());
+                }
+            }
+        }
+        assert!(operations > 20, "the manifest lists AFT's operations");
+        assert!(admit_management_flow_request(&route, None).is_err());
+        assert!(admit_management_flow_request(&route, Some(&json!({"op": "tool.call"}))).is_err());
+    }
+
+    #[test]
+    fn remote_mcp_and_unproven_callers_get_no_shell_scan_route() {
+        let module = Some(Principal::Reserved {
+            module_id: "house-rules".into(),
+        });
+        for (principal, harness) in [
+            (&module, "fed:phone"),
+            (&module, "mcp:some-client"),
+            (&Some(Principal::Unverified), "house-rules"),
+            (&None, "house-rules"),
+            (&Some(Principal::Direct), "fed:phone"),
+        ] {
+            let (reply, route) = bind_answer(principal, harness, &[]);
+            assert_eq!(reply.header.ty, FrameType::Error, "{principal:?} {harness}");
+            let error: ErrorBody = serde_json::from_slice(&reply.body).unwrap();
+            assert_eq!(error.code, "route_refused", "{principal:?} {harness}");
+            assert!(route.is_none());
+        }
     }
 
     #[test]

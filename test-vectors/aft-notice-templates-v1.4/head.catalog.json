@@ -1,6 +1,6 @@
 {
-  "generation": "ad83654e04f88bda7be1e044a0e011923763a5200fc2a6dc778088209ea45f19",
-  "catalog_digest": "ad83654e04f88bda7be1e044a0e011923763a5200fc2a6dc778088209ea45f19",
+  "generation": "83fe0f2cb95df3ab715b9d536fc2afa0c3c2b2d6d5fb822500ea852ce1ba3053",
+  "catalog_digest": "83fe0f2cb95df3ab715b9d536fc2afa0c3c2b2d6d5fb822500ea852ce1ba3053",
   "tools": [
     {
       "remote": true,
@@ -10,10 +10,6 @@
       "modes": [
         "classic",
         "codemode"
-      ],
-      "result_ops": [
-        "prepend",
-        "append"
       ],
       "result_format": "tool-result/v1",
       "execution_mode": "mutating",
@@ -92,10 +88,6 @@
         "classic",
         "codemode",
         "flow"
-      ],
-      "result_ops": [
-        "prepend",
-        "append"
       ],
       "result_format": "tool-result/v1",
       "execution_mode": "pure",

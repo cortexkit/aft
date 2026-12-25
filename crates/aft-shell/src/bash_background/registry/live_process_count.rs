@@ -14,6 +14,7 @@ impl BgTaskRegistry {
                         .ok()
                         .and_then(|state| state.metadata.child_pid)
                 })
+                .chain(tasks.compacted().filter_map(|entry| entry.child_pid))
                 .collect::<Vec<_>>()
         }) else {
             return 0;

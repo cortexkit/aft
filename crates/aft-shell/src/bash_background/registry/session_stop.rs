@@ -24,7 +24,7 @@ pub struct SessionStopEntry {
 }
 
 impl SessionStopEntry {
-    fn for_task(
+    pub(super) fn for_task(
         metadata: &PersistedTask,
         secrets: Option<&crate::log_redact::SecretValues>,
     ) -> Self {
@@ -70,7 +70,8 @@ impl SessionStopEntry {
 /// A task selected by the principal, harness and session recorded at launch.
 pub struct SessionStopTask {
     registry: BgTaskRegistry,
-    task: Arc<BgTask>,
+    /// `None` for a task held as a compact entry, which has nothing to stop.
+    task: Option<Arc<BgTask>>,
     owner: TaskIdentity,
     already_finished: bool,
     pub display: SessionStopEntry,
@@ -83,8 +84,10 @@ impl SessionStopTask {
 
     pub fn stop_with_remote_claim(self, preclaimed: bool) -> SessionStopOutcome {
         use SessionStopOutcome::*;
-        if self
-            .task
+        let Some(task) = self.task.clone() else {
+            return AlreadyFinished;
+        };
+        if task
             .lock_state()
             .is_ok_and(|state| local_fate_unknown(&state.metadata))
         {
@@ -94,10 +97,8 @@ impl SessionStopTask {
             return AlreadyFinished;
         }
         let _owner = crate::bash_background::task_identity_scope(Some(self.owner.clone()));
-        let owns_remote_cancel = preclaimed || self.claim_remote_cancel();
-        let killed = self
-            .registry
-            .kill(&self.task.task_id, &self.task.session_id);
+        let owns_remote_cancel = preclaimed || self.claim_remote_cancel(&task);
+        let killed = self.registry.kill(&task.task_id, &task.session_id);
         match killed {
             Ok(snapshot) => {
                 if self.display.kind == SessionStopKind::RemoteBuild {
@@ -107,7 +108,7 @@ impl SessionStopTask {
                 }
                 #[cfg(unix)]
                 if self.display.kind == SessionStopKind::RemoteBuild
-                    && self.task.lock_state().is_ok_and(|state| {
+                    && task.lock_state().is_ok_and(|state| {
                         state
                             .metadata
                             .remote
@@ -137,28 +138,30 @@ impl SessionStopTask {
                 }
             }
             Err(error) => {
-                log::debug!("session stop task {}: {error}", self.task.task_id);
+                log::debug!("session stop task {}: {error}", task.task_id);
                 Unconfirmed
             }
         }
     }
 
-    fn claim_remote_cancel(&self) -> bool {
+    fn claim_remote_cancel(&self, task: &Arc<BgTask>) -> bool {
         #[cfg(unix)]
         if self.display.kind == SessionStopKind::RemoteBuild {
             // Save the owed cancel before the runner confirms it, so a new
             // AFT process can retry even if the project never opens again.
-            return match self.registry.claim_session_stop_cancel(&self.task) {
+            return match self.registry.claim_session_stop_cancel(task) {
                 Ok(first) => first,
                 Err(error) => {
                     log::warn!(
                         "session stop could not record remote cancel for {}: {error}",
-                        self.task.task_id
+                        task.task_id
                     );
                     false
                 }
             };
         }
+        #[cfg(not(unix))]
+        let _ = task;
         false
     }
 }
@@ -212,6 +215,26 @@ impl BgTaskRegistry {
         raw_harness: &str,
         cutoff: u64,
     ) -> Vec<SessionStopTask> {
+        let compacted = self
+            .compact_tasks_where(|entry| {
+                entry.origin.launching_identity.as_ref() == Some(owner)
+                    && entry.origin.session_id == owner.session
+                    && entry
+                        .origin
+                        .raw_harness
+                        .as_deref()
+                        .unwrap_or(&owner.harness)
+                        == raw_harness
+                    && entry.started_at <= cutoff
+            })
+            .into_iter()
+            .map(|entry| SessionStopTask {
+                registry: self.clone(),
+                task: None,
+                owner: owner.clone(),
+                already_finished: true,
+                display: entry.stop_entry(),
+            });
         self.task_arcs()
             .into_iter()
             .filter_map(|task| {
@@ -233,12 +256,13 @@ impl BgTaskRegistry {
                 drop(state);
                 Some(SessionStopTask {
                     registry: self.clone(),
-                    task,
+                    task: Some(task),
                     owner: owner.clone(),
                     already_finished,
                     display,
                 })
             })
+            .chain(compacted)
             .collect()
     }
 
@@ -331,7 +355,7 @@ impl BgTaskRegistry {
                 if live
                     .iter()
                     .chain(&recovered)
-                    .any(|other| other.task(&metadata.task_id).is_some())
+                    .any(|other| other.holds_registered_task(&metadata.task_id))
                 {
                     continue;
                 }

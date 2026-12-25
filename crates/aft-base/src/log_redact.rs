@@ -1280,6 +1280,11 @@ impl SecretValues {
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
+    /// Heap bytes the retained values occupy, for memory accounting.
+    pub fn heap_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<String>()
+            + self.values.iter().map(String::capacity).sum::<usize>()
+    }
     /// Whether a value contains a newline, so it can cross a cut made at one.
     pub fn has_multiline_value(&self) -> bool {
         self.values.iter().any(|value| value.contains('\n'))

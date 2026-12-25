@@ -46,7 +46,8 @@ pub struct NormalizedPath {
     pub wire: Vec<u8>,
 }
 
-/// A rule's target.
+/// A rule's target. An IPv6 host is written in brackets here, as in a URL; a
+/// vault scope writes it without them.
 #[derive(Debug, Clone, Copy)]
 pub struct RuleTarget<'a> {
     pub host: &'a str,
@@ -440,12 +441,11 @@ fn parse_authority_with_default(
     if value.is_empty() || value.contains('@') {
         return Err(TargetRefusal::MalformedAuthority);
     }
-    match value.rsplit_once(':') {
-        // No port: the default applies.
-        None => Ok((canonical_host(value)?, default_port)),
-        Some(_) => {
-            let parsed = ConnectAuthority::parse(value)?;
-            Ok((parsed.host, parsed.port))
-        }
+    // No port: the default applies. The colons inside a bracketed IPv6 address
+    // are not a port separator.
+    if !value.contains(':') || (value.starts_with('[') && value.ends_with(']')) {
+        return Ok((canonical_host(value)?, default_port));
     }
+    let parsed = ConnectAuthority::parse(value)?;
+    Ok((parsed.host, parsed.port))
 }

@@ -146,7 +146,7 @@ fn query(root: &Path, args: &[&str]) -> Result<String, String> {
 
 fn command(root: &Path, args: &[&str]) -> Result<Output, String> {
     let name = if cfg!(windows) { "git.exe" } else { "git" };
-    let git = which::which(name).map_err(|error| error.to_string())?;
+    let git = crate::effective_path::which(name).map_err(|error| error.to_string())?;
     let mut git = Command::new(git);
     #[cfg(windows)]
     {

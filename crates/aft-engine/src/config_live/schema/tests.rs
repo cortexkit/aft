@@ -448,8 +448,9 @@ fn config_settings_visible_stack_settings_have_levels() {
     let schema = validated();
     let mut counts = [0; 3];
     walk(schema.normalized(), "", &mut counts);
-    // The page excludes secrets, secrets.local, and secrets.local.enabled.
-    assert_eq!(counts, [15, 78, 30]);
+    // The page excludes secrets, secrets.local, secrets.local.enabled, approvals
+    // and approvals.card_check.
+    assert_eq!(counts, [15, 77, 30]);
 
     for (path, expected) in [
         ("indexes", "simple"),
@@ -969,6 +970,27 @@ fn project_filters_declaration_is_advanced_live_and_user_only() {
 }
 
 #[test]
+fn command_priority_declaration_is_live_and_user_only() {
+    let schema = validated();
+    let setting = &schema.normalized()["properties"]["bash"]["properties"]["priority"];
+    assert_eq!(setting["title"], "Priority of commands");
+    assert_eq!(setting["default"], "low");
+    assert_eq!(setting["x-ck-apply"], "live");
+    assert_eq!(setting["x-ck-layers"], json!(["user"]));
+    let context = ValidationContext::default();
+    for priority in ["low", "normal"] {
+        let value = json!({"bash": {"priority": priority}});
+        assert!(schema.validate_layer(Layer::User, &value, &context).is_ok());
+        for layer in [Layer::Workspace, Layer::Project] {
+            assert!(schema.validate_layer(layer, &value, &context).is_err());
+        }
+    }
+    let unknown = json!({"bash": {"priority": "high"}});
+    let result = schema.validate_layer(Layer::User, &unknown, &context);
+    assert!(result.is_err());
+}
+
+#[test]
 fn config_settings_sandbox_close_cortexkit_data_is_live_and_raise_only() {
     let schema = validated();
     let fields = &schema.normalized()["properties"];
@@ -1070,7 +1092,8 @@ fn sandbox_worker_escape_route_declaration_names_both_choices() {
 }
 
 #[test]
-fn card_check_declaration_is_advanced_live_and_user_only() {
+fn card_check_stays_declared_but_hidden_for_files_that_have_it() {
+    use crate::config_resolve::{resolve_config_for_mode, ConfigMode};
     let schema = validated();
     let section = &schema.normalized()["properties"]["approvals"];
     let check = &section["properties"]["card_check"];
@@ -1079,7 +1102,13 @@ fn card_check_declaration_is_advanced_live_and_user_only() {
     assert_eq!(check["title"], "Verify it's you for approvals");
     assert_eq!(check["description"], "Choose whether you verify it's you when you approve file access, a Bash command, a folder request from another computer, or a request to leave the sandbox. This setting does not change prompts from your coding app or approvals for secrets.");
     assert_eq!(check["default"], "tap");
-    assert_eq!(check["x-ck-level"], "advanced");
+    for node in [section, check] {
+        assert_eq!(node["x-ck-hidden"], true);
+        // No safety level may write the key.
+        for mark in ["x-ck-level", "x-ck-safety", "x-ck-bound", "x-ck-ordering"] {
+            assert!(node.get(mark).is_none(), "{mark}");
+        }
+    }
     assert_eq!(check["x-ck-apply"], "live");
     assert_eq!(check["x-ck-layers"], json!(["user"]));
     let context = ValidationContext::default();
@@ -1094,6 +1123,26 @@ fn card_check_declaration_is_advanced_live_and_user_only() {
             .validate_layer(Layer::User, &harness, &context)
             .is_err());
     }
+    // The file's other settings still apply, and the key adds nothing.
+    let resolved = |file| {
+        let effective = schema
+            .review_tuple(&[LayerValue::new(Layer::User, file)], &context)
+            .unwrap()
+            .effective;
+        let resolved =
+            resolve_config_for_mode(&[user_fixture(effective)], None, ConfigMode::Subc(None));
+        assert!(resolved.errors.is_empty(), "{:?}", resolved.errors);
+        assert_eq!(
+            resolved.config.sandbox.escape,
+            crate::config::SandboxEscape::Allow
+        );
+        assert!(resolved.config.format_on_edit);
+        json!(resolved.config)
+    };
+    let mut file = json!({"sandbox":{"escape":"allow"}, "format_on_edit":true});
+    let without = resolved(file.clone());
+    file["approvals"] = json!({"card_check":"tap_and_check"});
+    assert_eq!(resolved(file), without);
     let invalid = json!({"approvals":{"card_check":"unknown"}});
     assert!(schema
         .validate_layer(Layer::User, &invalid, &context)
@@ -1577,6 +1626,10 @@ fn config_settings_page_descriptions_and_choice_names() {
             ][..],
         ),
         (
+            "bash.priority",
+            &[("low", "Give way to your apps"), ("normal", "Normal")][..],
+        ),
+        (
             "shell.env_provider.kind",
             &[
                 ("mise", "mise"),
@@ -1650,34 +1703,33 @@ fn config_settings_page_order_and_sections() {
             [
                 (10, "file_access", None),
                 (20, "sandbox", None),
-                (30, "approvals", None),
-                (40, "bash", None),
-                (50, "edit_mode", Some("Edits")),
-                (51, "format_on_edit", Some("Edits")),
-                (52, "formatter", Some("Edits")),
-                (53, "formatter_timeout_secs", Some("Edits")),
-                (54, "validate_on_edit", Some("Edits")),
-                (55, "checker", Some("Edits")),
-                (56, "type_checker_timeout_secs", Some("Edits")),
-                (60, "backup", None),
-                (70, "github", None),
-                (71, "git", None),
-                (80, "indexes", None),
-                (81, "search", None),
-                (82, "semantic", None),
-                (90, "inspect", None),
-                (91, "lsp", None),
-                (100, "revision_reads", Some("Tools")),
-                (101, "url_fetch_allow_private", Some("Tools")),
-                (110, "remote_exec", None),
-                (111, "shell", None),
-                (112, "index", None),
-                (113, "gh_shim", None),
-                (120, "storage", None),
-                (121, "durability", None),
-                (122, "idle", None),
-                (123, "experimental", None),
-                (130, "memory", None),
+                (30, "bash", None),
+                (40, "edit_mode", Some("Edits")),
+                (41, "format_on_edit", Some("Edits")),
+                (42, "formatter", Some("Edits")),
+                (43, "formatter_timeout_secs", Some("Edits")),
+                (44, "validate_on_edit", Some("Edits")),
+                (45, "checker", Some("Edits")),
+                (46, "type_checker_timeout_secs", Some("Edits")),
+                (50, "backup", None),
+                (60, "github", None),
+                (61, "git", None),
+                (70, "indexes", None),
+                (71, "search", None),
+                (72, "semantic", None),
+                (80, "inspect", None),
+                (81, "lsp", None),
+                (90, "revision_reads", Some("Tools")),
+                (91, "url_fetch_allow_private", Some("Tools")),
+                (100, "remote_exec", None),
+                (101, "shell", None),
+                (102, "index", None),
+                (103, "gh_shim", None),
+                (110, "storage", None),
+                (111, "durability", None),
+                (112, "idle", None),
+                (113, "experimental", None),
+                (120, "memory", None),
             ]
         );
     }

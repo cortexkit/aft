@@ -157,7 +157,7 @@ pub(crate) fn version_major(version: &str) -> Option<u64> {
 /// an explicit list (including an empty one) instead.
 pub fn npm_candidates() -> Vec<NpmCandidate> {
     let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
-    let mut dirs: Vec<_> = env::var_os("PATH")
+    let mut dirs: Vec<_> = aft_base::effective_path::search_path()
         .iter()
         .flat_map(env::split_paths)
         .filter(|p| p.is_absolute())
@@ -253,8 +253,11 @@ fn highest_node_bin(root: &Path, npm: &str) -> Option<PathBuf> {
 
 pub(crate) fn prepend_path(dir: &Path) -> Option<OsString> {
     env::join_paths(
-        std::iter::once(dir.to_owned())
-            .chain(env::var_os("PATH").iter().flat_map(env::split_paths)),
+        std::iter::once(dir.to_owned()).chain(
+            aft_base::effective_path::search_path()
+                .iter()
+                .flat_map(env::split_paths),
+        ),
     )
     .ok()
 }

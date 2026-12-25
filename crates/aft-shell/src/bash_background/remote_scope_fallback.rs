@@ -199,6 +199,8 @@ impl BgTaskRegistry {
                         state.io_handles.as_mut().ok_or("task handles absent")?,
                     );
                 }
+                #[cfg(target_os = "linux")]
+                self.weigh_task_scopes(&task.task_id, &local.env);
             }
             Ok(child)
         });
@@ -399,13 +401,18 @@ impl BgTaskRegistry {
             )
         })();
         if let Err(error) = restore {
+            let reason_text = if crate::process_spawn::names_no_file_handles(&error) {
+                crate::process_spawn::NO_FILE_HANDLES.to_owned()
+            } else {
+                format!("remote refused before start; the local fallback could not be restored after restart, so the command did not run: {error}")
+            };
             self.remote_terminal(
                 task,
                 Verdict::RunLocally {
                     reason: RefusalReason::Unknown(reason.into()),
                     refusal_detail: refusal_detail.map(str::to_owned),
                 },
-                Some(format!("remote refused before start; the local fallback could not be restored after restart, so the command did not run: {error}")),
+                Some(reason_text),
             );
         }
         Ok(())

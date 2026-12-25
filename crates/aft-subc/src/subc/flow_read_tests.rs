@@ -1495,6 +1495,45 @@ async fn flow_read_dispatch_normal_read_succeeds_once() {
     no_second_frame(&mut output).await;
 }
 
+/// A runner closes the head's route when it has the tool list. An automation
+/// that the head installs as its next step is still read, from the folder that
+/// core stamped on the head's scope.
+#[tokio::test]
+async fn flow_read_head_stamp_reads_without_an_open_head_route() {
+    let (_dir, ctx, parent, _) = read_fixture();
+    let root = parent.project_root.clone();
+    let executor = Arc::new(Executor::new());
+    executor.register_actor(parent.root.clone(), ctx);
+    let mut scope = head_stamp();
+    scope["workdir"] = json!(root);
+    let carrier = identity(&root, scope.clone(), "reserved:basal");
+    let mut output = start_live_read(
+        &executor,
+        &carrier,
+        carrier.clone(),
+        Duration::from_secs(10),
+    )
+    .await;
+    let answer = tokio::time::timeout(Duration::from_secs(30), output.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let body: Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(answer.header.ty, FrameType::Response, "{body}");
+    assert_eq!(body["bytes_base64"], "YWJj");
+    no_second_frame(&mut output).await;
+
+    // The carrier can't choose another folder than the stamped one.
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("script"), "abc").unwrap();
+    let answer = wire(
+        identity(elsewhere.path(), scope, "reserved:basal"),
+        json!({"op":"file.read_exact","path":"script"}),
+    )
+    .await;
+    assert_eq!(answer["code"], "file_read_exact_route_not_admitted");
+}
+
 /// No answer may arrive within `quiet`: the read is still waiting.
 async fn assert_still_waiting(output: &mut mpsc::Receiver<WriterFrame>, quiet: Duration) {
     if let Ok(answer) = tokio::time::timeout(quiet, output.recv()).await {
