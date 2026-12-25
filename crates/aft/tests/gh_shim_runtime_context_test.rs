@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use ring::signature::Ed25519KeyPair;
 use serde_json::{json, Value};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
 
@@ -21,11 +19,6 @@ use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VER
 // exercise governance behavior rather than the local compatibility refusal.
 const FAKE_DAEMON_VERSION: &str = "0.39.0";
 use subc_transport::{DAEMON_ID_LEN, KEY_LEN};
-
-const DEV_MANIFEST_SEED: [u8; 32] = [
-    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
-    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
-];
 
 fn aft_binary() -> PathBuf {
     crate::test_helpers::aft_binary::source_binary()
@@ -38,138 +31,23 @@ fn unix_seconds() -> u64 {
         .as_secs()
 }
 
-fn write_manifest_value(state_home: &Path, now: u64, mut manifest: Value, manifest_version: u64) {
-    manifest["manifest_version"] = json!(manifest_version);
-    manifest["issued_at_unix_secs"] = json!(now);
-    let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize fresh manifest");
-    let key = Ed25519KeyPair::from_seed_unchecked(&DEV_MANIFEST_SEED).expect("build test key");
-    let envelope = json!({
-        "artifact_id": "gh-routing-manifest",
-        "envelope_version": 2,
-        "key_id": "21fe31dfa154a261",
-        "fetched_at_unix_secs": now,
-        "signature": base64::engine::general_purpose::STANDARD.encode(key.sign(&manifest_bytes).as_ref()),
-        "manifest_bytes": String::from_utf8(manifest_bytes).expect("manifest fixture is UTF-8"),
-    });
-    let manifest_path = state_home.join("cortexkit/aft/gh-shim/gh-routing-manifest.json");
-    test_helpers::write_gh_fixture_pin(manifest_path.parent().unwrap(), &key, now);
-    fs::write(
-        manifest_path,
-        serde_json::to_vec(&envelope).expect("serialize manifest envelope"),
-    )
-    .expect("write manifest envelope");
+fn connect_bots(state_home: &Path, bots: &[(&str, &str)]) {
+    test_helpers::connect_gh_bots(&state_home.join("cortexkit/aft/gh-shim"), bots);
 }
 
-fn write_fresh_manifest_from_fixture(
-    state_home: &Path,
-    now: u64,
-    fixture: &str,
-    manifest_version: u64,
-) {
-    let manifest: Value = serde_json::from_str(fixture).expect("parse manifest fixture");
-    write_manifest_value(state_home, now, manifest, manifest_version);
+fn connect_bot(state_home: &Path) {
+    connect_bots(state_home, &[("cortexkit/aft", "alfonso-aft")]);
 }
 
-fn write_fresh_v10_admin_manifest(state_home: &Path, now: u64) {
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v10-manifest.json"))
-            .expect("parse v10 manifest fixture");
-    let admin = manifest["tiers"]["admin"]
-        .as_array_mut()
-        .expect("v10 admin tier");
-    for tuple in ["run rerun", "run cancel"] {
-        admin.push(json!({
-            "tuple": tuple,
-            "platform": ["macos", "linux"]
-        }));
-    }
-    write_manifest_value(state_home, now, manifest, 10);
-}
-
-fn write_fresh_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/initial-manifest-v1.json"),
-        1,
-    );
-}
-
-fn write_fresh_v9_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/v9-manifest.json"),
-        9,
-    );
-}
-
-fn write_fresh_v10_manifest(state_home: &Path, now: u64, manifest_version: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/v10-manifest.json"),
-        manifest_version,
-    );
-}
-
-fn write_fresh_v11_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/v11-manifest.json"),
-        11,
-    );
-}
-
-fn write_fresh_v12_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/v12-manifest.json"),
-        12,
-    );
-}
-
-fn write_fresh_v13_manifest(state_home: &Path, now: u64) {
-    let mut manifest: Value =
-        serde_json::from_str(include_str!("fixtures/gh_shim/v12-manifest.json"))
-            .expect("parse v12 manifest fixture");
-    let admin = manifest["tiers"]["admin"]
-        .as_array_mut()
-        .expect("v13 admin tier");
-    for tuple in ["release edit", "release upload"] {
-        admin.push(json!({
-            "tuple": tuple,
-            "platform": ["macos", "linux"]
-        }));
-    }
-    write_manifest_value(state_home, now, manifest, 13);
-}
-
-fn write_fresh_s2_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest_from_fixture(
-        state_home,
-        now,
-        include_str!("fixtures/gh_shim/s2-manifest-v1.json"),
-        1,
-    );
+fn owners_fingerprint(state_home: &Path) -> String {
+    test_helpers::gh_owners_fingerprint(&state_home.join("cortexkit/aft/gh-shim"))
 }
 
 fn write_fresh_r3_cache(state_home: &Path, now: u64) {
-    write_fresh_r3_cache_for_manifest(state_home, now, 1);
+    write_fresh_r3_cache_for_repository(state_home, now, "cortexkit/aft");
 }
 
-fn write_fresh_r3_cache_for_manifest(state_home: &Path, now: u64, manifest_version: u64) {
-    write_fresh_r3_cache_for_repository(state_home, now, manifest_version, "cortexkit/aft");
-}
-
-fn write_fresh_r3_cache_for_repository(
-    state_home: &Path,
-    now: u64,
-    manifest_version: u64,
-    repository: &str,
-) {
+fn write_fresh_r3_cache_for_repository(state_home: &Path, now: u64, repository: &str) {
     let rung_path = state_home.join("cortexkit/aft/gh-shim/rung-cache.json");
     fs::create_dir_all(rung_path.parent().expect("rung cache parent"))
         .expect("create shim state directory");
@@ -187,7 +65,7 @@ fn write_fresh_r3_cache_for_repository(
                 "manifest": "ready",
                 "agent_credentials_present": "absent"
             },
-            "manifest_version": manifest_version
+            "owners": owners_fingerprint(state_home)
         }))
         .expect("serialize R3 rung cache"),
     )
@@ -213,7 +91,7 @@ fn write_recently_reachable_r3_cache(state_home: &Path, now: u64, age_secs: u64)
                 "manifest": "ready",
                 "agent_credentials_present": "absent"
             },
-            "manifest_version": 1
+            "owners": owners_fingerprint(state_home)
         }))
         .expect("serialize R3 rung cache"),
     )
@@ -235,25 +113,11 @@ fn write_fresh_ambient_credentials_r2_cache(state_home: &Path, now: u64) {
                 "agent_credentials_present": "env:GH_TOKEN",
                 "catalog_holder": "prefrontal"
             },
-            "manifest_version": 1
+            "owners": owners_fingerprint(state_home)
         }))
         .expect("serialize ambient-credential R2 rung cache"),
     )
     .expect("write ambient-credential R2 rung cache");
-}
-
-fn write_invalid_manifest(state_home: &Path, now: u64) {
-    write_fresh_manifest(state_home, now);
-    let manifest_path = state_home.join("cortexkit/aft/gh-shim/gh-routing-manifest.json");
-    let mut envelope: Value =
-        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest envelope"))
-            .expect("parse manifest envelope");
-    envelope["key_id"] = json!("gh-routing-untrusted-test-key");
-    fs::write(
-        manifest_path,
-        serde_json::to_vec(&envelope).expect("serialize invalid manifest envelope"),
-    )
-    .expect("write invalid manifest envelope");
 }
 
 fn write_dead_connection_file(root: &Path) -> PathBuf {
@@ -314,11 +178,10 @@ fn write_project_repo_for(root: &Path, name: &str, repository: &str) -> PathBuf 
 fn write_upstream_gh(bin: &Path) {
     let gh = bin.join("gh");
     fs::create_dir_all(bin).expect("create fake upstream bin directory");
-    test_helpers::executable_cache::write_executable(
-        &gh,
-        b"#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nprintf 'r2-passthrough\\n'\nexit 73\n",
-    )
-    .expect("write fake upstream gh");
+    let same_name = test_helpers::GH_SAME_NAME;
+    let script = format!("#!/bin/sh\n{same_name}printf '%s\\n' \"$*\" >> \"$GH_SHIM_TEST_RECORD\"\nprintf 'r2-passthrough\\n'\nexit 73\n");
+    test_helpers::executable_cache::write_executable(&gh, script.as_bytes())
+        .expect("write fake upstream gh");
 }
 
 fn write_upstream_gh_for_same_repo_rerun(bin: &Path, require_audit: bool) {
@@ -377,19 +240,24 @@ fn write_config(config_home: &Path, config: Value) {
     .expect("write user config");
 }
 
-fn unclassified_refusal(verb: &str, manifest_version: u64) -> String {
-    format!(
-        "gh-shim: gh_shim_unclassified: verb \"{verb}\" is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration\n"
-    )
+fn unclassified_refusal(verb: &str) -> String {
+    undeclared(&format!("verb \"{verb}\""))
 }
 
 /// Raw `gh api` refusals name the HTTP method and endpoint instead of the bare
-/// verb, so an operator can see exactly which call needs a manifest entry.
-fn unclassified_api_refusal(method: &str, endpoint: &str, manifest_version: u64) -> String {
+/// verb, so an operator can see exactly which call is not in the list.
+fn unclassified_api_refusal(method: &str, endpoint: &str) -> String {
+    undeclared(&format!("api {method} /{endpoint}"))
+}
+
+fn undeclared(subject: &str) -> String {
     format!(
-        "gh-shim: gh_shim_unclassified: api {method} /{endpoint} is not declared in manifest {manifest_version} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration\n"
+        "gh-shim: gh_shim_unclassified: {subject} is not in AFT's list of GitHub commands for bots (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list\n"
     )
 }
+
+/// The refusal of a bot's write while no daemon answers.
+const NO_DAEMON: &str = "gh-shim: gh_shim_governance_unavailable: the governance daemon is unreachable and this repository's actions are identity-governed; retry after the daemon returns\n";
 
 fn admin_refusal(verb: &str) -> String {
     format!(
@@ -449,22 +317,17 @@ fn assert_status_provenance(report: &Value) {
     assert!(report["executing_image"]
         .as_str()
         .is_some_and(|image| !image.is_empty()));
-    assert!(report["cached_manifest"]
-        .get("verified_by_key_id")
-        .is_some());
-    assert_eq!(
-        report["cached_manifest"]["pinned_trust_root_key_id"],
-        "21fe31dfa154a261"
-    );
+    assert_eq!(report["cached_manifest"], json!({"state": "built_in"}));
 }
 
 const TEST_GH_SHIM_TICKET: &str = "00112233445566778899aabbccddeeff";
 
-fn write_speech_start_view(root: &Path, state_home: &Path, version: u64) -> PathBuf {
+/// The list of commands that comes with AFT, as the daemon saves it for a shell.
+const COMMAND_LIST: &str = include_str!("../../aft-github/src/gh_shim/command_list.json");
+
+fn write_speech_start_view(root: &Path) -> PathBuf {
     use sha2::Digest;
 
-    let envelope =
-        fs::read(state_home.join("cortexkit/aft/gh-shim/gh-routing-manifest.json")).unwrap();
     let ticket: Vec<u8> = (0..TEST_GH_SHIM_TICKET.len())
         .step_by(2)
         .map(|index| u8::from_str_radix(&TEST_GH_SHIM_TICKET[index..index + 2], 16).unwrap())
@@ -475,10 +338,10 @@ fn write_speech_start_view(root: &Path, state_home: &Path, version: u64) -> Path
         serde_json::to_vec(&json!({
             "ticket_digest": blake3::derive_key("aft-gh-speech-ticket-v1", &ticket).to_vec(),
             "policy": {
-                "artifact_id": "gh-routing-manifest",
-                "version": version,
-                "digest": sha2::Sha256::digest(&envelope).to_vec(),
-                "signed_envelope": envelope,
+                "artifact_id": "aft-command-list",
+                "version": 1,
+                "digest": sha2::Sha256::digest(COMMAND_LIST).to_vec(),
+                "signed_envelope": COMMAND_LIST.as_bytes(),
             },
         }))
         .unwrap(),
@@ -508,7 +371,6 @@ fn shim_command(
         .env("XDG_CONFIG_HOME", config_home)
         .env("XDG_STATE_HOME", state_home)
         .env("AFT_GH_SHIM_STATE_DIR", state_home.join("cortexkit/aft/gh-shim"))
-        .env("AFT_GH_SHIM_TRUST_ANCHOR", crate::test_helpers::gh_fixture_anchor())
         .env("HOME", home)
         // Direct shim invocations bypass the shared AftProcess helper. Give each
         // fixture its own root so an unexpected future configure path cannot
@@ -539,84 +401,16 @@ mod rename_guard;
 
 #[path = "gh_shim/automatic.rs"]
 mod automatic;
-#[path = "gh_shim/manifest_unavailable.rs"]
-mod manifest_unavailable;
+#[path = "gh_shim/deciding_states.rs"]
+mod deciding_states;
+#[path = "gh_shim/without_a_list.rs"]
+mod without_a_list;
 
 #[path = "gh_shim/environment_secret_stdin.rs"]
 mod environment_secret_stdin;
 
 #[path = "gh_shim/variable_stdin.rs"]
 mod variable_stdin;
-
-#[test]
-fn gh_shim_governed_latch_refuses_bot_commands_across_restarts() {
-    let temp = tempfile::tempdir().expect("create test root");
-    let config = temp.path().join("config");
-    let home = temp.path().join("home");
-    let state = temp.path().join("state");
-    let root = state.join("cortexkit/aft/gh-shim");
-    let project = write_project_repo(temp.path());
-    let upstream = temp.path().join("upstream-bin");
-    let recorder = temp.path().join("upstream-invocations.txt");
-    write_upstream_gh(&upstream);
-    write_user_config(&config, &write_dead_connection_file(temp.path()), None);
-
-    let run = |args: &[&str], ticket: bool| {
-        let mut command =
-            shim_command(args, &project, &config, &state, &home, &upstream, &recorder);
-        if !ticket {
-            command.env_remove("AFT_GH_SHIM_TICKET");
-        }
-        command.output().expect("spawn a new gh shim process")
-    };
-    let write = ["issue", "comment", "42", "--body", "test"];
-    let read = ["issue", "view", "42"];
-    assert_eq!(run(&write, true).status.code(), Some(73));
-    assert_eq!(run(&read, true).status.code(), Some(73));
-
-    write_fresh_manifest_from_fixture(
-        &state,
-        unix_seconds(),
-        include_str!("fixtures/gh_shim/v20-manifest.json"),
-        20,
-    );
-    assert_eq!(run(&["--version"], false).status.code(), Some(73));
-    let marker = root.join("ever-governed");
-    assert!(
-        marker.is_file(),
-        "accepting a signed manifest must latch governance"
-    );
-    let read_with_manifest = run(&read, true);
-    assert_eq!(read_with_manifest.status.code(), Some(73));
-    for entry in fs::read_dir(&root).unwrap().map(Result::unwrap) {
-        if entry.path() != marker {
-            if entry.file_type().unwrap().is_dir() {
-                fs::remove_dir_all(entry.path()).unwrap();
-            } else {
-                fs::remove_file(entry.path()).unwrap();
-            }
-        }
-    }
-    fs::remove_file(&recorder).unwrap();
-
-    let refused = run(&write, true);
-    assert_eq!(refused.status.code(), Some(86));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
-    let worker_read = shim_command(
-        &read, &project, &config, &state, &home, &upstream, &recorder,
-    )
-    .env_remove("AFT_GH_SHIM_TICKET")
-    .env("AFT_GH_SHIM_WORKER", "1")
-    .output()
-    .expect("spawn a worker read after restart");
-    assert_eq!(worker_read.status.code(), Some(86));
-    assert!(
-        !recorder.exists(),
-        "bot commands went through the operator's gh"
-    );
-    assert_eq!(run(&read, true).status.code(), Some(73));
-    assert_eq!(run(&read, false).status.code(), Some(73));
-}
 
 #[test]
 fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
@@ -630,7 +424,7 @@ fn gh_shim_child_override_leaves_operator_state_canary_untouched() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&isolated_state, unix_seconds());
+    connect_bot(&isolated_state);
     write_user_config(&config_home, &connection_file, None);
     let before = snapshot_tree(&operator_xdg);
 
@@ -665,12 +459,6 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
         "cortexkit/aft",
     ];
 
-    let fixture: Value = serde_json::from_str(include_str!("fixtures/gh_shim/s2-manifest-v1.json"))
-        .expect("parse S2 manifest fixture");
-    let bindings = fixture["bindings"].as_object().expect("S2 bindings object");
-    assert_eq!(bindings.len(), BOUND_REPOS.len());
-    assert!(bindings.values().all(|agent| agent == AGENT_ID));
-
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let home = temp.path().join("home");
@@ -686,7 +474,10 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
         let project =
             write_project_repo_for(temp.path(), &format!("bound-project-{index}"), repository);
         let recorder = temp.path().join(format!("bound-recorder-{index}.txt"));
-        write_fresh_s2_manifest(&state_home, unix_seconds());
+        connect_bots(
+            &state_home,
+            &BOUND_REPOS.map(|repository| (repository, AGENT_ID)),
+        );
 
         let output = shim_command(
             &["issue", "comment", "42", "--body", "S2 fixture"],
@@ -723,7 +514,6 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
             status["last_seam_refusal"]["code"],
             "gh_shim_governance_unavailable"
         );
-        assert_eq!(status["cached_manifest"]["state"], "valid");
         assert_status_provenance(&status);
     }
 
@@ -734,7 +524,10 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
         "cortexkit/unmanifested-repository",
     );
     let unbound_recorder = temp.path().join("unbound-recorder.txt");
-    write_fresh_s2_manifest(&unbound_state, unix_seconds());
+    connect_bots(
+        &unbound_state,
+        &BOUND_REPOS.map(|repository| (repository, AGENT_ID)),
+    );
     let unbound = shim_command(
         &["issue", "comment", "42", "--body", "S2 fixture"],
         &unbound_project,
@@ -753,7 +546,7 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
     assert_eq!(
         String::from_utf8_lossy(&unbound.stderr),
         unbound_target_refusal(
-            "`issue comment` targets cortexkit/unmanifested-repository, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it)"
+            "`issue comment` targets cortexkit/unmanifested-repository, which is not a bot-bound repository (no bot is connected to it in Service Connections)"
         )
     );
     assert!(
@@ -770,84 +563,7 @@ fn gh_shim_s2_one_agent_many_repos_exercises_binding_and_failure_arms() {
     );
     assert!(unbound_status["agent_binding"].is_null());
     assert!(unbound_status["last_seam_refusal"].is_null());
-    assert_eq!(unbound_status["cached_manifest"]["state"], "valid");
     assert_status_provenance(&unbound_status);
-
-    let regressed_state = temp.path().join("regressed-state");
-    let regressed_project =
-        write_project_repo_for(temp.path(), "regressed-project", BOUND_REPOS[0]);
-    let regressed_recorder = temp.path().join("regressed-recorder.txt");
-    write_fresh_s2_manifest(&regressed_state, unix_seconds());
-    let happy_status = shim_status(
-        &regressed_project,
-        &config_home,
-        &regressed_state,
-        &home,
-        &upstream_bin,
-        &regressed_recorder,
-    );
-    assert_eq!(happy_status["cached_manifest"]["state"], "valid");
-    assert_status_provenance(&happy_status);
-
-    let manifest_path = regressed_state.join("cortexkit/aft/gh-shim/gh-routing-manifest.json");
-    let mut envelope: Value =
-        serde_json::from_slice(&fs::read(&manifest_path).expect("read S2 manifest envelope"))
-            .expect("parse S2 manifest envelope");
-    envelope["key_id"] = json!("unknown-s2-test-key");
-    fs::write(
-        &manifest_path,
-        serde_json::to_vec(&envelope).expect("serialize untrusted S2 envelope"),
-    )
-    .expect("write untrusted S2 envelope");
-
-    let regressed = shim_command(
-        &["issue", "comment", "42", "--body", "S2 fixture"],
-        &regressed_project,
-        &config_home,
-        &regressed_state,
-        &home,
-        &upstream_bin,
-        &regressed_recorder,
-    )
-    .output()
-    .expect("spawn untrusted S2 governed invocation");
-    assert_eq!(regressed.status.code(), Some(86));
-    let regressed_stderr = String::from_utf8_lossy(&regressed.stderr);
-    assert!(regressed_stderr.contains("gh_shim_manifest_regressed"));
-    assert!(regressed_stderr.contains(
-        "ask the operator to install a manifest signed by the daemon's pinned policy root"
-    ));
-    assert!(
-        !regressed_recorder.exists(),
-        "a regressed governed invocation must not reach ambient gh"
-    );
-
-    let regressed_status = shim_status(
-        &regressed_project,
-        &config_home,
-        &regressed_state,
-        &home,
-        &upstream_bin,
-        &regressed_recorder,
-    );
-    assert_eq!(regressed_status["cached_manifest"]["state"], "regressed");
-    assert_ne!(
-        regressed_status["cached_manifest"]["state"], happy_status["cached_manifest"]["state"],
-        "the broken S2 fixture's status must disagree with its valid twin"
-    );
-    assert_eq!(
-        regressed_status["cached_manifest"]["diagnostics"],
-        json!([
-            "gh_shim_status_manifest_regressed",
-            "gh_shim_status_manifest_invalid"
-        ])
-    );
-    assert_eq!(
-        regressed_status["cached_manifest"]["diagnostic_guidance"],
-        "ask the operator to install a manifest signed by the daemon's pinned policy root"
-    );
-    assert!(regressed_status["cached_manifest"]["verified_by_key_id"].is_null());
-    assert_status_provenance(&regressed_status);
 }
 
 #[test]
@@ -861,7 +577,7 @@ fn gh_shim_daemon_probe_from_sync_entry_is_r2_without_a_runtime_panic() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&state_home, unix_seconds());
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     let output = shim_command(
@@ -928,18 +644,11 @@ fn gh_shim_daemon_probe_from_sync_entry_is_r2_without_a_runtime_panic() {
     assert!(report["last_rung"]["recorded_by_image_path"]
         .as_str()
         .is_some_and(|path| !path.is_empty()));
-    assert_eq!(
-        report["cached_manifest"]["verified_by_key_id"],
-        "21fe31dfa154a261"
-    );
-    assert_eq!(
-        report["cached_manifest"]["pinned_trust_root_key_id"],
-        "21fe31dfa154a261"
-    );
+    assert_status_provenance(&report);
 }
 
 #[test]
-fn gh_shim_governed_manifest_passthroughs_no_verb_and_help_invocations() {
+fn gh_shim_a_governed_repository_passthroughs_no_verb_and_help_invocations() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -950,7 +659,7 @@ fn gh_shim_governed_manifest_passthroughs_no_verb_and_help_invocations() {
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
@@ -999,7 +708,7 @@ fn gh_shim_governed_manifest_passthroughs_no_verb_and_help_invocations() {
     assert!(undeclared_write.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&undeclared_write.stderr),
-        unclassified_refusal("release publish", 1)
+        unclassified_refusal("release publish")
     );
 
     assert_eq!(
@@ -1009,7 +718,7 @@ fn gh_shim_governed_manifest_passthroughs_no_verb_and_help_invocations() {
 }
 
 #[test]
-fn gh_shim_v9_admin_tuples_differ_from_raw_delete_and_keep_get_mechanical() {
+fn gh_shim_admin_tuples_differ_from_raw_delete_and_keep_get_mechanical() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1020,8 +729,8 @@ fn gh_shim_v9_admin_tuples_differ_from_raw_delete_and_keep_get_mechanical() {
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_v9_manifest(&state_home, now);
-    write_fresh_r3_cache_for_repository(&state_home, now, 9, "cortexkit/insula");
+    connect_bot(&state_home);
+    write_fresh_r3_cache_for_repository(&state_home, now, "cortexkit/insula");
     write_user_config(&config_home, &connection_file, None);
 
     // `run delete` is the admin verb this test compares against the raw API
@@ -1078,7 +787,7 @@ fn gh_shim_v9_admin_tuples_differ_from_raw_delete_and_keep_get_mechanical() {
     let raw_api_refusal = String::from_utf8_lossy(&raw_api_delete.stderr);
     assert_eq!(
         raw_api_refusal,
-        unclassified_api_refusal("DELETE", "repos/cortexkit/insula/actions/runs/123", 9)
+        unclassified_api_refusal("DELETE", "repos/cortexkit/insula/actions/runs/123")
     );
     assert_ne!(
         expected_admin_refusal, raw_api_refusal,
@@ -1120,8 +829,8 @@ fn gh_shim_operator_bypass_does_not_lift_unclassified_refusal_and_keeps_admin_me
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_v9_manifest(&state_home, now);
-    write_fresh_r3_cache_for_repository(&state_home, now, 9, "cortexkit/insula");
+    connect_bot(&state_home);
+    write_fresh_r3_cache_for_repository(&state_home, now, "cortexkit/insula");
     write_user_config(&config_home, &connection_file, None);
 
     let unclassified = shim_command(
@@ -1144,12 +853,11 @@ fn gh_shim_operator_bypass_does_not_lift_unclassified_refusal_and_keeps_admin_me
     assert_eq!(unclassified.status.code(), Some(86));
     assert!(unclassified.stdout.is_empty());
     let unclassified_stderr = String::from_utf8_lossy(&unclassified.stderr);
-    assert!(unclassified_stderr.contains(
-        "GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
-    ));
+    assert!(unclassified_stderr
+        .contains("GH_SHIM_BYPASS does not apply to commands that are not in the list"));
     assert_eq!(
         unclassified_stderr,
-        unclassified_api_refusal("DELETE", "repos/cortexkit/insula/actions/runs/123", 9)
+        unclassified_api_refusal("DELETE", "repos/cortexkit/insula/actions/runs/123")
     );
 
     let admin = shim_command(
@@ -1173,148 +881,7 @@ fn gh_shim_operator_bypass_does_not_lift_unclassified_refusal_and_keeps_admin_me
 }
 
 #[test]
-fn gh_shim_v10_workflow_run_admin_tuple_differs_from_raw_dispatch_and_is_version_gated() {
-    let temp = tempfile::tempdir().expect("create test root");
-    let config_home = temp.path().join("config");
-    let home = temp.path().join("home");
-    let connection_file = write_dead_connection_file(temp.path());
-    let upstream_bin = temp.path().join("upstream-bin");
-    let v10_state = temp.path().join("v10-state");
-    let v10_recorder = temp.path().join("v10-upstream-invocations.txt");
-    let project = write_project_repo(temp.path());
-    write_upstream_gh(&upstream_bin);
-    write_user_config(&config_home, &connection_file, None);
-    let now = unix_seconds();
-    write_fresh_v10_manifest(&v10_state, now, 10);
-    write_fresh_r3_cache_for_manifest(&v10_state, now, 10);
-
-    let expected_admin_refusal = admin_refusal("workflow run");
-    let workflow_run = ["workflow", "run", "ci.yml", "--ref", "main"];
-    let admin = shim_command(
-        &workflow_run,
-        &project,
-        &config_home,
-        &v10_state,
-        &home,
-        &upstream_bin,
-        &v10_recorder,
-    )
-    .output()
-    .expect("spawn v10 admin workflow invocation");
-    assert_eq!(admin.status.code(), Some(86));
-    assert!(admin.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&admin.stderr),
-        expected_admin_refusal
-    );
-
-    let operator = shim_command(
-        &workflow_run,
-        &project,
-        &config_home,
-        &v10_state,
-        &home,
-        &upstream_bin,
-        &v10_recorder,
-    )
-    .env("GH_SHIM_BYPASS", "operator")
-    .output()
-    .expect("spawn operator-bypassed v10 workflow invocation");
-    assert_eq!(operator.status.code(), Some(73));
-    assert_eq!(
-        String::from_utf8_lossy(&operator.stdout),
-        "r2-passthrough\n"
-    );
-    assert!(operator.stderr.is_empty());
-
-    let raw_api_dispatch = [
-        "api",
-        "-X",
-        "POST",
-        "repos/cortexkit/aft/actions/workflows/ci.yml/dispatches",
-    ];
-    let raw_v10 = shim_command(
-        &raw_api_dispatch,
-        &project,
-        &config_home,
-        &v10_state,
-        &home,
-        &upstream_bin,
-        &v10_recorder,
-    )
-    .output()
-    .expect("spawn raw v10 API dispatch invocation");
-    assert_eq!(raw_v10.status.code(), Some(86));
-    assert!(raw_v10.stdout.is_empty());
-    let raw_v10_refusal = String::from_utf8_lossy(&raw_v10.stderr);
-    assert_eq!(
-        raw_v10_refusal,
-        unclassified_api_refusal(
-            "POST",
-            "repos/cortexkit/aft/actions/workflows/ci.yml/dispatches",
-            10
-        )
-    );
-    assert_ne!(
-        expected_admin_refusal, raw_v10_refusal,
-        "native workflow admin and raw API dispatch refusals must remain distinguishable"
-    );
-    assert_eq!(
-        fs::read_to_string(&v10_recorder).expect("read v10 upstream invocation record"),
-        "workflow run ci.yml --ref main\n"
-    );
-
-    // Reuse the v10-style declaration contents with manifest version 9 to
-    // verify that classification is controlled by the manifest version, not by
-    // the declaration contents.
-    let v9_state = temp.path().join("v9-shaped-state");
-    let v9_recorder = temp.path().join("v9-shaped-upstream-invocations.txt");
-    write_fresh_v10_manifest(&v9_state, now, 9);
-    write_fresh_r3_cache_for_manifest(&v9_state, now, 9);
-
-    let workflow_v9 = shim_command(
-        &workflow_run,
-        &project,
-        &config_home,
-        &v9_state,
-        &home,
-        &upstream_bin,
-        &v9_recorder,
-    )
-    .output()
-    .expect("spawn manifest 9 workflow invocation");
-    assert_eq!(workflow_v9.status.code(), Some(86));
-    assert!(workflow_v9.stdout.is_empty());
-    let workflow_v9_refusal = String::from_utf8_lossy(&workflow_v9.stderr);
-    assert_eq!(workflow_v9_refusal, unclassified_refusal("workflow run", 9));
-    assert_ne!(expected_admin_refusal, workflow_v9_refusal);
-
-    let raw_v9 = shim_command(
-        &raw_api_dispatch,
-        &project,
-        &config_home,
-        &v9_state,
-        &home,
-        &upstream_bin,
-        &v9_recorder,
-    )
-    .output()
-    .expect("spawn raw manifest 9 API dispatch invocation");
-    assert_eq!(raw_v9.status.code(), Some(86));
-    assert!(raw_v9.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8_lossy(&raw_v9.stderr),
-        unclassified_api_refusal(
-            "POST",
-            "repos/cortexkit/aft/actions/workflows/ci.yml/dispatches",
-            9
-        )
-    );
-    assert!(!v9_recorder.exists());
-}
-
-#[test]
-fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassified() {
+fn gh_shim_comment_edit_last_is_governed_but_delete_last_is_unclassified() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1325,8 +892,8 @@ fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassifi
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_v10_manifest(&state_home, now, 10);
-    write_fresh_r3_cache_for_manifest(&state_home, now, 10);
+    connect_bot(&state_home);
+    write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
     let governed_stderr = "gh-shim: gh_shim_governance_unavailable: the governance daemon is unreachable and this repository's actions are identity-governed; retry after the daemon returns\n";
@@ -1385,33 +952,6 @@ fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassifi
         assert!(output.stdout.is_empty());
     }
 
-    // Raw PATCH is deliberately outside the GET-only API seam: an issue-comment
-    // id is repository-scoped and can identify a human contributor's comment.
-    let raw_patch = shim_command(
-        &[
-            "api",
-            "--method",
-            "PATCH",
-            "repos/cortexkit/aft/issues/comments/123",
-        ],
-        &project,
-        &config_home,
-        &state_home,
-        &home,
-        &upstream_bin,
-        &recorder,
-    )
-    .output()
-    .expect("spawn raw comment PATCH invocation");
-    assert_eq!(raw_patch.status.code(), Some(86));
-    let raw_patch_refusal = String::from_utf8_lossy(&raw_patch.stderr);
-    assert_eq!(
-        raw_patch_refusal,
-        unclassified_api_refusal("PATCH", "repos/cortexkit/aft/issues/comments/123", 10)
-    );
-    assert_ne!(raw_patch_refusal, governed_stderr);
-    assert!(raw_patch.stdout.is_empty());
-
     // --delete-last performs a different mutation and is not an alias for the
     // authenticated-user-only edit operation performed by --edit-last.
     let delete_last = shim_command(
@@ -1435,7 +975,7 @@ fn gh_shim_v10_comment_edit_last_is_governed_but_raw_comment_patch_is_unclassifi
     assert_eq!(delete_last.status.code(), Some(86));
     assert_eq!(
         String::from_utf8_lossy(&delete_last.stderr),
-        unclassified_refusal("pr comment", 10)
+        unclassified_refusal("pr comment")
     );
     assert!(
         !recorder.exists(),
@@ -1454,9 +994,9 @@ fn gh_shim_provisioned_head_runs_local_text_but_worker_version_stays_refused() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_v10_manifest(&state_home, unix_seconds(), 10);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
-    let view = write_speech_start_view(temp.path(), &state_home, 10);
+    let view = write_speech_start_view(temp.path());
     let shim = |args: &[&str], cwd: &Path| {
         shim_command(
             args,
@@ -1522,16 +1062,16 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     let now = unix_seconds();
-    write_fresh_v10_admin_manifest(&state_home, now);
-    write_fresh_r3_cache_for_manifest(&state_home, now, 10);
+    connect_bot(&state_home);
+    write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
     let shim_state = state_home.join("cortexkit/aft/gh-shim");
-    let view = write_speech_start_view(temp.path(), &state_home, 10);
+    let view = write_speech_start_view(temp.path());
     let audit_path = shim_state.join("operator-bypass.jsonl");
     write_upstream_gh_for_same_repo_rerun(&upstream_bin, true);
     let commands = [
-        ("run rerun", vec!["run", "rerun", "123", "--failed"]),
+        ("run delete", vec!["run", "delete", "123"]),
         ("pr merge", vec!["pr", "merge", "7", "--squash"]),
     ];
     for bypass in [false, true] {
@@ -1568,7 +1108,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
                 assert_eq!(output.status.code(), Some(86), "{tuple}");
                 assert!(output.stdout.is_empty(), "{tuple}");
                 let refusal = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(refusal, "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed by the routing policy the command started under, or by the current one (not_governed); use a permitted operation, or ask the operator to update the policy and start the command again. This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.\n", "{tuple}");
+                assert_eq!(refusal, "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started (not_governed). Nothing was sent. Start the command again in a new shell. This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.\n", "{tuple}");
                 assert!(!recorder.exists());
                 assert!(!audit_path.exists());
             }
@@ -1576,12 +1116,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
     }
     assert_eq!(
         fs::read_to_string(recorder).unwrap(),
-        concat!(
-            "repo view --json nameWithOwner,url\n",
-            "api repos/cortexkit/aft/actions/runs/123 --hostname github.com\n",
-            "run rerun --repo github.com/cortexkit/aft 123 --failed\n",
-            "pr merge 7 --squash\n",
-        )
+        concat!("run delete 123\n", "pr merge 7 --squash\n",)
     );
     let audit = fs::read_to_string(audit_path)
         .unwrap()
@@ -1596,7 +1131,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
 }
 
 #[test]
-fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_refused() {
+fn gh_shim_run_rerun_is_the_bots_or_operator_bypassed_and_reads_passthrough() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1607,14 +1142,10 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh_for_same_repo_rerun(&upstream_bin, false);
     let now = unix_seconds();
-    // The signed test manifest includes `run rerun` and `run cancel`, so this
-    // test reaches the code-side review decision instead of failing earlier
-    // because either action is absent from the manifest.
-    write_fresh_v10_admin_manifest(&state_home, now);
-    write_fresh_r3_cache_for_manifest(&state_home, now, 10);
+    connect_bot(&state_home);
+    write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
-    let expected_admin_refusal = admin_refusal("run rerun");
     let rerun_without_bypass = shim_command(
         &["run", "rerun", "123", "--failed"],
         &project,
@@ -1630,7 +1161,7 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
     assert!(rerun_without_bypass.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&rerun_without_bypass.stderr),
-        expected_admin_refusal
+        NO_DAEMON
     );
 
     let rerun_with_bypass = shim_command(
@@ -1684,27 +1215,6 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
         assert!(read.stderr.is_empty());
     }
 
-    let cancel = shim_command(
-        &["run", "cancel", "123"],
-        &project,
-        &config_home,
-        &state_home,
-        &home,
-        &upstream_bin,
-        &recorder,
-    )
-    .env("GH_SHIM_BYPASS", "operator")
-    .output()
-    .expect("spawn operator-bypassed cancel");
-    assert_eq!(cancel.status.code(), Some(86));
-    assert!(cancel.stdout.is_empty());
-    let cancel_refusal = String::from_utf8_lossy(&cancel.stderr);
-    assert_eq!(cancel_refusal, unclassified_refusal("run cancel", 10));
-    assert_ne!(
-        expected_admin_refusal, cancel_refusal,
-        "rerun's reviewed admin refusal and cancel's unclassified refusal must differ"
-    );
-
     assert_eq!(
         fs::read_to_string(recorder).expect("read upstream invocation record"),
         concat!(
@@ -1719,7 +1229,7 @@ fn gh_shim_v10_run_rerun_is_operator_bypassed_reads_passthrough_and_cancel_is_re
 }
 
 #[test]
-fn gh_shim_v15_cancel_uses_named_admin_refusal_and_operator_bypass() {
+fn gh_shim_run_cancel_is_the_bots_or_operator_bypassed() {
     let temp = tempfile::tempdir().unwrap();
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1730,13 +1240,8 @@ fn gh_shim_v15_cancel_uses_named_admin_refusal_and_operator_bypass() {
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest_from_fixture(
-        &state_home,
-        now,
-        include_str!("fixtures/gh_shim/v15-manifest.json"),
-        15,
-    );
-    write_fresh_r3_cache_for_manifest(&state_home, now, 15);
+    connect_bot(&state_home);
+    write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
     let args = ["run", "cancel", "123", "--force"];
     let refused = shim_command(
@@ -1751,10 +1256,7 @@ fn gh_shim_v15_cancel_uses_named_admin_refusal_and_operator_bypass() {
     .output()
     .unwrap();
     assert_eq!(refused.status.code(), Some(86));
-    assert_eq!(
-        String::from_utf8_lossy(&refused.stderr),
-        admin_refusal("run cancel")
-    );
+    assert_eq!(String::from_utf8_lossy(&refused.stderr), NO_DAEMON);
     assert!(!recorder.exists());
     let admitted = shim_command(
         &args,
@@ -1785,7 +1287,7 @@ fn gh_shim_v15_cancel_uses_named_admin_refusal_and_operator_bypass() {
 }
 
 #[test]
-fn gh_shim_bound_v13_release_view_delegates_to_upstream() {
+fn gh_shim_bound_release_view_delegates_to_upstream() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let state_home = temp.path().join("state");
@@ -1796,8 +1298,8 @@ fn gh_shim_bound_v13_release_view_delegates_to_upstream() {
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_v13_manifest(&state_home, now);
-    write_fresh_r3_cache_for_manifest(&state_home, now, 13);
+    connect_bot(&state_home);
+    write_fresh_r3_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
     let release_view = shim_command(
@@ -1835,7 +1337,7 @@ fn gh_shim_governed_binding_refuses_writes_when_daemon_is_unreachable() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&state_home, unix_seconds());
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     let expected_stderr = "gh-shim: gh_shim_governance_unavailable: the governance daemon is unreachable and this repository's actions are identity-governed; retry after the daemon returns\n";
@@ -1878,7 +1380,7 @@ fn gh_shim_governed_binding_refuses_writes_when_daemon_is_unreachable() {
     assert!(unclassified.stdout.is_empty());
     assert_eq!(
         String::from_utf8_lossy(&unclassified.stderr),
-        unclassified_refusal("alias set", 1)
+        unclassified_refusal("alias set")
     );
     assert!(
         !recorder.exists(),
@@ -1936,7 +1438,7 @@ fn gh_shim_bound_write_refuses_at_r1_without_reason_string_allowlisting() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&state_home, unix_seconds());
+    connect_bot(&state_home);
 
     let output = shim_command(
         &["issue", "comment", "42", "--body", "hello"],
@@ -1995,7 +1497,7 @@ fn gh_shim_bound_governed_write_refuses_ambient_credential_identity_ambiguity() 
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_fresh_ambient_credentials_r2_cache(&state_home, now);
     write_user_config(&config_home, &connection_file, None);
 
@@ -2024,92 +1526,6 @@ fn gh_shim_bound_governed_write_refuses_ambient_credential_identity_ambiguity() 
 }
 
 #[test]
-fn gh_shim_without_manifest_history_passes_write_when_daemon_is_unreachable() {
-    let temp = tempfile::tempdir().expect("create test root");
-    let config_home = temp.path().join("config");
-    let state_home = temp.path().join("state");
-    let home = temp.path().join("home");
-    let project = write_project_repo(temp.path());
-    let connection_file = write_dead_connection_file(temp.path());
-    let upstream_bin = temp.path().join("upstream-bin");
-    let recorder = temp.path().join("upstream-invocations.txt");
-    write_upstream_gh(&upstream_bin);
-    write_user_config(&config_home, &connection_file, None);
-
-    let output = shim_command(
-        &["issue", "comment", "42", "--body", "hello"],
-        &project,
-        &config_home,
-        &state_home,
-        &home,
-        &upstream_bin,
-        &recorder,
-    )
-    .output()
-    .expect("spawn dormant gh shim invocation");
-    assert_eq!(output.status.code(), Some(73), "{output:?}");
-    assert_eq!(output.stdout, b"r2-passthrough\n");
-    assert!(output.stderr.is_empty(), "{output:?}");
-    assert_eq!(
-        fs::read(recorder).unwrap(),
-        b"issue comment 42 --body hello\n"
-    );
-}
-
-#[test]
-fn gh_shim_invalid_manifest_announces_ambient_fallback_for_a_safe_read_only() {
-    let temp = tempfile::tempdir().expect("create test root");
-    let config_home = temp.path().join("config");
-    write_config(&config_home, json!({"github":{"shim":true}}));
-    let state_home = temp.path().join("state");
-    let home = temp.path().join("home");
-    let project = write_project_repo(temp.path());
-    let upstream_bin = temp.path().join("upstream-bin");
-    let recorder = temp.path().join("upstream-invocations.txt");
-    write_upstream_gh(&upstream_bin);
-    write_invalid_manifest(&state_home, unix_seconds());
-
-    let refused = shim_command(
-        &["issue", "comment", "42", "--body", "hello"],
-        &project,
-        &config_home,
-        &state_home,
-        &home,
-        &upstream_bin,
-        &recorder,
-    )
-    .output()
-    .expect("spawn invalid-manifest gh shim invocation");
-    assert_eq!(refused.status.code(), Some(86));
-    assert!(refused
-        .stderr
-        .starts_with(b"gh-shim: gh_shim_manifest_unavailable: "));
-    assert!(!recorder.exists());
-
-    let output = shim_command(
-        &["issue", "view", "42"],
-        &project,
-        &config_home,
-        &state_home,
-        &home,
-        &upstream_bin,
-        &recorder,
-    )
-    .output()
-    .expect("spawn a safe read with an invalid manifest");
-    assert_eq!(output.status.code(), Some(73));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "r2-passthrough\n");
-    assert_eq!(
-        output.stderr,
-        b"gh-shim: manifest invalid (untrusted manifest key id gh-routing-untrusted-test-key); executing with ambient gh credentials\n"
-    );
-    assert_eq!(
-        fs::read_to_string(&recorder).expect("read upstream invocation record"),
-        "issue view 42\n"
-    );
-}
-
-#[test]
 fn gh_shim_disabled_by_config_overrides_governance_stickiness() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
@@ -2120,7 +1536,7 @@ fn gh_shim_disabled_by_config_overrides_governance_stickiness() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&state_home, unix_seconds());
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, Some(false));
 
     let output = shim_command(
@@ -2144,7 +1560,7 @@ fn gh_shim_disabled_by_config_overrides_governance_stickiness() {
 }
 
 #[test]
-fn gh_shim_v11_thread_state_verbs_stay_admin_and_v12_refuses_reason_and_delete_branch() {
+fn gh_shim_a_close_needs_a_reason_and_never_deletes_a_branch() {
     let temp = tempfile::tempdir().expect("create test root");
     let config_home = temp.path().join("config");
     let home = temp.path().join("home");
@@ -2155,55 +1571,22 @@ fn gh_shim_v11_thread_state_verbs_stay_admin_and_v12_refuses_reason_and_delete_b
     write_user_config(&config_home, &connection_file, None);
     let now = unix_seconds();
 
-    let v11_state = temp.path().join("v11-state");
-    let v11_recorder = temp.path().join("v11-upstream-invocations.txt");
-    write_fresh_v11_manifest(&v11_state, now);
-    write_fresh_r3_cache_for_manifest(&v11_state, now, 11);
-    for args in [
-        &["issue", "close", "42"][..],
-        &["issue", "reopen", "42"][..],
-        &["pr", "close", "7"][..],
-        &["pr", "reopen", "7"][..],
-    ] {
-        let output = shim_command(
-            args,
-            &project,
-            &config_home,
-            &v11_state,
-            &home,
-            &upstream_bin,
-            &v11_recorder,
-        )
-        .output()
-        .expect("spawn v11 admin thread-state invocation");
-        assert_eq!(output.status.code(), Some(86));
-        assert!(output.stdout.is_empty());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stderr),
-            admin_refusal(&format!("{} {}", args[0], args[1]))
-        );
-    }
-    assert!(
-        !v11_recorder.exists(),
-        "v11 admin thread-state verbs must not reach upstream gh"
-    );
-
-    let v12_state = temp.path().join("v12-state");
-    let v12_recorder = temp.path().join("v12-upstream-invocations.txt");
-    write_fresh_v12_manifest(&v12_state, now);
-    write_fresh_r3_cache_for_manifest(&v12_state, now, 12);
+    let state = temp.path().join("state");
+    let recorder = temp.path().join("upstream-invocations.txt");
+    connect_bot(&state);
+    write_fresh_r3_cache(&state, now);
 
     let missing_reason = shim_command(
         &["issue", "close", "42", "--repo", "cortexkit/aft"],
         &project,
         &config_home,
-        &v12_state,
+        &state,
         &home,
         &upstream_bin,
-        &v12_recorder,
+        &recorder,
     )
     .output()
-    .expect("spawn v12 issue close without --reason");
+    .expect("spawn issue close without --reason");
     assert_eq!(missing_reason.status.code(), Some(86));
     assert!(missing_reason.stdout.is_empty());
     let missing_stderr = String::from_utf8_lossy(&missing_reason.stderr);
@@ -2221,13 +1604,13 @@ fn gh_shim_v11_thread_state_verbs_stay_admin_and_v12_refuses_reason_and_delete_b
             &["pr", "close", "7", flag, "--repo", "cortexkit/aft"],
             &project,
             &config_home,
-            &v12_state,
+            &state,
             &home,
             &upstream_bin,
-            &v12_recorder,
+            &recorder,
         )
         .output()
-        .expect("spawn v12 pr close with destructive flag");
+        .expect("spawn pr close with destructive flag");
         assert_eq!(output.status.code(), Some(86));
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2245,8 +1628,8 @@ fn gh_shim_v11_thread_state_verbs_stay_admin_and_v12_refuses_reason_and_delete_b
         );
     }
     assert!(
-        !v12_recorder.exists(),
-        "v12 pre-routing refusals must not reach upstream gh"
+        !recorder.exists(),
+        "refusals before the routing must not reach upstream gh"
     );
 }
 
@@ -2328,28 +1711,28 @@ struct SlowTestDaemon {
 
 impl SlowTestDaemon {
     fn spawn(config: SlowDaemonConfig) -> Self {
-        Self::spawn_with_manifest_removal(config, None)
+        Self::spawn_with_owner_removal(config, None)
     }
 
-    fn spawn_with_manifest_removal(config: SlowDaemonConfig, manifest: Option<PathBuf>) -> Self {
-        Self::spawn_with_catalog(config, manifest, true)
+    fn spawn_with_owner_removal(config: SlowDaemonConfig, owners: Option<PathBuf>) -> Self {
+        Self::spawn_with_catalog(config, owners, true)
     }
 
     fn spawn_with_catalog(
         config: SlowDaemonConfig,
-        manifest: Option<PathBuf>,
+        owners: Option<PathBuf>,
         offer_write_relay: bool,
     ) -> Self {
-        Self::spawn_with_removals(config, manifest, offer_write_relay, None)
+        Self::spawn_with_removals(config, owners, offer_write_relay, None)
     }
 
-    fn spawn_removing_during_session_lookup(manifest: PathBuf) -> Self {
-        Self::spawn_with_removals(SlowDaemonConfig::default(), None, true, Some(manifest))
+    fn spawn_removing_during_session_lookup(owners: PathBuf) -> Self {
+        Self::spawn_with_removals(SlowDaemonConfig::default(), None, true, Some(owners))
     }
 
     fn spawn_with_removals(
         config: SlowDaemonConfig,
-        manifest: Option<PathBuf>,
+        owners: Option<PathBuf>,
         offer_write_relay: bool,
         remove_during_session_lookup: Option<PathBuf>,
     ) -> Self {
@@ -2382,7 +1765,7 @@ impl SlowTestDaemon {
                                 let Ok((mut stream, _)) = accepted else { break; };
                                 let k = key_clone.clone();
                                 let d = daemon_id_clone;
-                                let manifest = manifest.clone();
+                                let owners = owners.clone();
                                 let remove_during_session_lookup = remove_during_session_lookup.clone();
                                 let catalog_requests = Arc::clone(&catalog_requests_clone);
                                 let first_connection = connection_count == 0;
@@ -2460,8 +1843,8 @@ impl SlowTestDaemon {
 
                                             if op.as_deref() == Some("catalog.list") {
                                                 catalog_requests.fetch_add(1, Ordering::Relaxed);
-                                                if let Some(path) = &manifest {
-                                                    fs::remove_file(path).expect("remove manifest during discovery");
+                                                if let Some(path) = &owners {
+                                                    fs::remove_file(path).expect("remove the owners during discovery");
                                                 }
                                                 if !cat_delay.is_zero() {
                                                     tokio::time::sleep(cat_delay).await;
@@ -2542,7 +1925,7 @@ impl SlowTestDaemon {
                                                 // check's bindings read, then the bot write.
                                                 let response_body = if op.as_deref() == Some("gh_shim.session_context") {
                                                     if let Some(path) = &remove_during_session_lookup {
-                                                        fs::remove_file(path).expect("remove manifest during the ticket lookup");
+                                                        fs::remove_file(path).expect("remove the owners during the ticket lookup");
                                                     }
                                                     json!({"status":"ok","data":{"worker":false,"head":true}})
                                                 } else if op.as_deref() == Some("gh_shim.bindings_read") {
@@ -2658,7 +2041,7 @@ fn gh_shim_slow_daemon_catalog_list_delay_routes_under_fallback_and_records_last
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write recently reachable R3 (30s ago, within 300s window)
@@ -2722,7 +2105,7 @@ fn gh_shim_slow_daemon_catalog_list_delay_expired_fallback_refuses_naming_stage(
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write expired R3 (301s ago, > 300s window)
@@ -2778,7 +2161,7 @@ fn gh_shim_slow_daemon_open_route_delay_expired_fallback_refuses_naming_stage() 
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write expired R3 (301s ago, > 300s window)
@@ -2834,7 +2217,7 @@ fn gh_shim_slow_daemon_connect_delay_routes_under_fallback_and_records_last_prob
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write recently reachable R3 (30s ago, within 300s window)
@@ -2896,7 +2279,7 @@ fn gh_shim_slow_daemon_connect_delay_expired_fallback_refuses_with_unreachable_o
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write expired R3 (301s ago, > 300s window)
@@ -2953,7 +2336,7 @@ fn gh_shim_cached_unbound_repository_does_not_poison_bound_governed_write() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    write_fresh_manifest(&state_home, unix_seconds());
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
     let rung_path = state_home.join("cortexkit/aft/gh-shim/rung-cache.json");
 
@@ -2977,7 +2360,7 @@ fn gh_shim_cached_unbound_repository_does_not_poison_bound_governed_write() {
                     "connection_file": "ready",
                     "agent_binding_unavailable": "failed"
                 },
-                "manifest_version": 1,
+                "owners": owners_fingerprint(&state_home),
                 "recorded_by_repo_key": "cortexkit/motor"
             }))
             .expect("serialize unbound R2 rung cache"),
@@ -3035,8 +2418,7 @@ fn gh_shim_discovery_retry_succeeds_when_only_the_first_attempt_times_out() {
     let upstream_bin = temp.path().join("upstream-bin");
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
-    let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // No cached R3: the probe must run and the retry must reach R3.
@@ -3095,7 +2477,7 @@ fn gh_shim_slow_daemon_request_delay_reports_outcome_unknown_exit_87_and_records
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Write recently reachable R3 (30s ago, within 300s window) so discovery is skipped
@@ -3169,7 +2551,7 @@ fn gh_shim_governed_write_without_an_agent_session_ticket_refuses_before_the_dae
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
     write_recently_reachable_r3_cache(&state_home, now, 30);
 
@@ -3218,7 +2600,7 @@ fn gh_shim_slow_daemon_open_route_delay_during_governed_call_refuses_as_not_run_
     let recorder = temp.path().join("upstream-invocations.txt");
     write_upstream_gh(&upstream_bin);
     let now = unix_seconds();
-    write_fresh_manifest(&state_home, now);
+    connect_bot(&state_home);
     write_user_config(&config_home, &connection_file, None);
 
     // Recently reachable R3 skips discovery and enters route_governed,
@@ -3263,8 +2645,8 @@ fn gh_shim_slow_daemon_open_route_delay_during_governed_call_refuses_as_not_run_
     assert_eq!(status["last_probe"]["elapsed_ms"], 5000);
 }
 
-/// Everything one unbound-target scenario needs: a signed v12 manifest that
-/// binds only `cortexkit/aft`, an unreachable governance daemon, a stub
+/// Everything one unbound-target scenario needs: a bot of
+/// `cortexkit/aft` and of nothing else, an unreachable governance daemon, a stub
 /// upstream `gh` that records each run, and a working directory.
 struct UnboundTargetFixture {
     _temp: tempfile::TempDir,
@@ -3292,7 +2674,7 @@ impl UnboundTargetFixture {
         let upstream_bin = temp.path().join("upstream-bin");
         let recorder = temp.path().join("upstream-invocations.txt");
         write_upstream_gh(&upstream_bin);
-        write_fresh_v12_manifest(&state_home, unix_seconds());
+        connect_bot(&state_home);
         write_user_config(&config_home, &connection_file, None);
         Self {
             _temp: temp,
@@ -3379,7 +2761,7 @@ fn gh_shim_repo_create_outside_any_repository_is_refused_and_runs_audited_under_
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
         unbound_target_refusal(
-            "`repo create` creates the new repository cortexkit/common-auth, which is not a bot-bound repository (no manifest binding can cover it)"
+            "`repo create` creates the new repository cortexkit/common-auth, which is not a bot-bound repository (Service Connections can connect no bot to it)"
         )
     );
     assert_eq!(fixture.upstream_runs(), None, "upstream gh must not run");
@@ -3422,7 +2804,7 @@ fn gh_shim_comment_on_an_unbound_external_repository_is_refused_and_runs_audited
     assert_eq!(
         String::from_utf8_lossy(&refused.stderr),
         unbound_target_refusal(
-            "`issue comment` targets earendil-works/pi, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it)"
+            "`issue comment` targets earendil-works/pi, which is not a bot-bound repository (no bot is connected to it in Service Connections)"
         )
     );
     assert_eq!(fixture.upstream_runs(), None, "upstream gh must not run");
@@ -3510,7 +2892,7 @@ fn gh_shim_unclassified_built_in_write_on_unbound_target_can_run_audited() {
     let cases: [(&[&str], &str, Option<&str>); 2] = [
         (
             &["codespace", "create", "--repo", "earendil-works/pi"],
-            "`codespace create` targets earendil-works/pi, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it)",
+            "`codespace create` targets earendil-works/pi, which is not a bot-bound repository (no bot is connected to it in Service Connections)",
             Some("earendil-works/pi"),
         ),
         (
@@ -3575,7 +2957,7 @@ fn gh_shim_safe_list_groups_pass_through_on_an_unbound_target() {
         &["search", "issues", "flaky", "--repo", "earendil-works/pi"],
         &["status"],
         // Local machine only. (`auth status` is answered by the shim itself
-        // once a manifest is installed; see the auth status test below.)
+        // while Service Connections decides; see the auth status test below.)
         &["config", "get", "editor"],
         &["config", "set", "editor", "vim"],
         &["alias", "list"],
@@ -3618,7 +3000,7 @@ fn gh_shim_auth_status_answers_locally_with_the_governed_identity() {
         .join("cortexkit/aft/gh-shim/rung-cache.json");
     let rung_before = fs::read(&rung_path).expect("read rung cache");
 
-    // In the bound checkout the bot the manifest names is the write identity.
+    // In the bound checkout its bot is the write identity.
     let bound = fixture.run(&["auth", "status"], &fixture.bound_project, false);
     let stdout = String::from_utf8_lossy(&bound.stdout);
     assert_eq!(bound.status.code(), Some(0), "{stdout}");
@@ -3626,7 +3008,7 @@ fn gh_shim_auth_status_answers_locally_with_the_governed_identity() {
     assert!(stdout.contains("  Repository: cortexkit/aft\n"), "{stdout}");
     assert!(
         stdout.contains(
-            "Governed writes: as alfonso-aft (the signed routing manifest binds cortexkit/aft to it)"
+            "Governed writes: as alfonso-aft (Service Connections lists it as the bot of cortexkit/aft)"
         ),
         "{stdout}"
     );

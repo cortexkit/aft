@@ -341,7 +341,6 @@ pub trait StoreTestExt {
         -> Result<StoredAuthority, Refusal>;
     fn revoke(&self, incarnation: &str, reason: &str) -> Result<(), Refusal>;
     fn seal(&self, incarnation: &str, seal: &ExecutionSeal) -> Result<(), Refusal>;
-    fn advance_policy(&self, policy: &PolicySnapshot) -> Result<i64, Refusal>;
     fn record_end(&self, proof: &gh_shim_speech::scope::ValidatedEnd) -> Result<(), Refusal>;
     fn pending_legacy_for_identity(&self, session: &str, task: &str) -> Result<u64, Refusal>;
     fn final_legacy_gate<T>(
@@ -349,7 +348,6 @@ pub trait StoreTestExt {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         forwarding_run: &str,
         enqueue: impl FnOnce() -> Result<T, Refusal>,
@@ -376,9 +374,6 @@ impl StoreTestExt for Store {
     fn seal(&self, incarnation: &str, seal: &ExecutionSeal) -> Result<(), Refusal> {
         Store::seal(self, incarnation, seal)
     }
-    fn advance_policy(&self, policy: &PolicySnapshot) -> Result<i64, Refusal> {
-        Store::advance_policy(self, policy)
-    }
     fn record_end(&self, proof: &gh_shim_speech::scope::ValidatedEnd) -> Result<(), Refusal> {
         Store::record_end(self, proof)
     }
@@ -390,7 +385,6 @@ impl StoreTestExt for Store {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         forwarding_run: &str,
         enqueue: impl FnOnce() -> Result<T, Refusal>,
@@ -400,7 +394,6 @@ impl StoreTestExt for Store {
             incarnation,
             nonce,
             expected_generation,
-            policy_generation,
             current_policy,
             forwarding_run,
             enqueue,
@@ -418,9 +411,8 @@ pub trait ServiceTestExt {
     ) -> Result<(), Refusal>;
     fn revoke(self: &Arc<Self>, incarnation: &str, reason: &str) -> Result<(), Refusal>;
     fn invalidate(&self, scope: &ScopeStamp);
-    fn register_accepted_policy(
-        &self,
-    ) -> Result<Option<(PolicySnapshot, std::collections::BTreeMap<String, String>)>, Refusal>;
+    /// The list in force, as a write reads it.
+    fn policy_in_force(&self) -> Option<PolicySnapshot>;
 }
 
 impl crate::gh_shim_speech::model::LaunchAuthority {
@@ -455,10 +447,8 @@ impl ServiceTestExt for Service {
     fn invalidate(&self, scope: &ScopeStamp) {
         Service::invalidate(self, scope);
     }
-    fn register_accepted_policy(
-        &self,
-    ) -> Result<Option<(PolicySnapshot, std::collections::BTreeMap<String, String>)>, Refusal> {
-        Service::register_accepted_policy(self)
+    fn policy_in_force(&self) -> Option<PolicySnapshot> {
+        crate::gh_shim::capture_speech_policy()
     }
 }
 

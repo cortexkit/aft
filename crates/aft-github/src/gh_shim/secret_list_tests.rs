@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{connect_no_bot, ScopedTestEnvVar as Env};
 
 struct Fixture {
     paths: StatePaths,
@@ -9,23 +9,8 @@ struct Fixture {
     _config: crate::gh_shim::user_config::fixture::OptIn,
 }
 
-fn manifest(version: u64, declared: bool) -> Manifest {
-    let mut manifest = v23_tests::manifest();
-    manifest.manifest_version = version;
-    if declared {
-        let additions: Value = serde_json::from_str(include_str!(
-            "../../../aft/tests/fixtures/gh_shim/v30-additions.json"
-        ))
-        .unwrap();
-        manifest.tiers.get_mut(&Tier::Admin).unwrap().extend(
-            serde_json::from_value::<Vec<TupleDecl>>(additions["tiers"]["admin"].clone()).unwrap(),
-        );
-    }
-    manifest
-}
-
 impl Fixture {
-    fn new(version: u64, declared: bool) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_str().unwrap();
@@ -53,11 +38,7 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        write_signed_manifest(
-            &paths,
-            on_this_system(manifest(version, declared)),
-            unix_seconds(),
-        );
+        connect_no_bot(&paths);
         Self {
             paths,
             _env: env,
@@ -87,7 +68,7 @@ impl Fixture {
 
 #[test]
 fn repo_secret_list_is_scoped_and_audited_before_native_read() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (index, (args, repo, expected_flags)) in [
         (vec!["secret", "list"], "test-org/current", vec![]),
         (
@@ -148,7 +129,7 @@ fn repo_secret_list_is_scoped_and_audited_before_native_read() {
 
 #[test]
 fn other_scopes_apps_and_json_fields_refuse_before_audit_and_native_read() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for scope in [
         vec!["--org", "test-org"],
         vec!["--user"],
@@ -177,19 +158,26 @@ fn other_scopes_apps_and_json_fields_refuse_before_audit_and_native_read() {
 }
 
 #[test]
-fn old_and_undeclared_manifests_name_the_read_with_or_without_bypass() {
-    for (version, declared) in [(29, false), (29, true), (30, false)] {
-        let fixture = Fixture::new(version, declared);
-        for bypass in [None, Some("operator")] {
-            let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
-            fixture.refuses(&["secret", "list", "-R", "test-org/other"], &format!("gh-shim: gh_shim_unclassified: read verb \"secret list\" is not declared in manifest {version}; ask the operator to update the manifest."));
-        }
+fn a_list_without_the_read_names_it_with_or_without_bypass() {
+    let fixture = Fixture::new();
+    let _other = command_list::OtherVersionForTest::with(TUPLE, None);
+    for bypass in [None, Some("operator")] {
+        let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
+        fixture.refuses(&["secret", "list", "-R", "test-org/other"], "gh-shim: gh_shim_unclassified: read verb \"secret list\" is not in AFT's list of GitHub commands for bots");
     }
 }
 
 #[test]
-fn v30_secret_list_is_operator_only_and_leaves_other_secret_verbs_unclassified() {
-    let fixture = Fixture::new(30, true);
+fn without_a_list_the_read_is_refused_and_says_what_helps() {
+    let fixture = Fixture::new();
+    live_owners::decide_for_test(&fixture.paths.root, None);
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    fixture.refuses(&["secret", "list", "-R", "test-org/other"], "gh-shim: gh_shim_manifest_unavailable: `gh secret list` is refused because Service Connections hasn't said which repositories have a GitHub bot. Nothing was sent. Start the command again. If it repeats, ask the person to check that Service Connections is installed and running, or to turn off `github.shim`.");
+}
+
+#[test]
+fn secret_list_is_operator_only_and_leaves_other_secret_verbs_unclassified() {
+    let fixture = Fixture::new();
     let args = ["secret", "list"];
     {
         let _bypass = Env::set("GH_SHIM_BYPASS", None);
@@ -199,7 +187,7 @@ fn v30_secret_list_is_operator_only_and_leaves_other_secret_verbs_unclassified()
         let _worker = Env::set("AFT_GH_WORKER_WRITE_POLICY", Some("1"));
         fixture.refuses(&args, "gh-shim: gh_shim_worker_native_gh: repository secret metadata is available only to the operator, not to workers");
     }
-    let manifest = manifest(30, true);
+    let manifest = list_in_force(&fixture.paths).unwrap();
     for subcommand in ["set", "delete", "get"] {
         assert!(matches!(
             super::super::classify(

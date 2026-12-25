@@ -73,8 +73,8 @@ pub(super) fn dispatch(
         return None;
     }
     let Some(invocation) = Invocation::parse(args) else {
-        let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-            return Some(manifest_required());
+        let Some(manifest) = list_in_force(paths) else {
+            return Some(list_required());
         };
         if let Some(shape) = shape {
             let method = shape.effective_method();
@@ -96,16 +96,13 @@ pub(super) fn dispatch(
             }
             return Some(refuse(
                 RefusalCode::Unclassified,
-                &command_list::texts::undeclared_operation(
-                    "this deployment environment operation",
-                    &manifest,
-                ),
+                &command_list::texts::undeclared_operation("this deployment environment operation"),
             ));
         }
         return Some(refuse(RefusalCode::UnsupportedFlag, API_ARGS));
     };
     let forwarded = invocation.argv();
-    let (manifest, tuple) = match declared(args, paths, now) {
+    let (manifest, tuple) = match declared(args, paths) {
         Ok(declared) => declared,
         Err(status) => return Some(status),
     };
@@ -119,7 +116,7 @@ pub(super) fn dispatch(
         &manifest.detectors,
         paths,
         now,
-        |forwarded| match declared(args, paths, unix_seconds()) {
+        |forwarded| match declared(args, paths) {
             Ok(_) => delegate(forwarded),
             Err(status) => status,
         },

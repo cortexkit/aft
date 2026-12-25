@@ -8,24 +8,7 @@ struct RenameFixture {
 impl RenameFixture {
     fn new(paths: &[&str], workflow: &str) -> Self {
         let base = UnboundTargetFixture::new();
-        let mut manifest: Value =
-            serde_json::from_str(include_str!("../fixtures/gh_shim/v16-manifest.json")).unwrap();
-        let additions: Value =
-            serde_json::from_str(include_str!("../fixtures/gh_shim/v19-additions.json")).unwrap();
-        for tier in ["governed", "admin"] {
-            manifest["tiers"][tier]
-                .as_array_mut()
-                .unwrap()
-                .extend(additions["tiers"][tier].as_array().unwrap().iter().cloned());
-        }
-        manifest["api_rules"]
-            .as_array_mut()
-            .unwrap()
-            .extend(additions["api_rules"].as_array().unwrap().iter().cloned());
-        manifest["canonicalization"]["pr ready"] =
-            additions["canonicalization"]["pr ready"].clone();
-        write_manifest_value(&base.state_home, unix_seconds(), manifest, 19);
-        write_fresh_r3_cache_for_manifest(&base.state_home, unix_seconds(), 19);
+        write_fresh_r3_cache(&base.state_home, unix_seconds());
         let data = base._temp.path().join("rename-data");
         fs::create_dir_all(&data).unwrap();
         fs::write(
@@ -43,6 +26,8 @@ impl RenameFixture {
         let gh = base.upstream_bin.join("gh");
         test_helpers::executable_cache::write_executable(&gh, r##"#!/bin/sh
 set -eu
+# Every repository has the name today that a command gives it.
+case "$*" in 'api repos/'*' --hostname github.com --jq .full_name') echo "${2#repos/}"; exit 0 ;; esac
 printf '%s\n' "$*" >> "$GH_SHIM_TEST_RECORD"
 # Reject unexpected shapes instead of blessing flags the real gh rejects.
 case "$*" in
@@ -71,7 +56,7 @@ printf '{"nameWithOwner":"%s","defaultBranchRef":{"name":"main"},"url":"https://
     }
 
     fn command(&self, args: &[&str], repo: &str) -> Command {
-        write_fresh_r3_cache_for_repository(&self.base.state_home, unix_seconds(), 19, repo);
+        write_fresh_r3_cache_for_repository(&self.base.state_home, unix_seconds(), repo);
         let mut command = shim_command(
             args,
             &self.base.bound_project,

@@ -27,7 +27,7 @@ struct Fixture {
     _guard: crate::test_env::GhShimStateGuard,
 }
 impl Fixture {
-    fn new(version: u64) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let mut env = vec![
@@ -49,13 +49,7 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let name = if version == 19 {
-            include_str!("../../fixtures/gh_shim/v19-manifest.json")
-        } else {
-            include_str!("../../fixtures/gh_shim/v20-manifest.json")
-        };
-        let manifest: Manifest = serde_json::from_str(name).unwrap();
-        tests::write_signed_manifest(&paths, manifest, unix_seconds());
+        tests::connect_bots(&paths, &tests::fixture_manifest());
         let config = home.path().join("cortexkit/aft.jsonc");
         fs::create_dir_all(config.parent().unwrap()).unwrap();
         fs::write(config, br#"{"github":{"shim":true}}"#).unwrap();
@@ -66,12 +60,11 @@ impl Fixture {
             _guard: guard,
         }
     }
-    fn regress(&self) {
-        assert!(matches!(
-            resolve_manifest(&self.paths, unix_seconds()),
-            ManifestResolution::Active(_)
-        ));
-        fs::write(&self.paths.manifest, b"not a signed envelope").unwrap();
+    /// Service Connections stops deciding.
+    fn undecide(&self) {
+        assert!(list_in_force(&self.paths).is_some());
+        live_owners::decide_for_test(&self.paths.root, None);
+        assert!(list_in_force(&self.paths).is_none());
     }
     fn repo(&self) -> PathBuf {
         let root = self.home.path().join("checkout");
@@ -100,11 +93,8 @@ fn args(raw: &[&str]) -> Vec<OsString> {
     raw.iter().map(OsString::from).collect()
 }
 
-fn failure_flow(regressed: bool) {
-    let fixture = Fixture::new(20);
-    if regressed {
-        fixture.regress();
-    }
+fn failure_flow() {
+    let _fixture = Fixture::new();
     for raw in [
         vec!["api", "-X", "POST", "repos/cortexkit/aft/issues"],
         vec!["api", "-f", "a=b", "repos/cortexkit/aft/issues"],
@@ -142,11 +132,7 @@ fn failure_flow(regressed: bool) {
 
 #[test]
 fn audit_lookup_error_resumes_all_active_v19_guards() {
-    failure_flow(false);
-}
-#[test]
-fn audit_lookup_error_resumes_regressed_v19_classification() {
-    failure_flow(true);
+    failure_flow();
 }
 
 #[test]
@@ -181,7 +167,7 @@ fn audit_repository_names_have_only_github_characters() {
 
 #[test]
 fn audit_daemon_resolves_verified_v20_checkout_not_ambient_repo() {
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let repo = fixture.repo();
     let snapshot = ticket_repository_snapshot(&repo);
     assert_eq!(snapshot.as_deref(), Some("cortexkit/aft"));
@@ -190,44 +176,27 @@ fn audit_daemon_resolves_verified_v20_checkout_not_ambient_repo() {
         verified_worker_read_repository(snapshot.as_deref()).unwrap(),
         "cortexkit/aft"
     );
-    fixture.regress();
+    fixture.undecide();
     assert!(verified_worker_read_repository(snapshot.as_deref()).is_err());
 }
 
+/// The status keeps the shape it had before it reported how a read was looked up.
+/// Only the fields about a downloaded list are gone.
 #[test]
-fn audit_daemon_rejects_v19_manifest_before_read_binding() {
-    let fixture = Fixture::new(19);
-    let repo = fixture.repo();
-    let snapshot = ticket_repository_snapshot(&repo);
-    let error = verified_worker_read_repository(snapshot.as_deref()).unwrap_err();
-    assert!(error.contains("manifest v20"), "{error}");
-}
-
-#[test]
-fn audit_v19_full_audit_status_matches_legacy_bytes_even_with_a_lookup_record() {
-    let fixture = Fixture::new(19);
-    fs::write(
-        fixture.paths.root.join("read-session-lookup.json"),
-        br#"{"outcome":"unavailable","reason":"old daemon","at_unix_secs":7}"#,
-    )
-    .unwrap();
-    // The status keeps the historical audit shape, apart from the changed
-    // source of trust reported in cached_manifest.
+fn audit_v19_full_audit_status_keeps_its_shape() {
+    let fixture = Fixture::new();
     let rendered = render_self_report(&fixture.paths, true).unwrap();
     let captured = include_str!("../../fixtures/gh_shim/v19-main-status.jsonc");
     let (_, expected) = captured.split_once("// END HEADER\n").unwrap();
-    let (before, trust) = expected
-        .split_once(r#""compiled_trust_set_key_ids":["#)
-        .unwrap();
-    let (_, after) = trust.split_once("],").unwrap();
-    let key_id = super::tests::fixture_pin().key_id;
-    let before = before.replace("gh-routing-dev-test-key-v1", &key_id);
-    let expected = format!(r#"{before}"pinned_trust_root_key_id":"{key_id}",{after}"#);
+    let mut expected: Value = serde_json::from_str(expected).unwrap();
+    let gone = ["manifests_retained", "manifests_dir"];
+    // Unlike a removal, this keeps the order of the others.
+    let fields = expected.as_object_mut().unwrap();
+    fields.retain(|name, _| !gone.contains(&name.as_str()));
+    expected["cached_manifest"] = json!({"state": "built_in"});
     let normalized = super::v19_compat_tests::normalize_v19_status(&rendered).unwrap();
-    assert_eq!(
-        normalized, expected,
-        "v19 full-audit status must match the frozen capture except for trust provenance"
-    );
+    let normalized: Value = serde_json::from_str(&normalized).unwrap();
+    assert_eq!(normalized.to_string(), expected.to_string());
 }
 
 fn relay(ticket: Option<&str>) -> RelayContext {
@@ -321,10 +290,10 @@ fn review_unscoped_head_ticket_preserves_native_passthrough() {
 #[test]
 #[cfg(not(target_os = "windows"))]
 fn governed_head_ticket_read_delegates_when_session_lookup_fails() {
-    for regressed in [false, true] {
-        let fixture = Fixture::new(20);
-        if regressed {
-            fixture.regress();
+    for undecided in [false, true] {
+        let fixture = Fixture::new();
+        if undecided {
+            fixture.undecide();
         }
         let _ticket = Env::set(
             crate::gh_shim_paths::GH_SHIM_TICKET_ENV,
@@ -344,24 +313,9 @@ fn governed_head_ticket_read_delegates_when_session_lookup_fails() {
                 },
             ),
             27,
-            "regressed: {regressed}"
+            "undecided: {undecided}"
         );
     }
-}
-
-#[test]
-fn marker_only_write_refusal_points_to_manifest_repair() {
-    let fixture = Fixture::new(20);
-    let isolated = fixture.home.path().join("only-marker");
-    governed_state::record(&isolated).unwrap();
-    let paths = StatePaths::from_root(isolated);
-    let guard = manifest_guard::ManifestGuard::new(&paths);
-    let (_capture, lines) = capture_refusals_for_test();
-    assert_eq!(
-        guard.unavailable_refusal(&args(&["issue", "comment", "42"])),
-        Some(86)
-    );
-    assert!(lines.lock().unwrap()[0].contains("gh_shim_manifest_unavailable: GitHub writes are refused because this machine's signed routing manifest is missing or invalid"));
 }
 
 fn assert_worker_marker_refuses_native_gh(outcome: Result<Option<bool>, String>) {
@@ -397,11 +351,11 @@ fn review_worker_marker_cannot_be_overridden_by_head_attribution() {
 }
 
 #[test]
-fn review_unscoped_head_keeps_v19_and_missing_manifest_reads() {
+fn review_unscoped_head_keeps_reads_with_and_without_a_list() {
     for missing in [false, true] {
-        let fixture = Fixture::new(19);
+        let fixture = Fixture::new();
         if missing {
-            fs::remove_file(&fixture.paths.manifest).unwrap();
+            fixture.undecide();
         }
         let argv = args(&["pr", "view", "42"]);
         let status = run_with(
@@ -420,7 +374,7 @@ fn review_unscoped_head_keeps_v19_and_missing_manifest_reads() {
             },
             |_, _, _, _| Ok(None),
         );
-        assert_eq!(status, 27, "missing manifest: {missing}");
+        assert_eq!(status, 27, "missing list: {missing}");
     }
 }
 
@@ -445,7 +399,7 @@ fn review_canary_denial_overrides_missing_or_head_scope() {
 #[cfg(not(target_os = "windows"))]
 fn review_stamped_worker_reaches_governed_read_instead_of_native_gh() {
     use std::sync::Arc;
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let daemon = relay_client::tests::FakeRelayDaemon::spawn(Arc::new(|body| {
         let data = if body["op"] == crate::gh_shim_relay::SESSION_CONTEXT_OPERATION {
             json!({"worker":true,"head":false,"repository":"cortexkit/aft"})
@@ -804,7 +758,7 @@ fn audit_repository_snapshot_survives_origin_rewrite_after_ticket_mint() {
             true
         }
     }
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let repo = fixture.repo();
     let ticket = crate::gh_shim_ticket::ScopedTicket::issue(
         "snapshot-worker",
@@ -944,7 +898,7 @@ fn worker_stamp_never_posts_even_without_a_jail_or_with_a_head_route_rebound() {
 
 #[test]
 fn audit_ticket_snapshot_uses_primary_config_not_worktree_override() {
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let primary = fixture.repo();
     let hooks = fixture.home.path().join("empty-hooks");
     fs::create_dir(&hooks).unwrap();
@@ -1022,7 +976,7 @@ fn audit_ticket_snapshot_uses_primary_config_not_worktree_override() {
 fn audit_worker_write_is_refused_before_any_broker_or_relay_traffic() {
     use std::sync::Arc;
     let _lock = crate::test_env::process_env_lock();
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     // A live relay is configured so that any contact would be observed; the
     // worker refusal must happen before the shim reaches it.
     let daemon = relay_client::tests::FakeRelayDaemon::spawn(Arc::new(|body| {
@@ -1171,7 +1125,7 @@ fn audit_worker_write_is_refused_before_any_broker_or_relay_traffic() {
 fn audit_worker_write_opens_no_broker_connection() {
     use std::os::unix::net::UnixListener;
     let _lock = crate::test_env::process_env_lock();
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let _worker = Env::set(
         crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
         Some(OsStr::new("1")),
@@ -1224,7 +1178,7 @@ fn audit_worker_read_still_reaches_the_broker() {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     let _lock = crate::test_env::process_env_lock();
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     let _worker = Env::set(
         crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
         Some(OsStr::new("1")),
@@ -1244,8 +1198,9 @@ fn audit_worker_read_still_reaches_the_broker() {
     let (_sink, refusals) = capture_refusals_for_test();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let served = seen.clone();
+    // The shim refuses the read when nothing listens yet.
+    let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
-        let listener = UnixListener::bind(&socket).unwrap();
         loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -1325,38 +1280,12 @@ fn audit_worker_read_still_reaches_the_broker() {
 fn audit_head_write_still_routes_through_the_relay() {
     use std::sync::Arc;
     let _lock = crate::test_env::process_env_lock();
-    let fixture = Fixture::new(20);
+    let fixture = Fixture::new();
     // A successful relay write records activity; HOME does not redirect the
     // Windows LocalAppData storage default to the fixture's temporary home.
     let storage = fixture.home.path().join("storage");
     let _storage = Env::set("AFT_STORAGE_DIR", Some(storage.as_os_str()));
-    let mut manifest_value: Value =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v20-manifest.json")).unwrap();
-    // The fixture manifests review only macOS and Linux, but the shim
-    // classifies with current_platform(): anywhere else the exercised tuple
-    // would read as undeclared and the write could never route. Extend the
-    // exercised tuple to the running platform so run_with can reach the relay
-    // on every platform this test runs on. Nothing else about the fixture
-    // changes.
-    if let Some(entries) = manifest_value
-        .get_mut("tiers")
-        .and_then(|tiers| tiers.get_mut("governed"))
-        .and_then(Value::as_array_mut)
-    {
-        for entry in entries {
-            if entry.get("tuple").and_then(Value::as_str) != Some("issue comment") {
-                continue;
-            }
-            if let Some(platforms) = entry.get_mut("platform").and_then(Value::as_array_mut) {
-                let current = Value::String(current_platform().to_string());
-                if !platforms.contains(&current) {
-                    platforms.push(current);
-                }
-            }
-        }
-    }
-    let manifest: Manifest = serde_json::from_value(manifest_value).unwrap();
-    tests::write_signed_manifest(&fixture.paths, manifest.clone(), unix_seconds());
+    let manifest = tests::fixture_manifest();
     let bindings: Vec<Value> = manifest
         .bindings
         .iter()
@@ -1462,7 +1391,7 @@ fn audit_worker_credential_command_keeps_the_credential_refusal() {
     let _lock = crate::test_env::process_env_lock();
     // Held for its environment and installed manifest, not its paths: the
     // credential arm needs an active manifest, nothing else from the fixture.
-    let _fixture = Fixture::new(20);
+    let _fixture = Fixture::new();
     let _worker = Env::set(
         crate::gh_shim_paths::GH_SHIM_WORKER_ENV,
         Some(OsStr::new("1")),

@@ -291,8 +291,8 @@ impl RouteScopes {
 /// The outbound call the relay makes. Production uses the daemon's own
 /// `reserved:aft` subc connection; tests use fakes that record the bodies.
 pub trait RelayTransport: Send + Sync {
-    /// Validate the immutable ticket-time repository against the signed local
-    /// manifest. Neither request data nor later Git config can select a target.
+    /// Validate the immutable ticket-time repository against the owners that
+    /// Service Connections listed. Neither request data nor later Git config can select a target.
     fn read_repository(&self, ticket: &crate::gh_shim_ticket::Redeemed) -> Result<String, String> {
         crate::gh_shim::verified_worker_read_repository(ticket.read_repository.as_deref())
     }
@@ -1090,7 +1090,7 @@ async fn bot_request<T: RelayTransport>(
             "-",
         );
     };
-    // The agent is the one the shim's signed manifest binds to the target
+    // The agent is the one the shim found as the owner of the target
     // repository. It must match the agent the session's scope acts as; the
     // session comes from the ticket alone, and plexus re-checks the agent
     // against its own bindings.
@@ -1370,13 +1370,11 @@ async fn post_captured_inner(
         .as_ref()
         .ok_or_else(|| Refusal::new(Code::AuthorityUnavailable, "start_policy_missing"))?;
     let policy_in_force = || {
-        let (current, desired) = service.register_accepted_policy()?.ok_or_else(|| {
+        crate::gh_shim::capture_speech_policy().ok_or_else(|| {
             Refusal::new(Code::AuthorityUnavailable, "current_manifest_unverifiable")
-        })?;
-        let generation = service.store.advance_policy(&current)?;
-        Ok::<_, Refusal>((current, desired, generation))
+        })
     };
-    let (mut current, mut desired, mut policy_generation) = policy_in_force()?;
+    let current = policy_in_force()?;
     let invocation: crate::gh_shim_speech::invocation::Invocation = serde_json::from_value(
         params
             .get("invocation")
@@ -1385,17 +1383,7 @@ async fn post_captured_inner(
     )
     .map_err(|_| invalid("invocation_decode"))?;
     let owners = crate::gh_shim::live_owners::for_daemon();
-    let check_policy = |current: &crate::gh_shim_speech::model::PolicySnapshot| {
-        let signed_owner = !current.is_built_in();
-        crate::gh_shim::validate_speech_policy_for(
-            start,
-            current,
-            request,
-            &invocation,
-            signed_owner,
-        )
-    };
-    check_policy(&current)?;
+    crate::gh_shim::validate_speech_policy(start, &current, request, &invocation)?;
     let repo = request
         .get("repository")
         .and_then(Value::as_str)
@@ -1427,37 +1415,23 @@ async fn post_captured_inner(
     service
         .refresh_owners(&reply, launch_agent, probe_deadline)
         .await;
-    let view = owners.view();
-    if view.is_live() != current.is_built_in() {
-        // Service Connections took the decision over, or gave it back, during
-        // this write. The other list must allow the write, too.
-        (current, desired, policy_generation) = policy_in_force()?;
-        check_policy(&current)?;
-    }
-    let live = current.is_built_in();
-    let current_bindings = match view {
-        crate::gh_shim::live_owners::OwnerView::SignedList => {
-            crate::gh_shim_speech::service::parse_bindings(
-                &desired,
-                &facade_reply(&reply),
-                launch_agent,
-                &redeemed.session_id,
-            )?
-        }
-        crate::gh_shim::live_owners::OwnerView::Live(list) => {
-            let bindings = crate::gh_shim_speech::service::parse_live_bindings(
-                list.as_deref(),
-                &facade_reply(&reply),
-                launch_agent,
-            )?;
-            crate::gh_shim_speech::service::require_live_owner(
-                list.as_deref(),
-                &repo,
-                request["metadata"]["agent_id"].as_str(),
-            )?;
-            bindings
-        }
+    let crate::gh_shim::live_owners::OwnerView::Live(list) = owners.view() else {
+        // Service Connections stopped deciding during this write.
+        return Err(Refusal::new(
+            Code::AuthorityUnavailable,
+            "current_manifest_unverifiable",
+        ));
     };
+    let current_bindings = crate::gh_shim_speech::service::parse_live_bindings(
+        list.as_deref(),
+        &facade_reply(&reply),
+        launch_agent,
+    )?;
+    crate::gh_shim_speech::service::require_live_owner(
+        list.as_deref(),
+        &repo,
+        request["metadata"]["agent_id"].as_str(),
+    )?;
     let expect = current_bindings.get(&repo).ok_or_else(|| {
         crate::gh_shim_speech::service::binding_refusal(
             Code::IdentityConflict,
@@ -1551,7 +1525,7 @@ async fn post_captured_inner(
             foreground,
         )?;
         let send = || {
-            if owners.view().is_live() != live {
+            if !owners.view().is_live() {
                 return Err(Refusal::new(Code::AuthorityUnavailable, "policy_changed"));
             }
             for (role, scope) in launch.required_scopes() {
@@ -1574,7 +1548,6 @@ async fn post_captured_inner(
                 &stored.record.incarnation,
                 nonce,
                 stored.generation,
-                policy_generation,
                 &current,
                 send,
             )
@@ -1583,7 +1556,6 @@ async fn post_captured_inner(
                 &stored.record.incarnation,
                 nonce,
                 stored.generation,
-                policy_generation,
                 &current,
                 send,
             )
@@ -2228,7 +2200,6 @@ async fn send_on_route(
 /// connection is opened lazily on first use and reopened after a failure.
 pub struct SubcRelayTransport {
     connection_file: PathBuf,
-    governed_state_root: Option<PathBuf>,
     consumer: Arc<tokio::sync::Mutex<Option<Arc<subc_client_rs::SubcConsumer>>>>,
     write_capabilities: Arc<capabilities::WriteCapabilities>,
     live_owners: Arc<crate::gh_shim::live_owners::LiveOwners>,
@@ -2253,7 +2224,6 @@ impl SubcRelayTransport {
     ) -> Self {
         Self {
             connection_file,
-            governed_state_root: Some(crate::gh_shim::governed_state::process_root()),
             consumer: Arc::new(tokio::sync::Mutex::new(None)),
             write_capabilities: Arc::new(capabilities::WriteCapabilities::new(live_owners.clone())),
             live_owners,
@@ -2279,17 +2249,18 @@ impl SubcRelayTransport {
         route_open_deadline: Option<Duration>,
     ) -> Self {
         // Without a test state directory, the developer's own files are the
-        // default, and a test must never change those.
+        // default, and a test must never change those. The unit tests of this
+        // crate that come here set no directory themselves. One they see belongs
+        // to a test in another thread, whose bots an answer here would replace.
         let owners = match crate::environment::non_empty_os_var("AFT_GH_SHIM_STATE_DIR") {
-            Some(_) => crate::gh_shim::live_owners::for_daemon(),
-            None => crate::gh_shim::live_owners::for_root(std::path::Path::new(
+            Some(_) if !cfg!(test) => crate::gh_shim::live_owners::for_daemon(),
+            _ => crate::gh_shim::live_owners::for_root(std::path::Path::new(
                 "/nonexistent/aft-gh-owners-test",
             )),
         };
         let mut transport =
             Self::with_owners(PathBuf::from("/nonexistent/aft-gh-relay-test"), owners);
         transport.route_open_deadline = route_open_deadline;
-        transport.governed_state_root = None;
         *transport
             .consumer
             .try_lock()
@@ -2374,21 +2345,7 @@ impl SubcRelayTransport {
         )
         .await
         {
-            Ok(reply) => {
-                if is_binding_read {
-                    if let (Some(root), Some(agent)) = (
-                        &self.governed_state_root,
-                        body.pointer("/arguments/agent_id").and_then(Value::as_str),
-                    ) {
-                        if let Err(error) = crate::gh_shim::governed_state::observe_binding_reply(
-                            root, agent, &reply,
-                        ) {
-                            crate::slog_warn!("gh_shim: could not persist GitHub governance from a binding reply: {error}");
-                        }
-                    }
-                }
-                Ok(reply)
-            }
+            Ok(reply) => Ok(reply),
             Err(failure) => {
                 if failure.reconnect {
                     self.clear_failed_consumer(&consumer).await;

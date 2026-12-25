@@ -21,7 +21,6 @@ use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, ConsumerOptions,
 use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use super::live_owners::OwnerSource;
 use super::{
     gh_session_id, governed_seam_state, governed_wire_request, render_applied_state,
     render_governed_response, seam_state, write_last_probe_silently, write_seam_state,
@@ -820,62 +819,6 @@ fn clear_check(paths: &StatePaths) {
     let _ = std::fs::remove_file(paths.root.join(BINDINGS_CHECK_FILE));
 }
 
-fn render_bindings(bindings: &BTreeMap<String, String>) -> String {
-    if bindings.is_empty() {
-        return "(none)".to_string();
-    }
-    bindings
-        .iter()
-        .map(|(repository, agent)| format!("{repository}->{agent}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Compare plexus's bindings read with the manifest's governed repositories.
-/// They must agree exactly: a repository plexus binds but the manifest does
-/// not would otherwise pass through to upstream `gh` unguarded.
-pub(super) fn compare_bindings(
-    manifest: &BTreeMap<String, String>,
-    reply: &Value,
-) -> Result<u64, String> {
-    let (generation, rows) = bindings_read_rows(reply)?;
-    let mut plexus = BTreeMap::new();
-    for row in rows {
-        let (Some(repository), Some(agent)) = (
-            row.get("repository").and_then(Value::as_str),
-            row.get("agent_id").and_then(Value::as_str),
-        ) else {
-            return Err("plexus's bindings read had a malformed row".to_string());
-        };
-        plexus.insert(repository.to_ascii_lowercase(), agent.to_string());
-    }
-    let manifest_view: BTreeMap<String, String> = manifest
-        .iter()
-        .map(|(repository, agent)| (repository.to_ascii_lowercase(), agent.clone()))
-        .collect();
-    // Every repository plexus binds must be governed by the manifest, bound to
-    // the same agent: a repository plexus binds but the manifest does not would
-    // otherwise reach upstream `gh` on operator credentials, and a disagreement
-    // on the agent means the two views describe different bots. The manifest
-    // may govern repositories plexus does not bind (plexus binds one repository
-    // per agent, the manifest can bind several); a write to one of those is
-    // refused by plexus as `repository_unbound`, which fails closed.
-    let disagreements = plexus
-        .iter()
-        .filter(|(repository, agent)| manifest_view.get(*repository) != Some(*agent))
-        .map(|(repository, agent)| (repository.clone(), agent.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if disagreements.is_empty() {
-        return Ok(generation);
-    }
-    Err(format!(
-        "plexus's repository bindings (generation {generation}) disagree with this shim's manifest for {}; manifest: {}; plexus: {}; governed writes stay refused until they agree",
-        render_bindings(&disagreements),
-        render_bindings(&manifest_view),
-        render_bindings(&plexus),
-    ))
-}
-
 /// The generation and rows of a bindings read.
 fn bindings_read_rows(reply: &Value) -> Result<(u64, &Vec<Value>), String> {
     // plexus answers bindings.read as `{"result": {...}}` or `{"error": {"code"}}`;
@@ -1271,19 +1214,7 @@ impl<Io: ExchangeIo> Exchange<'_, Io> {
                 ),
             });
         }
-        let generation = match manifest.owner_source {
-            OwnerSource::SignedList => {
-                compare_bindings(&manifest.bindings, &reply).map_err(|text| {
-                    RouteOutcome::RelayRefusal {
-                        code: "binding_view_mismatch".to_string(),
-                        text,
-                    }
-                })?
-            }
-            OwnerSource::ServiceConnections | OwnerSource::Unreadable => {
-                check_live_bindings(agent_id, &reply)?
-            }
-        };
+        let generation = check_live_bindings(agent_id, &reply)?;
         Ok(BindingsCheck {
             manifest_version: manifest.manifest_version,
             repo_binding_generation: generation,

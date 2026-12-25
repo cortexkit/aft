@@ -124,7 +124,6 @@ struct Jail {
     stream: TcpStream,
     next_corr: u64,
     pending_frames: std::collections::VecDeque<Frame>,
-    policy_root: gh_shim_attached::PolicyRootPeer,
     read_holder: std::sync::Arc<std::sync::Mutex<worker_gh_read::ReadHolder>>,
     read_router: tokio::task::JoinHandle<()>,
 }
@@ -750,10 +749,9 @@ impl Jail {
         .unwrap();
         let hello = next_frame(&mut stream).await;
         assert_eq!(hello.header.ty, FrameType::Hello);
-        let policy_root = gh_shim_attached::PolicyRootPeer::new(&base);
         let ack = ModuleHelloAckBody {
             negotiated_ver: PROTOCOL_VERSION,
-            subc_ops: policy_root.advertised_ops(),
+            subc_ops: vec![],
             subc_capabilities: vec![],
             storage: None,
             machine_id: None,
@@ -791,14 +789,10 @@ impl Jail {
             stream,
             next_corr: 100,
             pending_frames: std::collections::VecDeque::new(),
-            policy_root,
             read_holder,
             read_router,
         };
         jail.bind_worker().await;
-        if jail.policy_root.expects_pin_after_worker_bind() {
-            jail.wait_for_fixture_pin().await;
-        }
         jail
     }
 
@@ -946,7 +940,7 @@ impl Jail {
             return self.pending_frames.remove(index).unwrap();
         }
         loop {
-            let frame = self.next_non_policy_frame().await;
+            let frame = next_frame(&mut self.stream).await;
             if frame.header.channel == channel && frame.header.corr == corr {
                 return frame;
             }
@@ -4834,7 +4828,6 @@ async fn gh_shim_router_host_lookup_transport_failures_record_their_stage() {
             )
             .env("XDG_CONFIG_HOME", jail.base.join("xdg/config"))
             .env("AFT_GH_SHIM_STATE_DIR", &state)
-            .env("AFT_GH_SHIM_TRUST_ANCHOR", worker_gh_read::TRUST_ANCHOR)
             .env("AFT_GH_SHIM_WORKER", "1")
             .env("AFT_GH_READ_CAPABILITY_FILE", &capability);
         if case != "missing" {

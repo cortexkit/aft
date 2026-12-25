@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{connect_no_bot, ScopedTestEnvVar as Env};
 
 const REPO: &str = "test-org/unbound";
 const ENV: &str = "repos/test-org/unbound/environments/release";
@@ -8,7 +8,6 @@ const SECRET: &[&str] = &["secret", "set", "SIGNING_KEY", "--env", "release"];
 
 struct Fixture {
     paths: StatePaths,
-    manifest: Manifest,
     _env: Vec<Env>,
     _home: tempfile::TempDir,
     _guard: crate::test_env::GhShimStateGuard,
@@ -16,7 +15,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(version: u64, declares_rows: bool) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_str().unwrap();
@@ -43,27 +42,9 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let mut manifest = v23_tests::manifest();
-        manifest.manifest_version = version;
-        manifest.bindings.clear();
-        if declares_rows {
-            let additions: Value = serde_json::from_str(include_str!(
-                "../../../../aft/tests/fixtures/gh_shim/v30-additions.json"
-            ))
-            .unwrap();
-            manifest.tiers.get_mut(&Tier::Admin).unwrap().extend(
-                serde_json::from_value::<Vec<TupleDecl>>(additions["tiers"]["admin"].clone())
-                    .unwrap(),
-            );
-            manifest.api_rules.extend(
-                serde_json::from_value::<Vec<ApiRule>>(additions["api_rules"].clone()).unwrap(),
-            );
-        }
-        let manifest = on_this_system(manifest);
-        write_signed_manifest(&paths, manifest.clone(), unix_seconds());
+        connect_no_bot(&paths);
         Self {
             paths,
-            manifest,
             _env: env,
             _home: home,
             _guard: guard,
@@ -97,7 +78,7 @@ fn argv(raw: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn environment_api_writes_preserve_stdin_or_fields_with_a_fixed_host_and_audit() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (index, (raw, method, path, fields, tuple)) in [
         (
             vec!["api", "--method", "PUT", ENV, "--input", "-"],
@@ -149,7 +130,7 @@ fn environment_api_writes_preserve_stdin_or_fields_with_a_fixed_host_and_audit()
 
 #[test]
 fn unbound_bypass_cannot_send_unreviewed_environment_writes_or_delete_environment_secrets() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         &["api", "-XDELETE", ENV][..],
         &[
@@ -171,7 +152,7 @@ fn unbound_bypass_cannot_send_unreviewed_environment_writes_or_delete_environmen
             "repos/test-org/unbound/environments/release/deployment-branch-policies/7",
         ],
     ] {
-        fixture.refuses(raw, "is not declared in the signed manifest");
+        fixture.refuses(raw, "is not in AFT's list of GitHub commands for bots");
     }
     for raw in [
         &["secret", "delete", "SIGNING_KEY", "--env", "release"][..],
@@ -179,7 +160,7 @@ fn unbound_bypass_cannot_send_unreviewed_environment_writes_or_delete_environmen
     ] {
         fixture.refuses(
             raw,
-            "environment secret deletion is not declared in the signed manifest",
+            "environment secret deletion is not in AFT's list of GitHub commands for bots",
         );
     }
     let get = ["api", ENV, "-XGET", "-H", "Accept: application/json"];
@@ -206,29 +187,8 @@ fn unbound_bypass_cannot_send_unreviewed_environment_writes_or_delete_environmen
 }
 
 #[test]
-fn a_previously_declared_environment_api_rule_keeps_its_existing_dispatch() {
-    let mut fixture = Fixture::new(29, false);
-    fixture.manifest.api_rules.push(ApiRule {
-        method: "DELETE".into(),
-        path_glob: PUT_GLOB.into(),
-        tier: Tier::Admin,
-        platform: vec![current_platform().into()],
-        rationale: None,
-    });
-    write_signed_manifest(&fixture.paths, fixture.manifest.clone(), unix_seconds());
-    let args = ["api", "-XDELETE", ENV];
-    assert_eq!(
-        fixture.run(&args, |forwarded| {
-            assert_eq!(forwarded, args);
-            23
-        }),
-        (23, Vec::new())
-    );
-}
-
-#[test]
 fn environment_api_rejects_mixed_bodies_files_argv_overrides_and_empty_payload() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for body in [
         &[][..],
         &["--input", "file.json"],
@@ -246,7 +206,7 @@ fn environment_api_rejects_mixed_bodies_files_argv_overrides_and_empty_payload()
 
 #[test]
 fn secret_set_rejects_every_value_flag_and_non_environment_scope_without_echoing_argv() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         &["secret", "set", "SIGNING_KEY"][..],
         &[
@@ -307,26 +267,29 @@ fn secret_set_rejects_every_value_flag_and_non_environment_scope_without_echoing
 }
 
 #[test]
-fn environment_admin_rows_are_refused_on_old_or_undeclared_manifests() {
-    for (version, declares_rows) in [(29, true), (30, false)] {
-        let fixture = Fixture::new(version, declares_rows);
-        for args in [
-            &["api", "-XPUT", ENV, "--input=-"][..],
-            &["api", "-XPOST", POLICY, "-f", "name=v*"],
-            SECRET,
-        ] {
-            assert!(matches!(
-                super::super::classify(&argv(args), &fixture.manifest, "linux"),
-                Classification::Unclassified
-            ));
-            fixture.refuses(args, &format!("is not declared in manifest {version}"));
-        }
+fn environment_admin_rows_are_refused_where_the_list_lacks_them() {
+    let fixture = Fixture::new();
+    for (row, args) in [
+        (PUT_GLOB, &["api", "-XPUT", ENV, "--input=-"][..]),
+        (POLICY_GLOB, &["api", "-XPOST", POLICY, "-f", "name=v*"]),
+        (SECRET_SET, SECRET),
+    ] {
+        let _other = command_list::OtherVersionForTest::with(row, None);
+        assert!(matches!(
+            super::super::classify(
+                &argv(args),
+                &list_in_force(&fixture.paths).unwrap(),
+                "linux"
+            ),
+            Classification::Unclassified
+        ));
+        fixture.refuses(args, "is not in AFT's list of GitHub commands for bots");
     }
 }
 
 #[test]
 fn admin_bypass_is_required_and_terminal_secret_input_refuses_before_audit() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     {
         let _env = Env::set("GH_SHIM_BYPASS", None);
         fixture.refuses(SECRET, "gh_shim_admin_tier");
@@ -365,7 +328,7 @@ fn admin_bypass_is_required_and_terminal_secret_input_refuses_before_audit() {
 
 #[test]
 fn secret_set_resolves_the_repo_and_records_only_its_target_metadata() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (args, repo) in [
         (SECRET.to_vec(), REPO),
         (
