@@ -8,7 +8,7 @@
 //! If the proxy fails, the connection fails. Never add a direct attempt after it:
 //! that would send traffic past what the network's owner has set.
 
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -89,18 +89,44 @@ pub fn open_tunnel(
 ) -> Result<TcpStream, ProxyError> {
     let not_reached = |error| ProxyError::not_reached(proxy, error);
     let deadline = Instant::now() + limit;
-    let mut stream = dial(proxy, deadline).map_err(not_reached)?;
-    let left = time_left(deadline).map_err(not_reached)?;
-    stream
-        .set_read_timeout(Some(left))
-        .and_then(|()| stream.set_write_timeout(Some(left)))
-        .map_err(not_reached)?;
-    cortexkit_tls::proxy::connect_over(&mut stream, proxy, host, port)?;
+    let stream = dial(proxy, deadline).map_err(not_reached)?;
+    let mut limited = UntilDeadline {
+        stream: &stream,
+        deadline,
+    };
+    cortexkit_tls::proxy::connect_over(&mut limited, proxy, host, port)?;
     stream
         .set_read_timeout(None)
         .and_then(|()| stream.set_write_timeout(None))
         .map_err(not_reached)?;
     Ok(stream)
+}
+
+/// A stream that fails once the deadline has passed. A socket's own timeout starts
+/// again with every byte, so a proxy that sends one now and then would never end it.
+struct UntilDeadline<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for UntilDeadline<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.read(buffer)
+    }
+}
+
+impl Write for UntilDeadline<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(time_left(self.deadline)?))?;
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
 }
 
 /// Opens a TCP connection to the proxy itself.
