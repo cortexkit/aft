@@ -133,7 +133,7 @@ fn step(checkout: &Checkout, label: &str, mode: &str) {
             } else {
                 RefreshMemory::start(checkout.family.dir())
             };
-            let stats = checkout.refresh_callgraph_with(None, &guard).unwrap();
+            let stats = checkout.refresh_callgraph_with(&guard).unwrap();
             (stats, guard.metered_peak_growth())
         })
     });

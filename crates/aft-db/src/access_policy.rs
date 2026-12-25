@@ -643,7 +643,6 @@ enum FloorView {
 enum PathCheck {
     Unresolved,
     Resolved,
-    StaticMember,
     DelegatedCapability,
 }
 
@@ -683,6 +682,11 @@ pub(crate) use crate::error::aft_storage_denial_message;
 pub struct AccessPolicy {
     pub roots: Vec<PathBuf>,
     pub mode: ApprovalMode,
+    /// The rule for paths outside every root. `Allow` only ever comes from the
+    /// person's own `file_access.outside_project` setting: the default is to
+    /// ask, and a project's settings file can't set it. A host that asks about
+    /// outside folders itself (OpenCode, Pi) is an [`AskRoute`], and what it
+    /// approved for one call is there too, not here.
     pub outside: AccessDecision,
     pub absolute_floor: Vec<PathBuf>,
     /// Every listed login of the person, for file tools only.
@@ -733,12 +737,15 @@ pub struct AccessPolicy {
 }
 
 /// The rule for paths outside a worker's checkout, given the person's
-/// setting. The setting counts for a worker as for its head: under `allow`, a
-/// path that a worker's file tool names passes without a question. Every
-/// worker's policy takes its rule from here, for file tools and for the folder
-/// questions of shell commands, so no other place decides it.
+/// setting. `allow` counts for main agents only: a worker still asks, and its
+/// head answers. Every worker's policy takes its rule from here, for file
+/// tools and for the folder questions of shell commands, so no other place
+/// decides it.
 fn worker_outside(setting: AccessDecision) -> AccessDecision {
-    setting
+    match setting {
+        AccessDecision::Allow => AccessDecision::Ask,
+        stricter => stricter,
+    }
 }
 
 fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
@@ -1131,23 +1138,18 @@ impl AccessPolicy {
     /// The read decision for `path`, a resolved location, judged by its name
     /// alone: the same as [`decide_resolved`](Self::decide_resolved) for a
     /// read that names no owned artifact, except that nothing is read from
-    /// disk. Index members may use an existing grant, but the name-only check
-    /// does not ask about a new path or let `Allow` bypass that question.
+    /// disk. A saved grant and `file_access.outside_project: "allow"` both
+    /// answer here, for a file that the call found by itself as for one that it
+    /// named: `allow` opens every folder that a saved grant could open, under
+    /// the same floors. A one-time approval doesn't answer here. It belongs to
+    /// one call, not to this policy, so the caller gets `Ask`.
     /// It does not ask whether the file is a live database by its file
     /// identity, so the caller must check registered database names and files
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
     pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
-        let (decision, needs_file) = by_path_alone(|| {
-            self.decide_inner(
-                AccessOperation::Read,
-                path,
-                false,
-                PathCheck::StaticMember,
-                self.linked_worktrees.as_ref(),
-                FloorView::FileTools,
-            )
-        });
+        let (decision, needs_file) =
+            by_path_alone(|| self.decide_resolved(AccessOperation::Read, path, false));
         (!needs_file).then_some(decision)
     }
 
@@ -1196,7 +1198,7 @@ impl AccessPolicy {
         linked_worktrees: Option<&linked_worktree::Project>,
         view: FloorView,
     ) -> AccessDecision {
-        let resolved = matches!(check, PathCheck::Resolved | PathCheck::StaticMember);
+        let resolved = matches!(check, PathCheck::Resolved);
         let floor = self.floor_for_path_using(operation, path, owned_artifact, resolved, view);
         if floor.is_some() {
             return AccessDecision::Deny(AccessDenial::Floor);
@@ -1255,16 +1257,11 @@ impl AccessPolicy {
         {
             AccessDecision::Allow
         } else {
-            // Allow skips a question for a named path. It doesn't stand in
-            // for a grant on an index member or a capability to delegate.
-            // Callers denied saved grants or unable to ask also keep their
-            // existing Ask behavior.
+            // Allow skips the question that a grant would answer. It doesn't
+            // stand in for a capability to delegate. Callers denied saved
+            // grants or unable to ask also keep their existing Ask behavior.
             let outside = if self.outside == AccessDecision::Allow
-                && (matches!(
-                    check,
-                    PathCheck::StaticMember | PathCheck::DelegatedCapability
-                ) || scope_denial.is_some()
-                    || route_requires_ask_refusal())
+                && (delegated || scope_denial.is_some() || route_requires_ask_refusal())
             {
                 AccessDecision::Ask
             } else {

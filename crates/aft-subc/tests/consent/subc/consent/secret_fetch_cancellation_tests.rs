@@ -577,7 +577,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
             .expect("deadline ends the fetch")
             .expect("fetch replies");
         let reply: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert!(text(&reply).contains("approval expired"), "{reply}");
+        assert!(text(&reply).contains("nobody answered the card in time"), "{reply}");
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
     let mut withdrawals = phone.withdrawals.lock().unwrap().clone();
@@ -642,6 +642,10 @@ impl Drop for ReleaseHeld {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_fetch_cancellation_does_not_wait_for_local_runtime_blocking_work_to_finish() {
     let _consent_lock = CONSENT_TEST_LOCK.lock().await;
+    // `Restore` clears the shared transport, which another test may be using.
+    let _secret_lock = aft_net::secret::consent::TEST_TRANSPORT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let f = fixture(FakeCingulate::up());
     let _restore = Restore;
     FINISHED.store(0, Ordering::SeqCst);

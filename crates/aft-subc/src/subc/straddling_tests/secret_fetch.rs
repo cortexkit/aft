@@ -241,6 +241,8 @@ fn a_hop_without_a_placeholder_keeps_ordinary_transport_retries() {
 }
 
 /// The text of a fetch that the vault has no key for.
+const NO_PLACE: &str = "The saved key `test` wasn't filled in for api.secret.test: it isn't in a place where AFT fills keys in. The request wasn't sent.";
+
 fn unfilled(host: &str) -> String {
     format!("The saved key `test` wasn't filled in for {host}: the vault has no key with this name that you may use there. The request wasn't sent. Ask the person to check the name and the sites the key is allowed for.")
 }
@@ -262,11 +264,29 @@ fn a_placeholder_that_gets_no_key_is_never_sent_and_the_call_says_why() {
         (
             format!("https://api.secret.test/{PLACEHOLDER}/doc.md"),
             None,
-            1,
-            unfilled("api.secret.test"),
+            0,
+            NO_PLACE.into(),
         ),
         (
-            format!("https://api.secret.test/{PLACEHOLDER}/doc.md"),
+            format!("https://api.secret.test/doc.md?key=v1-{PLACEHOLDER}"),
+            None,
+            0,
+            NO_PLACE.into(),
+        ),
+        (
+            format!("https://api.secret.test/doc.md?key={PLACEHOLDER}&key=2"),
+            None,
+            0,
+            NO_PLACE.into(),
+        ),
+        (
+            format!("https://user:{PLACEHOLDER}@api.secret.test/doc.md"),
+            None,
+            0,
+            NO_PLACE.into(),
+        ),
+        (
+            format!("https://api.secret.test/doc.md?key={PLACEHOLDER}"),
             other_destination,
             1,
             "The saved key `test` wasn't filled in for api.secret.test: the key isn't allowed for this site. The request wasn't sent. Ask the person to add the site to the key.".into(),
@@ -1436,10 +1456,11 @@ fn an_injected_body_read_error_is_scrubbed_at_the_call_site() {
     assert_absent(&run, &documents, &[KEY, ENCODED_KEY.as_bytes()]);
 }
 
-/// A request must ask the vault before it knows the key's location.
-/// A redirect without a placeholder has nothing to ask about.
+/// Only the release names the key's location, so a key can turn out to belong
+/// in another parameter. A redirect without a placeholder has nothing to ask
+/// about.
 #[test]
-fn present_labels_ask_before_location_planning_but_empty_redirects_do_not() {
+fn a_key_for_another_parameter_is_not_sent_and_empty_redirects_ask_nothing() {
     let fixture = fixture(Default::default());
     let server = serve(&fixture.tls, |target| {
         if target.starts_with("/v1/first.md") {
@@ -1459,11 +1480,12 @@ fn present_labels_ask_before_location_planning_but_empty_redirects_do_not() {
         &request("outline", &other_param, serde_json::json!({})),
         no_extra,
     );
-    assert!(run.response.success, "{:?}", run.response.data);
-    assert_eq!(
-        vault.material_calls(),
-        1,
-        "release names the location; a placeholder in another parameter stays literal"
+    assert_refused_for(&run, "location_mismatch");
+    assert_no_key(&run.strings());
+    assert_eq!(vault.material_calls(), 1);
+    assert!(
+        server.targets().is_empty(),
+        "the placeholder's text isn't sent either"
     );
 
     let redirected = format!("https://api.secret.test:{port}/v1/first.md?key={PLACEHOLDER}");
@@ -1480,7 +1502,6 @@ fn present_labels_ask_before_location_planning_but_empty_redirects_do_not() {
     assert_eq!(
         server.targets(),
         vec![
-            format!("/v1/doc.md?other={PLACEHOLDER}"),
             format!("/v1/first.md?key={ENCODED_KEY}"),
             "/v1/next.md".to_string(),
         ]
@@ -1528,14 +1549,13 @@ fn a_failure_after_the_key_was_sent_does_not_claim_nothing_was_sent() {
     );
 
     // A refusal before anything was sent keeps saying so.
-    let duplicate =
-        format!("https://api.secret.test:{port}/v1/doc.md?key={PLACEHOLDER}&key={PLACEHOLDER}");
+    let elsewhere = format!("https://api.secret.test:{port}/v1/doc.md?other={PLACEHOLDER}");
     let vault = granted_vault(rule("api.secret.test", port, "/v1"));
     let (run, _) = run_with(
         &fixture,
         &vault,
         &[("api.secret.test", server.addr)],
-        &request("outline", &duplicate, serde_json::json!({})),
+        &request("outline", &elsewhere, serde_json::json!({})),
         no_extra,
     );
     assert!(!run.response.success);
@@ -1545,7 +1565,7 @@ fn a_failure_after_the_key_was_sent_does_not_claim_nothing_was_sent() {
         "{}",
         run.strings()
     );
-    assert_eq!(server.targets().len(), 1, "the duplicate was never sent");
+    assert_eq!(server.targets().len(), 1, "the second URL was never sent");
 }
 
 /// A key that holds another label's whole placeholder in its middle

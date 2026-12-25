@@ -159,6 +159,7 @@ impl Pool {
             .spawn(move || {
                 let mut next = Some((place, job));
                 while let Some((place, job)) = next.take() {
+                    PLACE.set(Some((self, place)));
                     // A job that panics must still give its place back:
                     // otherwise each panic holds one of the pool's few
                     // places until the daemon restarts, and every job queued
@@ -185,7 +186,11 @@ impl Pool {
                         );
                     }
                     let mut state = self.state().lock();
-                    state.leave(place);
+                    // A job that gave its place back to wait holds another
+                    // one now, or none when it ended without getting one.
+                    if let Some((_, place)) = PLACE.take() {
+                        state.leave(place);
+                    }
                     profile = crate::memory::profile::current();
                     next = state.admit(self.cap());
                 }
@@ -197,11 +202,55 @@ impl Pool {
     }
 }
 
+thread_local! {
+    /// The place that the job running on this thread holds.
+    static PLACE: std::cell::Cell<Option<(Pool, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `wait` while the job on this thread gives its pool place to other
+/// jobs, and returns once it has a place again. `checkpoint` is asked now and
+/// then whether to stop waiting for the place. When either fails, the job is
+/// expected to end and gets no place back. Outside a pool this only runs
+/// `wait`.
+pub(in crate::data_layer) fn without_place<E>(
+    checkpoint: impl Fn() -> Result<(), E>,
+    wait: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    struct Returning(Pool);
+    impl Drop for Returning {
+        fn drop(&mut self) {
+            self.0.state().lock().returning -= 1;
+            self.0.start_ready();
+        }
+    }
+    let Some((pool, place)) = PLACE.take() else {
+        return wait();
+    };
+    let turn = pool.state().lock().leave(place).expect("a running job");
+    pool.start_ready();
+    wait()?;
+    pool.state().lock().returning += 1;
+    let _returning = Returning(pool);
+    loop {
+        checkpoint()?;
+        let mut state = pool.state().lock();
+        if state.running.len() < pool.cap() {
+            PLACE.set(Some((pool, state.take(turn))));
+            return Ok(());
+        }
+        drop(state);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 pub(in crate::data_layer) type PoolJob = Box<dyn FnOnce() + Send + 'static>;
 
 pub(super) struct PoolState {
     /// The jobs that hold a place, by the number it was given.
     running: Vec<(u64, Turn)>,
+    /// Jobs that gave their place back to wait and want one again. They go
+    /// before the queue, since their work has begun.
+    returning: usize,
     pub(super) queue: std::collections::VecDeque<(Turn, PoolJob)>,
     next_place: u64,
 }
@@ -210,6 +259,7 @@ impl PoolState {
     pub(super) const fn new() -> Self {
         Self {
             running: Vec::new(),
+            returning: 0,
             queue: std::collections::VecDeque::new(),
             next_place: 0,
         }
@@ -217,18 +267,24 @@ impl PoolState {
 
     /// The job that starts next, with its place, or `None` while none may.
     pub(super) fn admit(&mut self, cap: usize) -> Option<(u64, PoolJob)> {
-        if self.running.len() >= cap {
+        if self.running.len() + self.returning >= cap {
             return None;
         }
         let (turn, job) = self.queue.remove(self.next(cap)?)?;
+        Some((self.take(turn), job))
+    }
+
+    fn take(&mut self, turn: Turn) -> u64 {
         let place = self.next_place;
         self.next_place += 1;
         self.running.push((place, turn));
-        Some((place, job))
+        place
     }
 
-    fn leave(&mut self, place: u64) {
-        self.running.retain(|(held, _)| *held != place);
+    /// Frees `place`, and returns the turn of the job that held it.
+    fn leave(&mut self, place: u64) -> Option<Turn> {
+        let index = self.running.iter().position(|(held, _)| *held == place)?;
+        Some(self.running.remove(index).1)
     }
 
     /// Where in the queue the next job stands. Asked anew each time, since a
@@ -363,6 +419,73 @@ mod tests {
         state.leave(1);
         admit_all(&mut state);
         assert_eq!(running(&state), [false, true], "the next one, alone again");
+    }
+
+    /// Jobs that wait without their place let queued ones run, and go before
+    /// them when they want one again.
+    #[test]
+    fn a_waiting_job_gives_its_place_to_a_queued_one_and_gets_the_next() {
+        let mut state = PoolState::new();
+        for _ in 0..3 {
+            state.queue.push_back((Turn::InOrder, Box::new(|| {})));
+        }
+        let (waiting, _) = state.admit(1).unwrap();
+        let turn = state.leave(waiting).unwrap();
+        let (second, _) = state.admit(1).expect("the place is free");
+        state.returning += 1;
+        assert!(state.leave(waiting).is_none(), "it holds no place");
+        state.leave(second);
+        assert!(
+            state.admit(1).is_none(),
+            "the place is for the one returning"
+        );
+        let again = state.take(turn);
+        state.returning -= 1;
+        assert!(state.admit(1).is_none());
+        state.leave(again);
+        assert!(state.admit(1).is_some());
+    }
+
+    /// The same through the threads that run the jobs. More jobs than the
+    /// pool has places all wait at once.
+    #[test]
+    fn more_jobs_than_places_can_wait_at_once() {
+        const JOBS: usize = 6;
+        let (waiting, reached) = std::sync::mpsc::channel();
+        let (done, ended) = std::sync::mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        for job in 0..JOBS {
+            let (waiting, done, release) = (waiting.clone(), done.clone(), Arc::clone(&release));
+            Pool::Fill.submit(
+                Turn::InOrder,
+                Box::new(move || {
+                    let result = without_place(
+                        || Ok(()),
+                        || {
+                            waiting.send(()).unwrap();
+                            while !release.load(Ordering::SeqCst) {
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            if job == 0 {
+                                return Err("stopped");
+                            }
+                            Ok(())
+                        },
+                    );
+                    assert_eq!(PLACE.get().is_some(), result.is_ok());
+                    done.send(result.is_ok()).unwrap();
+                }),
+            );
+        }
+        let limit = std::time::Duration::from_secs(60);
+        for _ in 0..JOBS {
+            reached
+                .recv_timeout(limit)
+                .expect("every job reaches its wait");
+        }
+        release.store(true, Ordering::SeqCst);
+        let ended = (0..JOBS).map(|_| ended.recv_timeout(limit).unwrap());
+        assert_eq!(ended.filter(|ok| *ok).count(), JOBS - 1);
     }
 
     #[test]

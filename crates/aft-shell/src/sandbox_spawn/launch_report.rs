@@ -9,6 +9,7 @@
 //! descriptor when it starts the command. The command therefore finds neither a
 //! path nor a descriptor, and only AFT can read what was written.
 
+use crate::bash_background::sandbox_refusal::Enforced;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _, OpenOptionsExt as _};
@@ -57,17 +58,36 @@ impl LaunchReport {
         &self.path
     }
 
-    /// Whether bubblewrap hid files and sockets from the command. `None` until
-    /// the launcher has reported.
-    pub(crate) fn mounts_applied(&self) -> Option<bool> {
+    /// What the launcher could do, unknown until it has reported.
+    pub(crate) fn enforced(&self) -> Enforced {
         let text = self.text();
-        (!text.is_empty()).then(|| {
-            text.lines().any(|line| {
-                line.strip_prefix("sandbox-launch: profile=")
-                    .and_then(|rest| rest.split_once(" unenforced=["))
-                    .is_some_and(|(head, _)| head.contains(" backend=bwrap"))
-            })
-        })
+        if text.is_empty() {
+            return Enforced::default();
+        }
+        let mut enforced = Enforced {
+            mounts: Some(false),
+            open_reads: Vec::new(),
+        };
+        for (head, rest) in text
+            .lines()
+            .filter_map(|line| line.strip_prefix("sandbox-launch: profile="))
+            .filter_map(|rest| rest.split_once(" unenforced=["))
+        {
+            if head.contains(" backend=bwrap") {
+                enforced.mounts = Some(true);
+            }
+            let entries = rest.split(']').next().unwrap_or(rest);
+            // An entry with `*` is about files made after the launch. Those
+            // that exist when the command starts are closed one by one.
+            enforced.open_reads.extend(
+                entries
+                    .split(',')
+                    .filter_map(|entry| entry.strip_prefix("read:"))
+                    .filter(|path| !path.ends_with('*'))
+                    .map(str::to_owned),
+            );
+        }
+        enforced
     }
 
     /// Keep the report of a tool whose caller has no place for it. It is logged
@@ -262,9 +282,22 @@ mod tests {
             let report = LaunchReport::create(folder.path()).unwrap();
             assert!(report.path().exists());
             report.write_for_test(text);
-            assert_eq!(report.mounts_applied(), expected, "{text}");
+            assert_eq!(report.enforced().mounts, expected, "{text}");
             drop(report);
             assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
         }
+    }
+
+    #[test]
+    fn the_report_names_the_paths_that_stayed_readable() {
+        let folder = tempfile::tempdir().unwrap();
+        let report = LaunchReport::create(folder.path()).unwrap();
+        report.write_for_test(
+            "sandbox-launch: profile=credentials unenforced=[mask:/h/.cargo/credentials*] (bubblewrap unavailable; using direct Landlock)\n\
+             sandbox-launch: profile=credentials backend=landlock unenforced=[write:/h/.npmrc,read:/h/.ssh,read:/h/.cargo/credentials*,app_launch] session_dbus_keyring_reason=x\n",
+        );
+        let enforced = report.enforced();
+        assert_eq!(enforced.mounts, Some(false));
+        assert_eq!(enforced.open_reads, ["/h/.ssh"]);
     }
 }

@@ -13,6 +13,10 @@
 
 use crate::secret::SecretScope;
 
+mod late_answer;
+pub use late_answer::Detached;
+pub(crate) use late_answer::{CardNow, OpenCard};
+
 #[cfg(any(test, feature = "test-support"))]
 pub static TEST_TRANSPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -161,6 +165,24 @@ pub trait SecretConsentTransport: Send + Sync + 'static {
         &self,
         _request: &SecretConsentRequest,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Tell the approval service that no command waits for this card any more,
+    /// so that it writes a late answer into the chat. This is one attempt with
+    /// a time limit. A failure leaves the card as it is.
+    fn detach(
+        self: std::sync::Arc<Self>,
+        _request: SecretConsentRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Detached> + Send>> {
+        Box::pin(std::future::ready(Detached::Unsupported))
+    }
+
+    /// Take [`Self::detach`] back, because a command waits for the card again.
+    fn wait_again(
+        self: std::sync::Arc<Self>,
+        _request: SecretConsentRequest,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         Box::pin(std::future::ready(()))
     }
 }
@@ -329,6 +351,7 @@ struct SharedCard {
     outcome_code: std::sync::Mutex<Option<&'static str>>,
     cancel: Cancellation,
     waiters: std::sync::atomic::AtomicUsize,
+    late: late_answer::LateAnswer,
 }
 
 impl SharedCard {
@@ -436,6 +459,12 @@ pub fn record_outcome_code(scope: &SecretScope, request_id: &str, code: &str) {
 static CARDS: std::sync::LazyLock<std::sync::Mutex<Cards>> =
     std::sync::LazyLock::new(Default::default);
 
+fn locked_cards() -> std::sync::MutexGuard<'static, Cards> {
+    CARDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Waiter<'a> {
     card: std::sync::Arc<SharedCard>,
     request_id: &'a str,
@@ -491,6 +520,11 @@ impl Drop for Waiter<'_> {
                 self.request_id,
                 self.card.expires,
             );
+            if last {
+                let turn = late_answer::Turn::last_left(&self.card);
+                drop(cards);
+                turn.tell();
+            }
         }
     }
 }
@@ -516,13 +550,15 @@ async fn run_card(
         }
         answer = &mut wait => answer,
     };
-    {
-        let _cards = CARDS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        card.outcome.send_replace(Some(answer));
-    }
-    scope_inventory_changed();
+    // AFT withdraws a card when its time is over. To the command that waited,
+    // that is a card nobody answered, not one that somebody took back.
+    let expired = answer == ConsentOutcome::Cancelled
+        && card.cancel.reason() == Some(CancellationReason::Expired);
+    card.settle(if expired {
+        ConsentOutcome::Expired
+    } else {
+        answer
+    });
     expiry.await;
     transport.forget_expired(&request).await;
     let mut cards = CARDS
@@ -550,7 +586,7 @@ pub(crate) async fn wait_consent_with_code(
     mut request: SecretConsentRequest,
     local_cancel: Option<&Cancellation>,
 ) -> (ConsentOutcome, Option<&'static str>) {
-    let card = {
+    let (card, back) = {
         use std::collections::hash_map::Entry;
         let installed = TRANSPORT
             .lock()
@@ -583,6 +619,7 @@ pub(crate) async fn wait_consent_with_code(
                 )
         });
         let key = CardKey(request.scope.clone(), request.request_id.clone());
+        let mut joined = false;
         let card = match cards.entry(key.clone()) {
             Entry::Occupied(entry) => {
                 let card = entry.get();
@@ -602,6 +639,7 @@ pub(crate) async fn wait_consent_with_code(
                         "secret consent retry attached to existing card: request_id={:?}",
                         request.request_id,
                     );
+                    joined = true;
                 }
                 card.clone()
             }
@@ -619,6 +657,7 @@ pub(crate) async fn wait_consent_with_code(
                     outcome_code: Default::default(),
                     cancel: Default::default(),
                     waiters: Default::default(),
+                    late: late_answer::LateAnswer::new(request.clone(), transport.clone()),
                 });
                 entry.insert(card.clone());
                 scope_inventory_changed();
@@ -626,15 +665,21 @@ pub(crate) async fn wait_consent_with_code(
                 card
             }
         };
-        card.waiters
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        card
+        let first = card
+            .waiters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            == 0;
+        let back = (joined && first).then(|| late_answer::Turn::first_back(&card));
+        (card, back)
     };
     let _waiter = Waiter {
         card: card.clone(),
         request_id: &request.request_id,
         local_cancel,
     };
+    if let Some(back) = back {
+        back.tell();
+    }
     let mut receiver = card.outcome.subscribe();
     loop {
         if let Some(answer) = receiver.borrow_and_update().clone() {

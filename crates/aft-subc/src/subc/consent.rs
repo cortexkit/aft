@@ -299,6 +299,12 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    /// Whether Cingulate can write a late answer to a saved key's card into
+    /// the chat.
+    fn tells_late_answers(&self, _timeout: Duration) -> presence::CapabilityFuture {
+        Box::pin(async { false })
+    }
+
     #[cfg(unix)]
     fn sandbox_escape_always(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
         Box::pin(async { false })
@@ -863,6 +869,26 @@ pub fn decode_result(bytes: &[u8]) -> Result<Value, ConsentError> {
 /// The installed handle: one shared connection state for every consent call.
 struct SharedSubcConsent(Arc<SubcConsentTransport>);
 
+impl SharedSubcConsent {
+    fn claims(
+        &self,
+        claim: &'static presence::Claim,
+        timeout: Duration,
+    ) -> presence::CapabilityFuture {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            if let Some(listed) = claim.watched() {
+                return listed;
+            }
+            let catalog = tokio::time::timeout(timeout, transport.catalog())
+                .await
+                .ok()
+                .flatten();
+            claim.unwatched(catalog.as_ref().map(|catalog| &catalog.modules[..]))
+        })
+    }
+}
+
 impl ConsentTransport for SharedSubcConsent {
     fn call(&self, call: ConsentCall) -> ConsentFuture {
         Box::pin(Arc::clone(&self.0).send(call))
@@ -890,17 +916,11 @@ impl ConsentTransport for SharedSubcConsent {
     }
 
     fn owns_card_check_setting(&self, timeout: Duration) -> presence::CapabilityFuture {
-        let transport = Arc::clone(&self.0);
-        Box::pin(async move {
-            if let Some(listed) = presence::watched_setting() {
-                return listed;
-            }
-            let catalog = tokio::time::timeout(timeout, transport.catalog())
-                .await
-                .ok()
-                .flatten();
-            presence::unwatched_setting(catalog.as_ref().map(|catalog| &catalog.modules[..]))
-        })
+        self.claims(&presence::SETTING, timeout)
+    }
+
+    fn tells_late_answers(&self, timeout: Duration) -> presence::CapabilityFuture {
+        self.claims(&presence::LATE_ANSWERS, timeout)
     }
 
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {

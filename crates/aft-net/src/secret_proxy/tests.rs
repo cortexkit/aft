@@ -939,6 +939,10 @@ mod audit_tests;
 mod guard_tests;
 
 #[cfg(test)]
+#[path = "placement_tests.rs"]
+mod placement_tests;
+
+#[cfg(test)]
 #[path = "ports_tests.rs"]
 mod ports_tests;
 
@@ -1247,7 +1251,11 @@ async fn proxy_refuses_a_json_only_placeholder_in_the_first_mib_before_sending_l
     );
     assert_eq!(reply["status"], 403, "{reply}");
     assert_eq!(reply["body"], "AFT's secret proxy refused the request: json (localhost). The placeholder is not in a place where this secret may go.");
-    assert_eq!(vault.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        vault.calls.load(Ordering::SeqCst),
+        0,
+        "nobody is asked about a key that AFT can't fill into so large a body"
+    );
     let lines = proxy.state.test_refusals.lock();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("reason=location_mismatch "), "{lines:?}");

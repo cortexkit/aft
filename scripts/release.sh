@@ -24,8 +24,11 @@ fi
 #   5. Opens the release PR and waits for queue integration
 #   6. Checks the merge-queue or main push run for the exact final merge commit, then tags it
 #      (--tag-commit: a later main commit that changes only tests, checked the same way)
-#   7. CI takes over: gate on that green tests.yml run → build → publish npm +
-#      GitHub release (release.yml does not rerun the tests)
+#      It refuses to tag unless one manual run of release.yml has built and tested
+#      exactly this source: gh workflow run release.yml --ref <branch>. If there is
+#      none yet, make it, then run the same release command again.
+#   7. CI takes over: gate on that green tests.yml run → publish the files of that
+#      manual run to crates.io, GitHub and npm (release.yml builds nothing on a tag)
 
 VERSION="${1:-}"
 DRY=""
@@ -111,7 +114,7 @@ push_release() {
   python3 "$RELEASE_QUEUE" publish "$VERSION" ${LEGACY_ARGS[@]+"${LEGACY_ARGS[@]}"} \
     ${TAG_ARGS[@]+"${TAG_ARGS[@]}"}
   echo "  ✓ Released $TAG"
-  echo "  → GitHub Actions will now: enforce exact-SHA release gate → build → publish"
+  echo "  → GitHub Actions will now: enforce exact-SHA release gate → find the tested build → publish its files"
 }
 
 if [[ "$RESUME_RELEASE" == "1" ]]; then

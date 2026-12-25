@@ -9,6 +9,8 @@ pub mod frames;
 pub mod app_launch_block;
 pub mod buffer;
 pub mod capture_cut;
+#[doc(hidden)]
+pub mod closed_login;
 #[cfg(target_os = "linux")]
 mod control_rollback;
 pub(crate) mod counted_mutex;
@@ -49,6 +51,8 @@ pub mod registry;
 pub use registry::awaited_work::{AwaitedSpawn, OpenOutcome};
 #[doc(hidden)]
 pub mod runner_notice_scheduler;
+#[doc(hidden)]
+pub mod sandbox_refusal;
 #[cfg(unix)]
 mod scope_start;
 #[doc(hidden)]

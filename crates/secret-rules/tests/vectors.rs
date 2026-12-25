@@ -5,7 +5,7 @@ mod support;
 
 use secret_rules::scope::{SecretScope, UseTarget};
 use secret_rules::{
-    apply_target_edits, authority_matches_connect, canonical_host, check_admissible,
+    apply_target_edits, authority_matches_connect, can_be_filled, canonical_host, check_admissible,
     encode_for_location, evaluate_redirect, evaluate_request_with_connect, mentions_label_loose,
     normalize_request_target, parse_at, parse_exact, scan, scrub_bytes, split_absolute,
     AuditReason, AuditRecordV1, ConnectAuthority, Decision, HeaderField, LabelRule, Location,
@@ -134,6 +134,7 @@ fn run(case: &Value) -> Result<Value, String> {
         Some("parse") => Ok(run_parse(case)),
         Some("scan") => Ok(run_scan(case)),
         Some("request") => run_request(case),
+        Some("can_be_filled") => Ok(run_can_be_filled(case)),
         Some("material") => run_material(case),
         Some("path") => run_path(case),
         Some("host") => run_host(case),
@@ -322,6 +323,29 @@ fn run_request(case: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+/// Whether any location could take the label's key. No rule is involved.
+fn run_can_be_filled(case: &Value) -> Value {
+    let headers: Vec<(String, Vec<u8>)> = case["headers"]
+        .as_array()
+        .expect("headers")
+        .iter()
+        .map(|header| {
+            (
+                support::string(&header["name"]),
+                support::bytes(&header["value"]),
+            )
+        })
+        .collect();
+    let target = support::string(&case["target"]);
+    let body = support::bytes(&case["body"]);
+    let fields = headers
+        .iter()
+        .map(|(name, value)| HeaderField::value(name, value))
+        .collect();
+    let request = RequestView::new(&target, fields).with_body(&body);
+    json!(can_be_filled(&request, &support::string(&case["label"])))
+}
+
 fn run_material(case: &Value) -> Result<Value, String> {
     let key = support::key_bytes(case);
     let label = support::string(&case["label"]);
@@ -333,7 +357,9 @@ fn run_material(case: &Value) -> Result<Value, String> {
         other => return Err(format!("bad material location {other}")),
     };
     let admissible = check_admissible(&key, &label, &location);
-    let encoded = encode_for_location(&key, &label, &location);
+    let scheme = case.get("scheme").map(support::string);
+    let scheme = scheme.unwrap_or_else(|| "Bearer ".to_string());
+    let encoded = encode_for_location(&key, &label, &location, scheme.as_bytes());
     Ok(json!({
         "admissible": match &admissible {
             Ok(()) => json!(true),

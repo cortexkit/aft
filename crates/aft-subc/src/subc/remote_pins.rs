@@ -116,7 +116,7 @@ pub(in crate::subc) fn validate(
         .or_insert_with(|| {
             crate::subc::memory_owners::schema_memory::measured(|| {
                 Arc::new(
-                    jsonschema::validator_for(&matched.input_schema)
+                    argument_checker::compile(&matched.input_schema)
                         .expect("embedded schema is valid"),
                 )
             })

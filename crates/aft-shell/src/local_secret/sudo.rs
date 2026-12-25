@@ -1784,8 +1784,8 @@ assert sys.stdin.buffer.read() == b''
         // priority looks lowered too.
         #[cfg(target_os = "macos")]
         let already_lowered = {
-            let ps = std::process::Command::new("/bin/ps")
-                .args(["-o", "pri=", "-p", &std::process::id().to_string()])
+            let ps = std::process::Command::new("/bin/sh")
+                .args(["-c", "/bin/ps -o pri= -p $$; :"])
                 .output()
                 .unwrap();
             let priority = String::from_utf8_lossy(&ps.stdout);

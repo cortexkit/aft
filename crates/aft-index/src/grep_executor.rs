@@ -2498,6 +2498,8 @@ pub fn bounded_glob_walk_in_named_ignored_folder(
     )
 }
 
+/// Every file of `root` that the filters admit, source files before all
+/// others. A walk that runs out of time returns the files it reached.
 #[doc(hidden)]
 pub fn source_first_fallback_walk_files(
     root: &Path,
@@ -2506,40 +2508,42 @@ pub fn source_first_fallback_walk_files(
 ) -> FallbackWalkOutcome {
     let started = Instant::now();
     let mut files = Vec::new();
+    let mut other_files = Vec::new();
     let mut entries_visited = 0;
     let coverage = WalkCoverage::default();
     let mut walk_truncated = false;
     let mut walk_time_limit_reached = false;
-    'phases: for source_phase in [true, false] {
-        let builder = target_walk_builder(
-            root,
-            coverage.clone(),
-            false,
-            false,
-            Some(root),
-            None,
-            filters,
-        );
-        for entry in builder.build() {
-            entries_visited += 1;
-            crate::tool_progress::report();
-            if Instant::now() >= deadline {
-                walk_truncated = true;
-                walk_time_limit_reached = true;
-                break 'phases;
-            }
-            if crate::executor::current_job_cancelled() {
-                walk_truncated = true;
-                break 'phases;
-            }
-            let Ok(entry) = entry else { continue };
-            if entry.file_type().is_some_and(|kind| kind.is_file())
-                && is_fallback_source_path(entry.path()) == source_phase
-            {
+    let builder = target_walk_builder(
+        root,
+        coverage.clone(),
+        false,
+        false,
+        Some(root),
+        None,
+        filters,
+    );
+    for entry in builder.build() {
+        entries_visited += 1;
+        crate::tool_progress::report();
+        if Instant::now() >= deadline {
+            walk_truncated = true;
+            walk_time_limit_reached = true;
+            break;
+        }
+        if crate::executor::current_job_cancelled() {
+            walk_truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            if is_fallback_source_path(entry.path()) {
                 files.push(entry.into_path());
+            } else {
+                other_files.push(entry.into_path());
             }
         }
     }
+    files.append(&mut other_files);
     let outcome = FallbackWalkOutcome {
         error: None,
         files,

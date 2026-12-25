@@ -125,7 +125,7 @@ pub mod context {
     }
 
     pub mod policy_load_probe {
-        pub use crate::context::policy_load_probe::Probe;
+        pub use crate::context::policy_load_probe::{Counts, Probe};
     }
 
     pub mod confinement {

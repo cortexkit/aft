@@ -242,6 +242,13 @@ fn publish_process_roots(ctx: &AppContext, user: &Config) {
     });
 }
 
+/// Whether AFT already has newer settings than this answer. Generations count
+/// the approvals. Without settings approval every answer has generation 0, also
+/// after the person turned approval off, and the values can still change.
+fn superseded(next: &ConfigView, current: &ConfigView) -> bool {
+    next.status != ConfigStatus::Unstamped && next.generation < current.generation
+}
+
 async fn report(
     control: &readiness::DaemonControl,
     view: &ConfigView,
@@ -382,8 +389,7 @@ impl Session {
             })?;
         let next = view_from_reply(reply)?;
         let mut current = self.view.lock().await;
-        // On unstamped installs, effective values can change at generation zero.
-        if next.generation < current.generation {
+        if superseded(&next, &current) {
             return Ok(());
         }
         let user = self.user.clone();

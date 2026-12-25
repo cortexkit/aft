@@ -56,13 +56,13 @@ impl Budget {
 pub(super) fn expand(
     config: &WatcherFilterConfig,
     matcher: &SharedGitignore,
-    paths: &[PathBuf],
+    event: &notify::Event,
     intake: &mut intake::Intake,
 ) -> Result<Vec<PathBuf>, Failure> {
     expand_with_limits(
         config,
         matcher,
-        paths,
+        event,
         intake,
         ENTRY_LIMIT,
         arrival_deadline(),
@@ -85,7 +85,7 @@ fn arrival_deadline() -> Option<Instant> {
 fn expand_with_limits(
     config: &WatcherFilterConfig,
     matcher: &SharedGitignore,
-    paths: &[PathBuf],
+    event: &notify::Event,
     intake: &mut intake::Intake,
     limit: usize,
     deadline: Option<Instant>,
@@ -97,7 +97,8 @@ fn expand_with_limits(
     };
     let mut changes = Vec::new();
     let held = held::HeldPaths::below(&config.project_root);
-    for path in paths {
+    let worktrees = NestedWorktreeBoundary::for_root(&config.project_root);
+    for path in &event.paths {
         // Use the same root-relative rules as ordinary watcher paths before
         // opening a directory. The boundary also rejects symlinked parents.
         if intake.skip_high_churn(&config.project_root, path) {
@@ -107,14 +108,29 @@ fn expand_with_limits(
         if !path.starts_with(&config.project_root) {
             continue;
         }
-        if watcher_directory_is_ignored_by_matcher(matcher, &path, &config.project_root) {
+        // Its parent's arrival has just listed it, and files created since
+        // report themselves. A folder that was moved here, or that became
+        // readable, is listed again.
+        if matches!(event.kind, notify::EventKind::Create(_)) && intake.was_listed(&path) {
+            config.counters.note_directory_arrival();
+            continue;
+        }
+        if path_is_ignored_within(&worktrees, matcher, &path, &config.project_root, true) {
             if held.holds(&path) {
                 changes.push(path);
             }
             continue;
         }
         config.counters.note_directory_arrival();
-        let result = scan(config, matcher, &path, &mut budget, &mut changes);
+        let result = scan(
+            config,
+            matcher,
+            &worktrees,
+            &path,
+            &mut budget,
+            &mut changes,
+            intake,
+        );
         if let Err(reason) = result {
             return Err(Failure {
                 reason,
@@ -129,9 +145,11 @@ fn expand_with_limits(
 fn scan(
     config: &WatcherFilterConfig,
     matcher: &SharedGitignore,
+    worktrees: &NestedWorktreeBoundary,
     arrival: &Path,
     budget: &mut Budget,
     changes: &mut Vec<PathBuf>,
+    intake: &mut intake::Intake,
 ) -> Result<(), &'static str> {
     let boundary = WatcherWalkBoundary::for_root(&config.project_root).ok_or("root_unavailable")?;
     let mut directories = VecDeque::from([arrival.to_path_buf()]);
@@ -174,11 +192,13 @@ fn scan(
             }
             config.counters.note_directory_walk();
         }
+        let mut complete = true;
         while let Some(found) = entry {
             let found = match found {
                 Ok(found) => found,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     changes.push(directory.clone());
+                    complete = false;
                     break;
                 }
                 Err(_) => return Err("read_error"),
@@ -194,16 +214,24 @@ fn scan(
             };
             if let Some(kind) = kind {
                 if kind.is_dir() && !kind.is_symlink() {
-                    if !watcher_directory_is_ignored_by_matcher(
+                    if !path_is_ignored_within(
+                        worktrees,
                         matcher,
                         &path,
                         &config.project_root,
+                        true,
                     ) {
                         directories.push_back(path);
                     }
                 } else if kind.is_file()
                     && !kind.is_symlink()
-                    && !watcher_path_is_ignored_by_matcher(matcher, &path, &config.project_root)
+                    && !path_is_ignored_within(
+                        worktrees,
+                        matcher,
+                        &path,
+                        &config.project_root,
+                        false,
+                    )
                 {
                     changes.push(path);
                 }
@@ -211,6 +239,9 @@ fn scan(
             // Check before advancing even for ignored entries and directories;
             // counting only the files kept would leave wide trees unbounded.
             entry = budget.next(&mut entries)?;
+        }
+        if complete {
+            intake.note_listed(directory);
         }
     }
     Ok(())
@@ -231,16 +262,25 @@ mod tests {
         (temp, config, matcher)
     }
 
+    fn arrival(path: &Path) -> notify::Event {
+        notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::Folder))
+            .set_info(DIRECTORY_ARRIVAL_INFO)
+            .add_path(path.to_path_buf())
+    }
+
     #[test]
     fn directory_arrival_empty_probe_does_not_start_a_walk() {
         let (_temp, config, matcher) = fixture();
         let path = config.project_root.join("empty");
         fs::create_dir(&path).unwrap();
-        assert!(
-            expand(&config, &matcher, &[path], &mut intake::Intake::default())
-                .unwrap()
-                .is_empty()
-        );
+        assert!(expand(
+            &config,
+            &matcher,
+            &arrival(&path),
+            &mut intake::Intake::default()
+        )
+        .unwrap()
+        .is_empty());
         let counts = config.counters.snapshot();
         assert_eq!(counts.directory_arrivals_total, 1);
         assert_eq!(counts.directory_empty_total, 1);
@@ -261,7 +301,7 @@ mod tests {
         let files = expand(
             &config,
             &matcher,
-            &[path.clone()],
+            &arrival(&path),
             &mut intake::Intake::default(),
         )
         .unwrap();
@@ -284,7 +324,7 @@ mod tests {
         let error = expand_with_limits(
             &config,
             &matcher,
-            &[path],
+            &arrival(&path),
             &mut intake::Intake::default(),
             3,
             None,
@@ -322,7 +362,7 @@ mod tests {
         let error = expand(
             &config,
             &matcher,
-            &[not_directory],
+            &arrival(&not_directory),
             &mut intake::Intake::default(),
         )
         .unwrap_err();
@@ -341,7 +381,7 @@ mod tests {
             expand(
                 &config,
                 &matcher,
-                &[vanished.clone()],
+                &arrival(&vanished),
                 &mut intake::Intake::default()
             )
             .unwrap(),
@@ -367,7 +407,7 @@ mod tests {
         let result = expand_with_limits(
             &config,
             &matcher,
-            std::slice::from_ref(&hidden),
+            &arrival(&hidden),
             &mut intake::Intake::default(),
             ENTRY_LIMIT,
             None,
@@ -387,10 +427,122 @@ mod tests {
         let path = config.project_root.join("incoming");
         fs::create_dir(&path).unwrap();
         std::os::unix::fs::symlink(external.path(), path.join("linked")).unwrap();
-        assert!(
-            expand(&config, &matcher, &[path], &mut intake::Intake::default())
-                .unwrap()
-                .is_empty()
+        assert!(expand(
+            &config,
+            &matcher,
+            &arrival(&path),
+            &mut intake::Intake::default()
+        )
+        .unwrap()
+        .is_empty());
+    }
+
+    /// Nested folders of a copied tree arrive one by one after their parent,
+    /// whose listing has read them all.
+    #[test]
+    fn a_folder_listed_through_its_parent_is_not_listed_again_in_the_window() {
+        let (_temp, config, matcher) = fixture();
+        let copied = config.project_root.join("copied");
+        let nested = copied.join("a/b");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("deep.rs"), "").unwrap();
+        let opened = || super::super::EXCLUSION_TEST_OPENS.with(|opens| opens.take().len());
+        let mut intake = intake::Intake::default();
+        let mut expand = |event: &notify::Event| {
+            intake.note_event(&event.kind, true);
+            let files = expand(&config, &matcher, event, &mut intake).unwrap();
+            (files, opened())
+        };
+        opened();
+        assert_eq!(expand(&arrival(&copied)), (vec![nested.join("deep.rs")], 3));
+        assert_eq!(expand(&arrival(&copied.join("a"))), (vec![], 0));
+        assert_eq!(expand(&arrival(&nested)), (vec![], 0));
+        assert_eq!(config.counters.snapshot().directory_arrivals_total, 3);
+
+        // Another folder was moved to the name.
+        fs::rename(&nested, config.project_root.join("moved")).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("other.rs"), "").unwrap();
+        let mut moved = arrival(&nested);
+        moved.kind = notify::EventKind::Modify(notify::event::ModifyKind::Name(
+            notify::event::RenameMode::To,
+        ));
+        assert_eq!(expand(&moved), (vec![nested.join("other.rs")], 1));
+
+        // It was removed and created again.
+        fs::remove_dir_all(&nested).unwrap();
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("third.rs"), "").unwrap();
+        intake.note_event(
+            &notify::EventKind::Remove(notify::event::RemoveKind::Folder),
+            true,
         );
+        let files = super::expand(&config, &matcher, &arrival(&nested), &mut intake).unwrap();
+        assert_eq!(files, [nested.join("third.rs")]);
+
+        // The window has ended.
+        intake.forget_window();
+        let files = super::expand(&config, &matcher, &arrival(&nested), &mut intake).unwrap();
+        assert_eq!(files, [nested.join("third.rs")]);
+    }
+
+    /// A folder that was listed and is a link out of the project by the time
+    /// its own arrival is handled lets nothing in.
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_folder_swapped_for_a_link_lets_no_foreign_file_in() {
+        let (_temp, config, matcher) = fixture();
+        let external = tempfile::tempdir().unwrap();
+        let external = external.path().canonicalize().unwrap();
+        fs::write(external.join("foreign.rs"), "").unwrap();
+        let copied = config.project_root.join("copied");
+        let nested = copied.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("own.rs"), "").unwrap();
+        let mut intake = intake::Intake::default();
+        let files = expand(&config, &matcher, &arrival(&copied), &mut intake).unwrap();
+        assert_eq!(files, [nested.join("own.rs")]);
+        fs::remove_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&external, &nested).unwrap();
+        // Before its removal is reported, and after.
+        for removed in [false, true] {
+            if removed {
+                intake.note_event(
+                    &notify::EventKind::Remove(notify::event::RemoveKind::Folder),
+                    true,
+                );
+            }
+            let files = expand(&config, &matcher, &arrival(&nested), &mut intake).unwrap();
+            assert!(files.is_empty(), "{files:?}");
+        }
+    }
+
+    /// The folders a listing looks up for a `.git` entry are looked up once.
+    #[test]
+    fn one_arrival_checks_each_folder_for_a_nested_worktree_once() {
+        let (_temp, config, matcher) = fixture();
+        let copied = config.project_root.join("copied/deep/tree");
+        fs::create_dir_all(&copied).unwrap();
+        for file in 0..20 {
+            fs::write(copied.join(format!("file{file}.rs")), "").unwrap();
+        }
+        let checks = crate::project_content::worktree_checks_for_test;
+        let before = checks();
+        let files = expand(
+            &config,
+            &matcher,
+            &arrival(&config.project_root.join("copied")),
+            &mut intake::Intake::default(),
+        )
+        .unwrap();
+        assert_eq!(files.len(), 20);
+        // Three folders and twenty files.
+        assert_eq!(checks() - before, 23);
+
+        let raw = files.into_iter().collect::<BTreeSet<_>>();
+        let before = checks();
+        let filtered = filter_canonical_paths(&config, &matcher, raw);
+        assert_eq!(filtered.changed.len(), 20);
+        assert_eq!(checks() - before, 23, "one memory for the whole batch");
     }
 }
