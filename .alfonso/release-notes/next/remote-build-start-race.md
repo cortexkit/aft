@@ -1,0 +1,1 @@
+- Remote builds: a cancelled Windows job whose start had just arrived is no longer reported as "never started", so agents don't run a command again that may already have run.
