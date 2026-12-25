@@ -40,7 +40,8 @@ pub(super) fn launcher_argv(
     prepared: Option<&PreparedTask>,
 ) -> Result<(OsString, Vec<OsString>, Option<LaunchReport>), String> {
     let wire_mode = prepared.map_or(LauncherWireMode::Current, |task| task.1);
-    // Only a piped launch inherits the channel, so only it names one.
+    // Only a launch with marker descriptors also inherits the channel to the call's
+    // SSH agent. A terminal gets neither, so its profile must not name one.
     let with_channel = marker_fds
         .and_then(|_| prepared?.agent_channel(profile))
         .map(|_| {

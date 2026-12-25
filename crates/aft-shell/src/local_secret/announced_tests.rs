@@ -143,7 +143,8 @@ fn a_message_gives_the_connection_and_its_process() {
     let nothing = receive(&own).unwrap_err();
     assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
     drop(launchers);
-    // Another test's new process can hold a copy of that end until its program starts.
+    // Tests run at the same time in this process. When one of them forks, the child has
+    // copies of all descriptors, this end too, until it starts its program.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let end = loop {
         match receive(&own) {

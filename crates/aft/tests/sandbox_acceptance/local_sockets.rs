@@ -1,5 +1,6 @@
-//! Which local sockets a command reaches without bubblewrap, and that its end is the
-//! same although the launcher then stays between AFT and the command.
+//! Which local sockets a command reaches without bubblewrap. There the launcher also
+//! stays between AFT and the command, so these tests check that exit codes, signals,
+//! Stop and time limits work as they do without a sandbox.
 
 use super::{isolated, launch, path_arg, socket};
 use aft_base::config::SandboxMode;
@@ -177,8 +178,9 @@ fn stock_landlock_fallback_gap_a_socket_linked_into_the_project_is_reached() {
     );
 }
 
-/// The home folder holds the sockets of many programs, so as the project it isn't
-/// opened. The command still runs, and reaches its own folder.
+/// A person can start an agent in the home folder, which is then its project. Many
+/// programs keep sockets there, so none of them is opened. The command still runs,
+/// and reaches the sockets in its own temporary folder.
 #[test]
 #[ignore = "run only where the stock bubblewrap namespace probe fails"]
 fn stock_landlock_fallback_home_as_the_project() {
