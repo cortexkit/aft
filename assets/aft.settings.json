@@ -1706,9 +1706,9 @@
           "x-ck-level": "expert"
         },
         "priority": {
-          "description": "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer.",
+          "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
           "type": "string",
-          "x-ck-required": false,
+          "default": "normal",
           "title": "Priority of commands",
           "x-ck-layers": [
             "user"
@@ -3534,7 +3534,7 @@
                   "x-ck-apply": "live"
                 },
                 "priority": {
-                  "description": "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer.",
+                  "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
                   "type": "string",
                   "enum": [
                     "low",

@@ -147,9 +147,6 @@
     "values": "a whole number, 60000 or more",
     "note": "The command keeps running after the wait ends. The limit also applies when a main agent waits for a command to finish."
   },
-  "/bash/priority": {
-    "default": "`normal` on macOS, `low` on Linux and Windows"
-  },
   "/bash/linux_scope": {
     "note": "It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts."
   },

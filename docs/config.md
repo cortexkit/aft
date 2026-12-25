@@ -601,13 +601,12 @@ Omit an optional setting instead of using `null`.
     // 1800000 (30 minutes); values below 60000 are a config error.
     "worker_wait_max_ms": 1800000,
 
-    // "low" lets builds, tests and other local commands give way to your own apps.
-    // It's the default on Linux and Windows. On macOS the default is "normal":
-    // lowered commands get only some of the processor cores there, also while the
-    // others are idle, so many at once take several times longer. "low" still helps
-    // on a Mac when programs behind the app in front must stay quick. User config
-    // only; applies to every command started afterwards.
-    "priority": "low",
+    // "low" lets builds, tests and other local commands give way to your own apps,
+    // so those stay quick. On macOS, lowered commands get only some of the processor
+    // cores, also while the others are idle, so large builds take several times as
+    // long. Default "normal". User config only; applies to every command started
+    // afterwards.
+    "priority": "normal",
 
     // Linux daemon scopes are on by default. User config can disable them.
     // Standalone mode, PTY tasks, and native-sandbox launches do not use them.

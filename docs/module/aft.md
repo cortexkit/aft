@@ -650,10 +650,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/priority`
 
-**Priority of commands.** Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer.
+**Priority of commands.** Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.
 
 - **Values:** `low` (Give way to your apps), `normal`
-- **Default:** `normal` on macOS, `low` on Linux and Windows
+- **Default:** `normal`
 - **Set in:** your user settings only
 - **Applies:** at once
 

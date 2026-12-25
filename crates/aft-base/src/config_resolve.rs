@@ -709,7 +709,7 @@ pub struct RawBashFeatures {
     )]
     pub worker_wait_max_ms: Option<u64>,
     #[schemars(
-        description = "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer."
+        description = "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long."
     )]
     pub priority: Option<crate::config::CommandPriority>,
     #[schemars(
@@ -8251,14 +8251,9 @@ mod tests {
     }
 
     #[test]
-    fn bash_priority_is_user_only_and_its_default_depends_on_the_system() {
+    fn bash_priority_is_user_only_and_defaults_to_normal() {
         use crate::config::CommandPriority::{Low, Normal};
-        let default = if cfg!(target_os = "macos") {
-            Normal
-        } else {
-            Low
-        };
-        assert_eq!(resolve_config(&[]).config.bash.priority, default);
+        assert_eq!(resolve_config(&[]).config.bash.priority, Normal);
         for (user, own, other) in [(Low, "low", "normal"), (Normal, "normal", "low")] {
             let mine = format!(r#"{{"bash":{{"priority":"{own}"}}}}"#);
             let theirs = format!(r#"{{"bash":{{"priority":"{other}"}}}}"#);
@@ -8273,7 +8268,7 @@ mod tests {
         for value in ["low", "normal"] {
             let project = format!(r#"{{"bash":{{"priority":"{value}"}}}}"#);
             let result = resolve_config(&[tier("project", &project)]);
-            assert_eq!(result.config.bash.priority, default);
+            assert_eq!(result.config.bash.priority, Normal);
         }
     }
 

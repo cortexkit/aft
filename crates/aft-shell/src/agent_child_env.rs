@@ -2763,8 +2763,8 @@ mod tests {
         let mut config = Config::default();
         config.github.shim = false;
         config.git = GitConfig::default();
-        // On macOS the default priority leaves AFT's own mark, which never
-        // reaches the command.
+        // The default priority leaves AFT's own mark, which never reaches the
+        // command.
         config.bash.priority = crate::config::CommandPriority::Low;
         let before = HashMap::from([
             ("PATH".to_string(), "/one:/two".to_string()),
@@ -3973,8 +3973,8 @@ mod tests {
         let mut config = Config::default();
         config.github.shim = false;
         config.git.co_author = "off".into();
-        // On macOS the default priority leaves AFT's own mark, which never
-        // reaches the command.
+        // The default priority leaves AFT's own mark, which never reaches the
+        // command.
         config.bash.priority = crate::config::CommandPriority::Low;
         for path in [
             storage.path().join("user/git-hooks"),
@@ -4035,8 +4035,8 @@ mod tests {
                 keyed.to_string_lossy().into_owned(),
             ),
         ]);
-        // On macOS the default priority leaves AFT's own mark, which never
-        // reaches the command.
+        // The default priority leaves AFT's own mark, which never reaches the
+        // command.
         config.bash.priority = crate::config::CommandPriority::Low;
         inject(&config, storage.path(), &mut environment, None).unwrap();
         assert!(environment.is_empty(), "{environment:?}");
