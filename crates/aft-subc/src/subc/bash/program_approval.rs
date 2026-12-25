@@ -83,9 +83,11 @@ pub(super) fn follows_approval(
 }
 
 /// Whether the person may have to allow the files that this remote run copies
-/// back: they go to a checkout outside the project, and the person's setting is
-/// to be asked. Such a call is submitted as one that can wait for a card.
-/// Whether it needs one is checked when it starts.
+/// back: they may go to a checkout outside the project, and the person's
+/// setting is to be asked. Such a call is submitted as one that can wait for a
+/// card. Whether it needs one is checked when it starts: only the disk tells
+/// where a folder such as `~/other` or a link in the project leads, and nothing
+/// here may wait for the disk.
 pub(super) fn may_ask_about_returned_files(
     executor: &Executor,
     identity: &RouteIdentity,
@@ -102,8 +104,7 @@ pub(super) fn may_ask_about_returned_files(
     else {
         return false;
     };
-    let project = normalize_path(&identity.project_root);
-    !normalize_path(&identity.project_root.join(workdir)).starts_with(&project)
+    normalize_path(&identity.project_root.join(workdir)) != normalize_path(&identity.project_root)
         && matches!(identity.trust, BindTrust::FirstParty)
         && matches!(
             access_grants::ask_route(identity),

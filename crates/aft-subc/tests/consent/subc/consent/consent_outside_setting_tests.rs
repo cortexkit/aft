@@ -318,6 +318,39 @@ async fn return_paths_in_a_linked_worktree_ask_the_person() {
     assert_eq!(cards(&f).len(), 1);
 }
 
+/// The card also comes when only the disk tells that the folder is outside: it
+/// is named through a link in the project, or from the home folder.
+#[cfg(unix)]
+#[tokio::test]
+async fn return_paths_ask_the_person_for_every_spelling_of_the_folder() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let _transport = TestTransportGuard::lock().await;
+    let f = unstored_head();
+    set_hold_budget_for_test(Some(Duration::from_millis(300)));
+    f.ctx
+        .update_config(|config| config.remote_exec.enabled = true);
+    set_outside(&f, OutsideProject::Ask);
+    let linked = add_linked_worktree(&f, &f.head_root);
+    std::os::unix::fs::symlink(&linked, f.head_root.join("other")).unwrap();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let up = "../".repeat(home.components().count() - 1);
+    let from_home = format!("~/{up}{}", linked.strip_prefix("/").unwrap().display());
+    for (index, workdir) in ["other", from_home.as_str()].into_iter().enumerate() {
+        let file = format!("report-{index}.txt");
+        let arguments = json!({"command":"make report","runon":"linux","workdir":workdir,
+            "return_paths":[file]});
+        let reply = f
+            .checkout_tool(&f.head, "bash", arguments, 1 + index as u64, |req, ctx| {
+                crate::commands::bash::handle(&req, ctx)
+            })
+            .await;
+        assert_eq!(code(&reply), "access_pending", "{workdir}: {reply}");
+        let filed = cards(&f);
+        assert_eq!(filed.len(), index + 1, "{workdir}");
+        assert!(filed[index].to_string().contains(&file), "{filed:?}");
+    }
+}
+
 /// Some tools finish on a thread of their own. They must know the head's other
 /// checkouts as the plain tools do, and still ask about any other folder.
 #[tokio::test]
