@@ -1,0 +1,2 @@
+- A background command's completion message is no longer lost when the chat's project folders changed while the command was running.
+- A tool call kept waiting across such a change can again be handed back when you send a message, and its result still arrives.
