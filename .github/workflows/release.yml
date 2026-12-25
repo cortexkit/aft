@@ -2109,7 +2109,7 @@ jobs:
         run: |
           node scripts/check-release-notes.mjs ".alfonso/release-notes/${RELEASE_TAG}.md"
           cd release-assets
-          sha256sum --check --quiet checksums.sha256 ./*.zip.sha256 module-aft.md.sha256
+          sha256sum --check --quiet ./*.sha256
           printf 'A tag would publish %s with these files:\n' "$RELEASE_TAG"
           ls -l
 
