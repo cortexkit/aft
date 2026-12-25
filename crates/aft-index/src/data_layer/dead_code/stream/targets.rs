@@ -1,16 +1,21 @@
 //! The symbol facts that a reference into another file can read.
 
+use std::collections::BTreeSet;
+
 use parking_lot::Mutex;
 
 use super::cache::TargetCache;
 use super::rows::{file_nodes, TargetNodes};
+use crate::callgraph_store::join::dispatch::Protected;
 use crate::data_layer::checkout::ViewGraphFiles;
+use crate::data_layer::dead_code_graph::method_lists::MethodLists;
 use crate::data_layer::dead_code_graph::CallGraphFiles;
 
 pub(super) struct Targets<'a> {
     source: ViewGraphFiles<'a>,
     cache: Mutex<TargetCache<FileTargets>>,
     failure: Mutex<Option<String>>,
+    methods: MethodLists,
 }
 
 type Lookup = Box<[(Box<str>, Box<str>)]>;
@@ -85,6 +90,7 @@ impl<'a> Targets<'a> {
             source,
             cache: Mutex::default(),
             failure: Mutex::default(),
+            methods: MethodLists::default(),
         }
     }
 
@@ -154,5 +160,18 @@ impl TargetNodes for Targets<'_> {
                 .is_some_and(|(_, kind)| matches!(kind, "function" | "method"))
         })
         .unwrap_or(false)
+    }
+
+    fn protected(&self, protected: &Protected) -> BTreeSet<(String, String)> {
+        let mut methods = BTreeSet::new();
+        let read = self
+            .methods
+            .for_each(&self.source, protected, |file, symbol| {
+                methods.insert((file.to_string(), symbol.to_string()));
+            });
+        if let Err(error) = read {
+            self.failure.lock().get_or_insert(error);
+        }
+        methods
     }
 }

@@ -71,6 +71,14 @@ use crate::parser::LangId;
 /// calls to the outline table.
 pub const EXTRACTOR_VERSION: &str = "ruled-callgraph-v15-callback-ownership+record-27";
 
+/// The version of what a resolution stores, apart from the records it is made
+/// from. A checkout's state names it with its call graph, so a graph of
+/// another version is built again from the records, which stay as they are:
+/// text and meaning are not touched. 2 stores the rows of the methods a file
+/// declares, and in place of the methods an unknown receiver keeps alive
+/// their name.
+const RESOLUTION_VERSION: u32 = 2;
+
 /// The language of a resolver configuration file the call graph reads raw,
 /// or the start of it. A configuration record also holds the TODO markers
 /// of the file's comments, read in the grammar the file's name calls for
@@ -136,11 +144,17 @@ pub fn record_key(
     aft_store::content::RecordKey::new(content, &keyed_language(language), EXTRACTOR_VERSION)
 }
 
-/// Keep old graph fragments from being paired with newer records another
+/// [`graph_version`] of a checkout whose languages have no revision of their
+/// own.
+pub(super) fn base_graph_version() -> String {
+    format!("{EXTRACTOR_VERSION}+graph-{RESOLUTION_VERSION}")
+}
+
+/// The version a checkout's state names its call graph with: what its
+/// fragments store, and the extractors of the records they were made from. It
+/// keeps old graph fragments from being paired with newer records another
 /// checkout wrote for a changed language in the shared store.
-pub(super) fn graph_version(
-    state: &aft_store::checkout::CheckoutState,
-) -> std::borrow::Cow<'static, str> {
+pub(super) fn graph_version(state: &aft_store::checkout::CheckoutState) -> String {
     let languages: std::collections::BTreeSet<_> = state
         .paths()
         .iter()
@@ -152,16 +166,12 @@ pub(super) fn graph_version(
             super::grammar::downloaded_language(path)
         })
         .collect();
-    if languages.is_empty() {
-        EXTRACTOR_VERSION.into()
-    } else {
-        let mut version = EXTRACTOR_VERSION.to_owned();
-        for language in languages {
-            version.push('+');
-            version.push_str(&keyed_language(language));
-        }
-        version.into()
+    let mut version = base_graph_version();
+    for language in languages {
+        version.push('+');
+        version.push_str(&keyed_language(language));
     }
+    version
 }
 
 /// Whether `language` (as [`language_for`] chose it) is one the call graph

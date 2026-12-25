@@ -1,4 +1,5 @@
 use super::*;
+use crate::callgraph_store::join::dispatch::declared::ChangedRows;
 use crate::callgraph_store::method_call_facts::FileFacts;
 
 fn blob(source: &str, language: &str) -> ParseBlob {
@@ -269,8 +270,14 @@ fn name_keys_rust_use_lines_that_bind_no_name_invalidate_nothing() {
     assert!(!diff("a.rs", &old, &visible).is_empty());
     let method = blob("use a::B; struct A; impl A { fn stop(&self) {} }", "rust");
     let keys = diff("a.rs", &old, &method);
-    assert!(keys.contains(&dependency::method("stop")), "{keys:?}");
-    assert!(keys.contains(&dependency::method("run")), "{keys:?}");
+    assert!(
+        keys.contains(&dependency::method("rust", "stop")),
+        "{keys:?}"
+    );
+    assert!(
+        keys.contains(&dependency::method("rust", "run")),
+        "{keys:?}"
+    );
 }
 
 #[test]
@@ -378,7 +385,15 @@ fn name_keys_method_groups_keep_owner_type_dependencies_without_file_fanout() {
     let old = blob("class A { run() {} }", "typescript");
     let resolver = Resolver::new(BTreeMap::from([("provider.ts".into(), &old)]));
     let before = resolver.unknown("typescript", "run");
-    let reads = resolver.take_dependencies();
+    assert_eq!(
+        resolver.take_dependencies(),
+        BTreeSet::from([dependency::unknown("typescript", "run")]),
+        "what the methods found depend on is for the files declaring them to record"
+    );
+    let reads = resolver
+        .declared_methods("provider.ts")
+        .unwrap()
+        .dependencies;
     assert!(before.targets.is_empty());
     let mut new = old.clone();
     new.dispatch
@@ -394,30 +409,28 @@ fn name_keys_method_groups_keep_owner_type_dependencies_without_file_fanout() {
         &reads,
         dependency::type_name("provider.ts", "A"),
     );
-    assert!(!diff("provider.ts", &old, &new).contains(&dependency::method("run")));
+    assert!(!diff("provider.ts", &old, &new).contains(&dependency::method("typescript", "run")));
     let cold = Resolver::new(BTreeMap::from([("provider.ts".into(), &new)]));
     assert_eq!(cold.unknown("typescript", "run").targets.len(), 1);
     let added = blob("class A { run() {} stop() {} }", "typescript");
     assert!(diff("provider.ts", &old, &added).is_disjoint(&reads));
     let mut changed = old.clone();
     changed.dispatch.methods[0].shape.push_str(" changed");
-    covered(
-        "provider.ts",
-        &old,
-        &changed,
-        &reads,
-        dependency::method("run"),
-    );
-    resolver.methods_named("absent");
-    let missing = resolver.take_dependencies();
     let added = blob("class A { run() {} absent() {} }", "typescript");
-    covered(
-        "provider.ts",
-        &old,
-        &added,
-        &missing,
-        dependency::method("absent"),
-    );
+    for (name, new) in [("run", &changed), ("absent", &added)] {
+        resolver.methods("provider.ts", "A", name, false);
+        let reads = resolver.take_dependencies();
+        let key = dependency::owned_method("typescript", "provider.ts", "A", name);
+        assert!(reads.contains(&key), "{reads:?}");
+        let new = Resolver::new(BTreeMap::from([("provider.ts".into(), new)]));
+        let mut rows = ChangedRows::default();
+        rows.add(
+            "provider.ts",
+            resolver.declared_methods("provider.ts").as_ref(),
+            new.declared_methods("provider.ts").as_ref(),
+        );
+        assert_eq!(rows.keys, BTreeSet::from([key]));
+    }
 }
 
 #[test]
@@ -441,7 +454,7 @@ fn name_keys_go_and_file_identity_events_remain_coarse() {
     for key in [
         dependency::file("pkg/a.go"),
         dependency::directory("pkg/a.go"),
-        dependency::method("Run"),
+        dependency::method("go", "Run"),
         dependency::GO_INTERFACES.to_string(),
     ] {
         assert!(keys.contains(&key), "missing coarse key {key}: {keys:?}");
@@ -481,10 +494,7 @@ fn name_keys_method_group_owner_transition_records_only_the_scoped_key() {
     let reads = resolver.take_dependencies();
     assert_eq!(
         reads,
-        BTreeSet::from([
-            dependency::method("run"),
-            dependency::type_name("provider.ts", "A")
-        ])
+        BTreeSet::from([dependency::type_name("provider.ts", "A")])
     );
     let mut new = old.clone();
     new.dispatch.types[0].closed = !new.dispatch.types[0].closed;
@@ -522,4 +532,29 @@ fn name_keys_go_global_interface_read_and_group_set_check_remain_coarse() {
     new.dispatch.methods.retain(|m| m.owner != "A");
     assert!(!view::MethodGroup::new(&new).implements("A", &required));
     assert!(!diff("a.go", &old, &new).is_disjoint(&reads));
+}
+
+/// The keys behind a file's method rows are filed among those its calls
+/// read, told apart by their prefix alone.
+#[test]
+fn name_keys_no_key_a_call_records_looks_like_one_a_row_records() {
+    let hostile = "w:x";
+    for key in [
+        dependency::file(hostile),
+        dependency::method(hostile, hostile),
+        dependency::owned_method(hostile, hostile, hostile, hostile),
+        dependency::dispatched_method(hostile, hostile, hostile, hostile),
+        dependency::unknown(hostile, hostile),
+        dependency::type_name(hostile, hostile),
+        dependency::field(hostile, hostile, hostile),
+        dependency::return_hint(hostile, hostile),
+        dependency::directory(hostile),
+        dependency::directory_type(hostile, hostile),
+        dependency::GO_INTERFACES.to_string(),
+        CSharpProjects::dependency(hostile),
+        CSharpProjects::import_dependency(hostile),
+    ] {
+        assert!(!key.starts_with("w:"), "{key}");
+        assert_eq!(dependency::read_by_rows(&key), format!("w:{key}"));
+    }
 }

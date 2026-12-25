@@ -35,6 +35,7 @@ use super::overlay::EncodedSlice;
 use super::query::{symbol_keys, SliceSource};
 use super::slice::FileSlice;
 use crate::callgraph_store::fact_answers::FactQuestion;
+use crate::callgraph_store::join::dispatch::dependency;
 use crate::callgraph_store::join::{BlobRef, CallgraphBlob};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -85,7 +86,7 @@ pub(crate) fn fragment_key(
     subjects: &[&[u8]],
 ) -> FragmentKey {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"aft call-graph fragment 2\0");
+    hasher.update(b"aft call-graph fragment 3\0");
     hasher.update(record_key.as_bytes());
     hasher.update(b"\0");
     hasher.update(path.as_bytes());
@@ -182,6 +183,10 @@ fn input_terms<'r>(
             .iter()
             .map(|key| (TermKind::SiteKey, Cow::Borrowed(key.as_bytes()))),
     );
+    terms.extend(resolution.methods.dependencies.iter().map(|key| {
+        let key = dependency::read_by_rows(key).into_bytes();
+        (TermKind::SiteKey, Cow::Owned(key))
+    }));
     let mut seen = BTreeSet::new();
     if binding.unattributed {
         terms.push((
@@ -1372,6 +1377,26 @@ impl StoredSlices {
         ContentRecord::dead_code_facts_of(&surface, &body)
             .map(|facts| facts.map(<[u8]>::to_vec))
             .map_err(|error| format!("record of {file}: {error}"))
+    }
+
+    /// The method rows of `file`'s stored resolution, read without decoding
+    /// the rest. A read that fails is recorded in [`Self::failures`].
+    pub(crate) fn declared_of(
+        &self,
+        file: &str,
+    ) -> Option<crate::callgraph_store::join::dispatch::declared::DeclaredMethods> {
+        let located = self.located(file)?;
+        self.graph(located.fragment.0)
+            .and_then(|graph| {
+                graph
+                    .fragment(located.fragment.1)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|bytes| {
+                super::fragment::decode_declared_methods(&bytes).map_err(|error| error.to_string())
+            })
+            .inspect_err(|error| self.fail(format!("resolution of {file}: {error}")))
+            .ok()
     }
 
     /// `file`'s stored resolution, read and decoded now. A read that fails

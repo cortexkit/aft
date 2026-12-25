@@ -310,6 +310,34 @@ fn text_digest(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
 
+/// What [`State::methods`] keeps of `paths`, which the graph has; files
+/// without methods are left out.
+fn method_digests<'p>(
+    graph: &DeadCodeGraph<'_>,
+    paths: impl Iterator<Item = &'p String>,
+) -> Result<BTreeMap<String, Vec<(u64, u64)>>, String> {
+    use rayon::prelude::*;
+    let digests = paths
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|path| {
+            let digests = graph
+                .methods_of(path)?
+                .iter()
+                .map(|(key, symbols)| {
+                    let symbols = kept::key_hash(&format!("{symbols:?}"));
+                    (kept::read_hash(Lookup::MethodsNamed, key), symbols)
+                })
+                .collect::<Vec<_>>();
+            Ok((path.clone(), digests))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(digests
+        .into_iter()
+        .filter(|(_, digests)| !digests.is_empty())
+        .collect())
+}
+
 /// `file`'s modification time (nanoseconds) and size; zeros when it cannot
 /// be read.
 fn file_stamp(file: &Path) -> (u128, u64) {
@@ -663,7 +691,12 @@ impl Kept {
     }
 
     /// The files that read any of `keys`, by name.
-    fn readers(&self, keys: &[(Lookup, String)]) -> Result<BTreeSet<String>, String> {
+    /// `hashed` holds more entries, by their [`kept::read_hash`].
+    fn readers(
+        &self,
+        keys: &[(Lookup, String)],
+        hashed: &BTreeSet<u64>,
+    ) -> Result<BTreeSet<String>, String> {
         let readers = self.base.readers()?;
         let mut overlay_reads = HashMap::<u64, Vec<&str>>::new();
         if let Some(overlay) = &self.overlay {
@@ -674,8 +707,11 @@ impl Kept {
             }
         }
         let mut files = BTreeSet::new();
-        for (lookup, key) in keys {
-            let hash = kept::read_hash(*lookup, key);
+        let entries = keys
+            .iter()
+            .map(|(lookup, key)| kept::read_hash(*lookup, key))
+            .chain(hashed.iter().copied());
+        for hash in entries {
             for slot in readers.of(hash) {
                 let file = &self.base_scope[*slot as usize];
                 // A file the overlay worked out again read what its own
@@ -1215,6 +1251,7 @@ impl Rollup<'_, '_> {
                 }
             }
             state.go_packages = self.graph.go_packages().clone();
+            state.methods = method_digests(self.graph, self.identities.keys())?;
             state.oxc_config = oxc_config;
             state.oxc_digests = digests(&context.oxc_by_file.all().entries());
             state.rust_public_digests = digests(&context.rust_public_items.all().entries());
@@ -1465,6 +1502,26 @@ impl Rollup<'_, '_> {
         for dir in old.go_packages.keys().chain(go_packages.keys()) {
             if old.go_packages.get(dir) != go_packages.get(dir) {
                 keys.push((Lookup::GoPackage, dir.to_string_lossy().into_owned()));
+            }
+        }
+
+        // The methods of each name the changed files gained, lost or renamed.
+        let mut methods = old.methods.clone();
+        let mut method_keys = BTreeSet::new();
+        let present = changed_paths
+            .iter()
+            .filter(|path| self.identities.contains_key(*path));
+        let mut now = method_digests(self.graph, present)?;
+        for path in &changed_paths {
+            let before = methods.remove(path).unwrap_or_default();
+            let after = now.remove(path).unwrap_or_default();
+            for (key, digest) in before.iter().chain(&after) {
+                if before.contains(&(*key, *digest)) != after.contains(&(*key, *digest)) {
+                    method_keys.insert(*key);
+                }
+            }
+            if !after.is_empty() {
+                methods.insert(path.clone(), after);
             }
         }
 
@@ -1876,6 +1933,7 @@ impl Rollup<'_, '_> {
         state.type_ref_counts = type_ref_counts;
         state.module_inputs = module_inputs;
         state.go_packages = go_packages;
+        state.methods = methods;
         let old_state_files = old.scope.len();
         let indexes = ContextIndexes {
             liveness_root_files: state.liveness_root_files.clone(),
@@ -1905,7 +1963,7 @@ impl Rollup<'_, '_> {
 
         // The files that read a changed entry are materialized again too.
         let started = std::time::Instant::now();
-        let readers = kept.readers(&keys)?;
+        let readers = kept.readers(&keys, &method_keys)?;
         let dirty = self
             .scope
             .iter()

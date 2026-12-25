@@ -163,6 +163,15 @@ pub(crate) fn resolve_reusing(
             file.sites = sites;
             file.site_dependencies = dependencies;
         }
+        let declared = calls
+            .declared_methods(inputs, &resolved, &paths, None)
+            .map_err(super::incremental::UpdateError::unguarded)?;
+        for (path, methods) in declared {
+            resolved
+                .get_mut(&path)
+                .expect("every file is resolved")
+                .methods = methods;
+        }
         stats.sites_ms = phase.elapsed().as_secs_f64() * 1000.0;
         stats.total_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok((resolved, stats))

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use super::callgraph::{resolve_checkout_bounded, CheckoutInputs, FileResolution, KeyOrderBudget};
 use super::incremental::LiveCheckout;
 use super::incremental_tests::checkout;
+use crate::callgraph_store::join::dispatch::Protected;
 
 /// Resolves `inputs` reading files, as the live engine does, and from
 /// projected records in key order on 1 and 4 threads, checking every
@@ -376,7 +377,9 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
     for (path, _) in &callers {
         assert_eq!(resolved[path].sites.len(), 2, "{path}");
         assert!(
-            resolved[path].site_dependencies.contains("m:dispose"),
+            resolved[path]
+                .site_dependencies
+                .contains("u:typescript\tdispose"),
             "{path}: {:?}",
             resolved[path].site_dependencies
         );
@@ -384,44 +387,57 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
     let javascript = &resolved["lib/use.js"];
     assert_eq!(javascript.sites.len(), 1);
     assert_eq!(javascript.sites[0].site.member.as_deref(), Some("dispose"));
-    assert!(javascript.site_dependencies.contains("m:dispose"));
+    assert!(javascript
+        .site_dependencies
+        .contains("u:javascript\tdispose"));
     // An untyped JavaScript receiver protects methods without claiming a callee.
     let answer = &javascript.sites[0].resolution;
     assert!(answer.targets.is_empty());
-    assert!(!answer.protected.is_empty());
-    assert!(answer.protected.iter().all(|(file, _)| file == "lib/b.js"));
+    assert_eq!(
+        answer.protected,
+        Protected::AllNamed {
+            language: "javascript".into(),
+            name: "dispose".into()
+        }
+    );
 }
 
-/// The same comparison on a real tree, named by `AFT_SITE_RECORDS_ROOT`:
-/// every file's resolution from records against reading files.
+/// The same comparison on real trees, whose folders `AFT_SITE_RECORDS_ROOT`
+/// lists separated by commas: every file's resolution from records against
+/// reading files. Prints a digest of all stored fragments, to compare two
+/// versions of the code.
 #[test]
-#[ignore = "needs AFT_SITE_RECORDS_ROOT naming a checkout"]
+#[ignore = "needs AFT_SITE_RECORDS_ROOT naming checkouts"]
 fn records_match_files_on_a_real_tree() {
-    let root = std::env::var("AFT_SITE_RECORDS_ROOT").unwrap();
-    let built = super::trace_measure::build(std::path::Path::new(&root), 8).unwrap();
-    let reference = LiveCheckout::cold(built.inputs.clone())
-        .unwrap()
-        .resolved
-        .to_map();
-    assert_eq!(
-        built.resolved.keys().collect::<Vec<_>>(),
-        reference.keys().collect::<Vec<_>>()
-    );
-    let mut differing = Vec::new();
-    let mut sites = 0;
-    for (path, ours) in &built.resolved {
-        sites += ours.sites.len();
-        if ours != &reference[path]
-            || super::fragment::encode(ours) != super::fragment::encode(&reference[path])
-        {
-            differing.push(path.clone());
+    for root in std::env::var("AFT_SITE_RECORDS_ROOT").unwrap().split(',') {
+        let built = super::trace_measure::build(std::path::Path::new(root), 8).unwrap();
+        let reference = LiveCheckout::cold(built.inputs.clone())
+            .unwrap()
+            .resolved
+            .to_map();
+        assert_eq!(
+            built.resolved.keys().collect::<Vec<_>>(),
+            reference.keys().collect::<Vec<_>>()
+        );
+        let mut differing = Vec::new();
+        let mut sites = 0;
+        let mut digest = blake3::Hasher::new();
+        for (path, ours) in &built.resolved {
+            sites += ours.sites.len();
+            let bytes = super::fragment::encode(ours);
+            if ours != &reference[path] || bytes != super::fragment::encode(&reference[path]) {
+                differing.push(path.clone());
+            }
+            digest.update(path.as_bytes());
+            digest.update(blake3::hash(&bytes).as_bytes());
         }
+        println!(
+            "records_match_files_on_a_real_tree: {root}: {} files, {sites} kept sites, {} differing {:?}; fragments {}",
+            built.resolved.len(),
+            differing.len(),
+            differing.iter().take(20).collect::<Vec<_>>(),
+            digest.finalize().to_hex()
+        );
+        assert!(differing.is_empty());
     }
-    println!(
-        "records_match_files_on_a_real_tree: {} files, {sites} kept sites, {} differing {:?}",
-        built.resolved.len(),
-        differing.len(),
-        differing.iter().take(20).collect::<Vec<_>>()
-    );
-    assert!(differing.is_empty());
 }

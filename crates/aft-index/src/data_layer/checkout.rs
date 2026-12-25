@@ -5873,6 +5873,45 @@ pub fn other() { callee(); }
         assert!(outline.symbols.iter().any(|symbol| symbol.name == "init"));
     }
 
+    /// A call graph stored in an earlier form is built again once, from the
+    /// records that are there; text is searched and outlines are read all
+    /// the while. A build that knows only the earlier form does not take the
+    /// new graph for its own.
+    #[test]
+    fn a_graph_in_an_earlier_form_is_built_again_from_the_same_records() {
+        use super::super::content::EXTRACTOR_VERSION;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        demo(root.path());
+        let layer = Arc::new(DataLayer::new(8 << 20, 2));
+        let bind = || Checkout::bind(Arc::clone(&layer), store.path(), family(), root.path());
+        let old = bind().unwrap();
+        publish_legacy_graph(&old, EXTRACTOR_VERSION, Some(EXTRACTOR_VERSION));
+        drop(old);
+
+        let checkout = bind().unwrap();
+        assert!(checkout.needs_build());
+        let before = checkout.view().unwrap();
+        assert!(!candidates_for(&before, "callee").is_empty());
+        assert!(before.outline_symbols(b"src/util.rs").unwrap().is_some());
+        drop(before);
+        let report = checkout.build().unwrap();
+        assert_eq!(report.stored_records, 3, "every record is reused");
+        assert!(!checkout.needs_build());
+        assert!(!checkout
+            .view()
+            .unwrap()
+            .state()
+            .has_fragments_for(EXTRACTOR_VERSION));
+        drop(checkout);
+
+        let again = bind().unwrap();
+        assert!(!again.needs_build(), "it is built again once");
+        let callers = callers_of(&again.view().unwrap(), "src/util.rs", "callee");
+        assert!(callers.contains("caller"), "{callers}");
+    }
+
     #[test]
     fn a_legacy_publication_with_current_sibling_records_rebuilds_before_refresh() {
         legacy_restart(None);
@@ -6892,12 +6931,13 @@ pub fn other() { callee(); }
         Worktree::new(layer, store, files)
     }
 
-    /// Adds a class declaring `get` to the checkout and refreshes.
+    /// Adds an interface declaring `get`, which every untyped value may be,
+    /// to the checkout and refreshes.
     fn add_get_declarer(worktree: &Worktree) -> UpdateStats {
         write(
             worktree.dir.path(),
             "extra.ts",
-            "export class Extra { get(): number { return 2; } }\n",
+            "export interface Extra { get(): number }\n",
         );
         worktree
             .checkout
@@ -6910,7 +6950,7 @@ pub fn other() { callee(); }
             .expect("applied")
     }
 
-    /// A type declaring a method many files call reaches each caller for
+    /// An interface declaring a method many files call reaches each caller for
     /// its method-call sites only. The refresh keeps those callers apart
     /// from the files it resolved in full, so the next refresh's budget
     /// counts each in its class; a caller edited later counts in full.

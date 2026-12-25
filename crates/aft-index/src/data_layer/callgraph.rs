@@ -33,9 +33,10 @@ use rayon::prelude::*;
 use crate::callgraph_store::facts::{
     BlobKey, DirEntry, EntryKind, FactPaths, JsPackages, ProjectFacts,
 };
+use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
 use crate::callgraph_store::join::dispatch::{
     associated_reference, dependency, DispatchFiles, MemoizedResolver, Resolution, Resolver,
-    SiteHint,
+    SharedRows, SiteHint,
 };
 use crate::callgraph_store::join::{
     bind_file, dispatch_type_targets_for, finish_binding, resolve_file, BlobRef, BlobRefKind,
@@ -48,6 +49,7 @@ use crate::callgraph_store::{
 };
 
 mod binding_batch;
+pub(super) mod declared;
 #[cfg(test)]
 pub(crate) mod decode_counts;
 mod js_workspaces;
@@ -764,6 +766,11 @@ impl EncodedResolution {
         })
     }
 
+    /// The method rows of the resolution this encodes.
+    pub(crate) fn declared(&self) -> Result<DeclaredMethods, aft_store::content::DecodeError> {
+        super::fragment::decode_declared_methods(&self.bytes)
+    }
+
     /// The parse key of the file whose resolution this encodes.
     #[must_use]
     pub(crate) fn record_key(&self) -> &str {
@@ -1091,6 +1098,8 @@ pub struct FileResolution {
     pub sites: Vec<SiteResolution>,
     /// Pass 4: the dependency keys its site resolutions read.
     pub(crate) site_dependencies: BTreeSet<String>,
+    /// What method calls elsewhere read about the methods the file declares.
+    pub(crate) methods: DeclaredMethods,
 }
 
 /// One file's pass-1 results: its bound surface, and its binding before
@@ -2434,7 +2443,7 @@ pub(crate) fn resolve_checkout_into(
                     .into_par_iter()
                     .map(|(path, bytes, site_results)| {
                         let _label = carry.enter();
-                        let record = source.read_path(&path)?;
+                        let (record, methods) = source.read_path(&path)?;
                         #[cfg(feature = "callgraph-shape-census")]
                         let mut census = super::shape_census::Census::default();
                         let (sites, dependencies) = answers.assemble(
@@ -2455,6 +2464,7 @@ pub(crate) fn resolve_checkout_into(
                             .map_err(|error| ManifestJoinError::Parse(error.to_string()))?;
                         file.sites = sites;
                         file.site_dependencies = dependencies;
+                        file.methods = methods;
                         #[cfg(feature = "test-hooks")]
                         super::checkout::exactness::flip_site_for_control(&path, &mut file);
                         Ok((path, file))
@@ -3215,9 +3225,14 @@ impl MethodCallInputs {
         }
         let source = SiteSource::new(inputs, resolved, self, guard)?;
         let projects = inputs.csharp_projects();
+        // What the resolvers below work out about the methods they find, once
+        // for all of them.
+        let rows = SharedRows::default();
         let results = if paths.len() <= SMALL_SITE_RUN {
             source.load_declarers(paths, guard)?;
-            let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+            let resolver = Resolver::over(&source)
+                .with_csharp_projects(&projects)
+                .with_shared_rows(&rows);
             resolve_chunk(
                 &source,
                 &resolver,
@@ -3238,20 +3253,16 @@ impl MethodCallInputs {
                     let _label = carry.enter();
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
-                    let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+                    let resolver = Resolver::over(&source)
+                        .with_csharp_projects(&projects)
+                        .with_shared_rows(&rows);
                     resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, hold, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
         }?;
-        if let Some(error) = source
-            .error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            return Err(ManifestJoinError::Parse(error).into());
-        }
+        drop(rows);
+        source.take_error()?;
         let loaded = source.into_loaded(guard)?;
         for (path, file) in loaded {
             guard.file()?;
@@ -3353,6 +3364,15 @@ impl<'s> SiteSource<'s> {
             loaded: HashMap::new(),
             error: Mutex::new(None),
         }
+    }
+
+    /// Fails when an input could not be read.
+    fn take_error(&self) -> Result<(), ManifestJoinError> {
+        self.error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+            .map_or(Ok(()), |error| Err(ManifestJoinError::Parse(error)))
     }
 
     fn site(&self, path: &str) -> Option<&SiteFile> {
@@ -3472,21 +3492,6 @@ impl<'s> SiteSource<'s> {
         })
     }
 
-    /// The stored files filed under `term` that are not filed in memory.
-    fn stored_files(&self, kind: aft_store::graph::TermKind, term: &str) -> BTreeSet<String> {
-        self.calls
-            .stored
-            .as_ref()
-            .map(|stored| {
-                stored
-                    .files_recording(kind, term.as_bytes())
-                    .into_iter()
-                    .filter(|file| !self.calls.own.contains(file))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
     fn into_loaded(
         self,
         guard: Option<&RefreshMemory>,
@@ -3508,15 +3513,13 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 
     fn files_with_method(&self, name: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::MethodName, name);
-        if let Some(own) = self.calls.methods.get(name) {
-            files.extend(own.iter().cloned());
-        }
-        files.into_iter().collect()
+        self.calls.files_with_method(name).into_iter().collect()
     }
 
     fn files_with_static_type(&self, key: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::StaticType, key);
+        let mut files = self
+            .calls
+            .stored_files(aft_store::graph::TermKind::StaticType, key);
         if let Some(own) = self.calls.static_types.get(key) {
             files.extend(own.iter().cloned());
         }
@@ -3539,7 +3542,9 @@ impl<'a, 's: 'a> DispatchFiles<'a> for SiteSource<'s> {
     }
 
     fn go_files_requiring(&self, name: &str) -> Vec<String> {
-        let mut files = self.stored_files(aft_store::graph::TermKind::GoRequired, name);
+        let mut files = self
+            .calls
+            .stored_files(aft_store::graph::TermKind::GoRequired, name);
         if let Some(own) = self.calls.go_required.get(name) {
             files.extend(own.iter().cloned());
         }
@@ -3939,6 +3944,7 @@ aft_store::heap_bytes_of_fields!(FileResolution {
     dispatch,
     sites,
     site_dependencies,
+    methods,
 });
 aft_store::heap_bytes_of_fields!(SiteResolution { site, resolution });
 aft_store::heap_bytes_of_fields!(BoundFile { surface, binding });
