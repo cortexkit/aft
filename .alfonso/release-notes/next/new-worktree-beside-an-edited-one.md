@@ -1,0 +1,1 @@
+- A new worktree no longer builds its index from nothing when the worktree it could start from is being edited at that moment.

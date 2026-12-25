@@ -49,6 +49,21 @@ impl fmt::Display for RefreshWork<'_> {
     }
 }
 
+/// How a refresh ended.
+pub(super) enum RefreshEnd {
+    /// Nothing waits to be resolved, or a running build resolves what does.
+    Nothing,
+    Applied(UpdateStats),
+    /// It went over its limit on `paths` paths and changed nothing. The
+    /// reservation keeps other builds and refreshes away until the
+    /// publication is replaced; a refresh inside a build has none, since
+    /// that build does it.
+    GaveUp {
+        paths: usize,
+        reservation: Option<BuildReservation>,
+    },
+}
+
 fn superseded(live: &Live) -> bool {
     !live.building && live.refreshed.is_some() && !live.callgraph_pending.is_empty()
 }
@@ -141,36 +156,62 @@ impl Checkout {
     /// When a stored record or fragment cannot be read, or resolution
     /// fails. The pending paths stay pending then.
     pub fn refresh_callgraph(&self) -> Result<Option<UpdateStats>, DataError> {
-        self.refresh_callgraph_as(None)
+        self.refresh_callgraph_with(&self.refresh_memory())
     }
 
-    pub(super) fn refresh_callgraph_as(
-        &self,
-        building: Option<&mut DiskWrite<'_>>,
-    ) -> Result<Option<UpdateStats>, DataError> {
+    fn refresh_memory(&self) -> RefreshMemory {
         #[cfg(test)]
         if super::cold_build_probe::force_fallback() {
-            let guard = RefreshMemory::simulated(1, |_, _| Some(2));
-            return self.refresh_callgraph_with(building, &guard);
+            return RefreshMemory::simulated(1, |_, _| Some(2));
         }
-        self.refresh_callgraph_with(building, &RefreshMemory::start(self.family.dir()))
+        RefreshMemory::start(self.family.dir())
     }
 
     pub(super) fn refresh_callgraph_with(
         &self,
-        building: Option<&mut DiskWrite<'_>>,
         guard: &RefreshMemory,
     ) -> Result<Option<UpdateStats>, DataError> {
-        let _alloc_label = crate::alloc_trace::scope(
+        let _alloc_label = self.refresh_label();
+        checkpoint()?;
+        let result = self
+            .refresh_inner(None, guard, || self.family_records().unwrap_or_default())
+            .and_then(|end| self.finish_refresh(end));
+        self.touch_memory();
+        self.note_outcome("refresh", &result);
+        result
+    }
+
+    fn refresh_label(&self) -> crate::alloc_trace::ScopeGuard {
+        crate::alloc_trace::scope(
             crate::alloc_trace::Label::CALLGRAPH_REFRESH,
             Some(&self.root),
-        );
+        )
+    }
+
+    /// Replaces the publication when the refresh gave up on it.
+    fn finish_refresh(&self, end: RefreshEnd) -> Result<Option<UpdateStats>, DataError> {
+        match end {
+            RefreshEnd::Nothing => Ok(None),
+            RefreshEnd::Applied(stats) => Ok(Some(stats)),
+            RefreshEnd::GaveUp { paths, reservation } => {
+                let reservation = reservation.expect("no build runs around this refresh");
+                self.build_after_refresh(reservation, paths).map(Some)
+            }
+        }
+    }
+
+    /// The refresh a build runs itself after it took over another checkout's
+    /// publication. When it gives up, the build goes on with every file.
+    pub(super) fn refresh_in_build(
+        &self,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<RefreshEnd, DataError> {
+        let _alloc_label = self.refresh_label();
         checkpoint()?;
-        let result = self.refresh_inner(building, guard, || {
+        let result = self.refresh_inner(Some(attempt), &self.refresh_memory(), || {
             self.family_records().unwrap_or_default()
         });
         self.touch_memory();
-        self.note_outcome("refresh", &result);
         result
     }
 
@@ -179,7 +220,7 @@ impl Checkout {
         mut building: Option<&mut DiskWrite<'_>>,
         guard: &RefreshMemory,
         open_records: impl FnOnce() -> StoredRecords,
-    ) -> Result<Option<UpdateStats>, DataError> {
+    ) -> Result<RefreshEnd, DataError> {
         // Enter here so callers that supply their own record reader still
         // count the refresh's allocations against its ceiling.
         let _metered = guard.enter();
@@ -187,10 +228,10 @@ impl Checkout {
         let (published, state, changes, covered, invalidated) = {
             let live = self.live.read().expect("no panics while holding it");
             if live.building && !by_build {
-                return Ok(None);
+                return Ok(RefreshEnd::Nothing);
             }
             let Some(published) = live.published.clone() else {
-                return Ok(None);
+                return Ok(RefreshEnd::Nothing);
             };
             let state = live
                 .state
@@ -228,19 +269,16 @@ impl Checkout {
         // Without a call graph there is nothing to update; the build that
         // makes one covers every change recorded before its scan.
         if changes.is_empty() || !published.graph_built || !self.planes.callgraph {
-            return Ok(None);
+            return Ok(RefreshEnd::Nothing);
         }
         match self.try_kept_graph(&published, guard, building.as_deref_mut())? {
             kept_graph::Restore::Skipped => {}
             kept_graph::Restore::Applied(stats) => {
                 self.refresh_counts.refreshes.fetch_add(1, Relaxed);
-                return Ok(Some(stats));
+                return Ok(RefreshEnd::Applied(stats));
             }
             kept_graph::Restore::Fallback(fallback, work, reservation) => {
-                drop(changes);
-                drop(state);
-                drop(published);
-                return self.cold_after_refresh(fallback, work, reservation, building);
+                return Ok(self.gave_up(fallback, work, reservation));
             }
         }
         // Opening the family's reader needs I/O. Do it before locking the
@@ -263,7 +301,7 @@ impl Checkout {
             slot
         });
         if self.is_building() && !by_build {
-            return Ok(None);
+            return Ok(RefreshEnd::Nothing);
         }
         let parsed = slot.as_ref().map_or_else(
             || published.graph.parsed_files().count(),
@@ -309,13 +347,10 @@ impl Checkout {
                 self.clear_engine_slot(&mut slot);
                 let reservation = if by_build { None } else { self.reserve_build() };
                 drop(slot);
-                drop(changes);
-                drop(state);
-                drop(published);
                 if !by_build && reservation.is_none() {
-                    return Ok(None);
+                    return Ok(RefreshEnd::Nothing);
                 }
-                return self.cold_after_refresh(fallback, work, reservation, building);
+                return Ok(self.gave_up(fallback, work, reservation));
             }
             Ok(Err(error)) => {
                 self.clear_engine_slot(&mut slot);
@@ -415,16 +450,16 @@ impl Checkout {
                     .collect(),
             );
         }
-        Ok(stats)
+        Ok(stats.map_or(RefreshEnd::Nothing, RefreshEnd::Applied))
     }
 
-    fn cold_after_refresh(
+    /// Counts and logs a refresh that went over its limit.
+    fn gave_up(
         &self,
         fallback: EngineUpdate,
         work: RefreshWork<'_>,
         reservation: Option<BuildReservation>,
-        building: Option<&mut DiskWrite<'_>>,
-    ) -> Result<Option<UpdateStats>, DataError> {
+    ) -> RefreshEnd {
         match fallback {
             EngineUpdate::Cold(limit) => {
                 self.refresh_counts.precheck_fallbacks.fetch_add(1, Relaxed);
@@ -436,35 +471,16 @@ impl Checkout {
             EngineUpdate::Memory(limit) => {
                 self.refresh_counts.guard_fallbacks.fetch_add(1, Relaxed);
                 crate::slog_info!(
-                    "call-graph refresh exceeded its memory ceiling: growth={} ceiling={} sites={} files={}; rebuilding cold; root={} guard_fallback=true {work}",
+                    "call-graph refresh exceeded its memory ceiling: growth={} ceiling={} sites={} files={}; root={} guard_fallback=true {work}",
                     limit.growth, limit.ceiling, limit.sites, limit.files, self.root.display()
                 );
             }
             EngineUpdate::Applied(..) => unreachable!("only cold fallbacks reach this branch"),
         }
-        drop(work);
-        let started = Instant::now();
-        let rebuilt = if let Some(reservation) = reservation {
-            self.build_reserved_as(false, reservation, BuildCause::RefreshFallback)?
-        } else {
-            // The outer build is reusing another checkout's publication
-            // and already holds the reservation.
-            let rebuilt = self.build_inner(
-                false,
-                BuildCause::RefreshFallback,
-                building.expect("the refresh is inside its own build"),
-            );
-            crate::memory::request_checkout_allocator_relief(
-                crate::memory::CheckoutReliefSource::RefreshFallback,
-            );
-            rebuilt?
-        };
-        Ok(Some(UpdateStats {
-            cold_build: true,
-            cold_reused_records: rebuilt.stored_records,
-            total_ms: elapsed_ms(started),
-            ..UpdateStats::default()
-        }))
+        RefreshEnd::GaveUp {
+            paths: work.stats.changed_paths,
+            reservation,
+        }
     }
 
     /// Applies `changes` to the engine in `slot` (started from `published`

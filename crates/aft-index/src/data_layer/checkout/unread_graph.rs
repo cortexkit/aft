@@ -8,6 +8,7 @@
 //! other than a worker's joins. They need no record in the store: the next
 //! bind finds them again by comparing the folder with its published state.
 
+use super::refresh::RefreshEnd;
 use super::*;
 use std::sync::atomic::Ordering;
 
@@ -19,6 +20,8 @@ pub(super) struct DifferingFiles {
     pub(super) publish_ms: f64,
     /// `None` when nothing was published, as when the files stay pending.
     pub(super) delta: Option<DeltaReport>,
+    /// `None` when nothing had to be resolved.
+    pub(super) refreshed: Option<UpdateStats>,
 }
 
 impl Checkout {
@@ -36,11 +39,12 @@ impl Checkout {
     /// the checkout this one started from, or leaves them pending. Whoever
     /// asks for the graph from then on gets it: once this build has ended a
     /// request starts the refresh itself, and until then the code that started
-    /// the build does so when it ends (see `Work::start_build`).
+    /// the build does so when it ends (see `Work::start_build`). `None` when
+    /// the refresh gave up.
     pub(super) fn settle_differing(
         &self,
         attempt: &mut DiskWrite<'_>,
-    ) -> Result<DifferingFiles, DataError> {
+    ) -> Result<Option<DifferingFiles>, DataError> {
         // Meaning search splits most files into the pieces it embeds from their
         // text alone. A language whose grammar is downloaded is the exception:
         // its files are embedded only once the store holds their parse, which
@@ -56,22 +60,37 @@ impl Checkout {
             );
             #[cfg(test)]
             wait_while_publication_held_for_test(&self.root);
-            return Ok(DifferingFiles::default());
+            return Ok(Some(DifferingFiles::default()));
         }
+        self.resolve_differing(attempt)
+    }
+
+    /// Resolves and publishes the call graph for the files that differ from
+    /// the publication this checkout took over. `None` when the refresh gave
+    /// up, and everything has to be built.
+    pub(super) fn resolve_differing(
+        &self,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<Option<DifferingFiles>, DataError> {
         let started = Instant::now();
-        let update = self.refresh_callgraph_as(Some(attempt))?;
-        log::debug!("sibling callgraph update: {update:?}");
+        let refreshed = match self.refresh_in_build(attempt)? {
+            RefreshEnd::Nothing => None,
+            RefreshEnd::Applied(stats) => Some(stats),
+            RefreshEnd::GaveUp { .. } => return Ok(None),
+        };
+        log::debug!("sibling callgraph update: {refreshed:?}");
         attempt.next_phase()?;
         let resolve_ms = elapsed_ms(started);
         let started = Instant::now();
         #[cfg(feature = "test-hooks")]
         super::super::refresh_probe::stage("publication");
         let delta = self.publish_changes_as(true, attempt)?;
-        Ok(DifferingFiles {
+        Ok(Some(DifferingFiles {
             resolve_ms,
             publish_ms: elapsed_ms(started),
             delta,
-        })
+            refreshed,
+        }))
     }
 }
 

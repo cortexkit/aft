@@ -119,7 +119,7 @@ fn a_wide_refresh_leaves_readers_alone_and_stops_when_cancelled() {
                 }
                 Some(0)
             });
-            checkout.refresh_callgraph_with(None, &guard)
+            checkout.refresh_callgraph_with(&guard)
         });
         working.recv_timeout(DEADLINE).unwrap();
         assert!(

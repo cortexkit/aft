@@ -28,7 +28,17 @@ mod tests;
 struct Slot {
     dir: PathBuf,
     pending: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        // Closing the file is not enough: a program that AFT starts meanwhile
+        // has a copy of it until it runs, and the lock lives as long as any
+        // copy. The next user would find the slot taken and go without the
+        // kept graph.
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Slot {
@@ -43,7 +53,7 @@ impl Slot {
             Ok(()) => Ok(Some(Self {
                 dir: parent.join(name),
                 pending: parent.join(format!("{name}.pending")),
-                _lock: lock,
+                lock,
             })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),
@@ -422,9 +432,10 @@ impl Checkout {
             // Release the slot before the write attempt handles disk-full:
             // at that point the kept files can be the first to go.
             let slot = slot;
-            let Some(mut writer) = self.family.try_write().map_err(DataError::store)? else {
-                return Ok(KeptCommit::Skipped);
-            };
+            // Another writer holds the store for a moment at a time, and
+            // without the kept graph a whole build may follow, so wait for
+            // it as a publication does.
+            let mut writer = self.writer()?;
             if writer.base().checkout(self.checkout)
                 != served.snapshot().manifest().checkout(self.checkout)
             {
@@ -574,7 +585,10 @@ impl Checkout {
                     work.stats.changed_paths
                 );
                 self.keep_after_publication(Arc::clone(served), installed);
-                Restore::Applied(work.stats)
+                Restore::Applied(UpdateStats {
+                    published: true,
+                    ..work.stats
+                })
             }
             KeptCommit::Fallback(fallback) => Restore::Fallback(fallback, work, reservation),
         })
