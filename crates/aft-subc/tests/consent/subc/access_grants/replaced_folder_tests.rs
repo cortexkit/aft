@@ -401,6 +401,18 @@ fn a_write_through_a_link_goes_to_the_checked_target() {
     f.assert_outside_unchanged("write");
 }
 
+/// Rename `from` to `folder`. A write that finds no folder there creates it
+/// again, which it may, so remove that one first.
+fn put(from: &Path, folder: &Path) {
+    for _ in 0..1000 {
+        if std::fs::rename(from, folder).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    panic!("{} stays in the way", folder.display());
+}
+
 /// Run `attempt` a number of times while another thread keeps replacing
 /// `folder` with a link to `target` and back.
 fn race(folder: &Path, target: &Path, attempts: usize, mut attempt: impl FnMut()) {
@@ -415,10 +427,10 @@ fn race(folder: &Path, target: &Path, attempts: usize, mut attempt: impl FnMut()
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 std::os::unix::fs::symlink(&target, &link).unwrap();
                 std::fs::rename(&folder, &kept).unwrap();
-                std::fs::rename(&link, &folder).unwrap();
+                put(&link, &folder);
                 std::thread::sleep(Duration::from_micros(100));
                 std::fs::remove_file(&folder).unwrap();
-                std::fs::rename(&kept, &folder).unwrap();
+                put(&kept, &folder);
                 std::thread::sleep(Duration::from_micros(300));
             }
         })
