@@ -16,8 +16,8 @@ async fn crash_after_bound_commit_child() {
     fixture.plex.state.lock().unwrap().post_log = Some(root.join("provider-posted"));
     let mut params = fixture.params.clone();
     params["request_nonce"] = json!("crash-committed");
-    // Captured stdout is a private parent/child pipe for the recovery capability;
-    // the parent never prints or persists this payload in test logs.
+    // The parent sends stdout to a private temporary file, because it carries the
+    // recovery capability; it never prints this payload in test logs.
     println!(
         "CRASH_SETUP {}",
         json!({"root":root,"head":fixture.head,"task":fixture.task,"session":fixture.session,"params":params})
@@ -68,7 +68,13 @@ impl Drop for Cleanup {
 #[tokio::test]
 async fn historical_mailbox_after_process_crash_recovers_as_unknown_not_success() {
     let _lock = crate::test_env::process_env_lock();
-    let output = tokio::task::spawn_blocking(|| {
+    // The child writes to a file. Through a pipe this test would wait for the
+    // command the crash leaves behind: on Windows that command inherits the
+    // child's pipes. The aft program prevents this in clear_stdio_inheritance,
+    // which a test program never runs.
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let stdout = output.reopen().unwrap();
+    let status = tokio::task::spawn_blocking(move || {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -77,13 +83,16 @@ async fn historical_mailbox_after_process_crash_recovers_as_unknown_not_success(
                 "--nocapture",
             ])
             .env("AFT_TEST_BOUND_CRASH", "1")
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(std::process::Stdio::null())
+            .status()
             .unwrap()
     })
     .await
     .unwrap();
-    assert_eq!(output.status.code(), Some(99));
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(status.code(), Some(99));
+    let stdout = fs::read_to_string(output.path()).unwrap();
     assert!(stdout.contains("CRASH_AFTER_BOUND_COMMIT"));
     let setup = stdout
         .lines()
