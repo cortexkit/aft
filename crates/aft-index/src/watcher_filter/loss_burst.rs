@@ -74,6 +74,7 @@ impl WatcherFilterThread {
             counters.note_loss_in_burst(reason, prefixes)
         });
         self.finish_intake_batch("overflow", None);
+        self.intake.forget_window();
         self.raw_paths.clear();
         self.content_only_paths.clear();
         self.removed_paths.clear();

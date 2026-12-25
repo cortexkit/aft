@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::data_layer::ignore_rules::IgnoreMatcher;
+use crate::project_content::NestedWorktreeBoundary;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 pub mod config_events;
@@ -440,6 +441,14 @@ fn watcher_path_has_infra_component(path: &Path) -> bool {
 
 #[doc(hidden)]
 pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
+    path_is_infra_skip_within(&NestedWorktreeBoundary::for_root(root), root, path)
+}
+
+/// [`watcher_path_is_infra_skip_under`] with the caller's `boundary` of `root`,
+/// which remembers the folders it has checked for a `.git` entry. A worktree
+/// can be created at any time, so a caller keeps one no longer than for one
+/// batch or one folder listing.
+fn path_is_infra_skip_within(boundary: &NestedWorktreeBoundary, root: &Path, path: &Path) -> bool {
     let absolute = root.join(path);
     // This project's index serves its own sessions, whatever thread reports
     // the change.
@@ -454,8 +463,7 @@ pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
         // that checkout's own session, like other excluded paths. The boundary
         // resolves the common dir lazily and only reads a `.git` file for
         // directories that hold one.
-        || crate::project_content::NestedWorktreeBoundary::for_root(root)
-            .is_under_nested_worktree(&absolute)
+        || boundary.is_under_nested_worktree(&absolute)
 }
 
 /// High-churn ignored directories that can be dropped from the raw event stream
@@ -482,12 +490,16 @@ fn watcher_path_is_high_churn_infra(path: &Path) -> bool {
 
 /// Whether `path` is a file that only shares its name with a folder the scan
 /// leaves out, such as a script called `target`. The scan indexes such a file.
-fn watcher_path_is_file_named_like_infra(root: &Path, path: &Path) -> bool {
+fn watcher_path_is_file_named_like_infra(
+    boundary: &NestedWorktreeBoundary,
+    root: &Path,
+    path: &Path,
+) -> bool {
     path.file_name()
         .is_some_and(|name| name == "node_modules" || name == "target")
         && !path
             .parent()
-            .is_some_and(|parent| watcher_path_is_infra_skip_under(root, parent))
+            .is_some_and(|parent| path_is_infra_skip_within(boundary, root, parent))
         && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
@@ -534,14 +546,20 @@ impl WatcherBatchMetadata {
         }
     }
 
-    fn can_change_corpus_ignore(&self, config: &WatcherFilterConfig, path: &Path) -> bool {
+    fn can_change_corpus_ignore(
+        &self,
+        config: &WatcherFilterConfig,
+        boundary: &NestedWorktreeBoundary,
+        path: &Path,
+    ) -> bool {
         self.external_ignore_paths.contains(path)
             || (path.starts_with(&config.project_root)
                 && watcher_path_is_ignore_file(path)
-                && !watcher_path_is_infra_skip_under(&config.project_root, path))
+                && !path_is_infra_skip_within(boundary, &config.project_root, path))
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn watcher_path_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -550,6 +568,7 @@ pub(crate) fn watcher_path_is_ignored_by_matcher(
     watcher_path_is_ignored_by_matcher_with_kind(matcher, path, root, false)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn watcher_directory_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -565,7 +584,25 @@ pub fn watcher_path_is_ignored_by_matcher_with_kind(
     root: &Path,
     is_dir: bool,
 ) -> bool {
-    if watcher_path_is_infra_skip_under(root, path) {
+    path_is_ignored_within(
+        &NestedWorktreeBoundary::for_root(root),
+        matcher,
+        path,
+        root,
+        is_dir,
+    )
+}
+
+/// [`watcher_path_is_ignored_by_matcher_with_kind`] with the caller's
+/// `boundary`; see [`path_is_infra_skip_within`].
+fn path_is_ignored_within(
+    boundary: &NestedWorktreeBoundary,
+    matcher: &SharedGitignore,
+    path: &Path,
+    root: &Path,
+    is_dir: bool,
+) -> bool {
+    if path_is_infra_skip_within(boundary, root, path) {
         return true;
     }
 
@@ -2586,6 +2623,7 @@ fn filter_canonical_paths(
         // ignore configuration changes without a process-lifetime cache.
         let metadata = WatcherBatchMetadata::resolve(config);
         let held = held::HeldPaths::below(&config.project_root);
+        let boundary = NestedWorktreeBoundary::for_root(&config.project_root);
         // A `.gitignore` written inside a directory the current rules already
         // ignore cannot change the corpus: git never descends into an ignored
         // directory to read one, and neither does the matcher. wrangler, for one,
@@ -2597,7 +2635,7 @@ fn filter_canonical_paths(
         let ignore_file_paths = raw_paths
             .iter()
             .filter(|path| {
-                metadata.can_change_corpus_ignore(config, path)
+                metadata.can_change_corpus_ignore(config, &boundary, path)
                     && !ignore_file_is_ignored(matcher, path)
             })
             .cloned()
@@ -2610,9 +2648,13 @@ fn filter_canonical_paths(
                 if metadata.head_paths.contains(path) {
                     return true;
                 }
-                if watcher_path_is_infra_skip_under(&config.project_root, path) {
+                if path_is_infra_skip_within(&boundary, &config.project_root, path) {
                     return held.holds(path)
-                        || watcher_path_is_file_named_like_infra(&config.project_root, path);
+                        || watcher_path_is_file_named_like_infra(
+                            &boundary,
+                            &config.project_root,
+                            path,
+                        );
                 }
 
                 if metadata.external_ignore_paths.contains(path) {
@@ -2908,6 +2950,8 @@ impl WatcherFilterThread {
                         }
                         continue;
                     }
+                    self.intake
+                        .note_event(&event.kind, !self.raw_paths.is_empty());
                     let arrival_counters = (event.info() == Some(DIRECTORY_ARRIVAL_INFO))
                         .then(|| Arc::clone(&self.config.counters));
                     // A query must see discovery as pending until its files enter
@@ -2919,7 +2963,7 @@ impl WatcherFilterThread {
                         match directory_arrival::expand(
                             &self.config,
                             &self.matcher,
-                            &event.paths,
+                            &event,
                             &mut self.intake,
                         ) {
                             Ok(paths) => {
@@ -3019,6 +3063,7 @@ impl WatcherFilterThread {
                     let root = root.unwrap_or(&self.config.project_root);
                     if watch_error::is_local(&error, root) {
                         self.folder_warnings.report(root, &error);
+                        self.intake.forget_window();
                         self.config.counters.note_reporting_break();
                         // The index reads the named folders again and drops
                         // the records of files it can no longer reach. The
@@ -3461,6 +3506,7 @@ impl WatcherFilterThread {
             // the thread before it takes in the event the test is waiting for.
             hold_watcher_flush_for_test(&self.shutdown);
         }
+        self.intake.forget_window();
         let batch = std::mem::take(&mut self.intake.batch);
         batch.publish(&self.config.counters);
         let (flushed, paths_after_gitignore) = self.flush_raw_paths_with_wait(deadline, pause);
