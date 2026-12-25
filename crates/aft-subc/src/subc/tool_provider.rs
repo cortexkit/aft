@@ -2262,7 +2262,8 @@ enum Custody {
         /// The scope's owner named no carrier and is treated as the carrier;
         /// finding no record of its own is then a refusal, not `unknown_call`.
         owner_as_carrier: bool,
-        waiter_digest: Option<String>,
+        /// A call under this key that still waits for its turn in its step.
+        waiter: Option<super::step_order::LedgerCall>,
     },
     Late(LateCustody),
 }
@@ -2323,7 +2324,7 @@ fn custody_request(
                     call_key: arguments.call_key,
                 },
                 owner_as_carrier,
-                waiter_digest: None,
+                waiter: None,
             })
         }
         _ => late_custody_request(op, arguments()).map(Custody::Late),
@@ -2454,7 +2455,7 @@ fn run_custody(
         Custody::Withdraw {
             key,
             owner_as_carrier,
-            waiter_digest,
+            waiter,
         } => {
             let found = {
                 let conn = db
@@ -2466,7 +2467,10 @@ fn run_custody(
                     stamp,
                     now,
                     ROLE_REPLY_BODY_LIMIT,
-                    waiter_digest.as_deref(),
+                    waiter.as_ref().map(|call| ledger::WaitingCall {
+                        digest: &call.digest,
+                        scope: call.scope.as_ref(),
+                    }),
                 )
                 .map_err(|error| unavailable(error.to_string()))?;
                 *new_step_record = inserted;
@@ -3410,26 +3414,22 @@ impl LedgerEdge {
         };
         let custodian = route_principal(&identity);
         let stamp = identity.scope.as_ref().map(ledger_scope);
-        let claims = match &mut custody {
-            Custody::Withdraw {
-                key, waiter_digest, ..
-            } if !self.has_live_key(key, None, &metrics.step_order) => {
-                let pending = metrics
+        let mut claims = Vec::new();
+        if let Custody::Withdraw { key, waiter, .. } = &mut custody {
+            if !self.has_live_key(key, None, &metrics.step_order) {
+                claims = metrics
                     .step_order
                     .withdraw(key, &identity.root, stamp.as_ref());
-                *waiter_digest = pending.first().map(|call| call.digest.clone());
-                pending
+                // A waiting call that this route may not withdraw stays in the
+                // gate and still runs. The ledger job is told of it, so that it
+                // refuses the withdrawal instead of answering `unknown_call`.
+                *waiter = claims
+                    .first()
+                    .map(|claim| claim.call.clone())
+                    .or_else(|| metrics.step_order.waiting_call(key, &identity.root));
             }
-            _ => Vec::new(),
-        };
-        let effect = match &custody {
-            Custody::Withdraw {
-                key,
-                waiter_digest: Some(digest),
-                ..
-            } => Some((key.clone(), digest.clone())),
-            _ => None,
-        };
+        }
+        let effect = claims.first().map(|claim| claim.call.clone());
         // A retransmission of the withdrawal must queue behind the durable
         // claim, on the same ledger lane as a retransmission of the tool. Any
         // other withdrawal may kill a running task, which is no ledger work.
@@ -3473,9 +3473,11 @@ impl LedgerEdge {
         let custody_root = identity.root.clone();
         // Keep the frame charges until this task has answered custody. Any
         // attachments that need replay keep their charge in the ready queue.
-        let mut completion = effect
-            .as_ref()
-            .map(|(key, _)| metrics.step_order.custody_completion(&custody_root, key));
+        let mut completion = effect.as_ref().map(|call| {
+            metrics
+                .step_order
+                .custody_completion(&custody_root, &call.key)
+        });
         tokio::spawn(async move {
             let response = await_executor_response(rx, op.clone()).await;
             let (result, new_step_record) = result_rx.await.unwrap_or_else(|_| {
@@ -3503,11 +3505,16 @@ impl LedgerEdge {
             };
             match result {
                 Ok(reply) => {
-                    if let Some((key, digest)) = effect {
+                    if let Some(recorded) = effect {
                         for claim in claims {
-                            if new_step_record && claim.digest == digest {
-                                let frame =
-                                    step_order::not_started(&claim.request, &key, "withdrawn");
+                            // The new row stands for one call. A claim with other
+                            // content or another epoch gets the row's refusal.
+                            if new_step_record && claim.call == recorded {
+                                let frame = step_order::not_started(
+                                    &claim.request,
+                                    &recorded.key,
+                                    "withdrawn",
+                                );
                                 let _ = send_reliable_writer_frame(
                                     &writer,
                                     &metrics,
@@ -3516,8 +3523,9 @@ impl LedgerEdge {
                                 )
                                 .await;
                             } else {
-                                // A row won admission before the withdrawal transaction.
-                                // Replay that row normally, including digest and scope checks.
+                                // Another call owns the row, or one won admission before
+                                // the withdrawal transaction. Replay that row normally,
+                                // including digest and scope checks.
                                 completion
                                     .as_mut()
                                     .expect("step custody completion")

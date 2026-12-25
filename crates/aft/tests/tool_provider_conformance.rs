@@ -3754,6 +3754,7 @@ impl ToolProviderSubject for Subject {
                 Capability::Cancellation,
                 Capability::HeldCalls,
                 Capability::ScopeStamp,
+                Capability::LaterEpoch,
                 Capability::LateResults,
             ]);
             if cfg!(feature = "test-timing-hooks") {
