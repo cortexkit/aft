@@ -53,7 +53,8 @@ pub struct GroupListing {
     /// The group may have members the listing could not see or read, so
     /// `members` may be only part of it.
     pub incomplete: bool,
-    /// The identities of every member found, not only the ones in `members`,
+    /// The identities of every member found, not only the ones in `members`, and
+    /// also of the sandbox launcher's own processes, which `members` leaves out,
     /// up to [`GROUP_IDENTITY_CAP`]. A later kill uses them to recognise the
     /// group as the task's while any member found here still runs.
     pub identities: Vec<ProcessIdentity>,
@@ -520,10 +521,12 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
     #[cfg(test)]
     test_hooks::walk_enumerated();
     let mut candidates = Vec::new();
+    let mut launchers = Vec::new();
     let mut zombies = 0_usize;
     let mut unreadable = 0_usize;
     for pid in pids {
         match linux_proc_entry(pid, pgid) {
+            ProcEntry::Member(_) if linux_is_sandbox_launcher(pid) => launchers.push(pid),
             ProcEntry::Member(comm) => candidates.push((pid, comm)),
             ProcEntry::Zombie => zombies += 1,
             ProcEntry::Unreadable => unreadable += 1,
@@ -532,14 +535,35 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
     }
     // An unreadable entry may be a member of this group. With none of them,
     // a group the probe found alive must show at least one member or zombie.
-    let incomplete = unreadable > 0 || (candidates.is_empty() && zombies == 0);
-    Ok(group_listing(
-        pgid,
-        candidates,
-        incomplete,
-        describe,
-        |pid, comm| Some(linux_describe_member(pid, comm)),
-    ))
+    let incomplete =
+        unreadable > 0 || (candidates.is_empty() && launchers.is_empty() && zombies == 0);
+    let mut walk = group_listing(pgid, candidates, incomplete, describe, |pid, comm| {
+        Some(linux_describe_member(pid, comm))
+    });
+    if let GroupWalk::Listed(listing) = &mut walk {
+        // They prove the group as well as the command's own processes do.
+        let room = GROUP_IDENTITY_CAP.saturating_sub(listing.identities.len());
+        let launchers = launchers.into_iter().take(room);
+        listing
+            .identities
+            .extend(launchers.filter_map(ProcessIdentity::of));
+    }
+    Ok(walk)
+}
+
+/// Whether a process is AFT's sandbox launcher and not a program of the command.
+/// Without bubblewrap a part of it stays in the command's group to make the
+/// command's connections, until the last program that has them has ended. It is
+/// never what the command left behind. A program of the command that takes these
+/// arguments is only missing from the list that the agent reads.
+#[cfg(target_os = "linux")]
+fn linux_is_sandbox_launcher(pid: u32) -> bool {
+    use std::io::Read as _;
+    let mut start = Vec::new();
+    // Behind these arguments follow the whole profile and the command.
+    let read = std::fs::File::open(format!("/proc/{pid}/cmdline"))
+        .and_then(|file| file.take(4096).read_to_end(&mut start));
+    read.is_ok() && start.split(|byte| *byte == 0).nth(1) == Some(b"sandbox-launch")
 }
 
 /// Build a listing from the members found. An incomplete listing of a group
@@ -1449,6 +1473,47 @@ fn lifecycle_empty_group_avoids_proc_scan() {
 /// state, which is what keeps a kill from waiting for a process that is
 /// already gone. The helper it needs reads `kinfo_proc`, so it lives in a
 /// module of its own that is left out on other targets.
+/// Without bubblewrap, a part of the sandbox launcher outlives the command for a
+/// moment, and for as long as a program that the command has left behind.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn the_sandbox_launcher_proves_the_group_but_is_no_survivor() {
+    use std::os::unix::process::CommandExt as _;
+    let folder = tempfile::tempdir().unwrap();
+    let start = |script: &str| {
+        // Gives the shell the arguments of the launcher.
+        std::fs::write(folder.path().join("sandbox-launch"), script).unwrap();
+        std::process::Command::new("/bin/sh")
+            .arg("sandbox-launch")
+            .current_dir(folder.path())
+            .process_group(0)
+            .spawn()
+            .unwrap()
+    };
+    let listed = |pgid: i32, members: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let listing = live_process_group_members(pgid).unwrap();
+            if listing.members.len() == members && listing.identities.len() == members + 1 {
+                return listing;
+            }
+            assert!(Instant::now() < deadline, "{listing:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for (script, members) in [("while :; do :; done", 0), ("sleep 60 & wait", 1)] {
+        let mut child = start(script);
+        let pgid = child.id() as i32;
+        let listing = listed(pgid, members);
+        assert_eq!(listing.is_clean(), members == 0, "{listing:?}");
+        assert!(!listing.incomplete, "{listing:?}");
+        assert!(listing.members.iter().all(|member| member.comm == "sleep"));
+        // SAFETY: the group belongs to the child, which hasn't been waited for.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        child.wait().unwrap();
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 mod macos_zombie_tests {
     use super::*;
