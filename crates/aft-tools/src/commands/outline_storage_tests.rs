@@ -882,10 +882,13 @@ pub fn separator() -> char {
             "files read"
         );
         // Its cache counts every table but the shared ones, which the
-        // process counts once.
+        // process counts once. The list of settled files is also smaller than
+        // the map that the decoded ones stand in, by a hundred bytes a file
+        // at most.
         let shared_bytes = cache.read().unwrap().estimated_memory().estimated_bytes;
         let own_tables = table_bytes + files * crate::parser::ContentSymbols::OWN_BYTES as u64;
-        assert_eq!(shared_bytes.map(|bytes| bytes + own_tables), decoded_bytes);
+        let smaller = decoded_bytes.unwrap() - (shared_bytes.unwrap() + own_tables);
+        assert!(smaller <= files * 100, "{smaller} bytes for {files} files");
         let listed = loop {
             // Another test's prewarm may hold the tables for a moment.
             if let Some(stats) = tables::shared_bytes() {
