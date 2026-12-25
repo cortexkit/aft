@@ -136,6 +136,8 @@ impl NestedWorktreeBoundary {
         {
             return *verdict;
         }
+        #[cfg(any(test, feature = "test-support"))]
+        WORKTREE_CHECKS.with(|count| count.set(count.get() + 1));
         // Gate the `.git` file read on the entry existing as a file: ordinary
         // directories cost one metadata probe and never resolve the common dir.
         let verdict = std::fs::symlink_metadata(dir.join(".git"))
@@ -321,6 +323,17 @@ fn capped_read(path: &Path, cap: u64) -> Option<Vec<u8>> {
 thread_local! {
     static REGISTER_CANONICALIZATIONS: std::cell::Cell<u64> =
         const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static WORKTREE_CHECKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many paths this thread has looked up for a nested worktree's `.git`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn worktree_checks_for_test() -> u64 {
+    WORKTREE_CHECKS.with(|count| count.get())
 }
 
 #[cfg(any(test, feature = "test-support"))]

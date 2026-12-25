@@ -62,6 +62,9 @@ can't work. The key's real location comes with the release: if
 - 0.75.0: `encode_for_location` needs a fourth argument, the word before the key
   from `bearer_scheme`; code written for an older version doesn't compile until
   it passes it.
+- 0.75.0: `RequestRefusal` has the new value `LoneSurrogate`. The JSON body is
+  fine except for half of a surrogate pair (such as `\ud83d` alone). No key goes
+  into such a body, but a caller may send it unchanged.
 
 ## Vault scopes
 

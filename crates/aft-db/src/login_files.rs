@@ -17,7 +17,10 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
+mod programs;
 mod vault;
+
+pub use programs::LoginProgram;
 
 use crate::policy_path::{contains_resolved, PolicyPaths};
 use aft_base::bash_env::{CredentialLocation, CREDENTIAL_LOCATION_ENV_VARS};

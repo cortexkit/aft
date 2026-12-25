@@ -144,6 +144,9 @@ struct WatcherLossRecovery {
     recovered_through_seq: u64,
     rescan_state: u8,
     rescan_again_reason: Option<crate::watcher_filter::RescanReason>,
+    /// Events were lost, and the filter asks for the recovery once their burst
+    /// has ended. Kept when its thread stops before it could ask.
+    burst_reason: Option<crate::watcher_filter::RescanReason>,
 }
 
 #[derive(Debug, Default)]
@@ -191,6 +194,8 @@ pub struct WatcherCounters {
     directory_walk_fallbacks_total: AtomicU64,
     directory_arrivals_in_flight: AtomicUsize,
     directory_files_unflushed: AtomicBool,
+    /// Filter threads of this root in the middle of a burst that lost events.
+    loss_bursts: AtomicUsize,
     overflows_total: AtomicU64,
     watch_lost_races_total: AtomicU64,
     overflows_during_rescan: AtomicU64,
@@ -317,6 +322,7 @@ impl WatcherCounters {
     pub fn query_delivery_pending(&self) -> bool {
         self.directory_arrivals_in_flight.load(Ordering::Acquire) > 0
             || self.directory_files_unflushed.load(Ordering::Acquire)
+            || self.loss_burst_open()
             || self.dispatch_backlog() > 0
     }
 
@@ -503,12 +509,69 @@ impl WatcherCounters {
         self.watch_lost_races_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Events were lost and more are arriving. Until [`Self::end_loss_burst`],
+    /// queries must not take their answers for complete.
+    #[doc(hidden)]
+    pub fn begin_loss_burst(&self) {
+        self.loss_bursts.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The burst ended. `asked` says whether its recovery was asked for.
+    #[doc(hidden)]
+    pub fn end_loss_burst(&self, asked: bool) {
+        if asked {
+            self.loss_recovery
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .burst_reason = None;
+        }
+        self.loss_bursts.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[doc(hidden)]
+    pub fn loss_burst_open(&self) -> bool {
+        self.loss_bursts.load(Ordering::Acquire) > 0
+    }
+
+    /// [`Self::note_overflow`] for a loss whose recovery the filter asks for
+    /// when the burst has ended. A recovery that runs now does not cover it
+    /// and need not run again either.
+    pub(crate) fn note_loss_in_burst(
+        &self,
+        reason: crate::watcher_filter::RescanReason,
+        prefixes: Vec<WatcherOverflowPrefix>,
+    ) -> bool {
+        let mut recovery = self.count_loss(prefixes);
+        recovery.burst_reason = Some(reason);
+        let during_rescan = recovery.rescan_state != WATCHER_RESCAN_IDLE;
+        if during_rescan {
+            self.overflows_during_rescan.fetch_add(1, Ordering::Relaxed);
+        }
+        during_rescan
+    }
+
     #[doc(hidden)]
     pub fn note_overflow(
         &self,
         reason: crate::watcher_filter::RescanReason,
         prefixes: Vec<WatcherOverflowPrefix>,
     ) -> bool {
+        let mut recovery = self.count_loss(prefixes);
+        if recovery.rescan_state == WATCHER_RESCAN_IDLE {
+            return false;
+        }
+        recovery.rescan_again_reason = Some(reason);
+        recovery.rescan_state = WATCHER_RESCAN_RERUN;
+        self.overflows_during_rescan.fetch_add(1, Ordering::Relaxed);
+        self.checkout_watcher_gap_pending
+            .store(true, Ordering::Release);
+        true
+    }
+
+    fn count_loss(
+        &self,
+        prefixes: Vec<WatcherOverflowPrefix>,
+    ) -> std::sync::MutexGuard<'_, WatcherLossRecovery> {
         let mut recovery = self
             .loss_recovery
             .lock()
@@ -522,16 +585,7 @@ impl WatcherCounters {
             .last_overflow_prefixes
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = prefixes;
-
-        if recovery.rescan_state == WATCHER_RESCAN_IDLE {
-            return false;
-        }
-        recovery.rescan_again_reason = Some(reason);
-        recovery.rescan_state = WATCHER_RESCAN_RERUN;
-        self.overflows_during_rescan.fetch_add(1, Ordering::Relaxed);
-        self.checkout_watcher_gap_pending
-            .store(true, Ordering::Release);
-        true
+        recovery
     }
 
     #[doc(hidden)]
@@ -574,8 +628,9 @@ impl WatcherCounters {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Leave the loss sequence uncovered. The next overflow can admit a new
         // scan instead of deferring behind this abandoned attempt forever.
-        let deferred = recovery.rescan_again_reason.take();
-        let rerun = recovery.rescan_state == WATCHER_RESCAN_RERUN;
+        let burst = recovery.burst_reason.take();
+        let deferred = recovery.rescan_again_reason.take().or(burst);
+        let rerun = recovery.rescan_state == WATCHER_RESCAN_RERUN || burst.is_some();
         recovery.rescan_state = WATCHER_RESCAN_IDLE;
         rerun.then_some(deferred.unwrap_or(crate::watcher_filter::RescanReason::Unknown))
     }

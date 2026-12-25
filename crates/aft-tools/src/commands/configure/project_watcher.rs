@@ -231,7 +231,8 @@ where
     let watched_root = root_path.clone();
     let check_config_on_attach = ctx.config_live().project_config_attach_check();
     let filter_config = WatcherFilterConfig::new(root_path.clone(), ctx.git_common_dir())
-        .with_config_reload_signal(ctx.config_live().signal());
+        .with_config_reload_signal(ctx.config_live().signal())
+        .with_root_checked_by_daemon(ctx.is_daemon_mode());
     let shared_gitignore = ctx.shared_gitignore();
     let gitignore_generation = ctx.gitignore_generation();
     let session_id_for_bg = log_ctx::current_session();

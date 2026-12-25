@@ -152,6 +152,9 @@ impl NewWorktree {
                 .args(["-c", "user.name=AFT Test"])
                 .args(["-c", "user.email=aft@example.test"])
                 .args(["-c", "commit.gpgsign=false"])
+                // The main folder is written here with LF. Git for Windows would
+                // give the worktree CRLF, so that every file differed.
+                .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(&main)
                 .output()
@@ -161,7 +164,9 @@ impl NewWorktree {
         git(&["init"]);
         git(&["add", "."]);
         git(&["commit", "-m", "Initial commit"]);
-        git(&["worktree", "add", "--detach", root.to_str().unwrap()]);
+        // Named from the main folder: Git refuses the `\\?\` form of a canonical
+        // Windows path here.
+        git(&["worktree", "add", "--detach", "../worker"]);
         let main = DataCheckout::open(&main, &storage, None).unwrap();
         assert!(matches!(
             main.fresh_view(Duration::from_secs(60)),

@@ -1681,7 +1681,7 @@ fn watcher_caught_up(
         .work_at()
         .min(Instant::now() + WATCHER_CATCH_UP_LIMIT);
     loop {
-        if !counters.flush_window_holds_paths() && !ctx.watcher_query_has_pending_changes() {
+        if !counters.flush_window_holds_paths() && !ctx.watcher_has_undelivered_changes() {
             return true;
         }
         if Instant::now() >= settle_deadline || inspect_cancellation_requested() {

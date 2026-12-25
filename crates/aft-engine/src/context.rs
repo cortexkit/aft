@@ -2789,6 +2789,10 @@ impl AppContext {
             self.try_lsp()?
         };
         let diagnostics_generation = lsp.diagnostics_generation();
+        if lsp.produces_diagnostics() {
+            // A server started after a change nobody had a use for then.
+            self.refresh_outdated_applicability();
+        }
         let (authoritative, producer_gaps) = lsp.project_diagnostics_authority();
         let pending_reason = if lsp.has_project_applicability() {
             "producer_reports_pending"
@@ -3747,7 +3751,7 @@ impl AppContext {
     /// catches any drain that moved work between those reads.
     /// Events the watcher thread holds for a full dispatch channel are
     /// pending too, even while the channel itself is momentarily empty.
-    pub fn watcher_query_has_pending_changes(&self) -> bool {
+    pub fn watcher_has_undelivered_changes(&self) -> bool {
         let activity = self.watcher_drain_activity.load(Ordering::Acquire);
         // Directory discovery publishes children to the flush window before
         // ending its pending guard; dispatch publishes before clearing that
@@ -7279,14 +7283,6 @@ impl AppContext {
         self.lsp_forward_or_queue_watcher_changes(&[], true);
     }
 
-    fn invalidate_project_applicability(&self, cause: crate::lsp::manager::InvalidationCause) {
-        let config = self.config();
-        if let Some(root) = &config.project_root {
-            crate::lsp::manager::invalidate_applicability_walk(root, cause);
-            self.refresh_applicability_after_change(config);
-        }
-    }
-
     /// Deliver watcher changes to the LSP manager without making the drain
     /// wait for its lock.
     ///
@@ -8458,10 +8454,8 @@ impl AppContext {
                 owned_artifact,
             )
         };
-        // An implicit member check may use grants, but may not turn a question
-        // the route couldn't ask into an allowance.
         let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
-            !allow_approval && policy.outside == AccessDecision::Allow
+            !allow_approval && path_access::needs_grant_under_allow(policy, &purpose)
         };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {

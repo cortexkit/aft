@@ -55,6 +55,7 @@ impl Registry {
             authorization: StdMutex::new(()),
             parked_asks: StdMutex::new(Vec::new()),
             permission_budget: Arc::default(),
+            first_call: AtomicU64::new(u64::MAX),
             registration: Registration {
                 registry: Arc::downgrade(&self.0),
                 key: key.clone(),

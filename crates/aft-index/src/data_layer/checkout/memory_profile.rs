@@ -76,11 +76,8 @@ impl DataLayer {
 }
 
 impl Checkout {
-    pub(super) fn cold_resolver_pool(&self) -> Result<rayon::ThreadPool, DataError> {
-        resolver_pool::pool(
-            self.layer.resolver_threads(),
-            self.resolver_waiters.pool_priority(),
-        )
-        .map_err(DataError::resolve)
+    pub(super) fn cold_resolver_pool(&self) -> Result<resolver_pool::BuildPool, DataError> {
+        resolver_pool::BuildPool::new(self.layer.resolver_threads(), &self.resolver_waiters)
+            .map_err(DataError::resolve)
     }
 }

@@ -652,6 +652,17 @@ fn refusal_explanation_unknown_code_warns_about_rerunning_for_all_retry_metadata
 }
 
 #[test]
+fn a_permission_the_person_has_not_given_names_no_operator() {
+    assert_eq!(
+        refusal_explanation(json!({"result": {
+            "status": "refused", "refusal_code": "bot_permission_not_given",
+            "transmission": "not_sent", "detail": {"message": "Plexus names the permission."},
+        }})),
+        "Plexus refused the bot write: bot_permission_not_given. Plexus names the permission. Nothing reached GitHub."
+    );
+}
+
+#[test]
 fn refusal_explanation_names_already_sent_steps() {
     assert_eq!(refusal_explanation(json!({"result": {
         "status": "refused", "refusal_code": "transport_not_sent", "retry_same_nonce": true,
@@ -2358,6 +2369,9 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
 /// never runs under the person's login.
 #[test]
 fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
+    // Other tests of this process set the operator bypass.
+    let _env_lock = crate::test_env::process_env_lock();
+    let _bypass = super::super::v22_tests::EnvGuard::set("GH_SHIM_BYPASS", None);
     let samples: Value = serde_json::from_str(include_str!(
         "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
     ))
@@ -2908,6 +2922,7 @@ fn terminal_setup_and_unknown_codes_are_not_retried() {
         "delegation_withdrawn",
         "scope_unverifiable",
         "agent_identity_conflict",
+        "bot_permission_not_given",
     ] {
         let harness = harness(ticket_gated(vec![plexus_refused(code)]));
         let (status, upstream) = dispatch_comment(&harness, live.value(), "hi");

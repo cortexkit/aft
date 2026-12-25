@@ -4,16 +4,19 @@
 //! approval detail. The name and the site are scrubbed like every other text of
 //! the proxy, because either can spell a key that this command received.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use hyper::{Request, Response};
 use secret_rules::scope::DEFAULT_PORT;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use super::diagnostics::{scrubbed_refusal_body, Reason};
+use super::diagnostics::{log_approval_refusal, scrubbed_refusal_body, Reason};
 use super::{Body, State};
+use crate::secret::consent::{CardNow, OpenCard};
+use crate::secret::requests::ApprovalMetadata;
 use crate::secret::NotFoundReason;
 
 /// Most lines that one command's result shows.
@@ -24,10 +27,16 @@ const REMEMBERED: usize = 256;
 const NAMED: usize = 5;
 /// Longer names can't be resolved, so no request can have reached them.
 const HOST_BYTES: usize = 255;
+/// How long the result of an ended command waits to learn whether a notice will
+/// come. Without that knowledge the line promises none.
+const NOTICE_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a key wasn't filled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
+    /// No location could take a key where the name stands. The vault wasn't
+    /// asked. A request that was sent only had the name inside a longer text.
+    NoPlace,
     /// The vault answered `not_found`, with the reason if it gave one.
     NoKey(Option<NotFoundReason>),
     /// No key of the command may go to this port, or the vault says so of the
@@ -35,14 +44,26 @@ pub(crate) enum Cause {
     Port(u16),
     /// The request was plain HTTP to this port, so AFT never asked.
     PlainHttp(u16),
+    /// The person hadn't answered the card when the request ended.
+    Open {
+        /// The person's answer will come into the chat as a notice.
+        notice: bool,
+    },
+    Declined,
+    /// Nobody answered the card before its time was over.
+    Expired,
 }
 
 impl Cause {
     pub(super) fn reason(self) -> Reason {
         match self {
+            Self::NoPlace => Reason::LocationMismatch,
             Self::NoKey(reason) => Reason::KeyNotFilled(reason),
             Self::Port(_) => Reason::PortNotAllowed,
             Self::PlainHttp(_) => Reason::HttpsOnly,
+            Self::Open { .. } => Reason::ApprovalPendingAtDeadline,
+            Self::Declined => Reason::ApprovalDeclined,
+            Self::Expired => Reason::ApprovalExpired,
         }
     }
 
@@ -55,12 +76,35 @@ impl Cause {
         }
     }
 
-    /// Whether one line speaks for both. The vault's reason can change between
-    /// two tries, for example when the person adds the key: the last one counts.
+    /// The cause that a card gives, if a line can say something about it.
+    fn of_card(card: &OpenCard) -> Option<Self> {
+        match card.now() {
+            CardNow::Open { notice } => Some(Self::Open { notice }),
+            CardNow::Declined => Some(Self::Declined),
+            CardNow::Expired => Some(Self::Expired),
+            CardNow::Gone => None,
+        }
+    }
+
+    fn is_card(self) -> bool {
+        matches!(self, Self::Open { .. } | Self::Declined | Self::Expired)
+    }
+
+    /// Whether one line speaks for both. The reason can change between two
+    /// tries, for example when the person adds the key: the last one counts.
     fn same_line(self, other: Self) -> bool {
-        self == other || matches!((self, other), (Self::NoKey(_), Self::NoKey(_)))
+        let of_the_host = |cause: Self| cause.is_card() || matches!(cause, Self::NoKey(_));
+        self == other || (of_the_host(self) && of_the_host(other))
     }
 }
+
+/// Why AFT stopped a request without asking for the key, and what helps.
+const NO_PLACE: [&str; 2] = [
+    "it isn't in a place where AFT fills keys in.",
+    "The request wasn't sent. Put it alone after `Authorization: Bearer` or `token`, or make it the whole value of a header, a query parameter or a JSON string.",
+];
+/// Why a request that only talks about the key was sent without it.
+const INSIDE_LONGER_TEXT: &str = "it stood inside longer text.";
 
 /// Why a request or a tunnel to this port got no key.
 pub(super) const PORT_NOT_ALLOWED: &str = "the key isn't allowed for this port.";
@@ -68,6 +112,10 @@ pub(super) const PORT_NOT_ALLOWED: &str = "the key isn't allowed for this port."
 const PORT_NOT_ALLOWED_KEYS: &str = "the keys aren't allowed for this port.";
 /// Why a plain-HTTP request got no key. Adding its port to the key wouldn't help.
 pub(super) const HTTPS_ONLY: &str = "AFT fills keys in only over HTTPS.";
+
+const NOT_ANSWERED_YET: &str = "the person hasn't answered the card yet.";
+const DECLINED: &str = "the person declined.";
+const NOT_ANSWERED_IN_TIME: &str = "nobody answered the card in time.";
 
 /// Why the vault didn't give the key. A vault that says no reason can mean any
 /// of them, so that sentence covers the name and the site.
@@ -85,12 +133,18 @@ pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
 /// The agent's line about one key and one site.
 pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String {
     let (site, why) = match cause {
+        Cause::NoPlace if sent => (host.to_owned(), INSIDE_LONGER_TEXT),
+        Cause::NoPlace => (host.to_owned(), NO_PLACE[0]),
         Cause::NoKey(reason) => (host.to_owned(), no_key_sentence(reason)),
         Cause::Port(port) => (format!("{host}:{port}"), PORT_NOT_ALLOWED),
         Cause::PlainHttp(port) => (format!("{host}:{port}"), HTTPS_ONLY),
+        Cause::Open { .. } => (host.to_owned(), NOT_ANSWERED_YET),
+        Cause::Declined => (host.to_owned(), DECLINED),
+        Cause::Expired => (host.to_owned(), NOT_ANSWERED_IN_TIME),
     };
     let ending = match (sent, cause) {
         (true, _) => "The request went out with the key's name as plain text.",
+        (false, Cause::NoPlace) => NO_PLACE[1],
         (false, Cause::NoKey(None)) => {
             "The request wasn't sent. Ask the person to check the name and the sites the key is allowed for."
         }
@@ -103,9 +157,19 @@ pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String 
         (false, Cause::Port(_)) => {
             "The request wasn't sent. Ask the person to add the port to the key."
         }
-        (false, Cause::NoKey(Some(NotFoundReason::NoFonso)) | Cause::PlainHttp(_)) => {
-            "The request wasn't sent."
+        (false, Cause::Open { notice: true }) => {
+            "The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."
         }
+        (false, Cause::Open { notice: false }) => {
+            "The request wasn't sent. Once they allow it, run the command again."
+        }
+        (
+            false,
+            Cause::NoKey(Some(NotFoundReason::NoFonso))
+            | Cause::PlainHttp(_)
+            | Cause::Declined
+            | Cause::Expired,
+        ) => "The request wasn't sent.",
     };
     format!("The saved key `{label}` wasn't filled in for {site}: {why} {ending}")
 }
@@ -149,9 +213,10 @@ pub(crate) fn log_line(
         "passed on"
     };
     let detail = match cause {
-        Cause::NoKey(None) => String::new(),
+        Cause::NoKey(None) | Cause::Open { .. } | Cause::Declined | Cause::Expired => String::new(),
         Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
         Cause::Port(port) | Cause::PlainHttp(port) => format!(" port={port}"),
+        Cause::NoPlace => String::new(),
     };
     let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
     format!(
@@ -170,6 +235,9 @@ enum Entry {
         sent: bool,
         /// A request with the name in a header or the target was refused.
         refused: bool,
+        /// The card that was still open when the request ended. It can be
+        /// answered before the command ends, so the line asks it again.
+        card: Option<OpenCard>,
     },
     Tunnel {
         host: String,
@@ -194,7 +262,14 @@ pub(super) struct Unfilled {
 impl Unfilled {
     /// Remember a request. Returns whether the log should name it: every event
     /// once, or each time if there is no room to remember it.
-    fn request(&mut self, label: &str, host: &str, cause: Cause, was_sent: bool) -> bool {
+    fn request(
+        &mut self,
+        label: &str,
+        host: &str,
+        cause: Cause,
+        was_sent: bool,
+        card: Option<OpenCard>,
+    ) -> bool {
         let known = self.entries.iter_mut().find_map(|entry| match entry {
             Entry::Request {
                 label: l,
@@ -202,12 +277,19 @@ impl Unfilled {
                 cause: c,
                 sent,
                 refused,
-            } if l == label && h == host && c.same_line(cause) => Some((c, sent, refused)),
+                card,
+            } if l == label && h == host && c.same_line(cause) => Some((c, sent, refused, card)),
             _ => None,
         });
-        if let Some((known, sent, refused)) = known {
+        if let Some((known, sent, refused, known_card)) = known {
+            if known.is_card() != cause.is_card() {
+                // What happened to the earlier request says nothing about
+                // the new cause.
+                (*sent, *refused) = (false, false);
+            }
             let seen = if was_sent { sent } else { refused };
-            let new_cause = std::mem::replace(known, cause) != cause;
+            let new_cause = *known_card != card || *known != cause;
+            (*known, *known_card) = (cause, card);
             return !std::mem::replace(seen, true) || new_cause;
         }
         self.add(Entry::Request {
@@ -216,6 +298,7 @@ impl Unfilled {
             cause,
             sent: was_sent,
             refused: !was_sent,
+            card,
         });
         true
     }
@@ -259,6 +342,39 @@ impl Unfilled {
         }
     }
 
+    /// Whether a request that only talks about the key adds nothing: a line says
+    /// so already, or this site got the key.
+    fn mention_is_known(&self, label: &str, host: &str) -> bool {
+        self.filled_sites
+            .contains(&(label.to_owned(), host.to_owned()))
+            || self.entries.iter().any(|entry| {
+                matches!(entry, Entry::Request { label: known, cause: Cause::NoPlace, sent: true, .. }
+                    if known == label)
+            })
+    }
+
+    /// The vault released the key for a later try, so an earlier card no longer
+    /// says why the site didn't get it.
+    fn released(&mut self, released_label: &str, released_host: &str) {
+        self.entries.retain(|entry| {
+            !matches!(entry, Entry::Request { label, host, cause, .. }
+                if label == released_label && host == released_host && cause.is_card())
+        });
+    }
+
+    fn cards(&self) -> Vec<OpenCard> {
+        if self.closed.is_some() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Request { card, .. } => card.clone(),
+                Entry::Tunnel { .. } => None,
+            })
+            .collect()
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn remembered(&self) -> usize {
         self.entries.len()
@@ -278,12 +394,18 @@ impl Unfilled {
         let all: Vec<_> = self
             .entries
             .iter()
-            .filter(|entry| matches!(entry, Entry::Request { .. }) || !missing.is_empty())
+            .filter_map(|entry| match entry {
+                Entry::Request {
+                    card: Some(card), ..
+                } => Some((entry, Some(Cause::of_card(card)?))),
+                Entry::Request { cause, .. } => Some((entry, Some(*cause))),
+                Entry::Tunnel { .. } => (!missing.is_empty()).then_some((entry, None)),
+            })
             .collect();
         let mut lines: Vec<_> = all
             .iter()
             .take(SHOWN)
-            .map(|entry| match entry {
+            .map(|(entry, now)| match entry {
                 // One key and site get one line. If one request was sent and
                 // another refused, tell about the refused one: it needed the
                 // key, and its line says what to do.
@@ -293,7 +415,10 @@ impl Unfilled {
                     cause,
                     refused,
                     ..
-                } => line(&scrub(label), &scrub(host), *cause, !refused),
+                } => {
+                    let cause = now.unwrap_or(*cause);
+                    line(&scrub(label), &scrub(host), cause, !refused)
+                }
                 Entry::Tunnel { host, port } => tunnel_line(&missing, &scrub(host), *port),
             })
             .collect();
@@ -335,8 +460,57 @@ impl State {
     /// A request named this key and didn't get it. `sent` says whether the
     /// request reached the site.
     pub(super) fn key_unfilled(&self, label: &str, host: &str, cause: Cause, sent: bool) {
-        if self.unfilled.lock().request(label, host, cause, sent) {
+        if self.unfilled.lock().request(label, host, cause, sent, None) {
             self.log_unfilled(label, host, cause, Some(sent));
+        }
+    }
+
+    /// A request was refused and logged because of its card. Remember it if
+    /// that is the person's answer or the lack of one.
+    pub(super) fn approval_refused(&self, label: &str, host: &str, reason: Reason) {
+        let cause = match reason {
+            Reason::ApprovalDeclined => Cause::Declined,
+            Reason::ApprovalExpired => Cause::Expired,
+            _ => return,
+        };
+        self.unfilled
+            .lock()
+            .request(label, host, cause, false, None);
+    }
+
+    /// A request ended while its key still waited for a person.
+    fn left_open(&self, label: &str, host: &str, approval: &ApprovalMetadata, log: bool) {
+        // The vault reports the answer to its own card, but not in every case,
+        // so the line for such a card promises no notice.
+        let card = if approval.filed_by_vault {
+            None
+        } else {
+            let id = approval.request_id.as_deref().unwrap_or_default();
+            match OpenCard::find(&self.config.authorization_scope, id) {
+                Some(card) => Some(card),
+                None => return,
+            }
+        };
+        let (cause, outcome) = match card.as_ref().map(Cause::of_card) {
+            Some(None) => return,
+            Some(Some(cause @ Cause::Declined)) => (cause, "declined"),
+            Some(Some(cause @ Cause::Expired)) => (cause, "expired"),
+            _ => (Cause::Open { notice: false }, "pending_at_deadline"),
+        };
+        let new = self
+            .unfilled
+            .lock()
+            .request(label, host, cause, false, card);
+        if new && log {
+            log_approval_refusal(
+                self,
+                cause.reason(),
+                label,
+                host,
+                Some(approval),
+                Some(outcome),
+                None,
+            );
         }
     }
 
@@ -352,6 +526,10 @@ impl State {
         #[cfg(any(test, feature = "test-support"))]
         self.test_fills.lock().push(line.clone());
         aft_base::slog_info!("{line}");
+    }
+
+    pub(super) fn key_released(&self, label: &str, host: &str) {
+        self.unfilled.lock().released(label, host);
     }
 
     /// The command sent bytes through a tunnel that AFT can't look into.
@@ -371,6 +549,13 @@ impl State {
         self.log_unfilled(&label, host, Cause::Port(port), None);
     }
 
+    /// A request with the key's name inside a longer text reached the site.
+    pub(super) fn key_mentioned(&self, label: &str, host: &str) {
+        if !self.unfilled.lock().mention_is_known(label, host) {
+            self.key_unfilled(label, host, Cause::NoPlace, true);
+        }
+    }
+
     pub(super) fn unfilled_lines(&self) -> Vec<String> {
         self.unfilled
             .lock()
@@ -380,9 +565,56 @@ impl State {
     /// Drop the command's keys. The lines outlive them, so they are finished
     /// first, while a name that spells a key can still be recognized.
     pub(super) fn forget_keys(&self) {
+        let cards = self.unfilled.lock().cards();
+        let end = Instant::now() + NOTICE_LIMIT;
+        for card in cards {
+            card.wait_until_told(end.saturating_duration_since(Instant::now()));
+        }
         let lines = self.unfilled_lines();
         self.unfilled.lock().closed = Some(lines);
         self.patterns.lock().clear();
+    }
+}
+
+/// The keys of one request that have no answer yet.
+///
+/// If the command hangs up or is ended while a person is asked, the request is
+/// dropped where it waits. No refusal is made then, so this is the only place
+/// that can tell the agent and the log.
+pub(super) struct Unsettled<'a> {
+    state: &'a State,
+    host: &'a str,
+    pub(super) labels: Vec<String>,
+    /// The cards that the keys wait for.
+    pub(super) approvals: std::sync::Mutex<HashMap<String, ApprovalMetadata>>,
+    /// The key that the request's refusal names. That refusal is logged too.
+    pub(super) refused: Option<String>,
+}
+
+impl<'a> Unsettled<'a> {
+    pub(super) fn new(state: &'a State, host: &'a str, labels: Vec<String>) -> Self {
+        Self {
+            state,
+            host,
+            labels,
+            approvals: Default::default(),
+            refused: None,
+        }
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        let approvals = self
+            .approvals
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for label in &self.labels {
+            if let Some(approval) = approvals.get(label) {
+                let log = self.refused.as_ref() != Some(label);
+                self.state.left_open(label, self.host, approval, log);
+            }
+        }
     }
 }
 

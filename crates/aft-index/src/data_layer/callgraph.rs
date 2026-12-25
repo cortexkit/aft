@@ -2000,7 +2000,7 @@ pub(crate) fn resolve_checkout_bounded(
     budget: KeyOrderBudget,
     bind_bytes: usize,
 ) -> Result<BTreeMap<String, FileResolution>, ManifestJoinError> {
-    let pool = resolver_pool::pool(threads, resolver_pool::Priority::Awaited)?;
+    let pool = resolver_pool::BuildPool::awaited(threads)?;
     // A copy shares every parse with `inputs`, so the stream below lets
     // none of them go.
     let mut copy = inputs.clone();
@@ -2163,7 +2163,7 @@ pub(crate) type BuildCensus = ();
 /// When the resolver fails on a file, or the sink does.
 pub(crate) fn resolve_checkout_into(
     inputs: &mut CheckoutInputs,
-    pool: &rayon::ThreadPool,
+    pool: &resolver_pool::BuildPool,
     mut memory: Option<&mut Vec<(String, usize)>>,
     workspace: &Arc<aft_store::family::BuildScratch<super::checkout::DataError>>,
     budget: KeyOrderBudget,
@@ -2198,7 +2198,7 @@ pub(crate) fn resolve_checkout_into(
     let (range_files, sink_chunk) = (BATCH, SINK_CHUNK);
     #[cfg(test)]
     let (range_files, sink_chunk) = TEST_BATCH_SIZES.get();
-    crate::alloc_trace::install(pool, || {
+    pool.install(|| {
         let paths = inputs.parses.keys().cloned().collect::<Vec<_>>();
         // An earlier attempt of the build that resolved passes 2-3 from these
         // same inputs left them as a complete stage: adopted, binding and
@@ -2228,7 +2228,7 @@ pub(crate) fn resolve_checkout_into(
             }
         });
         let (spool, sites) = if let Some(spool) = adopted {
-            let sites = sites_from_spool(inputs, &spool, &paths, range_files)?;
+            let sites = pool.batch(|| sites_from_spool(inputs, &spool, &paths, range_files))?;
             lap(&mut memory, "resume");
             boundary(inputs)?;
             (spool, sites)
@@ -2271,7 +2271,7 @@ pub(crate) fn resolve_checkout_into(
             // Resolving a Rust file asks each module's parent; with every
             // module-declaring file bound once here, resolvers read the parents
             // from one index instead of binding those files again.
-            let module_parents = bound.index_module_parents(inputs)?;
+            let module_parents = pool.batch(|| bound.index_module_parents(inputs))?;
             relieve_allocator();
             if let Some(memory) = memory.as_deref_mut() {
                 memory.push(("resolve.module_parents".to_string(), module_parents));
@@ -2285,8 +2285,9 @@ pub(crate) fn resolve_checkout_into(
             #[cfg(feature = "test-hooks")]
             super::refresh_probe::stage("resolution");
             for range in paths.chunks(range_files) {
-                let encoded =
-                    binding_batch::resolve(inputs, &bound, range, bind_batch_bytes, &mut sites)?;
+                let encoded = pool.batch(|| {
+                    binding_batch::resolve(inputs, &bound, range, bind_batch_bytes, &mut sites)
+                })?;
                 spool.write_range(range, &encoded).map_err(spool_error)?;
             }
             if let Some(memory) = memory.as_deref_mut() {
@@ -2340,7 +2341,9 @@ pub(crate) fn resolve_checkout_into(
         super::refresh_probe::stage("projection");
         resume::kill_point("stage.projection");
         for batch in paths.chunks(range_files) {
-            site_records::project_batch(inputs, &calls, &refs(batch), &mut records)?;
+            pool.batch(|| {
+                site_records::project_batch(inputs, &calls, &refs(batch), &mut records)
+            })?;
             inputs.parses.release_decoded();
         }
         drop(calls);
@@ -2371,6 +2374,7 @@ pub(crate) fn resolve_checkout_into(
             &inputs.csharp_projects(),
             spool.dir(),
             budget,
+            pool,
             memory.as_deref_mut(),
         )?;
         let sites_ms = started.elapsed().as_millis();
@@ -2423,6 +2427,7 @@ pub(crate) fn resolve_checkout_into(
                 if chunk.is_empty() {
                     break;
                 }
+                pool.batch(|| {
                 let carry = crate::alloc_trace::carry();
                 let (answers, source) = (&answers, &source);
                 let files = chunk
@@ -2456,11 +2461,13 @@ pub(crate) fn resolve_checkout_into(
                     })
                     .collect::<Result<Vec<_>, ManifestJoinError>>()?;
                 #[cfg(all(test, target_os = "linux", feature = "test-hooks"))]
-                super::checkout::refresh_cost_measure::slice_measure::sink(|| {
+                let written = super::checkout::refresh_cost_measure::slice_measure::sink(|| {
                     sink(&*inputs, files)
-                })?;
+                });
                 #[cfg(not(all(test, target_os = "linux", feature = "test-hooks")))]
-                sink(&*inputs, files)?;
+                let written = sink(&*inputs, files);
+                written
+                })?;
             }
             inputs.parses.release_decoded();
             trim_batches += 1;
