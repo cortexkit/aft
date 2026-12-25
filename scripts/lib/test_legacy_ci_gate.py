@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Superseded startup_failure runs must not block a legacy merge."""
+"""Which workflow runs of a pull request's head block a legacy merge."""
 
+import contextlib
 import importlib.util
+import io
+import json
 from pathlib import Path
+import sys
 import unittest
+import unittest.mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import train_result  # noqa: E402
 
 
 MODULE_PATH = Path(__file__).with_name("legacy-ci-gate.py")
@@ -112,6 +120,53 @@ class SupersededStartupFailureTests(unittest.TestCase):
         )
         problems = gate.refusals(runs, HEAD)
         self.assertTrue(any("10" in problem for problem in problems), problems)
+
+
+class CancelledAdvisoryTests(unittest.TestCase):
+    """The train script cancels Rust PR advisory for the heads that its train tests."""
+
+    def admit(self, *runs, train=None, repo="cortexkit/aft"):
+        def containing(head, asked_repo, checks, say):
+            self.asked.append((head, asked_repo, "Unit / Unit tests (Linux)" in checks))
+            if isinstance(train, Exception):
+                raise train
+            return train
+
+        self.asked = []
+        listed = with_tests(*runs)
+        output = io.StringIO()
+        with unittest.mock.patch.object(train_result, "containing", containing), \
+                unittest.mock.patch.object(sys, "stdin", io.StringIO(json.dumps(
+                    [{"total_count": len(listed), "workflow_runs": listed}]))), \
+                contextlib.redirect_stderr(output):
+            status = gate.main(HEAD, repo=repo)
+        return status, output.getvalue()
+
+    def advisory(self, conclusion="cancelled", path=gate.ADVISORY, **fields):
+        return {**make_run(20, name="Rust PR advisory", conclusion=conclusion), "path": path, **fields}
+
+    def test_a_green_train_with_this_head_stands_in_for_the_cancelled_run(self):
+        train = {"html_url": "https://example.test/17", "head_branch": "train/post1"}
+        status, output = self.admit(self.advisory(), train=train)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(self.asked, [(HEAD, "cortexkit/aft", True)])
+        self.assertIn("https://example.test/17 of train/post1", output)
+
+    def test_without_such_a_train_the_cancelled_run_refuses(self):
+        for train in (None, train_result.Unclear("HTTP 502")):
+            with self.subTest(train=train):
+                status, output = self.admit(self.advisory(), train=train)
+                self.assertEqual(status, 1)
+                self.assertIn("'Rust PR advisory' run 20", output)
+
+    def test_a_train_excuses_no_other_result_and_no_other_workflow(self):
+        train = {"html_url": "https://example.test/17", "head_branch": "train/post1"}
+        for run in (self.advisory("failure"), self.advisory("timed_out"),
+                    self.advisory(path=".github/workflows/windows-mxc-backend.yml"),
+                    self.advisory(None, status="in_progress")):
+            with self.subTest(run=run):
+                self.assertEqual(self.admit(run, train=train)[0], 1)
+                self.assertEqual(self.asked, [], "a train was asked for although nothing depends on it")
 
 
 if __name__ == "__main__":

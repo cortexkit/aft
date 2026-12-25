@@ -438,6 +438,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
+          python3 -m unittest discover -s scripts/lib -p test_legacy_ci_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_test_shards.py -v

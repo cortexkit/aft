@@ -50,7 +50,8 @@ class Unclear(Exception):
 
 
 def gh_api(endpoint: str) -> dict:
-    result = subprocess.run(["gh", "api", endpoint], capture_output=True, encoding="utf-8", timeout=60)
+    # merge-pr.sh names the gh that it uses for every request.
+    result = subprocess.run([os.environ.get("OPERATOR_GH", "gh"), "api", endpoint], capture_output=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise Unclear(f"GitHub did not answer {endpoint}: {result.stderr.strip()[:200]}")
     return json.loads(result.stdout)
@@ -118,9 +119,8 @@ def not_proven(api, repo: str, run_id: int, checks: list[str]) -> str | None:
     return next((check for check in checks if results.get(check) != {"success"}), None)
 
 
-def find(commit: str, repo: str, checks: list[str], api=gh_api, max_age: timedelta | None = MAX_AGE,
-         now: datetime | None = None, say=print) -> dict | None:
-    """The newest green train run that tested the files of `commit`, or None."""
+def green_trains(repo: str, api, max_age: timedelta | None, now: datetime | None, say):
+    """Successful test runs of this repository's train branches, the newest first."""
     now = now or datetime.now(timezone.utc)
     runs = api(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs"
                f"?event=push&status=success&per_page={RUNS_PER_PAGE}")["workflow_runs"]
@@ -131,18 +131,45 @@ def find(commit: str, repo: str, checks: list[str], api=gh_api, max_age: timedel
                 and run["path"].split("@")[0] == WORKFLOW and run["head_branch"].startswith("train/")
                 and run["head_repository"]["full_name"] == repo):
             continue
-        label = f"run {run['id']} of {run['head_branch']}"
         age = now - datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
         if max_age is not None and age > max_age:
-            say(f"{label}: finished more than {max_age.total_seconds() / 3600:.0f} hours ago")
+            say(f"{label(run)}: finished more than {max_age.total_seconds() / 3600:.0f} hours ago")
             continue
+        yield run
+
+
+def label(run: dict) -> str:
+    return f"run {run['id']} of {run['head_branch']}"
+
+
+def find(commit: str, repo: str, checks: list[str], api=gh_api, max_age: timedelta | None = MAX_AGE,
+         now: datetime | None = None, say=print) -> dict | None:
+    """The newest green train run that tested the files of `commit`, or None."""
+    for run in green_trains(repo, api, max_age, now, say):
         other = difference(api, repo, commit, run["head_sha"], run["head_branch"])
         if other is not None:
-            say(f"{label}: tested other files, for example {other}")
+            say(f"{label(run)}: tested other files, for example {other}")
             continue
         missing = not_proven(api, repo, run["id"], checks)
         if missing is not None:
-            say(f"{label}: same files, but '{missing}' did not succeed there")
+            say(f"{label(run)}: same files, but '{missing}' did not succeed there")
+            continue
+        return run
+    return None
+
+
+def containing(head: str, repo: str, checks: list[str], api=gh_api, max_age: timedelta | None = MAX_AGE,
+               now: datetime | None = None, say=print) -> dict | None:
+    """The newest green train run whose branch holds the pull request head `head`, or None."""
+    for run in green_trains(repo, api, max_age, now, say):
+        # The second page leaves out the list of changed files, which can be long.
+        compared = api(f"repos/{repo}/compare/{head}...{run['head_sha']}?per_page=1&page=2")
+        if compared["behind_by"] != 0 or compared["merge_base_commit"]["sha"] != head:
+            say(f"{label(run)}: does not hold {head[:10]}")
+            continue
+        missing = not_proven(api, repo, run["id"], checks)
+        if missing is not None:
+            say(f"{label(run)}: holds {head[:10]}, but '{missing}' did not succeed there")
             continue
         return run
     return None

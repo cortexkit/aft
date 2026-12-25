@@ -26,6 +26,7 @@ class GitHub:
 
     def __init__(self):
         self.commits, self.trees, self.runs, self.jobs = {}, {}, [], {}
+        self.held = {}
         self.asked = []
 
     def commit(self, name: str, files: dict[str, str]) -> str:
@@ -59,6 +60,10 @@ class GitHub:
         path = endpoint.removeprefix(f"repos/{REPO}/")
         if path.startswith("git/commits/"):
             return {"tree": {"sha": self.commits[path.split("/")[-1]]}}
+        if path.startswith("compare/"):
+            head, train = path.split("?")[0].removeprefix("compare/").split("...")
+            held = head in self.held.get(train, ())
+            return {"behind_by": 0 if held else 3, "merge_base_commit": {"sha": head if held else "base"}}
         if path.startswith("git/trees/"):
             return self.trees[path.split("/")[-1]]
         if path.startswith("actions/workflows/tests.yml/runs?"):
@@ -152,6 +157,21 @@ class TrainResultTests(unittest.TestCase):
         others = [{"name": f"job {number}", "conclusion": "success"} for number in range(100)]
         self.github.run(1, "train", jobs=[*others, *({"name": name, "conclusion": "success"} for name in CHECKS)])
         self.assertEqual(self.find()["id"], 1)
+
+    def test_a_train_that_holds_a_head_is_found(self):
+        def find(**options):
+            return train_result.containing("head", REPO, CHECKS, api=self.github, now=NOW, say=self.said.append, **options)
+
+        self.github.run(1, "train")
+        self.assertIsNone(find())
+        self.assertIn("does not hold head", self.said[-1])
+        self.github.held["train"] = ["head"]
+        self.assertEqual(find()["id"], 1)
+        self.github.jobs[1][0]["conclusion"] = "failure"
+        self.assertIsNone(find())
+        self.assertIn(f"'{CHECKS[0]}' did not succeed there", self.said[-1])
+        self.github.runs[0].update(conclusion="failure")
+        self.assertIsNone(find())
 
     def test_the_newest_matching_train_is_taken(self):
         self.github.commit("other", {**FILES, "Cargo.lock": "other"})
