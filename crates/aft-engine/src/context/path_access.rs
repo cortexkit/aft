@@ -13,7 +13,10 @@ use crate::protocol::Response;
 use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
-use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
+use super::{
+    reject_escaping_symlink, revoke_policy::StoredPolicy, AppContext, PathRestrictionContext,
+    ReadPathPurpose,
+};
 use aft_base::task_temp_reads::{admit_saved_output, is_admitted_saved_output, GeneralTempScope};
 use aft_shell::saved_outputs::{self, Saved};
 
@@ -759,6 +762,94 @@ impl super::AppContext {
         } else {
             Ok(build())
         }
+    }
+
+    /// [`AppContext::validate_write_location`], also returning the identity
+    /// the access policy judged: the canonical parent plus the final
+    /// component as spelled. A caller that holds the parent directory open
+    /// can check that the directory it holds is the one that was judged.
+    pub fn authorize_write_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        self.authorize_location(req_id, path, ReadPathPurpose::File)
+    }
+
+    /// [`Self::authorize_write_location`] for a delete. On Linux this admits
+    /// SQLite files under the temporary directory. The caller must refuse the
+    /// delete when a process uses them.
+    pub fn authorize_delete_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        self.authorize_location(req_id, path, ReadPathPurpose::Delete)
+    }
+
+    fn authorize_location(
+        &self,
+        req_id: &str,
+        path: &Path,
+        purpose: ReadPathPurpose,
+    ) -> Result<(PathBuf, PathBuf), Response> {
+        // Only mutations validate write locations (see `MutationScope`).
+        let _io = crate::bounded_io::enter_mutation();
+        refuse_by_name(self, req_id, path)?;
+        self.check_unrestored_path(
+            req_id,
+            &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
+            None,
+            true,
+        )?;
+        let _share = self.admit_write_on_network_share(req_id, path)?;
+        let Some(PathRestrictionContext {
+            raw_root,
+            resolved_root,
+            path_for_resolution,
+        }) = self.path_restriction_context(req_id, path)?
+        else {
+            // Root restriction is off, so the caller's spelling is kept, but a
+            // relative spelling is rooted at the project root (or the working
+            // directory when none is configured): that location
+            // is what gets checked, and the handler must touch the same one
+            // rather than resolve the spelling against the daemon's cwd.
+            let rooted = self.resolve_relative_path(path);
+            let identity =
+                self.check_path_access(req_id, path, &rooted, None, purpose, true, true, None)?;
+            return Ok((rooted, identity));
+        };
+        let Some(file_name) = path_for_resolution.file_name() else {
+            let location = self.validate_path(req_id, path)?;
+            let identity = crate::policy_path::policy_path(&location);
+            return Ok((location, identity));
+        };
+        let parent = path_for_resolution
+            .parent()
+            .unwrap_or_else(|| Path::new(""));
+        let id = req_id.to_string();
+        let original = path.to_path_buf();
+        let resolved_parent = crate::bounded_io::run(parent, None, move |parent| {
+            Ok(match std::fs::canonicalize(&parent) {
+                Ok(resolved) => Ok(resolved),
+                Err(_) => {
+                    reject_escaping_symlink(&id, &original, &parent, &resolved_root, &raw_root)
+                        .map(|()| resolve_with_existing_ancestors(&parent))
+                }
+            })
+        })
+        .map_err(|error| {
+            Response::error(
+                req_id,
+                crate::bounded_io::timeout_code(&error),
+                error.to_string(),
+            )
+        })??;
+        let resolved = resolved_parent.join(file_name);
+
+        let identity =
+            self.check_path_access(req_id, path, &resolved, None, purpose, true, true, None)?;
+        Ok((resolved, identity))
     }
 }
 
