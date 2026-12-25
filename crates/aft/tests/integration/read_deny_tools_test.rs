@@ -525,7 +525,8 @@ fn run_named(caller: &mut dyn Caller, root: &Path) {
 /// included.
 fn run_counts(caller: &mut dyn Caller) {
     // What differs between any two calls: the request's number, the time taken,
-    // and the status bar, which is shown when it changed.
+    // the status bar, which is shown when it changed, and the reminder about
+    // repeated calls, which names the seconds in between.
     fn without_noise(value: &mut Value) {
         match value {
             Value::Object(fields) => {
@@ -534,8 +535,10 @@ fn run_counts(caller: &mut dyn Caller) {
             }
             Value::Array(items) => items.iter_mut().for_each(without_noise),
             Value::String(text) => {
-                if let Some(bar) = text.find("[AFT E") {
-                    text.truncate(bar);
+                for start in ["[AFT E", "<system-reminder>"] {
+                    if let Some(at) = text.find(start) {
+                        text.truncate(at);
+                    }
                 }
                 text.truncate(text.trim_end().len());
             }

@@ -267,7 +267,7 @@ fn other_places_and_names_keep_the_card_while_settings_approval_is_on() {
     for path in [
         f.settings.join("notes.json"),
         f.settings.join("sample.jsonc.txt"),
-        f.settings.join("nested/sample.jsonc"),
+        f.settings.join("nested").join("sample.jsonc"),
         shared,
         elsewhere.clone(),
     ] {
