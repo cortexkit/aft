@@ -49,7 +49,8 @@ macro_rules! test_support_visibility {
     };
 }
 
-// `process` names this crate by its package name, like the crates above it do.
+// Lets a module in this crate write `aft_base::…` paths. The `process` module
+// does, because its file came unchanged from a crate that depends on this one.
 extern crate self as aft_base;
 
 pub mod agent_commands;
