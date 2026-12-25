@@ -6,8 +6,15 @@
     "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
   "fenced_files": [
+    "crates/aft-index/src/query_shape.rs",
+    "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/search_state/request_files.rs",
     "crates/aft-tools/src/commands/semantic_search/entry.rs",
-    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs"
+    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane/fallback_files.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/split_query.rs"
   ],
-  "note": "Ninth batch: a search that names a folder outside the project finds that folder's files when access outside the project is allowed. Everything else is outside search. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
+  "note": "Ninth batch: searches walk, decode and compare less, and a search of another checkout answers from that checkout's index when access outside the project is allowed. Everything else is outside search. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
 }
