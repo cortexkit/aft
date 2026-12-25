@@ -38,6 +38,12 @@ impl WatcherFlush for FlushAnswer {
     }
 }
 
+/// A path-only report of a project without a running watcher.
+pub fn unwatched_capture(root: PathBuf, journal: &Arc<Journal>) -> Arc<Capture> {
+    let flush = Arc::new(FlushAnswer(false));
+    Capture::begin(root, journal.clone(), BashChangedFiles::List, false, flush)
+}
+
 /// Records an event as the watcher's rules would have admitted it.
 pub fn event(journal: &Journal, root: &Path, name: &str, kind: notify::EventKind) {
     journal.event(&notify::Event::new(kind).add_path(root.join(name)));

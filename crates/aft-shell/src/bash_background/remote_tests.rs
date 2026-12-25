@@ -475,12 +475,9 @@ async fn assert_new_remote_changed_files(fallback: bool) {
     ensure_git_fixture(project.path());
     let tasks = registry();
     let journal = Arc::new(crate::bash_changed_files::Journal::default());
-    let capture = crate::bash_changed_files::Capture::begin(
+    let capture = crate::bash_changed_files::test_fixture::unwatched_capture(
         project.path().real_path().unwrap(),
-        journal.clone(),
-        crate::config::BashChangedFiles::List,
-        false,
-        Arc::new(crate::bash_changed_files::test_fixture::FlushAnswer(false)),
+        &journal,
     );
     let mut launch = launch(daemon.connection.clone());
     launch.explicit_runon = !fallback;
