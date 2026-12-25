@@ -708,16 +708,8 @@ fn write_kept_changes(
     let inputs = &engine.live.inputs;
     let no_records = HashMap::new();
     let mut sections = SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
-    let mut touched: BTreeSet<_> = engine.refreshed.replaced.keys().cloned().collect();
-    touched.extend(engine.live.refiled());
-    for file in touched {
-        if let Some(resolution) = inputs
-            .parses
-            .key(&file)
-            .and_then(|key| engine.live.resolved.encoded(&file, &key))
-        {
-            sections.add(inputs, &file, &resolution.decode(&file))?;
-        }
+    for (file, refreshed) in engine.refreshed_fragments() {
+        sections.add_refreshed(inputs, &file, &refreshed)?;
     }
     let failures = engine.published.graph.failures();
     if !failures.is_empty() {

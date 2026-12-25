@@ -716,3 +716,5 @@ fn publication_family_scaling() {
         }
     }
 }
+
+mod encode_once;

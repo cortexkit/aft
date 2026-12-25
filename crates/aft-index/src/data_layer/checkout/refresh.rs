@@ -1,5 +1,6 @@
 use super::*;
 use crate::data_layer::callgraph::resolver_pool;
+use crate::data_layer::graph_store::RefreshedFragment;
 #[cfg(feature = "test-hooks")]
 use crate::data_layer::refresh_probe;
 use std::fmt;
@@ -59,6 +60,31 @@ pub struct SupersededOverlay {
     _graph: Option<Arc<OverlaySlices<Arc<StoredSlices>>>>,
     _refreshed: Option<Arc<Refreshed>>,
     _pending: Arc<BTreeSet<Vec<u8>>>,
+}
+
+impl GraphEngine {
+    /// The fragment of every file this engine resolved or filed again since
+    /// its publication, by path. What a refresh encoded is shared, not copied.
+    pub(super) fn refreshed_fragments(&self) -> BTreeMap<String, RefreshedFragment> {
+        let mut files = self.live.refiled();
+        files.extend(self.refreshed.replaced.keys().cloned());
+        files
+            .into_iter()
+            .filter_map(|file| {
+                let key = self.live.inputs.parses.key(&file)?;
+                let resolution = self.live.resolved.encoded(&file, &key)?;
+                let filed = self
+                    .refreshed
+                    .replaced
+                    .get(&file)
+                    // Made from exactly this encoding.
+                    .filter(|refreshed| Arc::ptr_eq(&refreshed.resolution, &resolution))
+                    .and_then(|refreshed| refreshed.filed.clone())
+                    .zip(self.overlay.encoded(&file));
+                Some((file, RefreshedFragment { resolution, filed }))
+            })
+            .collect()
+    }
 }
 
 impl Checkout {
@@ -575,7 +601,8 @@ impl Checkout {
                 .iter()
                 .map(|file| (file, made.remove(file)))
                 .collect::<Vec<_>>();
-            let (resolved, parses) = (&engine.live.resolved, &engine.live.inputs.parses);
+            let (resolved, inputs) = (&engine.live.resolved, &engine.live.inputs);
+            let parses = &inputs.parses;
             let graph = &published.graph;
             let made = crate::alloc_trace::install(&pool, || {
                 use rayon::prelude::*;
@@ -586,8 +613,9 @@ impl Checkout {
                         guard.file()?;
                         let _label = carry.enter();
                         let mut parse = None;
-                        let (slice, key) = if let Some(slice) = slice {
-                            (slice, parses.key(file).expect("its sites were resolved"))
+                        let (slice, filed, key) = if let Some((slice, filed)) = slice {
+                            let key = parses.key(file).expect("its sites were resolved");
+                            (slice, Some(filed), key)
                         } else {
                             let (Some(resolution), Some((key, read))) =
                                 (resolved.read(file), parses.read(file))
@@ -596,8 +624,20 @@ impl Checkout {
                             };
                             let slice =
                                 FileSlice::build_checked(file, &key, &read, &resolution, guard)?;
+                            let filed = resolved.encoded(file, &key).map(|encoded| {
+                                FiledFragment::of(
+                                    inputs,
+                                    file,
+                                    &key,
+                                    &read,
+                                    &slice,
+                                    &resolution,
+                                    &resolution.site_dependencies,
+                                    encoded.bytes(),
+                                )
+                            });
                             parse = Some(read);
-                            (PreparedSlice::of(&slice, &key, &cached_as), key)
+                            (PreparedSlice::of(&slice, &key, &cached_as), filed, key)
                         };
                         let Some(resolution) = resolved.encoded(file, &key) else {
                             return Ok((file, None));
@@ -610,10 +650,21 @@ impl Checkout {
                         } else {
                             parse.or_else(|| parses.read(file).map(|(_, parse)| parse))
                         };
-                        Ok((file, Some((slice, RefreshedFile { resolution, parse }))))
+                        let filed = filed.map(Arc::new);
+                        let refreshed = RefreshedFile {
+                            resolution,
+                            parse,
+                            filed,
+                        };
+                        Ok((file, Some((slice, refreshed))))
                     })
                     .collect::<Result<Vec<_>, RefreshStop>>()
             })?;
+            for file in &work.stats.refiled {
+                if let Some(refreshed) = engine.refreshed.replaced.get_mut(file) {
+                    refreshed.filed = None;
+                }
+            }
             for (file, made) in made {
                 guard.file()?;
                 // The next refresh's budget counts this file in the class

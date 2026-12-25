@@ -1,0 +1,1 @@
+- Saving a large change to the call graph no longer keeps other worktrees of the same repository from writing their own index, which could take up to half a minute. AFT also prepares each changed file once for this instead of twice.

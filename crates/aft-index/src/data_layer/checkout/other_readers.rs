@@ -5,9 +5,10 @@
 //! every unit each of them names, costs time for each checkout of the
 //! repository, however small the publication. A publication of changes needs
 //! that answer three times: to leave out what others already store, to retire
-//! what nobody reads, and to count the segments only this checkout reads. No
-//! generation can appear while it holds the store's writer, so it works the
-//! answer out once, as [`OtherReaders`].
+//! what nobody reads, and to count the segments only this checkout reads. It
+//! works the answer out once, as [`OtherReaders`], before it takes the store's
+//! writer. No generation can appear while it holds that; if one appeared just
+//! before, it works the answer out again.
 
 use super::*;
 
@@ -33,6 +34,15 @@ impl OtherReaders {
     /// `None` when that cannot be known.
     pub(super) fn units(&self) -> Option<&ReadByOthers> {
         self.read.as_ref()
+    }
+
+    /// Packs the fragments of `sections` that a publication has to store,
+    /// since no other checkout reads them.
+    pub(super) fn pack_unread(&self, sections: &mut SectionsWriter<'_>) {
+        sections.pack(|key| match &self.read {
+            Some(read) => read.holder(ReadUnit::Fragment(key)).is_none(),
+            None => true,
+        });
     }
 
     /// Whether `segment` holds a unit the others name that no segment held
