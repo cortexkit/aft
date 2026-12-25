@@ -2288,6 +2288,7 @@ impl Sequence {
 /// walk of the tree.
 #[test]
 fn applicability_walk_incremental_batches_match_fresh_walks() {
+    super::super::applicability_cache::SKIP_WALK_SETTLE.set(true);
     let mut retained = 0;
     let mut walks = 0;
     for seed in [

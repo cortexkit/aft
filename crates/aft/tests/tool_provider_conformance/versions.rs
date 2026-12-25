@@ -100,6 +100,7 @@ async fn versioned_catalog_passes_all_five_version_cases() {
 
     let mut subject = super::Subject::new(Some("reader"));
     subject.versioned = true;
+    subject.catalog_only = true;
     let work = tempfile::tempdir().unwrap();
     let report = run_suite(&subject, &work.path().join("run")).await.unwrap();
     for case in CASES {

@@ -27,6 +27,21 @@ use crate::inspect::job::{canonicalize_normalized, normalize_path, CallgraphSnap
 /// graph, as the call-graph commands do.
 const SNAPSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+#[cfg(test)]
+thread_local! {
+    /// A shorter [`SNAPSHOT_WAIT`] for a test whose call graph can't finish.
+    pub(crate) static SNAPSHOT_WAIT_FOR_TEST: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn snapshot_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(wait) = SNAPSHOT_WAIT_FOR_TEST.get() {
+        return wait;
+    }
+    SNAPSHOT_WAIT
+}
+
 /// What [`DeadCodeSources::snapshot`] found for a root.
 pub(crate) enum DeadCodeSnapshot {
     Ready(Arc<CallgraphSnapshot>),
@@ -116,7 +131,7 @@ impl DeadCodeSources {
         let Some(checkout) = self.checkout(project_root) else {
             return true;
         };
-        match checkout.fresh_view_in_turn(SNAPSHOT_WAIT) {
+        match checkout.fresh_view_in_turn(snapshot_wait()) {
             crate::data_layer::runtime::Fresh::Ready(_) => false,
             crate::data_layer::runtime::Fresh::Building
             | crate::data_layer::runtime::Fresh::Failed(_) => self.callgraph_busy(project_root),
@@ -150,7 +165,7 @@ impl DeadCodeSources {
         };
         // The call graph is refreshed lazily, so ask for the edits recorded
         // since the last refresh to be resolved, as any exact reader does.
-        let view = match checkout.fresh_view_in_turn(SNAPSHOT_WAIT) {
+        let view = match checkout.fresh_view_in_turn(snapshot_wait()) {
             crate::data_layer::runtime::Fresh::Ready(view) => view,
             crate::data_layer::runtime::Fresh::Building => {
                 let state = checkout.view().map_or_else(

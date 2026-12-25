@@ -38,3 +38,12 @@ Pass `--features test-hooks` when building or running integration tests, includi
 harnesses fail at compile time without it rather than silently skipping tests.
 Lib-only tests (`cargo test -p agent-file-tools --lib`) do not need the feature.
 Never enable `test-hooks` for a production or release build.
+
+## Tests that read AFT's own source
+
+A source guard parses source files of this repository and gives the same answer on
+every platform, so nextest runs it on Linux only. Put `source_guard` into the name
+of the test or its module, and the filter in `.config/nextest.toml` applies. Leave
+the words out if the answer depends on the platform. Parse only files whose text
+contains a word the guard looks for: parsing all of them takes a debug build over
+a minute.

@@ -123,28 +123,48 @@ fn consumer_identity_is_selected_by_connection_not_production_calls() {
     let files = aft_rust_sources(&root);
     let sources: Vec<_> = files
         .iter()
-        .map(|path| {
-            let source = fs::read_to_string(path).unwrap();
-            let tree = rust_tree(&source);
-            (path, source, tree)
+        .map(|path| (path, fs::read_to_string(path).unwrap()))
+        .collect();
+    // Only a file with one of these names can fail. Parsing the other few
+    // thousand takes over a minute in a debug build.
+    let suspects: Vec<_> = sources
+        .iter()
+        .filter(|(_, source)| {
+            source.contains("consumer_identity") || source.contains("with_test_vault_principal")
         })
         .collect();
+    assert!(!suspects.is_empty(), "the connection sets the identity");
     // Out-of-line test modules lack their parent's cfg attribute in their own
-    // file. Discover them from declarations, not filename allowlists.
+    // file. Discover them from declarations, not filename allowlists. A
+    // declaration names the file, or the folder of a `mod.rs`.
+    let names: Vec<_> = suspects
+        .iter()
+        .map(|(path, _)| {
+            let module = if path.ends_with("mod.rs") {
+                path.parent().unwrap()
+            } else {
+                path
+            };
+            module.file_stem().unwrap().to_str().unwrap()
+        })
+        .collect();
     let mut test_files = Vec::new();
-    for (path, source, tree) in &sources {
-        test_module_files(
-            tree.root_node(),
-            source,
-            path.parent().unwrap(),
-            &mut test_files,
-        );
+    for (path, source) in &sources {
+        if source.contains("mod ") && names.iter().any(|name| source.contains(name)) {
+            test_module_files(
+                rust_tree(source).root_node(),
+                source,
+                path.parent().unwrap(),
+                &mut test_files,
+            );
+        }
     }
     let mut failures = Vec::new();
-    for (path, source, tree) in &sources {
+    for (path, source) in suspects {
         if test_files.contains(path) {
             continue;
         }
+        let tree = rust_tree(source);
         let mut lines = Vec::new();
         consumer_identity_fields(tree.root_node(), source, &mut lines);
         for line in lines {
@@ -474,13 +494,20 @@ fn launch_nonce_has_only_one_source_reader() {
     }
     files.sort();
     let mut failures = Vec::new();
+    let mut scanned = 0;
     for file in files {
         let relative = file.strip_prefix(&root).unwrap();
         let source = fs::read_to_string(&file).unwrap();
+        // Every read that the scan knows contains one of these.
+        if !source.contains("SUBC_LAUNCH_NONCE") && !source.contains("launch_nonce") {
+            continue;
+        }
+        scanned += 1;
         for (line, rule) in scan(relative, &source) {
             failures.push(format!("{}:{line}: {rule}", relative.display()));
         }
     }
+    assert!(scanned > 1, "the owner and its callers name the nonce");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

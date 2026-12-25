@@ -175,7 +175,7 @@ struct Waiter {
     log: Option<WaitLog>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct LedgerCall {
     pub key: LedgerKey,
     pub digest: String,
@@ -248,7 +248,7 @@ pub(super) struct ReadyFrame {
 }
 
 pub(super) struct Withdrawal {
-    pub digest: String,
+    pub call: LedgerCall,
     pub request: DecodedFrame,
     charge: WaitCharge,
 }
@@ -1285,6 +1285,8 @@ impl StepOrder {
             .min()
     }
 
+    /// Take the waiting calls under `key` that a route under `scope` may
+    /// withdraw out of the gate.
     pub(super) fn withdraw(
         &self,
         key: &LedgerKey,
@@ -1300,8 +1302,10 @@ impl StepOrder {
         let mut claims: Vec<_> = registry
             .take_pending(true, Reason::Withdrawn, |owner, request, ledger| {
                 let matches = &owner.root == root
-                    && ledger
-                        .is_some_and(|ledger| &ledger.key == key && ledger.scope.as_ref() == scope);
+                    && ledger.is_some_and(|ledger| {
+                        &ledger.key == key
+                            && ScopeIdentity::may_withdraw(scope, ledger.scope.as_ref())
+                    });
                 if matches {
                     sessions.insert(request, SessionKey::of(owner));
                 }
@@ -1309,7 +1313,7 @@ impl StepOrder {
             })
             .into_iter()
             .map(|(request, ledger)| Withdrawal {
-                digest: ledger.expect("keyed step claim").digest,
+                call: ledger.expect("keyed step claim"),
                 charge: WaitCharge {
                     session: sessions
                         .remove(&self::request(&request.frame))
@@ -1334,6 +1338,27 @@ impl StepOrder {
             self.changed.notify_one();
         }
         claims
+    }
+
+    /// A call that waits under `key`, whatever its scope.
+    pub(super) fn waiting_call(
+        &self,
+        key: &LedgerKey,
+        root: &super::ProjectRootId,
+    ) -> Option<LedgerCall> {
+        let registry = self.registry.lock().unwrap();
+        let waiters = registry
+            .waiters
+            .values()
+            .filter_map(|waiter| Some((&waiter.owner, waiter.ledger.as_ref()?)));
+        let checks = registry
+            .checks
+            .values()
+            .map(|check| (&check.owner, &check.ledger));
+        waiters
+            .chain(checks)
+            .find(|(owner, call)| &owner.root == root && &call.key == key)
+            .map(|(_, call)| call.clone())
     }
 
     pub(super) fn withdrawing(&self, root: &super::ProjectRootId, key: &LedgerKey) -> bool {
