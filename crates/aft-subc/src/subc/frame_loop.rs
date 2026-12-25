@@ -1153,6 +1153,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
+                        if let Some(run) = routes.get(&route) {
+                            run_scopes.note_call(run, &decoded);
+                        }
                         let (mut decoded, routes_for_call, codemode_call) = if let Some(identity) = custody_handoff {
                             // Admission and authority already came from the live route.
                             codemode_routes = codemode::overlay(&routes, route, identity);
