@@ -669,6 +669,7 @@ pub(super) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    use super::super::image_resize::shrink;
     use super::fixtures::{
         noisy_rgb_fixture, screenshot_like_rgb, screenshot_like_rgba, webp_smaller_screenshot,
     };
@@ -801,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn broca_opaque_large_png_becomes_webp_with_todays_pixels_and_metadata() {
+    fn broca_opaque_large_png_becomes_lossless_webp_with_metadata() {
         let _decoder_guard = guard_decoders();
         let dir = tempfile::tempdir().unwrap();
         let original = webp_smaller_screenshot(2048, 1280);
@@ -810,9 +811,9 @@ mod tests {
         std::fs::write(&path, &source).unwrap();
 
         let (w, h) = super::super::resized_dimensions(2048, 1280);
-        let expected_resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+        let expected_resized = shrink(&original, w, h);
         let today_png = today_rgba_fast_png(&expected_resized);
-        let today_pixels = image::load_from_memory(&today_png).unwrap().to_rgba8();
+        let expected_pixels = expected_resized.to_rgba8();
 
         // Fitting path used by typed-result routes, end to end through handle_read.
         {
@@ -842,8 +843,8 @@ mod tests {
             );
             assert_eq!(
                 image::load_from_memory(&bytes).unwrap().to_rgba8(),
-                today_pixels,
-                "WebP pixels must equal today's scaled PNG pixels"
+                expected_pixels,
+                "lossless WebP must preserve the pixels produced by resizing"
             );
             let expected_text = format!(
                 "Read image attachment (image/webp, 1024×640, scaled from 2048×1280, {}).",
@@ -867,12 +868,12 @@ mod tests {
         assert_eq!(plain.mime, "image/webp");
         assert_eq!(
             image::load_from_memory(&plain.bytes).unwrap().to_rgba8(),
-            expected_resized.to_rgba8()
+            expected_pixels
         );
     }
 
     #[test]
-    fn other_runner_and_no_runner_get_rgb_png_with_todays_pixels() {
+    fn other_runner_and_no_runner_get_lossless_rgb_png() {
         let _decoder_guard = guard_decoders();
         let dir = tempfile::tempdir().unwrap();
         let original = DynamicImage::ImageRgba8(screenshot_like_rgba(2048, 1280));
@@ -881,9 +882,9 @@ mod tests {
         std::fs::write(&path, &source).unwrap();
 
         let (w, h) = super::super::resized_dimensions(2048, 1280);
-        let resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+        let resized = shrink(&original, w, h);
         let today_png = today_rgba_fast_png(&resized);
-        let today_decoded = image::load_from_memory(&today_png).unwrap();
+        let expected_pixels = resized.to_rgba8();
 
         let scopes: [(Option<TaskIdentity>, bool, &str); 5] = [
             (
@@ -930,8 +931,8 @@ mod tests {
             );
             assert_eq!(
                 decoded.to_rgba8(),
-                today_decoded.to_rgba8(),
-                "{label}: pixels must equal today's scaled PNG"
+                expected_pixels,
+                "{label}: lossless PNG must preserve the pixels produced by resizing"
             );
             assert!(
                 bytes.len() < today_png.len(),
@@ -970,7 +971,7 @@ mod tests {
         let path = dir.path().join("transparent.png");
         std::fs::write(&path, &source).unwrap();
         let (w, h) = super::super::resized_dimensions(2048, 1280);
-        let expected = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
+        let expected = shrink(&original, w, h);
 
         for (identity, label) in [
             (broca_identity(), "broca"),
@@ -1202,11 +1203,7 @@ mod tests {
 
         // JPEG input stays JPEG at quality 85 even for Broca.
         let jpeg_bytes = encode_jpeg(&original).unwrap();
-        let expected_jpeg_resized = image::load_from_memory(&jpeg_bytes).unwrap().resize_exact(
-            w,
-            h,
-            image::imageops::FilterType::Lanczos3,
-        );
+        let expected_jpeg_resized = shrink(&image::load_from_memory(&jpeg_bytes).unwrap(), w, h);
         {
             let _identity = task_identity_scope(Some(broca_identity()));
             let jpeg_plain = super::super::process_image_with_budget_timeout(
@@ -1233,8 +1230,8 @@ mod tests {
         }
 
         // WebP input for non-Broca keeps today's smallest-of-three choice.
-        let resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
         let webp_bytes = encode_webp_lossless(&original).unwrap();
+        let resized = shrink(&image::load_from_memory(&webp_bytes).unwrap(), w, h);
         {
             let _identity = task_identity_scope(Some(other_runner_identity()));
             let plain = super::super::process_image_with_budget_timeout(
@@ -1327,10 +1324,7 @@ mod tests {
         let source = png_source(&original);
         let url = "https://github.com/user-attachments/files/7/screenshot.png";
         let (w, h) = super::super::resized_dimensions(2048, 1280);
-        let resized = original.resize_exact(w, h, image::imageops::FilterType::Lanczos3);
-        let today_pixels = image::load_from_memory(&today_rgba_fast_png(&resized))
-            .unwrap()
-            .to_rgba8();
+        let expected_pixels = shrink(&original, w, h).to_rgba8();
 
         let req = RawRequest {
             id: "gh-img".to_string(),
@@ -1375,17 +1369,12 @@ mod tests {
             assert_eq!(attachment["width"], 1024);
             assert_eq!(attachment["height"], 640);
             assert_eq!(response.data["content"], "canonical text\n");
-            assert_eq!(
-                today_pixels,
-                resized.to_rgba8(),
-                "opaque fixture keeps alpha 255"
-            );
             let bytes = attachment_bytes(attachment);
             let decoded = image::load_from_memory(&bytes).unwrap();
             assert_eq!(
                 decoded.to_rgba8(),
-                today_pixels,
-                "GitHub picture pixels must match today's scaled PNG"
+                expected_pixels,
+                "GitHub picture encoding must preserve the pixels produced by resizing"
             );
             if expected_mime == "image/png" {
                 assert_eq!(decoded.color(), ColorType::Rgb8, "non-Broca gets RGB PNG");

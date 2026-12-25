@@ -1,1 +1,0 @@
-- A command's late result is no longer lost when many other chats are busy. Before, a worker could wait for it without end.

@@ -26,21 +26,6 @@ runs:
       shell: bash
       run: bash scripts/check-cmake.sh
 
-    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      continue-on-error: true
-    - name: Start compiler cache (fall back to uncached)
-      shell: bash
-      run: bash scripts/ci-sccache-start.sh
-
-    # cache-bin: false keeps a cached ~/.cargo/bin from overwriting the fresh
-    # cargo shim, as in build-darwin-x64.
-    - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      with:
-        shared-key: release-darwin-arm64
-        cache-bin: false
-        cache-on-failure: true
-        save-if: ${{ github.ref == 'refs/heads/main' }}
-
     - name: Record build provenance
       shell: bash -e {0}
       run: bash scripts/ci-build-provenance.sh

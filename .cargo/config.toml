@@ -13,8 +13,9 @@
 
 # Cargo's dev and test profiles enable incremental compilation by default.
 # It cuts warm rebuild times roughly threefold. GitHub CI sets
-# CARGO_INCREMENTAL=0 because its builds are one-shot and use sccache, which
-# skips incremental crates. The release profile leaves incremental off by default.
+# CARGO_INCREMENTAL=0 because its builds are one-shot: it stores only compiled
+# third-party crates between runs. The release profile leaves incremental off by
+# default.
 #
 # sccache (shared compiled-artifact cache across the main checkout AND every
 # worktree) is opt-in via the `RUSTC_WRAPPER=sccache` env var rather than a

@@ -35,7 +35,7 @@ use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::content::language_for_extraction;
 #[cfg(test)]
 use super::content::EXTRACTOR_VERSION;
-use super::graph_store::{Held, SectionsWriter, StoredFile, StoredSlices};
+use super::graph_store::{FiledFragment, Held, SectionsWriter, StoredFile, StoredSlices};
 use super::incremental::{LiveCheckout, UpdateError, UpdateStats};
 use super::overlay::{CacheKey, OverlaySlices, PreparedSlice};
 use super::query::{SliceReader, SliceSource};
@@ -90,6 +90,7 @@ mod stored_records;
 use stored_records::StoredRecords;
 mod text_build;
 mod text_query;
+mod unread_graph;
 use text_build::TextBuild;
 #[cfg(test)]
 mod grammar_parity_tests;
@@ -479,6 +480,8 @@ pub struct Checkout {
     /// Whether only workers use the checkout, which then keeps no copy of its
     /// previous call graph (see [`kept_graph`]).
     only_workers: std::sync::atomic::AtomicBool,
+    /// Whether a reader has asked for the exact call graph.
+    graph_read: std::sync::atomic::AtomicBool,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -672,6 +675,9 @@ struct RefreshedFile {
     /// path because its content changed since; the changed path's record
     /// holds the same parse. `None` when the publication's parse is it.
     parse: Option<Arc<ParseBlob>>,
+    /// What a publication files its fragment under, until an edit elsewhere
+    /// moves the paths its recorded reads consult.
+    filed: Option<Arc<FiledFragment>>,
 }
 
 /// Each published path's [`PathText`] once read, by position: a lexical query
@@ -1039,6 +1045,7 @@ impl Checkout {
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
             only_workers: Default::default(),
+            graph_read: Default::default(),
         };
         // Renewed before its publication is read: comparing the files with it
         // can take seconds, in which an upkeep pass could retire a checkout
@@ -1759,11 +1766,13 @@ impl Checkout {
     /// the files that differ from it are read and recorded as changes, as a
     /// bind records what changed while nothing watched; the call graph is
     /// resolved again for them and every file their changes reach; and the
-    /// changes are published. A worktree made from another checkout differs
-    /// from it in a handful of files, and every new one used to read and
-    /// parse every file and resolve the whole call graph again (15 to 60 s
-    /// on 6 to 8 cores for a large repository), only for its build to find
-    /// nearly every unit already stored.
+    /// changes are published. When only workers use this checkout, that waits
+    /// for the first reader of its call graph (see [`unread_graph`]). A
+    /// worktree made from another checkout differs from it in a handful of
+    /// files, and every new one used to read and parse every file and resolve
+    /// the whole call graph again (15 to 60 s on 6 to 8 cores for a large
+    /// repository), only for its build to find nearly every unit already
+    /// stored.
     ///
     /// Every input the call graph records is keyed by a path inside the
     /// checkout: a symlink is recorded by its target's bytes, which differ
@@ -1898,16 +1907,8 @@ impl Checkout {
         attempt.next_phase()?;
         let text_ready_ms = elapsed_ms(build_started);
         checkpoint()?;
-        let started = Instant::now();
-        let update = self.refresh_callgraph_as(Some(attempt))?;
-        log::debug!("sibling callgraph update: {update:?}");
-        attempt.next_phase()?;
-        let resolve_ms = elapsed_ms(started);
-        let started = Instant::now();
-        #[cfg(feature = "test-hooks")]
-        super::refresh_probe::stage("publication");
-        let delta = self.publish_changes_as(true, attempt)?;
-        let publish_ms = elapsed_ms(started);
+        let settled = self.settle_differing(attempt)?;
+        let delta = settled.delta.as_ref();
         let segment_bytes = self
             .family
             .snapshot()
@@ -1920,15 +1921,15 @@ impl Checkout {
         Ok(Some(BuildReport {
             files: start.paths().len(),
             started_from_sibling: Some(differing),
-            shared: delta.as_ref().map(|delta| delta.shared).unwrap_or_default(),
-            text_units: delta.as_ref().map_or(0, |delta| delta.text_units),
+            shared: delta.map(|delta| delta.shared).unwrap_or_default(),
+            text_units: delta.map_or(0, |delta| delta.text_units),
             scan_ms,
-            resolve_ms,
-            publish_ms,
+            resolve_ms: settled.resolve_ms,
+            publish_ms: settled.publish_ms,
             text_ready_ms: Some(text_ready_ms),
             segment_bytes,
-            retired_segments: delta.as_ref().map_or(0, |delta| delta.retired_segments),
-            retired_checkouts: delta.as_ref().map_or(0, |delta| delta.retired_checkouts),
+            retired_segments: delta.map_or(0, |delta| delta.retired_segments),
+            retired_checkouts: delta.map_or(0, |delta| delta.retired_checkouts),
             ..BuildReport::default()
         }))
     }
@@ -2259,29 +2260,7 @@ impl Checkout {
             {
                 return Ok(None);
             }
-            let mut files = engine
-                .refreshed
-                .replaced
-                .keys()
-                .cloned()
-                .collect::<BTreeSet<_>>();
-            files.extend(engine.live.refiled());
-            // Each file's resolution encoded, decoded again one at a time as
-            // its fragment is written, so publishing never holds every
-            // re-resolved file decoded at once.
-            let parses = &engine.live.inputs.parses;
-            let resolved = files
-                .iter()
-                .filter_map(|file| {
-                    let key = parses.key(file)?;
-                    engine
-                        .live
-                        .resolved
-                        .encoded(file, &key)
-                        .map(|resolution| (file.clone(), resolution))
-                })
-                .collect::<BTreeMap<_, _>>();
-            (engine.live.inputs.clone(), resolved)
+            (engine.live.inputs.clone(), engine.refreshed_fragments())
         };
         // The changed contents' records, already encoded, and their text,
         // each content once.
@@ -2341,6 +2320,44 @@ impl Checkout {
             })
             .collect::<HashMap<_, _>>();
 
+        // The sections are made before the store's writer is taken: every
+        // checkout of the repository waits for it, and a broad refresh leaves
+        // thousands of files. The content sections hold exactly the changed
+        // records: every changed parsed file is resolved again, so its
+        // fragment is written here, and every changed configuration file is
+        // one of the state's.
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "fragments");
+        let no_records = HashMap::new();
+        let mut sections = SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
+        for (file, refreshed) in &resolved {
+            sections.add_refreshed(&inputs, file, refreshed)?;
+        }
+        // Input terms can read other files' stored parses. Any failed
+        // stored read must reject publication, not commit incomplete facts.
+        let failures = published.graph.failures();
+        if !failures.is_empty() {
+            return Err(DataError::Damaged(format!(
+                "reading the stored call graph failed: {}",
+                failures.join("; ")
+            )));
+        }
+
+        // What another checkout already reads stays where it reads it from,
+        // as a build leaves it. Written again here, it would be newest in
+        // this segment, and that checkout would read it from here; once
+        // this checkout edited it away, the other one would keep this
+        // segment in the store alone, without ever counting it as its own.
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "reuse");
+        let mut snapshot = self.family.snapshot().map_err(DataError::store)?;
+        let mut others = self.other_readers(&snapshot)?;
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "pack");
+        others.pack_unread(&mut sections);
+
+        #[cfg(test)]
+        publication_tests::next_phase(&mut phase, "writer");
         let bound = self.bound_states();
         let mut session = self.writer()?;
         let started_from = published
@@ -2355,54 +2372,28 @@ impl Checkout {
             self.adopt_newest()?;
             return Ok(None);
         }
-        let snapshot = self.family.snapshot().map_err(DataError::store)?;
-        // What another checkout already reads stays where it reads it from,
-        // as a build leaves it. Written again here, it would be newest in
-        // this segment, and that checkout would read it from here; once
-        // this checkout edited it away, the other one would keep this
-        // segment in the store alone, without ever counting it as its own.
         #[cfg(test)]
-        publication_tests::next_phase(&mut phase, "reuse");
-        let others = self.other_readers(&snapshot)?;
+        publication_tests::next_phase(&mut phase, "write");
+        if session.base().generation() != snapshot.generation() {
+            // Another checkout published meanwhile, and may read other units.
+            snapshot = self.family.snapshot().map_err(DataError::store)?;
+            others = self.other_readers(&snapshot)?;
+        }
         let mut shared = others.units().map_or_else(SharedUnits::default, |read| {
             read.leave_out(Some(&mut text_units), None, |_| true)
         });
-        #[cfg(test)]
-        publication_tests::next_phase(&mut phase, "write");
         let mut pending = session.create_segment().map_err(DataError::store)?;
         text_units
             .write(pending.writer())
             .map_err(DataError::store)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "sections");
-        let fragments = {
-            // As `write_sections` writes them, from each file's resolution
-            // decoded in turn. The content sections hold exactly the changed
-            // records: every changed parsed file is resolved again, so its
-            // fragment is written here, and every changed configuration
-            // file is one of the state's.
-            let no_records = HashMap::new();
-            let mut sections =
-                SectionsWriter::new(&inputs.state, &no_records, false, Some(records));
-            for (file, resolution) in &resolved {
-                sections.add(&inputs, file, &resolution.decode(file))?;
-            }
-            // Input terms can read other files' stored parses. Any failed
-            // stored read must reject publication, not commit incomplete facts.
-            let failures = published.graph.failures();
-            if !failures.is_empty() {
-                return Err(DataError::Damaged(format!(
-                    "reading the stored call graph failed: {}",
-                    failures.join("; ")
-                )));
-            }
-            if let Some(read) = others.units() {
-                let left = read.leave_out(None, Some(&mut sections), |_| true);
-                shared.records = left.records;
-                shared.fragments = left.fragments;
-            }
-            sections.finish(pending.writer(), None)?
-        };
+        if let Some(read) = others.units() {
+            let left = read.leave_out(None, Some(&mut sections), |_| true);
+            shared.records = left.records;
+            shared.fragments = left.fragments;
+        }
+        let fragments = sections.finish(pending.writer(), None)?;
         #[cfg(test)]
         publication_tests::next_phase(&mut phase, "state");
         let segment = session.finish_segment(pending).map_err(DataError::store)?;
@@ -4388,7 +4379,11 @@ impl aft_store::heap::HeapBytes for PathTextMemo {
     }
 }
 
-aft_store::heap_bytes_of_fields!(RefreshedFile { resolution, parse });
+aft_store::heap_bytes_of_fields!(RefreshedFile {
+    resolution,
+    parse,
+    filed
+});
 aft_store::heap_bytes_of_fields!(ChangeContent { source, extracted });
 aft_store::heap_bytes_of_fields!(RecordedSource {
     path,
@@ -5080,8 +5075,10 @@ fn wait_while_publication_held_for_test(root: &Path) {
 #[cfg(test)]
 impl Checkout {
     /// Corrupts a stored parse after a refresh, without recording its failure
-    /// until publication reads it. The fixture must use a one-block cache and
-    /// enough symbol metadata to evict the old cached body.
+    /// until publication reads it: it has to build this file's fragment
+    /// again, as after an edit that moved the paths the file's reads consult.
+    /// The fixture must use a one-block cache and enough symbol metadata to
+    /// evict the old cached body.
     pub(crate) fn damage_stored_parse_for_test(&self, file: &str) {
         use aft_store::content::ContentSegment;
         use aft_store::segment::{KeySpace, SectionId};
@@ -5089,7 +5086,7 @@ impl Checkout {
         {
             let mut slot = self.engine.lock().unwrap();
             let engine = slot.as_mut().unwrap();
-            assert!(engine.refreshed.replaced.contains_key(file));
+            engine.refreshed.replaced.get_mut(file).unwrap().filed = None;
             engine.live.inputs.parses.release_decoded();
             assert_eq!(engine.live.inputs.parses.decoded_count(), 0);
         }

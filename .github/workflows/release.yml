@@ -35,9 +35,6 @@ env:
   AFT_BUILD_GIT_SHA: ${{ github.sha }}
   CROSS_BUILD_ENV_PASSTHROUGH: AFT_BUILD_GIT_SHA AFT_BUILD_GIT_SHA_ABSENCE_REASON CARGO_INCREMENTAL
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  SCCACHE_IDLE_TIMEOUT: "0"
-  # Tags restore the main baseline without creating tag-private compiler caches.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
 jobs:
   # GitHub can start a scheduled run hours after its cron time. Reject late
   # runs before they queue for the shared Mac mini. The hold action checks
@@ -274,12 +271,6 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: release-linux-arm64
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
       - name: Record build provenance
         shell: bash
         run: bash scripts/ci-build-provenance.sh
@@ -373,12 +364,6 @@ jobs:
           token: ${{ github.token }}
 
       - uses: dtolnay/rust-toolchain@1.100.1
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: release-linux-x64
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Record build provenance
         shell: bash
@@ -484,18 +469,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: release-win32-arm64
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Record build provenance
         shell: bash
@@ -672,18 +645,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: release-win32-x64
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Record build provenance
         shell: bash
