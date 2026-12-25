@@ -674,6 +674,53 @@ fn audit2_native_token_cannot_cross_sessions() {
     );
 }
 
+#[test]
+fn grep_asks_for_each_outside_folder_of_a_path_list_before_it_searches() {
+    let f = Fixture::new();
+    let second = f.outside.with_file_name("second");
+    for folder in [&f.root.join("src"), &f.outside.join("deep"), &second] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("a.txt"), "a needle\n").unwrap();
+    }
+    f.ctx
+        .update_config(|config| config.harness = Some(crate::harness::Harness::Opencode));
+    let send = |path: &str, tokens: &[String]| {
+        let arguments = json!({"pattern":"needle", "path":path});
+        let native = crate::subc_translate::subc_translate_owned("grep", arguments, &f.root);
+        let mut params = Value::Object(native.unwrap().args);
+        params["permissions_granted"] = json!(tokens);
+        let mut req = request("grep", params);
+        req.session_id = Some("audit-session".into());
+        with_native_route(req, &f.ctx, |req, ctx| {
+            crate::commands::grep::handle_grep(&req, ctx)
+        })
+    };
+    // The `*` is asked for as the folder that holds all it can match.
+    let pattern = format!("src,{}/*,{}", f.outside.display(), second.display());
+    let plain = format!("src,{},{}", f.outside.display(), second.display());
+    for path in [plain, pattern] {
+        let mut tokens = Vec::new();
+        for folder in [&f.outside, &second] {
+            let ask = send(&path, &tokens);
+            assert_eq!(ask.data["code"], "permission_required", "{:?}", ask.data);
+            assert!(!ask.data.to_string().contains("needle"), "{:?}", ask.data);
+            let asked = Path::new(ask.data["asks"][0]["path"].as_str().unwrap());
+            assert_eq!(policy_path(asked), policy_path(folder), "{:?}", ask.data);
+            // A used approval comes back as a continuation for the next try.
+            let kept = ask.data["permissions_continuation"].as_array();
+            tokens = kept
+                .into_iter()
+                .flatten()
+                .chain([&ask.data["asks"][0]["grant_id"]])
+                .map(|token| token.as_str().unwrap().to_owned())
+                .collect();
+        }
+        let found = send(&path, &tokens);
+        assert!(found.success, "{:?}", found.data);
+        assert_eq!(found.data["total_matches"], 3, "{:?}", found.data);
+    }
+}
+
 /// Removes a registered task's scratch directory when the test ends.
 #[cfg(unix)]
 struct ScratchCleanup(PathBuf);

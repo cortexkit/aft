@@ -17,6 +17,7 @@
  * payload (`path`, `pattern`) already aligns with Pi's built-in arg shape.
  */
 
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -32,6 +33,7 @@ import {
   revisionReadsOffered,
   revisionRefArg,
   shortenHomePath as shortenPath,
+  splitSearchPaths,
   toolErrorFromResponse,
 } from "@cortexkit/aft-bridge";
 import type {
@@ -221,41 +223,10 @@ function absoluteSearchPath(cwd: string, target: string): string {
   return isAbsolute(expanded) ? expanded : resolve(cwd, expanded);
 }
 
-async function searchPathExists(cwd: string, target: string): Promise<boolean> {
+function searchPathExists(cwd: string, target: string): boolean {
   const absolute = absoluteSearchPath(cwd, target);
   // The engine asks for a network folder before anything looks at it.
-  if (reachesNetworkShare(absolute, cwd)) return true;
-  try {
-    await stat(absolute);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function splitSearchPathArg(cwd: string, raw: string): Promise<string[]> {
-  if ((await searchPathExists(cwd, raw)) || !/\s/.test(raw)) {
-    return [raw];
-  }
-
-  const fragments = raw.trim().split(/\s+/).filter(Boolean);
-  if (fragments.length < 2) {
-    return [raw];
-  }
-
-  for (const fragment of fragments) {
-    if (await searchPathExists(cwd, fragment)) {
-      return fragments;
-    }
-  }
-  return [raw];
-}
-
-async function bridgeSearchPathArg(cwd: string, paths: string[]): Promise<string[]> {
-  if (paths.length === 1) {
-    return [await resolvePathArg(cwd, paths[0])];
-  }
-  return paths.map((target) => absoluteSearchPath(cwd, target));
+  return reachesNetworkShare(absolute, cwd) || existsSync(absolute);
 }
 
 /**
@@ -1051,18 +1022,29 @@ export function registerHoistedTools(
           const omp = params[OMP_FILESYSTEM_GREP];
           const path = omp?.path ?? params.path;
           if (path) {
-            const targets = Array.isArray(path) ? path : await splitSearchPathArg(extCtx.cwd, path);
-            for (const target of targets) {
+            const targets = Array.isArray(path)
+              ? undefined
+              : splitSearchPaths(path, {
+                  resolve: (target) => absoluteSearchPath(extCtx.cwd, target),
+                  exists: (target) => searchPathExists(extCtx.cwd, target),
+                });
+            const folders =
+              targets?.map((target) => target.folder) ??
+              (path as string[]).map((target) => absoluteSearchPath(extCtx.cwd, target));
+            for (const folder of folders) {
               await assertExternalReadPermission(
                 ctx,
                 extCtx,
-                absoluteSearchPath(extCtx.cwd, target),
+                folder,
                 surface.restrictToProjectRoot,
               );
             }
-            req.path = Array.isArray(path)
-              ? await Promise.all(path.map((target) => resolvePathArg(extCtx.cwd, target)))
-              : await bridgeSearchPathArg(extCtx.cwd, targets);
+            req.path =
+              targets && targets.length > 1
+                ? targets.map((target) => target.path)
+                : await Promise.all(
+                    [path].flat().map((target) => resolvePathArg(extCtx.cwd, target)),
+                  );
           }
           if (omp?.case !== undefined) req.case_sensitive = omp.case;
           if (params.include) req.include = params.include;

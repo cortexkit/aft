@@ -1589,7 +1589,7 @@ struct OutlineFileContentStats {
     lines: Option<usize>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct OutlineFileDiscovery {
     entries_examined: usize,
     files: Vec<String>,
@@ -1755,6 +1755,8 @@ fn handle_outline_files_mode(
     let mut skipped_foreign_mounts = 0usize;
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
+    let mut names_folder = false;
+    let mut named_files = Vec::new();
 
     for target in targets {
         capture::next_files_target();
@@ -1773,6 +1775,8 @@ fn handle_outline_files_mode(
             Err(response) if multiple_targets && response.data["code"] == "denied_floor" => {
                 capture::files_problem(false);
                 skipped_files.push(SkippedFile::new(&target, "denied_floor"));
+                // Its kind stays unknown, so it can't make this a files-only call.
+                names_folder = true;
                 continue;
             }
             Err(response) => return response,
@@ -1783,16 +1787,52 @@ fn handle_outline_files_mode(
             return refusal;
         }
 
-        if crate::bounded_io::metadata(&dir_path).is_err() {
+        let Ok(metadata) = crate::bounded_io::metadata(&dir_path) else {
             return outline_directory_not_found(&req.id, &target);
+        };
+        if multiple_targets && metadata.is_file() {
+            // A file named beside folders gets one row, unless a folder before
+            // it already listed it.
+            let already_listed = file_entries
+                .iter()
+                .any(|entry: &OutlineFileEntry| entry.absolute_path == dir_path);
+            let parent = dir_path.parent().unwrap_or(&dir_path);
+            let display_root = project_root.as_deref().unwrap_or(parent);
+            let discovery = OutlineFileDiscovery {
+                files: (!already_listed)
+                    .then(|| dir_path.to_string_lossy().into_owned())
+                    .into_iter()
+                    .collect(),
+                ..OutlineFileDiscovery::default()
+            };
+            capture::files_group(&dir_path, &discovery);
+            let files_before = file_entries.len();
+            let root = append_outline_directory_tree(
+                parent,
+                display_root,
+                discovery,
+                ctx,
+                true,
+                &mut file_entries,
+                &mut directory_nodes,
+            );
+            capture::files_group_range(
+                root,
+                directory_nodes.len(),
+                files_before..file_entries.len(),
+            );
+            tree_roots.push(root);
+            named_files.push(dir_path);
+            continue;
         }
-        if !crate::bounded_io::metadata(&dir_path).is_ok_and(|m| m.is_dir()) {
+        if !metadata.is_dir() {
             return Response::error(
                 &req.id,
                 "invalid_request",
                 "files mode requires a directory target",
             );
         }
+        names_folder = true;
 
         let display_root = if multiple_targets {
             project_root.as_deref().unwrap_or(&dir_path)
@@ -1816,6 +1856,10 @@ fn handle_outline_files_mode(
                 Err(response) => return response,
             }
         }
+        // A file named on its own before this folder keeps its one row.
+        let admitted = admitted_files.len();
+        admitted_files.retain(|file| !named_files.iter().any(|named| named == Path::new(file)));
+        let listed_before = admitted_files.len() < admitted;
         discovery.files = admitted_files;
         entries_examined += discovery.entries_examined;
         walk_truncated |= discovery.walk_truncated;
@@ -1854,13 +1898,20 @@ fn handle_outline_files_mode(
             directory_nodes.len(),
             files_before..file_entries.len(),
         );
-        if file_entries.len() == files_before {
+        if file_entries.len() == files_before && !listed_before {
             empty_targets.push(format!(
                 "0 files under {} ({empty_reason})\n",
                 display_path(&dir_path, &target, project_root.as_deref())
             ));
         }
         tree_roots.push(root);
+    }
+    if !names_folder {
+        return Response::error(
+            &req.id,
+            "invalid_request",
+            "files mode requires a directory target",
+        );
     }
 
     // Keep reporting gaps for other downloaded grammars even in rolled-up rows.
@@ -7913,6 +7964,47 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         }))
         .unwrap();
         handle_outline(&req, &ctx)
+    }
+
+    #[test]
+    fn files_mode_lists_named_files_beside_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("tests/c_test.rs"), "fn c() {}\n").unwrap();
+        let ctx = restricted_outline_context(&root);
+        let outline = |targets: &[&str]| {
+            let targets = targets.iter().map(|t| root.join(t)).collect::<Vec<_>>();
+            let req: RawRequest = serde_json::from_value(serde_json::json!({
+                "id":"mixed", "command":"outline", "target":targets, "files":true,
+            }))
+            .unwrap();
+            handle_outline(&req, &ctx)
+        };
+        // Whatever the order, each file is listed once, also when a folder of
+        // the call holds it.
+        for targets in [
+            ["src", "tests/c_test.rs", "src/a.rs"],
+            ["src/a.rs", "tests/c_test.rs", "src"],
+        ] {
+            let response = outline(&targets);
+            assert!(response.success, "{response:?}");
+            let paths = response.data["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(paths, ["src/a.rs", "src/b.rs", "tests/c_test.rs"]);
+            assert_eq!(response.data["complete"], true, "{response:?}");
+        }
+        assert_eq!(
+            outline(&["src/a.rs", "src/b.rs"]).data["message"],
+            "files mode requires a directory target"
+        );
     }
 
     #[test]

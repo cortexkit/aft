@@ -2134,7 +2134,7 @@ fn batch_no_op_overlap_does_not_block_real_change() {
 }
 
 #[test]
-fn batch_all_no_op_preserves_preview_and_no_change_response() {
+fn batch_of_only_identical_edits_succeeds_without_writing() {
     let mut aft = AftProcess::spawn();
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("identity.txt");
@@ -2159,12 +2159,8 @@ fn batch_all_no_op_preserves_preview_and_no_change_response() {
     req["id"] = serde_json::json!("identity-apply");
     req["preview"] = serde_json::json!(false);
     let resp = aft.send(&serde_json::to_string(&req).unwrap());
-    assert_eq!(resp["success"], false, "{resp:?}");
-    assert_eq!(resp["code"], "no_change");
-    assert_eq!(
-        resp["message"],
-        "No change: the replacement is identical to the existing text."
-    );
+    assert_eq!(resp["success"], true, "{resp:?}");
+    assert_eq!(resp["nothing_written"], true, "{resp:?}");
     assert_eq!(fs::read_to_string(&target).unwrap(), original);
     assert!(aft.shutdown().success());
 }
@@ -2858,7 +2854,8 @@ exit 0
 // ============================================================================
 // no_op honest reporting tests (v0.27.1, GitHub #45)
 //
-// Identity edits fail before mutation; real changes retain diff information.
+// Identity edits succeed without writing; an identical write is still refused;
+// real changes retain diff information.
 // ============================================================================
 
 #[test]
@@ -2879,11 +2876,8 @@ fn edit_match_no_op_when_old_string_equals_new_string() {
     });
     let resp = aft.send(&serde_json::to_string(&req).unwrap());
 
-    assert_eq!(
-        resp["success"], false,
-        "identity edit should be rejected: {resp:?}"
-    );
-    assert_eq!(resp["code"], "no_change");
+    assert_eq!(resp["success"], true, "{resp:?}");
+    assert_eq!(resp["nothing_written"], true, "{resp:?}");
 
     // File should genuinely be unchanged on disk
     assert_eq!(fs::read(&target).unwrap(), original);

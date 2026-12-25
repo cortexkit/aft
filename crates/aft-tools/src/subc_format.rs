@@ -7,7 +7,11 @@ use std::sync::Arc;
 use crate::protocol::Response;
 use serde_json::Value;
 
+mod argument_notes;
 mod denied_note;
+pub(crate) use argument_notes::prepend_argument_notes;
+pub use argument_notes::ArgumentNotes;
+use argument_notes::*;
 use denied_note::{prepend_callgraph_skipped_denied, with_denied_note};
 
 const MAX_UNCHECKED_FILES_IN_FOOTER: usize = 10;
@@ -78,6 +82,7 @@ pub struct FormatContext {
     pub bash_code_search_hint: Option<BashCodeSearchHint>,
     #[doc(hidden)]
     pub runner_notice: Option<Arc<dyn CodeSearchNotice>>,
+    pub argument_notes: ArgumentNotes,
 }
 
 /// Native shell guidance facts carried with a deferred call's render context.
@@ -178,6 +183,7 @@ impl Default for FormatContext {
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
+            argument_notes: Default::default(),
         }
     }
 }
@@ -198,6 +204,7 @@ impl FormatContext {
         context.host_tool_names = self.host_tool_names.clone();
         context.bash_code_search_hint = self.bash_code_search_hint.clone();
         context.runner_notice = self.runner_notice.clone();
+        context.argument_notes = self.argument_notes.for_call(bare_name, arguments);
         if bare_name == "move" {
             context.move_file_arg = move_string_arg_for_call(bare_name, arguments, "path");
         }
@@ -230,41 +237,8 @@ impl FormatContext {
             host_tool_names: None,
             bash_code_search_hint: None,
             runner_notice: None,
+            argument_notes: Default::default(),
         }
-    }
-}
-
-fn bash_output_mode_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "bash_status" {
-        return None;
-    }
-    let obj = arguments.get("params").unwrap_or(arguments).as_object()?;
-    obj.get("output_mode")
-        .or_else(|| obj.get("outputMode"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn agent_specified_read_range(arguments: &Value) -> bool {
-    let Some(obj) = arguments.as_object() else {
-        return false;
-    };
-    obj.contains_key("startLine")
-        || obj.contains_key("endLine")
-        || obj.contains_key("offset")
-        || obj.contains_key("limit")
-}
-
-fn outline_mode_for_call(bare_name: &str, arguments: &Value, _project_root: &Path) -> OutlineMode {
-    if bare_name == "outline"
-        && arguments
-            .get("files")
-            .and_then(crate::subc_translate::model_boolean)
-            == Some(true)
-    {
-        OutlineMode::Files
-    } else {
-        OutlineMode::Text
     }
 }
 
@@ -284,78 +258,6 @@ fn executed_outline_mode(data: &Value) -> OutlineMode {
     } else {
         OutlineMode::Text
     }
-}
-
-fn callgraph_op_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "callgraph" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("op"))
-        .and_then(Value::as_str)
-        .filter(|op| !op.is_empty())
-        .map(str::to_string)
-}
-
-fn callgraph_include_unresolved_for_call(bare_name: &str, arguments: &Value) -> bool {
-    if bare_name != "callgraph" {
-        return false;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("includeUnresolved"))
-        .is_some_and(coerce_boolean)
-}
-
-fn zoom_target_label_for_call(bare_name: &str, arguments: &Value) -> Option<String> {
-    if bare_name != "zoom" {
-        return None;
-    }
-    let obj = arguments.as_object()?;
-    obj.get("batch")
-        .and_then(Value::as_array)
-        .filter(|entries| entries.len() == 1)
-        .and_then(|entries| entries[0].get("target"))
-        .or_else(|| obj.get("target"))
-        .or_else(|| obj.get("path"))
-        .or_else(|| obj.get("filePath"))
-        .or_else(|| obj.get("url"))
-        .and_then(Value::as_str)
-        .filter(|label| !label.is_empty())
-        .map(str::to_string)
-}
-
-fn ast_replace_dry_run_for_call(bare_name: &str, arguments: &Value) -> bool {
-    if bare_name != "ast_replace" {
-        return false;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get("dryRun").or_else(|| obj.get("dry_run")))
-        .is_some_and(coerce_boolean)
-}
-
-fn move_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "move" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-fn safety_string_arg_for_call(bare_name: &str, arguments: &Value, key: &str) -> Option<String> {
-    if bare_name != "safety" {
-        return None;
-    }
-    arguments
-        .as_object()
-        .and_then(|obj| obj.get(key))
-        .and_then(Value::as_str)
-        .map(str::to_string)
 }
 
 fn coerce_boolean(value: &Value) -> bool {
@@ -1567,6 +1469,9 @@ fn format_edit_response(data: &Value) -> String {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+    }
+    if data.get("nothing_written").and_then(Value::as_bool) == Some(true) {
+        return "No change: the new text equals the old one. Nothing was written.".to_string();
     }
     let mut result = format_edit_summary(data);
     append_ignored_files(&mut result, data);

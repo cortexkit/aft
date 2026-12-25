@@ -453,12 +453,29 @@ fn identity_edits_preserve_mtime_and_undo_history() {
     ];
     for (label, tool, arguments) in cases {
         let response = send_tool_call(&mut aft, label, tool, arguments, false);
-        assert_eq!(response["success"], false, "{label}: {response:#}");
-        assert_eq!(response["code"], "no_change", "{label}: {response:#}");
-        assert!(response["message"].as_str().unwrap().contains("No change"));
+        if tool == "edit" {
+            assert_eq!(response["success"], true, "{label}: {response:#}");
+            assert_eq!(
+                response["text"],
+                "No change: the new text equals the old one. Nothing was written.",
+                "{label}"
+            );
+        } else {
+            assert_eq!(response["success"], false, "{label}: {response:#}");
+            assert_eq!(response["code"], "no_change", "{label}: {response:#}");
+        }
         assert_eq!(fs::read_to_string(&path).unwrap(), body);
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_no_undo_entry(&mut aft, label, &path);
+    }
+    // Equal texts don't stand in for finding the old one the way an edit must.
+    for (label, old, code) in [
+        ("missing", "return 2", "batch_edit_failed"),
+        ("ambiguous", "i", "ambiguous_match"),
+    ] {
+        let edits = json!({"path": "identity.ts", "edits": [{"oldString": old, "newString": old}]});
+        let response = send_tool_call(&mut aft, label, "edit", edits, false);
+        assert_eq!(response["code"], code, "{label}: {response:#}");
     }
     let append = aft.send(
         &json!({
@@ -470,6 +487,27 @@ fn identity_edits_preserve_mtime_and_undo_history() {
     assert_eq!(append["code"], "no_change");
     assert_no_undo_entry(&mut aft, "empty-append", &path);
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+    assert!(aft.shutdown().success());
+}
+
+#[test]
+fn a_batch_applies_its_real_edits_beside_an_identical_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.txt");
+    fs::write(&path, "alpha\nbeta\n").unwrap();
+    let mut aft = AftProcess::spawn();
+    assert_eq!(aft.configure(dir.path())["success"], true);
+    let edits = json!({"path": "mixed.txt", "edits": [
+        {"oldString": "alpha", "newString": "alpha"},
+        {"oldString": "beta", "newString": "gamma"},
+    ]});
+    let response = send_tool_call(&mut aft, "mixed", "edit", edits, false);
+    assert_eq!(response["success"], true, "{response:#}");
+    assert!(!response["text"]
+        .as_str()
+        .unwrap()
+        .contains("Nothing was written"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
     assert!(aft.shutdown().success());
 }
 
