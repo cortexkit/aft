@@ -642,14 +642,12 @@ impl BgTaskRegistry {
                 snapshot.kill_state_warning = saves.into_warning();
                 return Ok(snapshot);
             }
-            return self
-                .kill_remote_task_with_saves(
-                    &task,
-                    saves,
-                    reply_kill && !resource_kill,
-                    person_stop,
-                )
-                .map_err(RegistryError::from);
+            return self.kill_remote_task_with_saves(
+                &task,
+                saves,
+                reply_kill && !resource_kill,
+                person_stop,
+            );
         }
         let mut terminalized = false;
         let mut kill_signaled = false;

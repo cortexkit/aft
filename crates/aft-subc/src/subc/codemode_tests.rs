@@ -204,9 +204,9 @@ fn tool_output_cap_codemode_uses_the_owning_sessions_output_scope() {
 }
 
 #[test]
-fn codemode_call_to_tool_without_codemode_is_refused_call_mode_unsupported() {
+fn codemode_call_to_unserved_tool_is_refused_call_mode_unsupported() {
     let f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
-    let body = call("bash_watch", json!({"taskId": "absent"}));
+    let body = call("no_such_tool", json!({}));
     let error = refusal(admit(&f.routes, channel(9), Some(&body)));
     assert_eq!(
         error.code,
@@ -214,8 +214,16 @@ fn codemode_call_to_tool_without_codemode_is_refused_call_mode_unsupported() {
     );
     assert_eq!(
         error.detail,
-        Some(json!({"tool": "bash_watch", "mode": "codemode"}))
+        Some(json!({"tool": "no_such_tool", "mode": "codemode"}))
     );
+}
+
+#[test]
+fn codemode_bash_watch_runs_as_the_programs_owner() {
+    let f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
+    let body = call("bash_watch", json!({"taskId": "absent"}));
+    let effective = owner(admit(&f.routes, channel(9), Some(&body)));
+    assert_eq!(effective.session, "head-a-session");
 }
 
 #[test]

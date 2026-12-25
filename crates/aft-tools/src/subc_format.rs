@@ -1448,7 +1448,10 @@ fn format_bash_kill(data: &Value) -> String {
     let task_id = bash_task_id(data);
     let status = data.get("status").and_then(Value::as_str);
     let remote_cancel = data.get("remote_cancel").and_then(Value::as_str);
-    let mut outcome = if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
+    let cancel_pending = data.get("cancel_pending").and_then(Value::as_str);
+    let mut outcome = if let Some(pending) = cancel_pending {
+        pending.to_owned()
+    } else if data.get("kill_signaled").and_then(Value::as_bool) == Some(true) {
         let reached = data
             .get("kill_reached")
             .and_then(Value::as_u64)

@@ -349,6 +349,7 @@ fn catalog_inner(
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
         head.local_secrets = local_secrets_for_catalog(ctx, identity, &preset)?;
         head.saved_outputs = identity.saved_output_route().is_some();
+        head.program = identity.call_mode == subc_protocol::call_mode::CallMode::Codemode;
         head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
             && super::consent::sandbox_escape::offered(ctx, identity);
         // A runner head's hashline catalog needs a record to decode later edits.

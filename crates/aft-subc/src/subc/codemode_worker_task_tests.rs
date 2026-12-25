@@ -449,10 +449,6 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
                 assert!(!read.data.to_string().contains("worker-output"), "{read:?}");
             }
         });
-        // bash_watch is offered only to Classic routes, not code-mode programs.
-        if route.call_mode == subc_protocol::call_mode::CallMode::Codemode {
-            continue;
-        }
         let wake = crate::pending_response::DeferredResponseWake::default();
         let _wake = wake.install();
         let watch = with_route(route, || {

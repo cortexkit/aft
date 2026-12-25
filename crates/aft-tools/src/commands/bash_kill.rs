@@ -1,3 +1,4 @@
+use crate::bash_background::registry::RegistryError;
 use crate::commands::bash_status::format_unknown_polled_task_message;
 
 pub(crate) mod capture;
@@ -100,9 +101,20 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
         _ => {},
     }
     let warning_text = (!warnings.is_empty()).then(|| warnings.join("\n"));
+    // The stop request is on its way to the build server. That is what the
+    // caller asked for, so it is no error, although the job may still run.
+    let (result, cancel_pending) = match result {
+        Err(RegistryError::CancelPending { message, snapshot }) => {
+            (Ok((*snapshot, true)), Some(message))
+        }
+        other => (other, None),
+    };
     match result {
         Ok((snapshot, same_session)) => {
             let mut data = json!(snapshot);
+            if let Some(message) = cancel_pending {
+                data["cancel_pending"] = json!(message);
+            }
             capture::store(snapshot, same_session);
             if let Some(warning) = &warning_text {
                 data["bot_write_revocation_warning"] = json!(warning);

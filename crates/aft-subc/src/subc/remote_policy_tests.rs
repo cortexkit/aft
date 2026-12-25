@@ -1136,6 +1136,22 @@ mod catalog_preset_tests {
     }
 
     #[test]
+    fn a_program_is_offered_bash_watch() {
+        for attributes in [
+            json!({"agent_id":"head-a", "run_id":"run-1"}),
+            json!({"on_behalf_of_agent":"head-a", "run_id":"run-1"}),
+        ] {
+            let f = fixture(Some("ephemeral"), attributes, true);
+            let answer = catalog(json!({}), &f.route, &f.ctx).unwrap();
+            let watch = tool(&answer, "bash_watch").expect("a program can wait for a command");
+            assert_eq!(watch["modes"], json!(["classic", "codemode"]));
+        }
+        let head = fixture(None, json!({}), false);
+        let answer = catalog(json!({}), &head.route, &head.ctx).unwrap();
+        assert!(tool(&answer, "bash_watch").is_none());
+    }
+
+    #[test]
     fn presetless_worker_runon_requires_user_switch_and_its_frozen_policy() {
         for head_enabled in [false, true] {
             for worker_enabled in [None, Some(false), Some(true)] {

@@ -214,6 +214,12 @@ pub enum RegistryError {
     StartupDeadline(String),
     /// The process was created, so the command may have run before AFT gave up.
     AfterStart(String),
+    /// AFT asked the build server to stop the job, and the server has not
+    /// confirmed yet. `snapshot` is the task as it was when the wait ended.
+    CancelPending {
+        message: String,
+        snapshot: Box<BgTaskSnapshot>,
+    },
     Operation(String),
 }
 
@@ -230,6 +236,7 @@ impl std::fmt::Display for RegistryError {
             Self::TaskLimit(message)
             | Self::StartupDeadline(message)
             | Self::AfterStart(message)
+            | Self::CancelPending { message, .. }
             | Self::Operation(message) => f.write_str(message),
         }
     }
