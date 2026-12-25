@@ -166,6 +166,7 @@ pub(super) fn build_credentials_profile(
     profile.writable_roots = writable;
     profile.writable_files = files;
     profile.write_deny_nested = folders.denies;
+    profile.saved_grants = policy.grants;
     Ok(profile)
 }
 
