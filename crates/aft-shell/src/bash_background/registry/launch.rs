@@ -759,6 +759,7 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            settings_watch: aft_base::settings_notes::take_command(),
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
@@ -881,6 +882,9 @@ impl BgTaskRegistry {
         drop(_admission);
         #[cfg(test)]
         self.wait_before_bootstrap_release_for_test(&task_id);
+        if let Some(watch) = &task.settings_watch {
+            watch.starts();
+        }
         let released = {
             let mut state = task
                 .lock_state()
@@ -1171,6 +1175,10 @@ impl BgTaskRegistry {
         layout_cleanup.disarm();
         self.dual_write_task(&paths, &metadata);
 
+        let settings_watch = aft_base::settings_notes::take_command();
+        if let Some(watch) = &settings_watch {
+            watch.starts();
+        }
         let mut spawned_pgid = None;
         let spawned = loop {
             // Attach may choose sampling; publish that policy before opening the gate.
@@ -1328,6 +1336,7 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files: crate::bash_changed_files::current(),
+            settings_watch,
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(project_controls),
             completion_secrets: Mutex::new(Some(completion_secrets.values)),
@@ -1437,6 +1446,10 @@ impl BgTaskRegistry {
 
         drop(_admission);
         if defer_bootstrap {
+            // The command itself starts only now.
+            if let Some(watch) = &task.settings_watch {
+                watch.starts();
+            }
             let released = {
                 let mut state = task
                     .lock_state()

@@ -1,5 +1,6 @@
 use super::*;
 use aft_base::settings_approval::SettingsApproval;
+use aft_base::settings_notes::Outlet;
 
 #[derive(Default)]
 pub(super) struct WatcherGap {
@@ -16,6 +17,7 @@ pub(super) struct WatcherGap {
 pub(super) struct SubcConnection {
     file: parking_lot::RwLock<Option<PathBuf>>,
     settings_approval: parking_lot::RwLock<Option<Arc<dyn SettingsApproval>>>,
+    settings_notes: parking_lot::RwLock<Option<Arc<dyn Outlet>>>,
 }
 
 impl App {
@@ -30,6 +32,20 @@ impl App {
     #[doc(hidden)]
     pub fn settings_approval(&self) -> Option<Arc<dyn SettingsApproval>> {
         self.subc_connection.settings_approval.read().clone()
+    }
+
+    /// Set by the module connection for as long as it lasts, if the service
+    /// takes notes about who changed a settings file.
+    #[doc(hidden)]
+    pub fn set_settings_notes(&self, outlet: Option<Arc<dyn Outlet>>) {
+        *self.subc_connection.settings_notes.write() = outlet;
+    }
+
+    /// Where notes about changed settings files go. `None` when nobody takes
+    /// them.
+    #[doc(hidden)]
+    pub fn settings_notes(&self) -> Option<Arc<dyn Outlet>> {
+        self.subc_connection.settings_notes.read().clone()
     }
 
     #[doc(hidden)]

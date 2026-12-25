@@ -850,7 +850,9 @@ pub fn handle_delete_deferred_with_restriction(
     // protected paths that a search left out stays behind: the code that puts
     // it into a reply has already run by then.
     let fence = crate::context::confinement::capture().without_floor_disclosure();
+    let settings_notes = aft_base::settings_notes::share();
     std::thread::spawn(move || {
+        let _settings_notes = settings_notes.install();
         let _names = reply_names.enter();
         let writer = crate::concurrent_change::WriteScope::enter(writer);
         let _io = crate::bounded_io::enter(io_budget);
@@ -1170,10 +1172,14 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     })?;
     crate::edit::remote_links::check_at(directory.as_raw_fd(), &name, path)
         .map_err(UnlinkError::Io)?;
+    let watched = aft_base::settings_notes::watch(path);
     // SAFETY: `directory` is an open descriptor for the whole call and `name`
     // is a NUL-terminated single path component.
     if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
         return Err(UnlinkError::Io(std::io::Error::last_os_error()));
+    }
+    if let Some(watched) = watched {
+        watched.removed();
     }
     Ok(())
 }
@@ -1231,8 +1237,12 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeUnlink);
     crate::edit::remote_links::check_open(&entry, path).map_err(UnlinkError::Io)?;
+    let watched = aft_base::settings_notes::watch(path);
     dispose(&entry).map_err(UnlinkError::Io)?;
     drop(entry);
+    if let Some(watched) = watched {
+        watched.removed();
+    }
     Ok(())
 }
 

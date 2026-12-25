@@ -749,6 +749,7 @@ impl BgTaskRegistry {
             #[cfg(unix)]
             provider_preflight: Mutex::new(None),
             changed_files,
+            settings_watch: None,
             #[cfg(target_os = "linux")]
             control_rollback: Mutex::new(
                 metadata

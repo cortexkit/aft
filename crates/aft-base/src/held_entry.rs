@@ -11,6 +11,10 @@
 //! folder, and any folder above it, while a handle to it is open that does not
 //! share deletion. So there the open handle keeps the whole path in place, and
 //! the usual calls by path act on the folder that was compared.
+//!
+//! What a call does here to a CortexKit settings file is written down (see
+//! [`crate::settings_notes`]). Writing content is the exception, because this
+//! module doesn't see the content: the caller has to do it.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -20,6 +24,7 @@ use std::sync::Arc;
 
 use crate::call_places::{self, plain, refused};
 use crate::pinned_dir::PinnedDir;
+use crate::settings_notes;
 
 /// A name in a folder that stays open for as long as this value lives. The
 /// name need not exist.
@@ -208,6 +213,36 @@ impl HeldEntry {
         }
     }
 
+    /// Remove the file or link at this name.
+    pub fn remove_file(&self) -> io::Result<()> {
+        let removed = settings_notes::watch(&self.location());
+        self.unlink()?;
+        if let Some(removed) = removed {
+            removed.removed();
+        }
+        Ok(())
+    }
+
+    /// Give the file at this name the name `to` as well.
+    pub fn hard_link(&self, to: &Self) -> io::Result<()> {
+        let linking = settings_notes::watch_move(&self.location(), &to.location());
+        self.link_as(to)?;
+        if let Some(linking) = linking {
+            linking.linked();
+        }
+        Ok(())
+    }
+
+    /// Create a link at this name that holds the text `target`.
+    pub fn create_link(&self, target: &Path, target_is_folder: bool) -> io::Result<()> {
+        let linked = settings_notes::watch(&self.location());
+        self.link_to(target, target_is_folder)?;
+        if let Some(linked) = linked {
+            linked.became_link();
+        }
+        Ok(())
+    }
+
     /// Flush the folder, so that a new or replaced name survives a crash.
     pub fn sync_folder(&self) {
         let _ = crate::durability::sync_immediately(
@@ -252,6 +287,15 @@ impl HeldEntry {
 
     /// Rename to `to` in one step. Fails if something stands there.
     pub fn rename_new(&self, to: &Self) -> io::Result<()> {
+        let moving = settings_notes::watch_move(&self.location(), &to.location());
+        self.rename_to_new(to)?;
+        if let Some(moving) = moving {
+            moving.moved();
+        }
+        Ok(())
+    }
+
+    fn rename_to_new(&self, to: &Self) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return crate::cross_volume::flagged_rename(&self.place()?, &to.place()?);
         #[cfg(windows)]
@@ -373,8 +417,7 @@ impl HeldEntry {
         done(unsafe { libc::mkdirat(folder, name.as_ptr(), mode.unwrap_or(0o777) as libc::mode_t) })
     }
 
-    /// Remove the file or link at this name.
-    pub fn remove_file(&self) -> io::Result<()> {
+    fn unlink(&self) -> io::Result<()> {
         self.place()?.unlink(0)
     }
 
@@ -388,13 +431,11 @@ impl HeldEntry {
         self.place()?.rename_over(&to.place()?)
     }
 
-    /// Give the file at this name the name `to` as well.
-    pub fn hard_link(&self, to: &Self) -> io::Result<()> {
+    fn link_as(&self, to: &Self) -> io::Result<()> {
         self.place()?.hard_link(&to.place()?)
     }
 
-    /// Create a link at this name that holds the text `target`.
-    pub fn create_link(&self, target: &Path, _target_is_folder: bool) -> io::Result<()> {
+    fn link_to(&self, target: &Path, _target_is_folder: bool) -> io::Result<()> {
         let (folder, name) = self.at()?;
         let target = crate::pinned_dir::os_cstring(target.as_os_str())?;
         // SAFETY: the folder is open and both strings are NUL-terminated.
@@ -536,8 +577,7 @@ impl HeldEntry {
         std::fs::create_dir(self.location())
     }
 
-    /// Remove the file or link at this name.
-    pub fn remove_file(&self) -> io::Result<()> {
+    fn unlink(&self) -> io::Result<()> {
         std::fs::remove_file(self.location())
     }
 
@@ -551,14 +591,12 @@ impl HeldEntry {
         crate::fs_lock::rename_over(&self.location(), &to.location())
     }
 
-    /// Give the file at this name the name `to` as well.
-    pub fn hard_link(&self, to: &Self) -> io::Result<()> {
+    fn link_as(&self, to: &Self) -> io::Result<()> {
         std::fs::hard_link(self.location(), to.location())
     }
 
-    /// Create a link at this name that holds the text `target`.
     #[cfg(windows)]
-    pub fn create_link(&self, target: &Path, target_is_folder: bool) -> io::Result<()> {
+    fn link_to(&self, target: &Path, target_is_folder: bool) -> io::Result<()> {
         if target_is_folder {
             std::os::windows::fs::symlink_dir(target, self.location())
         } else {
@@ -568,7 +606,7 @@ impl HeldEntry {
 
     /// Links can't be created on this system.
     #[cfg(not(windows))]
-    pub fn create_link(&self, _target: &Path, _target_is_folder: bool) -> io::Result<()> {
+    fn link_to(&self, _target: &Path, _target_is_folder: bool) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 

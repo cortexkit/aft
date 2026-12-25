@@ -9,6 +9,8 @@
 //! function here does nothing, and none of them returns anything the scanner
 //! decides on, so the scan before `bash` and the scan of a report are the same.
 //!
+//! [`places_of`] listens to a scan that does ask a person, for the places alone.
+//!
 //! The one way a report acts on the scan is its time limit: [`checkpoint`]
 //! ends the scan by unwinding, and [`scan`] catches that.
 
@@ -141,6 +143,30 @@ struct Collector {
 thread_local! {
     static COLLECTOR: RefCell<Option<Collector>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PLACES: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// Run `scan`, a scan that asks a person, and also return the places that it
+/// checks, with their links followed. A name that a wildcard matched comes as
+/// its own place.
+pub fn places_of<T>(scan: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    struct Restore(Option<Vec<PathBuf>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACES.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACES.replace(Some(Vec::new())));
+    let result = scan();
+    (result, PLACES.take().unwrap_or_default())
+}
+
+fn note_place(path: &Path) {
+    PLACES.with_borrow_mut(|places| {
+        if let Some(places) = places.as_mut().filter(|places| places.len() < MAX_INSIDE) {
+            places.push(path.to_owned());
+        }
+    });
 }
 
 /// The payload that unwinds a scan which a report ends.
@@ -601,6 +627,7 @@ pub(super) fn links_below(root: &Path, links: &[PathBuf]) {
 /// reads or writes it.
 pub(super) fn place(path: &Path, operation: AccessOperation, kind: GrantKind) {
     checkpoint();
+    note_place(path);
     if !active() {
         return;
     }
@@ -617,6 +644,7 @@ fn is_folder(path: &Path) -> bool {
 /// The scan knows that an unreadable line names `path`, but not what for.
 pub(super) fn unknown_use(path: &Path) {
     checkpoint();
+    note_place(path);
     with(|report| {
         if report.unknown_uses.len() <= MAX_ENTRIES {
             report.unknown_uses.push(path.to_owned());

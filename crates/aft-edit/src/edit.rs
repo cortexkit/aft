@@ -79,7 +79,7 @@ pub mod finished_file;
 mod windows_replace;
 
 use aft_base::held_entry::HeldEntry;
-use aft_base::settings_approval;
+use aft_base::{settings_approval, settings_notes};
 
 /// How [`atomic_write_source`] stored the new bytes.
 
@@ -189,7 +189,25 @@ enum SourceWriteTarget<'a> {
     CreateNew { moved_from: &'a Path },
 }
 
+/// Write `bytes`, and note the change if `path` is a CortexKit settings file.
+/// A write that fails gives no note: the old content is still there or back, or
+/// nobody can tell what the file holds.
 fn atomic_write_source_to(
+    path: &Path,
+    bytes: &[u8],
+    restore_mode: Option<u32>,
+    target: SourceWriteTarget<'_>,
+    writer: impl FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<SourceWriteOutcome> {
+    let watched = settings_notes::watch(path);
+    let written = replace_or_rewrite(path, bytes, restore_mode, target, writer)?;
+    if let Some(watched) = watched {
+        watched.wrote(bytes);
+    }
+    Ok(written)
+}
+
+fn replace_or_rewrite(
     path: &Path,
     bytes: &[u8],
     mut restore_mode: Option<u32>,
