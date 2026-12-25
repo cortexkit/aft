@@ -1,0 +1,1 @@
+- `ck doctor` says what Linux without bubblewrap leaves open: a command can start programs outside its limits, so it can also reach your saved keys.

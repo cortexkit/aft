@@ -205,7 +205,7 @@ fn describe(problem: Problem, system: System) -> Vec<Finding> {
         super::finding(
             "sandbox.weaker_effect",
             Severity::Warning,
-            "Keys and passwords in files stay closed, but a command can use your SSH or GPG agent, and a worker's command can change CortexKit's own files.",
+            "A command can start programs outside its limits. So it can also reach your saved keys and passwords, and CortexKit's own files.",
             Vec::new(),
         ),
     ];
@@ -319,7 +319,7 @@ fn restricted_ubuntu(os_release: &str, restriction: &str) -> bool {
 mod tests {
     use super::*;
 
-    const EFFECT: &str = "Keys and passwords in files stay closed, but a command can use your SSH or GPG agent, and a worker's command can change CortexKit's own files.";
+    const EFFECT: &str = "A command can start programs outside its limits. So it can also reach your saved keys and passwords, and CortexKit's own files.";
 
     fn ubuntu(restricted_ubuntu: bool) -> System {
         System {
