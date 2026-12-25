@@ -167,14 +167,8 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
         absolute = std::path::absolute(named)?;
         &absolute
     };
-    match real_locations(named, file) {
-        Ok(locations)
-            if locations
-                .iter()
-                .all(|location| places.admits_read(named, location)) =>
-        {
-            Ok(())
-        }
+    match real_location(named, file) {
+        Ok(location) if places.admits_read(named, &location) => Ok(()),
         _ => Err(refused(named)),
     }
 }
@@ -213,9 +207,8 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     io::read_to_string(open(path.as_ref())?)
 }
 
-/// Where the opened file really is. Almost always this is one location; every
-/// one that is returned has to be admitted.
-fn real_locations(named: &Path, file: &File) -> io::Result<Vec<PathBuf>> {
+/// Where the opened file really is.
+fn real_location(named: &Path, file: &File) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -223,31 +216,34 @@ fn real_locations(named: &Path, file: &File) -> io::Result<Vec<PathBuf>> {
         // macOS answers with any of the names that a file with several hard
         // links has, not always with the one that was opened.
         if cfg!(target_os = "macos") && metadata.nlink() > 1 {
-            return name_through_folder(named, &metadata).map(|location| vec![location]);
+            return name_through_folder(named, &metadata);
         }
         let location = crate::task_temp_reads::opened_location(file)?;
-        let mut locations = Vec::with_capacity(2);
         // Linux adds this to the name of a file that was removed or replaced
         // after it was opened. A file can also really be called that.
         #[cfg(target_os = "linux")]
         if let Some(name) =
             std::os::unix::ffi::OsStrExt::as_bytes(location.as_os_str()).strip_suffix(b" (deleted)")
         {
-            use std::os::unix::ffi::OsStrExt;
-            locations.push(PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+            let is_its_name = std::fs::symlink_metadata(&location)
+                .is_ok_and(|found| (found.dev(), found.ino()) == (metadata.dev(), metadata.ino()));
+            if !is_its_name {
+                return Ok(PathBuf::from(
+                    <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name),
+                ));
+            }
         }
-        locations.push(location);
-        Ok(locations)
+        Ok(location)
     }
     #[cfg(windows)]
     {
         let _ = named;
-        crate::task_temp_reads::opened_location(file).map(|location| vec![plain(&location)])
+        crate::task_temp_reads::opened_location(file).map(|location| plain(&location))
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
-        Ok(vec![named.to_path_buf()])
+        Ok(named.to_path_buf())
     }
 }
 
@@ -261,7 +257,8 @@ fn name_through_folder(named: &Path, opened: &std::fs::Metadata) -> io::Result<P
     if entry.identity()? != (opened.dev(), opened.ino()) {
         return Err(refused(named));
     }
-    Ok(entry.location())
+    // Resolving a path keeps the second name of the data volume on macOS.
+    Ok(plain(&entry.location()))
 }
 
 /// `location`, as the operating system reports it for a handle, in the form

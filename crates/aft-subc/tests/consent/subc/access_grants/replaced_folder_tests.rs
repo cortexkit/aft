@@ -1,49 +1,12 @@
 //! A folder that is replaced by a link after a tool checked its path. The tool
 //! must neither read nor change what the link leads to.
+use super::spelled_paths::call;
 use super::*;
 use aft_base::call_places::test_hook::{before, is_waiting, Step};
-use aft_engine::protocol::{RawRequest, Response};
 use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
 
 const SECRET: &str = "def SECRET_NAME():\n    return 'SECRET'\n";
 const HARMLESS: &str = "def harmless():\n    return 'before'\n";
-
-fn call(ctx: &AppContext, route: &RouteIdentity, command: &str, mut params: Value) -> Response {
-    use aft_tools::commands as c;
-    let _io = crate::fixture_io::enter();
-    params["id"] = json!("replaced");
-    params["command"] = json!(command);
-    params["session_id"] = json!(route.session);
-    let req: RawRequest = serde_json::from_value(params).unwrap();
-    call_policy::with_tool_call_policy(
-        ctx,
-        route,
-        "replaced",
-        ask_route(route),
-        route.trust,
-        command,
-        json!({}),
-        |_| match command {
-            "read" => c::read::handle_read(&req, ctx),
-            "grep" => c::grep::handle_grep(&req, ctx),
-            "outline" => c::outline::handle_outline(&req, ctx),
-            "zoom" => c::zoom::handle_zoom(&req, ctx),
-            "ast_search" => c::ast_search::handle_ast_search(&req, ctx),
-            "ast_replace" => c::ast_replace::handle_ast_replace(&req, ctx),
-            "write" => c::write::handle_write(&req, ctx),
-            "edit_match" => c::edit_match::handle_edit_match(&req, ctx),
-            "hashline_edit" => c::hashline::handle_edit(&req, ctx),
-            "apply_patch" => c::apply_patch::handle_apply_patch(&req, ctx),
-            "move_file" => c::move_file::handle_move_file(&req, ctx),
-            "delete_file" => c::delete_file::handle_delete_file(&req, ctx),
-            "undo" => c::undo::handle_undo(&req, ctx),
-            "checkpoint" => c::checkpoint::handle_checkpoint(&req, ctx),
-            "restore_checkpoint" => c::restore_checkpoint::handle_restore_checkpoint(&req, ctx),
-            other => panic!("{other}"),
-        },
-        |outer| outer.unwrap_or_else(|response| response),
-    )
-}
 
 struct Fixture {
     dir: tempfile::TempDir,

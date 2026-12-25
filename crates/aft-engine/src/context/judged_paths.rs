@@ -93,6 +93,55 @@ impl super::AppContext {
         };
         let context = std::ptr::from_ref(self) as usize;
         call.record(context, policy, path, &identity, judged_use, member);
+        if judged_use == JudgedUse::WriteEntry {
+            if let Some(real) = name_on_disk(&identity) {
+                call.record(context, policy, &real, &real, judged_use, member);
+            }
+        }
         Ok(identity)
+    }
+}
+
+/// The entry `path` under its name on disk, if that is written differently:
+/// macOS and Windows find a file by its name in another case too, and Windows
+/// by its short name. A checked entry keeps the name as it was written, but
+/// the saved versions of a file are kept under the name on disk.
+fn name_on_disk(path: &Path) -> Option<PathBuf> {
+    if !cfg!(any(target_os = "macos", windows))
+        || std::fs::symlink_metadata(path)
+            .ok()?
+            .file_type()
+            .is_symlink()
+    {
+        return None;
+    }
+    let real = crate::policy_path::try_policy_path(path).ok()?;
+    (real != path && real.parent() == path.parent()).then_some(real)
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+#[test]
+fn an_entry_in_another_case_is_also_recorded_under_its_name_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::policy_path::policy_path(dir.path());
+    std::fs::write(root.join("File.txt"), "").unwrap();
+    if !root.join("FILE.TXT").exists() {
+        return; // This volume distinguishes case.
+    }
+    let ctx = super::AppContext::new(
+        Box::new(crate::language::StubProvider),
+        crate::config::Config {
+            project_root: Some(root.clone()),
+            storage_dir: Some(root.join("store")),
+            ..Default::default()
+        },
+    );
+    let _judged = ctx.judged_call_guard(false);
+    ctx.validate_write_location("write", &root.join("FILE.TXT"))
+        .unwrap();
+    let places = aft_base::call_places::current().unwrap();
+    for name in ["FILE.TXT", "File.txt"] {
+        let entry = root.join(name);
+        assert_eq!(places.entry_target(&entry), Some(entry));
     }
 }

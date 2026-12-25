@@ -280,6 +280,24 @@ mod replaced {
         assert_eq!(crate::call_places::read(&path).unwrap(), b"inside");
     }
 
+    /// Linux reports a removed file with this ending.
+    #[test]
+    fn a_file_whose_name_ends_like_a_removed_one_is_judged_by_its_name() {
+        let f = Fixture::new();
+        let path = f.root.join("folder/notes (deleted)");
+        fs::write(&path, "content").unwrap();
+        // Nothing but this one file may be read.
+        let _call = InCall::enter(Places {
+            root: path.clone(),
+            content: None,
+            entry: None,
+        });
+        assert_eq!(crate::call_places::read(&path).unwrap(), b"content");
+        let file = File::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        crate::call_places::check_opened(&path, &file).unwrap();
+    }
+
     /// Reading for an index, which belongs to no call.
     #[test]
     fn project_work_reads_a_member_only_where_its_name_says() {
