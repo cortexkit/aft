@@ -59,7 +59,6 @@ pub(crate) fn remove(environment: &mut ChildEnvironment, request: &HashMap<Strin
 
 /// The command's environment for a build server, without the proxy of this computer's
 /// network. The build server stands in another one.
-#[cfg(unix)]
 pub(crate) fn environment_for_build_server(
     plan: &SpawnPlan,
     request: &HashMap<String, String>,

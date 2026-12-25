@@ -20,7 +20,6 @@ pub(crate) const MAX_RETURN_PATHS: usize = 64;
 pub(crate) mod return_types;
 pub(crate) use return_types::{ReplacedVersion, ReturnOutcome, ReturnedPath};
 
-#[cfg(unix)]
 /// Use the checkout the runner snapshots for submission checks and returned writes.
 /// Non-git workdirs retain the project boundary;
 /// request construction separately refuses workdirs it cannot snapshot.
@@ -63,8 +62,6 @@ pub enum NotReturned {
     NotRegular,
 }
 
-// Only the Unix remote-run path prints the report.
-#[cfg_attr(not(unix), allow(dead_code))]
 impl NotReturned {
     fn describe(&self, cap_bytes: u64) -> String {
         match self {
@@ -103,8 +100,6 @@ impl NotReturned {
     }
 }
 
-// Only the Unix remote-run path prints the report.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn format_cap(bytes: u64) -> String {
     const MIB: u64 = 1024 * 1024;
     if bytes % MIB == 0 {
@@ -116,13 +111,11 @@ fn format_cap(bytes: u64) -> String {
 
 /// The block printed after a remote command's output: each requested path
 /// once, returned with its size or not returned with the reason.
-// Only the Unix remote-run path prints the report.
 #[cfg(test)]
 pub(crate) fn render_report(paths: &[ReturnedPath]) -> String {
     render_report_with_cap(paths, crate::exec_remote::return_max_bytes())
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64) -> String {
     let mut block = String::from("Files requested back from the server (return_paths):");
     for entry in paths {
@@ -150,8 +143,8 @@ pub(crate) fn render_report_with_cap(paths: &[ReturnedPath], cap: u64) -> String
 
 /// The note added when a command that asked for `return_paths` ran on this
 /// machine instead of the build server.
-// Only the Unix remote-run path prints the report.
-#[cfg_attr(not(unix), allow(dead_code))]
+// On Windows a command that the build server refuses never runs here instead.
+#[cfg(unix)]
 pub(crate) const LOCAL_RUN_NOTE: &str =
     "return_paths: the command ran on this machine, so its files are already where it wrote them; nothing was copied back";
 
@@ -220,6 +213,10 @@ pub fn check_requested_paths(
         }
         let path =
             normalized.map_or_else(|| path.clone(), |path| path.to_string_lossy().into_owned());
+        // The build server compares these names with its own, which have
+        // forward slashes. Here Windows reads both.
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
         if checked.contains(&path) {
             return Err(format!("return_paths lists {shown} twice"));
         }
@@ -361,8 +358,6 @@ impl StagingRecord {
 
 /// The name of a path's staging file in the task's private control folder:
 /// specific to the task and the path's position in `return_paths`.
-// Only the Unix remote-run path stages returned files.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn staging_name(task_id: &str, index: usize) -> String {
     format!(".aft-return-{task_id}-{index}.part")
 }
@@ -371,7 +366,6 @@ pub(crate) fn staging_name(task_id: &str, index: usize) -> String {
 /// finish: each recorded staging file, then each recorded directory that is
 /// still empty, deepest first. A recorded file whose name is not one of this
 /// task's staging names is left alone.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn remove_recorded_staging(record: &StagingRecord, task_id: &str) {
     let prefix = format!(".aft-return-{task_id}-");
     for file in &record.files {
@@ -393,7 +387,6 @@ pub(crate) fn remove_recorded_staging(record: &StagingRecord, task_id: &str) {
 /// removal itself goes by path, so this narrows rather than closes a race;
 /// at worst it removes an empty directory. A failed removal, including for a
 /// directory that is not empty, is ignored.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn remove_empty_dir(dir: &std::path::Path) {
     if std::fs::canonicalize(dir).is_ok_and(|resolved| resolved == dir) {
         // Fails, and keeps the directory, when anything is in it.
@@ -402,15 +395,21 @@ fn remove_empty_dir(dir: &std::path::Path) {
 }
 
 #[cfg(unix)]
+#[path = "return_files/unix.rs"]
+mod placement;
+#[cfg(windows)]
+#[path = "return_files/windows.rs"]
+mod placement;
+
 pub(crate) use receiver::ReturnReceiver;
-#[cfg(all(unix, test))]
+#[cfg(test)]
 pub(crate) use receiver::{
     with_before_destination_walk_for_test, with_before_publish_for_test, with_copy_for_test,
     STOPPED_FOR_TEST,
 };
 
-#[cfg(unix)]
 mod receiver {
+    use super::placement::{self, Directory};
     use super::{
         remove_empty_dir, resolve_parent, staging_name, NotReturned, ReplacedVersion,
         ReturnOutcome, ReturnedPath, StagingRecord,
@@ -418,17 +417,15 @@ mod receiver {
     use crate::bash_background::persistence::PinnedDir;
     use crate::bash_background::registry::local_edits::LocalEdits;
     use crate::exec_remote::types::{
-        returned_file_mode, ReturnAssembler, ReturnChunk, ReturnManifest, ReturnManifestOutcome,
+        ReturnAssembler, ReturnChunk, ReturnManifest, ReturnManifestOutcome,
         ReturnPathsFailureCause,
     };
     use sha2::Digest;
+    #[cfg(unix)]
     use std::cell::OnceCell;
-    use std::ffi::{CString, OsStr, OsString};
+    use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::{self, Read, Seek, SeekFrom, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
 
@@ -459,6 +456,7 @@ mod receiver {
         private: Arc<PinnedDir>,
         /// Permissions allowed by file creation in the private folder, or a
         /// cached failure so later files don't try the probe again.
+        #[cfg(unix)]
         allowed_mode: OnceCell<Option<u32>>,
         /// `None` once a stream check failed; every path is then discarded.
         assembler: Option<ReturnAssembler>,
@@ -503,6 +501,7 @@ mod receiver {
                 root: fs::canonicalize(project_root)?,
                 checkout_root: checkout_root.map(Path::to_path_buf),
                 private,
+                #[cfg(unix)]
                 allowed_mode: OnceCell::new(),
                 stream_error: None,
                 replay_gap: None,
@@ -533,6 +532,7 @@ mod receiver {
         /// refused the first one, discarding anything already staged.
         pub(crate) fn reset(&mut self) {
             self.settle();
+            #[cfg(unix)]
             self.allowed_mode.take();
             self.assembler = Some(ReturnAssembler::new(&self.paths, self.cap_bytes));
             self.stream_error = None;
@@ -807,17 +807,11 @@ mod receiver {
         ///   from the project root without following any symlink;
         /// - a symlink or non-regular file already at the destination is
         ///   refused, never followed;
-        /// - the mode is set through the staged file's own handle;
-        /// - on the same filesystem the staged file is renamed from the
-        ///   private control folder, which no sandboxed command can write,
-        ///   into the destination directory: the rename replaces the
-        ///   destination's directory entry, never anything it points to;
-        /// - on another filesystem the bytes are copied into a recorded temp
-        ///   file created exclusively in the destination directory, which is
-        ///   then renamed over the destination within that directory, so the
-        ///   destination is replaced in one step or not at all;
-        /// - afterwards the destination must be the file written (same
-        ///   device and inode), or the path is reported as not returned.
+        /// - the staged file comes from the private control folder, which no
+        ///   sandboxed command can write, and `placement::publish` puts it at
+        ///   the destination in the way each system allows;
+        /// - afterwards the destination must be the file `publish` reported,
+        ///   or the path is reported as not returned.
         ///
         /// Returns what happened to a local version newer than the submitted
         /// one, if the file replaced such a version.
@@ -832,8 +826,8 @@ mod receiver {
             self.stage(index, record)?;
             let staged = self.staged[index].take().unwrap();
             let result = self.place_staged(index, size, executable, &staged, record);
-            // Renamed away on success; otherwise removed here.
-            let _ = unlink_at(self.private.as_raw_fd(), &staged.name);
+            // Renamed away on success where that is possible; otherwise removed here.
+            self.remove_staged(staged);
             result
         }
 
@@ -845,87 +839,66 @@ mod receiver {
             staged: &Staged,
             record: &mut Recorder<'_>,
         ) -> Result<Option<ReplacedVersion>, NotReturned> {
-            let staged_stat = fstat(staged.file.as_raw_fd()).map_err(local)?;
-            if staged_stat.st_size as u64 != size {
+            let staged_entry = placement::stat_file(&staged.file).map_err(local)?;
+            if staged_entry.len() != size {
                 return Err(NotReturned::LocalWrite {
-                    error: format!("staged {} bytes, expected {size}", staged_stat.st_size),
+                    error: format!("staged {} bytes, expected {size}", staged_entry.len()),
                 });
             }
             aft_store::sync::sync_all(&staged.file, &self.private.path().join(&staged.name))
                 .map_err(local)?;
             // The private entry must still be the file the bytes were written to.
-            if !stat_at(self.private.as_raw_fd(), &staged.name)
+            if !placement::stat_private(&self.private, &staged.name)
                 .map_err(local)?
-                .is_some_and(|entry| same_file(&entry, &staged_stat))
+                .is_some_and(|entry| entry.same_file(&staged_entry))
             {
                 return Err(NotReturned::LocalWrite {
                     error: "the private staging file changed before placement".into(),
                 });
             }
             let (directory, directory_path, name) = self.open_destination_dir(index, record)?;
-            let existing = stat_at(directory.as_raw_fd(), &name).map_err(local)?;
-            if existing
-                .as_ref()
-                .is_some_and(|entry| entry.st_mode & libc::S_IFMT != libc::S_IFREG)
-            {
+            let existing = placement::stat_at(&directory, &name).map_err(local)?;
+            if existing.as_ref().is_some_and(|entry| !entry.is_regular()) {
                 return Err(NotReturned::NotRegular);
             }
-            // Without a flag, keep an existing file's permissions or give a
-            // new file the usual 0644 instead of the staging 0600.
-            let legacy_mode = existing
-                .as_ref()
-                .map_or(0o644, |entry| u32::from(entry.st_mode) & 0o7777);
-            let mode = executable.map_or(legacy_mode, |executable| {
-                self.flagged_mode(
-                    index,
-                    executable,
-                    &directory_path.join(&name),
-                    legacy_mode,
-                    record,
-                )
-            });
-            let directory_stat = fstat(directory.as_raw_fd()).map_err(local)?;
             let destination = directory_path.join(&name);
+            // Windows keeps no executable flag; there the name decides.
+            #[cfg(windows)]
+            let _ = executable;
+            #[cfg(unix)]
+            let mode = {
+                // Without a flag, keep an existing file's permissions or give a
+                // new file the usual 0644 instead of the staging 0600.
+                let legacy_mode = existing.as_ref().map_or(0o644, placement::Entry::mode);
+                executable.map_or(legacy_mode, |executable| {
+                    self.flagged_mode(index, executable, &destination, legacy_mode, record)
+                })
+            };
             let replacing = match self.local_edits.as_ref().filter(|_| existing.is_some()) {
                 Some(edits) => edits
                     .before_replace(index, &destination, &staged.file)
                     .map_err(|error| NotReturned::LocalWrite { error })?,
                 None => None,
             };
-            let renamed = if directory_stat.st_dev == staged_stat.st_dev {
-                staged
-                    .file
-                    .set_permissions(fs::Permissions::from_mode(mode))
-                    .map_err(local)?;
-                match rename_at(
-                    self.private.as_raw_fd(),
-                    &staged.name,
-                    directory.as_raw_fd(),
-                    &name,
-                ) {
-                    Ok(()) => true,
-                    // Separate mounts can share a device number but still reject a rename.
-                    Err(error) if error.raw_os_error() == Some(libc::EXDEV) => false,
-                    Err(error) => return Err(local(error)),
-                }
-            } else {
-                false
-            };
-            let placed = if renamed {
-                staged_stat
-            } else {
-                self.copy_and_publish(
-                    index,
-                    staged,
-                    &directory,
-                    &directory_path,
-                    &name,
+            let placed = placement::publish(
+                &Publication {
+                    staged: &staged.file,
+                    staged_name: &staged.name,
+                    #[cfg(unix)]
+                    private: &self.private,
+                    directory: &directory,
+                    directory_path: &directory_path,
+                    name: &name,
+                    #[cfg(windows)]
+                    replaces: existing.is_some(),
+                    #[cfg(unix)]
                     mode,
-                    record,
-                )?
-            };
-            match stat_at(directory.as_raw_fd(), &name).map_err(local)? {
-                Some(entry) if same_file(&entry, &placed) => {
+                },
+                record,
+            )
+            .map_err(local)?;
+            match placement::stat_at(&directory, &name).map_err(local)? {
+                Some(entry) if entry.same_file(&placed) => {
                     if let (Some(edits), Some(replacing)) = (&self.local_edits, &replacing) {
                         edits.after_replace(&destination, replacing);
                     }
@@ -937,6 +910,7 @@ mod receiver {
             }
         }
 
+        #[cfg(unix)]
         fn flagged_mode(
             &self,
             index: usize,
@@ -945,6 +919,7 @@ mod receiver {
             legacy_mode: u32,
             record: &mut Recorder<'_>,
         ) -> u32 {
+            use crate::exec_remote::types::returned_file_mode;
             let mode = returned_file_mode(Some(executable), destination)
                 .expect("an explicitly reported executable flag has a mode");
             // A symlink can hide a .git component in either spelling. Strip
@@ -971,7 +946,9 @@ mod receiver {
             }
         }
 
+        #[cfg(unix)]
         fn probe_mode(&self, record: &mut Recorder<'_>) -> io::Result<u32> {
+            use std::os::unix::fs::PermissionsExt;
             // chmod ignores umask. Let the kernel apply it to an empty file
             // in the private folder without changing this process's umask.
             let name = OsString::from(staging_name(&self.task_id, self.paths.len()));
@@ -980,71 +957,12 @@ mod receiver {
                 dirs: Vec::new(),
             })?;
             let directory = self.private.as_raw_fd();
-            let file = create_exclusive_at(directory, &name, 0o777)?;
+            let file = placement::create_exclusive_at(directory, &name, 0o777)?;
             let mode = file
                 .metadata()
                 .map(|metadata| metadata.permissions().mode());
-            unlink_at(directory, &name)?;
+            placement::unlink_at(directory, &name)?;
             mode
-        }
-
-        /// Copy the staged bytes to the destination on another filesystem and
-        /// publish them in one step: write a recorded temp file, created
-        /// exclusively through the destination directory's handle without
-        /// following a symlink, set its mode and sync it through its own
-        /// handle, then rename it over `name` within that directory.
-        ///
-        /// The temp name sits in a directory sandboxed commands can write, so
-        /// one could swap it before the rename. That can at worst put a link
-        /// or another file at the destination, a path the same command could
-        /// already write directly; nothing outside the project is opened or
-        /// changed, and the identity check after the rename then reports the
-        /// path as not returned.
-        #[allow(clippy::too_many_arguments)]
-        fn copy_and_publish(
-            &self,
-            index: usize,
-            staged: &Staged,
-            directory: &OwnedFd,
-            directory_path: &Path,
-            name: &OsStr,
-            mode: u32,
-            record: &mut Recorder<'_>,
-        ) -> Result<libc::stat, NotReturned> {
-            let temp = OsString::from(staging_name(&self.task_id, index));
-            // Saved before the temp file exists, so a restart can remove it.
-            record(&StagingRecord {
-                files: vec![directory_path.join(&temp)],
-                dirs: Vec::new(),
-            })
-            .map_err(local)?;
-            let mut out =
-                create_exclusive_at(directory.as_raw_fd(), &temp, 0o600).map_err(local)?;
-            let written = fstat(out.as_raw_fd()).map_err(local)?;
-            let published = (|| {
-                let mut source = staged.file.try_clone()?;
-                source.seek(SeekFrom::Start(0))?;
-                copy_staged(&mut source, &mut out)?;
-                out.set_permissions(fs::Permissions::from_mode(mode))?;
-                aft_store::sync::sync_all(&out, &directory_path.join(&temp))?;
-                before_publish_for_test(&directory_path.join(&temp))?;
-                rename_at(directory.as_raw_fd(), &temp, directory.as_raw_fd(), name)
-            })();
-            if let Err(error) = published {
-                if !stopped_for_test(&error) {
-                    // Remove only the temp file created here, never an entry
-                    // put in its place.
-                    if stat_at(directory.as_raw_fd(), &temp)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|entry| same_file(&entry, &written))
-                    {
-                        let _ = unlink_at(directory.as_raw_fd(), &temp);
-                    }
-                }
-                return Err(local(error));
-            }
-            Ok(written)
         }
 
         /// Open the destination's directory from the project root, one
@@ -1055,7 +973,7 @@ mod receiver {
             &mut self,
             index: usize,
             record: &mut Recorder<'_>,
-        ) -> Result<(OwnedFd, PathBuf, OsString), NotReturned> {
+        ) -> Result<(Directory, PathBuf, OsString), NotReturned> {
             let parent = resolve_parent(&self.root, &self.cwd.join(&self.paths[index]))?;
             // The parent resolved inside the project; a sandboxed command may
             // still swap a folder on the way for a symlink before it is
@@ -1066,13 +984,13 @@ mod receiver {
                 .existing
                 .strip_prefix(&self.root)
                 .map_err(|_| NotReturned::OutsideProject)?;
-            let mut directory = open_directory(&self.root).map_err(local)?;
+            let mut directory = placement::open_directory(&self.root).map_err(local)?;
             for component in relative.components() {
                 let Component::Normal(part) = component else {
                     return Err(NotReturned::OutsideProject);
                 };
                 directory =
-                    open_directory_at(directory.as_raw_fd(), part).map_err(not_a_directory)?;
+                    placement::open_directory_at(&directory, part).map_err(not_a_directory)?;
             }
             let mut path = parent.existing.clone();
             let missing: Vec<PathBuf> = parent
@@ -1091,21 +1009,27 @@ mod receiver {
                 .map_err(local)?;
             }
             for (part, full) in parent.missing.iter().zip(missing) {
-                match make_directory_at(directory.as_raw_fd(), part) {
+                match placement::make_directory_at(&directory, part) {
                     Ok(()) => self.created_dirs.push(full),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => return Err(local(error)),
                 }
                 directory =
-                    open_directory_at(directory.as_raw_fd(), part).map_err(not_a_directory)?;
+                    placement::open_directory_at(&directory, part).map_err(not_a_directory)?;
             }
             Ok((directory, path, parent.file_name))
         }
 
         fn discard(&mut self, index: usize) {
             if let Some(staged) = self.staged[index].take() {
-                let _ = unlink_at(self.private.as_raw_fd(), &staged.name);
+                self.remove_staged(staged);
             }
+        }
+
+        fn remove_staged(&self, staged: Staged) {
+            // Windows removes a name only once its last handle is closed.
+            drop(staged.file);
+            let _ = self.private.remove_file(&staged.name);
         }
 
         fn discard_all(&mut self) {
@@ -1130,10 +1054,29 @@ mod receiver {
         }
     }
 
+    /// A verified file on its way to its destination.
+    pub(super) struct Publication<'a> {
+        pub(super) staged: &'a fs::File,
+        /// Its name in the private folder. A copy beside the destination,
+        /// where one is needed, gets the same name.
+        pub(super) staged_name: &'a OsStr,
+        #[cfg(unix)]
+        pub(super) private: &'a PinnedDir,
+        pub(super) directory: &'a Directory,
+        pub(super) directory_path: &'a Path,
+        pub(super) name: &'a OsStr,
+        /// Whether a file is at the destination already.
+        #[cfg(windows)]
+        pub(super) replaces: bool,
+        /// Its permissions.
+        #[cfg(unix)]
+        pub(super) mode: u32,
+    }
+
     // A fixed buffer bounds memory even when a returned file spans filesystems.
     // Keep this loop shared with the short-read test rather than relying on a
     // platform-specific copy implementation's allocation behavior.
-    fn copy_staged(source: &mut impl Read, out: &mut impl Write) -> io::Result<u64> {
+    pub(super) fn copy_staged(source: &mut impl Read, out: &mut impl Write) -> io::Result<u64> {
         let mut buffer = [0; 64 * 1024];
         let mut copied = 0;
         loop {
@@ -1175,20 +1118,22 @@ mod receiver {
     /// A path component that is now a symlink or not a directory means the
     /// directory changed after it was checked to be inside the project.
     fn not_a_directory(error: io::Error) -> NotReturned {
-        match error.raw_os_error() {
-            Some(libc::ELOOP | libc::ENOTDIR) => NotReturned::OutsideProject,
-            _ => local(error),
+        if placement::not_a_folder(&error) {
+            NotReturned::OutsideProject
+        } else {
+            local(error)
         }
-    }
-
-    fn same_file(a: &libc::stat, b: &libc::stat) -> bool {
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino
     }
 
     #[cfg(test)]
     thread_local! {
         static COPY_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static COPY_READS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn copies_for_test() -> bool {
+        COPY_FOR_TEST.with(std::cell::Cell::get)
     }
 
     /// Make the rename from private staging fail as if it crossed a mount.
@@ -1254,7 +1199,7 @@ mod receiver {
         }
     }
 
-    fn before_publish_for_test(_temp: &Path) -> io::Result<()> {
+    pub(super) fn before_publish_for_test(_temp: &Path) -> io::Result<()> {
         #[cfg(test)]
         if let Some(hook) = BEFORE_PUBLISH.with(|slot| slot.borrow_mut().take()) {
             let mut hook = hook;
@@ -1265,138 +1210,11 @@ mod receiver {
         Ok(())
     }
 
-    fn stopped_for_test(_error: &io::Error) -> bool {
+    pub(super) fn stopped_for_test(_error: &io::Error) -> bool {
         #[cfg(test)]
         return _error.to_string() == STOPPED_FOR_TEST;
         #[cfg(not(test))]
         false
-    }
-
-    fn c_name(name: &OsStr) -> io::Result<CString> {
-        CString::new(name.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
-    }
-
-    fn open_directory(path: &Path) -> io::Result<OwnedFd> {
-        let path = c_name(path.as_os_str())?;
-        // SAFETY: `path` is a NUL-terminated string that outlives the call.
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
-    fn open_directory_at(parent: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
-        let name = c_name(name)?;
-        // SAFETY: `parent` is an open directory and `name` outlives the call.
-        let fd = unsafe {
-            libc::openat(
-                parent,
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
-    fn make_directory_at(parent: RawFd, name: &OsStr) -> io::Result<()> {
-        let name = c_name(name)?;
-        // SAFETY: `parent` is an open directory and `name` outlives the call.
-        if unsafe { libc::mkdirat(parent, name.as_ptr(), 0o755) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn create_exclusive_at(
-        directory: RawFd,
-        name: &OsStr,
-        mode: libc::c_uint,
-    ) -> io::Result<fs::File> {
-        let name = c_name(name)?;
-        // SAFETY: `directory` is an open directory and `name` outlives the call.
-        let fd = unsafe {
-            libc::openat(
-                directory,
-                name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` was just opened and is owned by nothing else.
-        Ok(unsafe { fs::File::from_raw_fd(fd) })
-    }
-
-    /// The entry `name` in `directory`, not following a symlink; `None` when
-    /// there is no such entry.
-    fn stat_at(directory: RawFd, name: &OsStr) -> io::Result<Option<libc::stat>> {
-        let name = c_name(name)?;
-        let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: the pointers are valid for the call; `entry` is written by it.
-        let result = unsafe {
-            libc::fstatat(
-                directory,
-                name.as_ptr(),
-                entry.as_mut_ptr(),
-                libc::AT_SYMLINK_NOFOLLOW,
-            )
-        };
-        if result != 0 {
-            let error = io::Error::last_os_error();
-            return if error.kind() == io::ErrorKind::NotFound {
-                Ok(None)
-            } else {
-                Err(error)
-            };
-        }
-        // SAFETY: `fstatat` succeeded, so it initialised `entry`.
-        Ok(Some(unsafe { entry.assume_init() }))
-    }
-
-    fn fstat(fd: RawFd) -> io::Result<libc::stat> {
-        let mut entry = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: `fd` is open and `entry` is written by the call.
-        if unsafe { libc::fstat(fd, entry.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fstat` succeeded, so it initialised `entry`.
-        Ok(unsafe { entry.assume_init() })
-    }
-
-    fn rename_at(from_dir: RawFd, from: &OsStr, to_dir: RawFd, to: &OsStr) -> io::Result<()> {
-        #[cfg(test)]
-        if from_dir != to_dir && COPY_FOR_TEST.with(std::cell::Cell::get) {
-            return Err(io::Error::from_raw_os_error(libc::EXDEV));
-        }
-        let from = c_name(from)?;
-        let to = c_name(to)?;
-        // SAFETY: both directories are open and both names outlive the call.
-        if unsafe { libc::renameat(from_dir, from.as_ptr(), to_dir, to.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn unlink_at(directory: RawFd, name: &OsStr) -> io::Result<()> {
-        let name = c_name(name)?;
-        // SAFETY: `directory` is open and `name` outlives the call.
-        if unsafe { libc::unlinkat(directory, name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
     }
 }
 

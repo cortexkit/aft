@@ -73,6 +73,9 @@ pub mod test_support;
 mod moved_access;
 
 #[cfg(windows)]
+#[doc(hidden)]
+pub mod finished_file;
+#[cfg(windows)]
 mod windows_replace;
 
 use aft_base::settings_approval;

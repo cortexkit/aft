@@ -16,7 +16,6 @@ use crate::protocol::{
     BashLongRunningFrame, BashPatternMatchFrame, ConfigureWarningsFrame, ProgressFrame,
 };
 
-#[cfg(unix)]
 pub(crate) async fn assert_deferred_wait_entrypoint(command: &str, release: &std::path::Path) {
     super::bash::assert_deferred_wait_entrypoint_for_test(command, release).await;
 }

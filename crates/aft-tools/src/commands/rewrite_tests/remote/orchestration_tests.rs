@@ -454,6 +454,7 @@ async fn runon_refusal_detail_is_rendered_and_sanitized() {
     assert!(!message.contains(['\n', '\t']), "{message}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn local_fallback_refusal_detail_is_rendered_and_sanitized() {
     let daemon = daemon(Script::RefusedWithDetail, "exec-remote/v1").await;
@@ -488,6 +489,7 @@ async fn local_fallback_refusal_detail_is_rendered_and_sanitized() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn prefix_routing_executor_refusal_still_spawns_locally_with_advisory() {
     for reason in ["unreachable", "workspace_setup_failed", "future_refusal"] {
@@ -1621,6 +1623,7 @@ async fn runon_network_is_present_on_wire_only_when_requested() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn worker_shell_shims_wrap_only_the_unix_worker_runon_command() {
     use std::process::Command;
@@ -2146,6 +2149,7 @@ async fn malformed_runon_vcpu_requests_are_refused_before_dispatch() {
     assert!(!marker.exists());
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn old_shape_prefix_routing_survives_the_runon_kill_switch_and_runon_works_when_enabled() {
     for enabled in [false, true] {

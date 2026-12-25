@@ -4272,7 +4272,6 @@ mod tests {
         ));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stale_runon_reminder_is_not_dispatched_after_inline_result() {
         use aft_engine::test_bridge::bash_remote::{

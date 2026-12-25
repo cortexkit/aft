@@ -1,6 +1,37 @@
+//! Run a command here after the build servers refused it. Only commands that
+//! an older worker plan routes there by itself get this; a call that names
+//! `runon` is refused instead.
+
 use super::*;
+#[cfg(unix)]
 use crate::bash_background::scope_start::CaptureMarks;
 
+/// Windows routes no command by itself (`remote_for_legacy_command`), so every
+/// refused one ends as refused.
+#[cfg(windows)]
+impl BgTaskRegistry {
+    pub(super) fn remote_fallback(
+        &self,
+        task: &Arc<BgTask>,
+        _local: LocalFallback,
+        reason: &str,
+        refusal_detail: Option<&str>,
+    ) -> Result<(), String> {
+        self.refuse_remote_executor(task, reason, refusal_detail)
+    }
+
+    pub(super) fn restored_remote_fallback(
+        &self,
+        task: &Arc<BgTask>,
+        _remote: &RemoteTask,
+        reason: &str,
+        refusal_detail: Option<&str>,
+    ) -> Result<(), String> {
+        self.refuse_remote_executor(task, reason, refusal_detail)
+    }
+}
+
+#[cfg(unix)]
 impl BgTaskRegistry {
     pub(super) fn remote_fallback(
         &self,

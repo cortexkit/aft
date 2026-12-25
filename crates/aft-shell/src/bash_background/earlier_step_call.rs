@@ -31,14 +31,12 @@ impl EarlierStepCall {
         self.finished.load(Ordering::SeqCst)
     }
 
-    #[cfg(unix)]
     pub(crate) fn local_task(&self) -> Option<&str> {
         self.local_task.get().map(String::as_str)
     }
 }
 
 /// The calls the job being started on this thread did not wait out.
-#[cfg(unix)]
 pub(crate) fn for_spawn() -> Vec<std::sync::Arc<EarlierStepCall>> {
     super::CURRENT_SPAWN_RECEIPT.with(|slot| {
         slot.borrow()

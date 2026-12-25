@@ -329,7 +329,7 @@ impl Escape<'_> {
                     Some(&names),
                     true,
                     false,
-                    false,
+                    scan::ScanShell::ThisComputer,
                 )
             },
             self.root,

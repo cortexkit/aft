@@ -1,14 +1,16 @@
 use super::fixture::*;
-use super::seams::*;
-use super::*;
+use super::{seams::*, *};
 use crate::bash_background::persistence::{read_task, write_task};
 use crate::db::DbMutex;
 use crate::exec_remote::wire_fixture::{daemon, id, Script};
+use aft_base::test_links::{bash_word, native, RealPath};
 #[path = "remote_tests/admission.rs"]
 mod admission;
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
 mod placement_cancel;
+#[path = "remote_tests/windows_caller.rs"]
+mod windows_caller;
 #[path = "remote_tests/windows_cancel.rs"]
 mod windows_cancel;
 #[test]
@@ -294,7 +296,7 @@ fn runon_restart_reattach_log_capture_matches_symlinked_project_root() {
     let project = dir.path().join("project");
     fs::create_dir(&project).unwrap();
     let alias = dir.path().join("project-alias");
-    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    aft_base::test_links::link_dir(&project, &alias).unwrap();
     let (registry, task_id, _) = persist_accepted_with_snapshot(
         &alias,
         dir.path().join("unused-connection"),
@@ -443,90 +445,16 @@ async fn exec_remote_bash_background_slots_are_shared_with_local_tasks() {
     assert_eq!(done.info.status, BgTaskStatus::Killed);
 }
 
-include!("remote_refusal_tests.rs");
-
-#[tokio::test]
-async fn memory_limit_replayed_fallback_keeps_saved_cap() {
-    assert_replayed_fallback_cap(None).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn memory_limit_attach_eperm_replayed_fallback_enforces_watcher() {
-    assert_replayed_fallback_cap(Some(libc::EPERM)).await;
-}
-
-async fn assert_replayed_fallback_cap(attach_error: Option<i32>) {
-    #[cfg(target_os = "linux")]
-    if attach_error.is_some()
-        && !crate::bash_background::memory_limit::sampling_available_for_test()
-    {
-        super::super::memory_limit_tests::report_memory_runtime_skip(
-            "memory_limit_attach_eperm_replayed_fallback_enforces_watcher",
-            "RSS sampling is unavailable for the forced fallback",
-        );
-        return;
-    }
-    let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let (original, task_id, paths) = persist_accepted_with_snapshot_cap(
-        dir.path(),
-        daemon.connection.clone(),
-        if attach_error.is_some() {
-            super::super::memory_limit_tests::MEMORY_PRESSURE_COMMAND
-        } else {
-            "exit 0"
-        },
-        Some(64),
-    );
-    drop(original);
-    #[cfg(target_os = "linux")]
-    let attach_fault = attach_error.map(|errno| {
-        crate::bash_background::memory_limit::AttachFaultGuard::for_task(
-            task_id.clone(),
-            dir.path().join("denied-cgroup"),
-            errno,
-        )
-    });
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(&restarted, &task_id).await;
-    if attach_error.is_some() {
-        assert_eq!(done.info.status, BgTaskStatus::Failed, "{done:?}");
-        assert!(
-            done.info
-                .status_reason
-                .as_deref()
-                .unwrap_or_default()
-                .contains("64 MiB memory cap"),
-            "{done:?}"
-        );
-        assert!(
-            done.output_preview
-                .contains("Linux process-group RSS watcher; kernel memory controller unavailable"),
-            "{done:?}"
-        );
-    } else {
-        assert_eq!(done.exit_code, Some(0), "{done:?}");
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(fault) = &attach_fault {
-        assert_eq!(fault.attempts(), 1);
-        assert!(!dir.path().join("denied-cgroup").exists());
-    }
-    let metadata = read_task(&paths.json).unwrap();
-    assert!(metadata.local_fallback_started);
-    assert_eq!(
-        metadata.memory_policy.as_ref().map(|policy| policy.mib),
-        Some(64)
-    );
-}
+#[cfg(unix)]
+#[path = "remote_tests/local_fallback.rs"]
+mod local_fallback;
 
 #[tokio::test]
 async fn bash_changed_files_new_runon_completion_keeps_local_window() {
     assert_new_remote_changed_files(false).await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_changed_files_runon_local_fallback_completion_keeps_local_window() {
     assert_new_remote_changed_files(true).await;
@@ -548,7 +476,7 @@ async fn assert_new_remote_changed_files(fallback: bool) {
     let tasks = registry();
     let journal = Arc::new(crate::bash_changed_files::Journal::default());
     let capture = crate::bash_changed_files::Capture::begin(
-        project.path().canonicalize().unwrap(),
+        project.path().real_path().unwrap(),
         journal.clone(),
         crate::config::BashChangedFiles::List,
         false,
@@ -606,7 +534,7 @@ async fn assert_new_remote_changed_files(fallback: bool) {
     // the remote stream or fallback shell is held open, independently of OS delivery timing.
     journal.event(
         &notify::Event::new(notify::EventKind::Create(notify::event::CreateKind::File))
-            .add_path(project.path().canonicalize().unwrap().join("local.txt")),
+            .add_path(project.path().real_path().unwrap().join("local.txt")),
     );
     std::fs::write(storage.path().join("release"), "").unwrap();
     daemon.output_gate.notify_one();
@@ -1669,65 +1597,6 @@ async fn exec_remote_bash_raw_utf8_pipeline_and_workspace_changes() {
         done.output_preview
     );
     assert!(!dir.path().join("generated.txt").exists());
-}
-
-#[tokio::test]
-async fn exec_remote_bash_from_a_jailed_worker_is_submitted_unchanged() {
-    // A jailed worker's shell plan is a native-launcher plan. runon still
-    // snapshots and submits from AFT itself, outside the shell sandbox; the
-    // launcher plan only backs a local fallback, which this run never needs.
-    let daemon = daemon(Script::Utf8, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    ensure_git_fixture(dir.path());
-    let temp = dir.path().join("sandbox-temp");
-    fs::create_dir_all(&temp).unwrap();
-    let launcher = temp.join("unexpected-local-launch");
-    fs::write(&launcher, b"#!/bin/sh\nexit 99\n").unwrap();
-    fs::set_permissions(
-        &launcher,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .unwrap();
-    let profile = crate::sandbox_profile::SandboxProfile::build(
-        vec![dir.path().into()],
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        Vec::new(),
-        temp,
-    )
-    .unwrap();
-    let registry = registry();
-    let task = crate::sandbox_spawn::with_worker_jail(true, || {
-        registry
-            .spawn_remote(
-                launch(daemon.connection.clone()),
-                SpawnPlan::launcher_for_test(profile, launcher),
-                "printf local-proof",
-                resolve_posix_shell(),
-                "session".into(),
-                dir.path().into(),
-                HashMap::new(),
-                crate::bash_background::HardKill::After(Duration::from_secs(30)),
-                None,
-                dir.path().into(),
-                crate::bash_background::TaskSlot::Background { max: 10 },
-                true,
-                false,
-                Some(dir.path().into()),
-            )
-            .unwrap()
-    });
-    let done = terminal(&registry, &task).await;
-    let task = registry.task(&task).unwrap();
-    assert_eq!(fs::read(&task.paths.stdout).unwrap(), "€".as_bytes());
-    assert_eq!(
-        done.output_preview.lines().next(),
-        Some("ran remotely on ck-motor (job 0192a64a-1234-7000-8000-000000000001)")
-    );
-    assert!(!done.output_preview.contains("local-proof"));
 }
 
 #[tokio::test]
@@ -4001,243 +3870,6 @@ async fn fate_unknown_scope_end_cancels_remote_without_rewriting_status() {
     assert_eq!(fs::read(&paths.json).unwrap(), before);
 }
 
-#[tokio::test]
-async fn exec_remote_bash_restart_refusal_uses_original_launch_plan() {
-    let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let command =
-        "if [ -z \"$HOME\" ]; then printf '%s' \"$ORIGINAL_PLAN\"; else printf wrong-plan; fi";
-    let (original, task_id, paths) =
-        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(
-                paths
-                    .control_dir
-                    .join(crate::sandbox_spawn::local_launch::REMOTE_LOCAL_LAUNCH)
-            )
-            .unwrap()
-            .permissions()
-            .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&paths.control_dir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-    }
-    drop(original);
-    ensure_git_fixture(dir.path());
-    let restarted = &registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(restarted, &task_id).await;
-    assert_eq!(fs::read(&paths.stdout).unwrap(), b"host-proof");
-    assert!(done.output_preview.contains(&format!(
-        "ran locally on {}: remote refused: future_refusal",
-        local_os_name()
-    )));
-    assert!(
-        crate::bash_background::persistence::read_task(&paths.json)
-            .unwrap()
-            .local_fallback_started
-    );
-    assert!(!daemon
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, b)| b["method"] == "exec.run"));
-}
-
-#[tokio::test]
-async fn exec_remote_bash_post_spawn_persistence_failure_never_claims_no_run() {
-    for restarted in [true, false] {
-        let daemon = daemon(
-            if restarted {
-                Script::AttachRefused
-            } else {
-                Script::Refused
-            },
-            "exec-remote/v1",
-        )
-        .await;
-        let dir = tempfile::tempdir().unwrap();
-        let counter = dir.path().join("started-count");
-        let command = format!("printf x >> '{}'", counter.display());
-        let (registry, task_id, paths) =
-            persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), &command);
-        let task = registry.task(&task_id).unwrap();
-        post_spawn_failures()
-            .lock()
-            .unwrap()
-            .insert(task_id.clone());
-        if restarted {
-            registry.resume_remote_task(&task_id).unwrap();
-        } else {
-            let layout = resolve_task_layout(&paths.session_dir, &task_id).unwrap();
-            let remote = task.state.lock().unwrap().metadata.remote.clone().unwrap();
-            let (
-                plan,
-                shell_path,
-                env,
-                linux_scope,
-                memory_limit_mib,
-                linux_scope_max_runtime_secs,
-            ) = crate::sandbox_spawn::restore_local_launch(
-                &layout,
-                remote.fallback_digest.as_deref().unwrap(),
-            )
-            .unwrap();
-            let request = exec::build_request(
-                dir.path(),
-                dir.path(),
-                dir.path(),
-                &command,
-                BTreeMap::new(),
-                Some(30),
-                &exec::PresetParams::default(),
-            );
-            registry
-                .start_remote_worker(
-                    task,
-                    Some((
-                        preflight::Request::Ready(request.map_err(RemoteRequestError::Build)),
-                        LocalFallback {
-                            plan,
-                            shell_path,
-                            env,
-                            linux_scope,
-                            linux_scope_max_runtime_secs,
-                            memory_limit_mib,
-                            capture_pipeline: false,
-                        },
-                    )),
-                    None,
-                )
-                .unwrap();
-        }
-        let done = terminal(&registry, &task_id).await;
-        assert_eq!(
-            done.info.status,
-            BgTaskStatus::FateUnknown,
-            "restarted={restarted}: {done:?}"
-        );
-        assert!(
-            done.output_preview
-                .contains("the command started locally; AFT lost track of it"),
-            "{done:?}"
-        );
-        assert!(!done.output_preview.contains("did not run"), "{done:?}");
-        // `>>` creates the file before printf writes to it, so existence alone
-        // can be observed while the file is still empty; wait for the byte.
-        wait_for("fallback must write its execution marker", || {
-            fs::read(&counter).ok().filter(|bytes| !bytes.is_empty())
-        })
-        .await;
-        assert_eq!(fs::read(&counter).unwrap(), b"x");
-        let replay = super::tests::registry();
-        replay.replay_session(dir.path(), "session").unwrap();
-        let replayed = terminal(&replay, &task_id).await;
-        assert_eq!(replayed.info.status, BgTaskStatus::FateUnknown);
-        assert_eq!(fs::read(&counter).unwrap(), b"x");
-    }
-}
-
-#[tokio::test]
-async fn exec_remote_bash_restart_snapshot_tampering_refuses_without_run() {
-    for missing in [false, true] {
-        let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-        let dir = tempfile::tempdir().unwrap();
-        let (original, task_id, paths) = persist_accepted_with_snapshot(
-            dir.path(),
-            daemon.connection.clone(),
-            "printf must-not-run",
-        );
-        drop(original);
-        let snapshot = paths
-            .control_dir
-            .join(crate::sandbox_spawn::local_launch::REMOTE_LOCAL_LAUNCH);
-        if missing {
-            fs::remove_file(&snapshot).unwrap();
-        } else {
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&fs::read(&snapshot).unwrap()).unwrap();
-            value["policy"] = serde_json::json!("Unsandboxed");
-            fs::write(&snapshot, serde_json::to_vec(&value).unwrap()).unwrap();
-        }
-        ensure_git_fixture(dir.path());
-        let restarted = &registry();
-        restarted.replay_session(dir.path(), "session").unwrap();
-        let done = terminal(restarted, &task_id).await;
-        assert_eq!(done.info.status, BgTaskStatus::Failed);
-        assert!(done.output_preview.contains(
-            "local fallback could not be restored after restart, so the command did not run"
-        ));
-        assert!(fs::read(&paths.stdout).unwrap().is_empty());
-    }
-}
-
-#[tokio::test]
-async fn exec_remote_bash_double_restart_starts_local_fallback_once() {
-    let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let counter = dir.path().join("local-runs");
-    let release = dir.path().join("release");
-    let _release_on_failure = ReleaseOnDrop::new(release.clone());
-    let command = format!(
-        "printf x >> '{}'; {}",
-        counter.display(),
-        crate::test_gate::gate(&format!("'{}'", release.display()), "/bin/sleep 0.01")
-    );
-    let (original, task_id, paths) =
-        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), &command);
-    let stale = crate::bash_background::persistence::read_task(&paths.json).unwrap();
-    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
-    let db = Arc::new(DbMutex::new(conn));
-    crate::db::bash_tasks::upsert_bash_task(
-        &db.lock().unwrap(),
-        &stale.to_bash_task_row("runner", &paths).unwrap(),
-    )
-    .unwrap();
-    drop(original);
-    crash_tasks().lock().unwrap().insert(task_id.clone());
-    let first = registry();
-    first.replay_session(dir.path(), "session").unwrap();
-    // Wait for the byte, not the file: `>>` creates it before printf writes.
-    wait_for("fallback must write its execution marker", || {
-        fs::read(&counter).ok().filter(|bytes| !bytes.is_empty())
-    })
-    .await;
-    first.inner.shutdown.store(true, Ordering::SeqCst);
-    drop(first);
-    let second = registry();
-    second.set_harness(crate::harness::Harness::Runner);
-    second.set_db_pool(db.clone());
-    second.replay_session(dir.path(), "session").unwrap();
-    fs::write(&release, b"release").unwrap();
-    let _ = terminal(&second, &task_id).await;
-    assert_eq!(
-        fs::read(&counter).unwrap(),
-        b"x",
-        "a replay must not start another local fallback"
-    );
-    second.inner.shutdown.store(true, Ordering::SeqCst);
-    drop(second);
-    let third = registry();
-    third.set_harness(crate::harness::Harness::Runner);
-    third.set_db_pool(db);
-    third.replay_session(dir.path(), "session").unwrap();
-    let _ = terminal(&third, &task_id).await;
-    assert_eq!(fs::read(&counter).unwrap(), b"x");
-}
-
 #[test]
 fn exec_remote_bash_unknown_output_bytes_are_durable_without_misattribution() {
     let dir = tempfile::tempdir().unwrap();
@@ -4277,48 +3909,6 @@ fn exec_remote_bash_only_not_sent_errors_prove_local_fallback_safe() {
         }),
         reason: "lost".into()
     }));
-}
-
-#[tokio::test]
-async fn exec_remote_bash_refusal_queue_wait_is_not_local_run_time() {
-    let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let release = dir.path().join("release");
-    let _release_on_failure = ReleaseOnDrop::new(release.clone());
-    let command = format!(
-        "{}; printf budget-proof",
-        crate::test_gate::gate(&format!("'{}'", release.display()), "/bin/sleep 0.01")
-    );
-    let (original, task_id, paths) =
-        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), &command);
-    let layout = resolve_task_layout(&paths.session_dir, &task_id).unwrap();
-    let mut metadata = read_task_at(&layout).unwrap();
-    metadata.started_at = unix_millis().saturating_sub(60000);
-    metadata.timeout_ms = Some(15000);
-    write_task_at(&layout, &metadata).unwrap();
-    drop(original);
-    let restarted = registry();
-    let replay_started_at = unix_millis();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let local_started_at = wait_for("fallback must publish its local start", || {
-        let task = restarted.task(&task_id).unwrap();
-        let state = task.state.lock().unwrap();
-        state
-            .metadata
-            .local_fallback_started
-            .then_some(state.metadata.started_at)
-    })
-    .await;
-    assert!(
-        local_started_at >= replay_started_at,
-        "the minute in the remote queue cannot consume the local run budget"
-    );
-    fs::write(&release, b"release").unwrap();
-    assert_eq!(
-        terminal(&restarted, &task_id).await.info.status,
-        BgTaskStatus::Completed
-    );
-    assert_eq!(fs::read(&paths.stdout).unwrap(), b"budget-proof");
 }
 
 #[tokio::test]
@@ -4391,50 +3981,6 @@ async fn exec_remote_bash_durable_cancel_before_refusal_suppresses_fallback() {
 }
 
 #[tokio::test]
-async fn exec_remote_bash_fallback_marker_before_cancel_uses_local_kill() {
-    let daemon = daemon(Script::AttachRefused, "exec-remote/v1").await;
-    let dir = tempfile::tempdir().unwrap();
-    let (original, task_id, paths) =
-        persist_accepted_with_snapshot(dir.path(), daemon.connection.clone(), "/bin/sleep 30");
-    drop(original);
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    marker_gates().lock().unwrap().insert(
-        task_id.clone(),
-        MarkerGate {
-            entered: entered_tx,
-            release: release_rx,
-        },
-    );
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(30)).unwrap())
-        .await
-        .unwrap();
-    let metadata = crate::bash_background::persistence::read_task(&paths.json).unwrap();
-    assert!(metadata.local_fallback_started);
-    assert!(metadata.remote.is_none());
-    let killing = restarted.clone();
-    let id = task_id.clone();
-    let (invoked_tx, invoked_rx) = std::sync::mpsc::channel();
-    let kill = tokio::task::spawn_blocking(move || {
-        invoked_tx.send(()).unwrap();
-        killing.kill(&id, "session").unwrap()
-    });
-    tokio::task::spawn_blocking(move || invoked_rx.recv_timeout(Duration::from_secs(30)).unwrap())
-        .await
-        .unwrap();
-    release_tx.send(()).unwrap();
-    assert_eq!(kill.await.unwrap().info.status, BgTaskStatus::Killed);
-    assert!(!daemon
-        .log
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|(_, b)| b["method"] == "exec.cancel"));
-}
-
-#[tokio::test]
 async fn exec_remote_started_sets_running_phase_without_aft_timeout() {
     let daemon = daemon(Script::Started, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
@@ -4492,7 +4038,6 @@ fn runon_memory_changes_the_durable_retry_and_reattach_request_digest() {
     assert_eq!(restore_retry_request(&task, &digest).unwrap(), request);
 }
 
-#[cfg(unix)]
 fn assert_remote_request_paths(
     request: RunRequest,
     workspace_key: &Path,
@@ -4505,11 +4050,9 @@ fn assert_remote_request_paths(
     assert_eq!(wire["cwd"], cwd.to_str().unwrap());
 }
 
-#[cfg(unix)]
 #[path = "remote_tests/workdir_repository.rs"]
 mod workdir_repository;
 
-#[cfg(unix)]
 fn remote_request_in_session(session: &Path, cwd: &Path) -> Result<RunRequest, exec::Error> {
     build_remote_request(
         session,
@@ -4522,16 +4065,15 @@ fn remote_request_in_session(session: &Path, cwd: &Path) -> Result<RunRequest, e
     )
 }
 
-#[cfg(unix)]
 #[test]
 fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     git_fixture(&main);
-    let main = main.canonicalize().unwrap();
+    let main = main.real_path().unwrap();
     let linked = temp.path().join("linked");
     add_git_worktree(&main, &linked, "linked-sibling");
-    let linked = linked.canonicalize().unwrap();
+    let linked = linked.real_path().unwrap();
     let subdir = linked.join("subdir");
     std::fs::create_dir(&subdir).unwrap();
 
@@ -4542,13 +4084,12 @@ fn linked_worktree_remote_requests_use_the_linked_worktree_root() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn remote_request_for_main_worktree_keeps_the_main_root() {
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     git_fixture(&main);
-    let main = main.canonicalize().unwrap();
+    let main = main.real_path().unwrap();
     let cwd = main.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
@@ -4556,16 +4097,15 @@ fn remote_request_for_main_worktree_keeps_the_main_root() {
     assert_remote_request_paths(request, &main, &main, &cwd);
 }
 
-#[cfg(unix)]
 #[test]
 fn nested_linked_worktree_remote_request_uses_the_nested_root() {
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     git_fixture(&main);
-    let main = main.canonicalize().unwrap();
+    let main = main.real_path().unwrap();
     let nested = main.join(".cortexkit/worktrees/nested");
     add_git_worktree(&main, &nested, "linked-nested");
-    let nested = nested.canonicalize().unwrap();
+    let nested = nested.real_path().unwrap();
     let cwd = nested.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
 
@@ -4573,7 +4113,6 @@ fn nested_linked_worktree_remote_request_uses_the_nested_root() {
     assert_remote_request_paths(request, &nested, &main, &cwd);
 }
 
-#[cfg(unix)]
 #[test]
 fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     let temp = tempfile::tempdir().unwrap();
@@ -4581,8 +4120,8 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     let unrelated = temp.path().join("unrelated");
     git_fixture(&main);
     git_fixture(&unrelated);
-    let main = main.canonicalize().unwrap();
-    let unrelated = unrelated.canonicalize().unwrap();
+    let main = main.real_path().unwrap();
+    let unrelated = unrelated.real_path().unwrap();
 
     let error = remote_request_in_session(&main, &unrelated)
         .unwrap_err()
@@ -4601,7 +4140,7 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     // Unix temporary root so this directory is in no checkout at all.
     let outside = tempfile::Builder::new()
         .prefix("aft-runon-plain-outside-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(aft_base::test_links::outside_home())
         .unwrap();
     assert!(
         worktree_root_containing(outside.path(), exec::DirectoryKind::WorkingDirectory)
@@ -4615,7 +4154,7 @@ fn remote_request_refuses_unrelated_repositories_and_non_git_directories() {
     assert!(
         error.contains(&format!(
             "workdir {} is not inside a git checkout; this session's checkout is {}",
-            outside.path().canonicalize().unwrap().display(),
+            outside.path().real_path().unwrap().display(),
             main.display()
         )),
         "unexpected refusal reason: {error}"
@@ -6270,6 +5809,9 @@ async fn concurrent_stop_and_registration_of_a_shared_task_never_deadlock() {
 /// an owner stops the task. A busy writer is not a corrupt task: replay must
 /// still register it and deliver its stop, even when the bounded open retries
 /// are exhausted.
+///
+/// The race replaces a file while a reader has it open, which only Unix allows.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_stop_racing_every_replay_metadata_open_still_delivers_one_completion() {
     use std::os::unix::fs::MetadataExt;
@@ -6489,7 +6031,7 @@ async fn runon_missing_project_folder_is_refused_before_connecting() {
 
 fn runon_cd_snapshot_fixture() -> (tempfile::TempDir, RunRequest) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let dir = tempfile::Builder::new()
         .prefix("aft-runon-snapshot-cwd-")
@@ -6581,7 +6123,7 @@ fn runon_write_shapes_respect_snapshot_membership() {
     assert!(
         runon_write_refusal("cd sub && sed -i 's/a/b/' file.rs", &request)
             .unwrap()
-            .contains("sub/file.rs")
+            .contains(&native(Path::new("sub/file.rs")))
     );
     assert!(runon_write_refusal("cargo fmt", &request).is_some());
     assert!(runon_write_refusal("cp $SOURCE tracked.rs", &request).is_some());
@@ -6950,6 +6492,8 @@ fn runon_cd_snapshot_rule_prior_command_keeps_failure_branch() {
     }
 }
 
+// The Git that answers slowly is a shell script, which only Unix can start.
+#[cfg(unix)]
 #[test]
 fn runon_cd_snapshot_rule_shared_deadline_bounds_git_lookups() {
     let (_dir, request) = runon_cd_snapshot_fixture();
@@ -7053,10 +6597,6 @@ async fn exec_remote_run_scope_revocation_reports_reason() {
         .iter()
         .any(|(_, body)| body["method"] == "exec.cancel"));
 }
-
-#[cfg(test)]
-#[path = "remote_tests/fallback_worker_broker.rs"]
-mod fallback_worker_broker;
 
 #[test]
 fn hinted_retry_needs_the_named_refusal_ran_none_and_a_hint() {
@@ -7916,81 +7456,6 @@ async fn submission_review_restored_expired_gap_keeps_confirmed_exit() {
     expired_gap_keeps_confirmed_exit(true).await;
 }
 
-#[tokio::test]
-async fn submission_review_current_never_accepted_allows_local_fallback() {
-    let daemon = review_daemon(Script::SubmissionFreshReplyLost, 2).await;
-    let dir = tempfile::tempdir().unwrap();
-    let (old, task_id) = stopped_submission(dir.path(), &daemon).await;
-    let task = old.task(&task_id).unwrap();
-    let mut saved = read_task(&task.paths.json).unwrap();
-    saved
-        .remote
-        .as_mut()
-        .unwrap()
-        .submission
-        .as_mut()
-        .unwrap()
-        .attempts = PRE_ACCEPTANCE_RECOVERY_ATTEMPTS;
-    write_task(&task.paths.json, &saved).unwrap();
-    drop(task);
-    drop(old);
-    let restarted = registry();
-    restarted.replay_session(dir.path(), "session").unwrap();
-    let done = terminal(&restarted, &task_id).await;
-    assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
-    assert!(done.output_preview.contains("local-proof"));
-    let task = restarted.task(&task_id).unwrap();
-    assert!(read_task(&task.paths.json).unwrap().local_fallback_started);
-    assert_eq!(submission_runs(&daemon).len(), 1);
-}
-
-/// A runner that offers chunked file return beside ordinary runs.
-
-#[tokio::test]
-async fn local_fallback_with_return_paths_says_the_files_stayed_in_place() {
-    // Prefix routing (not runon) may still fall back to a local run when the
-    // runner refuses before start. A task that asked for files back says
-    // they were written here and nothing was copied.
-    let daemon = crate::exec_remote::wire_fixture::daemon_with_capabilities(
-        Script::KnownRefused,
-        RETURN_CLAIMS,
-        1,
-    )
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    ensure_git_fixture(dir.path());
-    let registry = registry();
-    let mut policy = launch(daemon.connection.clone());
-    policy.return_paths = vec!["out.txt".into()];
-    let task = registry
-        .spawn_remote(
-            policy,
-            SpawnPlan::Unsandboxed,
-            "printf local > out.txt",
-            resolve_posix_shell(),
-            "session".into(),
-            dir.path().into(),
-            HashMap::new(),
-            crate::bash_background::HardKill::After(Duration::from_secs(30)),
-            None,
-            dir.path().into(),
-            crate::bash_background::TaskSlot::Background { max: 10 },
-            true,
-            false,
-            Some(dir.path().into()),
-        )
-        .unwrap();
-    let done = terminal(&registry, &task).await;
-    assert_eq!(exec_runs(&daemon).len(), 1);
-    assert_eq!(fs::read(dir.path().join("out.txt")).unwrap(), b"local");
-    assert!(
-        done.output_preview
-            .contains(crate::bash_background::registry::return_files::LOCAL_RUN_NOTE),
-        "{}",
-        done.output_preview
-    );
-}
-
 #[test]
 fn copied_back_files_leave_the_changed_list_on_linux_and_windows_runners() {
     use crate::bash_background::registry::return_files::{ReturnOutcome, ReturnedPath};
@@ -8574,6 +8039,7 @@ async fn runon_draining_wait_saves_its_record_at_a_coarse_step() {
     );
 }
 
+#[cfg(unix)]
 #[path = "remote_scope_tests.rs"]
 mod scope_tests;
 

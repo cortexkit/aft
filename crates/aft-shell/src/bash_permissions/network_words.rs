@@ -32,14 +32,13 @@ pub(super) enum Dialect {
 /// The questions for the network folders that `command` names, or that `cwd`
 /// is on, and that the current call may not touch. Pass no `command` to check
 /// the working folder alone. `powershell` tells that PowerShell runs the
-/// command; otherwise the shell of the bash tool does, or with
-/// `use_mxc_shell` the one the Windows sandbox starts. A line that takes too
-/// much work to read gets the question for an unreadable line as well.
+/// command; otherwise `shell` does. A line that takes too much work to read
+/// gets the question for an unreadable line as well.
 pub fn network_share_asks(
     command: Option<&str>,
     cwd: &Path,
     powershell: bool,
-    use_mxc_shell: bool,
+    shell: scan::ScanShell,
 ) -> Vec<PermissionAsk> {
     if !rule_applies() {
         return Vec::new();
@@ -50,7 +49,7 @@ pub fn network_share_asks(
     if powershell {
         return asks(cwd, Some((command, Dialect::PowerShell)));
     }
-    scan::with_launch_dialect(use_mxc_shell, |dialect| {
+    scan::with_launch_dialect(shell, |dialect| {
         // Nothing follows the words of a line for a shell without a reader.
         asks(cwd, dialect.map(|dialect| (command, dialect)))
     })

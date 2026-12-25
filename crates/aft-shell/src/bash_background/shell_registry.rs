@@ -295,7 +295,6 @@ impl ShellReader {
             return None;
         }
         let persisted_terminal = metadata.is_terminal();
-        #[cfg(unix)]
         if !metadata.is_terminal() {
             let _ = super::remote::terminal_metadata_from_proof(&mut metadata);
         }
@@ -590,7 +589,7 @@ impl BgTaskRegistry {
             persisted_terminal: false,
         })
     }
-    #[cfg(any(feature = "test-support", all(test, unix)))]
+    #[cfg(any(feature = "test-support", test))]
     pub(crate) fn shell_snapshots(&self) -> Vec<ShellSnapshot> {
         let tasks: Vec<_> = self
             .inner

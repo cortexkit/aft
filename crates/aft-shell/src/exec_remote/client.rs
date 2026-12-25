@@ -50,7 +50,6 @@ impl LaunchTimings {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn limit_admission(&mut self, remaining: Duration) {
         self.admission_deadline = Deadline::now().checked_add(remaining);
     }
@@ -86,7 +85,6 @@ impl LaunchTimings {
 }
 
 pub(crate) struct RunDiagnostics<'a> {
-    #[cfg(unix)]
     pub(crate) capture: Option<crate::bash_background::registry::runon_capture::Submission>,
     pub task_id: &'a str,
     pub session: &'a str,
@@ -101,7 +99,6 @@ pub struct ExecRemoteClient {
     identity: BindIdentity,
     route: Arc<SharedRoute>,
     /// This job's place, if the connection serves other jobs too.
-    #[cfg(unix)]
     _place: Option<Arc<connections::Place>>,
 }
 
@@ -195,7 +192,6 @@ impl OpenedRoute {
 }
 
 impl ExecRemoteClient {
-    #[cfg(any(unix, test))]
     pub(crate) async fn return_max_bytes(&self) -> Result<u64, Error> {
         self.return_max_bytes_on(&self.opened_route()).await
     }
@@ -227,7 +223,6 @@ impl ExecRemoteClient {
 
     /// Like [`Self::connect`], on a connection that serves other jobs too. Only
     /// for the workers that run on [`connections::runtime`].
-    #[cfg(unix)]
     pub(crate) async fn connect_shared(
         connection_file: &Path,
         identity: BindIdentity,
@@ -263,7 +258,6 @@ impl ExecRemoteClient {
                 current: RwLock::new(Arc::new(route)),
                 reopening: Mutex::new(()),
             }),
-            #[cfg(unix)]
             _place: None,
         })
     }
@@ -329,15 +323,9 @@ impl ExecRemoteClient {
         request: &RunRequest,
         diagnostics: Option<RunDiagnostics<'_>>,
     ) -> Result<RemoteStream, Error> {
-        #[cfg(unix)]
         let capture = diagnostics.as_ref().and_then(|d| d.capture.clone());
-        self.stream(
-            StreamRequest::Run(request),
-            diagnostics,
-            #[cfg(unix)]
-            capture,
-        )
-        .await
+        self.stream(StreamRequest::Run(request), diagnostics, capture)
+            .await
     }
 
     async fn prepare_run(
@@ -434,7 +422,6 @@ impl ExecRemoteClient {
         Ok(request)
     }
 
-    #[cfg(unix)]
     pub(crate) async fn supports_named_ignored_files(&self) -> bool {
         self.supports_named_ignored_files_on(&self.opened_route())
             .await
@@ -446,14 +433,12 @@ impl ExecRemoteClient {
             .unwrap_or(false)
     }
 
-    #[cfg(any(unix, test))]
     pub(crate) async fn supports_submission_key(&self) -> Result<bool, Error> {
         self.advertises(&self.opened_route(), SUBMISSION_KEY_CAPABILITY)
             .await
             .map_err(Error::Transport)
     }
 
-    #[cfg(unix)]
     pub(crate) async fn reopen_route(&self) -> Result<(), Error> {
         self.refresh_route(&self.opened_route(), None)
             .await
@@ -521,7 +506,6 @@ impl ExecRemoteClient {
 
     /// Background recovery owns route reopening so it can honor a
     /// `bash.kill_scope` request before issuing another attach.
-    #[cfg(unix)]
     pub(crate) async fn attach_once(&self, point: ResumePoint) -> Result<RemoteStream, Error> {
         self.attach_on_route(point, false).await
     }
@@ -531,20 +515,15 @@ impl ExecRemoteClient {
         point: ResumePoint,
         reopen: bool,
     ) -> Result<RemoteStream, Error> {
-        self.stream(
-            StreamRequest::Attach { point, reopen },
-            None,
-            #[cfg(unix)]
-            None,
-        )
-        .await
+        self.stream(StreamRequest::Attach { point, reopen }, None, None)
+            .await
     }
 
     async fn stream(
         &self,
         request: StreamRequest<'_>,
         mut diagnostics: Option<RunDiagnostics<'_>>,
-        #[cfg(unix)] capture: Option<crate::bash_background::registry::runon_capture::Submission>,
+        capture: Option<crate::bash_background::registry::runon_capture::Submission>,
     ) -> Result<RemoteStream, Error> {
         let mut route = self.opened_route();
         let mut retry = None;
@@ -570,7 +549,6 @@ impl ExecRemoteClient {
                         None,
                     ),
                 };
-                #[cfg(unix)]
                 if let Some(capture) = &capture {
                     if let Some(diagnostics) = diagnostics.as_mut() {
                         diagnostics.timings.enter("foreground_capture_wait");
@@ -598,7 +576,6 @@ impl ExecRemoteClient {
             let deadline = if let Some((deadline, _)) = &retry {
                 options.route_open_timeout = deadline.saturating_duration_since(now);
                 if options.route_open_timeout.is_zero() {
-                    #[cfg(unix)]
                     if let Some(copy) = consumer.capture.take() {
                         copy.discard();
                     }
@@ -629,7 +606,6 @@ impl ExecRemoteClient {
                     if !matches!(request, StreamRequest::Attach { reopen: false, .. })
                         && route_failed_before_send(&error) =>
                 {
-                    #[cfg(unix)]
                     if let Some(copy) = consumer.capture.take() {
                         copy.discard();
                     }
@@ -678,7 +654,6 @@ impl ExecRemoteClient {
             return_request,
             return_retry,
             pending_return_retry: None,
-            #[cfg(unix)]
             capture,
         })
     }
@@ -794,24 +769,19 @@ pub struct RemoteStream {
     /// takes over an interrupted read can read a stream that already failed.
     end_error: Option<String>,
     received_frame: bool,
-    #[cfg_attr(not(unix), allow(dead_code))]
     attached: bool,
-    #[cfg_attr(not(unix), allow(dead_code))]
     sent_at: Option<Instant>,
     return_request: Option<RunRequest>,
     return_retry: Option<(ExecRemoteClient, RunRequest)>,
     pending_return_retry: Option<PendingReturnRetry>,
-    #[cfg(unix)]
     capture: Option<crate::bash_background::registry::runon_capture::Submission>,
 }
 
 impl RemoteStream {
-    #[cfg(unix)]
     pub(crate) fn is_attach(&self) -> bool {
         self.attached
     }
 
-    #[cfg(unix)]
     pub(crate) fn sent_at(&self) -> Option<Instant> {
         self.sent_at
     }
@@ -821,8 +791,6 @@ impl RemoteStream {
     }
 
     /// StreamEnd and transport errors alone do not prove the job still exists.
-    // The background remote worker currently runs only on Unix.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn received_frame(&self) -> bool {
         self.received_frame
     }
@@ -839,7 +807,6 @@ impl RemoteStream {
         self.next_inner(sink, false).await
     }
 
-    #[cfg(unix)]
     pub(crate) async fn next_output_pass<S: OutputSink>(
         &mut self,
         sink: &mut S,
@@ -916,21 +883,14 @@ impl RemoteStream {
                         if let Some(maximum) = refused_return_cap(&error, &request) {
                             let request = request.with_return_max_bytes(maximum);
                             if sink.return_request(&request, true)? {
-                                #[cfg(unix)]
                                 let capture = self.capture.take();
-                                #[cfg(unix)]
                                 // The typed cap refusal proves there was no copy.
                                 if let Some(copy) = self.consumer.capture.take() {
                                     copy.discard();
                                 }
                                 self.pending_return_retry = Some(Box::pin(async move {
                                     client
-                                        .stream(
-                                            StreamRequest::ReturnRetry(&request),
-                                            None,
-                                            #[cfg(unix)]
-                                            capture,
-                                        )
+                                        .stream(StreamRequest::ReturnRetry(&request), None, capture)
                                         .await
                                 }));
                                 continue;

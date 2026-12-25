@@ -125,7 +125,6 @@ fn a_local_non_regular_path_is_reported_in_the_approved_words() {
     );
 }
 
-#[cfg(unix)]
 mod receiving {
     use super::super::*;
     use crate::bash_background::persistence::PinnedDir;
@@ -133,8 +132,10 @@ mod receiving {
         return_vector, return_vector_paths, return_vector_records, RETURN_VECTORS,
     };
     use crate::exec_remote::types::StreamRecord;
+    use aft_base::test_links::{link_dir, link_file};
     use base64::Engine;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
     use std::sync::Arc;
@@ -190,7 +191,27 @@ mod receiving {
         panic!("{name} has no manifest")
     }
 
-    /// Every file under `root`, relative to it, sorted.
+    /// Set a file's Unix permissions. Windows has none.
+    fn set_mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        #[cfg(windows)]
+        let _ = (path, mode);
+    }
+
+    /// Check a file's Unix permissions. Windows has none.
+    fn assert_mode(path: &Path, expected: u32) {
+        #[cfg(unix)]
+        assert_eq!(
+            fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777,
+            expected,
+            "{path:?}"
+        );
+        #[cfg(windows)]
+        let _ = (path, expected);
+    }
+
+    /// Every file under `root`, relative to it with `/` separators, sorted.
     fn files_under(root: &Path) -> Vec<String> {
         let mut found = Vec::new();
         let mut stack = vec![root.to_path_buf()];
@@ -201,7 +222,7 @@ mod receiving {
                     stack.push(path);
                 } else {
                     let relative = path.strip_prefix(root).unwrap();
-                    found.push(relative.to_string_lossy().into_owned());
+                    found.push(relative.to_string_lossy().replace('\\', "/"));
                 }
             }
         }
@@ -470,7 +491,7 @@ mod receiving {
         let outside = base.join("outside");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("dist")).unwrap();
+        link_dir(&outside, root.join("dist")).unwrap();
         // The runner reports both files as returned and verified.
         let report = receive("two-files-one-empty", &root);
         for entry in &report {
@@ -498,8 +519,8 @@ mod receiving {
         fs::create_dir_all(root.join("dist")).unwrap();
         fs::write(&outside, b"not ours").unwrap();
         fs::write(root.join("kept.txt"), b"inside").unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("dist/hello.txt")).unwrap();
-        std::os::unix::fs::symlink(root.join("kept.txt"), root.join("dist/empty.txt")).unwrap();
+        link_file(&outside, root.join("dist/hello.txt")).unwrap();
+        link_file(root.join("kept.txt"), root.join("dist/empty.txt")).unwrap();
         let report = receive("two-files-one-empty", &root);
         for entry in &report {
             assert_eq!(
@@ -532,7 +553,7 @@ mod receiving {
         fs::create_dir(&root).unwrap();
         let outside = base.join("id_ed25519");
         fs::write(&outside, b"secret").unwrap();
-        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&outside, 0o600);
         let (_private_dir, private) = private_folder();
         let name = "three-chunks-short-last";
         let mut receiver = receiver(name, &root, &private);
@@ -546,7 +567,7 @@ mod receiving {
         }
         let staging = private.path().join(staging_name("task-1", 0));
         fs::remove_file(&staging).unwrap();
-        std::os::unix::fs::symlink(&outside, &staging).unwrap();
+        link_file(&outside, &staging).unwrap();
         let report = receiver.manifest(&manifest.unwrap(), None, &mut |_| Ok(()));
         assert!(
             matches!(
@@ -558,14 +579,13 @@ mod receiving {
             "{report:?}"
         );
         assert_eq!(fs::read(&outside).unwrap(), b"secret");
-        assert_eq!(
-            fs::metadata(&outside).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
+        assert_mode(&outside, 0o600);
         assert!(!root.join("dist/app.bin").exists());
         assert!(fs::symlink_metadata(root.join("dist/app.bin")).is_err());
     }
 
+    // The next tests are about Unix permissions, which Windows doesn't have.
+    #[cfg(unix)]
     #[test]
     fn mode_is_set_on_the_placed_file_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -630,6 +650,7 @@ mod receiving {
         (report.unwrap(), recorded.into_inner())
     }
 
+    #[cfg(unix)]
     #[test]
     fn returned_file_modes_follow_manifest_and_umask() {
         const CHILD: &str = "AFT_TEST_RETURN_FILES_UMASK";
@@ -655,6 +676,7 @@ mod receiving {
         with_copy_for_test(check_returned_file_modes);
     }
 
+    #[cfg(unix)]
     fn check_returned_file_modes() {
         use crate::exec_remote::types::{ReturnManifest, ReturnManifestEntry, Uuid};
 
@@ -722,6 +744,7 @@ mod receiving {
         assert_eq!(mode(".git/hooks/y"), 0o640);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unavailable_mode_probe_keeps_legacy_permissions_and_is_not_retried() {
         let dir = tempfile::tempdir().unwrap();
@@ -796,7 +819,7 @@ mod receiving {
         fs::create_dir(&root).unwrap();
         let outside = base.join("id_ed25519");
         fs::write(&outside, b"secret").unwrap();
-        fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+        set_mode(&outside, 0o600);
         let (_private_dir, private) = private_folder();
         let name = "three-chunks-short-last";
         let mut receiver = receiver(name, &root, &private);
@@ -805,7 +828,7 @@ mod receiving {
             with_before_publish_for_test(
                 move |temp| {
                     fs::remove_file(temp)?;
-                    std::os::unix::fs::symlink(&target, temp)
+                    link_file(&target, temp)
                 },
                 || feed(&mut receiver, name),
             )
@@ -820,10 +843,7 @@ mod receiving {
             "{report:?}"
         );
         assert_eq!(fs::read(&outside).unwrap(), b"secret");
-        assert_eq!(
-            fs::metadata(&outside).unwrap().permissions().mode() & 0o7777,
-            0o600
-        );
+        assert_mode(&outside, 0o600);
     }
 
     #[test]
@@ -832,28 +852,14 @@ mod receiving {
         let root = fs::canonicalize(dir.path()).unwrap();
         fs::create_dir(root.join("dist")).unwrap();
         fs::write(root.join("dist/hello.txt"), b"old").unwrap();
-        fs::set_permissions(
-            root.join("dist/hello.txt"),
-            fs::Permissions::from_mode(0o640),
-        )
-        .unwrap();
+        set_mode(&root.join("dist/hello.txt"), 0o640);
         let report = with_copy_for_test(|| receive("two-files-one-empty", &root));
         assert_eq!(report[0].outcome, ReturnOutcome::returned(5));
         assert_eq!(report[1].outcome, ReturnOutcome::returned(0));
-        let mode = |path: &str| {
-            fs::symlink_metadata(root.join(path))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o7777
-        };
         assert_eq!(fs::read(root.join("dist/hello.txt")).unwrap(), b"hello");
-        assert_eq!(
-            mode("dist/hello.txt"),
-            0o640,
-            "an existing file keeps its mode"
-        );
-        assert_eq!(mode("dist/empty.txt"), 0o644);
+        // An existing file keeps its mode.
+        assert_mode(&root.join("dist/hello.txt"), 0o640);
+        assert_mode(&root.join("dist/empty.txt"), 0o644);
         assert_eq!(
             files_under(&root),
             ["dist/empty.txt", "dist/hello.txt"],
@@ -870,6 +876,7 @@ mod receiving {
         let target = dist.join("hello.txt");
         fs::write(&target, b"old").unwrap();
         let (_private_dir, private) = private_folder();
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(private.path()).unwrap().dev(),
             fs::metadata(&dist).unwrap().dev()
@@ -1052,7 +1059,7 @@ mod receiving {
         let outside = base.join("outside");
         fs::create_dir(&root).unwrap();
         fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        link_dir(&outside, root.join("link")).unwrap();
         (dir, root, outside)
     }
 
@@ -1143,7 +1150,7 @@ mod receiving {
         let entry = with_before_destination_walk_for_test(
             move || {
                 fs::remove_dir(&dist).unwrap();
-                std::os::unix::fs::symlink(&target, &dist).unwrap();
+                link_dir(&target, &dist).unwrap();
             },
             || return_one_file(&root, "dist/out.txt"),
         );
@@ -1222,7 +1229,9 @@ mod receiving {
         );
         let report = receiver.manifest(&manifest.unwrap(), None, &mut record);
         assert_eq!(report[0].outcome, ReturnOutcome::returned(10));
-        assert_eq!(recorded.borrow().last().unwrap().dirs, [root.join("dist")]);
+        let recorded = recorded.borrow();
+        let dirs: Vec<_> = recorded.iter().flat_map(|entry| &entry.dirs).collect();
+        assert_eq!(dirs, [&root.join("dist")]);
         assert_eq!(files_under(&root), ["dist/app.bin"]);
         assert!(!staging.exists());
     }
@@ -1271,7 +1280,6 @@ mod receiving {
 
 /// A returned-file receiver driven by the real stream consumer, the way the
 /// remote task feeds it, so tests see which manifest version reaches it.
-#[cfg(unix)]
 mod through_the_stream {
     use super::super::*;
     use crate::bash_background::persistence::PinnedDir;

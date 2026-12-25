@@ -37,6 +37,19 @@ pub(super) fn to_native(text: &str) -> Native {
     }
 }
 
+/// Whether the bash tool's commands run in a bash whose reading of paths is
+/// known: always, except on Windows without Git for Windows.
+pub(super) fn runs_known_bash() -> bool {
+    #[cfg(windows)]
+    {
+        msys_root().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 /// The install folder of the bash tool's shell when it is an MSYS2 one
 /// (Git for Windows ships MSYS2), found from the bash executable: `bin` or
 /// `usr\bin` below the folder that holds `usr\bin\msys-2.0.dll`.

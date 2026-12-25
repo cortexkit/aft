@@ -76,10 +76,7 @@ pub(super) fn shared_backups(
     backup: BackupStore,
 ) -> Arc<parking_lot::Mutex<BackupStore>> {
     let backup = Arc::new(parking_lot::Mutex::new(backup));
-    #[cfg(unix)]
     registry.set_undo_store(Arc::clone(&backup));
-    #[cfg(not(unix))]
-    let _ = registry;
     backup
 }
 

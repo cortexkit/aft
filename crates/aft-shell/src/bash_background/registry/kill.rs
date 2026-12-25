@@ -81,7 +81,7 @@ pub(super) fn live_descendants_summary(metadata: &PersistedTask) -> Option<Strin
 fn members_summary(metadata: &PersistedTask) -> Option<String> {
     let Some(members) = metadata.live_descendants.as_deref() else {
         #[cfg(windows)]
-        return (metadata.mode == BgMode::Pipes).then(|| {
+        return (metadata.mode == BgMode::Pipes && metadata.remote.is_none()).then(|| {
             "live descendant check n/a on Windows (background tasks do not use a Job Object)"
                 .to_string()
         });
@@ -493,7 +493,7 @@ impl BgTaskRegistry {
     }
 
     /// The task's current hard-kill limit in milliseconds since it started.
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn hard_kill_limit_ms_for_test(
         &self,
         task_id: &str,
@@ -506,7 +506,7 @@ impl BgTaskRegistry {
 
     /// Replaces the task's hard-kill limit, so a test can bring the kill close
     /// without waiting out the 30-minute default.
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_hard_kill_limit_ms_for_test(
         &self,
         task_id: &str,
@@ -618,7 +618,6 @@ impl BgTaskRegistry {
         } else {
             let _ = crate::gh_shim_speech::service::revoke_task_records(session_id, task_id);
         }
-        #[cfg(unix)]
         if task.lock_state().is_ok_and(|s| s.metadata.remote.is_some()) {
             let person_stop = person_stop_label(reason.as_deref()).is_some();
             if scope_end_label(reason.as_deref()).is_some() {

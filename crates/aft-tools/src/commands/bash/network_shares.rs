@@ -12,7 +12,8 @@ use aft_base::network_share::{outside_allowance, rule_applies};
 use super::BashParams;
 use crate::access_policy::AskRoute;
 use crate::bash_permissions::{
-    network_share_asks, no_shell_permission_responder, permission_required, PermissionAsk,
+    network_share_asks, no_shell_permission_responder, permission_required, scan::ScanShell,
+    PermissionAsk,
 };
 use crate::context::{confinement::NetworkShareGuard, AppContext};
 use crate::protocol::{RawRequest, Response};
@@ -65,11 +66,18 @@ pub(super) fn check(
     // are followed only for the check before it leaves the sandbox.
     let powershell = params.shell.is_powershell();
     let read_words = scans && (!powershell || shell.host_requested);
+    let scan_shell = if shell.remote {
+        ScanShell::BuildServer
+    } else if confined {
+        ScanShell::WindowsSandbox
+    } else {
+        ScanShell::ThisComputer
+    };
     let mut asks = network_share_asks(
         read_words.then_some(params.command.as_str()),
         shell.workdir,
         powershell,
-        confined,
+        scan_shell,
     );
     ctx.filter_network_share_asks(&req.id, &mut asks, !shell.remote && !requires_strict)?;
     if asks.is_empty() {

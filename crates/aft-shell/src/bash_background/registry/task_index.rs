@@ -114,7 +114,6 @@ impl BgTask {
         self.snapshot_locked(&state, preview_bytes)
     }
 
-    #[cfg(unix)]
     pub(super) fn publish_runon_launch_state(&self, state: &BgTaskState) {
         let Some(remote) = state.metadata.remote.as_ref().filter(|r| r.explicit_runon) else {
             return;
@@ -331,14 +330,12 @@ impl BgTask {
         true
     }
 
-    #[cfg(unix)]
     pub(super) fn finish_local_capture_command(&self) {
         if let Some(command) = self.local_capture_command.get() {
             command.finish();
         }
     }
 
-    #[cfg(unix)]
     pub(super) fn promote_local_capture_command(&self) {
         if let Some(command) = self.local_capture_command.get() {
             command.promote();
@@ -347,7 +344,7 @@ impl BgTask {
 }
 
 impl BgTaskRegistry {
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn task_registration_identity_for_test(&self, task_id: &str) -> Option<usize> {
         self.task(task_id).map(|task| Arc::as_ptr(&task) as usize)
     }
@@ -486,7 +483,7 @@ impl BgTaskRegistry {
 
     /// Drop a task's in-memory record, as the delivered-task cleanup does
     /// once the task's retention ends.
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn forget_task_record_for_test(&self, task_id: &str) {
         if let Ok(mut tasks) = self.inner.tasks.lock() {
             tasks.remove(task_id);
@@ -646,7 +643,7 @@ impl BgTaskRegistry {
             self.index_cancelled_call(&session_id, &task_id);
         }
         let recovered_terminal = metadata.status.is_terminal().then(|| metadata.clone());
-        #[cfg(any(test, all(unix, feature = "test-support")))]
+        #[cfg(any(test, feature = "test-support"))]
         wait_on_rehydrated_registration_gate_for_test(&task_id);
         let mut task = self.build_rehydrated_task(
             metadata,
@@ -801,19 +798,13 @@ impl BgTaskRegistry {
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
             remote_control: Default::default(),
-            #[cfg(unix)]
             local_capture_command: Default::default(),
-            #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
-            #[cfg(unix)]
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
@@ -1222,7 +1213,7 @@ impl BgTaskRegistry {
             .unwrap_or_default()
     }
 
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pause_watchdog_registration_for_test(
         &self,
     ) -> (tokio::sync::oneshot::Receiver<String>, impl Drop) {
@@ -1247,7 +1238,7 @@ impl BgTaskRegistry {
         (arrival, Release(release))
     }
 
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn wait_before_watchdog_registration_for_test(&self, task_id: &str) {
         let gate = self
             .inner

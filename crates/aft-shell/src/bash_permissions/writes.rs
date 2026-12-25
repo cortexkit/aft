@@ -82,8 +82,8 @@ fn shell_word(raw: &str, bindings: &HashMap<&str, String>) -> Option<String> {
 
 /// A redirect target with each backslash escape outside quotes rewritten as
 /// the quoted character, so `a\ b` reads as `a' 'b`, and a line continuation
-/// removed. This module runs only on Unix, where a backslash outside quotes
-/// is always an escape. Escapes inside double quotes are left for
+/// removed. A build server runs the line with bash whatever this computer is,
+/// so a backslash outside quotes is always an escape. Escapes inside double quotes are left for
 /// [`shell_word`] to refuse.
 fn escapes_as_quotes(raw: &str) -> Option<String> {
     let mut out = String::new();
@@ -196,7 +196,7 @@ fn resolve(text: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     } else {
         cwd?.join(path)
     };
-    Some(crate::system_temp::resolve_with_existing_ancestors(&path))
+    Some(crate::system_temp::resolve_as_bash(&path))
 }
 
 fn operands<'a>(args: &'a [String], takes_value: &[&str]) -> Vec<&'a str> {
@@ -1021,6 +1021,7 @@ fn changes_directory(source: &str, node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use aft_base::test_links::RealPath as _;
     use std::path::Path;
 
     use super::literal_write_targets;
@@ -1030,7 +1031,7 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         // macOS temp folders sit behind the /var -> /private/var link, and
         // the scanner reports resolved paths.
-        let root = &project.path().canonicalize().unwrap();
+        let root = &project.path().real_path().unwrap();
         for (command, operator) in [("rm a == b", "=="), ("(rm a =~ b )", "=~")] {
             let targets = literal_write_targets(command, root, &Path::is_dir);
             let paths: Vec<_> = targets.into_iter().map(|target| target.path).collect();

@@ -79,7 +79,6 @@ impl DrainingRetryTestExt for DrainingRetry {
     }
 }
 
-#[cfg(unix)]
 pub struct TaskSink {
     pub(super) stdout_mask: Option<crate::local_secret::scrub::Sink>,
     pub(super) stderr_mask: Option<crate::local_secret::scrub::Sink>,

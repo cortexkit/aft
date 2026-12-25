@@ -34,7 +34,6 @@ mod host_path;
 pub(crate) mod terminal_history;
 #[cfg(any(windows, test))]
 mod windows_gh_entry;
-#[cfg(unix)]
 pub(crate) mod worker_shell;
 #[cfg(unix)]
 pub use host_path::HostPathEntries;

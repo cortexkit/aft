@@ -181,8 +181,19 @@ pub fn scan_with_cwd_for_session(
         None,
         crate::agent_child_env::bash_launch_locale_is_safe(None),
         false,
-        false,
+        ScanShell::ThisComputer,
     )
+}
+
+/// The shell whose reading of a command a scan follows. On Windows the bash
+/// tool's shell can be one with a different grammar; elsewhere it's always bash.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScanShell {
+    ThisComputer,
+    /// The one that the Windows sandbox starts.
+    WindowsSandbox,
+    /// The bash of a build server.
+    BuildServer,
 }
 
 /// Also classify local assignments using a set that includes every name the
@@ -191,8 +202,8 @@ pub fn scan_with_cwd_for_session(
 /// `may_use_cdpath` is true when the launched shell may get a `CDPATH` this
 /// process doesn't have (the request's environment or a shell environment
 /// provider).
-/// `use_mxc_shell` selects the shell used by the local Windows sandbox. An
-/// approved escape also pins that shell to run the command outside the sandbox.
+/// `shell` is also the Windows sandbox's own for a command that the user allowed
+/// to run outside that sandbox, because it still runs in that shell.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_with_cwd_for_session_and_launch_env(
     command: &str,
@@ -202,12 +213,12 @@ pub fn scan_with_cwd_for_session_and_launch_env(
     launch_names: Option<&HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
-    use_mxc_shell: bool,
+    shell: ScanShell,
 ) -> Vec<PermissionAsk> {
     let Some(project_root) = ctx.config().project_root.clone() else {
         return Vec::new();
     };
-    with_launch_shell(use_mxc_shell, |syntax| {
+    with_launch_shell(shell, |syntax| {
         if !safe_locale && matches!(syntax, Some(LaunchSyntax::Posix(_))) {
             return vec![parse_failed_ask(true)];
         }
@@ -325,7 +336,7 @@ pub fn scan_with_project_root_for_sandbox(
     project_root: &Path,
     cwd: &Path,
 ) -> Vec<PermissionAsk> {
-    with_launch_shell(true, |syntax| {
+    with_launch_shell(ScanShell::WindowsSandbox, |syntax| {
         if matches!(syntax, Some(LaunchSyntax::Posix(_)))
             && !crate::agent_child_env::bash_launch_locale_is_safe(None)
         {
@@ -1855,7 +1866,6 @@ pub(crate) struct DirectoryTarget {
 /// Before a command after `;` or a newline, use an unknown cwd if a speculative
 /// `cd` failure would leave a different folder than success. Directory changes
 /// inside child shells never replace the outer shell's folder.
-#[cfg(any(unix, test))]
 pub(crate) fn top_level_directory_targets(
     command: &str,
     cwd: &Path,
@@ -1874,7 +1884,6 @@ pub(crate) fn top_level_directory_targets(
 /// go anywhere, so its guesses are the folder it started in, the line's
 /// starting folder `cwd` and each folder in `fallbacks`. A `cd` into the
 /// temporary folder (`$TMPDIR`) leaves no guess.
-#[cfg(any(unix, test))]
 pub(super) fn walk_shell_commands(
     command: &str,
     cwd: &Path,
@@ -1895,7 +1904,6 @@ pub(super) fn walk_shell_commands(
 
 pub(super) mod write_cwd;
 
-#[cfg(unix)]
 pub(super) fn walk_write_commands(
     command: &str,
     cwd: &Path,
@@ -2451,6 +2459,11 @@ fn walk_shell_commands_with_tracking(
             }
             if Path::new(&text).is_absolute() {
                 (PathBuf::from(text), true)
+            } else if cfg!(windows) && text.starts_with('/') {
+                // An absolute path for the bash that runs the line on the
+                // build server. This computer has no such folder; the path
+                // that this gives names none that the checks refuse.
+                (cwd?.join(text), true)
             } else {
                 (cwd?.join(text), false)
             }
@@ -2458,15 +2471,15 @@ fn walk_shell_commands_with_tracking(
         // Default cd follows logical PWD: fold .. before resolving symlinks
         // for the containment check, and retain that logical spelling to walk.
         let next_cwd = cd_pwd(&joined, physical, |path| {
-            Some(crate::system_temp::resolve_with_existing_ancestors(path))
+            Some(crate::system_temp::resolve_as_bash(path))
         })?;
-        let path = crate::system_temp::resolve_with_existing_ancestors(&next_cwd);
+        let path = crate::system_temp::resolve_as_bash(&next_cwd);
         // Bash falls back to the operand as written, which the kernel
         // follows physically, when the folded folder can't be entered: so
         // where the two differ, the folded one holds only when it exists
         // now and nothing before the change can have removed it.
         let follows_fold = physical
-            || path == crate::system_temp::resolve_with_existing_ancestors(&joined)
+            || path == crate::system_temp::resolve_as_bash(&joined)
             || (settled && cd_fallback::can_enter(&next_cwd));
         Some(CdTarget::Folder(
             DirectoryTarget {
@@ -4822,6 +4835,8 @@ fn same_external_target(
 
 #[cfg(test)]
 mod tests {
+    use aft_base::test_links::RealPath as _;
+
     struct ScannerFixture(std::sync::Arc<crate::config::Config>);
 
     impl crate::pinned_config::PinnedConfig for ScannerFixture {
@@ -4847,11 +4862,11 @@ mod tests {
         let launch = mxc::shell_for_launch(BashShell::Bash).unwrap();
         assert_eq!(launch.binary(), "pwsh.exe");
         assert_eq!(
-            with_launch_shell(true, |syntax| syntax),
+            with_launch_shell(ScanShell::WindowsSandbox, |syntax| syntax),
             windows_launch_syntax(&[launch])
         );
         assert_eq!(
-            with_launch_shell(false, |syntax| syntax),
+            with_launch_shell(ScanShell::ThisComputer, |syntax| syntax),
             Some(LaunchSyntax::Posix(ShellSyntax::Bash))
         );
     }
@@ -4864,7 +4879,7 @@ mod tests {
         let notes = root.join("notes.txt");
         std::fs::write(&notes, "fixture").unwrap();
         let scan = || {
-            with_launch_shell(true, |syntax| {
+            with_launch_shell(ScanShell::WindowsSandbox, |syntax| {
                 scan_in_launch_shell(
                     "gc notes.txt",
                     &root,
@@ -5105,7 +5120,7 @@ mod tests {
     #[test]
     fn directory_targets_preserve_literal_absolute_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let absolute = dir.path().canonicalize().unwrap();
+        let absolute = dir.path().real_path().unwrap();
         let command = format!("cd '{}' && cd nested && cd '~/literal'", absolute.display());
         let targets = top_level_directory_targets(&command, &absolute, &|_| false);
         assert_eq!(
@@ -5120,7 +5135,7 @@ mod tests {
     #[test]
     fn directory_targets_background_lists_preserve_foreground() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let cases = [
             (
                 "cd nested & cd child & cd ..",
@@ -5165,7 +5180,7 @@ mod tests {
     #[test]
     fn directory_targets_preserve_success_and_failure_reachability() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let parent = cwd.parent().unwrap().to_path_buf();
         assert_eq!(
             directory_paths("false && cd nested; cd ..", &cwd),
@@ -5198,7 +5213,7 @@ mod tests {
     #[test]
     fn directory_targets_only_drop_failures_for_known_destinations() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         std::fs::create_dir(cwd.join("a")).unwrap();
         std::fs::create_dir(cwd.join("b")).unwrap();
         let known_directory = |path: &Path| path.starts_with(&cwd) && path.is_dir();
@@ -5235,7 +5250,7 @@ mod tests {
     #[test]
     fn directory_targets_keep_main_shell_outside_redirected_pipeline_stages() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         std::fs::create_dir(cwd.join("a")).unwrap();
         let parent = cwd.parent().unwrap().to_path_buf();
         for (command, expected) in [
@@ -5256,7 +5271,7 @@ mod tests {
     #[test]
     fn directory_targets_keep_cwd_only_for_loops_without_directory_effects() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let targets = |command| {
             top_level_directory_targets(command, &cwd, &|path| path == cwd.join("a"))
                 .into_iter()
@@ -5278,7 +5293,7 @@ mod tests {
     #[test]
     fn directory_targets_only_prove_supported_cd_invocations() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         for name in ["a", "-Z"] {
             std::fs::create_dir(cwd.join(name)).unwrap();
         }
@@ -5308,7 +5323,7 @@ mod tests {
     #[test]
     fn directory_targets_bound_reachable_cwd_alternatives() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let command = format!(
             "cd a; cd b; cd c; cd d; cd ..; cd '{}' && cd child",
             cwd.display()
@@ -5321,7 +5336,7 @@ mod tests {
     #[test]
     fn directory_targets_follow_successive_literal_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         assert_eq!(
             directory_paths("cd nested && cd ..", &cwd),
             vec![cwd.join("nested"), cwd.clone()]
@@ -5339,7 +5354,7 @@ mod tests {
     #[test]
     fn directory_targets_stop_resolving_relative_paths_after_unknown_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         for prefix in [
             "cd \"$X\"",
             "cd $X",
@@ -5365,7 +5380,7 @@ mod tests {
     #[test]
     fn directory_targets_unfollowable_pushd_forgets_successful_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         for change in [
             "pushd +1",
             "pushd -1",
@@ -5399,7 +5414,7 @@ mod tests {
     #[test]
     fn directory_targets_stack_unknown_preserves_physical_mode_and_absolute_recovery() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().real_path().unwrap();
         let deep = root.join("deep");
         std::fs::create_dir(&deep).unwrap();
         std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
@@ -5555,7 +5570,7 @@ mod tests {
     #[test]
     fn directory_targets_preserve_conditional_cwd_alternatives() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         assert_eq!(
             directory_paths("cd nested || printf fallback; cd ..", &cwd),
             vec![
@@ -5577,7 +5592,7 @@ mod tests {
     #[test]
     fn top_level_directory_targets_resolve_lists_and_options_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let targets = directory_paths(
             "cd -- nested && printf ok; pushd '../sibling repo'; cd ./other/..",
             &cwd,
@@ -5611,7 +5626,7 @@ mod tests {
     #[test]
     fn directory_targets_child_shell_scopes_keep_outer_directory() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         let expected = vec![
             cwd.join("sub"),
             cwd.join("child"),
@@ -5632,7 +5647,7 @@ mod tests {
     #[test]
     fn directory_targets_uncertain_sequence_joins_forget_relative_cwd() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         for separator in [";", "\n"] {
             let command = format!(
                 "printf setup; cd a && bun test{separator} cd ../b; cd '{}' && cd child",
@@ -5653,7 +5668,7 @@ mod tests {
     #[test]
     fn top_level_directory_targets_keep_quoted_tilde_literal() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
         assert_eq!(
             directory_paths("cd '~/nested'", &cwd),
             vec![cwd.join("~/nested")]
@@ -5679,8 +5694,8 @@ mod tests {
     #[test]
     fn directory_targets_expand_inherited_home_until_the_shell_changes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().canonicalize().unwrap();
-        let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+        let cwd = dir.path().real_path().unwrap();
+        let home = std::env::home_dir().unwrap().real_path().unwrap();
         assert_eq!(directory_paths("cd ~", &cwd), [home.clone()]);
         for command in [
             "cd ~/fresh",
@@ -5717,7 +5732,7 @@ mod tests {
     #[test]
     fn directory_targets_track_shell_physical_mode_and_async_isolation() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().real_path().unwrap();
         let deep = root.join("deep");
         std::fs::create_dir(&deep).unwrap();
         std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
@@ -5821,7 +5836,7 @@ mod tests {
     #[test]
     fn directory_targets_unknown_set_preserves_folder_but_not_mode() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().real_path().unwrap();
         let deep = root.join("deep");
         std::fs::create_dir(&deep).unwrap();
         std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
@@ -5905,7 +5920,7 @@ mod tests {
     #[test]
     fn directory_targets_preserve_logical_paths_and_physical_cd_flags() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().real_path().unwrap();
         let deep = root.join("deep");
         std::fs::create_dir(&deep).unwrap();
         std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
@@ -5959,7 +5974,7 @@ mod tests {
         std::os::unix::fs::symlink(&sibling, checkout.join("link")).unwrap();
         assert_eq!(
             directory_paths("cd link/missing", &checkout),
-            vec![sibling.canonicalize().unwrap().join("missing")]
+            vec![sibling.real_path().unwrap().join("missing")]
         );
     }
 

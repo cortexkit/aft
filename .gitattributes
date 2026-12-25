@@ -53,6 +53,8 @@ benchmarks/aft-search/manifest.sha256 text eol=lf
 crates/aft-shell/src/exec_remote/fixtures/reports/** -text
 # The published Accepted frames are checked against their original file hashes.
 crates/aft-shell/src/exec_remote/fixtures/frames/** -text
+# The recorded answers to a caller on Windows are pinned the same way.
+crates/aft-shell/src/exec_remote/fixtures/windows-caller/** -text
 # Rich-UI canonicalization vectors and templates are digested byte-for-byte:
 # the published manifest's digest is the SHA-256 of the bytes, and the phone
 # refuses the manifest when its own digest disagrees. They are read with

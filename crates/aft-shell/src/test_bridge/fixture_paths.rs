@@ -73,7 +73,6 @@ pub mod bash_background {
             pub use crate::bash_background::registry::root_reclaim_fixture::*;
         }
 
-        #[cfg(unix)]
         pub mod remote {
             use super::super::super::super::BgTask;
             use crate::bash_background::persistence::PersistedTask;

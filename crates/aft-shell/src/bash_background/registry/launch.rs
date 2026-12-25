@@ -106,6 +106,14 @@ pub(super) fn should_capture_pipeline_status(
     has_pipeline && super::super::process::pipeline_shell_kind(shell).is_some()
 }
 
+/// The program the Bash tool is asked to start on Windows. The launch then picks
+/// the shell that is installed.
+#[cfg(all(windows, any(test, feature = "test-support")))]
+pub(crate) fn resolve_posix_shell() -> PathBuf {
+    crate::bash_background::resolve_shell_path(false, crate::bash_background::BashShell::Bash)
+        .expect("the Bash tool has a shell on Windows")
+}
+
 #[cfg(unix)]
 pub(crate) fn resolve_posix_shell() -> PathBuf {
     static POSIX_SHELL: OnceLock<PathBuf> = OnceLock::new();
@@ -786,19 +794,13 @@ impl BgTaskRegistry {
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
             remote_control: Default::default(),
-            #[cfg(unix)]
             local_capture_command: Default::default(),
-            #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
-            #[cfg(unix)]
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
@@ -862,7 +864,7 @@ impl BgTaskRegistry {
             .map_err(|_| "background task registry lock poisoned".to_string())?
             .insert(task_id.clone(), Arc::clone(&task));
         aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
-        #[cfg(all(unix, any(test, feature = "test-support")))]
+        #[cfg(any(test, feature = "test-support"))]
         self.wait_before_watchdog_registration_for_test(&task_id);
         self.inner
             .cleanup_queue
@@ -1361,19 +1363,13 @@ impl BgTaskRegistry {
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
-            #[cfg(unix)]
             remote_cancel_notify: tokio::sync::Notify::new(),
-            #[cfg(unix)]
             remote_control: Default::default(),
-            #[cfg(unix)]
             local_capture_command: Default::default(),
-            #[cfg(unix)]
             runon_copy_overlaps: Mutex::default(),
-            #[cfg(unix)]
             earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
-            #[cfg(unix)]
             remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {

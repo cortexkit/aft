@@ -79,7 +79,6 @@ pub fn report_vector(name: &str) -> TerminalRecord {
 /// holders=[job=<id> workspace=<key> permits=<n> phase=<p> since_ms=<t>; ...]; ...`.
 /// It lists every running job, so an unrelated job in another workspace
 /// appears beside the owner.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub fn queue_owner_detail(holder: Uuid) -> String {
     format!(
         "waiting_on=workspace owner; requested_permits=4; held_permits=8/16; accepted_ms=1000; holders=[job={holder} workspace=/work/task permits=4 phase=running since_ms=900; job=0192a64a-1234-7000-8000-0000000000bb workspace=/work/other permits=4 phase=running since_ms=950]; reservations=[]; heads_ahead=[]"
@@ -88,7 +87,6 @@ pub fn queue_owner_detail(holder: Uuid) -> String {
 
 /// ck-motor's terminal record for a job refused because its signer was briefly
 /// unavailable, byte for byte as the runner sends it.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub const SIGNER_REFUSAL_VECTOR: &str = r#"{"bundle_bytes":0,"job_id":"01a16152-22ae-71e6-9735-1905454c9804","outcome":{"reason":"runner_authentication_failed","type":"refused_before_start"},"queue_wait_ms":0,"ran":"none","refusal_detail":"runner_sign_unavailable","retry_after_ms":2000,"tree_hash":null,"type":"terminal","wall_ms":0,"workspace_changes":null}"#;
 
 pub const UPLOAD_CANCEL_JOB_ID: &str = "01a29138-0ede-762a-b763-75a4c630ee72";
@@ -98,7 +96,6 @@ const UPLOAD_CANCEL_TERMINAL: &[u8] = br#"{"type":"terminal","job_id":"01a29138-
 
 /// [`SIGNER_REFUSAL_VECTOR`] with another refusal detail and retry hint. The
 /// runner omits the hint field (it never sends null) when it gives none.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub fn signer_refusal(detail: &str, retry_after_ms: Option<u64>) -> TerminalRecord {
     let mut value: Value = serde_json::from_str(SIGNER_REFUSAL_VECTOR).unwrap();
     value["refusal_detail"] = json!(detail);
@@ -114,8 +111,6 @@ pub fn signer_refusal(detail: &str, retry_after_ms: Option<u64>) -> TerminalReco
     }
 }
 
-// Most scripts drive the Unix-only remote bash tests.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum AdmissionCancel {
     Confirm,
@@ -123,7 +118,6 @@ pub enum AdmissionCancel {
     Refuse,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum UploadCancel {
     LiveAndReplay,
@@ -140,7 +134,6 @@ pub const OUTPUT_BURST: u64 = 200 + super::client::EVENT_BUFFER as u64;
 
 // Several scenarios are constructed only by Unix remote-bash tests, but
 // the same fixture interpreter also serves portable wire tests on Windows.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum Script {
     ReturnCapRefusal {
@@ -363,27 +356,24 @@ pub enum Script {
     /// The published expired replay reshaped as ck-motor sends it: its
     /// 10-byte file had one chunk, so the manifest follows at seq 4.
     MotorExpiredReplay,
+    /// Answer with the records of a sample recorded for a caller on Windows.
+    /// An attach gets those from the requested seq on.
+    WindowsCaller(&'static str),
 }
 
 pub struct Daemon {
     pub(crate) connection: std::path::PathBuf,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) connections: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) log: Arc<Mutex<Vec<(subc_protocol::EnvelopeHeader, Value)>>>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) acceptance_gate: Arc<tokio::sync::Notify>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) output_gate: Arc<tokio::sync::Notify>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) completion_gate: Arc<tokio::sync::Notify>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     requests: Arc<tokio::sync::Notify>,
     server: tokio::task::JoinHandle<()>,
     _dir: tempfile::TempDir,
 }
 
 impl Daemon {
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn wait_for_requests(&self, method: &str, count: usize) {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
@@ -481,7 +471,7 @@ pub(super) async fn daemon_with_catalog_states(
     .await
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) async fn daemon_with_catalog_sequence(states: &[&'static str]) -> Daemon {
     let mut states = states.to_vec().into_iter();
     daemon_with_options(
@@ -674,6 +664,14 @@ async fn daemon_with_options(
                                 }
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
+                        }
+                        method @ ("exec.run" | "exec.attach") if matches!(script, Script::WindowsCaller(_)) => {
+                            let Script::WindowsCaller(name) = script else { unreachable!() };
+                            let from = (method == "exec.attach").then(|| body["params"]["from_seq"].as_u64().unwrap());
+                            for record in super::windows_caller_fixture::records(name, from) {
+                                replies.push(reply(FrameType::StreamData, record));
+                            }
+                            replies.push(Frame::build_with_version(header.ver, FrameType::StreamEnd, header.flags, header.channel, header.epoch, header.corr, vec![]).unwrap());
                         }
                         "exec.run" if matches!(script, Script::ReturnPathsUnsupported) => {
                             let terminal: Value = serde_json::from_str(include_str!("fixtures/motor/return-paths-unsupported.json")).unwrap();
@@ -1682,7 +1680,6 @@ async fn daemon_with_options(
 /// Every frame is an `exec-remote/v1` type from the published types crate, and
 /// the fake does no more than ck-motor does: attach replays from `from_seq`
 /// without repeating `accepted`, and nothing else reports a job's state.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub struct OutageDaemon {
     pub(crate) connection: std::path::PathBuf,
     pub(crate) log: Arc<Mutex<Vec<Value>>>,
@@ -1701,7 +1698,6 @@ pub struct OutageDaemon {
     _dir: tempfile::TempDir,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 impl OutageDaemon {
     /// Bring the provider back, as when ck-motor finishes restarting.
     pub fn restore(&self) {
@@ -1713,7 +1709,6 @@ impl OutageDaemon {
         self.finish_job.notify_one();
     }
 
-    #[cfg(unix)]
     pub fn interrupt_submission(&self) {
         self.interrupt_submission.notify_one();
     }
@@ -1768,7 +1763,6 @@ impl Drop for OutageDaemon {
 }
 
 /// The job's records, in sequence order, as ck-motor retains them for replay.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn outage_job_records() -> Vec<StreamRecord> {
     vec![
         StreamRecord::Started(Started::new(0, 0, 1)),
@@ -1785,21 +1779,18 @@ fn outage_job_records() -> Vec<StreamRecord> {
     ]
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub async fn outage_daemon() -> OutageDaemon {
     outage_daemon_with(true, OutageReplay::Finished, None).await
 }
 
 /// The outage daemon whose accepted job is still queued (no started or output
 /// records yet) when the provider restarts.
-#[cfg(unix)]
 pub async fn queued_outage_daemon() -> OutageDaemon {
     outage_daemon_with(false, OutageReplay::Finished, None).await
 }
 
 /// The only keyed recovery answers used here are published exec-remote records.
 /// A never-accepted key stays refused; only a new key can admit a fresh job.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum SubmissionOutage {
     Accepted,
@@ -1812,7 +1803,6 @@ pub enum SubmissionOutage {
 }
 
 /// How a resubmission's stream continues after its first progress record.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EarlyAnswer {
     Accepted,
@@ -1823,12 +1813,10 @@ pub enum EarlyAnswer {
     Hold,
 }
 
-#[cfg(unix)]
 pub async fn preaccepted_outage_daemon(answer: SubmissionOutage) -> OutageDaemon {
     outage_daemon_with(false, OutageReplay::Finished, Some(answer)).await
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy)]
 pub enum OutageReplay {
     Running,
@@ -1846,7 +1834,6 @@ pub enum OutageReplay {
     RejectedFrameOnce,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub async fn outage_daemon_with_replay(replay: OutageReplay) -> OutageDaemon {
     outage_daemon_with(true, replay, None).await
 }
@@ -2224,7 +2211,6 @@ async fn outage_daemon_with(
 
 // Unix remote-bash tests and the test-support bridge use these accessors.
 // Portable wire tests read the fields directly.
-#[cfg(any(unix, feature = "test-support"))]
 impl Daemon {
     pub fn connection(&self) -> &std::path::PathBuf {
         &self.connection

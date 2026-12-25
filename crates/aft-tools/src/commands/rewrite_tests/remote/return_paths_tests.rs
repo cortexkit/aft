@@ -38,13 +38,13 @@ async fn runon_return_paths_macos_accepts_new_output_directory_in_linked_worktre
     let scratch = temp.path().join("scratch");
     let worktree = scratch.join("occipital-release");
     add_git_worktree(&project, &worktree, "release");
-    std::os::unix::fs::symlink(&project, scratch.join("occipital")).unwrap();
-    std::os::unix::fs::symlink(&project, worktree.join("back-to-project")).unwrap();
+    aft_base::test_links::link_dir(&project, scratch.join("occipital")).unwrap();
+    aft_base::test_links::link_dir(&project, worktree.join("back-to-project")).unwrap();
     assert!(worktree.join(".git").is_file());
     assert!(!worktree
-        .canonicalize()
+        .real_path()
         .unwrap()
-        .starts_with(project.canonicalize().unwrap()));
+        .starts_with(project.real_path().unwrap()));
     assert!(!worktree.join("out").exists());
 
     let ctx = restarted_context(&project);
@@ -99,8 +99,8 @@ async fn runon_return_paths_macos_accepts_new_output_directory_in_linked_worktre
     ] {
         let actual = std::path::Path::new(runs[0][field].as_str().unwrap());
         assert_eq!(
-            actual.canonicalize().unwrap(),
-            expected.canonicalize().unwrap(),
+            actual.real_path().unwrap(),
+            expected.real_path().unwrap(),
             "{field}"
         );
     }
@@ -117,7 +117,7 @@ async fn runon_return_paths_read_lists_new_side_checkout_directory() {
     let checkout = temp.path().join("checkout");
     add_git_worktree(&project, &checkout, "returned-directory");
     let alias = temp.path().join("side-checkout");
-    std::os::unix::fs::symlink(&checkout, &alias).unwrap();
+    aft_base::test_links::link_dir(&checkout, &alias).unwrap();
     let ctx = restarted_context(&project);
 
     let out = alias.join("dist");

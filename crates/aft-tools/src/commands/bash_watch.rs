@@ -1808,7 +1808,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn completion_only_watch_preserves_remote_phase_without_match_language() {
         let (_dir, mut job, mut snapshot) = approved_terminal_watch_fixture();
@@ -1879,7 +1878,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test(start_paused = true)]
     async fn remote_timeout_metadata_cannot_extend_the_worker_watch_limit() {
         use crate::commands::blocking_wait::ReplyBudget;

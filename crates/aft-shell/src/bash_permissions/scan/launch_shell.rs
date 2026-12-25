@@ -1,6 +1,9 @@
 //! The shell that will run the command, and how it splits a line.
 
-use super::super::{indirect::ShellSyntax, network_words::Dialect};
+use super::{
+    super::{indirect::ShellSyntax, network_words::Dialect},
+    ScanShell,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::bash_permissions) enum LaunchSyntax {
@@ -11,9 +14,16 @@ pub(in crate::bash_permissions) enum LaunchSyntax {
 /// Select the grammar, and keep path resolution in the same interpreter for
 /// the duration of the scan.
 pub(in crate::bash_permissions) fn with_launch_shell<T>(
-    use_mxc_shell: bool,
+    shell: ScanShell,
     scan: impl FnOnce(Option<LaunchSyntax>) -> T,
 ) -> T {
+    // Paths are still read as this computer's Git Bash reads them, because the
+    // questions are about this computer's files.
+    #[cfg(windows)]
+    if shell == ScanShell::BuildServer {
+        return scan(Some(LaunchSyntax::Posix(ShellSyntax::Bash)));
+    }
+    let use_mxc_shell = shell == ScanShell::WindowsSandbox;
     #[cfg(any(test, feature = "test-support"))]
     if let Some(shell) = crate::windows_shell::mxc::test_host::preferred_shell() {
         return with_windows_launch_shell(use_mxc_shell, Some(shell), scan);
@@ -39,10 +49,10 @@ pub(in crate::bash_permissions) fn with_launch_shell<T>(
 /// How the shell that the bash tool starts splits a line, or `None` when the
 /// scanner has no reader for it.
 pub(in crate::bash_permissions) fn with_launch_dialect<T>(
-    use_mxc_shell: bool,
+    shell: ScanShell,
     read: impl FnOnce(Option<Dialect>) -> T,
 ) -> T {
-    with_launch_shell(use_mxc_shell, |syntax| {
+    with_launch_shell(shell, |syntax| {
         read(syntax.map(|syntax| match syntax {
             LaunchSyntax::Posix(_) => Dialect::Posix,
             LaunchSyntax::PowerShell { .. } => Dialect::PowerShell,

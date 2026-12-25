@@ -98,7 +98,6 @@ impl BgTask {
 }
 
 impl BgTaskRegistry {
-    #[cfg(unix)]
     pub(super) fn refresh_queued_no_start_completion(&self, task: &BgTask) {
         let publisher = match self.notice_target(&task.task_id) {
             NoticeTarget::Here => self.clone(),

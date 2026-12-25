@@ -210,7 +210,7 @@ pub fn network_share_scope(project: &Path) -> Option<NetworkShareGuard> {
 /// The shell tool's own shell when it matches `wanted`, else another one that
 /// the scanner reads on this system.
 fn launch_syntax(wanted: Option<Shell>) -> Option<LaunchSyntax> {
-    let usual = scan::with_launch_shell(false, |syntax| syntax);
+    let usual = scan::with_launch_shell(scan::ScanShell::ThisComputer, |syntax| syntax);
     match (wanted, usual) {
         (None, usual) => usual,
         (Some(wanted), Some(usual)) if Shell::of(usual) == wanted => Some(usual),

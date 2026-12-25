@@ -1316,7 +1316,7 @@ pub(crate) fn remove_empty_session_directory_locked(session_dir: &Path) -> io::R
 
 fn create_private_task_store(session_dir: &Path) -> io::Result<()> {
     crate::production_storage::refuse_write(session_dir)?;
-    #[cfg(any(feature = "test-support", all(test, unix)))]
+    #[cfg(any(feature = "test-support", test))]
     task_io_fault_for_test(false)?;
     let root = session_dir.parent().and_then(Path::parent).ok_or_else(|| {
         io::Error::new(
@@ -1860,7 +1860,7 @@ fn write_task_in_dir(
             Ok(())
         }
     })?;
-    #[cfg(any(feature = "test-support", all(test, unix)))]
+    #[cfg(any(feature = "test-support", test))]
     if task.status == BgTaskStatus::Running {
         task_io_fault_for_test(true)?;
     }
@@ -1990,12 +1990,10 @@ pub(crate) mod test_faults {
         LayoutEnospc,
         #[cfg(feature = "test-support")]
         RecordWriteNotFound,
-        #[cfg(any(unix, feature = "test-support"))]
         OutputHandlesEnospc,
         #[cfg(feature = "test-support")]
         OutputHandlesMisleadingText,
         SyncFailureAfter(usize),
-        #[cfg(any(unix, feature = "test-support"))]
         RunningEnospc,
         #[cfg(all(test, unix))]
         KillingEnospc,
@@ -2034,7 +2032,7 @@ pub(crate) mod test_faults {
 #[cfg(any(test, feature = "test-support"))]
 use test_faults::TASK_IO_FAULT;
 
-#[cfg(any(feature = "test-support", all(test, unix)))]
+#[cfg(any(feature = "test-support", test))]
 fn task_io_fault_for_test(running: bool) -> io::Result<()> {
     TASK_IO_FAULT.with(|slot| match slot.get() {
         #[cfg(feature = "test-support")]
@@ -2937,8 +2935,6 @@ pub(crate) mod record_writes {
 
     /// Record writes started for `task_id`, including writes whose content
     /// was unchanged (those still sync the record).
-    // Read only by the Unix-only remote task tests.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn get(task_id: &str) -> usize {
         counts()
             .lock()
@@ -3229,7 +3225,7 @@ impl TaskIoHandles {
         mode: BgMode,
         capture_pipeline_status: bool,
     ) -> io::Result<Self> {
-        #[cfg(any(feature = "test-support", all(test, unix)))]
+        #[cfg(any(feature = "test-support", test))]
         match TASK_IO_FAULT.with(std::cell::Cell::get) {
             Some(TaskIoFault::OutputHandlesEnospc) => return Err(task_storage_full_for_test()),
             #[cfg(feature = "test-support")]

@@ -7,7 +7,7 @@ async fn runon_workdir_refresh_does_not_block_background_admission() {
     use tokio::sync::oneshot;
 
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let root = base.join("session");
     let unapproved = base.join("unapproved");
     git_fixture(&root);
@@ -135,7 +135,7 @@ fn request_with_approved_folder(
 #[test]
 fn runon_uses_approved_repository_or_its_linked_checkout() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let session = base.join("session");
     let approved = base.join("approved");
     let linked = base.join("scratch/worktree");
@@ -165,7 +165,7 @@ fn runon_uses_approved_repository_or_its_linked_checkout() {
         let run = request(checkout, command).unwrap();
         assert!(run.siblings.is_empty());
         let refusal = runon_write_refusal(command, &run).expect("tracked edits stay refused");
-        assert!(refusal.contains(checkout.join("tracked.txt").to_str().unwrap()));
+        assert!(refusal.contains(&native(&checkout.join("tracked.txt"))));
         assert_remote_request_paths(run, checkout, &approved, checkout);
     }
     assert!(request(&unapproved, "true").is_err());
@@ -174,7 +174,7 @@ fn runon_uses_approved_repository_or_its_linked_checkout() {
 #[test]
 fn runon_approved_bare_worktree_does_not_admit_sibling_repository() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let repos = base.join("repos");
     fs::create_dir(&repos).unwrap();
     let session = base.join("session");
@@ -230,7 +230,7 @@ fn runon_approved_bare_worktree_does_not_admit_sibling_repository() {
 #[test]
 fn runon_approved_repository_admits_symlinked_workdirs() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let session = base.join("session");
     let approved = base.join("approved");
     let linked = base.join("linked");
@@ -240,7 +240,7 @@ fn runon_approved_repository_admits_symlinked_workdirs() {
 
     for (name, checkout) in [("approved-alias", &approved), ("linked-alias", &linked)] {
         let alias = base.join(name);
-        std::os::unix::fs::symlink(checkout, &alias).unwrap();
+        aft_base::test_links::link_dir(checkout, &alias).unwrap();
         let run = request_with_approved_folder(&session, &alias, &approved)
             .expect("a symlinked workdir in the approved repository is admitted");
         assert_remote_request_paths(run, checkout, &approved, &alias);
@@ -250,7 +250,7 @@ fn runon_approved_repository_admits_symlinked_workdirs() {
 #[test]
 fn runon_approval_does_not_cross_into_nested_repositories_or_submodules() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let session = base.join("session");
     let approved = base.join("approved");
     git_fixture(&session);
@@ -294,7 +294,7 @@ fn runon_approval_does_not_cross_into_nested_repositories_or_submodules() {
 #[test]
 fn runon_refuses_replacement_at_approved_repository_path() {
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let session = base.join("session");
     let approved = base.join("approved");
     git_fixture(&session);

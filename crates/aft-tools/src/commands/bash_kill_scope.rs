@@ -122,7 +122,7 @@ fn stop_scope(
         None => (Vec::new(), Vec::new()),
     };
     steps.mark("saved_records");
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(root) = saved_storage_root {
         saved_recovery_gate::pass(root, saved_recovery_gate::Point::AfterRecovery);
     }
@@ -157,12 +157,12 @@ fn stop_scope(
             break;
         }
         if remote {
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             if let Some(root) = saved_storage_root {
                 saved_recovery_gate::pass(root, saved_recovery_gate::Point::BetweenPasses);
             }
             deadline = Instant::now() + Duration::from_secs(10);
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             observe_remote_pause(RemotePauseEvent::Deadline(deadline));
         }
         // Each registry is stopped on a thread of its own. Most of a hundred
@@ -213,7 +213,7 @@ fn stop_scope(
     if kill_error.is_none() {
         for (registry, index) in remote_tasks {
             let task = &mut killed[index];
-            #[cfg(all(test, unix))]
+            #[cfg(test)]
             observe_remote_pause(RemotePauseEvent::Wait(deadline));
             task.remote =
                 Some(registry.wait_owner_pause_cancel(&task.task_id, &task.session_id, deadline));
@@ -234,7 +234,7 @@ fn stop_scope(
             ));
         }
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(root) = saved_storage_root {
         saved_recovery_gate::pass(root, saved_recovery_gate::Point::BeforeDetach);
     }
@@ -297,7 +297,7 @@ fn stop_scope(
 }
 
 /// Stop only the tasks held by `registries`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn handle_bash_kill_scope(
     params: Value,
     principal: Option<&Principal>,
@@ -323,19 +323,19 @@ pub(crate) fn handle_bash_kill_scope_with_saved_tasks(
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) enum RemotePauseEvent {
     Deadline(Instant),
     Wait(Instant),
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 thread_local! {
     static REMOTE_PAUSE_OBSERVER: std::cell::RefCell<Option<Box<dyn FnMut(RemotePauseEvent)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn with_remote_pause_observer<T>(
     observer: impl FnMut(RemotePauseEvent) + 'static,
     operation: impl FnOnce() -> T,
@@ -354,7 +354,7 @@ pub(crate) fn with_remote_pause_observer<T>(
     operation()
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn observe_remote_pause(event: RemotePauseEvent) {
     REMOTE_PAUSE_OBSERVER.with_borrow_mut(|observer| {
         if let Some(observer) = observer {
@@ -370,7 +370,7 @@ mod tests;
 /// Lets a test hold `bash.kill_scope` at a `Point` of its handling of a
 /// storage root's saved tasks, so another restore of the same tasks (a
 /// project binding) can land in exactly that window.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod saved_recovery_gate {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
