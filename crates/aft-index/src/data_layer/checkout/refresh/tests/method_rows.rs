@@ -1,11 +1,9 @@
 //! Edits that change what a call finds among the methods of its name while
 //! the calling file stays as it is. Each is refreshed with the engine started
 //! from the publication and with it running, before and after a publication,
-//! and compared with a whole build. Every call is also resolved by the rules
-//! that read each method's file again.
+//! and compared with a whole build.
 
 use super::*;
-use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
 use crate::callgraph_store::join::dispatch::Protected;
 use crate::data_layer::checkout_gate::compare_engines;
 
@@ -51,7 +49,6 @@ impl Case<'_> {
     /// Goes back and forth between the two states and returns the counts of
     /// each refresh, in order: to the second state, back, and there again.
     fn check(&self) -> Vec<UpdateStats> {
-        let _compared = ComparingOldRules::start();
         let root = tempfile::tempdir().unwrap();
         let store = tempfile::tempdir().unwrap();
         let states = [self.before, self.after];

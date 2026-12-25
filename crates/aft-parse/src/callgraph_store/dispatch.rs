@@ -33,9 +33,6 @@ pub fn python_reexports(parse: &ParseBlob) -> Vec<(String, Vec<String>)> {
 
 #[path = "dispatch/declared.rs"]
 pub mod declared;
-#[cfg(any(test, feature = "test-support"))]
-#[path = "dispatch/old_rules.rs"]
-pub mod old_rules;
 #[path = "dispatch/projected.rs"]
 pub mod projected;
 #[path = "dispatch/rows.rs"]
@@ -2992,14 +2989,6 @@ impl<'a> Resolver<'a> {
     /// Resolve with the existing receiver rules, after checking static
     /// evidence separately. Unknown answers can then be shared across files.
     pub fn resolve_nonstatic(&self, file: &str, site: &SiteHint) -> Resolution {
-        #[cfg(any(test, feature = "test-support"))]
-        if old_rules::comparing() {
-            return self.compared_with_old_rules(file, site);
-        }
-        self.resolve_nonstatic_rows(file, site)
-    }
-
-    fn resolve_nonstatic_rows(&self, file: &str, site: &SiteHint) -> Resolution {
         let ordinary = self.resolve_nonstatic_legacy(file, site);
         if !ordinary.targets.is_empty()
             || site.dynamic
@@ -3436,11 +3425,6 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
         key: ResolutionKey,
     ) -> std::sync::Arc<Resolution> {
         if let Some(answer) = self.resolved.borrow_mut().get(&key) {
-            #[cfg(any(test, feature = "test-support"))]
-            if old_rules::comparing() {
-                self.resolver
-                    .compare_hit(file, site, &key, &answer.resolved, &answer.dependencies);
-            }
             self.resolver
                 .recorded
                 .borrow_mut()

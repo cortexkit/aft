@@ -109,16 +109,6 @@ impl<'r, 'a> File<'r, 'a> {
             .collect()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(super) fn methods_named_here(&self, name: &str) -> Vec<&'a MethodHint> {
-        self.parse
-            .dispatch
-            .methods
-            .iter()
-            .filter(|method| method.name == name)
-            .collect()
-    }
-
     pub(super) fn go_methods(&self) -> &'a [MethodHint] {
         assert_eq!(self.language(), "go");
         &self.parse.dispatch.methods
@@ -126,7 +116,8 @@ impl<'r, 'a> File<'r, 'a> {
 }
 
 test_support_visibility! {
-/// A method-group capability carries only facts covered by its `m:` key.
+/// The file of a method, for what its rows and the calls that find it read
+/// besides the method.
 #[derive(Clone, Copy)]
 pub(super) struct MethodGroup<'a> {
     parse: &'a ParseBlob,

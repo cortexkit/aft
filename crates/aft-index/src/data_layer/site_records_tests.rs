@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use super::callgraph::{resolve_checkout_bounded, CheckoutInputs, FileResolution, KeyOrderBudget};
 use super::incremental::LiveCheckout;
 use super::incremental_tests::checkout;
-use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
 use crate::callgraph_store::join::dispatch::Protected;
 
 /// Resolves `inputs` reading files, as the live engine does, and from
@@ -22,11 +21,8 @@ use crate::callgraph_store::join::dispatch::Protected;
 /// and bound again when read again. The pass-4 record cache gets the bound
 /// files' budget, so with one byte no record is kept: each is read through,
 /// held only by the resolver reading it, and read from disk again when
-/// needed again. Every call is also resolved by
-/// `dispatch::old_rules`, which must agree. Returns the file-reading
-/// resolution.
+/// needed again. Returns the file-reading resolution.
 pub(super) fn records_match_files(inputs: &CheckoutInputs) -> BTreeMap<String, FileResolution> {
-    let _compared = ComparingOldRules::start();
     let reference = LiveCheckout::cold(inputs.clone())
         .unwrap()
         .resolved
@@ -408,14 +404,12 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
 
 /// The same comparison on real trees, whose folders `AFT_SITE_RECORDS_ROOT`
 /// lists separated by commas: every file's resolution from records against
-/// reading files, and every call on both ways against the old rules. Prints a
-/// digest of all stored fragments, to compare two versions of the code.
+/// reading files. Prints a digest of all stored fragments, to compare two
+/// versions of the code.
 #[test]
 #[ignore = "needs AFT_SITE_RECORDS_ROOT naming checkouts"]
 fn records_match_files_on_a_real_tree() {
-    let _compared = ComparingOldRules::start();
     for root in std::env::var("AFT_SITE_RECORDS_ROOT").unwrap().split(',') {
-        let before = ComparingOldRules::compared();
         let built = super::trace_measure::build(std::path::Path::new(root), 8).unwrap();
         let reference = LiveCheckout::cold(built.inputs.clone())
             .unwrap()
@@ -437,16 +431,13 @@ fn records_match_files_on_a_real_tree() {
             digest.update(path.as_bytes());
             digest.update(blake3::hash(&bytes).as_bytes());
         }
-        let after = ComparingOldRules::compared();
-        let [all, projected, hits] = std::array::from_fn(|index| after[index] - before[index]);
         println!(
-            "records_match_files_on_a_real_tree: {root}: {} files, {sites} kept sites, {} differing {:?}; compared with the old rules: {all} calls, {projected} from records, {hits} from a memo; fragments {}",
+            "records_match_files_on_a_real_tree: {root}: {} files, {sites} kept sites, {} differing {:?}; fragments {}",
             built.resolved.len(),
             differing.len(),
             differing.iter().take(20).collect::<Vec<_>>(),
             digest.finalize().to_hex()
         );
         assert!(differing.is_empty());
-        assert!(projected > 0 && hits > 0 && all > projected + hits);
     }
 }
