@@ -138,12 +138,20 @@ impl BgTaskRegistry {
         };
         let mut db = DeferredDbWrites::new(self, task);
         if let Ok(mut state) = task.lock_state() {
-            record_group_check(&mut state.metadata, &sample);
-            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!(
-                    "failed to persist live descendants for {}: {error}",
-                    task.task_id
-                );
+            let changed = record_group_check(&mut state.metadata, &sample);
+            // Each scope census checks a finished command that left a process
+            // running, so a check that found nothing new writes nothing. A
+            // result whose write failed is still owed and is written again.
+            if changed || task.terminal_persist_dirty.load(Ordering::SeqCst) {
+                let saved = self.persist_task_locked(task, &state.metadata, &mut db);
+                task.terminal_persist_dirty
+                    .store(saved.is_err(), Ordering::SeqCst);
+                if let Err(error) = saved {
+                    crate::slog_warn!(
+                        "failed to persist live descendants for {}: {error}",
+                        task.task_id
+                    );
+                }
             }
             state.descendant_sample_pending = false;
         }
