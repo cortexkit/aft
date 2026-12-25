@@ -242,6 +242,16 @@ impl HeldEntry {
         self.open(true, false)?.set_permissions(permissions)
     }
 
+    /// Refuse `file`, opened at this name, if the running call meets a
+    /// protected file here: a hard link can have given it this name after the
+    /// check of the path. Nothing has been read or written yet.
+    fn admitted(&self, file: File) -> io::Result<File> {
+        if call_places::current().is_some() {
+            crate::opened_floor::check(&self.shown, &file, &file.metadata()?, None)?;
+        }
+        Ok(file)
+    }
+
     /// Rename to `to` in one step. Fails if something stands there.
     pub fn rename_new(&self, to: &Self) -> io::Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -331,20 +341,18 @@ impl HeldEntry {
 
     /// Open the existing file at this name. A link there is refused.
     pub fn open(&self, read: bool, write: bool) -> io::Result<File> {
-        self.open_with(
-            match (read, write) {
-                (_, false) => libc::O_RDONLY | libc::O_NONBLOCK,
-                (false, true) => libc::O_WRONLY,
-                (true, true) => libc::O_RDWR,
-            },
-            0,
-        )
+        let access = match (read, write) {
+            (_, false) => libc::O_RDONLY | libc::O_NONBLOCK,
+            (false, true) => libc::O_WRONLY,
+            (true, true) => libc::O_RDWR,
+        };
+        self.admitted(self.open_with(access, 0)?)
     }
 
     /// Open the file at this name for appending, creating it if it is missing.
     pub fn open_append(&self, read: bool) -> io::Result<File> {
         let access = if read { libc::O_RDWR } else { libc::O_WRONLY };
-        self.open_with(access | libc::O_APPEND | libc::O_CREAT, 0o666)
+        self.admitted(self.open_with(access | libc::O_APPEND | libc::O_CREAT, 0o666)?)
     }
 
     /// Create a file at this name and open it for writing. Fails if anything
@@ -460,7 +468,7 @@ impl HeldEntry {
         {
             return Err(refused(&self.shown));
         }
-        Ok(file)
+        self.admitted(file)
     }
 
     /// Open the existing file at this name. A link there is refused.

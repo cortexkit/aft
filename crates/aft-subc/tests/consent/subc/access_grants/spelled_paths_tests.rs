@@ -168,6 +168,25 @@ fn a_file_with_a_second_name_outside_the_project_can_be_used() {
     });
 }
 
+/// Package stores and build folders are full of such files. A file with more
+/// than one name could be a protected one, so it is compared with those.
+#[test]
+fn a_file_with_two_names_in_the_project_can_be_used() {
+    in_projects(|project| {
+        let closed = project.outside().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("login"), "secret").unwrap();
+        project
+            .ctx
+            .update_config(|config| config.sandbox.read_deny.push(closed.clone()));
+        let second = project.root().join("Folder").join("Second.txt");
+        std::fs::hard_link(project.file(), &second).unwrap();
+        for name in [project.file(), second] {
+            project.reach(&name, &name);
+        }
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn through_data_volume(path: &Path) -> PathBuf {
     Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap())

@@ -190,6 +190,11 @@ pub fn open(path: &Path) -> io::Result<File> {
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
+    // A hard link can give a protected file this name, wherever it is.
+    let metadata = file.metadata()?;
+    if metadata.is_file() && !ForItself::is_active() {
+        crate::opened_floor::check(path, &file, &metadata, None)?;
+    }
     check_opened(path, &file)?;
     Ok(file)
 }

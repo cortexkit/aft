@@ -32,6 +32,9 @@ mod handed_over;
 #[path = "outside_setting_tests.rs"]
 mod outside_setting;
 #[cfg(unix)]
+#[path = "replaced_file_tests.rs"]
+mod replaced_file;
+#[cfg(unix)]
 #[path = "replaced_folder_tests.rs"]
 mod replaced_folder;
 #[path = "spelled_paths_tests.rs"]
