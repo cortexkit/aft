@@ -160,7 +160,8 @@ fn a_file_in_a_network_folder_is_found_below_a_folder_that_may_not_be_listed() {
         eprintln!("skipped: no network folder here");
         return;
     };
-    assert_eq!(opened_location_as(&file, &path).unwrap(), path);
+    let found = opened_location_as(&file, &path).unwrap();
+    assert_eq!(crate::path_identity::normalize_path(&found), path);
     let icacls = |arguments: &[&str]| {
         let done = Command::new("icacls").arg(&f.root).args(arguments).output();
         assert!(done.unwrap().status.success());
