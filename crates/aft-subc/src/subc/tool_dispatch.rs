@@ -179,6 +179,7 @@ impl PlainToolRun {
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(reply_deadline);
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
+            let _saved_outputs = crate::saved_outputs::enter(identity_for_run.saved_output_route());
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.

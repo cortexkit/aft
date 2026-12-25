@@ -949,12 +949,34 @@ pub(super) fn with_call_policy<R>(
         .map_err(|error| Response::error(id, &error.code, error.message))?;
     if confined {
         crate::context::confinement::with_root(ctx, id, || {
+            let _saved_output = confined_saved_output(ctx, id, name, &args)?;
             crate::context::confinement::preflight(ctx, id, &identity.session, &args)?;
             Ok(run(args))
         })
     } else {
         Ok(run(args))
     }
+}
+
+/// Let the path checks of a confined `read` or `grep` pass the one file it
+/// names, if a runner saved the whole text of this session's own tool result
+/// there. That file isn't part of the project, but it holds nothing that the
+/// session wasn't already given.
+fn confined_saved_output(
+    ctx: &AppContext,
+    id: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Option<crate::context::OpenSavedOutput>, Response> {
+    if !matches!(confined_tool(name), Some("read" | "grep")) {
+        return Ok(None);
+    }
+    // Every other form of these arguments is judged by the usual checks.
+    ["path", "filePath"]
+        .iter()
+        .find_map(|key| args.get(key)?.as_str())
+        .and_then(|path| ctx.open_saved_output(id, Path::new(path)))
+        .transpose()
 }
 
 /// Where a bash call's remote-run policy comes from.

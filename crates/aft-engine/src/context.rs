@@ -1498,6 +1498,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 mod checkout_suggestion;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
+pub use path_access::OpenSavedOutput;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -8447,9 +8448,8 @@ impl AppContext {
             operation,
             read_resolution,
         )?;
-        let owned_tool_output = artifact_session.is_some_and(|session| {
-            self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
-        });
+        let owned_tool_output =
+            artifact_session.is_some_and(|session| self.owns_saved_result(session, &identity));
         if crate::context::confinement::for_request(req_id)
             && self.request_force_restrict(req_id)
             && !owned_tool_output

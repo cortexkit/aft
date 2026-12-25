@@ -465,3 +465,70 @@ fn confined_search_of_a_folder_stays_in_the_root() {
     let response = f.call("search", arguments("search", "nested/out"));
     assert_eq!(response.data["code"], "path_outside_confined_root");
 }
+
+/// The whole text of the reader's own cut tool result lies outside its root.
+/// `read` and `grep` open that one file, and the fence stays as it was for
+/// everything else.
+#[test]
+fn a_confined_reader_opens_only_its_own_saved_outputs() {
+    use cortexkit_role_llm_runner::saved_output;
+
+    let f = reader_fixture();
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().canonicalize().unwrap();
+    aft_base::cortexkit_data::test_data_folders::add(data.clone());
+    let save = |session: &str| {
+        let folder = saved_output::folder(&data, "runner-a", &f.route.harness, session).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(saved_output::file_name("call-1"));
+        std::fs::write(&file, "first line\npinned_token kept\nlast line\n").unwrap();
+        file
+    };
+    let own = save(&f.route.session);
+    let other = save("another-session");
+    let text = |response: &Response| serde_json::to_string(response).unwrap();
+    let ranged = |path: &Path| json!({"path": path, "startLine": 2, "endLine": 2});
+    let search = |path: &Path| json!({"pattern": "pinned_token", "path": path});
+
+    // Without the session's own route the fence closes the file too.
+    assert_eq!(
+        f.call("read", ranged(&own)).data["code"],
+        "path_outside_confined_root"
+    );
+
+    let _route = crate::saved_outputs::enter(f.route.saved_output_route());
+    let read = f.call("read", ranged(&own));
+    assert!(read.success, "{read:?}");
+    assert!(text(&read).contains("pinned_token kept") && !text(&read).contains("first line"));
+    let found = f.call("grep", search(&own));
+    assert!(found.success, "{found:?}");
+    assert!(text(&found).contains("pinned_token kept"));
+
+    for response in [
+        f.call("read", ranged(&other)),
+        f.call("grep", search(&other)),
+    ] {
+        assert_eq!(
+            response.data["message"],
+            crate::saved_outputs::OTHER_SESSION,
+            "{response:?}"
+        );
+    }
+    let folder = own.parent().unwrap().display().to_string();
+    for name in TOOLS {
+        let mut inputs = vec![folder.clone(), data.display().to_string()];
+        if !matches!(name, "read" | "grep") {
+            inputs.push(own.display().to_string());
+        }
+        for input in inputs {
+            let response = f.call(name, arguments(name, &input));
+            assert!(!response.success, "{name} {input}: {response:?}");
+            assert!(!text(&response).contains("pinned_token kept"));
+        }
+    }
+    std::fs::remove_file(&own).unwrap();
+    assert_eq!(
+        f.call("read", ranged(&own)).data["message"],
+        crate::saved_outputs::GONE
+    );
+}
