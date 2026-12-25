@@ -8,7 +8,7 @@ By default, this script captures the current workspace inventory from `cargo tes
 * `cargo nextest list --features test-hooks --workspace --lib --bins`
   (including the split aft-subc targets on Windows)
 * `cargo nextest list --features test-hooks --workspace -E 'kind(test) - binary(=watcher_integration)'`
-* `cargo test --features test-hooks -p agent-file-tools --test watcher_integration`
+* `cargo test --features test-hooks --workspace --test watcher_integration`
 
 When `AFT_NEXTEST_ARCHIVE_FILE` is set, the archived test inventory is also
 compared by test identity with the non-watcher nextest bucket. macOS can provide
@@ -850,13 +850,14 @@ if archive_path:
     )
     archive_entries = parse_nextest_list(archive_output, {"lib", "bin", "test"})
 
+# Select the whole workspace, like every other listing here. With `-p`, Cargo
+# picks other features for shared crates and compiles 22 of them a second time.
 watcher_list = run_cargo_list([
     "cargo",
     "test",
     "--features",
     "wasm-grammars,test-hooks",
-    "-p",
-    "agent-file-tools",
+    "--workspace",
     "--test",
     "watcher_integration",
     "--",
