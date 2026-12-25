@@ -137,8 +137,10 @@ fn a_checkouts_row_leaves_out_the_shared_files_of_its_engine() {
 }
 
 /// Two worktrees whose `src/util.rs` was edited, each with a running engine.
-/// `second_util` is where the second one keeps that module.
-fn edited_siblings(temp: &Path, second_util: &str) -> [Checkout; 2] {
+/// `second_util` is where the second one keeps that module. `test` names the
+/// caller in the edited text: engines of tests that run at the same time would
+/// share the surfaces of equal files.
+fn edited_siblings(temp: &Path, test: &str, second_util: &str) -> [Checkout; 2] {
     let layer = Arc::new(DataLayer::new(16 << 20, 2));
     layer.engines.stop();
     let family = FamilyId::from_digest(Digest128::of(b"shared-surfaces"));
@@ -158,7 +160,7 @@ fn edited_siblings(temp: &Path, second_util: &str) -> [Checkout; 2] {
         write(
             &root,
             util,
-            &format!("pub fn callee() {{}}\npub fn only_{name}() {{}}\n"),
+            &format!("pub fn callee() {{}}\npub fn {test}_{name}() {{}}\n"),
         );
         checkout.record_paths(&[util.as_bytes().to_vec()]).unwrap();
         checkout.refresh_callgraph().unwrap().expect("applied");
@@ -174,7 +176,7 @@ fn surface(checkout: &Checkout, path: &str) -> Arc<crate::callgraph_store::DbFil
 #[test]
 fn engines_share_equal_surfaces_and_keep_the_ones_that_differ() {
     let temp = tempfile::tempdir().unwrap();
-    let [first, second] = edited_siblings(temp.path(), "src/util.rs");
+    let [first, second] = edited_siblings(temp.path(), "equal", "src/util.rs");
     let lib = [&first, &second].map(|checkout| surface(checkout, "src/lib.rs"));
     assert!(Arc::ptr_eq(&lib[0], &lib[1]));
     let util = [&first, &second].map(|checkout| surface(checkout, "src/util.rs"));
@@ -191,7 +193,7 @@ fn engines_share_equal_surfaces_and_keep_the_ones_that_differ() {
 #[test]
 fn the_same_text_that_leads_elsewhere_has_its_own_surface() {
     let temp = tempfile::tempdir().unwrap();
-    let [first, second] = edited_siblings(temp.path(), "src/util/mod.rs");
+    let [first, second] = edited_siblings(temp.path(), "elsewhere", "src/util/mod.rs");
     let lib = [&first, &second].map(|checkout| surface(checkout, "src/lib.rs"));
     assert_ne!(lib[0], lib[1], "their modules are different files");
     let targets = lib
@@ -211,7 +213,7 @@ fn the_same_text_that_leads_elsewhere_has_its_own_surface() {
 fn the_budget_counts_what_engines_share_once() {
     const SHARED: u64 = 1 << 20;
     let temp = tempfile::tempdir().unwrap();
-    let [first, second] = edited_siblings(temp.path(), "src/util.rs");
+    let [first, second] = edited_siblings(temp.path(), "budget", "src/util.rs");
     let layer = &first.layer;
     layer.engines.set_shared_for_test(|| SHARED);
     let held = || [&first, &second].map(|checkout| checkout.engine.lock().unwrap().is_some());

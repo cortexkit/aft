@@ -21,6 +21,7 @@ pub mod names;
 pub mod postings;
 pub mod scan;
 pub mod segment;
+pub mod shared_list;
 pub mod spill;
 pub mod stat;
 pub mod sync;

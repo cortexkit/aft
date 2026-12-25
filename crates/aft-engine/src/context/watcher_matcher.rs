@@ -104,8 +104,8 @@ impl AppContext {
     ///
     /// Used by `handle_configure` in degraded mode (e.g. `project_root == $HOME`)
     /// where running the gitignore-discovery walk would exceed the configure
-    /// budget. The watcher event filter falls back to the hardcoded infra-dir
-    /// skip list when no matcher is present.
+    /// budget. Without a matcher the watcher event filter skips only its fixed
+    /// list of folders, such as `.git` and `node_modules`.
     pub fn clear_gitignore(&self) {
         *self.gitignore_inputs.lock() = None;
         self.set_gitignore(None);

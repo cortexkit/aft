@@ -26,6 +26,14 @@ impl SymbolCache {
         self.generation
     }
 
+    /// Lets the entries that a fill of generation `generation` loaded share
+    /// what other checkouts' caches hold of the same files.
+    pub fn settle_for_generation(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.entries.settle();
+        }
+    }
+
     /// Estimate the resident hot symbol map from its table, the cached paths
     /// and the strings owned by each symbol. The names of files below the
     /// root and shared symbols are left out: the process counts them once.

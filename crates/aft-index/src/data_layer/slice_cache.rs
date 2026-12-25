@@ -274,7 +274,7 @@ mod tests {
             &kept,
             &cache.get(second, fragment(1), "a.rs").unwrap()
         ));
-        // Another resolution of the file, and another file, are others.
+        // A different fragment or path does not use this entry.
         assert!(cache.get(second, fragment(2), "a.rs").is_none());
         assert!(cache.get(second, fragment(1), "b.rs").is_none());
         assert_eq!(cache.stats().unwrap().slices, 1);

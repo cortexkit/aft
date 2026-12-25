@@ -40,7 +40,7 @@ pub mod outline_facts;
 mod reusable;
 mod swift;
 mod symbol_entries;
-pub use symbol_entries::ContentSymbols;
+pub use symbol_entries::{settled as settled_symbols, ContentSymbols};
 use symbol_entries::{CachedSymbols, Entry, Extra, SymbolEntries};
 mod symbol_table;
 #[cfg(any(test, feature = "test-support"))]
@@ -1279,7 +1279,7 @@ impl SymbolCache {
 
     /// A copy of `path`'s entry, to use after the cache's lock is released.
     fn cached(&self, path: &Path) -> Option<CachedSymbols> {
-        self.entries.get(path).map(Entry::cached)
+        self.entries.get(path).map(|entry| entry.cached())
     }
 }
 

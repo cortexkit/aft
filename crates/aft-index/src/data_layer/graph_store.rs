@@ -23,9 +23,10 @@ use aft_store::graph::{
     FragmentKey, FragmentTerms, GraphSectionsBuilder, GraphSectionsSpill, GraphSegment,
     PackedFragment, TermKind,
 };
-use aft_store::ids::Digest128;
+use aft_store::ids::{Digest128, SegmentId};
 use aft_store::names::PathName;
 use aft_store::segment::{KnownSection, Segment, SegmentMeta, SegmentWriter};
+use aft_store::shared_list::{BlockTable, BlocksMemory, ListEntry, SharedList};
 
 use super::callgraph::{CheckoutInputs, EncodedResolution, FileResolution};
 use super::checkout::DataError;
@@ -897,19 +898,40 @@ impl StoredFile {
     }
 }
 
-/// Where one path's record and fragment are: each as (index into the
-/// reader's segments, ordinal in that segment).
-#[derive(Debug)]
+/// Where one path's record and fragment are: each as the segment and the
+/// ordinal in it. Worktrees that read the file from the same segments have
+/// the same entry, so the segments are named by their ids: a segment's
+/// position among those a checkout reads is different in each.
+#[derive(Debug, PartialEq)]
 struct Located {
     path: PathName,
     record_key: RecordKey,
     fragment_key: FragmentKey,
-    record: (u32, u32),
-    fragment: (u32, u32),
+    record: (SegmentId, u32),
+    fragment: (SegmentId, u32),
+}
+
+static LOCATED: BlockTable<Located> = BlockTable::new();
+
+/// What the lists of stored files take, each shared part counted once. `None`
+/// while another thread uses them.
+pub(super) fn file_lists_memory() -> Option<BlocksMemory> {
+    LOCATED.memory()
+}
+
+impl ListEntry for Located {
+    fn path(&self) -> &[u8] {
+        &self.path
+    }
+
+    fn differs_by(&self, state: &mut std::hash::DefaultHasher) {
+        use std::hash::Hash as _;
+        (self.fragment_key, self.record, self.fragment).hash(state);
+    }
 }
 
 impl Located {
-    fn path(&self) -> &str {
+    fn name(&self) -> &str {
         self.path.to_str().expect("a stored file's path is text")
     }
 
@@ -936,9 +958,9 @@ pub struct StoredSlices {
     memory_epoch: std::sync::OnceLock<Arc<std::sync::atomic::AtomicU64>>,
     segments: Vec<Arc<Segment>>,
     /// Every parsed file, sorted by path.
-    files: Vec<Located>,
-    /// Where each fragment's file is in `files`, sorted by fragment.
-    by_fragment: Vec<((u32, u32), u32)>,
+    files: SharedList<Located>,
+    /// The positions in `files`, sorted by where the files' fragments are.
+    by_fragment: Vec<u32>,
     /// What the process's shared cache of decoded files knows this set by
     /// ([`super::slice_cache`]), which bounds what all checkouts hold.
     token: super::slice_cache::SourceToken,
@@ -951,17 +973,17 @@ impl Drop for StoredSlices {
     }
 }
 
-/// Finds `key` in the newest of `segments` that holds it.
+/// Finds `key` in the newest of `segments` that holds it: the segment's
+/// position among them and the ordinal in it.
 fn find_newest<T>(
     segments: &[Option<T>],
     find: impl Fn(&T) -> Result<Option<u32>, aft_store::segment::SegmentError>,
-) -> Result<Option<(u32, u32)>, String> {
+) -> Result<Option<(usize, u32)>, String> {
     for (index, segment) in segments.iter().enumerate().rev() {
         let Some(segment) = segment else {
             continue;
         };
         if let Some(ordinal) = find(segment).map_err(|error| error.to_string())? {
-            let index = u32::try_from(index).map_err(|_| "too many segments".to_string())?;
             return Ok(Some((index, ordinal)));
         }
     }
@@ -1035,7 +1057,7 @@ impl StoredSlices {
         files: Vec<StoredFile>,
     ) -> Result<Held, String> {
         debug_assert!(files.is_sorted_by(|a, b| a.path < b.path));
-        let mut located = Vec::with_capacity(files.len());
+        let mut located = SharedList::builder(&LOCATED);
         let mut by_fragment = Vec::with_capacity(files.len());
         {
             let contents = segments
@@ -1062,6 +1084,8 @@ impl StoredSlices {
                     return Ok(missing("fragment"));
                 };
                 let position = u32::try_from(position).map_err(|_| "too many files".to_string())?;
+                let at = |(index, ordinal): (usize, u32)| (segments[index].id(), ordinal);
+                let (record, fragment) = (at(record), at(fragment));
                 by_fragment.push((fragment, position));
                 located.push(Located {
                     path: file.path,
@@ -1075,19 +1099,24 @@ impl StoredSlices {
         by_fragment.sort_unstable();
         Ok(Held::All(Self {
             segments,
-            files: located,
-            by_fragment,
+            files: located.finish(),
+            by_fragment: by_fragment
+                .into_iter()
+                .map(|(_, position)| position)
+                .collect(),
             token: super::slice_cache::SourceToken::next(),
             memory_epoch: std::sync::OnceLock::new(),
             failures: Mutex::new(Vec::new()),
         }))
     }
 
-    /// The bytes of the lists with an entry per file.
+    /// The bytes of the lists with an entry per file, without the parts that
+    /// other checkouts can share.
     #[cfg(test)]
     pub(super) fn list_bytes(&self) -> usize {
-        use aft_store::heap::heap_bytes_of;
-        heap_bytes_of(&self.files) + heap_bytes_of(&self.by_fragment)
+        use aft_store::heap::{HeapBytes as _, Seen};
+        let mut seen = Seen::new().leaving_out_process_shared();
+        self.files.heap_bytes(&mut seen) + self.by_fragment.heap_bytes(&mut seen)
     }
 
     #[cfg(test)]
@@ -1123,20 +1152,23 @@ impl StoredSlices {
     }
 
     fn located(&self, file: &str) -> Option<&Located> {
-        self.files
-            .binary_search_by(|located| (*located.path).cmp(file.as_bytes()))
-            .ok()
-            .map(|position| &self.files[position])
+        self.files.find(file.as_bytes())
     }
 
-    fn content(&self, index: u32) -> Result<ContentSegment<'_>, String> {
-        ContentSegment::open(&self.segments[index as usize])
+    fn segment(&self, id: SegmentId) -> &Segment {
+        // A checkout reads few segments.
+        let segment = self.segments.iter().find(|segment| segment.id() == id);
+        segment.expect("a listed file's segment is one of these")
+    }
+
+    fn content(&self, segment: SegmentId) -> Result<ContentSegment<'_>, String> {
+        ContentSegment::open(self.segment(segment))
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "a record's segment has no content sections".to_string())
     }
 
-    fn graph(&self, index: u32) -> Result<GraphSegment<'_>, String> {
-        GraphSegment::open(&self.segments[index as usize])
+    fn graph(&self, segment: SegmentId) -> Result<GraphSegment<'_>, String> {
+        GraphSegment::open(self.segment(segment))
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "a fragment's segment has no graph sections".to_string())
     }
@@ -1196,7 +1228,7 @@ impl StoredSlices {
             else {
                 continue;
             };
-            let stored = contents[index as usize]
+            let stored = contents[index]
                 .as_ref()
                 .expect("found in it")
                 .record(ordinal)
@@ -1213,7 +1245,7 @@ impl StoredSlices {
     pub(crate) fn parsed_files(&self) -> impl ExactSizeIterator<Item = (&str, RecordKey)> {
         self.files
             .iter()
-            .map(|located| (located.path(), located.record_key))
+            .map(|located| (located.name(), located.record_key))
     }
 
     /// The record key of `file`'s stored parse, read without decoding it.
@@ -1374,7 +1406,7 @@ impl StoredSlices {
 
     fn files_for(&self, kind: TermKind, term: &[u8]) -> BTreeSet<String> {
         let mut files = BTreeSet::new();
-        for (index, segment) in self.segments.iter().enumerate() {
+        for segment in &self.segments {
             let graph = match GraphSegment::open(segment) {
                 Ok(Some(graph)) => graph,
                 Ok(None) => continue,
@@ -1383,15 +1415,16 @@ impl StoredSlices {
                     continue;
                 }
             };
-            let index = u32::try_from(index).expect("fewer than 2^32 segments");
             match graph.candidates(kind, term) {
                 Ok(ordinals) => files.extend(ordinals.into_iter().filter_map(|ordinal| {
+                    let file = |position: u32| &self.files[position as usize];
                     let found = self
                         .by_fragment
-                        .binary_search_by_key(&(index, ordinal), |(fragment, _)| *fragment)
+                        .binary_search_by_key(&(segment.id(), ordinal), |position| {
+                            file(*position).fragment
+                        })
                         .ok()?;
-                    let (_, position) = self.by_fragment[found];
-                    Some(self.files[position as usize].path().to_string())
+                    Some(file(self.by_fragment[found]).name().to_string())
                 })),
                 Err(error) => self.fail(format!("{kind:?} lookup: {error}")),
             }
@@ -1453,7 +1486,7 @@ impl SliceSource for StoredSlices {
     fn files(&self) -> Vec<String> {
         self.files
             .iter()
-            .map(|located| located.path().to_string())
+            .map(|located| located.name().to_string())
             .collect()
     }
 }

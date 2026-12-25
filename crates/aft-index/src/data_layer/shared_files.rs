@@ -1,5 +1,6 @@
 //! What call-graph engines read of a file from the stored graph or work out
-//! from it, held once for every engine of the process that has the same.
+//! from it, held once for every engine of the process that needs the same
+//! value.
 //!
 //! Most worktrees of a repository store the same facts about most files, and
 //! an engine keeps what it computed from them for as long as it lives. The
