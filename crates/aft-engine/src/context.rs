@@ -8458,10 +8458,8 @@ impl AppContext {
                 owned_artifact,
             )
         };
-        // An implicit member check may use grants, but may not turn a question
-        // the route couldn't ask into an allowance.
         let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
-            !allow_approval && policy.outside == AccessDecision::Allow
+            !allow_approval && path_access::needs_grant_under_allow(policy, &purpose)
         };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {

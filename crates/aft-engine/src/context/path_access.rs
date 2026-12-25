@@ -762,6 +762,20 @@ impl super::AppContext {
     }
 }
 
+/// Whether a path that nobody can be asked about needs a grant although the
+/// person allowed outside paths. A path that a tool derived by itself may use
+/// grants, but may not turn a question the route couldn't ask into an
+/// allowance. A member of an index is different: the call named its folder,
+/// and the person's own `allow` opens that folder's members as a saved grant
+/// for it would.
+pub(super) fn needs_grant_under_allow(
+    policy: &AccessPolicy,
+    purpose: &super::ReadPathPurpose,
+) -> bool {
+    policy.outside == AccessDecision::Allow
+        && !matches!(purpose, super::ReadPathPurpose::IndexMember(_))
+}
+
 pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
     match denial {
         AccessDenial::Floor => "denied_floor",
