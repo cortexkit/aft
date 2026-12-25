@@ -3993,6 +3993,15 @@ pub fn drain_deferred_configure_maintenance(ctx: &AppContext) {
 /// `true`. The caller requeues the drain; it resumes where it stopped once the
 /// writer has run.
 ///
+/// It also returns after each batch of the scan of saved background commands,
+/// whether or not a writer waits. That scan can list tens of thousands of
+/// folders, and until the job returns, neither another project's call nor a
+/// reader of this one can have its worker. Two things keep a session from
+/// losing sight of its own command meanwhile: the tail never stops inside a
+/// session's own replay, which restores every command with a database row, and
+/// a tool asked for a command that the scan has not reached restores that one
+/// command itself.
+///
 /// Off an executor worker no writer can be observed, so this drains fully.
 pub(crate) fn drain_deferred_configure_maintenance_yielding(ctx: &AppContext) -> bool {
     drain_configure_tail(ctx, true)
@@ -4002,11 +4011,31 @@ fn drain_configure_tail(ctx: &AppContext, allow_step_aside: bool) -> bool {
     let mut state = ctx.take_parked_configure_tail().unwrap_or_default();
     drop_superseded_parked_continuations(ctx, &mut state);
     state.replay_retry_cutoff = Some(Instant::now());
-    while drain_deferred_configure_maintenance_unit(ctx, &mut state) {
-        if allow_step_aside
-            && crate::executor::current_actor_writer_waiting()
-            && state.can_step_aside()
-        {
+    loop {
+        if allow_step_aside {
+            state.absorb_enqueued(ctx);
+            state.put_scans_last();
+        }
+        if !drain_deferred_configure_maintenance_unit(ctx, &mut state) {
+            break;
+        }
+        if !allow_step_aside || !state.can_step_aside() {
+            continue;
+        }
+        let scan_waits = state.only_scan_left()
+            && state.jobs.iter().any(|continuation| {
+                ctx.bash_background().project_replay_pending(
+                    &continuation.job.harness_dir,
+                    &continuation.job.root_path,
+                )
+            });
+        if scan_waits && !state.root_bound_before_scan_ended {
+            // Indexing the root must not wait for the remaining batches.
+            state.root_bound_before_scan_ended = true;
+            aft_engine::data_layer::runtime::root_bound(ctx);
+            aft_engine::data_layer::outline::root_bound(ctx, ctx.subc_lifecycle_admission());
+        }
+        if scan_waits || crate::executor::current_actor_writer_waiting() {
             state.replay_retry_cutoff = None;
             ctx.park_configure_tail(state);
             return true;
@@ -5371,6 +5400,135 @@ mod tests {
             state.jobs.is_empty(),
             "unbound maintenance must be cancelled"
         );
+    }
+
+    fn scan_left(ctx: &TestContext) -> bool {
+        ctx.bash_background().project_replay_pending(
+            &crate::bash_background::task_storage_dir(ctx),
+            &ctx.canonical_cache_root(),
+        )
+    }
+
+    /// The daemon's maintenance job ends after each batch of the scan of saved
+    /// commands, so another call can have its worker. A session that binds
+    /// meanwhile has its own commands restored by the next job, not after the
+    /// whole scan.
+    #[test]
+    fn bash_background_scan_returns_after_each_batch_and_lets_a_new_session_go_first() {
+        use crate::bash_background::persistence::{create_task_layout, write_task, PersistedTask};
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let (project, ctx, state, task_ids) = bash_background_replay_fixture(60, Some(8));
+        let registry = ctx.bash_background();
+        let examined = || registry.project_replay_scan_total_examined_for_test();
+        ctx.park_configure_tail(state);
+
+        let before = examined().unwrap();
+        assert!(super::drain_deferred_configure_maintenance_yielding(&ctx));
+        assert_eq!(examined(), Some(before + 8), "one batch for each job");
+        assert!(ctx.configure_tail_has_work(), "the next tick goes on");
+
+        let storage = crate::bash_background::task_storage_dir(&ctx);
+        let own = "bash-00000000feedface";
+        let layout = create_task_layout(&storage, "second-session", own).unwrap();
+        let mut metadata = PersistedTask::starting(
+            own.into(),
+            "second-session".into(),
+            "printf mine".into(),
+            project.path().into(),
+            Some(project.path().into()),
+            Some(30000),
+            true,
+            true,
+        );
+        metadata.mark_terminal(crate::protocol::BgTaskStatus::Completed, Some(0), None);
+        write_task(&layout.paths.json, &metadata).unwrap();
+        fs::write(&layout.paths.stdout, "mine\n").unwrap();
+        fs::write(&layout.paths.stderr, "").unwrap();
+        crate::db::bash_tasks::upsert_bash_task(
+            &ctx.db().unwrap().lock().unwrap(),
+            &metadata
+                .to_bash_task_row("opencode", &layout.paths)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            handle_configure_for_test(
+                &configure_request_with_session(
+                    json!({
+                        "project_root": project.path(),
+                        "storage_dir": ctx._storage.path(),
+                        "harness": "opencode",
+                        "config": [user_tier(json!({
+                            "indexes": {"trigram": false, "semantic": false, "callgraph": false},
+                        }))]
+                    }),
+                    "second-session",
+                ),
+                &ctx,
+            )
+            .success
+        );
+        assert!(super::drain_deferred_configure_maintenance_yielding(&ctx));
+        assert!(scan_left(&ctx), "the scan of the first session still runs");
+        assert!(
+            registry.task_for_test(own).is_some(),
+            "a new session waited for the scan of another one"
+        );
+
+        for _ in 0..100 {
+            if !super::drain_deferred_configure_maintenance_yielding(&ctx) {
+                break;
+            }
+        }
+        assert!(!scan_left(&ctx));
+        assert!(!ctx.configure_tail_has_work());
+        assert!(task_ids
+            .iter()
+            .all(|id| registry.task_for_test(id).is_some()));
+    }
+
+    /// Between two batches a session may name its own command before the scan
+    /// has reached it. No tool may answer that there is no such task.
+    #[test]
+    fn bash_background_scan_never_hides_a_sessions_own_task_from_a_tool() {
+        let _git_env = crate::test_env::hermetic_git_env_guard();
+        let (_project, ctx, state, task_ids) = bash_background_replay_fixture(60, Some(8));
+        ctx.park_configure_tail(state);
+        let call = |command: &str, task_id: &str| {
+            let request: crate::protocol::RawRequest = serde_json::from_value(json!({
+                "id": "own-task",
+                "command": command,
+                "session_id": "bounded-recovery",
+                "params": {"task_id": task_id, "input": "x", "pattern": "recovered"},
+            }))
+            .unwrap();
+            match command {
+                "bash_status" => crate::commands::bash_status::handle(&request, &ctx),
+                "bash_kill" => crate::commands::bash_kill::handle(&request, &ctx),
+                "bash_write" => crate::commands::bash_write::handle(&request, &ctx),
+                "bash_promote" => crate::commands::bash_promote::handle(&request, &ctx),
+                _ => crate::commands::bash_notify::handle(&request, &ctx),
+            }
+        };
+        for command in [
+            "bash_write",
+            "bash_promote",
+            "bash_notify",
+            "bash_status",
+            "bash_kill",
+        ] {
+            assert!(scan_left(&ctx), "{command} must be asked during the scan");
+            let unscanned = task_ids
+                .iter()
+                .find(|id| ctx.bash_background().task_for_test(id).is_none())
+                .expect("the scan has not reached every task");
+            let reply = call(command, unscanned);
+            assert!(
+                !reply.data.to_string().contains("task_not_found"),
+                "{command}: {:?}",
+                reply.data
+            );
+        }
     }
 
     fn assert_admitted_replay_finishes_after_unbind(stage: ConfigureMaintenanceStage) {

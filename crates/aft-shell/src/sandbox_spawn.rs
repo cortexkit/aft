@@ -8772,6 +8772,7 @@ mod read_allow_tests {
             cache_roots: vec!["/home/alice/.npm".into()],
             temp_dir: temp.into(),
             worker_gh_fence: None,
+            saved_grants: Vec::new(),
         };
         let inventory = FakeLister::default()
             .directory(
@@ -9371,6 +9372,7 @@ mod worker_gh_fence_tests {
     use crate::sandbox_profile::WorkerGhFence;
 
     fn fenced_profile(canary_dir: &Path) -> SandboxProfile {
+        let paths = vec![canary_dir.join(crate::worker_jail_canary::CANARY_FILE)];
         SandboxProfile {
             secret_proxy: false,
             local_secret: None,
@@ -9392,9 +9394,8 @@ mod worker_gh_fence_tests {
             loopback_tcp_connect_deny: Vec::new(),
             cache_roots: Vec::new(),
             temp_dir: PathBuf::from("/home/alice/work/tmp"),
-            worker_gh_fence: Some(WorkerGhFence::Canary {
-                paths: vec![canary_dir.join(crate::worker_jail_canary::CANARY_FILE)],
-            }),
+            worker_gh_fence: Some(WorkerGhFence::Canary { paths }),
+            saved_grants: Vec::new(),
         }
     }
 

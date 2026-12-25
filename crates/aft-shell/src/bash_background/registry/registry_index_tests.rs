@@ -1553,3 +1553,106 @@ pub(super) fn pattern_match_frames(frames: &Mutex<Vec<PushFrame>>) -> Vec<BashPa
         })
         .collect()
 }
+
+/// How often a task's record file was written and how many rows its database
+/// connection has changed so far.
+#[cfg(unix)]
+pub(super) fn saves_so_far(db: &Arc<crate::db::DbMutex>, task: &BgTask) -> (usize, u64) {
+    (
+        super::super::persistence::record_writes::get(&task.task_id),
+        db.lock().unwrap().total_changes(),
+    )
+}
+
+/// A finished command that left a process running (`server &`) is checked at
+/// every scope census. The first check and every change are saved; a check
+/// that finds the same process again writes neither the file nor the row.
+#[cfg(unix)]
+#[test]
+fn a_census_saves_a_survivor_once_and_again_when_it_is_gone() {
+    use std::os::unix::process::CommandExt as _;
+    let (_storage, registry, db, task) = scope_task_store_fixture();
+    let mut survivor = std::process::Command::new("sleep")
+        .arg("120")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    {
+        let mut state = task.lock_state().unwrap();
+        state.metadata.pgid = Some(survivor.id() as i32);
+        state.descendant_sample_pending = true;
+    }
+    let watched = Arc::clone(&task);
+    registry
+        .inner
+        .watchdog_tasks
+        .lock()
+        .unwrap()
+        .insert(task.task_id.clone(), watched);
+    let saved_members = || {
+        read_task(&task.paths.json)
+            .unwrap()
+            .live_descendants
+            .map(|members| members.len())
+    };
+
+    let before = saves_so_far(&db, &task);
+    assert_eq!(registry.live_scope_stamps().len(), 1);
+    let first = saves_so_far(&db, &task);
+    assert_eq!(first.0 - before.0, 1, "the first check is saved");
+    assert!(first.1 > before.1);
+    assert_eq!(saved_members(), Some(1));
+
+    // A reader may wait for a check whose result turns out to be unchanged.
+    task.lock_state().unwrap().descendant_sample_pending = true;
+    for _ in 0..3 {
+        assert_eq!(registry.live_scope_stamps().len(), 1);
+    }
+    assert_eq!(
+        registry
+            .inner
+            .process_group_sample_count
+            .load(Ordering::SeqCst),
+        4,
+        "every census still looks at the process group"
+    );
+    assert_eq!(
+        saves_so_far(&db, &task),
+        first,
+        "an unchanged check must not write the record or its row"
+    );
+    assert!(!task.lock_state().unwrap().descendant_sample_pending);
+
+    survivor.kill().unwrap();
+    survivor.wait().unwrap();
+    assert!(registry.live_scope_stamps().is_empty());
+    assert_eq!(saves_so_far(&db, &task).0 - first.0, 1);
+    assert_eq!(saved_members(), Some(0));
+}
+
+/// The first check is saved even when it finds nobody, and a check whose
+/// write failed is still owed: the next one writes it although it finds
+/// nothing new.
+#[cfg(unix)]
+#[test]
+fn a_check_whose_write_failed_is_written_by_the_next_unchanged_one() {
+    use super::super::persistence::{with_task_io_fault, TaskIoFault};
+    let (_storage, registry, db, task) = scope_task_store_fixture();
+    task.lock_state().unwrap().metadata.pgid = Some(i32::MAX);
+    let saved = || read_task(&task.paths.json).unwrap().live_descendants;
+
+    with_task_io_fault(TaskIoFault::TerminalEnospc, || {
+        registry.sample_task_process_group(&task).unwrap();
+    });
+    assert_eq!(
+        task.lock_state().unwrap().metadata.live_descendants,
+        Some(Vec::new())
+    );
+    assert_eq!(saved(), None, "the write failed");
+
+    registry.sample_task_process_group(&task).unwrap();
+    assert_eq!(saved(), Some(Vec::new()), "the empty result is saved");
+    let settled = saves_so_far(&db, &task);
+    registry.sample_task_process_group(&task).unwrap();
+    assert_eq!(saves_so_far(&db, &task), settled);
+}

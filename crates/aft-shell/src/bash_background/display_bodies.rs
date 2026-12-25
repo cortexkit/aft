@@ -205,6 +205,8 @@ impl BgTaskRegistry {
                 {
                     return;
                 }
+                // The whole task was written, with what the finish collected.
+                task.terminal_persist_dirty.store(false, Ordering::SeqCst);
             }
             display
         };

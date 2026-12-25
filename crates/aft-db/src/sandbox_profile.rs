@@ -189,6 +189,12 @@ pub struct SandboxProfile {
     /// Mount policy for the local Linux launcher. Remote Strict profiles omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linux_mounts: Option<LinuxMountPolicy>,
+    /// The scope's saved grants, as the policy this profile was built from
+    /// read them. A task records those its profile allows, so that revoking
+    /// one can stop it. Never sent to the launcher, which only needs the paths
+    /// above.
+    #[serde(skip)]
+    pub saved_grants: Vec<crate::access_policy::AccessGrant>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,6 +525,7 @@ impl SandboxProfile {
             temp_dir: canonicalize_required_dir(temp_dir, "temp_dir")?,
             worker_gh_fence: None,
             linux_mounts: None,
+            saved_grants: Vec::new(),
         })
     }
 
@@ -555,6 +562,7 @@ impl SandboxProfile {
                 .map(LocalSecretProfile::canonicalize)
                 .transpose()?,
             linux_mounts,
+            saved_grants: self.saved_grants,
             v: self.v,
             mode: self.mode,
             worker_jail: self.worker_jail,
@@ -1779,6 +1787,7 @@ mod tests {
             temp_dir: root.clone(),
             linux_mounts: None,
             worker_gh_fence: None,
+            saved_grants: Vec::new(),
         }
         .canonicalize_for_launch()
         .expect("validate profile");

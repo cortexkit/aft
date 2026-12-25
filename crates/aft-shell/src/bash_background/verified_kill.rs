@@ -1137,10 +1137,20 @@ pub(super) fn finished_group_is_still_the_tasks(metadata: &PersistedTask, pgid: 
 /// members, why they could not be listed, or both when the listing was
 /// incomplete. An empty list is stored only for a clean check, so `[]` always
 /// means the group was seen to be empty.
+///
+/// Returns whether the record now says something else than before. The first
+/// check always does: a record nobody checked has neither a list nor a reason.
 pub(super) fn record_group_check(
     metadata: &mut PersistedTask,
     check: &Result<GroupListing, LiveDescendantsUnavailable>,
-) {
+) -> bool {
+    let before = (
+        metadata.live_descendants.take(),
+        metadata.live_descendants_omitted,
+        metadata.live_descendants_unavailable,
+        metadata.group_member_identities.clone(),
+        metadata.group_member_identities_truncated,
+    );
     match check {
         Ok(listing) => {
             let found_any = !listing.members.is_empty() || listing.omitted > 0;
@@ -1164,6 +1174,19 @@ pub(super) fn record_group_check(
             metadata.live_descendants_unavailable = Some(*reason);
         }
     }
+    // An identity is compared as a process: a corrected system clock shifts
+    // the start time read for a process that is still the recorded one.
+    let same_identities = before.3.len() == metadata.group_member_identities.len()
+        && before
+            .3
+            .iter()
+            .zip(&metadata.group_member_identities)
+            .all(|(old, new)| old.same_process(new));
+    before.0 != metadata.live_descendants
+        || before.1 != metadata.live_descendants_omitted
+        || before.2 != metadata.live_descendants_unavailable
+        || !same_identities
+        || before.4 != metadata.group_member_identities_truncated
 }
 
 pub(in crate::bash_background) fn log_bash_kill(

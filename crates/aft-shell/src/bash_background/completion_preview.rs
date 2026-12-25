@@ -559,8 +559,12 @@ impl BgTaskRegistry {
             preview
         };
         state.metadata.completion_preview = Some(preview.clone());
-        if let Err(error) = self.persist_task_locked(&task, &state.metadata, &mut db) {
-            crate::slog_warn!("failed to persist masked completion preview for {task_id}: {error}");
+        match self.persist_task_locked(&task, &state.metadata, &mut db) {
+            // The whole task was written, with what the finish collected.
+            Ok(()) => task.terminal_persist_dirty.store(false, Ordering::SeqCst),
+            Err(error) => crate::slog_warn!(
+                "failed to persist masked completion preview for {task_id}: {error}"
+            ),
         }
         preview
     }

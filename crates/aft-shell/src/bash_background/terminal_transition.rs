@@ -125,6 +125,18 @@ impl BgTaskRegistry {
     }
 
     pub(super) fn sample_task_process_group(&self, task: &Arc<BgTask>) -> Option<GroupListing> {
+        self.check_task_process_group(task, SaveResult::Now)
+    }
+
+    /// Check a task's process group and keep the result. A process that
+    /// outlived its command is saved at once whatever `when` says: the finish
+    /// first gives it a grace period, and if AFT stopped meanwhile, only the
+    /// record would tell which processes still belong to the task.
+    pub(super) fn check_task_process_group(
+        &self,
+        task: &Arc<BgTask>,
+        when: SaveResult,
+    ) -> Option<GroupListing> {
         let pgid = task.lock_state().ok().map(|state| state.metadata.pgid)?;
         let sample = match pgid {
             Some(pgid) => {
@@ -138,12 +150,19 @@ impl BgTaskRegistry {
         };
         let mut db = DeferredDbWrites::new(self, task);
         if let Ok(mut state) = task.lock_state() {
-            record_group_check(&mut state.metadata, &sample);
-            if let Err(error) = self.persist_task_locked(task, &state.metadata, &mut db) {
-                crate::slog_warn!(
-                    "failed to persist live descendants for {}: {error}",
-                    task.task_id
-                );
+            let changed = record_group_check(&mut state.metadata, &sample);
+            // Each scope census checks a finished command that left a process
+            // running, so a check that found nothing new writes nothing. A
+            // result whose write failed is still owed and is written again.
+            if changed || task.terminal_persist_dirty.load(Ordering::SeqCst) {
+                let survivors = sample.as_ref().is_ok_and(|listing| !listing.is_clean());
+                let when = if survivors { SaveResult::Now } else { when };
+                if let Err(error) = self.save_result_locked(task, &state.metadata, when, &mut db) {
+                    crate::slog_warn!(
+                        "failed to persist live descendants for {}: {error}",
+                        task.task_id
+                    );
+                }
             }
             state.descendant_sample_pending = false;
         }

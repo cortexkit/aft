@@ -21,9 +21,13 @@ use super::awaited_work::Promotion as AwaitedPromotion;
 use super::*;
 mod finished_reply;
 mod handoff;
+mod held_wait;
 mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
 use self::handoff::build_drain_detach_reply;
+use self::held_wait::{
+    foreground_bash_poll_interval, observe_deferred_bash_wait, DeferredWaitObservation,
+};
 use self::wait_limit::{unread_wait_limit_message, BlockingCapHandoff};
 #[cfg(all(test, unix))]
 mod step_order_tests;
@@ -209,61 +213,6 @@ fn release_wait_registration(
     } else {
         registry.unregister_foreground_task(session_id, task_id);
     }
-}
-
-/// What one wake of a deferred bash wait learned about its task.
-struct DeferredWaitObservation {
-    /// The task reached a terminal state, or is no longer in the registry.
-    target_finished: bool,
-    /// A `wait: true` call's session asked to detach the wait.
-    detach_pending: bool,
-    remote_handback_due: bool,
-}
-
-/// Reads a deferred bash wait's task state on the blocking pool.
-///
-/// The wait loop runs on the subc frame loop's single-threaded runtime. The
-/// registry poll takes the task's state mutex, which other threads can hold
-/// while persisting JSON or spawning a local fallback. Doing that inline stops
-/// the frame loop, so no route's frames are read or written until the lock frees.
-/// Here the frame loop only awaits, including when classifying a remote task.
-///
-/// For a delegated worker's capped blocking wait, `renew_window` keeps the
-/// task's default hard kill at least that far away. Primary sessions also have
-/// a wait cap, but retain their original hard-kill limit.
-async fn observe_deferred_bash_wait(
-    registry: crate::bash_background::BgTaskRegistry,
-    task_id: String,
-    session_id: String,
-    wait_mode: bool,
-    worker_session: bool,
-    renew_window: Option<Duration>,
-    remote_handback_at: Option<Instant>,
-) -> DeferredWaitObservation {
-    tokio::task::spawn_blocking(move || {
-        if let Some(window) = renew_window.filter(|_| worker_session) {
-            registry.renew_hard_kill(&task_id, &session_id, window);
-        }
-        // Only the finished/running answer matters here; the executor poll
-        // that answers the call builds the full snapshot once.
-        let target_finished = registry.wait_target_finished(&task_id, &session_id);
-        let detach_pending = wait_mode && registry.wait_mode_detach_pending(&session_id);
-        let remote_handback_due = remote_handback_at.is_some_and(|at| Instant::now() >= at)
-            && registry.is_remote_task(&task_id, &session_id);
-        DeferredWaitObservation {
-            target_finished,
-            detach_pending,
-            remote_handback_due,
-        }
-    })
-    .await
-    // A panicked read learned nothing; hand the decision to the executor poll,
-    // which reads the task again and answers the call either way.
-    .unwrap_or(DeferredWaitObservation {
-        target_finished: true,
-        detach_pending: false,
-        remote_handback_due: false,
-    })
 }
 
 #[cfg(test)]
@@ -4071,23 +4020,22 @@ async fn run_deferred_bash_wait(
     let observer_registry = registry.clone();
     let observer_task = task_id.clone();
     let observer_session = session_id.clone();
-    let (exit_observer, mut initial_observation) = tokio::task::spawn_blocking(move || {
-        let local_task = !observer_registry.is_remote_task(&observer_task, &observer_session);
-        let observer = observer_registry.observe_foreground_exit(
-            &observer_task,
-            &observer_session,
-            move || {
-                let _ = exit_tx.send(());
-            },
-        );
-        (observer, local_task)
+    let exit_observer = tokio::task::spawn_blocking(move || {
+        observer_registry.observe_foreground_exit(&observer_task, &observer_session, move || {
+            let _ = exit_tx.send(());
+        })
     })
     .await
-    .unwrap_or((None, false));
+    .unwrap_or(None);
     let mut exit_rx = exit_observer.as_ref().map(|_| exit_rx);
-    // Check local tasks once after arming, closing the gap between the spawn's
-    // initial status read and installing the observer (including arm failures).
-    // Remote tasks retain their existing observation cadence.
+    // Look at the task once before the first wait, closing the gap between the
+    // spawn's initial status read and arming: an exit, the end of a job or a
+    // message in that gap announces itself to nobody.
+    let mut initial_observation = true;
+    let announcements = || held_wait::Announcements::new(&registry, &cancel.drain);
+    let mut announced = announcements();
+    // False while nothing would announce the end of the command.
+    let mut end_is_announced = true;
     let mut progress = wait_ctx.request_handles_progress(&request_id).then(|| {
         crate::bash_background::progress::BashProgressPump::new(
             &wait_ctx,
@@ -4096,6 +4044,9 @@ async fn run_deferred_bash_wait(
             request_id.clone(),
         )
     });
+    // Progress frames are cut from the output as it grows, which nothing
+    // announces, so a call that streams them keeps looking.
+    let streams_progress = progress.is_some();
     // From here the module loop can answer this call and detach its command
     // without this task, should the executor polls below stall.
     metrics.held_bash_calls.set_detach_target(
@@ -4210,31 +4161,42 @@ async fn run_deferred_bash_wait(
                 break;
             }
             observation = async {
+                let renew_window = worker_cap_ms.map(|_| {
+                    Duration::from_millis(crate::commands::bash_orchestrate::worker_wait_max_ms(&wait_ctx))
+                });
                 if !initial_observation {
-                    tokio::select! {
-                        _ = async {
-                            match &mut exit_rx {
-                                Some(rx) => { let _ = rx.await; }
-                                None => std::future::pending::<()>().await,
-                            }
-                        } => { exit_rx = None; }
-                        _ = registry.terminal_transition_notified() => {}
-                        _ = tokio::time::sleep(foreground_bash_poll_interval()) => {}
-                    }
+                    held_wait::until_something_may_have_changed(
+                        &mut exit_rx,
+                        &mut announced,
+                        (!block_to_completion).then_some(deadline),
+                        remote_handback.map(|(at, _)| at),
+                        &reply_budget,
+                        foreground_bash_poll_interval(
+                            &root,
+                            end_is_announced && !streams_progress,
+                            renew_window,
+                        ),
+                    )
+                    .await;
                 }
                 initial_observation = false;
+                announced = announcements();
                 observe_deferred_bash_wait(
                     registry.clone(),
                     task_id.clone(),
                     session_id.clone(),
                     detach_on_user_message,
                     worker_session,
-                    worker_cap_ms.map(|_| Duration::from_millis(crate::commands::bash_orchestrate::worker_wait_max_ms(&wait_ctx))),
+                    renew_window,
                     remote_handback.map(|(at, _)| reply_budget.io_deadline(at)),
                 )
                 .await
             } => {
-                let DeferredWaitObservation { target_finished, detach_pending, remote_handback_due } = observation;
+                let DeferredWaitObservation { target_finished, detach_pending, remote_handback_due, runs_on_build_server } = observation;
+                // Once the observer reported the exit, what is left of the
+                // command (its last output, its exit marker) is not announced.
+                end_is_announced =
+                    runs_on_build_server || (exit_observer.is_some() && exit_rx.is_some());
                 #[cfg(all(unix, feature = "test-hooks"))]
                 if !target_finished && exit_observer.is_some() && exit_rx.is_none() {
                     if let Some(dir) = std::env::var_os("AFT_TEST_BASH_EARLY_EXIT_DIR") {
@@ -4659,22 +4621,13 @@ async fn run_deferred_bash_wait(
                         .await;
                         break;
                     }
-                    BashPollControl::Wait => {}
+                    // Something was due, but the task's state did not allow it
+                    // yet. Look again soon.
+                    BashPollControl::Wait => end_is_announced = false,
                 }
             }
         }
     }
-}
-
-fn foreground_bash_poll_interval() -> Duration {
-    #[cfg(feature = "test-hooks")]
-    if let Some(millis) = std::env::var("AFT_TEST_BASH_EXIT_POLL_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        return Duration::from_millis(millis.max(1));
-    }
-    PENDING_POLL_INTERVAL
 }
 
 async fn submit_bash_promote(

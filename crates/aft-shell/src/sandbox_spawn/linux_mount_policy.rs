@@ -402,6 +402,7 @@ pub(super) fn build_relaxed_profile(
         temp_dir: temp.to_path_buf(),
         linux_mounts: None,
         worker_gh_fence,
+        saved_grants: policy.grants.clone(),
     };
     if jailed {
         super::checkout_controls::protect_project_link_targets(&mut profile, &control_roots)?;

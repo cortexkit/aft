@@ -368,6 +368,36 @@ pub fn list_bash_task_ids_for_session(
     Ok(ids)
 }
 
+/// Which of `task_ids` have a row for this session, under any harness. Replay
+/// asks only for the names it found in a session's folder: rows outlive their
+/// folders by weeks, and a query by session alone would read all of them.
+pub fn recorded_task_ids(
+    conn: &Connection,
+    session_id: &str,
+    task_ids: &[String],
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut found = std::collections::HashSet::new();
+    if task_ids.is_empty() {
+        return Ok(found);
+    }
+    for harness in bash_task_harnesses(conn)? {
+        for chunk in task_ids.chunks(PROCESS_ID_LOOKUP_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT task_id FROM bash_tasks
+                 WHERE harness = ? AND session_id = ? AND task_id IN ({placeholders})"
+            ))?;
+            let params = [harness.as_str(), session_id]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str));
+            for id in stmt.query_map(params_from_iter(params), |row| row.get(0))? {
+                found.insert(id?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub fn delete_delivered_terminal_bash_task(
     conn: &Connection,
     harness: &str,

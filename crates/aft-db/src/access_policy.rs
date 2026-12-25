@@ -1946,6 +1946,7 @@ impl AccessPolicy {
             .extend(self.shell_grants(AccessOperation::Read));
         profile.data_policy.read_allow.push(temp_dir.clone());
         profile.data_policy.write_allow.push(temp_dir);
+        profile.saved_grants = self.grants.clone();
         Ok(profile)
     }
 }

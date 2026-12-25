@@ -1768,7 +1768,7 @@ pub fn spawn_with_secrets(
     // revoking one of them can stop it. A build-server job runs under no
     // local sandbox and records none.
     let recorded_folder_grants = if remote.is_none() {
-        registry::folder_grants::for_plan(ctx, &spawn_plan)
+        registry::folder_grants::for_plan(&spawn_plan)
     } else {
         None
     };

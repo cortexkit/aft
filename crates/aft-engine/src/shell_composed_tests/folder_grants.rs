@@ -32,6 +32,11 @@ fn folder_revoke_racing_a_spawn_stops_the_command_once_registered() {
     )
     .unwrap();
     profile.data_policy.read_allow.push(granted.clone());
+    profile.saved_grants = vec![crate::access_policy::AccessGrant {
+        path: granted.clone(),
+        operation: crate::access_policy::AccessOperation::Read,
+        kind: crate::access_policy::GrantKind::Subtree,
+    }];
     let plan = crate::sandbox_spawn::SpawnPlan::launcher_for_test(profile, "/bin/sh".into());
 
     let worker = scope("worker", 3);
@@ -120,6 +125,94 @@ fn folder_revoke_racing_a_spawn_stops_the_command_once_registered() {
         running.info.status
     );
     registry.kill(&kept, session).unwrap();
+}
+
+/// A command records the grants its own profile was built with. The person may
+/// revoke one after the profile was built and before the command records its
+/// grants: the profile still opens the folder, so the record must name it, or
+/// nothing would stop the command.
+#[test]
+fn a_grant_revoked_after_the_profile_was_built_is_still_recorded() {
+    use crate::config::SandboxMode;
+    use aft_shell::sandbox_spawn::{
+        resolve_sandbox_spawn, AuthenticatedPrincipal, RequestedSandboxTier, SandboxTaskKind,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let root = crate::policy_path::policy_path(root.path());
+    let (project, storage, granted) = (
+        root.join("project"),
+        root.join("store"),
+        root.join("granted"),
+    );
+    for mode in [
+        SandboxMode::Strict,
+        SandboxMode::Standard,
+        SandboxMode::Credentials,
+    ] {
+        for path in [&project, &storage, &granted] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let head = scope(&format!("{mode:?}"), 3);
+        let db = grant_database(&storage, &head, &[]);
+        crate::db::access_grants::insert(
+            &db.lock().unwrap(),
+            &head,
+            &crate::access_policy::AccessGrant {
+                path: granted.clone(),
+                operation: crate::access_policy::AccessOperation::Write,
+                kind: crate::access_policy::GrantKind::Subtree,
+            },
+        )
+        .unwrap();
+        let ctx = crate::context::AppContext::new(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(project.clone()),
+                storage_dir: Some(storage.clone()),
+                ..Default::default()
+            },
+        );
+        ctx.update_config(|config| {
+            config.sandbox.profile.head = mode;
+            // The Credentials level reads grants only below a protected folder.
+            if mode == SandboxMode::Credentials {
+                config.sandbox.write_deny = vec![root.clone()];
+            }
+        });
+        ctx.set_db(Arc::clone(&db));
+        let _scope = crate::access_policy::scope_guard(Some(head.clone()));
+        let task =
+            crate::bash_background::persistence::allocate_task_layout(&storage, "grants").unwrap();
+        let plan = resolve_sandbox_spawn(
+            &ctx,
+            &AuthenticatedPrincipal::FirstParty,
+            RequestedSandboxTier::Native,
+            SandboxTaskKind::BashForeground,
+            &task.paths.io_dir,
+            None,
+        );
+        assert!(
+            plan.changed_files_read_profile().is_some(),
+            "{mode:?}: {plan:?}"
+        );
+        {
+            let conn = db.lock().unwrap();
+            let id = crate::db::access_grant_rows::live_rows(&conn).unwrap()[0]
+                .grant_id
+                .clone();
+            crate::db::access_grant_rows::revoke_live(&conn, &id)
+                .unwrap()
+                .expect("the grant was live");
+        }
+        let recorded = recorded_for_plan(&plan);
+        aft_shell::test_bridge::cleanup_unspawned(&plan);
+        assert_eq!(
+            recorded.map(|record| (record.scope_ref, record.paths)),
+            Some((head.scope_ref, vec![granted.clone()])),
+            "{mode:?}"
+        );
+        std::fs::remove_dir_all(&storage).unwrap();
+    }
 }
 use crate::bash_background::BgTaskStatus;
 use aft_shell::test_bridge::{

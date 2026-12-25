@@ -208,6 +208,7 @@ mod idle_eviction_tests;
 pub mod parent_query;
 #[cfg(test)]
 mod parent_query_tests;
+mod unscanned_task;
 
 #[cfg(all(test, target_os = "linux"))]
 mod main_parity_capture;

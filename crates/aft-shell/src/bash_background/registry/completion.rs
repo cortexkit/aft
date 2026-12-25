@@ -188,7 +188,7 @@ impl BgTaskRegistry {
         // `bash` reply and `wait:true` result passes through here.
         let survivors_at_exit = should_sample
             && self
-                .sample_task_process_group(task)
+                .check_task_process_group(task, SaveResult::WithFinish)
                 .is_some_and(|listing| !listing.is_clean());
         if !survivors_at_exit {
             if self.defer_watchdog_display(task, emit_frame, token_policy) {
@@ -255,7 +255,7 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Err(error) = self.cleanup_terminal_task_temp(task) {
+        if let Err(error) = self.settle_task_temp(task, unix_millis(), SaveResult::WithFinish) {
             crate::slog_warn!("failed to clean task scratch for {}: {error}", task.task_id);
         }
         let (metadata, buffer) = {
@@ -298,6 +298,21 @@ impl BgTaskRegistry {
             .take();
         let cache = self.ensure_terminal_output_cache(task);
         self.publish_uncaptured_drain_terminal(task, &metadata);
+        let save_owed = || {
+            if let Err(error) = self.save_owed_terminal_state(task) {
+                crate::slog_warn!(
+                    "failed to save what followed the end of {}: {error}",
+                    task.task_id
+                );
+            }
+        };
+        if !matches!(self.notice_target(&task.task_id), NoticeTarget::Here) {
+            // Another registry writes this task's record from its own copy
+            // while it publishes the notice. Its write must be the later one.
+            save_owed();
+        }
+        // Saves the preview together with the results collected above, before
+        // the notice becomes visible.
         self.enqueue_completion_from_parts(
             &metadata,
             Some(&buffer),
@@ -306,6 +321,8 @@ impl BgTaskRegistry {
             cache.as_ref(),
             token_policy,
         );
+        // A notice that needs no new preview leaves them unsaved.
+        save_owed();
         release_terminal_io_handles(task);
         self.cleanup_terminal_task_image(task).report();
         Ok(())
@@ -1154,9 +1171,10 @@ impl BgTaskRegistry {
         let mut state = task
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
-        state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            metadata.runner_completion_offers = metadata.runner_completion_offers.max(offers);
-        })?;
+        state.metadata =
+            self.update_task_metadata_locked(&task, &state.metadata, &mut db, |metadata| {
+                metadata.runner_completion_offers = metadata.runner_completion_offers.max(offers);
+            })?;
         Ok(())
     }
 
@@ -1217,23 +1235,24 @@ impl BgTaskRegistry {
         let mut state = task
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
-        state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            let policy = metadata.runner_notice_policy.get_or_insert(
-                super::super::persistence::RunnerNoticePolicy {
-                    dedupe,
-                    reminder_interval_ms: self
-                        .inner
-                        .long_running_reminder_interval_ms
-                        .load(Ordering::SeqCst),
-                },
-            );
-            if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
-                policy.dedupe = dedupe;
-                metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
-                // Recorded before the send, so a restart cannot lose a staged reminder.
-                metadata.runner_reminder_sends.push(send_id.to_owned());
-            }
-        })?;
+        state.metadata =
+            self.update_task_metadata_locked(&task, &state.metadata, &mut db, |metadata| {
+                let policy = metadata.runner_notice_policy.get_or_insert(
+                    super::super::persistence::RunnerNoticePolicy {
+                        dedupe,
+                        reminder_interval_ms: self
+                            .inner
+                            .long_running_reminder_interval_ms
+                            .load(Ordering::SeqCst),
+                    },
+                );
+                if Some(reminder_elapsed_ms) > metadata.runner_reminder_elapsed_ms {
+                    policy.dedupe = dedupe;
+                    metadata.runner_reminder_elapsed_ms = Some(reminder_elapsed_ms);
+                    // Recorded before the send, so a restart cannot lose a staged reminder.
+                    metadata.runner_reminder_sends.push(send_id.to_owned());
+                }
+            })?;
         Ok(state
             .metadata
             .runner_notice_policy
@@ -1254,22 +1273,23 @@ impl BgTaskRegistry {
         let mut state = task
             .lock_state()
             .map_err(|_| std::io::Error::other("background task lock poisoned"))?;
-        state.metadata = self.update_task_metadata_locked(&task, &mut db, |metadata| {
-            metadata.runner_notice_policy.get_or_insert(
-                super::super::persistence::RunnerNoticePolicy {
-                    dedupe: request
-                        .delivery_order()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|order| order.dedupe_key.is_some()),
-                    reminder_interval_ms: self
-                        .inner
-                        .long_running_reminder_interval_ms
-                        .load(Ordering::SeqCst),
-                },
-            );
-            metadata.runner_completion_notice.get_or_insert(request);
-        })?;
+        state.metadata =
+            self.update_task_metadata_locked(&task, &state.metadata, &mut db, |metadata| {
+                metadata.runner_notice_policy.get_or_insert(
+                    super::super::persistence::RunnerNoticePolicy {
+                        dedupe: request
+                            .delivery_order()
+                            .ok()
+                            .flatten()
+                            .is_some_and(|order| order.dedupe_key.is_some()),
+                        reminder_interval_ms: self
+                            .inner
+                            .long_running_reminder_interval_ms
+                            .load(Ordering::SeqCst),
+                    },
+                );
+                metadata.runner_completion_notice.get_or_insert(request);
+            })?;
         Ok(state
             .metadata
             .runner_completion_notice
