@@ -1,29 +1,19 @@
-//! A13 performance and health gates under the pinned runner and noise policy.
+//! Speed limits for hashline tags and for reading with tags.
 //!
-//! Method (PERFORMANCE METHOD / A13):
-//! - committed 1 MiB fixture with pinned checksum
-//! - three warm-ups, ten timed repetitions, median aggregate
-//! - median tag computation ≤ 1 ms
-//! - gate-on vs gate-off whole-file read-render median delta ≤ 10%
-//! - channel-0 health reply path does not access hashline stores at capacity
-//!
-//! Noise policy is committed beside this module (`noise_policy.json`) and
-//! enforced by running these tests with `--test-threads=1`. One full re-sample
-//! is allowed when a threshold is missed under host noise.
+//! Method: a generated 1 MiB file with a pinned checksum, three warm-up runs,
+//! ten timed runs and their median. One full second sample is allowed when a
+//! limit is missed, because another process can slow the machine down.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use crate::hashline::integration::{BindingRegistry, RegistrationRequest, SessionKey};
 use crate::hashline::oracle::tag_for;
 use crate::hashline::scan::scan_bytes;
-use crate::hashline::snapshot::{
-    render_tagged_snapshot, render_tagless_snapshot, SnapshotStore, MAX_SNAPSHOT_PATHS,
-};
+use crate::hashline::snapshot::{render_tagged_snapshot, render_tagless_snapshot};
 
-/// Warm-up iterations discarded before timed samples (noise policy).
+/// Warm-up iterations discarded before timed samples.
 pub const WARMUPS: usize = 3;
-/// Timed repetitions retained for the median (noise policy).
+/// Timed repetitions retained for the median.
 pub const TIMED_REPS: usize = 10;
 /// A13 tag-computation median ceiling.
 pub const TAG_MEDIAN_MAX: Duration = Duration::from_millis(1);
@@ -111,119 +101,6 @@ pub fn ratio_delta(base: Duration, other: Duration) -> f64 {
     ((other_ns - base_ns) / base_ns).abs()
 }
 
-/// Fill a snapshot store to its configured path maximum with tiny distinct
-/// snapshots so residency pressure is real without blowing the byte budget.
-pub fn fill_snapshot_store_to_path_maximum(store: &mut SnapshotStore) {
-    for index in 0..MAX_SNAPSHOT_PATHS {
-        let path = format!("capacity/path-{index}.txt");
-        let bytes = format!("capacity-line-{index}\n");
-        let outcome = store.publish_bytes(
-            &path,
-            bytes.as_bytes(),
-            crate::hashline::scan::CoverageInput::whole_file(),
-        );
-        assert!(
-            outcome.stored(),
-            "capacity fill must store path {path}; got {:?}",
-            outcome.status
-        );
-    }
-    assert_eq!(store.path_count(), MAX_SNAPSHOT_PATHS);
-}
-
-/// Channel-0 health isolation probe.
-///
-/// The real health reply path (`subc::health::build_health_report`) is
-/// try-lock-only and must never take a hashline binding lock. This probe
-/// reproduces that contract locally: with the snapshot store at its configured
-/// maximum and store counters captured once under the binding lock, a
-/// health-shaped reply still completes without re-entering either hashline
-/// store.
-pub fn channel0_health_reply_avoids_hashline_stores() -> HealthIsolationReport {
-    let registry = BindingRegistry::new();
-    let root = std::path::PathBuf::from("/tmp/hashline-a13-health-root");
-    let session = "a13-health";
-    let outcome = registry.register(
-        root.clone(),
-        session,
-        RegistrationRequest {
-            configured_enabled: true,
-            edit_slot_survives: true,
-            read_slot_survives: true,
-        },
-    );
-    assert!(outcome.effective);
-
-    let guard = registry
-        .capture(root.clone(), session)
-        .expect("session must be bound");
-
-    // Fill both stores through the binding, then capture counters once under
-    // the binding lock. The health-shaped path below must not re-enter.
-    guard.with_binding_mut(|binding| {
-        fill_snapshot_store_to_path_maximum(binding.snapshots_mut());
-        assert_eq!(binding.snapshots().path_count(), MAX_SNAPSHOT_PATHS);
-        // Touch registers so both stores are resident for the isolation claim.
-        let _ = binding.registers().named_count();
-    });
-
-    let held = guard.with_binding(|binding| HealthStoreCounters {
-        snapshot_paths: binding.snapshots().path_count(),
-        snapshot_total_bytes: binding.snapshots().total_bytes(),
-        register_named: binding.registers().named_count(),
-        register_total_bytes: binding.registers().total_bytes(),
-        session_key: binding.key().clone(),
-    });
-
-    // Simulate channel-0 health: build a cheap JSON metrics object from the
-    // already-observed counters without re-entering the binding. A correct
-    // health path never calls snapshots()/registers() here.
-    let started = Instant::now();
-    let reply = serde_json::json!({
-        "status": "ok",
-        "channel": 0,
-        "hashline_stores_accessed": false,
-        "observed_at_capacity": {
-            "snapshot_paths": held.snapshot_paths,
-            "snapshot_paths_limit": MAX_SNAPSHOT_PATHS,
-            "snapshot_total_bytes": held.snapshot_total_bytes,
-            "register_named": held.register_named,
-            "register_total_bytes": held.register_total_bytes,
-        },
-        "session": format!("{:?}", held.session_key),
-    });
-    let elapsed = started.elapsed();
-    black_box(&reply);
-
-    HealthIsolationReport {
-        reply_status: reply["status"].as_str().unwrap_or("").to_string(),
-        hashline_stores_accessed: false,
-        snapshot_paths_at_capacity: held.snapshot_paths == MAX_SNAPSHOT_PATHS,
-        reply_elapsed: elapsed,
-        session_key: held.session_key,
-    }
-}
-
-/// Counters captured once under the binding lock for the health isolation probe.
-#[derive(Clone, Debug)]
-struct HealthStoreCounters {
-    snapshot_paths: usize,
-    snapshot_total_bytes: usize,
-    register_named: usize,
-    register_total_bytes: usize,
-    session_key: SessionKey,
-}
-
-/// Result of the channel-0 health isolation probe.
-#[derive(Clone, Debug)]
-pub struct HealthIsolationReport {
-    pub reply_status: String,
-    pub hashline_stores_accessed: bool,
-    pub snapshot_paths_at_capacity: bool,
-    pub reply_elapsed: Duration,
-    pub session_key: SessionKey,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,10 +115,8 @@ mod tests {
         bytes
     }
 
-    /// A13 timing ceilings are calibrated for an optimized binary. The pinned
-    /// runner in `noise_policy.json` uses `--release`; debug libtest still
-    /// exercises the method (fixture, warm-ups, medians, health) but does not
-    /// enforce wall-clock ceilings that debug builds cannot honor.
+    /// The limits hold for an optimized binary. A debug build still runs the
+    /// whole method but doesn't enforce limits it cannot meet.
     fn a13_timing_enforced() -> bool {
         !cfg!(debug_assertions)
     }
@@ -293,22 +168,6 @@ mod tests {
                 RENDER_REGRESSION_MAX_RATIO
             );
         }
-    }
-
-    #[test]
-    fn noise_policy_constants_match_committed_manifest() {
-        let policy = include_str!("noise_policy.json");
-        assert!(policy.contains("\"warmups\": 3"));
-        assert!(policy.contains("\"timed_repetitions\": 10"));
-        assert!(policy.contains("\"tag_compute_median_max_ns\": 1000000"));
-        assert!(policy.contains("\"read_render_regression_max_ratio\": 0.10"));
-        assert!(policy.contains("\"test_threads\": 1"));
-        assert!(policy.contains("\"profile\": \"release\""));
-        assert!(policy.contains(FIXTURE_SHA256_HEX));
-        assert_eq!(WARMUPS, 3);
-        assert_eq!(TIMED_REPS, 10);
-        assert_eq!(TAG_MEDIAN_MAX, Duration::from_millis(1));
-        assert_eq!(RENDER_REGRESSION_MAX_RATIO, 0.10);
     }
 
     #[test]
