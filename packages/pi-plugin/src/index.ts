@@ -192,11 +192,11 @@ const PLUGIN_VERSION: string = (() => {
   }
 })();
 
-const ANNOUNCEMENT_VERSION = "0.74.0";
+const ANNOUNCEMENT_VERSION = "0.75.0";
 const ANNOUNCEMENT_FEATURES: string[] = [
-  "New settings control file access outside the project and leaving the sandbox.",
-  "aft_inspect checks your approved project folders and reads Pyright correctly after edits.",
-  "Pi code-mode scripts get exact bash output and fuller grep results.",
+  "The command sandbox works on Windows and is harder to get around on macOS and Linux.",
+  "In repositories with a connected GitHub bot, agents post as that bot without any setting.",
+  "Undo, edits and shortened output no longer lose or hide things silently.",
 ];
 
 /**

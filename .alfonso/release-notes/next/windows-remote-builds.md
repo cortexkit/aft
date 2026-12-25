@@ -1,1 +1,0 @@
-- Windows: agents can now run a command on your build servers with `runon`, as on macOS and Linux, when Remote Builds is installed and `remote_exec` is on. Files named in `return_paths` come back even if an editor has the old version open. A checkout on a network folder is refused with the reason.
