@@ -6451,50 +6451,6 @@ mod tests {
         assert_eq!(paths, canonicalized);
     }
 
-    /// Manual release-mode probe for the sort paid by one fallback glob walk.
-    #[test]
-    #[ignore = "manual release-mode fallback glob sort performance probe"]
-    fn walked_path_sort_perf_probe() {
-        const DIRECTORIES: usize = 100;
-        const FILES_PER_DIRECTORY: usize = 100;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 3;
-
-        let temp = tempfile::tempdir().expect("create tempdir");
-        let tied_mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-        let mut paths = Vec::with_capacity(DIRECTORIES * FILES_PER_DIRECTORY);
-        for directory in 0..DIRECTORIES {
-            let path = temp.path().join(format!("package-{directory:03}/src"));
-            fs::create_dir_all(&path).expect("create package directory");
-            for file in 0..FILES_PER_DIRECTORY {
-                let file_path = path.join(format!("module-{file:03}.ts"));
-                fs::write(&file_path, b"export const value = 1;\n").expect("write fixture");
-                filetime::set_file_mtime(&file_path, tied_mtime).expect("pin fixture mtime");
-                paths.push(file_path);
-            }
-        }
-
-        let mut micros_per_operation = Vec::with_capacity(SAMPLES);
-        for _ in 0..SAMPLES {
-            let started = Instant::now();
-            for _ in 0..ITERATIONS {
-                let mut sample = paths.clone();
-                sort_walked_paths_by_mtime_desc(&mut sample, temp.path());
-                std::hint::black_box(sample);
-            }
-            micros_per_operation.push(started.elapsed().as_micros() / ITERATIONS as u128);
-        }
-        micros_per_operation.sort_unstable();
-        let median = micros_per_operation[SAMPLES / 2];
-
-        eprintln!(
-            "fallback glob sort: files={} samples={SAMPLES} iterations={ITERATIONS}",
-            paths.len()
-        );
-        eprintln!("microseconds per glob operation: {micros_per_operation:?}");
-        eprintln!("median: {median}us per glob operation");
-    }
-
     #[cfg(windows)]
     #[test]
     fn sort_paths_by_mtime_desc_normalizes_comparison_paths_without_rewriting_results() {
@@ -6715,76 +6671,6 @@ mod tests {
             serde_json::to_vec(&actual).expect("serialize candidates"),
             serde_json::to_vec(&expected).expect("serialize reference candidates"),
             "candidate IDs must match the full-sort reference byte-for-byte"
-        );
-    }
-
-    #[test]
-    #[ignore = "manual release-mode issue #219 delta insertion performance probe"]
-    fn issue_219_delta_insertion_perf_probe() {
-        const FILES: u32 = 1_024;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 8;
-
-        let reference_once = || {
-            let mut postings = Vec::with_capacity(FILES as usize);
-            for file_id in (0..FILES).rev() {
-                insert_delta_posting_full_sort_reference(
-                    &mut postings,
-                    Posting {
-                        file_id,
-                        next_mask: 0,
-                        loc_mask: 0,
-                    },
-                );
-            }
-            std::hint::black_box(postings);
-        };
-        let optimized_once = || {
-            let mut postings = Vec::with_capacity(FILES as usize);
-            for file_id in (0..FILES).rev() {
-                insert_delta_posting(
-                    &mut postings,
-                    Posting {
-                        file_id,
-                        next_mask: 0,
-                        loc_mask: 0,
-                    },
-                );
-            }
-            std::hint::black_box(postings);
-        };
-
-        let mut reference_ns = Vec::with_capacity(SAMPLES);
-        let mut optimized_ns = Vec::with_capacity(SAMPLES);
-        for sample in 0..SAMPLES {
-            let measure = |operation: &dyn Fn()| {
-                let started = Instant::now();
-                for _ in 0..ITERATIONS {
-                    operation();
-                }
-                started.elapsed().as_nanos() / ITERATIONS as u128
-            };
-            if sample % 2 == 0 {
-                reference_ns.push(measure(&reference_once));
-                optimized_ns.push(measure(&optimized_once));
-            } else {
-                optimized_ns.push(measure(&optimized_once));
-                reference_ns.push(measure(&reference_once));
-            }
-        }
-        reference_ns.sort_unstable();
-        optimized_ns.sort_unstable();
-        let reference_median = reference_ns[SAMPLES / 2];
-        let optimized_median = optimized_ns[SAMPLES / 2];
-        let speedup = reference_median as f64 / optimized_median as f64;
-
-        eprintln!(
-            "issue #219 delta insertion: files={FILES} samples={SAMPLES} iterations={ITERATIONS}"
-        );
-        eprintln!("full-sort ns/refresh samples: {reference_ns:?}");
-        eprintln!("binary-insert ns/refresh samples: {optimized_ns:?}");
-        eprintln!(
-            "median: full-sort={reference_median}ns binary-insert={optimized_median}ns speedup={speedup:.2}x"
         );
     }
 }

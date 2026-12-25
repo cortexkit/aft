@@ -10665,47 +10665,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "manual single-file semantic collect phase benchmark"]
-    fn profile_rust_single_file_semantic_collect() {
-        let crate_root = PathBuf::from(crate::test_support::manifest_dir());
-        let workspace_root = crate_root
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let files = [
-            workspace_root.join("crates/aft-engine/src/bash_background/registry.rs"),
-            workspace_root.join("crates/aft-tokenizer/src/claude_data.rs"),
-        ];
-
-        for file in files {
-            let source = fs::read_to_string(&file).expect("read benchmark source");
-            for run in 1..=5 {
-                let mut phases = SemanticCollectPhaseTimings::default();
-                let started = Instant::now();
-                let chunks = collect_file_chunks_from_source_timed(
-                    workspace_root,
-                    &file,
-                    crate::parser::LangId::Rust,
-                    &source,
-                    EmbedTextCaps::default(),
-                    &mut phases,
-                )
-                .unwrap();
-                eprintln!(
-                    "semantic single-file file={} bytes={} run={run}: total={:?} parse={:?} extract={:?} build={:?} chunks={}",
-                    file.strip_prefix(workspace_root).unwrap().display(),
-                    source.len(),
-                    started.elapsed(),
-                    phases.parse,
-                    phases.extract,
-                    phases.build,
-                    chunks.len()
-                );
-            }
-        }
-    }
-
-    #[test]
     fn semantic_index_includes_php_inc_and_scss_extensions() {
         for file in ["partial.inc", "index.php", "styles.scss"] {
             assert!(
