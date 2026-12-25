@@ -2048,7 +2048,9 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
         self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertLess(int(job["timeout-minutes"]), 20)
+        # The script stops hung tests after 15 minutes (checked below). The rest
+        # of the job's limit is for fetching the code, which can take ten.
+        self.assertLessEqual(int(job["timeout-minutes"]), 30)
         self.assertNotIn("needs", job)
         self.assertNotIn("continue-on-error", job)
         self.assertIn({"uses": "./.github/actions/setup-nextest"}, job["steps"])
