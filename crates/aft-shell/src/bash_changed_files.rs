@@ -838,6 +838,9 @@ impl Capture {
                 if comparison_path(&opened) != comparison_path(&target) || !policy.allows(&opened) {
                     return Err(());
                 }
+                // The location can't show that this is a second name of a
+                // protected file.
+                aft_base::opened_floor::check_file(&target, &file).map_err(|_| ())?;
                 Ok(Some(file))
             }
             Err(ReadExactRefusal::NotFound) => {

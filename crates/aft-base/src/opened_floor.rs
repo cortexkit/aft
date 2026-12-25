@@ -174,6 +174,12 @@ fn refusal_because(
 
 /// Judge an opened content file before any byte is read. `metadata` is the
 /// opened handle's own metadata.
+/// Refuse `file`, opened as `path`, if it is a protected file under another
+/// name. For readers that open files without [`crate::call_places::open`].
+pub fn check_file(path: &Path, file: &File) -> io::Result<()> {
+    check(path, file, &file.metadata()?, None)
+}
+
 pub(crate) fn check(
     path: &Path,
     file: &File,

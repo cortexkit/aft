@@ -9,7 +9,7 @@ use std::io;
 use std::path::Path;
 
 /// A stricter check of a file that was opened as the given path.
-pub type CheckOpened = fn(&Path, &File) -> io::Result<()>;
+pub(crate) type CheckOpened = fn(&Path, &File) -> io::Result<()>;
 
 /// Open `real`, a path without links, and refuse it if a link leads elsewhere
 /// or `check` refuses it.
