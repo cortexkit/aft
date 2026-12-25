@@ -85,14 +85,15 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
             .filter(|node| cuts_word(**node))
             .map(|node| node.start_byte())
             .collect();
-        // With a heredoc on the line, a newline can also start its body.
-        let joins: Vec<_> = if command.contains("<<") || !copy.contains('\n') {
-            Vec::new()
-        } else {
+        let joins: Vec<_> = if copy.contains('\n') {
+            let heredocs = heredoc_ranges(&nodes);
             nodes
                 .iter()
                 .flat_map(|node| joined_lines(*node, &copy))
+                .filter(|&at| !belongs_to_heredoc(&copy, &heredocs, at))
                 .collect()
+        } else {
+            Vec::new()
         };
         if cuts.is_empty() && joins.is_empty() {
             return lookups
@@ -100,15 +101,19 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
                 .all(|lookup| is_lookup(&tree, lookup))
                 .then_some(tree);
         }
-        // Each repair takes a newline, a `\` or a byte behind a name out of
-        // the copy and puts none back, so the loop ends.
+        // Each repair takes a newline, a `\`, a digit or `?` as a name, or a
+        // byte behind a name out of the copy and puts none back, so the loop
+        // ends.
         for at in joins {
             copy.replace_range(at..at + 1, ";");
         }
         for at in cuts {
             if copy[..at].ends_with('$') {
-                let lookup = lookup_before_text(&copy, at)?;
-                copy.replace_range(lookup.end..lookup.end + 1, "%");
+                let (lookup, repair) = cut_lookup(&copy, at)?;
+                match repair {
+                    LookupRepair::Name => copy.replace_range(at..at + 1, "n"),
+                    LookupRepair::TextBehind => copy.replace_range(lookup.end..lookup.end + 1, "%"),
+                }
                 lookups.push(lookup);
                 continue;
             }
@@ -147,30 +152,77 @@ fn joined_lines(node: Node<'_>, source: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The `$name` whose name starts at `at`, when plain text follows it in the
-/// same word. After another expansion in that word the grammar ends the word
-/// at this `$` and reads `name.log` as the next one. It reads one word when
-/// `%` follows the name.
-fn lookup_before_text(source: &str, at: usize) -> Option<std::ops::Range<usize>> {
+/// From the operator to the terminator of each heredoc in the tree, in order.
+fn heredoc_ranges(nodes: &[Node<'_>]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.kind() == "heredoc_redirect")
+        .map(|node| node.byte_range())
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    ranges
+}
+
+/// Whether the newline at `at` ends a line that opens a heredoc, so that the
+/// body starts behind it, or stands in a heredoc or right behind its
+/// terminator.
+fn belongs_to_heredoc(source: &str, heredocs: &[std::ops::Range<usize>], at: usize) -> bool {
+    let line = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let opened_before = heredocs.partition_point(|heredoc| heredoc.start <= at);
+    // Heredocs don't overlap in part: they stand apart or one in the other.
+    heredocs[..opened_before]
+        .iter()
+        .any(|heredoc| heredoc.start >= line || at <= heredoc.end)
+}
+
+/// What makes the grammar read a lookup that it cut from its word as part of
+/// that word.
+enum LookupRepair {
+    /// A letter in place of a digit or `?`.
+    Name,
+    /// `%` in place of the byte behind the name.
+    TextBehind,
+}
+
+/// The `$name` whose name starts at `at`, and its repair. After another
+/// expansion in the same word the grammar ends the word at this `$` when the
+/// name is a digit or `?`, or when plain text follows the name: it reads
+/// `name.log` as the next word.
+fn cut_lookup(source: &str, at: usize) -> Option<(std::ops::Range<usize>, LookupRepair)> {
     let bytes = source.as_bytes();
     // `$$` is a lookup of its own, and `\$` is text.
     if at < 2 || matches!(bytes[at - 2], b'$' | b'\\') {
         return None;
     }
+    // The shell takes one digit only: `$12` is `$1` and the text `2`. With a
+    // letter for the digit the grammar reads one name there, and `is_lookup`
+    // refuses that tree.
+    if bytes[at].is_ascii_digit() || bytes[at] == b'?' {
+        return Some((at - 1..at + 1, LookupRepair::Name));
+    }
     let name = bytes[at..]
         .iter()
         .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
         .count();
-    // The shell takes one digit only: `$12` is `$1` and the text `2`.
-    if name == 0 || (bytes[at].is_ascii_digit() && name > 1) {
-        return None;
-    }
     let end = at + name;
-    matches!(
+    let is_text = matches!(
         bytes.get(end),
-        Some(b'.' | b'/' | b'-' | b':' | b',' | b'@' | b'+' | b'=')
-    )
-    .then_some(at - 1..end)
+        Some(
+            b'.' | b'/'
+                | b'-'
+                | b':'
+                | b','
+                | b'@'
+                | b'+'
+                | b'='
+                | b'*'
+                | b'?'
+                | b'~'
+                | b'!'
+                | b'^'
+        )
+    );
+    (name > 0 && is_text).then_some((at - 1..end, LookupRepair::TextBehind))
 }
 
 fn is_lookup(tree: &Tree, range: &std::ops::Range<usize>) -> bool {

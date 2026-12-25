@@ -562,29 +562,60 @@ fn token_boundaries_join_a_word_cut_at_a_later_variable() {
         "cat x$a/$b,$c:d",
         "cat $S/$1.log > out.txt",
         "cat \"$S\"/$n.log",
+        "cat $S/$1",
+        "cat $S/$1 $S/$2 > out.txt",
+        "cat $S/$?.log",
+        "cat $S/$?",
+        "cat $S/$n*",
+        "cat $S/$n?.$1*",
+        "cat $S/$n~",
+        "cat $S/$n! $S/$n^",
         "for f in $a/$b.x; do cat $f; done",
     ] {
         assert_programs(line, BOTH, &["cat"]);
     }
     // One word, so the text behind the name is no argument of its own.
-    let written = super::scan::scan_with_project_root(
-        "touch $S/$n./../../aft-fixture-key",
-        std::path::Path::new("."),
-        std::path::Path::new("."),
-    );
-    let braced = super::scan::scan_with_project_root(
-        "touch $S/${n}./../../aft-fixture-key",
-        std::path::Path::new("."),
-        std::path::Path::new("."),
-    );
-    let folders = |asks: &[super::PermissionAsk]| {
-        asks.iter()
-            .filter(|ask| ask.kind == super::PermissionKind::ExternalDirectory)
-            .map(|ask| ask.patterns.clone())
-            .collect::<Vec<_>>()
+    let folders = |line: &str| {
+        super::scan::scan_with_project_root(
+            line,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+        )
+        .into_iter()
+        .filter(|ask| ask.kind == super::PermissionKind::ExternalDirectory)
+        .map(|ask| ask.patterns)
+        .collect::<Vec<_>>()
     };
-    assert_eq!(folders(&written), folders(&braced));
-    assert_unreadable("cat $S/$12.log");
+    for (written, braced) in [
+        ("$n./../../aft-fixture-key", "${n}./../../aft-fixture-key"),
+        (
+            "$1/../../../aft-fixture-key",
+            "${1}/../../../aft-fixture-key",
+        ),
+        (
+            "$?/../../../aft-fixture-key",
+            "${?}/../../../aft-fixture-key",
+        ),
+        (
+            "$n*/../../../aft-fixture-key",
+            "${n}*/../../../aft-fixture-key",
+        ),
+        (
+            "$n?/../../../aft-fixture-key",
+            "${n}?/../../../aft-fixture-key",
+        ),
+    ] {
+        for start in ["$S/", "$HOME/", "/srv/$S/"] {
+            for program in ["touch", "cat", "rm -r"] {
+                let written = format!("{program} {start}{written}");
+                let braced = format!("{program} {start}{braced}");
+                assert_eq!(folders(&written), folders(&braced), "{written}");
+            }
+        }
+    }
+    for line in ["cat $S/$12.log", "cat $S/$1a", "cat $S/$1_b.log"] {
+        assert_unreadable(line);
+    }
     // `:h` changes the value in zsh, wherever the variable stands.
     let readable = |line: &str| {
         !super::scan::scan_with_project_root(
@@ -614,4 +645,18 @@ fn token_boundaries_end_a_long_pipeline_at_its_line() {
         BOTH,
         &["ls", "grep", "head"],
     );
+    // A heredoc in another line changes nothing.
+    for line in [
+        "ls | grep a | head -3\nrm - <<'E'\nprint(1)\nE",
+        "ls | grep a | head -3\nrm - <<E 2>&1\nls | b | c\ngit push\nE\n",
+        "ls <<E\nls | b | c\ngit push\nE\ngrep b | grep a | head -3\nrm x 2>&1",
+        "ls | grep a | head -3\nrm x <<< 'a << b'",
+    ] {
+        let expected: &[&str] = if line.contains("grep b") {
+            &["ls", "grep", "grep", "head", "rm"]
+        } else {
+            &["ls", "grep", "head", "rm"]
+        };
+        assert_programs(line, BOTH, expected);
+    }
 }
