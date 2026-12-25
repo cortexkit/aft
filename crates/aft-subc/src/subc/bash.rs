@@ -9339,7 +9339,7 @@ mod grant_path_tests {
         assert!(killed.success, "{killed:?}");
         let pending = killed.data["cancel_pending"].as_str().unwrap();
         assert_eq!(
-            crate::subc_format::format_tool_text("bash_kill", &killed),
+            crate::subc_format::format_response("bash_kill", &killed, false),
             pending
         );
         assert!(

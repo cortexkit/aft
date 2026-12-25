@@ -60,6 +60,9 @@ pub enum NotReturned {
     /// A symlink or something other than a regular file is at the local
     /// path. It is never followed or replaced.
     NotRegular,
+    /// The command didn't end by itself, so its file can be half finished, and
+    /// a file exists here.
+    Stopped,
 }
 
 impl NotReturned {
@@ -95,6 +98,9 @@ impl NotReturned {
             Self::NotRegular => {
                 "a symlink or other non-regular file is already at this path; AFT left it unchanged"
                     .into()
+            }
+            Self::Stopped => {
+                "the command was stopped before it finished, so the local file was kept".into()
             }
         }
     }
@@ -478,6 +484,8 @@ mod receiver {
         /// Saves a local version newer than the submitted one before the
         /// returned copy replaces it.
         local_edits: Option<LocalEdits>,
+        /// Files that exist here stay as they are; only new ones are placed.
+        keep_existing: bool,
     }
 
     impl ReturnReceiver {
@@ -509,12 +517,17 @@ mod receiver {
                 received_chunk: false,
                 last_chunk: None,
                 local_edits: None,
+                keep_existing: false,
             })
         }
 
         pub(crate) fn keep_local_edits(mut self, local_edits: LocalEdits) -> Self {
             self.local_edits = Some(local_edits);
             self
+        }
+
+        pub(crate) fn keep_existing_files(&mut self) {
+            self.keep_existing = true;
         }
 
         /// Whether any chunk has arrived since the receiver started or was
@@ -861,6 +874,9 @@ mod receiver {
             if existing.as_ref().is_some_and(|entry| !entry.is_regular()) {
                 return Err(NotReturned::NotRegular);
             }
+            if self.keep_existing && existing.is_some() {
+                return Err(NotReturned::Stopped);
+            }
             let destination = directory_path.join(&name);
             // Windows keeps no executable flag; there the name decides.
             #[cfg(windows)]
@@ -891,12 +907,20 @@ mod receiver {
                     name: &name,
                     #[cfg(windows)]
                     replaces: existing.is_some(),
+                    only_new: self.keep_existing,
                     #[cfg(unix)]
                     mode,
                 },
                 record,
             )
-            .map_err(local)?;
+            .map_err(|error| {
+                if self.keep_existing && error.kind() == io::ErrorKind::AlreadyExists {
+                    // Created since the look above.
+                    NotReturned::Stopped
+                } else {
+                    local(error)
+                }
+            })?;
             match placement::stat_at(&directory, &name).map_err(local)? {
                 Some(entry) if entry.same_file(&placed) => {
                     if let (Some(edits), Some(replacing)) = (&self.local_edits, &replacing) {
@@ -1068,6 +1092,9 @@ mod receiver {
         /// Whether a file is at the destination already.
         #[cfg(windows)]
         pub(super) replaces: bool,
+        /// Fail with `AlreadyExists` instead of replacing a file that appears
+        /// at the destination.
+        pub(super) only_new: bool,
         /// Its permissions.
         #[cfg(unix)]
         pub(super) mode: u32,

@@ -1108,7 +1108,7 @@ fn gh_shim_provisioned_head_operator_admin_bypass_is_audited() {
                 assert_eq!(output.status.code(), Some(86), "{tuple}");
                 assert!(output.stdout.is_empty(), "{tuple}");
                 let refusal = String::from_utf8_lossy(&output.stderr);
-                assert_eq!(refusal, "gh-shim: gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started (not_governed). Nothing was sent. Start the command again in a new shell. This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.\n", "{tuple}");
+                assert_eq!(refusal, "gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_seam_refusal: task_gh_policy_denied: this GitHub write is not allowed for bots, or wasn't when the shell started (not_governed). Nothing was sent. Start the command again in a new shell.\n", "{tuple}");
                 assert!(!recorder.exists());
                 assert!(!audit_path.exists());
             }

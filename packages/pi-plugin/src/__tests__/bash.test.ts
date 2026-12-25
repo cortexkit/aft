@@ -2153,6 +2153,20 @@ describe("bash tool adapter", () => {
     }
   });
 
+  test("bash_kill shows a stop that the build server hasn't confirmed as a reply", async () => {
+    const cancelPending =
+      "remote cancellation pending for job 1; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)";
+    const tools = new Map<string, MockToolDef>();
+    const bridge = {
+      send: async () => ({ success: true, status: "running", cancel_pending: cancelPending }),
+    } as unknown as BinaryBridge;
+    registerBashTool(makeMockApi(tools), makeMockContext(bridge));
+    const result = await tools
+      .get("bash_kill")!
+      .execute("call", { task_id: "bash-1" }, undefined, undefined, { cwd: projectRoot });
+    expect((result.content[0] as { text: string }).text).toBe(cancelPending);
+  });
+
   test("bash_kill preserves its outcome and appends each warning", async () => {
     const stateWarning = "The command was stopped, but AFT could not save its state: disk full.";
     const warning =

@@ -111,11 +111,19 @@ pub(crate) fn remote_report(metadata: &PersistedTask) -> Option<String> {
         let returned = remote.returned_files.as_deref().unwrap_or_default();
         // Both the runner and the return report name files relative to the
         // checkout. Do not list a copied-back file as left on the server.
-        let copied_back: Vec<&str> = returned
+        let mut copied_back: Vec<&str> = returned
             .iter()
             .filter(|entry| matches!(entry.outcome, ReturnOutcome::Returned { .. }))
             .filter_map(|entry| entry.checkout_path.as_deref())
             .collect();
+        for file in &remote.capture_notes.new_files {
+            // This line already says that the file stayed on the server.
+            copied_back.push(&file.checkout_path);
+            reports.push(format!(
+                "{} was written on the build server only. Name it in return_paths if you need it here.",
+                file.path.escape_default()
+            ));
+        }
         if !returned.is_empty() {
             reports.push(return_files::render_report_with_cap(
                 returned,

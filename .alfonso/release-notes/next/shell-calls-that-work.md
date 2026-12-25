@@ -1,0 +1,6 @@
+- An agent can wait for a command with `bash_watch` inside a Code Mode program, as it can outside one.
+- A `bash_watch` that is still waiting when AFT restarts now answers that the command is still running, instead of failing.
+- Stopping a build-server job that hasn't confirmed the stop yet is no longer reported as an error. The text is the same.
+- A build-server job may write a new file into the checkout, such as `> test.log`. The reply says that the file stayed on the server. Writing a file that the project already has is still refused.
+- A build-server job that was stopped, crashed or ran out of time no longer replaces files that exist here with half-finished ones. New files, such as a log, still come back.
+- When Git is slow, AFT now waits 30 seconds instead of 10 while it looks for a repository's own commit hooks. If Git still doesn't answer, the message says what happened and to run the command again.

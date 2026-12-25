@@ -4933,7 +4933,11 @@ mod tests {
                 check_modes(&tool).unwrap();
                 assert!(serves_call_mode(&tool, &CallMode::Classic));
                 if tool.name == "bash_watch" {
-                    assert_eq!(tool.modes, Some(vec![CallMode::Classic]));
+                    // The head list above has no `bash_watch` to compare with.
+                    assert_eq!(
+                        tool.modes,
+                        Some(vec![CallMode::Classic, CallMode::Codemode])
+                    );
                 } else {
                     assert_eq!(
                         tool.modes,

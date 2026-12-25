@@ -189,7 +189,11 @@ fn bash_watch_interrupted_by_a_restart_says_still_running() {
     let mut h = QuietWatch::start(Duration::from_secs(20));
     h.tick(30_000);
     h.token.request_cancel();
-    let mut shutdown = h.pending.on_shutdown.take().expect("a watch answers a restart");
+    let mut shutdown = h
+        .pending
+        .on_shutdown
+        .take()
+        .expect("a watch answers a restart");
     let response = shutdown(&h.ctx);
     assert!(response.success, "{response:?}");
     assert_eq!(response.data["status"], "running", "{response:?}");

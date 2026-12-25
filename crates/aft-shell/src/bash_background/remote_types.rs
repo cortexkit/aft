@@ -105,10 +105,13 @@ pub struct TaskSink {
     /// land another metadata write in that window.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) before_checkpoint_write: Option<Box<dyn FnMut() + Send>>,
-    /// Stages the job's returned-file chunks until the runner's manifest
-    /// arrives, then places the files that verify.
+    /// Stages the job's returned-file chunks until the job has ended, then
+    /// places the files that verify.
     pub(super) returns: Option<super::super::return_files::ReturnReceiver>,
-    /// A handled manifest's report whose save failed, saved when the
-    /// consumer delivers the manifest again.
+    /// The report of files already placed whose save failed, saved when the
+    /// consumer delivers the terminal record again.
     pub(super) unsaved_return_report: Option<Vec<super::super::return_files::ReturnedPath>>,
+    /// The runner's manifest of the returned files, and the last output record
+    /// of an expired replay, until the terminal record says how the job ended.
+    pub(super) held_manifest: Option<(ReturnManifest, Option<u64>)>,
 }

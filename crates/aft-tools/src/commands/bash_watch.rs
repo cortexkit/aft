@@ -635,7 +635,7 @@ pub fn handle_deferred_yieldable(
             .with_observation_only(observation_only)
     });
     let capture = crate::capture::current();
-    let interrupted = RestartedWatch {
+    let mut interrupted = RestartedWatch {
         capture: capture.clone(),
         pattern: params.pattern.clone(),
         job: WatchJob {

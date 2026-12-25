@@ -424,6 +424,18 @@ pub(super) struct RemoteCaptureNotes {
     /// A file that differs when its copy arrives was changed in the meantime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) return_files_submitted: Vec<Option<super::registry::local_edits::FileStamp>>,
+    /// Files the command creates in the checkout that didn't exist here and
+    /// that Git doesn't track. They stay on the build server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) new_files: Vec<NewServerFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NewServerFile {
+    /// As `return_paths` names it: relative to the command's folder.
+    pub(super) path: String,
+    /// Relative to the checkout, as the build server names changed files.
+    pub(super) checkout_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

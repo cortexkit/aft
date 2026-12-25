@@ -6291,6 +6291,18 @@ mod bash_companion_format_tests {
     }
 
     #[test]
+    fn bash_kill_pending_stop_reads_as_before_without_being_an_error() {
+        let pending = "remote cancellation pending for job 1; the job may still run until the build server confirms it stopped; inspect bash_status (never rerun)";
+        assert_eq!(
+            format_bash_kill(&json!({
+                "task_id": "bash-1", "status": "running", "cancel_pending": pending,
+                "bot_write_revocation_warning": "a warning",
+            })),
+            format!("{pending}\na warning")
+        );
+    }
+
+    #[test]
     fn bash_kill_unknown_outcome_reports_runner_answer() {
         for cancel in [
             "runner confirmed cancellation",

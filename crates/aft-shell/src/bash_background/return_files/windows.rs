@@ -120,6 +120,12 @@ pub(super) fn publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::
         copy_staged(&mut source, &mut out)?;
         aft_store::sync::sync_all(&out, &temp)?;
         before_publish_for_test(&temp)?;
+        if file.only_new {
+            // A link, unlike a rename, fails when a file has that name
+            // already. The temp name is removed below.
+            fs::hard_link(&temp, &destination)?;
+            return Ok(written);
+        }
         if !file.replaces {
             crate::fs_lock::rename_over(&temp, &destination)?;
             return Ok(written);

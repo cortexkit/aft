@@ -1,6 +1,6 @@
 {
-  "generation": "f9d136fbba6481b1eb34f79f5137d19d80b334a7e04baaa789746476efd65906",
-  "catalog_digest": "f9d136fbba6481b1eb34f79f5137d19d80b334a7e04baaa789746476efd65906",
+  "generation": "ccfdce33f3d33bec9c176fab3e3200f95fea74776426399a51325c98906d2b67",
+  "catalog_digest": "ccfdce33f3d33bec9c176fab3e3200f95fea74776426399a51325c98906d2b67",
   "tools": [
     {
       "remote": true,
@@ -1015,6 +1015,10 @@
       "name": "bash_watch",
       "schema_digest": "f311ed43521271004ef01a1c1a87c8bb7b0bb38985b3bf02410061681f7dc935",
       "semantics": 2,
+      "modes": [
+        "classic",
+        "codemode"
+      ],
       "result_format": "tool-result/v1",
       "execution_mode": "pure",
       "capabilities": [

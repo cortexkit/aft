@@ -15,30 +15,29 @@ pub(super) fn run_captured_protected(
             return status;
         }
     }
-    let (manifest, classification, binding, rung) = match captured_plan(
-        args, paths, target, cwd, now,
-    ) {
-        Ok(plan) => plan,
-        Err(PlanError::Undeclared) => {
-            return refuse(
-                RefusalCode::SeamRefusal,
-                &format!(
-                    "{}: {}",
-                    Code::PolicyDenied.as_str(),
-                    command_list::texts::undeclared_bot_write()
-                ),
-            );
-        }
-        Err(PlanError::Refusal(error)) => {
-            let mut text = error.agent_text();
-            // run_with already refuses worker writes. Keep operator-bypass
-            // advice here instead of attaching it to shared refusal text.
-            if error.code == Code::PolicyDenied && error.reason == "not_governed" {
-                text.push_str(" This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use.");
+    let (manifest, classification, binding, rung) =
+        match captured_plan(args, paths, target, cwd, now) {
+            Ok(plan) => plan,
+            Err(PlanError::Undeclared) => {
+                return refuse(
+                    RefusalCode::SeamRefusal,
+                    &format!(
+                        "{}: {}",
+                        Code::PolicyDenied.as_str(),
+                        command_list::texts::undeclared_bot_write()
+                    ),
+                );
             }
-            return refuse(RefusalCode::SeamRefusal, &text);
-        }
-    };
+            Err(PlanError::Refusal(error)) => {
+                let text = error.agent_text();
+                // run_with already refuses worker writes. Keep operator-bypass
+                // advice here instead of attaching it to shared refusal text.
+                if error.code == Code::PolicyDenied && error.reason == "not_governed" {
+                    return refuse_operator_command(RefusalCode::SeamRefusal, &text);
+                }
+                return refuse(RefusalCode::SeamRefusal, &text);
+            }
+        };
     // Protected invocations never hand native gh the operator's credentials.
     dispatch_r3(
         args,
