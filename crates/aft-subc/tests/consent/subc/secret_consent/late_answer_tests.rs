@@ -375,9 +375,9 @@ async fn a_no_and_a_card_nobody_answered_get_their_lines() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_card_that_aft_withdraws_at_its_end_was_answered_by_nobody() {
     let f = Fixture::new(Detach::Recorded).await;
+    let (proxy, mut client) = f.command();
     f.daemon.state.lock().unwrap().pending_expires_at_ms = Some(aft_net::secret::now_ms() + 3000);
-    let (proxy, request) = f.waiting().await;
-    let reply = request.join().unwrap();
+    let reply = client.request("/approved", bearer(), "");
     assert!(
         reply["body"]
             .as_str()
@@ -386,4 +386,5 @@ async fn a_card_that_aft_withdraws_at_its_end_was_answered_by_nobody() {
         "{reply}"
     );
     assert_eq!(proxy.saved_key_lines(), [EXPIRED]);
+    assert_eq!(f.approvals.count("consent.withdraw"), 1);
 }

@@ -577,7 +577,7 @@ async fn held_foreground_fetch_late_allow(expire: bool) {
             .expect("deadline ends the fetch")
             .expect("fetch replies");
         let reply: Value = serde_json::from_slice(&frame.body).unwrap();
-        assert!(text(&reply).contains("approval expired"), "{reply}");
+        assert!(text(&reply).contains("nobody answered the card in time"), "{reply}");
     }
     tokio::time::sleep(Duration::from_millis(150)).await;
     let mut withdrawals = phone.withdrawals.lock().unwrap().clone();
