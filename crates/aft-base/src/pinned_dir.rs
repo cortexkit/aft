@@ -775,7 +775,7 @@ impl PinnedDir {
         }
     }
 
-    pub(crate) fn repair_create_dir(&self, name: &OsStr) -> io::Result<Self> {
+    pub fn repair_create_dir(&self, name: &OsStr) -> io::Result<Self> {
         #[cfg(unix)]
         {
             self.create_dir_at(name)
@@ -820,6 +820,14 @@ impl PinnedDir {
             validate_regular_handle(&file)?;
             Ok(file)
         }
+    }
+
+    /// Open whatever has `name` in this directory, a link itself and not what
+    /// it leads to, only to look at it. No other program's hold on the entry
+    /// can stop this, because it asks for no access to the contents.
+    #[cfg(windows)]
+    pub fn entry_at(&self, name: &OsStr) -> io::Result<File> {
+        windows_relative_repair_file(&self.file, name, RepairOpen::Attributes)
     }
 
     pub fn repair_remove_file(&self, name: &OsStr) -> io::Result<()> {
@@ -2865,6 +2873,8 @@ const SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 #[cfg(windows)]
 const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
 #[cfg(windows)]
+const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+#[cfg(windows)]
 const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
 #[cfg(windows)]
 const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
@@ -2981,6 +2991,7 @@ pub(crate) enum RepairOpen {
     NewDirectory,
     NewFile,
     RenameEntry,
+    Attributes,
 }
 
 #[cfg(windows)]
@@ -3021,8 +3032,11 @@ pub(crate) fn windows_relative_repair_file(
     );
     let create = matches!(operation, RepairOpen::Coordination);
     let new = matches!(operation, RepairOpen::NewDirectory | RepairOpen::NewFile);
-    let access = GENERIC_READ
-        | SYNCHRONIZE_ACCESS
+    let access = if matches!(operation, RepairOpen::Attributes) {
+        FILE_READ_ATTRIBUTES
+    } else {
+        GENERIC_READ
+    } | SYNCHRONIZE_ACCESS
         | if create || new {
             0x4000_0000
         } else if matches!(operation, RepairOpen::DeleteFile | RepairOpen::RenameEntry) {
@@ -3039,7 +3053,7 @@ pub(crate) fn windows_relative_repair_file(
         }
         | if directory {
             FILE_DIRECTORY_FILE
-        } else if matches!(operation, RepairOpen::RenameEntry) {
+        } else if matches!(operation, RepairOpen::RenameEntry | RepairOpen::Attributes) {
             0
         } else {
             0x40

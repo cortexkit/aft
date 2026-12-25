@@ -190,6 +190,8 @@ pub mod test_allocations;
 pub mod test_env;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_gate;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_links;
 #[cfg(all(any(test, feature = "test-support"), windows))]
 pub mod test_read_denial;
 #[cfg(any(test, feature = "test-support"))]
