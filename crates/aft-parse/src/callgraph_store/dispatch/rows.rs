@@ -172,8 +172,8 @@ impl KeyLists {
     }
 }
 
-/// The dependency keys recorded so far: single ones, and the key lists of
-/// whole indexes without those, given by position, that were not read.
+/// The dependency keys recorded so far: single keys, and whole indexes' key
+/// lists, each with the positions of the lists in it that were not read.
 #[derive(Default)]
 pub(super) struct Recorded {
     single: BTreeSet<String>,
