@@ -128,7 +128,7 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use crate::commands::callgraph_store_adapter::callers_result;
+use crate::commands::callgraph_store_adapter::known_callers;
 use crate::commands::symbol_render::{
     build_container_outline, might_have_container_members, render_symbol_within_budget,
     BudgetedSymbolRenderStatus,
@@ -9464,7 +9464,7 @@ fn blast_radius_annotation_for_result(
         return None;
     }
 
-    let callers = callers_result(graph, &result.file, &result.name, 1, true).ok()?;
+    let callers = known_callers(graph, &result.file, &result.name, 1, true).ok()?;
     let mut caller_basenames = Vec::new();
     let mut seen_files = HashSet::new();
     for group in &callers.callers {
@@ -15770,9 +15770,33 @@ mod tests {
         else {
             panic!("call graph did not publish");
         };
-        let callers = callers_result(&view.callgraph(), Path::new("lib.rs"), "target", 1, true)
-            .expect("callers of target");
+        let callers = crate::commands::callgraph_store_adapter::callers_result(
+            &view.callgraph(),
+            Path::new("lib.rs"),
+            "target",
+            1,
+            true,
+        )
+        .expect("callers of target");
         assert!(callers.total_callers >= 1, "fixture has callers");
+        for name in ["target", "a"] {
+            let path = Path::new(if name == "a" { "first.rs" } else { "lib.rs" });
+            let full = crate::commands::callgraph_store_adapter::callers_result(
+                &view.callgraph(),
+                path,
+                name,
+                1,
+                true,
+            )
+            .unwrap();
+            let known = known_callers(&view.callgraph(), path, name, 1, true).unwrap();
+            assert_eq!(known.total_callers, full.total_callers, "{name}");
+            assert_eq!(
+                serde_json::to_value(&known.callers).unwrap(),
+                serde_json::to_value(&full.callers).unwrap(),
+                "{name}"
+            );
+        }
 
         let mut hit = snippet_hit(
             root.join("lib.rs"),
