@@ -1155,6 +1155,8 @@ pub enum WatchdogPassCause {
 }
 
 const PROJECT_REPLAY_SCAN_ENTRY_BUDGET: usize = 512;
+/// Names from a session folder looked up in the database with one query.
+const PROJECT_REPLAY_LOOKUP_GROUP: usize = 250;
 const PROJECT_REPLAY_SCAN_TIME_BUDGET: Duration = Duration::from_millis(25);
 const PROJECT_REPLAY_RETRY_INITIAL: Duration = Duration::from_millis(500);
 const PROJECT_REPLAY_RETRY_MAX: Duration = Duration::from_secs(5);
@@ -1170,8 +1172,14 @@ struct ProjectReplaySessionScan {
     session_id: String,
     session_dir: PathBuf,
     entries: fs::ReadDir,
+    entries_done: bool,
     seen_task_ids: HashSet<String>,
-    database_task_ids: HashSet<String>,
+    /// Names listed so far whose rows were not looked up yet.
+    unasked: Vec<String>,
+    /// Names without a row, whose records still have to be read.
+    unrecorded: VecDeque<String>,
+    /// The task rows as the first lookup of this scan found them.
+    rows: Option<replay_memo::RowStamp>,
     memo_stamp: Option<replay_memo::DirectoryStamp>,
 }
 
@@ -1390,6 +1398,9 @@ pub(crate) struct RegistryInner {
     project_replay_memo: Mutex<replay_memo::ReplayMemo>,
     #[cfg(test)]
     project_replay_examined: AtomicUsize,
+    /// Task names that replay scans looked up in the database.
+    #[cfg(test)]
+    project_replay_names_asked: AtomicUsize,
     project_replay_batch_claimed: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
     project_replay_scan_budget_for_test: Mutex<Option<(usize, Duration)>>,
@@ -2334,6 +2345,8 @@ impl BgTaskRegistry {
                 project_replay_memo: Mutex::new(Default::default()),
                 #[cfg(test)]
                 project_replay_examined: AtomicUsize::new(0),
+                #[cfg(test)]
+                project_replay_names_asked: AtomicUsize::new(0),
                 project_replay_batch_claimed: AtomicBool::new(false),
                 #[cfg(any(test, feature = "test-support"))]
                 project_replay_scan_budget_for_test: Mutex::new(None),

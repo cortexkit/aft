@@ -83,16 +83,38 @@ impl DirectoryStamp {
     }
 }
 
-pub(super) struct CompletedScan {
-    stamp: DirectoryStamp,
-    task_ids: Box<[String]>,
-    bytes: usize,
+/// The state of the task rows at one moment. Two equal values mean that no
+/// task row was written or deleted between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RowStamp {
+    database: usize,
+    /// This process's writes to task rows, on any connection.
+    revision: u64,
+    /// Commits by other connections, which only SQLite can count.
+    version: i64,
 }
 
-impl CompletedScan {
-    pub(super) fn covered_by(&self, database_ids: &HashSet<String>) -> bool {
-        self.task_ids.iter().all(|id| database_ids.contains(id))
+impl RowStamp {
+    /// Call with the database lock held, so no write of this process falls
+    /// between the stamp and the query it belongs to.
+    pub(super) fn read(
+        pool: &crate::db::DbMutex,
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            database: std::ptr::from_ref(pool) as usize,
+            revision: crate::db::bash_tasks::store_revision(),
+            version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
+        })
     }
+}
+
+pub(super) struct CompletedScan {
+    stamp: DirectoryStamp,
+    /// The task rows as they were when every name below was last found in them.
+    pub(super) rows: RowStamp,
+    pub(super) task_ids: Box<[String]>,
+    bytes: usize,
 }
 
 /// A scan can be reused across projects because it indexes all valid bundles in
@@ -105,11 +127,21 @@ pub(super) struct ReplayMemo {
 }
 
 impl ReplayMemo {
-    pub(super) fn lookup(&self, dir: &Path, stamp: DirectoryStamp) -> Option<&CompletedScan> {
-        self.scans.get(dir).filter(|scan| scan.stamp == stamp)
+    pub(super) fn lookup(
+        &mut self,
+        dir: &Path,
+        stamp: DirectoryStamp,
+    ) -> Option<&mut CompletedScan> {
+        self.scans.get_mut(dir).filter(|scan| scan.stamp == stamp)
     }
 
-    pub(super) fn remember(&mut self, dir: PathBuf, stamp: DirectoryStamp, ids: HashSet<String>) {
+    pub(super) fn remember(
+        &mut self,
+        dir: PathBuf,
+        stamp: DirectoryStamp,
+        rows: RowStamp,
+        ids: HashSet<String>,
+    ) {
         let bytes = ids
             .iter()
             .map(|id| std::mem::size_of::<String>() + id.capacity())
@@ -133,6 +165,7 @@ impl ReplayMemo {
             dir,
             CompletedScan {
                 stamp,
+                rows,
                 task_ids: ids.into_iter().collect(),
                 bytes,
             },

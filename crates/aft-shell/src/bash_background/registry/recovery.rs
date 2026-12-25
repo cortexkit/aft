@@ -1098,6 +1098,31 @@ impl BgTaskRegistry {
         )
     }
 
+    /// Restore one task that the running scan of saved folders may not have
+    /// reached, so that its session does not read that it doesn't exist. Leaves
+    /// out what the scan leaves out: tasks whose result was delivered.
+    /// Returns whether the task may now be known.
+    pub fn recover_task_ahead_of_scan(
+        &self,
+        storage_dir: &Path,
+        session_id: &str,
+        task_id: &str,
+        project_root: &Path,
+        harness: Option<&str>,
+    ) -> bool {
+        self.project_replay_pending(storage_dir, project_root)
+            && self
+                .recover_task_if(
+                    storage_dir,
+                    session_id,
+                    task_id,
+                    Some(project_root),
+                    harness,
+                    |metadata| !(metadata.is_terminal() && metadata.completion_delivered),
+                )
+                .is_ok()
+    }
+
     /// Restore an explicitly requested task before an owning session kills it.
     /// Delivered terminals are omitted by project replay, but may still name
     /// a runner job whose outcome is unknown.
@@ -1592,10 +1617,15 @@ impl BgTaskRegistry {
         Ok(tasks)
     }
 
-    pub(super) fn replay_database_task_ids(
+    /// Which of `task_ids` have a row, and the state of the rows they were
+    /// found in. `None` in place of the names when no row changed since `known`,
+    /// so there was nothing to ask.
+    pub(super) fn replay_recorded_task_ids(
         &self,
         session_id: &str,
-    ) -> Result<HashSet<String>, &'static str> {
+        task_ids: &[String],
+        known: Option<replay_memo::RowStamp>,
+    ) -> Result<(replay_memo::RowStamp, Option<HashSet<String>>), &'static str> {
         let pool = self
             .inner
             .db_pool
@@ -1604,10 +1634,50 @@ impl BgTaskRegistry {
             .and_then(|slot| slot.clone())
             .ok_or("task database unavailable")?;
         let conn = pool.lock().map_err(|_| "task database unavailable")?;
-        crate::db::bash_tasks::list_bash_task_ids_for_session(&conn, session_id).map_err(|error| {
+        (|| {
+            let rows = replay_memo::RowStamp::read(&pool, &conn)?;
+            if known == Some(rows) {
+                return Ok((rows, None));
+            }
+            #[cfg(test)]
+            self.inner
+                .project_replay_names_asked
+                .fetch_add(task_ids.len(), Ordering::Relaxed);
+            let found = crate::db::bash_tasks::recorded_task_ids(&conn, session_id, task_ids)?;
+            Ok((rows, Some(found)))
+        })()
+        .map_err(|error: rusqlite::Error| {
             crate::slog_warn!("bash replay ownership lookup failed for {session_id}: {error}");
             "task database ownership lookup failed"
         })
+    }
+
+    /// Sort the names a scan has listed into those with a row, which need no
+    /// more work, and those whose record has to be read.
+    fn look_up_listed_tasks(
+        &self,
+        scan: &mut ProjectReplaySessionScan,
+        database_replay_failed: bool,
+        incomplete_reason: &mut Option<&'static str>,
+    ) {
+        let names = std::mem::take(&mut scan.unasked);
+        if database_replay_failed {
+            scan.unrecorded.extend(names);
+            return;
+        }
+        match self.replay_recorded_task_ids(&scan.session_id, &names, None) {
+            Ok((rows, found)) => {
+                scan.rows.get_or_insert(rows);
+                let found = found.unwrap_or_default();
+                scan.unrecorded
+                    .extend(names.into_iter().filter(|id| !found.contains(id)));
+            }
+            Err(reason) => {
+                *incomplete_reason = Some(reason);
+                scan.memo_stamp = None;
+                scan.unrecorded.extend(names);
+            }
+        }
     }
 
     pub(super) fn record_replay_discovery(
@@ -1704,7 +1774,6 @@ impl BgTaskRegistry {
             cursor.database_incomplete_reason = Some("project database replay failed");
             cursor.database_tasks.clear();
             if let Some(current) = cursor.current.as_mut() {
-                current.database_task_ids.clear();
                 current.memo_stamp = None;
             }
         }
@@ -1719,146 +1788,153 @@ impl BgTaskRegistry {
             if cursor.current.is_none() && cursor.sessions.is_empty() {
                 break;
             }
-            if examined >= entry_budget {
-                incomplete_reason = Some("entry budget");
-                break;
-            }
             if started.elapsed() >= time_budget {
-                incomplete_reason = Some("time budget");
+                incomplete_reason = Some(if examined >= entry_budget {
+                    "entry budget"
+                } else {
+                    "time budget"
+                });
                 break;
             }
+            // Every entry a batch lists is also looked up and, if its row is
+            // missing, read in that batch, as long as its time lasts.
+            let listed = cursor.current.as_mut().and_then(|current| {
+                let group_ready = current.entries_done
+                    || current.unasked.len() >= PROJECT_REPLAY_LOOKUP_GROUP
+                    || examined >= entry_budget;
+                if group_ready && !current.unasked.is_empty() {
+                    self.look_up_listed_tasks(
+                        current,
+                        cursor.database_replay_failed,
+                        &mut cursor.database_incomplete_reason,
+                    );
+                }
+                let task_id = current.unrecorded.pop_front()?;
+                Some((
+                    current.session_id.clone(),
+                    current.session_dir.clone(),
+                    task_id,
+                ))
+            });
+            let Some((session_id, session_dir, task_id)) = listed else {
+                if cursor
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.entries_done)
+                {
+                    let current = cursor.current.take().expect("finished replay session");
+                    cursor.failures.remove(&current.session_id);
+                    // Without a lookup there were no names to find a row for.
+                    if let (Some(stamp), Some(rows)) = (current.memo_stamp, current.rows) {
+                        if replay_memo::DirectoryStamp::read(&current.session_dir) == Some(stamp) {
+                            memo.remember(current.session_dir, stamp, rows, current.seen_task_ids);
+                        }
+                    }
+                    continue;
+                }
+                if examined >= entry_budget {
+                    incomplete_reason = Some("entry budget");
+                    break;
+                }
+                if cursor.current.is_none() {
+                    let session_id = cursor.sessions.pop_front().expect("pending session");
+                    examined = examined.saturating_add(1);
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        cursor.total_examined = cursor.total_examined.saturating_add(1);
+                    }
+                    let session_dir = session_tasks_dir(storage_dir, &session_id);
+                    let stamp = if cursor.database_replay_failed {
+                        None
+                    } else {
+                        replay_memo::DirectoryStamp::read(&session_dir)
+                            .filter(|stamp| stamp.is_settled())
+                    };
+                    if let Some(scan) = stamp.and_then(|stamp| memo.lookup(&session_dir, stamp)) {
+                        // A row could have been removed since the last scan without
+                        // touching the directory. Reuse only coverage that still exists.
+                        let covered = self
+                            .replay_recorded_task_ids(&session_id, &scan.task_ids, Some(scan.rows))
+                            .is_ok_and(|(rows, found)| {
+                                let covered = found.is_none_or(|found| {
+                                    scan.task_ids.iter().all(|id| found.contains(id))
+                                });
+                                if covered {
+                                    scan.rows = rows;
+                                }
+                                covered
+                            });
+                        if covered {
+                            cursor.failures.remove(&session_id);
+                            continue;
+                        }
+                    }
+                    match fs::read_dir(&session_dir) {
+                        Ok(entries) => {
+                            cursor.current = Some(ProjectReplaySessionScan {
+                                session_id,
+                                session_dir,
+                                entries,
+                                entries_done: false,
+                                seen_task_ids: HashSet::new(),
+                                unasked: Vec::new(),
+                                unrecorded: VecDeque::new(),
+                                rows: None,
+                                memo_stamp: stamp,
+                            });
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            cursor.known_sessions.remove(&session_id);
+                            cursor.failures.remove(&session_id);
+                        }
+                        Err(error) => {
+                            let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
+                                ProjectReplayFailureReason::SessionDirectoryPermissionDenied
+                            } else {
+                                ProjectReplayFailureReason::SessionDirectoryOpenFailed
+                            };
+                            cursor.park_session(session_id, reason, error);
+                        }
+                    }
+                    continue;
+                }
 
-            if cursor.current.is_none() {
-                let session_id = cursor.sessions.pop_front().expect("pending session");
                 examined = examined.saturating_add(1);
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     cursor.total_examined = cursor.total_examined.saturating_add(1);
                 }
-                let session_dir = session_tasks_dir(storage_dir, &session_id);
-                let stamp = if cursor.database_replay_failed {
-                    None
-                } else {
-                    replay_memo::DirectoryStamp::read(&session_dir)
-                        .filter(|stamp| stamp.is_settled())
-                };
-                let mut checked_ids = None;
-                if let Some(scan) = stamp.and_then(|stamp| memo.lookup(&session_dir, stamp)) {
-                    let ids = self.replay_database_task_ids(&session_id);
-                    // A row could have been removed since the last scan without
-                    // touching the directory. Reuse only coverage that still exists.
-                    if ids.as_ref().is_ok_and(|ids| scan.covered_by(ids)) {
-                        cursor.failures.remove(&session_id);
-                        continue;
-                    }
-                    checked_ids = Some(ids);
-                }
-                match fs::read_dir(&session_dir) {
-                    Ok(entries) => {
-                        // The project query returns only tasks needing recovery.
-                        // Include all indexed IDs here, even completed tasks and
-                        // other projects, to avoid reopening their metadata files.
-                        let (database_task_ids, memo_stamp) =
-                            match checked_ids.unwrap_or_else(|| {
-                                if cursor.database_replay_failed {
-                                    Ok(HashSet::new())
-                                } else {
-                                    self.replay_database_task_ids(&session_id)
-                                }
-                            }) {
-                                Ok(ids) => (ids, stamp),
-                                Err(reason) => {
-                                    cursor.database_incomplete_reason = Some(reason);
-                                    (HashSet::new(), None)
-                                }
-                            };
-                        cursor.current = Some(ProjectReplaySessionScan {
-                            session_id,
-                            session_dir,
-                            entries,
-                            seen_task_ids: HashSet::new(),
-                            database_task_ids,
-                            memo_stamp,
-                        });
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        cursor.known_sessions.remove(&session_id);
-                        cursor.failures.remove(&session_id);
-                    }
-                    Err(error) => {
-                        let reason = if error.kind() == std::io::ErrorKind::PermissionDenied {
-                            ProjectReplayFailureReason::SessionDirectoryPermissionDenied
-                        } else {
-                            ProjectReplayFailureReason::SessionDirectoryOpenFailed
-                        };
-                        cursor.park_session(session_id, reason, error);
-                    }
-                }
-                continue;
-            }
-
-            examined = examined.saturating_add(1);
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                cursor.total_examined = cursor.total_examined.saturating_add(1);
-            }
-            let next_entry = cursor
-                .current
-                .as_mut()
-                .expect("current project replay session")
-                .entries
-                .next();
-            let entry = match next_entry {
-                None => {
-                    let current = cursor
-                        .current
-                        .take()
-                        .expect("finished project replay session");
-                    cursor.failures.remove(&current.session_id);
-                    if let Some(stamp) = current.memo_stamp {
-                        if replay_memo::DirectoryStamp::read(&current.session_dir) == Some(stamp) {
-                            memo.remember(current.session_dir, stamp, current.seen_task_ids);
-                        }
-                    }
-                    continue;
-                }
-                Some(Ok(entry)) => entry,
-                Some(Err(error)) => {
-                    let current = cursor
-                        .current
-                        .take()
-                        .expect("failed project replay session");
-                    cursor.park_session(
-                        current.session_id,
-                        ProjectReplayFailureReason::SessionDirectoryReadFailed,
-                        error,
-                    );
-                    continue;
-                }
-            };
-            let name = entry.file_name();
-            let Some(text) = name.to_str() else {
-                let current = cursor
+                let next_entry = cursor
                     .current
                     .as_mut()
-                    .expect("current project replay session");
-                if let Err(error) =
-                    quarantine_invalid_entry(storage_dir, &current.session_dir, &name)
-                {
-                    current.memo_stamp = None;
-                    crate::slog_warn!(
-                        "failed to quarantine invalid Bash task entry during project replay: {error}"
-                    );
-                }
-                continue;
-            };
-            let task_id = match text.split_once('.') {
-                Some((task_id, "json")) => task_id,
-                Some(_) => continue,
-                None => text,
-            };
-            if validate_task_id(task_id).is_err() {
-                if task_id.starts_with("bash-") {
+                    .expect("current project replay session")
+                    .entries
+                    .next();
+                let entry = match next_entry {
+                    None => {
+                        cursor
+                            .current
+                            .as_mut()
+                            .expect("finished project replay session")
+                            .entries_done = true;
+                        continue;
+                    }
+                    Some(Ok(entry)) => entry,
+                    Some(Err(error)) => {
+                        let current = cursor
+                            .current
+                            .take()
+                            .expect("failed project replay session");
+                        cursor.park_session(
+                            current.session_id,
+                            ProjectReplayFailureReason::SessionDirectoryReadFailed,
+                            error,
+                        );
+                        continue;
+                    }
+                };
+                let name = entry.file_name();
+                let Some(text) = name.to_str() else {
                     let current = cursor
                         .current
                         .as_mut()
@@ -1868,35 +1944,55 @@ impl BgTaskRegistry {
                     {
                         current.memo_stamp = None;
                         crate::slog_warn!(
+                        "failed to quarantine invalid Bash task entry during project replay: {error}"
+                    );
+                    }
+                    continue;
+                };
+                let task_id = match text.split_once('.') {
+                    Some((task_id, "json")) => task_id,
+                    Some(_) => continue,
+                    None => text,
+                };
+                if validate_task_id(task_id).is_err() {
+                    if task_id.starts_with("bash-") {
+                        let current = cursor
+                            .current
+                            .as_mut()
+                            .expect("current project replay session");
+                        if let Err(error) =
+                            quarantine_invalid_entry(storage_dir, &current.session_dir, &name)
+                        {
+                            current.memo_stamp = None;
+                            crate::slog_warn!(
                             "failed to quarantine invalid Bash task entry during project replay: {error}"
                         );
+                        }
                     }
+                    continue;
                 }
-                continue;
-            }
-            let (session_id, session_dir) = {
                 let current = cursor
                     .current
                     .as_mut()
                     .expect("current project replay session");
-                if !current.seen_task_ids.insert(task_id.to_string()) {
-                    continue;
+                if current.seen_task_ids.insert(task_id.to_string()) {
+                    current.unasked.push(task_id.to_string());
                 }
-                (current.session_id.clone(), current.session_dir.clone())
+                continue;
             };
-            if cursor
-                .database_tasks
-                .contains(&(session_id.clone(), task_id.to_string()))
+            // The project query may already have returned the task, or it is in
+            // memory: a command can have started since its folder was listed.
+            if self.holds_task_for_session(&task_id, &session_id)
                 || cursor
-                    .current
-                    .as_ref()
-                    .expect("current session")
-                    .database_task_ids
-                    .contains(task_id)
-                || self.holds_task_for_session(task_id, &session_id)
+                    .database_tasks
+                    .contains(&(session_id.clone(), task_id.clone()))
             {
+                // It has no row, so a later scan must look at it again.
+                cursor.invalidate_current_memo();
                 continue;
             }
+            let task_id = task_id.as_str();
+
             let resolved =
                 match retry_replay_after_metadata_replacement(&session_id, task_id, || {
                     resolve_uninitialized_task_layout(&session_dir, task_id)
