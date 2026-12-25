@@ -375,8 +375,8 @@ fn missing_background_frame_panic_includes_bounded_non_destructive_forensics() {
         "unbounded forensics: {} bytes",
         message.len()
     );
-    // Unsolicited status pushes may interleave queued frames. The diagnostic
-    // probe must preserve every other frame in FIFO order.
+    // Unsolicited pushes of the server may interleave queued frames. The
+    // diagnostic probe must keep the test's own frames in FIFO order.
     let status_push = json!({"type": "status_changed", "session_id": null});
     let later_frame = json!({"type": "unrelated", "session_id": SESSION, "task_id": "later"});
     aft.queue_pending_frame_for_test(status_push.clone());
@@ -390,7 +390,7 @@ fn missing_background_frame_panic_includes_bounded_non_destructive_forensics() {
             let next = aft.try_read_next_timeout(Duration::ZERO);
             if next
                 .as_ref()
-                .is_some_and(|frame| frame["type"] == "status_changed")
+                .is_some_and(|frame| frame["type"] != "unrelated")
             {
                 continue;
             }
