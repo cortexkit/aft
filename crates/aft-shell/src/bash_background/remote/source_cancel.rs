@@ -1,5 +1,6 @@
 use super::*;
 use crate::bash_background::buffer::{running_disk_limit_bytes, OUTPUT_LIMIT_REASON};
+use futures_util::FutureExt as _;
 use remote_types::CallerCancel;
 use std::cell::Cell;
 
@@ -313,13 +314,20 @@ impl BgTaskRegistry {
                         let _ = original_ready.wait_for(|ready| *ready).await;
                     }
                     read_cancel_terminal(stream, Some(&observed)).await.ok()
-                };
+                }
+                .fuse();
+                tokio::pin!(original);
                 // Consume ready original records before an attach terminal can
                 // claim no start. The cancel reply itself is not terminal proof.
                 tokio::select! {
                     biased;
-                    Some(record) = original => Some(record),
-                    Ok(record) = cancel_and_attach => Some(record),
+                    Some(record) = &mut original => Some(record),
+                    // Both streams share one connection, so what the original
+                    // had to say has arrived by now, but perhaps only after it
+                    // was last read above.
+                    Ok(record) = cancel_and_attach => {
+                        Some((&mut original).now_or_never().flatten().unwrap_or(record))
+                    }
                     else => None,
                 }
             });
