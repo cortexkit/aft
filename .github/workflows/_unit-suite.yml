@@ -2081,6 +2081,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - uses: ./.github/actions/windows-ci-temp
       - uses: ./.github/actions/windows-ci-defender
       - uses: ./.github/actions/windows-ci-pagefile
 
@@ -2180,6 +2181,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - uses: ./.github/actions/windows-ci-temp
       - uses: ./.github/actions/windows-ci-defender
       - uses: ./.github/actions/windows-ci-pagefile
 

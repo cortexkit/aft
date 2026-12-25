@@ -10,6 +10,8 @@ inputs:
 runs:
   using: composite
   steps:
+    - uses: ./.github/actions/windows-ci-temp
+      if: inputs.platform == 'windows'
     - uses: ./.github/actions/windows-ci-defender
       if: inputs.platform == 'windows'
 

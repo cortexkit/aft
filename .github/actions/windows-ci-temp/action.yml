@@ -1,0 +1,35 @@
+name: Put temporary test files on the second Windows drive
+description: >-
+  Point TEMP and TMP at drive D: on GitHub-hosted Windows runners, which is faster than C:.
+  Without a suitable D: both stay as they are. Use it before windows-ci-defender,
+  which excludes TEMP from scanning.
+runs:
+  using: composite
+  steps:
+    - name: Move TEMP to drive D
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        try {
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID = 'D:' AND DriveType = 3"
+          if ($null -eq $disk -or $disk.FileSystem -ne 'NTFS') { throw 'no local NTFS drive D:' }
+          # On C:, TEMP is spelled C:\Users\RUNNER~1\..., and tests use such short
+          # names. Some skip their check without them. Windows creates none on a
+          # second drive unless it is told to.
+          fsutil 8dot3name set D: 0 | Out-Host
+          $home8 = New-Item -ItemType Directory -Force 'D:\aft-ci-temporary'
+          $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($home8.FullName).ShortPath
+          if ($short -notmatch '~\d') { throw "drive D: gives no short names ($short)" }
+          # The access rights of a user's own TEMP. Drive D: admits every user,
+          # and AFT refuses private folders that others can write to.
+          $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $home8.FullName /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${user}:(OI)(CI)F" | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "icacls ended with $LASTEXITCODE" }
+          $temp = Join-Path $short 'Temp'
+          New-Item -ItemType Directory -Force $temp | Out-Null
+          "TEMP=$temp", "TMP=$temp" | Add-Content -LiteralPath $env:GITHUB_ENV
+          Write-Host "TEMP moved from $env:TEMP to $temp ($([math]::Round($disk.FreeSpace / 1GB)) GB free)"
+        } catch {
+          Write-Host "::warning::TEMP stays at ${env:TEMP}: $($_.Exception.Message)"
+        }

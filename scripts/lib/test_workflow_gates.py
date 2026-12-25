@@ -2458,8 +2458,11 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                 if shared:
                     self.assertEqual(shared[0]["with"]["platform"], "windows")
                 else:
-                    self.assertEqual(direct, [5], name)
-                    self.assertNotIn("continue-on-error", steps[5])
+                    # Jobs that run tests move TEMP first, so that the exclusions cover it.
+                    moved = [i for i, step in enumerate(steps) if step.get("uses") == "./.github/actions/windows-ci-temp"]
+                    self.assertEqual(moved, [5] if name in ("unit-windows-libtest-shard", "unit-windows-watcher") else [], name)
+                    self.assertEqual(direct, [5 + len(moved)], name)
+                    self.assertNotIn("continue-on-error", steps[direct[0]])
                     calls.append(name)
         self.assertEqual(set(calls), {
             "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
@@ -2467,10 +2470,20 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
             "unit-windows-check", "unit-windows-bash", "e2e-windows",
         })
         shared = workflow_gates.parse_workflow(str(root / ".github/actions/integration-shard/action.yml"))
-        step = shared["runs"]["steps"][0]
-        self.assertEqual(step["uses"], action)
-        self.assertEqual(step["if"], "inputs.platform == 'windows'")
-        self.assertNotIn("continue-on-error", step)
+        for step, uses in zip(shared["runs"]["steps"], ("./.github/actions/windows-ci-temp", action)):
+            self.assertEqual(step["uses"], uses)
+            self.assertEqual(step["if"], "inputs.platform == 'windows'")
+            self.assertNotIn("continue-on-error", step)
+
+    def test_temp_moves_only_to_a_drive_where_the_tests_keep_their_meaning(self) -> None:
+        action = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/windows-ci-temp/action.yml"))
+        [step] = action["runs"]["steps"]
+        self.assertEqual(step["if"], "runner.os == 'Windows' && runner.environment == 'github-hosted'")
+        script = step["run"]
+        # Several tests check short names (RUNNER~1) and skip on a drive without them.
+        order = [script.index(part) for part in ("DriveType = 3", "8dot3name set D: 0", "-notmatch '~\\d'",
+                                                 "/inheritance:r", "$env:GITHUB_ENV", "TEMP stays at")]
+        self.assertEqual(order, sorted(order))
 
     def test_windows_serial_probes_run_once_in_archive_builder(self) -> None:
         root = Path(__file__).resolve().parents[2]
