@@ -457,72 +457,48 @@ describe("OpenCode bash adapter", () => {
     }
   });
 
-  test.skipIf(process.platform === "win32")(
-    "bash runon schema and guidance are present with available remote execution",
-    () => {
-      const bash = createHarness(() => ({ success: true, output: "" }), undefined, false, {
-        subc: { connection_file: "/run/subc-connection.json" },
-        remote_exec: { enabled: true },
-      } as PluginContext["config"]).tool;
-      expect(bash.args.runon).toBeDefined();
-      expect(bash.description.split("\n\n")[2]).toBe(
-        "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.",
-      );
-    },
-  );
+  test("bash runon schema and guidance are present with available remote execution", () => {
+    const bash = createHarness(() => ({ success: true, output: "" }), undefined, false, {
+      subc: { connection_file: "/run/subc-connection.json" },
+      remote_exec: { enabled: true },
+    } as PluginContext["config"]).tool;
+    expect(bash.args.runon).toBeDefined();
+    expect(bash.description.split("\n\n")[2]).toBe(
+      "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.",
+    );
+  });
 
-  // Remote task dispatch is Unix-only; a user switch cannot make it usable on Windows.
-  test.skipIf(process.platform !== "win32")(
-    "Windows bash omits runon even with daemon mode and enabled user config",
-    () => {
-      const bash = createHarness(() => ({ success: true, output: "" }), undefined, false, {
-        subc: { connection_file: "/run/subc-connection.json" },
-        remote_exec: { enabled: true },
-      } as PluginContext["config"]).tool;
-      expect(bash.args.runon).toBeUndefined();
-      expect(bash.description).not.toContain("runon");
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "runon is offered only in subc mode with remote runs enabled in the user config",
-    () => {
-      const offered = (config: Record<string, unknown>) =>
-        "runon" in
-        createHarness(() => ({ success: true, output: "" }), undefined, false, {
-          disabled_tools: [],
-          ...config,
-        } as PluginContext["config"]).tool.args;
-      const subc = {
-        subc: { connection_file: "/run/subc-connection.json" },
-      };
-      expect(offered({ ...subc, remote_exec: { enabled: true } })).toBe(true);
-      // No user-tier switch, or standalone transport: never offered.
-      expect(offered({ ...subc })).toBe(false);
-      expect(offered({ ...subc, remote_exec: { enabled: false } })).toBe(false);
-      expect(offered({ remote_exec: { enabled: true } })).toBe(false);
-      // The project turned remote runs off.
-      expect(offered({ ...subc, remote_exec: { enabled: false, project_off: true } })).toBe(false);
-      const { tool: bash } = createHarness(
-        () => ({ success: true, output: "" }),
-        undefined,
-        false,
-        {
-          ...subc,
-          remote_exec: { enabled: true },
-        } as PluginContext["config"],
-      );
-      expect(safeParse(bash.args.runon, "linux").success).toBe(true);
-      const jsonSchema = tool.schema.toJSONSchema(bash.args.runon as never, { io: "input" }) as {
-        description?: string;
-      };
-      expect(jsonSchema.description).toBe(BASH_RUNON_DESCRIPTION);
-      expect(jsonSchema.description).toContain(
-        'add ",net" for outbound internet (offline by default)',
-      );
-      expect(bash.description).toContain(BASH_RUNON_GUIDANCE);
-    },
-  );
+  test("runon is offered only in subc mode with remote runs enabled in the user config", () => {
+    const offered = (config: Record<string, unknown>) =>
+      "runon" in
+      createHarness(() => ({ success: true, output: "" }), undefined, false, {
+        disabled_tools: [],
+        ...config,
+      } as PluginContext["config"]).tool.args;
+    const subc = {
+      subc: { connection_file: "/run/subc-connection.json" },
+    };
+    expect(offered({ ...subc, remote_exec: { enabled: true } })).toBe(true);
+    // No user-tier switch, or standalone transport: never offered.
+    expect(offered({ ...subc })).toBe(false);
+    expect(offered({ ...subc, remote_exec: { enabled: false } })).toBe(false);
+    expect(offered({ remote_exec: { enabled: true } })).toBe(false);
+    // The project turned remote runs off.
+    expect(offered({ ...subc, remote_exec: { enabled: false, project_off: true } })).toBe(false);
+    const { tool: bash } = createHarness(() => ({ success: true, output: "" }), undefined, false, {
+      ...subc,
+      remote_exec: { enabled: true },
+    } as PluginContext["config"]);
+    expect(safeParse(bash.args.runon, "linux").success).toBe(true);
+    const jsonSchema = tool.schema.toJSONSchema(bash.args.runon as never, { io: "input" }) as {
+      description?: string;
+    };
+    expect(jsonSchema.description).toBe(BASH_RUNON_DESCRIPTION);
+    expect(jsonSchema.description).toContain(
+      'add ",net" for outbound internet (offline by default)',
+    );
+    expect(bash.description).toContain(BASH_RUNON_GUIDANCE);
+  });
 
   test("runon is forwarded to the engine and never becomes a host-fallback run", async () => {
     const { calls, tool: bash } = createHarness(
