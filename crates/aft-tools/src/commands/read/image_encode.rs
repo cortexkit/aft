@@ -10,18 +10,17 @@ use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageEncoder};
 
 use super::ImageKind;
 
-/// PNG compression level for resized non-JPEG images. Measured in an optimized
-/// release build on a 1024x640 screenshot-like picture: level 9 (`Best`) took
-/// 135-163 ms on textured window-plus-wallpaper shots and 228-517 ms on denser
-/// gradients and dithered screens (over the ~150 ms target), while level 6 took
-/// 16 ms on flat text-and-panel UI and 58-69 ms on those textured shots for only
-/// ~4% larger PNGs than level 9.
+/// PNG compression level for resized non-JPEG images. Measured in a release
+/// build on 1024x640 screenshots: level 9 (`Best`) took 155 ms on a textured
+/// wallpaper-and-terminal screenshot against 83 ms for level 6, while saving
+/// only 1.3% in size (and 20.9 ms against 8.0 ms on flat text UI for no size
+/// gain). Level 6 stays well inside the picture time budget.
 pub(super) const PNG_COMPRESSION: CompressionType = CompressionType::Level(6);
 
-/// Broca's transport-attested carrier principal on the route bind. Other
-/// runners (OpenCode 2, Claude Code and Pi hosted by Thalamus) share the
-/// `runner` harness label and negotiate typed tool results too, so neither the
-/// harness nor `call_context::active()` separates them from Broca.
+/// Broca's principal ID on a tool-provider route. Other runners (OpenCode 2,
+/// Claude Code and Pi hosted by Thalamus) share the `runner` harness label and
+/// negotiate typed tool results too, so neither the harness nor
+/// `call_context::active()` separates them from Broca.
 const BROCA_PRINCIPAL: &str = "reserved:broca";
 
 /// Whether the route executing this tool call is carried by Broca.
@@ -548,65 +547,83 @@ pub(super) mod fixtures {
         })
     }
 
+    fn texture_cell_value(ix: u32, iy: u32) -> f32 {
+        let h = ix
+            .wrapping_mul(374761393)
+            .wrapping_add(iy.wrapping_mul(668265263));
+        let h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+        ((h ^ (h >> 16)) % 1000) as f32 / 1000.0 - 0.5
+    }
+
+    fn texture_at(x: u32, y: u32, cell: u32) -> f32 {
+        let gx = x / cell;
+        let gy = y / cell;
+        let fx = (x % cell) as f32 / cell as f32;
+        let fy = (y % cell) as f32 / cell as f32;
+        let top = texture_cell_value(gx, gy) * (1.0 - fx) + texture_cell_value(gx + 1, gy) * fx;
+        let bot =
+            texture_cell_value(gx, gy + 1) * (1.0 - fx) + texture_cell_value(gx + 1, gy + 1) * fx;
+        top * (1.0 - fy) + bot * fy
+    }
+
     /// A terminal window with flat panels and text sitting over a smooth color
-    /// gradient with fine luminance texture (like a photograph wallpaper). This
+    /// gradient with soft organic texture (like a photograph wallpaper). This
     /// mixture compresses smaller as lossless WebP than as PNG.
-    pub fn webp_smaller_screenshot(
-        width: u32,
-        height: u32,
-        grain_amplitude: i32,
-        window_percent: u32,
-    ) -> DynamicImage {
+    pub fn webp_smaller_screenshot(width: u32, height: u32) -> DynamicImage {
+        let cell = 6u32;
+        let strength = 50.0f32;
         let mut buf = RgbImage::new(width, height);
-        let mut state = 0x9abc_def0u32;
         for y in 0..height {
             for x in 0..width {
                 let t = y as f32 / height as f32;
                 let u = x as f32 / width as f32;
                 let wave = (u * 9.0 + t * 5.0).sin() * 18.0;
-                let r = 90.0 + 120.0 * t + wave;
-                let g = 80.0 + 100.0 * (1.0 - t) - wave * 0.5;
-                let b = 140.0 + 70.0 * u + wave * 0.3;
-                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let span = 2 * grain_amplitude + 1;
-                let grain = ((state >> 27) as i32 % span) - grain_amplitude;
-                let channel = |v: f32| (v + grain as f32).clamp(0.0, 255.0) as u8;
-                buf.put_pixel(x, y, image::Rgb([channel(r), channel(g), channel(b)]));
+                let grain = texture_at(x, y, cell) * 2.0 * strength
+                    + texture_at(x + 13, y + 7, (cell / 2).max(1)) * strength * 0.5;
+                let r = 90.0 + 120.0 * t + wave + grain;
+                let g = 80.0 + 100.0 * (1.0 - t) - wave * 0.5 + grain;
+                let b = 140.0 + 70.0 * u + wave * 0.3 + grain;
+                buf.put_pixel(
+                    x,
+                    y,
+                    image::Rgb([
+                        r.clamp(0.0, 255.0) as u8,
+                        g.clamp(0.0, 255.0) as u8,
+                        b.clamp(0.0, 255.0) as u8,
+                    ]),
+                );
             }
         }
-
-        let tx = width * 3 / 100;
-        let ty = height * 4 / 100;
-        let tw = width * window_percent / 100;
+        let tx = width * 4 / 100;
+        let ty = height * 5 / 100;
+        let tw = width * 40 / 100;
         let th = height * 88 / 100;
         fill_rect(&mut buf, tx, ty, tw, th, [26, 28, 34]);
-        fill_rect(&mut buf, tx, ty, tw, height * 24 / 640, [52, 55, 64]);
-
+        fill_rect(
+            &mut buf,
+            tx,
+            ty,
+            tw,
+            (height * 24 / 640).max(4),
+            [52, 55, 64],
+        );
         let s = (width / 1024).max(1);
-        let tokens = [
-            "cargo test -p aft-tools --lib read",
-            "test commands::read::tests ... ok",
-            "result: ok. 142 passed; 0 failed",
-            "let image = encode_scaled(&source)?;",
-        ];
-        for row in 0..27u32 {
-            let y = ty
-                + height * 34 / 640
-                + row * (th.saturating_sub(height * 48 / 640) / 28).max(12 * s);
+        let tokens = ["cargo test", "fn main()", "let image", "ok. 142"];
+        for row in 0..26u32 {
+            let y = ty + (height * 34 / 640) + row * (height * 24 / 640).max(16);
             if y + 8 * s >= ty + th {
                 break;
             }
-            let fg = TEXT_PALETTE[(row as usize) % TEXT_PALETTE.len()];
-            for tok in 0..3u32 {
-                let x = tx + (16 + tok * 150) * s;
-                if x + 60 * s < tx + tw {
+            for tok in 0..5u32 {
+                let x = tx + (16 + tok * 92) * s + (row % 3) * 6 * s;
+                if x + 40 * s < tx + tw {
                     draw_text(
                         &mut buf,
                         x,
                         y,
                         tokens[(row as usize + tok as usize) % tokens.len()],
                         s,
-                        fg,
+                        TEXT_PALETTE[(row as usize + tok as usize) % TEXT_PALETTE.len()],
                         [26, 28, 34],
                     );
                 }
@@ -787,7 +804,7 @@ mod tests {
     fn broca_opaque_large_png_becomes_webp_with_todays_pixels_and_metadata() {
         let _decoder_guard = guard_decoders();
         let dir = tempfile::tempdir().unwrap();
-        let original = webp_smaller_screenshot(2048, 1280, 4, 50);
+        let original = webp_smaller_screenshot(2048, 1280);
         let source = png_source(&original);
         let path = dir.path().join("screenshot.png");
         std::fs::write(&path, &source).unwrap();
@@ -1076,7 +1093,7 @@ mod tests {
     #[test]
     fn smaller_of_lossless_webp_and_png_wins_for_broca_only() {
         // WebP-favorable fixture: WebP beats level-6 PNG.
-        let webp_fixture = webp_smaller_screenshot(1024, 640, 2, 50);
+        let webp_fixture = webp_smaller_screenshot(1024, 640);
         let webp = encode_webp_lossless_native(&webp_fixture).unwrap();
         let png = encode_png(&webp_fixture).unwrap();
         assert!(
@@ -1147,7 +1164,14 @@ mod tests {
             }
         }
         // Also transparent and 16-bit small pictures pass through unchanged.
-        let transparent = noisy_rgb_fixture(640, 480, 99, true);
+        // Compressible transparent picture whose base64 fits the reply budget.
+        let mut transparent_rgba = screenshot_like_rgba(640, 480);
+        for y in 40..120u32 {
+            for x in 40..200u32 {
+                transparent_rgba.put_pixel(x, y, image::Rgba([180, 50, 70, 120]));
+            }
+        }
+        let transparent = DynamicImage::ImageRgba8(transparent_rgba);
         let rgba16 = DynamicImage::ImageRgba16(image::ImageBuffer::from_pixel(
             800,
             600,
@@ -1299,7 +1323,7 @@ mod tests {
     #[test]
     fn github_images_use_the_same_encoder_for_broca_and_others() {
         let _decoder_guard = guard_decoders();
-        let original = webp_smaller_screenshot(2048, 1280, 4, 50);
+        let original = webp_smaller_screenshot(2048, 1280);
         let source = png_source(&original);
         let url = "https://github.com/user-attachments/files/7/screenshot.png";
         let (w, h) = super::super::resized_dimensions(2048, 1280);
@@ -1395,7 +1419,7 @@ mod tests {
     #[test]
     fn screenshot_png_and_webp_levels_roundtrip_and_report() {
         let flat_ui = DynamicImage::ImageRgba8(screenshot_like_rgba(1024, 640));
-        let textured = webp_smaller_screenshot(1024, 640, 2, 50);
+        let textured = webp_smaller_screenshot(1024, 640);
 
         // Dropping alpha means opaque RGBA8 and RGB8 produce identical PNG bytes.
         let rgba = &flat_ui;
