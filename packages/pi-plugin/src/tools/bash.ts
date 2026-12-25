@@ -88,6 +88,7 @@ import {
   textResult,
   withHostPermissionGrants,
   withOutsidePermissionOperation,
+  withPathAliasPreparation,
 } from "./_shared.js";
 import { asString, collapsibleResult, type RenderResultOptionsLike } from "./render-helpers.js";
 import {
@@ -1171,7 +1172,9 @@ export function registerBashCompanionTools(
 ): void {
   if (!resolveBashConfig(ctx.config).background) return;
   if (enabled.bashStatus) {
-    pi.registerTool<typeof BashStatusParams, BashStatusDetails>(createBashStatusTool(ctx));
+    pi.registerTool<typeof BashStatusParams, BashStatusDetails>(
+      withPathAliasPreparation(createBashStatusTool(ctx)),
+    );
   }
   if (enabled.bashWatch) {
     pi.registerTool<typeof BashWatchParams, BashWatchDetails>(createBashWatchTool(ctx));

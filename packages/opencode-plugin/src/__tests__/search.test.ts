@@ -285,6 +285,31 @@ describe("searchTools", () => {
     expect(toolCallCalls[0]?.rawArgs.include).toBe("*.tsx,*.ts");
   });
 
+  test("grep asks the host's rule for each folder of a comma list and for a pattern's folder", async () => {
+    const tmpRoot = makeSearchRoot();
+    try {
+      const project = path.join(tmpRoot, "project");
+      const inside = path.join(project, "src");
+      const external = path.join(tmpRoot, "external");
+      fs.mkdirSync(inside, { recursive: true });
+      fs.mkdirSync(external, { recursive: true });
+      for (const outside of [external, path.join(external, "*", "src")]) {
+        const { tools, toolCallCalls } = createMockSearchHarness(
+          { disabled_tools: [], file_access: { outside_project: "refuse" } },
+          () => ({ success: true, text: "ok" }),
+        );
+        const denied = tools.grep.execute(
+          { pattern: "TODO", path: `src,${outside}` },
+          createMockSdkContext(project, recordingAsk([])),
+        );
+        expect(String(await denied.then(JSON.stringify, String))).toContain(external);
+        expect(toolCallCalls).toHaveLength(0);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   test("grep checks external permission per parsed multi-path fragment", async () => {
     const tmpRoot = makeSearchRoot();
     try {

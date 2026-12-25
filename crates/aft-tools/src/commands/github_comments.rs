@@ -140,7 +140,7 @@ pub(crate) fn handle_comment_edit(
         Err(response) => return response,
     };
     if !crate::edit::wants_preview(&req.params) && target.body == edited_body {
-        return crate::edit::no_change_response(&req.id);
+        return crate::edit::unchanged_edit_response(&req.id, resource_spelling);
     }
     target.send(req, ctx, resource_spelling, &edited_body, replacements)
 }

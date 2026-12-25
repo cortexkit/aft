@@ -967,6 +967,10 @@ pub(super) async fn handle_tool_call_with_capabilities(
             Err(error) => return send_provider_error(tx, metrics, frame, error).await,
         };
         let mut arguments = call.arguments;
+        let ignored_arguments = match tool_provider::settle_arguments(&call.name, &mut arguments) {
+            Ok(ignored) => ignored,
+            Err(error) => return send_provider_error(tx, metrics, frame, error).await,
+        };
         if let Some(grants) = plugin_grants {
             arguments
                 .as_object_mut()
@@ -993,6 +997,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             v1_role: Some(role),
             call_key: call.call_key,
             schema_pin: tool_provider::versions::record_pin(sent_pin, call.schema_pin),
+            ignored_arguments,
         })
     } else {
         match decode_legacy_route_request(envelope) {
@@ -1204,6 +1209,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
     );
     format_context.reply_tool_names =
         tool_provider::reply_tool_names(identity.role, call.preset.as_deref());
+    format_context.argument_notes.ignored = call.ignored_arguments;
     format_context.worker_session = role.is_worker();
     format_context.bash_hint_names =
         crate::bash_background::BashHintNames::for_harness_label(&identity.harness);

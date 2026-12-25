@@ -432,6 +432,7 @@ export {
   ESCAPE_SANDBOX_NO_CARD,
   ESCAPE_SANDBOX_UNAVAILABLE,
 } from "./sandbox-escape.js";
+export { type SearchPath, splitSearchPaths } from "./search-paths.js";
 // --- semantic-index status vocabulary (shared by both plugin hosts) ---
 export type { SemanticBackendDetail, SemanticIndexStatusKind } from "./semantic-status.js";
 export {

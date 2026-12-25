@@ -1144,7 +1144,7 @@ fn handle_glob_edit_match_inner(
         .iter()
         .all(|edit| edit.original_source == edit.new_source)
     {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, pattern);
     }
     pending.retain(|edit| edit.original_source != edit.new_source);
     crate::concurrent_change::add_write_paths(pending.iter().map(|edit| edit.path.as_path()));
@@ -2246,7 +2246,7 @@ fn handle_single_file_edit_match(
     }
 
     if source == new_source {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     let mut mutation = crate::runtime_drain::record_leaf_file_mutation(ctx, [path.as_path()]);

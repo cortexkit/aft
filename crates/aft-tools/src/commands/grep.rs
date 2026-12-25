@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub(crate) mod capture;
+mod path_patterns;
 use std::path::{Path, PathBuf};
 
 use crate::commands::semantic_search::snippet_bounds::RenderedWindow;
@@ -212,9 +213,7 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             return Response::error_with_data(
                 &req.id,
                 "invalid_pattern",
-                format!(
-                    "Pattern uses regex syntax not supported by AFT's engine: {feature}. Use hint:'literal' or rewrite without {feature}."
-                ),
+                format!("AFT's search doesn't support {feature}. Rewrite the pattern without it."),
                 serde_json::json!({"pattern": pattern, "feature": feature}),
             );
         }
@@ -268,6 +267,16 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         Err(response) => return response,
     };
     let project_root = grep_executor::project_root(ctx);
+    let filters = match path_patterns::narrow(&req.params, &scope, filters) {
+        Ok(filters) => filters,
+        Err(error) => {
+            return Response::error(
+                &req.id,
+                "invalid_request",
+                format!("grep: invalid path pattern: {error}"),
+            );
+        }
+    };
     crate::context::confinement::set_floor_filter(&project_root, &filters);
     // Search roots that are files: naming a file as `path` prints its lines
     // whatever kind of file it is.
