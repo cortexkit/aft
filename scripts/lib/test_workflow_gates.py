@@ -2734,7 +2734,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
     def test_arm64_uses_native_toolchain_and_arch_specific_caches(self) -> None:
         setup = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/actions/windows-unit-rust/action.yml"))
         rust = setup["runs"]["steps"][0]["with"]
-        self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.99.1-aarch64-pc-windows-msvc' || '1.100.1' }}")
+        self.assertEqual(rust["toolchain"], "${{ runner.arch == 'ARM64' && '1.100.1-aarch64-pc-windows-msvc' || '1.100.1' }}")
         self.assertEqual(rust["targets"], WINDOWS_UNIT_RUST_TARGET)
         for name in self.LANES:
             with self.subTest(job=name):
