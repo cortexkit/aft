@@ -18,7 +18,7 @@ use htmd::{
 use markup5ever_rcdom::{Node, NodeData};
 use reqwest::blocking::{Client, Response as HttpResponse};
 use reqwest::header::{
-    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, LOCATION, USER_AGENT,
+    ACCEPT, ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, HOST, LOCATION, USER_AGENT,
 };
 use reqwest::redirect::Policy;
 use secret_rules::audit::{AuditReason, AuditRecordV1, Decision};
@@ -784,7 +784,8 @@ fn download_for_cache(
     deadline: &FetchDeadline,
     approved: Arc<ApprovedHosts>,
 ) -> Result<(Vec<u8>, CacheMeta), UrlFetchError> {
-    let response = fetch_with_redirects(fetch_url, url, options, deadline, approved)?;
+    let (response, response_url) =
+        fetch_with_redirects(fetch_url, url, options, deadline, approved)?;
     if !response.status().is_success() {
         return Err(UrlFetchError::http_status(
             response.status().as_u16(),
@@ -809,7 +810,6 @@ fn download_for_cache(
         })?;
     let content_type = content_type.unwrap_or("text/plain").to_owned();
 
-    let response_url = response.url().clone();
     let total_bytes = response.content_length();
     let (mut body, download_truncated) = read_response_body(response, url, deadline)?;
     check_document_work_deadline()?;
@@ -2226,13 +2226,15 @@ fn fresh_cached_document(
     Ok(None)
 }
 
+/// Returns the response and the URL it came from, after all redirects. That isn't
+/// always `response.url()`, which can have an address in place of the name.
 fn fetch_with_redirects(
     start_url: &Url,
     original_url: &str,
     options: &UrlFetchOptions,
     deadline: &FetchDeadline,
     approved: Arc<ApprovedHosts>,
-) -> Result<HttpResponse, UrlFetchError> {
+) -> Result<(HttpResponse, Url), UrlFetchError> {
     let progress = Arc::new(ConnectProgress::default());
     let client = build_client(
         options,
@@ -2249,7 +2251,7 @@ fn fetch_with_redirects(
             send_with_transient_retries(&client, &current_url, deadline, &progress, &approved)?;
 
         if !response.status().is_redirection() {
-            return Ok(response);
+            return Ok((response, current_url));
         }
         if redirect_count == MAX_REDIRECTS {
             return Err(UrlFetchError::new(format!(
@@ -2361,16 +2363,27 @@ fn send_request_attempts(
         progress.begin_attempt();
         // Parse directly from protected serialization and move the Url into
         // reqwest. AFT must not clone a key-bearing URL's ordinary String.
+        let mut host = None;
         let outbound = match secret.and_then(|secret| secret.outbound) {
             Some(outbound) => Url::parse(outbound.as_str())
                 .map_err(|_| secret_fetch_refused("malformed_query", named))?,
-            None => target.clone(),
+            None => match approved.for_proxy(target) {
+                Some((with_address, name)) => {
+                    host = Some(name);
+                    with_address
+                }
+                None => target.clone(),
+            },
         };
+        let has_address = host.is_some();
         let mut request = client
             .get(outbound)
             .header(USER_AGENT, USER_AGENT_VALUE)
             .header(ACCEPT, ACCEPT_HEADER)
             .timeout(remaining.min(HEADERS_TIMEOUT));
+        if let Some(host) = host {
+            request = request.header(HOST, host);
+        }
         if held.is_some() {
             request = request.header(ACCEPT_ENCODING, "identity");
         }
@@ -2424,6 +2437,12 @@ fn send_request_attempts(
                 "Failed to fetch {named}: {sentence}"
             )));
         }
+        // The message names the URL already, and this one has the address in it.
+        let error = if has_address {
+            error.without_url()
+        } else {
+            error
+        };
         return Err(send_failure(error, phase, deadline, named, held));
     }
 }
@@ -2822,7 +2841,7 @@ fn check_public_url(
     // Private hosts are reached directly, even where the network has a proxy.
     let proxy = outbound_proxy::for_url(url);
     if options.allow_private && proxy.is_none() {
-        approved.set_route(url, None);
+        approved.set_route(url, None, None);
         return Ok(());
     }
 
@@ -2839,7 +2858,7 @@ fn check_public_url(
         if !options.allow_private {
             reject_private_ip(host, ip)?;
         }
-        approved.set_route(url, proxy.filter(|_| !is_private_ip(ip)));
+        approved.set_route(url, proxy.filter(|_| !is_private_ip(ip)), None);
         return Ok(());
     }
     if host_for_parse.contains(':') {
@@ -2866,14 +2885,28 @@ fn check_public_url(
             "Failed to resolve URL host {host}"
         )));
     }
+    // Nothing proves later on that an http:// server has the name.
+    let must_be_checked = url.scheme() == "http" && !options.allow_private;
+    if addresses.is_empty() && must_be_checked {
+        return Err(UrlFetchError::new(
+            route::NOT_LOOKED_UP.replace("{host}", host),
+        ));
+    }
     if !options.allow_private {
         for ip in &addresses {
             reject_private_ip(host, *ip)?;
         }
     }
     let is_private = addresses.iter().any(|ip| is_private_ip(*ip));
+    // Many company networks have no IPv6.
+    let address = addresses.iter().find(|ip| ip.is_ipv4());
+    let address = address.or(addresses.first()).copied();
     approved.insert(host_for_parse, addresses);
-    approved.set_route(url, proxy.filter(|_| !is_private));
+    approved.set_route(
+        url,
+        proxy.filter(|_| !is_private),
+        address.filter(|_| must_be_checked),
+    );
     Ok(())
 }
 
@@ -2898,22 +2931,14 @@ fn resolve_host_ips(
     if remaining.is_zero() {
         return Err(deadline.timeout_error(FetchPhase::Dns, url));
     }
-    let (sender, receiver) = mpsc::channel();
-    let owned_host = host.to_string();
-    let lookup = options.lookup_override.clone();
-    thread::spawn(move || {
-        let _ = sender.send(lookup_host(&owned_host, lookup.as_ref()));
-    });
     let wait = limit.map_or(remaining, |limit| limit.min(remaining));
-    match receiver.recv_timeout(wait) {
-        Ok(Ok(addresses)) => Ok(addresses),
-        Ok(Err(error)) => Err(UrlFetchError::new(format!(
+    match route::look_up(host, options.lookup_override.clone(), wait) {
+        Some(Ok(addresses)) => Ok(addresses),
+        Some(Err(error)) => Err(UrlFetchError::new(format!(
             "Failed to resolve URL host {host}: {error}"
         ))),
-        Err(mpsc::RecvTimeoutError::Timeout) if deadline.expired() => {
-            Err(deadline.timeout_error(FetchPhase::Dns, url))
-        }
-        Err(_) => Err(UrlFetchError::new(format!(
+        None if deadline.expired() => Err(deadline.timeout_error(FetchPhase::Dns, url)),
+        None => Err(UrlFetchError::new(format!(
             "Failed to resolve URL host {host}: lookup stopped before answering"
         ))),
     }
@@ -2929,10 +2954,8 @@ fn reject_private_ip(host: &str, ip: IpAddr) -> Result<(), UrlFetchError> {
 }
 
 /// True for any private/link-local/CGNAT/benchmark/multicast/reserved/loopback
-/// address (the full set this module refuses to fetch). Exposed so the semantic
-/// embedding SSRF guard shares one authoritative range list instead of keeping a
-/// drifting copy. Note: this INCLUDES loopback — callers that intentionally
-/// allow loopback (e.g. a local Ollama endpoint) must exclude it themselves.
+/// address (the full set this module refuses to fetch). Exposed so that the choice
+/// between a proxy and a direct connection uses the same list everywhere.
 pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
     is_private_ip(ip)
 }
