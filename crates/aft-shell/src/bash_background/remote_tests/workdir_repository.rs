@@ -138,7 +138,7 @@ fn runon_uses_approved_repository_or_its_linked_checkout() {
     let base = temp.path().real_path().unwrap();
     let session = base.join("session");
     let approved = base.join("approved");
-    let linked = base.join("scratch/worktree");
+    let linked = base.join("scratch").join("worktree");
     let unapproved = base.join("unapproved");
     for repo in [&session, &approved, &unapproved] {
         git_fixture(repo);
