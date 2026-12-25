@@ -1,12 +1,10 @@
-//! The operator Shells inventory read: which rows it returns, that it never
-//! walks the whole table, and how long it holds the shared connection.
+//! The operator Shells inventory read: which rows it returns, and that it
+//! never walks the whole table.
 
 use super::*;
-use crate::db::connection_mutex::test_support::record_holds;
-use crate::db::{DbMutex, TrackedConnection};
+use crate::db::TrackedConnection;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 const CUTOFF_MS: i64 = 1_000_000;
 
@@ -143,136 +141,4 @@ fn operator_inventory_never_scans_the_whole_table() {
         steps, 0,
         "the inventory stepped through bash_tasks instead of searching an index"
     );
-}
-
-/// Seeds `total` long-finished tasks with `metadata_bytes` of metadata each,
-/// plus `open` unfinished and `recent` recently finished ones, and reports
-/// the longest shared-connection hold of the whole-table query and of the
-/// batched read. Run with `--ignored --nocapture`; it writes about
-/// `total * metadata_bytes` bytes.
-fn measure_inventory_holds(total: usize, open: usize, recent: usize, metadata_bytes: usize) {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("aft.db");
-    {
-        let conn = crate::db::open(&path).unwrap();
-        let metadata = format!("{{\"padding\":\"{}\"}}", "x".repeat(metadata_bytes));
-        let tx = conn.unchecked_transaction().unwrap();
-        for index in 0..total {
-            let completed = if index < open {
-                None
-            } else if index < open + recent {
-                Some(CUTOFF_MS + 1)
-            } else {
-                Some(1)
-            };
-            // Spread shown rows through the table, as real history does.
-            let index = (index * 7919) % total;
-            upsert_bash_task(&tx, &row(index, completed, metadata.clone())).unwrap();
-        }
-        tx.commit().unwrap();
-    }
-    let db = DbMutex::new(crate::db::open(&path).unwrap());
-    let (legacy_rows, legacy) = record_holds(|| {
-        let conn = db.lock().unwrap();
-        let rows = conn
-            .prepare(WHOLE_TABLE_INVENTORY_SQL)
-            .unwrap()
-            .query_map(params![CUTOFF_MS], map_bash_task_row)
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        rows.len()
-    });
-    let (batched_rows, batched) = record_holds(|| {
-        let ids = operator_shell_row_ids(&db.lock().unwrap(), CUTOFF_MS as u64).unwrap();
-        let mut rows = 0;
-        for batch in ids.chunks(OPERATOR_SHELL_ROW_BATCH) {
-            rows += bash_task_rows_by_rowid(&db.lock().unwrap(), batch)
-                .unwrap()
-                .len();
-        }
-        rows
-    });
-    assert_eq!(legacy_rows, open + recent);
-    assert_eq!(batched_rows, legacy_rows);
-    let longest = |holds: &[crate::db::connection_mutex::Hold]| {
-        holds
-            .iter()
-            .map(|hold| hold.held)
-            .max()
-            .unwrap_or(Duration::ZERO)
-    };
-    println!(
-        "inventory over {total} tasks ({metadata_bytes} B metadata each), {} shown: \
-         whole-table query held the connection {:?} in 1 hold; \
-         indexed ids + batches held it at most {:?} over {} holds",
-        legacy_rows,
-        longest(&legacy),
-        longest(&batched),
-        batched.len()
-    );
-}
-
-#[test]
-#[ignore = "seeds about 900 MB; run on its own with --ignored --nocapture"]
-fn measure_operator_inventory_holds_over_200k_tasks() {
-    measure_inventory_holds(200_000, 444, 500, 4_400);
-}
-
-/// Drops the operating system's cached pages of `path` (Linux only; elsewhere
-/// the measurement runs warm), so the next read comes from the disk.
-fn evict_page_cache(path: &std::path::Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let Ok(file) = std::fs::File::open(path) else {
-            return false;
-        };
-        let _ = file.sync_all();
-        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) == 0 }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-/// How long building `idx_bash_tasks_completed_at` takes on a 200,000-task
-/// table with 4.4 kB of metadata per task, from a cold and a warm page cache.
-#[test]
-#[ignore = "seeds about 900 MB; run on its own with --ignored --nocapture"]
-fn measure_completion_index_build_over_200k_tasks() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("aft.db");
-    {
-        let conn = crate::db::open(&path).unwrap();
-        let metadata = format!("{{\"padding\":\"{}\"}}", "x".repeat(4_400));
-        let tx = conn.unchecked_transaction().unwrap();
-        for index in 0..200_000 {
-            let completed = if index % 450 == 0 { None } else { Some(1) };
-            upsert_bash_task(&tx, &row(index, completed, metadata.clone())).unwrap();
-        }
-        tx.commit().unwrap();
-        conn.execute_batch("DROP INDEX IF EXISTS idx_bash_tasks_completed_at")
-            .unwrap();
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .unwrap();
-    }
-    let bytes = std::fs::metadata(&path).unwrap().len();
-    for (label, cold) in [("cold", true), ("warm", false)] {
-        let evicted = cold && evict_page_cache(&path);
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        let started = std::time::Instant::now();
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_bash_tasks_completed_at ON bash_tasks(completed_at)",
-        )
-        .unwrap();
-        let elapsed = started.elapsed();
-        println!(
-            "CREATE INDEX idx_bash_tasks_completed_at over 200000 tasks ({bytes} B file), {label} cache (evicted={evicted}): {elapsed:?}"
-        );
-        conn.execute_batch("DROP INDEX idx_bash_tasks_completed_at")
-            .unwrap();
-    }
 }
