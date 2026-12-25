@@ -1,27 +1,44 @@
 //! Settings files around a command. Nobody can see which process wrote a file,
 //! so AFT compares the settings folder before and after a command, and only for
-//! a command whose own text names that folder or a file in it.
+//! a command whose own text names that folder or a file in it. A command that
+//! names files is compared by those files alone: a change of another one while
+//! it runs is somebody else's.
 
 use super::*;
 
 /// More settings files than any computer has. A folder with more is left alone.
 pub(super) const MAX_FILES: usize = 1024;
 
-/// The settings folder before a command that names it, kept until the command
+/// The settings files that a command can have changed.
+pub(super) enum Files {
+    /// Every one in the settings folder.
+    All,
+    Named(BTreeSet<PathBuf>),
+}
+
+/// The settings files before a command that names them, kept until the command
 /// has ended. It lives in memory only, so a command that outlives this process
 /// gives no note.
 pub struct CommandWatch {
+    files: Files,
     folder: PathBuf,
     reporter: Arc<dyn Reporter>,
     description: Option<String>,
-    before: Mutex<Option<BTreeMap<PathBuf, Option<Checksum>>>>,
+    before: Mutex<Option<Contents>>,
 }
 
 impl CommandWatch {
+    fn look(&self) -> Option<Contents> {
+        match &self.files {
+            Files::All => look_at_all(&self.folder),
+            Files::Named(files) => Some(look_at(files.iter().cloned())),
+        }
+    }
+
     /// Look at the settings files. Call it right before the command can start.
     /// A later look replaces an earlier one.
     pub fn starts(&self) {
-        *lock(&self.before) = look_at_all(&self.folder);
+        *lock(&self.before) = self.look();
     }
 
     /// The command has ended: report each settings file that differs. Only the
@@ -30,7 +47,7 @@ impl CommandWatch {
         let Some(mut before) = lock(&self.before).take() else {
             return;
         };
-        let Some(after) = look_at_all(&self.folder) else {
+        let Some(after) = self.look() else {
             return;
         };
         let mut differing = Vec::new();
@@ -160,33 +177,49 @@ fn with_default(text: &str, name: &str, value: &str) -> String {
     written
 }
 
-/// Whether `path`, a place that a command names, is the settings folder or a
-/// file directly in it.
-fn names_settings(folder: &Path, path: &Path) -> bool {
-    let Some(folder_place) = real(folder) else {
-        return false;
+/// Which settings files to compare around a command that works on the places
+/// `used` and has the places `written` in its text. `None` if it names none.
+///
+/// A folder above the settings folder counts only as a place that the command
+/// works on: a lone `/` in a text is rarely a path.
+pub(super) fn named_files(folder: &Path, used: &[PathBuf], written: &[PathBuf]) -> Option<Files> {
+    let folder_place = real(folder)?;
+    let is_folder = |path: &Path| real(path).is_some_and(|place| same(&place, &folder_place));
+    let is_above = |path: &Path| {
+        real(path).is_some_and(|place| folder_place.ancestors().any(|above| same(&place, above)))
     };
-    real(path).is_some_and(|place| same(&place, &folder_place))
-        || path
-            .parent()
-            .and_then(real)
-            .is_some_and(|parent| same(&parent, &folder_place))
-        || settings_file(folder, path).is_some()
+    // The shell fills in such a name, so it can stand for any file.
+    let has_wildcard = |path: &Path| {
+        path.file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(['*', '?', '[', '$']))
+            && path.parent().is_some_and(is_folder)
+    };
+    if used.iter().any(|path| is_above(path))
+        || written.iter().any(|path| is_folder(path))
+        || used.iter().chain(written).any(|path| has_wildcard(path))
+    {
+        return Some(Files::All);
+    }
+    let files: BTreeSet<_> = used
+        .iter()
+        .chain(written)
+        .filter_map(|path| settings_file(folder, path))
+        .collect();
+    (!files.is_empty()).then_some(Files::Named(files))
 }
 
-/// Watch the settings files around the command that this call is about to
-/// start, if one of `places` is the settings folder or a file in it.
-pub fn expect_command<'a>(places: impl IntoIterator<Item = &'a Path>, description: Option<&str>) {
+/// Watch settings files around the command that this call is about to start, if
+/// it names any. `used` are the places that the command works on, and `written`
+/// the paths that are written anywhere in its text.
+pub fn expect_command(used: &[PathBuf], written: &[PathBuf], description: Option<&str>) {
     let Some(call) = current() else { return };
-    let watch = places
-        .into_iter()
-        .any(|place| names_settings(&call.folder, place))
-        .then(|| CommandWatch {
-            folder: call.folder.clone(),
-            reporter: call.reporter.clone(),
-            description: description.map(str::to_owned),
-            before: Mutex::default(),
-        });
+    let watch = named_files(&call.folder, used, written).map(|files| CommandWatch {
+        files,
+        folder: call.folder.clone(),
+        reporter: call.reporter.clone(),
+        description: description.map(str::to_owned),
+        before: Mutex::default(),
+    });
     *lock(&call.command) = watch;
 }
 

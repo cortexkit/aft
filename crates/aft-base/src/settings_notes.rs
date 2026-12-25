@@ -14,7 +14,7 @@
 //! Nothing here decides whether a write is allowed; that is
 //! [`crate::settings_approval`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -382,15 +382,33 @@ fn linked_settings_file(folder: &Path, path: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Every settings file with the checksum of its content, or `None` for a file
-/// that can't be read. `None` as a whole when the folder can't be listed.
-fn look_at_all(folder: &Path) -> Option<BTreeMap<PathBuf, Option<Checksum>>> {
+/// The checksum of each file that exists, or `None` for one that can't be read.
+type Contents = BTreeMap<PathBuf, Option<Checksum>>;
+
+fn look_at(files: impl IntoIterator<Item = PathBuf>) -> Contents {
+    let mut contents = Contents::new();
+    for path in files {
+        match read(&path) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                contents.insert(path, Some(checksum(&bytes)));
+            }
+            Err(_) => {
+                contents.insert(path, None);
+            }
+        }
+    }
+    contents
+}
+
+/// Every file in the settings folder. `None` when the folder can't be listed.
+fn look_at_all(folder: &Path) -> Option<Contents> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(BTreeMap::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Contents::new()),
         Err(_) => return None,
     };
-    let mut files = BTreeMap::new();
+    let mut files = Vec::new();
     for entry in entries {
         let path = entry.ok()?.path();
         if path.extension() != Some(OsStr::new("jsonc")) {
@@ -399,18 +417,9 @@ fn look_at_all(folder: &Path) -> Option<BTreeMap<PathBuf, Option<Checksum>>> {
         if files.len() == command::MAX_FILES {
             return None;
         }
-        match read(&path) {
-            // It went away between the listing and the look.
-            Ok(None) => {}
-            Ok(Some(bytes)) => {
-                files.insert(path, Some(checksum(&bytes)));
-            }
-            Err(_) => {
-                files.insert(path, None);
-            }
-        }
+        files.push(path);
     }
-    Some(files)
+    Some(look_at(files))
 }
 
 #[cfg(test)]

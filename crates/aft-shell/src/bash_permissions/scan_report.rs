@@ -147,8 +147,8 @@ thread_local! {
 }
 
 /// Run `scan`, a scan that asks a person, and also return the places that it
-/// checks, with their links followed. A name that a wildcard matched comes as
-/// its own place.
+/// checks, with their links followed. For a word with a wildcard these include
+/// the folder whose names it matches.
 pub fn places_of<T>(scan: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
     struct Restore(Option<Vec<PathBuf>>);
     impl Drop for Restore {
@@ -602,6 +602,7 @@ pub(super) fn leads_to(path: &Path, resolved: &Path) {
 /// The scan listed `folder` for a word with a wildcard, and will check
 /// `paths`: the fixed start of the word, and matches that a link leads away.
 pub(super) fn pattern(folder: &Path, paths: &[PathBuf]) {
+    note_place(folder);
     with(|report| {
         for path in paths {
             if path.starts_with(folder) {

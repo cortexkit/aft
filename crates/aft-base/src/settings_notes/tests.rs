@@ -1,3 +1,4 @@
+use super::command::{named_files, Files};
 use super::*;
 use crate::held_entry::HeldEntry;
 
@@ -249,10 +250,15 @@ fn settings_notes_follow_links() {
     }
 }
 
-/// Run a command that names the settings folder.
-fn run(f: &Fixture, before_start: impl FnOnce(), command: impl FnOnce()) -> Vec<Note> {
+/// Run a command that works on the places `used`.
+fn run(
+    f: &Fixture,
+    used: &[PathBuf],
+    before_start: impl FnOnce(),
+    command: impl FnOnce(),
+) -> Vec<Note> {
     let recording = f.record();
-    expect_command([f.folder.as_path()], Some("Tidy up"));
+    expect_command(used, &[], Some("Tidy up"));
     let watch = take_command().unwrap();
     assert!(take_command().is_none(), "it belongs to one command");
     drop(recording);
@@ -269,8 +275,10 @@ fn settings_notes_compare_the_folder_around_a_command() {
     let f = Fixture::new();
     let (changed, gone) = (f.file("aft.jsonc", "a"), f.file("gone.jsonc", "g"));
     f.file("same.jsonc", "s");
+    let folder = [f.folder.clone()];
     let notes = run(
         &f,
+        &folder,
         || std::fs::write(&changed, "by the person").unwrap(),
         || {
             std::fs::write(&changed, "b").unwrap();
@@ -292,24 +300,74 @@ fn settings_notes_compare_the_folder_around_a_command() {
             note("gone.jsonc", sum("g"), None),
         ]
     );
-    assert_eq!(run(&f, || {}, || {}), []);
+    assert_eq!(run(&f, &folder, || {}, || {}), []);
 }
 
 #[test]
-fn settings_watch_needs_the_folder_or_a_file_in_it() {
+fn settings_notes_compare_only_the_files_that_a_command_names() {
+    let f = Fixture::new();
+    let (named, other) = (f.file("aft.jsonc", "a"), f.file("other.jsonc", "o"));
+    let new = f.folder.join("new.jsonc");
+    let by_the_person = || {
+        std::fs::write(&other, "by the person").unwrap();
+    };
+    assert_eq!(run(&f, &[named.clone()], || {}, by_the_person), []);
+
+    // Both names of a move are places.
+    let notes = run(
+        &f,
+        &[named.clone(), new.clone()],
+        || std::fs::write(&other, "o").unwrap(),
+        || {
+            by_the_person();
+            std::fs::rename(&named, &new).unwrap();
+        },
+    );
+    let changed: Vec<_> = notes
+        .into_iter()
+        .map(|note| (note.path, note.before, note.after))
+        .collect();
+    assert_eq!(changed, [(new, None, sum("a")), (named, sum("a"), None)]);
+}
+
+#[test]
+fn settings_watch_takes_the_whole_folder_only_when_a_command_can_mean_it() {
     let f = Fixture::new();
     std::fs::create_dir(f.folder.join("nested")).unwrap();
-    let _recording = f.record();
-    let watched = |place: PathBuf| {
-        expect_command([place.as_path()], None);
-        take_command().is_some()
-    };
-    assert!(watched(f.folder.clone()));
-    assert!(watched(f.folder.join("aft.jsonc")));
-    assert!(watched(f.folder.join("missing.txt")));
-    assert!(!watched(f.folder.parent().unwrap().to_owned()));
-    assert!(!watched(f.folder.join("nested").join("aft.jsonc")));
-    assert!(!watched(f.elsewhere.join("aft.jsonc")));
+    let above = f.folder.parent().unwrap().to_owned();
+    #[derive(Debug, PartialEq)]
+    enum Watch {
+        Nothing,
+        Whole,
+        These(Vec<PathBuf>),
+    }
+    let watched =
+        |used: &[PathBuf], written: &[PathBuf]| match named_files(&f.folder, used, written) {
+            None => Watch::Nothing,
+            Some(Files::All) => Watch::Whole,
+            Some(Files::Named(files)) => Watch::These(files.into_iter().collect()),
+        };
+    let aft = f.folder.join("aft.jsonc");
+    for place in [&aft, &f.folder.join("*.jsonc"), &f.folder, &above] {
+        let expected = if *place == aft {
+            Watch::These(vec![aft.clone()])
+        } else {
+            Watch::Whole
+        };
+        assert_eq!(watched(&[place.clone()], &[]), expected, "{place:?}");
+    }
+    assert_eq!(watched(&[], &[aft.clone()]), Watch::These(vec![aft]));
+    assert_eq!(watched(&[], &[f.folder.join("$f.jsonc")]), Watch::Whole);
+    assert_eq!(watched(&[], &[f.folder.clone()]), Watch::Whole);
+    // Only written somewhere in the text, as the slash of a division is.
+    assert_eq!(watched(&[], &[above]), Watch::Nothing);
+    for place in [
+        f.folder.join("notes.txt"),
+        f.folder.join("nested").join("aft.jsonc"),
+        f.elsewhere.join("aft.jsonc"),
+    ] {
+        assert_eq!(watched(&[place], &[]), Watch::Nothing);
+    }
 }
 
 #[test]

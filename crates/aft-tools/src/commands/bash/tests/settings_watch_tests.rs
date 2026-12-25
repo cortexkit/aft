@@ -180,6 +180,40 @@ fn settings_watch_gives_no_note_without_a_change_or_without_a_name() {
     );
 }
 
+/// Someone else changes one file while a command runs that names another.
+#[test]
+fn settings_watch_leaves_out_a_file_that_the_command_does_not_name() {
+    let f = Fixture::new();
+    let settings = f.settings.display().to_string();
+    let go = f.project.join("go");
+    let wait = format!("while [ ! -e {} ]; do sleep 0.05; done", go.display());
+    let changed_meanwhile = |command: &str| {
+        let _ = std::fs::remove_file(&go);
+        std::fs::write(f.settings.join("other.jsonc"), "{}").unwrap();
+        let task = f.start(&format!("{command}; {wait}"), json!({"background": true}));
+        std::fs::write(f.settings.join("other.jsonc"), "by the person").unwrap();
+        std::fs::write(&go, "").unwrap();
+        f.wait(&task);
+        let notes = f.take();
+        notes.into_iter().map(|note| note.path).collect::<Vec<_>>()
+    };
+    for command in [
+        format!("cat {settings}/aft.jsonc"),
+        format!("python3 -c \"open('{settings}/aft.jsonc').read()\""),
+    ] {
+        assert_eq!(changed_meanwhile(&command), [""; 0], "{command}");
+    }
+    // This one can have changed any of them.
+    let whole = changed_meanwhile(&format!("cat {settings}/*.jsonc"));
+    assert_eq!(whole, [f.settings.join("other.jsonc")]);
+
+    // A move in the folder names both of its files.
+    let moved = format!("mv {settings}/aft.jsonc {settings}/new.jsonc");
+    let mut names = f.notes_of(&moved, json!({}));
+    names.sort();
+    assert_eq!(names, ["aft.jsonc", "new.jsonc"]);
+}
+
 #[test]
 fn settings_watch_starts_with_the_command() {
     let f = Fixture::new();

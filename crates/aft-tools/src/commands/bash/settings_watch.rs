@@ -45,7 +45,7 @@ pub(super) fn expect(ctx: &AppContext, params: &BashParams, command: &str, workd
     let project = project.as_deref().unwrap_or(workdir);
     // Nobody is asked here about a network folder, so none is looked at.
     let _shares = scan_report::network_share_scope(project);
-    let mut places = match found {
+    let used = match found {
         Some((read, places)) if read == command => places,
         _ => scan(params, command, project, workdir),
     };
@@ -56,13 +56,10 @@ pub(super) fn expect(ctx: &AppContext, params: &BashParams, command: &str, workd
             .into_iter()
             .map(|target| target.path)
     };
-    places.extend(written(None));
+    let mut in_text: Vec<PathBuf> = written(None).collect();
     // Any word can be a relative path, so only a file that exists counts.
-    places.extend(written(Some(workdir)).filter(|path| !withheld(path) && path.exists()));
-    settings_notes::expect_command(
-        places.iter().map(PathBuf::as_path),
-        params.description.as_deref(),
-    );
+    in_text.extend(written(Some(workdir)).filter(|path| !withheld(path) && path.exists()));
+    settings_notes::expect_command(&used, &in_text, params.description.as_deref());
 }
 
 /// The places that a command names when no permission scan has read it.
