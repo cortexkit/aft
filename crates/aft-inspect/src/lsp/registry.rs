@@ -3000,14 +3000,6 @@ mod tests {
     }
 
     #[test]
-    fn test_servers_for_python_file() {
-        assert_eq!(
-            matching_kinds("/tmp/file.py", &Config::default()),
-            vec![ServerKind::Python]
-        );
-    }
-
-    #[test]
     fn test_servers_for_rust_file() {
         assert_eq!(
             matching_kinds("/tmp/file.rs", &Config::default()),

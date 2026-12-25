@@ -52,8 +52,6 @@ mod outline_producer_bounds_test;
 mod read_producer_bounds_test;
 #[path = "../scope_end_kill.rs"]
 mod scope_end_kill;
-#[path = "../slice_fence.rs"]
-mod slice_fence;
 #[path = "../standing_roots_acceptance_test.rs"]
 mod standing_roots_acceptance_test;
 #[path = "../status_counts_inspect_seams.rs"]

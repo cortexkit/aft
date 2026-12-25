@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -18,7 +18,6 @@ struct Fixture {
     offset_cases: Vec<OffsetCase>,
     invalid_offsets: Vec<Value>,
     invalid_top_k: Value,
-    continuity: ContinuityFixture,
     allowed_surface_runtime_edits: Vec<String>,
 }
 
@@ -32,45 +31,6 @@ struct OffsetCase {
     expected_last: Option<String>,
     #[serde(default)]
     expected_empty: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct ContinuityFixture {
-    disclosure: String,
-    before_token: String,
-    after_token_same_index_component: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct SurfaceContinuityKey {
-    project_root: PathBuf,
-    normalized_query: String,
-    include_tests: bool,
-    top_k: usize,
-}
-
-#[derive(Default)]
-struct SurfaceContinuity {
-    sessions: HashMap<String, HashMap<SurfaceContinuityKey, String>>,
-}
-
-impl SurfaceContinuity {
-    fn render(
-        &mut self,
-        session: &str,
-        key: SurfaceContinuityKey,
-        generation: &str,
-        page: &str,
-        disclosure: &str,
-    ) -> String {
-        let session_map = self.sessions.entry(session.to_string()).or_default();
-        let previous = session_map.insert(key, generation.to_string());
-        if previous.as_deref().is_some_and(|token| token != generation) {
-            format!("{disclosure}\n{page}")
-        } else {
-            page.to_string()
-        }
-    }
 }
 
 fn fixture() -> Fixture {
@@ -112,19 +72,6 @@ fn backend() -> BlockBuilder {
         vec![lane],
     )
     .expect("surface backend")
-}
-
-fn continuity_key(root: &str, query: &str) -> SurfaceContinuityKey {
-    SurfaceContinuityKey {
-        project_root: PathBuf::from(root),
-        normalized_query: query
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase(),
-        include_tests: false,
-        top_k: 10,
-    }
 }
 
 fn workspace_root() -> PathBuf {
@@ -186,133 +133,6 @@ fn every_agent_surface_preserves_boundary_rejections() {
     assert_eq!(error.code(), "invalid_request");
     assert_eq!(error.field(), "topK");
     assert!(error.to_string().contains("MAX_TOP_K"));
-}
-
-#[test]
-fn surface_generation_continuity_is_session_query_and_project_isolated() {
-    let fixture = fixture();
-    let mut continuity = SurfaceContinuity::default();
-    let key = continuity_key("/project/a", "same query");
-
-    let first_a = continuity.render(
-        "session-a",
-        key.clone(),
-        &fixture.continuity.before_token,
-        "a-page-0",
-        &fixture.continuity.disclosure,
-    );
-    let first_b = continuity.render(
-        "session-b",
-        key.clone(),
-        &fixture.continuity.before_token,
-        "b-page-0",
-        &fixture.continuity.disclosure,
-    );
-    let changed_a = continuity.render(
-        "session-a",
-        key.clone(),
-        &fixture.continuity.after_token_same_index_component,
-        "a-page-1",
-        &fixture.continuity.disclosure,
-    );
-    let stable_a = continuity.render(
-        "session-a",
-        key,
-        &fixture.continuity.after_token_same_index_component,
-        "a-page-2",
-        &fixture.continuity.disclosure,
-    );
-
-    assert_eq!(first_a, "a-page-0");
-    assert_eq!(first_b, "b-page-0");
-    assert_eq!(
-        changed_a,
-        format!("{}\na-page-1", fixture.continuity.disclosure)
-    );
-    assert_eq!(stable_a, "a-page-2");
-
-    let query_one = continuity.render(
-        "interleaved",
-        continuity_key("/project/a", "query one"),
-        "query-one-generation",
-        "one",
-        &fixture.continuity.disclosure,
-    );
-    let query_two = continuity.render(
-        "interleaved",
-        continuity_key("/project/a", "query two"),
-        "query-two-generation",
-        "two",
-        &fixture.continuity.disclosure,
-    );
-    let query_one_again = continuity.render(
-        "interleaved",
-        continuity_key("/project/a", "  QUERY   one "),
-        "query-one-generation",
-        "one-again",
-        &fixture.continuity.disclosure,
-    );
-    assert_eq!(
-        (query_one, query_two, query_one_again),
-        ("one".into(), "two".into(), "one-again".into())
-    );
-
-    let root_one = continuity.render(
-        "roots",
-        continuity_key("/project/a", "root query"),
-        "root-a-generation",
-        "root-a",
-        &fixture.continuity.disclosure,
-    );
-    let root_two = continuity.render(
-        "roots",
-        continuity_key("/project/b", "root query"),
-        "root-b-generation",
-        "root-b",
-        &fixture.continuity.disclosure,
-    );
-    assert_eq!((root_one, root_two), ("root-a".into(), "root-b".into()));
-}
-
-#[test]
-fn continuity_survives_restart_and_compares_the_whole_opaque_token() {
-    let fixture = fixture();
-    assert_ne!(
-        fixture.continuity.before_token,
-        fixture.continuity.after_token_same_index_component
-    );
-    let mut continuity = SurfaceContinuity::default();
-    let key = continuity_key("/project/a", "restart query");
-    assert_eq!(
-        continuity.render(
-            "restart-session",
-            key.clone(),
-            &fixture.continuity.before_token,
-            "old-order-page",
-            &fixture.continuity.disclosure,
-        ),
-        "old-order-page"
-    );
-
-    let first_after_restart = continuity.render(
-        "restart-session",
-        key.clone(),
-        &fixture.continuity.after_token_same_index_component,
-        "new-order-page",
-        &fixture.continuity.disclosure,
-    );
-    let second_after_restart = continuity.render(
-        "restart-session",
-        key,
-        &fixture.continuity.after_token_same_index_component,
-        "next-new-order-page",
-        &fixture.continuity.disclosure,
-    );
-    assert_eq!(
-        first_after_restart,
-        format!("{}\nnew-order-page", fixture.continuity.disclosure)
-    );
-    assert_eq!(second_after_restart, "next-new-order-page");
 }
 
 #[test]

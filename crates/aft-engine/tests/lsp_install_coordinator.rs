@@ -54,34 +54,6 @@ fn project(file: &str) -> (tempfile::TempDir, PathBuf) {
     (temp, root)
 }
 
-#[test]
-#[ignore = "manual rebind timing"]
-fn measure_100_lsp_rebinds() {
-    let (_project, root) = project("main.py");
-    for entry in 0..199 {
-        let dir = root.join(format!("dir-{entry}"));
-        fs::create_dir(&dir).unwrap();
-        fs::write(dir.join("fixture.txt"), "fixture\n").unwrap();
-    }
-    let installer =
-        InstallCoordinator::start(None, Installers::default, PASS_WINDOW, Arc::new(now));
-    let state = installer.handle();
-    let rebind = || {
-        let ticket = installer.bind(root.clone()).unwrap();
-        snapshot(&state, &ticket);
-        installer.unbind(root.clone());
-    };
-    rebind();
-    let start = Instant::now();
-    for _ in 0..100 {
-        rebind();
-    }
-    eprintln!(
-        "100 settled rebinds of a 200-directory fixture: {:?}",
-        start.elapsed()
-    );
-}
-
 fn discovery_coordinator() -> Coordinator {
     Coordinator::new(
         Arc::new(InstallerStateWriter::new()),

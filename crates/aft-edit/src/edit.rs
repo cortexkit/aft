@@ -2831,8 +2831,6 @@ fn write_format_validate_impl(
         .warnings;
     drop(file_locks);
     crate::tool_progress::report();
-    #[cfg(any(test, feature = "test-support"))]
-    let admission_extended = after_syntax.map(|_| std::time::Instant::now());
     drop(write_phase);
 
     // Step 2: Format (before validate so we validate the formatted content)
@@ -2958,12 +2956,6 @@ fn write_format_validate_impl(
         false
     };
     if let Some(after_syntax) = after_syntax {
-        #[cfg(any(test, feature = "test-support"))]
-        BATCH_SYNTAX_HOLD_TIMES.with(|times| {
-            if let Some(times) = times.borrow_mut().as_mut() {
-                times.push(admission_extended.unwrap().elapsed());
-            }
-        });
         after_syntax();
     }
 
@@ -3313,9 +3305,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) static BEFORE_SYNTAX_ROLLBACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) static BATCH_SYNTAX_HOLD_TIMES: std::cell::RefCell<Option<Vec<std::time::Duration>>> =
         const { std::cell::RefCell::new(None) };
 }
 

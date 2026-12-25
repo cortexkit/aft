@@ -5716,13 +5716,6 @@
       "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
     },
     {
-      "path": "packages/pi-plugin/src/__tests__/bridge.test.ts",
-      "token": "filePath",
-      "location": "file-level",
-      "class": "compatibility-fixture",
-      "reason": "The fixture submits or asserts a retired input spelling at a compatibility boundary."
-    },
-    {
       "path": "packages/pi-plugin/src/__tests__/e2e/bash.test.ts",
       "token": "filePath",
       "location": "file-level",

@@ -5833,7 +5833,6 @@ mod tests {
         assert!(response.success, "{}", response.data);
         super::drain_deferred_configure_maintenance(&ctx);
         assert!(!storage.path().join("views").exists());
-        assert!(true);
         assert!(ctx.build_status_snapshot().get("views").is_none());
         assert!(
             serde_json::to_value(ctx.try_health_snapshot(project.path()))
@@ -9049,13 +9048,11 @@ mod tests {
             assert!(!ctx.config().indexes.trigram);
             assert!(!ctx.config().indexes.semantic);
             assert!(!ctx.config().indexes.callgraph);
-            assert!(!false);
             assert!(ctx.semantic_index_rx().lock().is_none());
             assert!(
                 ctx.data_checkout().is_none(),
                 "broad root must bind no checkout"
             );
-            assert!(true);
             assert!(crate::parent_search::session_for_root(root).is_none());
             assert!(!ctx.watcher_runtime_active());
         };
@@ -10564,129 +10561,6 @@ mod tests {
         );
         assert_eq!(ctx.watcher_registry_count(), 1);
         ctx.stop_watcher_runtime();
-    }
-
-    /// Manual bind-path benchmark with a 5,120-source-file, 64-package repository.
-    /// Run with:
-    /// `cargo test --release -p agent-file-tools configure_bind_path_measurement -- --ignored --nocapture`
-    #[test]
-    #[ignore = "manual configure bind-path measurement"]
-    fn configure_bind_path_measurement() {
-        const RUNS: usize = 21;
-        const PACKAGES: usize = 64;
-        const FILES_PER_PACKAGE: usize = 80;
-
-        fn median(samples: &mut [Duration]) -> Duration {
-            samples.sort_unstable();
-            samples[samples.len() / 2]
-        }
-
-        let _env_guard = configure_env_lock();
-        let _git_env = crate::test_env::hermetic_git_env_guard();
-        let _disable_watcher = EnvVarGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "1");
-        let fixture = tempfile::tempdir().unwrap();
-        let storage = tempfile::tempdir().unwrap();
-        init_git_fixture(fixture.path());
-        std::fs::create_dir_all(fixture.path().join(".cortexkit")).unwrap();
-        std::fs::write(
-            fixture.path().join(".cortexkit/aft.jsonc"),
-            r#"{
-                // A representative project config is reparsed by every bind.
-                "format_on_edit": false,
-                "validate_on_edit": "syntax",
-                "formatter": {"typescript": "biome", "rust": "rustfmt"},
-                "checker": {"typescript": "biome", "rust": "cargo"},
-                "indexes": { "trigram": false, "semantic": false, "callgraph": false },
-                "inspect": {
-                    "enabled": false,
-                    "duplicates": {
-                        "expected_mirrors": [
-                            ["packages/opencode-plugin/**", "packages/pi-plugin/**"],
-                            ["packages/npm/darwin-*/**", "packages/npm/linux-*/**"]
-                        ]
-                    }
-                },
-                "backup": {"enabled": true, "max_depth": 20, "max_file_size": 1048576}
-            }"#,
-        )
-        .unwrap();
-        for package in 0..PACKAGES {
-            let package_root = fixture
-                .path()
-                .join("packages")
-                .join(format!("pkg-{package:02}"));
-            let source_root = package_root.join("src");
-            std::fs::create_dir_all(&source_root).unwrap();
-            std::fs::write(
-                package_root.join("package.json"),
-                format!(r#"{{"name":"@fixture/pkg-{package:02}","version":"1.0.0"}}"#),
-            )
-            .unwrap();
-            for file in 0..FILES_PER_PACKAGE {
-                std::fs::write(
-                    source_root.join(format!("module-{file:03}.ts")),
-                    format!("export const value{file} = {file};\n"),
-                )
-                .unwrap();
-            }
-        }
-
-        let params = json!({
-            "project_root": fixture.path(),
-            "harness": "opencode",
-            "storage_dir": storage.path(),
-        });
-        let measure_cold_bind = |session: &str| {
-            let ctx = test_context();
-            let req = configure_request_with_session(params.clone(), session);
-            let started = Instant::now();
-            let response = handle_configure_for_test(&req, &ctx);
-            let pre_ack = started.elapsed();
-            assert!(response.success, "cold configure failed: {response:?}");
-            ctx.mark_subc_bound();
-            let started = Instant::now();
-            super::drain_deferred_configure_maintenance(&ctx);
-            (pre_ack, started.elapsed())
-        };
-        let mut optimized_cold_pre_ack = Vec::with_capacity(RUNS);
-        let mut optimized_cold_post_ack = Vec::with_capacity(RUNS);
-        for run in 0..RUNS {
-            let (pre_ack, post_ack) = measure_cold_bind(&format!("cold-{run}"));
-            optimized_cold_pre_ack.push(pre_ack);
-            optimized_cold_post_ack.push(post_ack);
-        }
-
-        let ctx = test_context();
-        let initial = configure_request_with_session(params.clone(), "warm-initial");
-        assert!(handle_configure_for_test(&initial, &ctx).success);
-        ctx.mark_subc_bound();
-        super::drain_deferred_configure_maintenance(&ctx);
-        let measure_warm_bind = |req: &RawRequest| {
-            let started = Instant::now();
-            let response = handle_configure_for_test(req, &ctx);
-            let pre_ack = started.elapsed();
-            assert!(response.success, "warm configure failed: {response:?}");
-            let started = Instant::now();
-            super::drain_deferred_configure_maintenance(&ctx);
-            (pre_ack, started.elapsed())
-        };
-        let mut optimized_warm_pre_ack = Vec::with_capacity(RUNS);
-        let mut optimized_warm_post_ack = Vec::with_capacity(RUNS);
-        for run in 0..RUNS {
-            let request = configure_request_with_session(params.clone(), &format!("warm-{run}"));
-            let (pre_ack, post_ack) = measure_warm_bind(&request);
-            optimized_warm_pre_ack.push(pre_ack);
-            optimized_warm_post_ack.push(post_ack);
-        }
-
-        eprintln!(
-            "configure bind path: files={} packages={PACKAGES} runs={RUNS} cold_pre_ack_us={} cold_post_ack_us={} warm_pre_ack_us={} warm_post_ack_us={}",
-            PACKAGES * FILES_PER_PACKAGE,
-            median(&mut optimized_cold_pre_ack).as_micros(),
-            median(&mut optimized_cold_post_ack).as_micros(),
-            median(&mut optimized_warm_pre_ack).as_micros(),
-            median(&mut optimized_warm_post_ack).as_micros(),
-        );
     }
 
     #[cfg(test)]

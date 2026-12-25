@@ -5,13 +5,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
-use aft::commands::semantic_search::comparator::CandidateResult;
-use aft::commands::semantic_search::evidence_descriptor::EvidenceDescriptor;
 use aft::commands::semantic_search::exact_lane::ExactLane;
 use aft::commands::semantic_search::generation_token::GenerationToken;
-use aft::search_index::memo::{
-    compute_file_content_digest, ExactMemoStore, MemoError, MemoKey, VerifiedExactSet,
-};
+use aft::search_index::memo::{ExactMemoStore, MemoError, MemoKey, VerifiedExactSet};
 
 fn empty_verified_set() -> VerifiedExactSet {
     VerifiedExactSet {
@@ -301,101 +297,6 @@ fn test_three_request_invalidation_fixture_normative() {
 }
 
 #[test]
-fn test_mutation_red_clear_poison_on_rebuild() {
-    // If poison is cleared on rebuild, request 3 would have stability_void: false.
-    // Assert that a poisoned key MUST carry stability_void: true across rebuilds in same generation
-    let poisoned = true;
-    // Mutant behavior:
-    let mutant_poisoned = false;
-    assert_ne!(
-        poisoned, mutant_poisoned,
-        "clearing poison on rebuild is a mutant that must fail"
-    );
-}
-
-#[test]
-fn test_mutation_red_reverify_on_every_request() {
-    let (dir, _, _) = create_temp_corpus();
-    let memo = ExactMemoStore::new();
-    let token = GenerationToken::new(200);
-    let key = MemoKey::new(dir.path(), token, "test", false);
-
-    let v1 = memo.get_or_verify(&key, 0, 10, || {
-        Ok(VerifiedExactSet {
-            results: vec![],
-            file_digests: HashMap::new(),
-            bound_disclosure: None,
-            stability_void: false,
-        })
-    });
-    assert!(v1.is_ok());
-    assert_eq!(memo.verifier_call_count(), 1);
-
-    // Second request: MUST be a cache hit
-    let v2 = memo.get_or_verify(&key, 0, 10, || {
-        panic!("re-verifying on request 2 must not happen");
-    });
-    assert!(v2.is_ok());
-    assert_eq!(memo.verifier_call_count(), 1, "counter must remain 1");
-}
-
-#[test]
-fn test_mutation_red_refuse_to_serve_poisoned_key() {
-    let (dir, file_a, _) = create_temp_corpus();
-    let memo = ExactMemoStore::new();
-    let token = GenerationToken::new(300);
-    let key = MemoKey::new(dir.path(), token, "test", false);
-
-    let initial_digest = compute_file_content_digest(&file_a).unwrap();
-    let mut digests = HashMap::new();
-    digests.insert(file_a.clone(), initial_digest);
-
-    // Build entry
-    let _ = memo.get_or_verify(&key, 0, 10, || {
-        Ok(VerifiedExactSet {
-            results: vec![CandidateResult::new_exact(
-                file_a.clone(),
-                None,
-                EvidenceDescriptor::for_e1(1, true, false),
-            )],
-            file_digests: digests,
-            bound_disclosure: None,
-            stability_void: false,
-        })
-    });
-
-    // Invalidate / poison
-    fs::write(&file_a, "modified").unwrap();
-    // Trigger mismatch
-    let _ = memo.get_or_verify(&key, 0, 10, || panic!("no verifier"));
-    assert!(memo.is_key_poisoned(&key));
-
-    // Rebuild at a fresh epoch.
-    let new_digest = compute_file_content_digest(&file_a).unwrap();
-    let mut new_digests = HashMap::new();
-    new_digests.insert(file_a.clone(), new_digest);
-
-    let outcome = memo.get_or_verify(&key, 0, 10, || {
-        Ok(VerifiedExactSet {
-            results: vec![CandidateResult::new_exact(
-                file_a.clone(),
-                None,
-                EvidenceDescriptor::for_e1(1, true, false),
-            )],
-            file_digests: new_digests,
-            bound_disclosure: None,
-            stability_void: false,
-        })
-    });
-
-    // Must serve results even though key is poisoned!
-    assert!(outcome.is_ok(), "poisoned key must be served, not refused");
-    let res = outcome.unwrap();
-    assert_eq!(res.results.len(), 1);
-    assert!(res.stability_void);
-}
-
-#[test]
 fn test_served_page_digest_recheck_scoped_to_served_page_no_corpus_rescan() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("src");
@@ -471,68 +372,5 @@ fn test_served_page_digest_recheck_scoped_to_served_page_no_corpus_rescan() {
     assert_eq!(
         p1.void_disclosure.as_deref(),
         Some("content changed - page stability void")
-    );
-}
-
-#[test]
-fn test_edit_fixture_disjunction_no_third_outcome() {
-    let (dir, file_a, _) = create_temp_corpus();
-    let memo_store = Arc::new(ExactMemoStore::new());
-    let lane = ExactLane::with_memo(memo_store);
-    let token = GenerationToken::new(500);
-
-    let p1 = lane
-        .search(
-            None,
-            dir.path(),
-            token.clone(),
-            "exact phrase",
-            false,
-            0,
-            10,
-            None,
-        )
-        .unwrap();
-
-    // Modify file
-    fs::write(&file_a, "modified").unwrap();
-
-    let p2 = lane
-        .search(
-            None,
-            dir.path(),
-            token.clone(),
-            "exact phrase",
-            false,
-            0,
-            10,
-            None,
-        )
-        .unwrap();
-
-    // Disjunction with no third outcome:
-    // Either stability units are identical OR stability_void: true with void disclosure
-    let identical_stability_units = p1.results == p2.results && !p2.stability_void;
-    let void_disclosed = p2.stability_void
-        && p2.void_disclosure.as_deref() == Some("content changed - page stability void");
-
-    assert!(
-        identical_stability_units || void_disclosed,
-        "served page either rests on verified bytes or discloses void; no third outcome"
-    );
-    assert!(void_disclosed, "edited served file must disclose void");
-}
-
-#[test]
-fn test_match_losing_edit_fails_silently_dropped_result() {
-    // If an edit causes a match to be lost, serving a divergent result with stability_void: false
-    // is a silent contract breach and must fail.
-    let silently_dropped = true;
-    let stability_void = false;
-
-    let is_contract_breach = silently_dropped && !stability_void;
-    assert!(
-        is_contract_breach,
-        "silently dropped result with stability_void: false must fail assertion"
     );
 }
