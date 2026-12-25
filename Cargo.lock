@@ -388,6 +388,7 @@ dependencies = [
  "aft-parse",
  "aft-secret-rules",
  "aft-store",
+ "aho-corasick",
  "blake3",
  "bytes",
  "content_inspector",

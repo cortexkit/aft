@@ -192,6 +192,28 @@ pub fn contains_all_content_tokens(text: &str, tokens: &[String]) -> bool {
     false
 }
 
+/// Finds any of `tokens` in a text, whatever the case of its ASCII letters.
+/// A search asks for the same tokens in file after file, so each thread keeps
+/// the finder it built last. `None` for a word list too large to build one,
+/// which takes many megabytes.
+fn token_finder(tokens: &[String]) -> Option<aho_corasick::AhoCorasick> {
+    type Last = Option<(Vec<String>, aho_corasick::AhoCorasick)>;
+    thread_local! {
+        static LAST: std::cell::RefCell<Last> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| {
+        if let Some((_, finder)) = last.as_ref().filter(|(built, _)| built == tokens) {
+            return Some(finder.clone());
+        }
+        let finder = aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(tokens)
+            .ok()?;
+        *last = Some((tokens.to_vec(), finder.clone()));
+        Some(finder)
+    })
+}
+
 /// Find the narrowest all-token window of at most three source lines. Tracking
 /// the most recent line for each token avoids rejoining overlapping windows;
 /// identifier matches cannot span the newline separators used by those windows.
@@ -204,7 +226,23 @@ pub fn minimum_content_token_window(text: &str, tokens: &[String]) -> Option<usi
         .map(|token| (token.as_str(), None::<usize>))
         .collect::<HashMap<_, _>>();
     let mut best = None;
-    for (line_index, line) in text.lines().enumerate() {
+    // A window can only become complete or narrower on a line that holds a
+    // token, so every other line is skipped. The finder sees plain text;
+    // whether a hit is a whole word is decided by the identifier regex below.
+    let finder = token_finder(tokens)?;
+    let bytes = text.as_bytes();
+    let mut line_index = 0;
+    let mut line_start = 0;
+    let mut from = 0;
+    while let Some(hit) = finder.find(aho_corasick::Input::new(text).range(from..)) {
+        let skipped = &bytes[line_start..hit.start()];
+        if let Some(newline) = memchr::memrchr(b'\n', skipped) {
+            line_index += memchr::memchr_iter(b'\n', skipped).count();
+            line_start += newline + 1;
+        }
+        let line_end = memchr::memchr(b'\n', &bytes[hit.start()..])
+            .map_or(text.len(), |length| hit.start() + length);
+        let line = &text[line_start..line_end];
         #[cfg(any(test, feature = "test-support"))]
         aft_base::search_hot_path_measurements::record(|counts| counts.token_lines_scanned += 1);
         for found in IDENTIFIER_TOKEN_RE.find_iter(line) {
@@ -229,6 +267,11 @@ pub fn minimum_content_token_window(text: &str, tokens: &[String]) -> Option<usi
                     return best;
                 }
             }
+        }
+        // The next line starts after this one's newline.
+        from = line_end + 1;
+        if from > text.len() {
+            break;
         }
     }
     best
@@ -1272,6 +1315,7 @@ mod hot_path_tests {
     fn minimum_window_does_not_allocate_per_overlapping_window() {
         let tokens = vec!["alpha".to_string(), "beta".to_string()];
         let text = format!("alpha\n{}beta\n", "unrelated\n".repeat(1000));
+        // Builds this thread's finder for the tokens.
         minimum_content_token_window("warmup", &tokens);
         let (actual, allocations) =
             aft_base::test_allocations::count(|| minimum_content_token_window(&text, &tokens));

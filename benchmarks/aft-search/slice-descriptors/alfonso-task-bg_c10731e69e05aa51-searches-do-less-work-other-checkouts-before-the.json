@@ -1,0 +1,20 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-index/src/query_shape.rs",
+    "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/search_state/request_files.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane/fallback_files.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/split_query.rs"
+  ],
+  "note": "Searches do less work for the same answers: one UTF-8 check per file, no unused caller notes, the proximity check visits only lines with a query word, one file rank per grep, stored symbols instead of a parse for another checkout, one walk per search without a text index. Under file_access.outside_project allow, another checkout is answered from its index as with a saved grant. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
+}
