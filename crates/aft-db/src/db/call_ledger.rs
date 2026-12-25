@@ -1464,7 +1464,7 @@ pub fn ack(conn: &Connection, custodian: &str, through: u64) -> rusqlite::Result
 /// holds that position back. Without its result, such a call would wait forever.
 ///
 /// So the ledger can grow far beyond one session's bound. Past the custodian's
-/// newest [`PAYLOADS_KEPT_MAX`] rows, a result keeps only its outcome, which
+/// newest [`PAYLOADS_KEPT_MAX`] numbers, a result keeps only its outcome, which
 /// still ends the call. Held-update payloads are cleared beyond
 /// [`UNACKED_RESULTS_MAX`].
 ///
@@ -1502,12 +1502,14 @@ fn enforce_retention_bounds(
     Ok(())
 }
 
-/// Reduces the rows that just moved past the custodian's newest `kept`. Each
-/// settle moves one, so two at a time also catch up with an older ledger.
+/// Reduces the rows that just moved past the custodian's newest `kept`
+/// numbers. Each settle moves one, so two at a time also catch up with an older
+/// ledger. Counting by number and not by row finds them with two index lookups.
 fn reduce_old_payloads(conn: &Connection, custodian: &str, kept: usize) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
-        "SELECT carrier,call_key,frame_type FROM call_ledger WHERE custodian=?1 AND seq IS NOT NULL
-         ORDER BY seq DESC LIMIT 2 OFFSET ?2",
+        "SELECT carrier,call_key,frame_type FROM call_ledger WHERE custodian=?1
+         AND seq <= (SELECT MAX(seq) FROM call_ledger WHERE custodian=?1) - ?2
+         ORDER BY seq DESC LIMIT 2",
     )?;
     let rows = stmt
         .query_map(params![custodian, bind_usize(kept)?], |row| {
