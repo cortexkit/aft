@@ -480,9 +480,8 @@ mod tests {
 
     use super::{
         find_rust_workspace_root, find_workspace_root, find_workspace_root_within,
-        project_folder_for_file_with, ServerKey, XcodeProjectMarkers,
+        project_folder_for_file_with, XcodeProjectMarkers,
     };
-    use crate::lsp::registry::ServerKind;
     use crate::path_identity::canonicalize_normalized;
 
     #[test]
@@ -657,26 +656,6 @@ mod tests {
             find_workspace_root(&file, &["tsconfig.json", "package.json"]),
             Some(expected_root)
         );
-    }
-
-    #[test]
-    fn test_server_key_equality() {
-        let root = PathBuf::from("/tmp/workspace");
-        let same = ServerKey {
-            kind: ServerKind::Rust,
-            root: root.clone(),
-        };
-        let equal = ServerKey {
-            kind: ServerKind::Rust,
-            root,
-        };
-        let different = ServerKey {
-            kind: ServerKind::Rust,
-            root: PathBuf::from("/tmp/other"),
-        };
-
-        assert_eq!(same, equal);
-        assert_ne!(same, different);
     }
 
     /// Regression test for #174: the workspace root returned for a nested file

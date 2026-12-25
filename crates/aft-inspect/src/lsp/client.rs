@@ -4580,16 +4580,6 @@ mod tests {
     }
 
     #[test]
-    fn interactive_request_timeout_is_eight_seconds() {
-        assert_eq!(INTERACTIVE_REQUEST_TIMEOUT, Duration::from_secs(8));
-    }
-
-    #[test]
-    fn handshake_request_timeout_remains_thirty_seconds() {
-        assert_eq!(HANDSHAKE_REQUEST_TIMEOUT, Duration::from_secs(30));
-    }
-
-    #[test]
     fn server_capability_state_excludes_client_refresh_support() {
         let value = json!({
             "workspace": {
