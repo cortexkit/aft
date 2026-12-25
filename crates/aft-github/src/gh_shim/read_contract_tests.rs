@@ -631,6 +631,21 @@ fn read_dispatch_failure_decodes_retryability_and_reason() {
     }
 }
 
+/// As Plexus recorded it: the person has not given the bot this permission.
+#[test]
+fn a_read_without_the_persons_permission_says_who_gives_it() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../../fixtures/gh_shim/bot-permission-not-given-v1/github-read.json"
+    ))
+    .unwrap();
+    let error = decode(&recorded["reply"]).unwrap_err();
+    assert_eq!(error.status(), REFUSAL_EXIT_STATUS);
+    assert_eq!(
+        error.message("bot"),
+        "read_dispatch_failed: Your GitHub bot doesn't have the permission for this yet (github.issue.get on org/repo). The person gives it on an approval card."
+    );
+}
+
 #[test]
 fn actions_log_invalid_response_needs_no_transmission() {
     let value = br#"{"error":{"code":"read_response_invalid","message":"invalid response body"}}"#;

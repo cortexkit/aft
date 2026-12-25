@@ -651,15 +651,25 @@ fn refusal_explanation_unknown_code_warns_about_rerunning_for_all_retry_metadata
     }
 }
 
+/// As Plexus recorded it, and once more after an earlier step went out.
 #[test]
 fn a_permission_the_person_has_not_given_names_no_operator() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json"
+    ))
+    .unwrap();
+    let sentence = "Plexus refused the bot write: bot_permission_not_given. Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card.";
+    let mut reply = recorded["reply"].clone();
     assert_eq!(
-        refusal_explanation(json!({"result": {
-            "status": "refused", "refusal_code": "bot_permission_not_given",
-            "transmission": "not_sent", "detail": {"message": "Plexus names the permission."},
-        }})),
-        "Plexus refused the bot write: bot_permission_not_given. Plexus names the permission. Nothing reached GitHub."
+        refusal_explanation(reply.clone()),
+        format!("{sentence} Nothing reached GitHub.")
     );
+    let result = reply["result"].as_object_mut().unwrap();
+    result.remove("transmission");
+    result.insert("legs_sent".into(), json!(["issue.comment"]));
+    let after_a_step = refusal_explanation(reply);
+    assert!(after_a_step.starts_with(sentence), "{after_a_step}");
+    assert!(!after_a_step.contains("Nothing"), "{after_a_step}");
 }
 
 #[test]
