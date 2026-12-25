@@ -366,6 +366,8 @@ pub(super) fn prepare_project_watcher(
     if ctx.root_too_broad() || file_watcher_disabled_for_test() {
         return None;
     }
+    // Every caller runs off the daemon's frame loop, so the walk may run here.
+    ctx.reload_given_up_ignore_rules();
     let mut extra_watch_paths = external_ignore_watch_paths(ctx, root_path);
     // Watch `<root>/.cortexkit/` directly as well, so an edit to the project
     // config file is seen even when the project ignores `.cortexkit` (the

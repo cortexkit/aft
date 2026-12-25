@@ -377,17 +377,13 @@ pub fn load_ignore_rules_if_unpublished(ctx: &AppContext) -> bool {
     if ctx.subc_unbound_quiesced() {
         return false;
     }
-    if ctx.heavy_root_work_allowed() {
-        ctx.rebuild_gitignore();
-    } else {
-        ctx.clear_gitignore();
-    }
+    ctx.load_missing_ignore_rules();
     true
 }
 
-/// Whether a watcher is running for this root with ignore rules that were
-/// never loaded, so the caller must queue [`load_ignore_rules_if_unpublished`]
-/// off its own thread.
+/// Whether this root has or awaits a watcher while its ignore rules are not
+/// loaded (never, or given up by eviction), so the caller must queue
+/// [`load_ignore_rules_if_unpublished`] off its own thread.
 pub fn ignore_rules_load_pending(ctx: &AppContext) -> bool {
     (ctx.watcher_runtime_active() || ctx.watcher_gap_pending()) && !ctx.gitignore_published()
 }
