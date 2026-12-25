@@ -50,7 +50,7 @@ on:
         type: string
         default: ''
       cache_write:
-        description: Allow saving and pruning shared CI caches
+        description: Allow saving shared CI caches
         type: boolean
         default: true
 
@@ -68,12 +68,6 @@ concurrency:
 
 env:
   CARGO_INCREMENTAL: "0"
-  # Keep the compiler cache server alive between build steps so its final
-  # statistics cover the whole job instead of a newly started daemon.
-  SCCACHE_IDLE_TIMEOUT: "0"
-  # Direct runs have no cache_write input. Only an explicit false disables
-  # writes on main, so the soak reuses caches without competing to save them.
-  SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' && 'READ_WRITE' || 'READ_ONLY' }}
   # Artifact names are shared across the caller's run, not scoped to each call.
   AFT_CI_ARTIFACT_PREFIX: ${{ inputs.soak_lane && format('{0}-', inputs.soak_lane) || '' }}
 
@@ -240,18 +234,17 @@ jobs:
         run: |
           python3 --version
           python3 scripts/test-ci-rust-quality.py
-          bash scripts/test-ci-sccache-start.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
           python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
-          python3 -m unittest discover -s scripts/lib -p test_ci_rustc_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
@@ -343,11 +336,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: unit-linux-task-scopes
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}
+          folder: linux-dev
       - name: Start the runner's systemd user manager
         shell: bash
         run: |
@@ -397,40 +389,20 @@ jobs:
     continue-on-error: true
     runs-on: ubuntu-22.04
     timeout-minutes: 25
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.100.1
-        id: rust
         with:
           components: rustfmt, clippy
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-      - name: Start compiler cache (fall back to uncached)
-        shell: bash
-        run: bash scripts/ci-sccache-start.sh
-      # Executables include the commit's build provenance. Never restore a
-      # fallback binary from another SHA or compiler, even with identical source.
-      - uses: actions/cache/restore@v4
-        id: release-binary
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          path: target/ci-storm/aft
-          key: search-quality-ci-storm-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ github.sha }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        if: steps.release-binary.outputs.cache-hit != 'true'
-        with:
-          prefix-key: aft-rust-v1
-          shared-key: linux-search-ci-storm-wasm
-          env-vars: ImageOS
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}
+          folder: linux-ci-storm
       # The scored benchmark uses the ci-storm profile (opt-level 3 like the
       # shipped profile, but no LTO and 16 codegen units), not the shipped
       # --release profile. Fat LTO with one codegen unit made this the longest
@@ -445,11 +417,7 @@ jobs:
       # 103 real-query rows, ranked_paths included, were byte-identical.
       # Shipped binaries are built by release.yml and stay fat LTO.
       - name: Build shared search-quality AFT
-        if: steps.release-binary.outputs.cache-hit != 'true'
         run: cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft
-        env:
-          # The measurement wrapper invokes sccache too; do not re-enable it after fallback.
-          RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER != '' && format('{0}/scripts/ci-rustc-cache.py', github.workspace) || '' }}
       - name: Verify search-quality executable can self-report
         run: target/ci-storm/aft --version
       - uses: ./.github/actions/upload-artifact-retry
@@ -458,34 +426,6 @@ jobs:
           path: target/ci-storm/aft
           if-no-files-found: error
           retention-days: 1
-
-      - name: Save exact search-quality executable on main
-        if: ${{ github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' && steps.release-binary.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: target/ci-storm/aft
-          key: ${{ steps.release-binary.outputs.cache-primary-key }}
-
-  rust-cache-prune:
-    name: Prune superseded Rust caches
-    # Swatinem saves in post-job steps. Wait for the producers to finish and
-    # keep cache deletion permission out of the build jobs.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && toJSON(inputs.cache_write) != 'false' }}
-    needs: [unit, unit-windows-arm64, unit-linux-task-scopes, e2e, search-quality-binary]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: write
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Prune superseded dependency and workspace caches
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/prune-rust-cache.py
 
   search-quality-gate:
     name: search-quality-gate

@@ -522,7 +522,7 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     self.assertEqual(rust["with"]["toolchain"], version)
                 for step in steps:
                     action = step.get("uses", "")
-                    if action.startswith(("dtolnay/rust-toolchain@", "mozilla-actions/sccache-action@", "Swatinem/rust-cache@")):
+                    if action.startswith("dtolnay/rust-toolchain@"):
                         self.assertNotIn("if", step)
                     if action == "./.github/actions/setup-bun":
                         self.assertEqual(step["with"]["no-cache"], "true")

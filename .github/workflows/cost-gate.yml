@@ -70,10 +70,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - name: Restore stored dependencies
+        uses: ./.github/actions/deps-cache-restore
         with:
-          shared-key: nightly-stress
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          folder: ${{ runner.os == 'Windows' && 'windows-x64-dev' || 'linux-dev' }}
       - name: Run original stress volumes
         shell: bash
         run: |
@@ -185,12 +185,6 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
-
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: nightly-cost-gate
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --features wasm-grammars --release -p agent-file-tools --quiet

@@ -1,0 +1,169 @@
+name: Dependency cache
+
+# Writes the folders of compiled third-party crates that the test jobs read
+# through .github/actions/deps-cache-restore: one per platform and build
+# profile, from main only. The repository's caches share 10 GB and GitHub
+# evicts the least recently read entry beyond that, so a folder holds no code
+# of this repository, and a new one replaces its predecessor.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - "**/Cargo.toml"
+      - .cargo/config.toml
+      # Everything that names the Rust version or decides what is stored.
+      - .github/workflows/dependency-cache.yml
+      - .github/actions/windows-unit-rust/**
+      - scripts/ci-deps-cache.py
+  schedule:
+    # Refill a folder that GitHub evicted, and check that main's test runs
+    # still get something out of the folders.
+    - cron: "40 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer commit's folders replace an older one's, so only the newest waits.
+concurrency:
+  group: dependency-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  save:
+    name: Store dependencies (${{ matrix.folder }})
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The older of the two Linux images in use. C code compiled on the
+          # newer one needs C library symbols that this one doesn't have.
+          - folder: linux-dev
+            os: ubuntu-22.04
+          - folder: linux-ci-storm
+            os: ubuntu-22.04
+          - folder: macos-dev
+            os: macos-26
+          - folder: windows-x64-dev
+            os: windows-2025
+          - folder: windows-x64-stage
+            os: windows-2025
+          - folder: windows-arm64-dev
+            os: windows-11-arm
+    env:
+      # The macOS and Windows runners run out of memory with more.
+      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'ubuntu') && '4' || '2' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - uses: ./.github/actions/windows-ci-defender
+        if: runner.os == 'Windows'
+      - uses: ./.github/actions/windows-ci-pagefile
+        if: runner.os == 'Windows'
+
+      - uses: ./.github/actions/windows-unit-rust
+        if: runner.os == 'Windows'
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: runner.os != 'Windows'
+
+      - name: Check CMake for wasm-grammars
+        shell: bash
+        run: bash scripts/check-cmake.sh
+
+      - id: key
+        shell: bash
+        env:
+          DEPS_FOLDER: ${{ matrix.folder }}
+        run: python scripts/ci-deps-cache.py key --folder "$DEPS_FOLDER"
+
+      - uses: actions/cache/restore@v4
+        id: stored
+        with:
+          path: target
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      # Compile every third-party crate the readers share with as little of our
+      # own code as possible. Test targets and the plain aft binary select
+      # different features of some crates, hence two commands.
+      - name: Compile third-party crates
+        if: steps.stored.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          DEPS_FOLDER: ${{ matrix.folder }}
+        run: |
+          set -euo pipefail
+          case "$DEPS_FOLDER" in
+            *-dev)
+              cargo test --locked --no-run --workspace --bins --test sandbox_launch_probe --features wasm-grammars,test-hooks
+              cargo build --locked -p agent-file-tools --features wasm-grammars
+              ;;
+            linux-ci-storm)
+              cargo build --locked --profile ci-storm -p agent-file-tools --bin aft --features wasm-grammars
+              cargo test --locked --no-run --profile ci-storm -p agent-file-tools --test sandbox_launch_probe --features wasm-grammars,test-hooks
+              ;;
+            windows-x64-stage)
+              cargo rustc --locked --profile stage -p agent-file-tools --bin aft --target x86_64-pc-windows-msvc --features wasm-grammars
+              ;;
+            *)
+              echo "::error::No build command for folder $DEPS_FOLDER"
+              exit 1
+              ;;
+          esac
+
+      - name: Drop our own crates
+        if: steps.stored.outputs.cache-hit != 'true'
+        shell: bash
+        run: python scripts/ci-deps-cache.py prune
+
+      - name: Delete the folder this one replaces
+        if: steps.stored.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPS_FOLDER: ${{ matrix.folder }}
+          DEPS_KEY: ${{ steps.key.outputs.key }}
+        run: python scripts/ci-deps-cache.py replace --folder "$DEPS_FOLDER" --key "$DEPS_KEY"
+
+      - uses: actions/cache/save@v4
+        if: ${{ github.ref == 'refs/heads/main' && steps.stored.outputs.cache-hit != 'true' }}
+        with:
+          path: target
+          key: ${{ steps.stored.outputs.cache-primary-key }}
+
+  health:
+    name: Stored dependencies still save time
+    # Red here means the last three main test runs compiled everything again.
+    # It is not part of Tests, so it never holds up a landing or a release.
+    if: ${{ github.event_name != 'push' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the last main test runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci-deps-cache.py health
