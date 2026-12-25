@@ -30,12 +30,24 @@ pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     // The folder is open only inside this step: Windows does not remove an
     // open folder.
     let renamed = temporary.child("file").and_then(|intermediate| {
-        source.rename_new(&intermediate)?;
-        let Err(error) = intermediate.rename_new(&destination) else {
-            return Ok(());
+        // On a file system without a rename that refuses to replace, this
+        // gives the file its new name first. If the old one then can't be
+        // removed, the source is still where it was.
+        if let Some(error) = source.publish_new(&intermediate)? {
+            let _ = intermediate.remove_file();
+            return Err(error);
+        }
+        let error = match intermediate.publish_new(&destination) {
+            Ok(None) => return Ok(()),
+            // The file has its new name, and the old one can only stay behind.
+            Ok(Some(_)) => {
+                let _ = intermediate.remove_file();
+                return Ok(());
+            }
+            Err(error) => error,
         };
-        Err(match intermediate.rename_new(&source) {
-            Ok(()) => error,
+        Err(match intermediate.publish_new(&source) {
+            Ok(_) => error,
             Err(restore_error) => io::Error::other(format!(
                 "{error}; restore failed: {restore_error}; source retained at {}",
                 intermediate.shown().display()
@@ -76,4 +88,23 @@ pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
     super::remote_links::check_entry(&source)?;
     source.rename_new(&destination)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn a_case_only_rename_works_without_an_exclusive_rename() {
+    use aft_base::cross_volume::NO_EXCLUSIVE_RENAME;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, destination) = (dir.path().join("readme.md"), dir.path().join("README.md"));
+    fs::write(&source, "text").unwrap();
+    NO_EXCLUSIVE_RENAME.set(true);
+    let renamed = rename(&source, &destination);
+    NO_EXCLUSIVE_RENAME.set(false);
+    renamed.unwrap();
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["README.md"]);
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "text");
 }

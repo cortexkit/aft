@@ -181,8 +181,13 @@ pub(crate) fn publish_place(from: &Place<'_>, to: &Place<'_>) -> io::Result<Opti
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn flagged_rename(from: &Place<'_>, to: &Place<'_>) -> io::Result<()> {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(errno) = UNSUPPORTED_RENAME.with(|slot| slot.take()) {
-        return Err(io::Error::from_raw_os_error(errno));
+    {
+        if let Some(errno) = UNSUPPORTED_RENAME.with(|slot| slot.take()) {
+            return Err(io::Error::from_raw_os_error(errno));
+        }
+        if NO_EXCLUSIVE_RENAME.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+        }
     }
     // SAFETY: both folders are open, and both names are NUL-terminated and
     // live through the call.
@@ -647,6 +652,9 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 thread_local! {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     static UNSUPPORTED_RENAME: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    /// Stands in for a file system that has no rename that refuses to replace.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub static NO_EXCLUSIVE_RENAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     static UNSUPPORTED_LINK: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     pub static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce() -> io::Result<()>>>> = const {
