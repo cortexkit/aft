@@ -1,6 +1,6 @@
 [package]
 name = "aft-shell"
-version = "0.74.0"
+version = "0.75.0"
 edition = "2021"
 description = "Shell execution and background tasks for Agent Foundational Toolkit"
 license = "MIT"
@@ -17,23 +17,24 @@ autotests = false
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 
 [features]
-test-support = ["aft-base/test-support", "aft-compress/test-support", "aft-db/test-support", "aft-edit/test-support", "aft-github/test-support", "aft-index/test-support", "aft-inspect/test-support", "aft-parse/test-support", "dep:tempfile", "dep:filetime", "aft-net/test-support"]
-test-timing-hooks = ["aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "aft-index/test-timing-hooks", "aft-inspect/test-timing-hooks", "aft-parse/test-timing-hooks"]
-test-hooks = ["aft-base/test-hooks", "aft-base/test-support", "aft-compress/test-support", "aft-db/test-hooks", "aft-db/test-support", "aft-edit/test-hooks", "aft-edit/test-support", "aft-github/test-hooks", "aft-github/test-support", "aft-index/test-hooks", "aft-index/test-support", "aft-inspect/test-hooks", "aft-inspect/test-support", "aft-parse/test-hooks", "aft-parse/test-support", "aft-net/test-hooks", "aft-net/test-support"]
+# Release builds for Windows carry the sandbox launcher in themselves. The
+# variable AFT_WINDOWS_LAUNCHER names its file while they compile.
+built-in-windows-launcher = []
+test-support = ["aft-base/test-support", "aft-compress/test-support", "aft-db/test-support", "aft-edit/test-support", "aft-github/test-support", "aft-parse/test-support", "dep:tempfile", "dep:filetime", "aft-net/test-support"]
+test-timing-hooks = ["aft-base/test-timing-hooks", "aft-db/test-timing-hooks", "aft-parse/test-timing-hooks"]
+test-hooks = ["aft-base/test-hooks", "aft-base/test-support", "aft-compress/test-support", "aft-db/test-hooks", "aft-db/test-support", "aft-edit/test-hooks", "aft-edit/test-support", "aft-github/test-hooks", "aft-github/test-support", "aft-parse/test-hooks", "aft-parse/test-support", "aft-net/test-hooks", "aft-net/test-support"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.74.0" }
-aft-net = { path = "../aft-net", version = "0.74.0" }
-aft-compress = { path = "../aft-compress", version = "0.74.0" }
-aft-db = { path = "../aft-db", version = "0.74.0" }
-aft-edit = { path = "../aft-edit", version = "0.74.0" }
-aft-github = { path = "../aft-github", version = "0.74.0" }
-aft-index = { path = "../aft-index", version = "0.74.0" }
-aft-inspect = { path = "../aft-inspect", version = "0.74.0" }
-aft-parse = { path = "../aft-parse", version = "0.74.0" }
-aft-store = { path = "../aft-store", version = "0.74.0" }
-aft-tokenizer = { path = "../aft-tokenizer", version = "0.74.0" }
-secret-rules = { path = "../secret-rules", version = "0.74.0", package = "aft-secret-rules" }
+aft-base = { path = "../aft-base", version = "0.75.0" }
+aft-net = { path = "../aft-net", version = "0.75.0" }
+aft-compress = { path = "../aft-compress", version = "0.75.0" }
+aft-db = { path = "../aft-db", version = "0.75.0" }
+aft-edit = { path = "../aft-edit", version = "0.75.0" }
+aft-github = { path = "../aft-github", version = "0.75.0" }
+aft-parse = { path = "../aft-parse", version = "0.75.0" }
+aft-store = { path = "../aft-store", version = "0.75.0" }
+aft-tokenizer = { path = "../aft-tokenizer", version = "0.75.0" }
+secret-rules = { path = "../secret-rules", version = "0.75.0", package = "aft-secret-rules" }
 async-nats = { version = "0.50", default-features = false, features = ["jetstream", "ring"] }
 base64 = "0.22"
 blake3 = "1"
@@ -106,11 +107,13 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 futures-util = "0.3"
-aft-base = { path = "../aft-base", version = "0.74.0", features = ["test-support"] }
-aft-net = { path = "../aft-net", version = "0.74.0", features = ["test-support"] }
-aft-db = { path = "../aft-db", version = "0.74.0", features = ["test-support"] }
-aft-github = { path = "../aft-github", version = "0.74.0", features = ["test-support"] }
-aft-inspect = { path = "../aft-inspect", version = "0.74.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
+aft-net = { path = "../aft-net", version = "0.75.0", features = ["test-support"] }
+aft-db = { path = "../aft-db", version = "0.75.0", features = ["test-support"] }
+aft-github = { path = "../aft-github", version = "0.75.0", features = ["test-support"] }
+# Tests only: the library must compile without waiting for these two.
+aft-index = { path = "../aft-index", version = "0.75.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.75.0", features = ["test-support"] }
 cortexkit-role-llm-runner = { version = "=0.10.72", features = ["test-vectors"] }
 cortexkit-role-tool-provider = { version = "=0.15.43", features = ["test-vectors"] }
 cortexkit-sandbox = { version = "=0.3.11", features = ["test-support"] }

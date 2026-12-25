@@ -270,6 +270,15 @@ fn tp2_same_major_uses_the_current_schema_and_existing_argument_refusals() {
         .message
         .starts_with("Argument \"futureArgument\" is not in the served schema."));
     assert_eq!(error.detail, Some(json!({"field":"futureArgument"})));
+
+    // This version's own catalog doesn't have it either, so a call made from
+    // that one sent it by mistake.
+    call.schema_pin = Some(
+        ToolMajorPin::new("read", &current.schema_digest, 1)
+            .encode()
+            .unwrap(),
+    );
+    assert_eq!(admit(&call).unwrap(), CallerRole::Head);
 }
 
 #[test]

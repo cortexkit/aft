@@ -7,6 +7,8 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use aft_base::lsp_install_state::{InstallerSnapshot, InstallerStateHandle};
+#[doc(hidden)]
+pub use aft_base::shell_format::format_retry_delay;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use lsp_types::notification::{
     DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
@@ -1226,18 +1228,6 @@ impl FailedSpawn {
             binary: binary.clone(),
             reason: format!("transient failure, {when}: {reason}"),
         }
-    }
-}
-
-/// A retry delay in whole seconds, rounded up so a pending retry never reads
-/// as "after 0s": `45s`, `2m`, `4m 30s`.
-#[doc(hidden)]
-pub fn format_retry_delay(delay: Duration) -> String {
-    let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
-    match (seconds / 60, seconds % 60) {
-        (0, seconds) => format!("{seconds}s"),
-        (minutes, 0) => format!("{minutes}m"),
-        (minutes, seconds) => format!("{minutes}m {seconds}s"),
     }
 }
 
@@ -9305,14 +9295,6 @@ mod transient_retry_tests {
         // Configuration changes still clear it, together with any backoff.
         assert_eq!(manager.clear_failed_spawns(), 1);
         assert!(manager.failure_to_replay(&key()).is_none());
-    }
-
-    #[test]
-    fn retry_delays_render_in_whole_seconds_rounded_up() {
-        assert_eq!(format_retry_delay(Duration::from_millis(1)), "1s");
-        assert_eq!(format_retry_delay(Duration::from_secs(45)), "45s");
-        assert_eq!(format_retry_delay(Duration::from_secs(120)), "2m");
-        assert_eq!(format_retry_delay(Duration::from_secs(270)), "4m 30s");
     }
 
     #[test]

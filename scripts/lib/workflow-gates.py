@@ -359,6 +359,19 @@ def only_fills_cache(workflow: dict[str, Any], steps: Any) -> bool:
     return isinstance(steps, list) and any(isinstance(s, dict) and is_cache_save(s) for s in steps)
 
 
+def landing_condition(condition: str) -> str:
+    """A job's condition without the part that lets main take over a train's result.
+
+    The guards compare the rest; TrainResultWorkflowTests in
+    test_workflow_gates.py covers the removed part for every job.
+    """
+    condition = condition.replace("(github.event_name != 'pull_request' && !inputs.reuse_train)",
+                                  "github.event_name != 'pull_request'")
+    condition = condition.replace(" && !inputs.reuse_train", "")
+    condition = condition.replace(" && needs.train-result.outputs.run_id == ''", "")
+    return condition.replace("!cancelled() && github", "github")
+
+
 def classify(condition: str) -> str | None:
     """ref = provably dead under trains, warn = depends on the landing path."""
     if "github.ref" in condition:
@@ -373,6 +386,15 @@ def classify(condition: str) -> str | None:
     if "github.event_name" in condition or "event_name ==" in condition:
         return "warn"
     return None
+
+
+def never_fails_the_run(job: dict[str, Any]) -> bool:
+    """A job that GitHub lets fail without turning the run red is not a check.
+
+    Its condition can't hide anything a train would have to prove first. The
+    conditions of its steps are still read.
+    """
+    return str(job.get("continue-on-error")).lower() == "true"
 
 
 def scan(path: str) -> tuple[list[str], list[str], str]:
@@ -397,7 +419,8 @@ def scan(path: str) -> tuple[list[str], list[str], str]:
             if not isinstance(job, dict):
                 continue
             steps = job.get("steps")
-            entries = [] if only_fills_cache(workflow, steps) else [("", job.get("if"))]
+            guards_nothing = only_fills_cache(workflow, steps) or never_fails_the_run(job)
+            entries = [] if guards_nothing else [("", job.get("if"))]
             if isinstance(steps, list):
                 entries += [
                     (step_label(s), s.get("if"))

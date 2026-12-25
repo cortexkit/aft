@@ -737,12 +737,15 @@ pub struct AccessPolicy {
 }
 
 /// The rule for paths outside a worker's checkout, given the person's
-/// setting. The setting counts for a worker as for its head: under `allow`, a
-/// path that a worker's file tool names passes without a question. Every
-/// worker's policy takes its rule from here, for file tools and for the folder
-/// questions of shell commands, so no other place decides it.
+/// setting. `allow` counts for main agents only: a worker still asks, and its
+/// head answers. Every worker's policy takes its rule from here, for file
+/// tools and for the folder questions of shell commands, so no other place
+/// decides it.
 fn worker_outside(setting: AccessDecision) -> AccessDecision {
-    setting
+    match setting {
+        AccessDecision::Allow => AccessDecision::Ask,
+        stricter => stricter,
+    }
 }
 
 fn worker_checkout_location(path: &Path, bases: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {

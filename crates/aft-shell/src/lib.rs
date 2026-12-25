@@ -21,6 +21,8 @@ pub mod bash_permissions;
 pub mod bash_rewrite;
 #[doc(hidden)]
 pub mod blocking_wait;
+#[cfg(any(test, all(windows, feature = "built-in-windows-launcher")))]
+mod built_in_launcher;
 pub mod exec_remote;
 #[doc(hidden)]
 pub mod gh_shim_worker_broker;
@@ -79,9 +81,10 @@ use aft_github::gh_shim_worker_endpoints;
 #[cfg(unix)]
 use aft_github::worker_jail_canary;
 use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
-use aft_index::list_surfaces;
+#[cfg(test)]
 use aft_index::{watcher_backend, watcher_filter};
-use aft_inspect::{inspect, lsp};
+#[cfg(all(test, unix))]
+use aft_inspect::lsp;
 use aft_net::secret;
 
 use bash_background::gh_ticket as gh_shim_ticket;

@@ -1,7 +1,35 @@
-use super::test_fixture::{event, git, repo, with_git_capture_budget};
+use super::test_fixture::{event, git, repo, with_git_capture_budget, FlushAnswer};
 use super::*;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use std::process::Command;
+
+/// The rules the engine passes to a journal, over the real watcher's filter.
+struct NativeRules<'a> {
+    root: &'a Path,
+    matcher: &'a crate::watcher_filter::SharedGitignore,
+}
+impl WatcherRules for NativeRules<'_> {
+    fn ignores(&self, path: &Path, is_dir: bool) -> bool {
+        crate::watcher_filter::watcher_path_is_ignored_by_matcher_with_kind(
+            self.matcher,
+            path,
+            self.root,
+            is_dir,
+        )
+    }
+    fn invalidates(&self, kind: &notify::EventKind) -> bool {
+        crate::watcher_filter::watcher_event_invalidates(kind)
+    }
+}
+
+/// The wait the engine passes to a capture, over the real flush marker.
+#[derive(Debug)]
+struct NativeFlush(Arc<crate::watcher_backend::flush::FlushControl>);
+impl WatcherFlush for NativeFlush {
+    fn wait(&self, root: &Path, deadline: Instant) -> bool {
+        self.0.wait(root, deadline)
+    }
+}
 
 fn filesystem_activity_lease() -> std::sync::MutexGuard<'static, ()> {
     // Keep quiet-project measurements separate from other large fixtures. The
@@ -25,7 +53,8 @@ fn capture_with_journal(
     // These tests check what the report says when git answers, not how fast
     // git starts; give the before-image capture an ample budget.
     let mut capture = with_git_capture_budget(Duration::from_secs(30), || {
-        Capture::begin(root.to_path_buf(), journal.clone(), mode, true)
+        let flush = Arc::new(FlushAnswer(true));
+        Capture::begin(root.to_path_buf(), journal.clone(), mode, true, flush)
     });
     if mode == BashChangedFiles::Diff {
         let config = crate::config::Config::default();
@@ -557,7 +586,13 @@ impl NativeWatcher {
                     if event.need_rescan() {
                         observed_journal.gap();
                     }
-                    observed_journal.event_for_root(&event, &observed_root, &observed_matcher);
+                    observed_journal.event_for_root(
+                        &event,
+                        &NativeRules {
+                            root: &observed_root,
+                            matcher: &observed_matcher,
+                        },
+                    );
                 }
             }
         });
@@ -575,14 +610,13 @@ impl NativeWatcher {
         }
     }
     fn capture(&self) -> Arc<Capture> {
-        let mut capture = Capture::begin(
+        Capture::begin(
             self.root.clone(),
             self.journal.clone(),
             BashChangedFiles::List,
             true,
-        );
-        Arc::get_mut(&mut capture).unwrap().flush = Some(self.counters.bash_flush.clone());
-        capture
+            Arc::new(NativeFlush(self.counters.bash_flush.clone())),
+        )
     }
     fn ready(&self) {
         // Quiet-project measurements begin after the native service has
@@ -657,9 +691,7 @@ fn bash_changed_files_production_marker_budget_reports_missing_ack() {
     let capture = Arc::get_mut(&mut capture).unwrap();
     // Nothing observes the marker, but a change already in the journal should
     // still appear in the report alongside the incomplete notice.
-    capture.flush = Some(Arc::new(
-        crate::watcher_backend::flush::FlushControl::default(),
-    ));
+    capture.flush = Arc::new(NativeFlush(Arc::default()));
     std::fs::write(root.path().join("observed.txt"), "contents").unwrap();
     event(
         &journal,
@@ -719,7 +751,7 @@ fn bash_changed_files_flush_timeout_and_remaining_call_budget() {
     let root = tempfile::tempdir().unwrap();
     let (journal, mut capture) = capture(root.path(), BashChangedFiles::List);
     let flush = Arc::new(crate::watcher_backend::flush::FlushControl::default());
-    Arc::get_mut(&mut capture).unwrap().flush = Some(flush.clone());
+    Arc::get_mut(&mut capture).unwrap().flush = Arc::new(NativeFlush(flush.clone()));
     let _budget = capture.budget(Some(Instant::now() + Duration::from_millis(20)));
     event(
         &journal,

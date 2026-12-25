@@ -6,7 +6,14 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import sys
+
+
+# Runs the macOS and Windows shards of the Rust tests on a pull request's head.
+# A train runs the same shards, so the train script cancels this workflow for
+# the heads it holds.
+ADVISORY = ".github/workflows/rust-pr-advisory.yml"
 
 
 def workflow_runs(pages: object, head: str) -> list[dict]:
@@ -58,8 +65,30 @@ def _created_at(run: dict) -> datetime | None:
     return stamp
 
 
+def tested_by_a_train(runs: list[dict], head: str, repo: str | None) -> set[int]:
+    """IDs of cancelled advisory runs whose tests a green train ran on this head."""
+    cancelled = {run["id"] for run in runs if str(run.get("path", "")).split("@")[0] == ADVISORY
+                 and run["status"] == "completed" and run["conclusion"] == "cancelled"}
+    if not cancelled or repo is None:
+        return set()
+    try:
+        # Imported here, so that a problem with it refuses such a run and nothing else.
+        import train_result
+
+        checks = train_result.required_checks(Path(__file__).resolve().parents[2] / train_result.REQUIRED_CHECKS)
+        train = train_result.containing(head, repo, checks, say=lambda line: print(f"merge-pr: {line}", file=sys.stderr))
+    except Exception as error:  # noqa: BLE001 - without an answer the cancelled run counts as not tested
+        print(f"merge-pr: could not look for a train with {head}: {type(error).__name__}: {error}", file=sys.stderr)
+        return set()
+    if train is None:
+        return set()
+    print(f"merge-pr: {train['html_url']} of {train['head_branch']} tested {head} instead of the cancelled "
+          "Rust PR advisory run", file=sys.stderr)
+    return cancelled
+
+
 def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None,
-             required_workflows: tuple[str, ...] = ("Tests",)) -> list[str]:
+             required_workflows: tuple[str, ...] = ("Tests",), covered: set[int] = frozenset()) -> list[str]:
     problems = []
     for required in required_workflows:
         if not any(run["name"] == required for run in runs):
@@ -73,6 +102,8 @@ def refusals(runs: list[dict], head: str, *, pending: list[str] | None = None,
             if stamp is not None:
                 successes.setdefault(run["name"], []).append(stamp)
     for run in runs:
+        if run["id"] in covered:
+            continue
         name, status, conclusion = run["name"], run["status"], run["conclusion"]
         if status == "completed" and (conclusion in ("success", "skipped")
                                       or (conclusion == "cancelled" and name in succeeded)):
@@ -99,8 +130,9 @@ def main(head: str, *, report_pending: bool = False, repo: str | None = None,
          required_workflows: tuple[str, ...] = ("Tests",)) -> int:
     pending: list[str] = []
     try:
-        problems = refusals(workflow_runs(json.load(sys.stdin), head), head,
-                            pending=pending if report_pending else None, required_workflows=required_workflows)
+        runs = workflow_runs(json.load(sys.stdin), head)
+        problems = refusals(runs, head, pending=pending if report_pending else None,
+                            required_workflows=required_workflows, covered=tested_by_a_train(runs, head, repo))
     except ValueError as error:
         target = f" in {repo}" if repo and repo.casefold() != "cortexkit/aft" else ""
         problems = [f"could not verify all workflow runs for head {head}: {error}{target}"]

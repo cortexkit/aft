@@ -71,8 +71,9 @@ fn launch(
 ) -> Result<std::process::Child, Box<dyn std::error::Error>> {
     let shell = super::shells::shell_for_launch(requested_shell)
         .map_err(|_| io::Error::other("no compatible shell"))?;
-    let executable =
-        crate::windows_path::normalize_windows_path(&which::which(shell.binary().as_ref())?);
+    let executable = crate::windows_path::normalize_windows_path(
+        &crate::effective_path::which_installed(shell.binary().as_ref())?,
+    );
     let mut profile = profile.clone();
     prepare_temp(&mut profile, paths)?;
     let script_path =

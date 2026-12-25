@@ -1,0 +1,1 @@
+- Agents' file and search calls fail less often over a small mistake: `grep` searches several folders separated by commas or named with `*`, `read` takes an end line before the start line as a number of lines, `outline` lists files and folders together, and reading tools run without an argument they don't have and say so. An edit whose new text equals the old counts as done.

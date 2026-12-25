@@ -1,1 +1,0 @@
-- Switching back to the previous branch no longer rebuilds the call graph now and then when another program was started at the same moment.

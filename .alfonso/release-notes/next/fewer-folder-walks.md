@@ -1,1 +1,0 @@
-- AFT reads the disk less: when you open a project, when files change, and when many files are copied into a project at once. An idle project no longer wakes AFT up every 5 seconds.

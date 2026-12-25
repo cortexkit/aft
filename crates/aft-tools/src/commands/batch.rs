@@ -155,7 +155,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if source == content {
-        return edit::no_change_response(&req.id);
+        return edit::unchanged_edit_response(&req.id, file);
     }
 
     // Phase 5: Auto-backup once before applying

@@ -19,7 +19,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aft_db::path_filters::to_glob_path;
-pub use aft_db::path_filters::{build_path_filters, PathFilters};
+pub use aft_db::path_filters::{build_path_filters, NamedPath, PathFilters};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use regex_syntax::hir::{Hir, HirKind};

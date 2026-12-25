@@ -932,17 +932,6 @@
     },
     {
       "path": "crates/aft-subc/src/subc/tool_provider.rs",
-      "line": 3912,
-      "column": 51,
-      "token": "filePath",
-      "text": "&call(\"grep\", json!({\"pattern\": \"x\", \"filePath\": \"src\"})),",
-      "location": "line 3912, column 51",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-subc/src/subc/tool_provider.rs",
       "line": 3919,
       "column": 53,
       "token": "filePath",
@@ -1080,17 +1069,6 @@
       "token": "filePath",
       "text": "safety_file_arg: safety_string_arg_for_call(bare_name, arguments, \"filePath\"),",
       "location": "line 104, column 80",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_format.rs",
-      "line": 199,
-      "column": 30,
-      "token": "filePath",
-      "text": ".or_else(|| obj.get(\"filePath\"))",
-      "location": "line 199, column 30",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -1564,17 +1542,6 @@
       "token": "filePath",
       "text": "\"filePath\": \"src/main.ts\",",
       "location": "line 3951, column 18",
-      "ordinal": 1,
-      "class": "rust-compatibility",
-      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
-    },
-    {
-      "path": "crates/aft-tools/src/subc_translate.rs",
-      "line": 4908,
-      "column": 14,
-      "token": "filePath",
-      "text": "\"filePath\": \"src/conversion-lane.ts\",",
-      "location": "line 4908, column 14",
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
@@ -8310,6 +8277,94 @@
       "ordinal": 1,
       "class": "rust-compatibility",
       "reason": "A test sends the legacy spelling to prove that a reader confined to one folder cannot reach another one with it; this is test input, not a new agent argument."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/tool_provider.rs",
+      "line": 6932,
+      "column": 58,
+      "token": "filePath",
+      "text": "json!({\"path\": \"a\", \"destination\": \"b\", \"filePath\": \"src\"}),",
+      "location": "line 6932, column 58",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/tool_provider/clear_meaning.rs",
+      "line": 18,
+      "column": 32,
+      "token": "filePath",
+      "text": "\"read\" => argument == \"filePath\",",
+      "location": "line 18, column 32",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-subc/src/subc/tool_provider/clear_meaning.rs",
+      "line": 21,
+      "column": 46,
+      "token": "filePath",
+      "text": "\"targets\" | \"target\" | \"path\" | \"filePath\" | \"url\" | \"symbols\"",
+      "location": "line 21, column 46",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_format/argument_notes.rs",
+      "line": 119,
+      "column": 30,
+      "token": "filePath",
+      "text": ".or_else(|| obj.get(\"filePath\"))",
+      "location": "line 119, column 30",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate/clear_meaning.rs",
+      "line": 20,
+      "column": 14,
+      "token": "filePath",
+      "text": "\"filePath\",",
+      "location": "line 20, column 14",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate/clear_meaning.rs",
+      "line": 68,
+      "column": 14,
+      "token": "filePath",
+      "text": "\"filePath\",",
+      "location": "line 68, column 14",
+      "ordinal": 2,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate/clear_meaning.rs",
+      "line": 83,
+      "column": 14,
+      "token": "filePath",
+      "text": "\"filePath\",",
+      "location": "line 83, column 14",
+      "ordinal": 3,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
+    },
+    {
+      "path": "crates/aft-tools/src/subc_translate/clear_meaning.rs",
+      "line": 89,
+      "column": 14,
+      "token": "toFile",
+      "text": "\"toFile\",",
+      "location": "line 89, column 14",
+      "ordinal": 1,
+      "class": "rust-compatibility",
+      "reason": "Rust command, translation, or protocol plumbing consumes the legacy wire spelling."
     }
   ]
 }

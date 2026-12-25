@@ -37,6 +37,12 @@ on:
         description: Allow saving shared CI caches
         type: boolean
         default: true
+      reuse_train:
+        description: >-
+          A green train run already tested exactly these files, so every job
+          here reports as skipped. Only tests.yml on a push to main sets it.
+        type: boolean
+        default: false
     outputs:
       windows_archive_result:
         description: Result of the Windows nextest archive build
@@ -72,7 +78,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-nextest-archive:
     name: Cargo test archive (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     # Without stored dependencies a slow runner needs 26-30 minutes.
     timeout-minutes: 45
@@ -99,10 +105,16 @@ jobs:
         with:
           folder: linux-dev
 
+      # Without these target options Cargo also links every example program, and
+      # the archive then leaves them out. The input audit still builds them.
       - name: Build nextest archive (Linux Rust suite)
-        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
+
+      # Every shard derives the same split from this list.
+      - name: List the archived tests for the shards
+        run: cargo nextest list --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests --profile gate -T json --cargo-quiet > "$RUNNER_TEMP/linux-nextest-inventory.json"
 
       - name: Stage the fake LSP server for archive shards
         run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
@@ -129,13 +141,14 @@ jobs:
             ${{ runner.temp }}/linux-nextest.tar.zst
             ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
+            ${{ runner.temp }}/linux-nextest-inventory.json
             ${{ runner.temp }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
 
   unit-linux-native-inputs:
     name: Audit native Rust inputs (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -174,7 +187,6 @@ jobs:
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
-          AFT_UNIT_PARTITION_COUNT: "3"
       - uses: ./.github/actions/upload-artifact-retry
         with:
           name: linux-source-inventory
@@ -183,7 +195,7 @@ jobs:
 
   unit-linux-default-guards:
     name: Engine source and shell registration guards (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -214,7 +226,7 @@ jobs:
 
   unit-linux-archive-probes:
     name: Serial Rust archive probes (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     # Three bounded archive attempts can take 30 minutes including backoff.
@@ -241,7 +253,7 @@ jobs:
 
   unit-linux-inventory-proof:
     name: Prove Rust test inventory (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: [unit-linux-nextest-archive, unit-linux-native-inputs]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -265,13 +277,14 @@ jobs:
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ runner.temp }}/linux-nextest-inventory.json
           AFT_PROOF_VERIFY_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
           # Must equal the unit-linux-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "3"
 
   unit-linux-summary:
     name: Unit tests (Linux)
-    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-linux
       - unit-linux-nextest-archive
@@ -300,7 +313,7 @@ jobs:
 
   unit-linux-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
@@ -354,13 +367,14 @@ jobs:
           AFT_TEST_REQUIRE_TS5: "1"
           AFT_GATE_PHASES: lib-shard
           AFT_UNIT_TEST_RUNNER: nextest
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/3
           AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ runner.temp }}/linux-nextest-inventory.json
           NEXTEST_TEST_THREADS: num-cpus
 
   unit-linux:
     name: Cargo conformance + Bun tests (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     # Green runs take 28-30 minutes (library tests, conformance, then the Bun
@@ -410,34 +424,40 @@ jobs:
       - name: Bun lint
         run: bun run lint
 
-      - name: CI workflow and stored-dependency invariant guards
+      # As in the pull request's checks: independent suites, the longest first.
+      - name: Workflow, merge queue and search contract guards
         run: |
+          python3 --version
+          python3 scripts/ci-run-parallel.py --jobs 4 <<'COMMANDS'
+          bash scripts/land-pr.test.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
-          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
+          python3 -m unittest discover -s scripts/lib -p test_legacy_ci_gate.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_rust_test_shards.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
+          python3 -m unittest discover -s scripts/lib -p test_train_result.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_release_tested_run.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
+          python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
+          bash scripts/release-ci-gate.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
+          COMMANDS
       - name: Nightly cost gate measurement checks
         run: |
           python3 scripts/telemetry/test_cpu_precision.py
           python3 scripts/telemetry/test_index_census_slow_lines.py
           scripts/telemetry/cost-gate.sh --self-test
-      - name: Merge queue workflow and search contracts
-        run: |
-          python3 --version
-          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
-          python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
-          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
-          bash scripts/land-pr.test.sh
-          bash scripts/release-ci-gate.test.sh
 
 
       # The publish job refuses a package.json shape this validator rejects,
@@ -534,7 +554,7 @@ jobs:
 
   unit-linux-real-daemon:
     name: Real-daemon tool-provider tests (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     # Usually 10 minutes; fetching the code from GitHub alone has taken 10 more.
     timeout-minutes: 30
@@ -561,7 +581,7 @@ jobs:
 
   plugin-e2e-linux:
     name: Plugin e2e (${{ matrix.suite }}, Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -648,7 +668,7 @@ jobs:
   # a skipped matrix does not expand its names. The shared action owns execution.
   unit-linux-nextest:
     name: Cargo integration shard 1/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     # Allow up to 30 minutes to recover the archive before running the shard.
@@ -662,7 +682,7 @@ jobs:
 
   unit-linux-nextest-2:
     name: Cargo integration shard 2/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -675,7 +695,7 @@ jobs:
 
   unit-linux-nextest-3:
     name: Cargo integration shard 3/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -688,7 +708,7 @@ jobs:
 
   worker-gh-read-landlock:
     name: Worker GitHub reads (required Landlock)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
     # Green runs take 14-25 minutes, most of it building the aft binary; on
@@ -769,7 +789,7 @@ jobs:
   # ---------------------------------------------------------------------------
   sandbox-landlock-probes:
     name: Sandbox real-kernel Landlock probes
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -820,7 +840,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-storm:
     name: Release storm (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
@@ -869,7 +889,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-msrv:
     name: MSRV check (rustc 1.92)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -891,7 +911,7 @@ jobs:
   # Compile Windows GNU test targets without linking or running test binaries.
   unit-linux-windows-gnu-check:
     name: Cargo check deny-warnings (Windows GNU on Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -932,12 +952,12 @@ jobs:
   # Build separate library, binary, and non-watcher integration archives on
   # hosted Apple Silicon runners. Limit Cargo to two concurrent jobs to reduce
   # memory pressure on these 7 GB runners. Share the archives through artifacts:
-  # eight hash partitions for lib/bin tests and three for integration tests.
+  # eight shards for lib/bin tests and three for integration tests.
   # Watcher tests stay serial; conformance and Bun tests use their own lane.
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
     name: Cargo test archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 80
     env:
@@ -1023,7 +1043,7 @@ jobs:
 
   unit-macos-libtest-archive:
     name: Cargo libtest archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     # Leave extra time for a cold build of all library test harnesses.
     runs-on: macos-26
     timeout-minutes: 140
@@ -1121,7 +1141,7 @@ jobs:
   unit-macos-native-checks:
     # Each check runs on its own runner so neither blocks archive upload.
     name: ${{ matrix.check == 'inputs' && 'Audit native Rust inputs (macOS)' || 'Serial backtrace probe (macOS)' }}
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 80
     strategy:
@@ -1171,7 +1191,7 @@ jobs:
 
   unit-macos-bin-archive:
     name: Cargo bin-test archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 75
     env:
@@ -1240,7 +1260,7 @@ jobs:
 
   unit-macos-inventory-proof:
     name: Prove Rust test inventory (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1301,7 +1321,7 @@ jobs:
           name: macos-watcher-inventory
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
 
-      - name: Prove split Rust test inventory and hash partitions are exact
+      - name: Prove split Rust test inventory and shards are exact
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_NEXTEST_ARCHIVE_LIB_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
@@ -1317,7 +1337,7 @@ jobs:
 
   unit-macos:
     name: Unit tests (macOS)
-    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1361,7 +1381,7 @@ jobs:
 
   unit-macos-nextest:
     name: Cargo integration shard 1/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1400,7 +1420,7 @@ jobs:
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1439,7 +1459,7 @@ jobs:
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1478,7 +1498,7 @@ jobs:
 
   unit-macos-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/8 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs:
       - unit-macos-libtest-archive
       - unit-macos-bin-archive
@@ -1557,7 +1577,9 @@ jobs:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
           AFT_NEXTEST_ARCHIVE_BIN_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
           AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
+          AFT_NEXTEST_INVENTORY_BIN_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-inventory.json
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/8
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "num-cpus"
 
@@ -1578,7 +1600,7 @@ jobs:
 
   unit-macos-watcher:
     name: Cargo watcher tests (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: macos-26
     timeout-minutes: 70
     env:
@@ -1659,7 +1681,7 @@ jobs:
 
   unit-macos-conformance:
     name: Cargo conformance + Bun tests (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # This lane builds its own binary and consumes no test archives.
     # The summary still requires both conformance and every archive/shard lane.
     runs-on: macos-26
@@ -1813,10 +1835,8 @@ jobs:
   # real Windows runner — does NOT spin up OpenCode, that's the e2e job.
   #
   # Build the full non-watcher nextest archive once on a GitHub-hosted runner.
-  # Limit Cargo to two concurrent jobs on these 4-vCPU, 16 GB runners, and share
-  # the archive through artifacts. Integration cases run in three hash
-  # partitions and lib/bin cases in nine. Watcher tests retain their
-  # single-threaded libtest execution alongside the conformance gate.
+  # The shards below share it through artifacts. The watcher tests run one at a
+  # time in a job of their own, which also runs the tool conformance tests.
   #
   # These shards cover Windows-only cfg paths and native process/path/signal
   # behavior. Integration tests send filesystem paths in NDJSON requests through
@@ -1825,12 +1845,10 @@ jobs:
 
   unit-windows-nextest-archive:
     name: Cargo test archive (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Leave room for a build without stored dependencies.
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -1862,16 +1880,24 @@ jobs:
 
       - uses: ./.github/actions/setup-nextest
 
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
           folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
 
+      # The target options leave out the example programs, as in the Linux archive.
       - name: Build nextest archive (Windows Rust suite)
-        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace --lib --bins --tests -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
         shell: pwsh
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+
+      # Every shard derives the same split from this list.
+      - name: List the archived tests for the shards
+        run: cargo nextest list --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests --profile gate -T json --cargo-quiet > "$AFT_CI_ARCHIVE_DIR/windows-nextest-inventory.json"
+        shell: bash
 
       - name: Stage the fake LSP server for archive shards
         if: runner.environment == 'github-hosted'
@@ -1917,16 +1943,15 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server.exe
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
           compression-level: 0
           if-no-files-found: error
 
   unit-windows-native-inputs:
     name: Audit native Rust inputs (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -1951,6 +1976,8 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
       - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
@@ -1967,7 +1994,6 @@ jobs:
         run: python scripts/rust-test-inventory-proof.py
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
-          AFT_UNIT_PARTITION_COUNT: "9"
           AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
       - uses: ./.github/actions/upload-artifact-retry
         with:
@@ -1977,12 +2003,10 @@ jobs:
 
   unit-windows-inventory-proof:
     name: Prove Rust test inventory (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: [unit-windows-nextest-archive, unit-windows-native-inputs]
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2013,11 +2037,12 @@ jobs:
         with:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
-      - name: Prove split Rust test inventory and hash partitions are exact
+      - name: Prove split Rust test inventory and shards are exact
         run: python scripts/rust-test-inventory-proof.py
         shell: pwsh
         env:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
           AFT_PROOF_VERIFY_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           # Must equal the unit-windows-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "9"
@@ -2025,15 +2050,13 @@ jobs:
 
   unit-windows-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/9 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A shard normally takes 11-13 minutes. On a slow hosted runner the
     # index-store resume tests alone take 90-120 s each, so 20 minutes cut a
     # passing shard off mid-run.
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     strategy:
       fail-fast: false
       max-parallel: 9
@@ -2059,6 +2082,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - uses: ./.github/actions/windows-ci-temp
       - uses: ./.github/actions/windows-ci-defender
       - uses: ./.github/actions/windows-ci-pagefile
 
@@ -2098,7 +2122,8 @@ jobs:
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
           AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"
 
@@ -2112,7 +2137,7 @@ jobs:
 
   unit-windows-results:
     name: Collect Windows unit results
-    if: ${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ always() && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs:
       - unit-windows-nextest-archive
       - unit-windows-libtest-shard
@@ -2131,14 +2156,12 @@ jobs:
 
   unit-windows-watcher:
     name: Cargo watcher + conformance (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
     # Without stored dependencies, x64 jobs that had passed their tests were
     # cancelled at 25 minutes and arm64 jobs at 30 minutes.
     timeout-minutes: 40
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -2159,6 +2182,7 @@ jobs:
           node-version: "24"
           package-manager-cache: false
 
+      - uses: ./.github/actions/windows-ci-temp
       - uses: ./.github/actions/windows-ci-defender
       - uses: ./.github/actions/windows-ci-pagefile
 
@@ -2167,6 +2191,8 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
+
+      - uses: ./.github/actions/windows-ci-sqlite
 
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
@@ -2200,13 +2226,11 @@ jobs:
 
   unit-windows-cargo:
     name: Cargo integration shard 1/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Allow up to 15 minutes to recover the archive before running the shard.
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2233,12 +2257,10 @@ jobs:
 
   unit-windows-cargo-2:
     name: Cargo integration shard 2/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2265,12 +2287,10 @@ jobs:
 
   unit-windows-cargo-3:
     name: Cargo integration shard 3/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2305,11 +2325,9 @@ jobs:
 
   unit-windows-check:
     name: Cargo check deny-warnings (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -2386,14 +2404,12 @@ jobs:
 
   unit-windows-bash:
     name: Bash permission e2e (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Without stored dependencies the arm64 runner spends about 16 minutes
     # building aft before the tests start.
     timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -2423,6 +2439,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
+      # The program built below switches it off again, because it is tested as
+      # people run it. The crates stored for the test builds need the same setting.
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
@@ -2442,6 +2462,7 @@ jobs:
         run: python scripts/ci-stage-aft.py cargo rustc --features wasm-grammars -p agent-file-tools --bin aft
         shell: pwsh
         env:
+          LIBSQLITE3_FLAGS: ""
           CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
 
