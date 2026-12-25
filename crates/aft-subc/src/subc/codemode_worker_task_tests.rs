@@ -330,7 +330,7 @@ async fn codemode_worker_background_task_is_visible_only_to_catalog_binding_and_
             true,
             remote_policy::source(&effective, Some("worker")),
             // Runner workers hold background calls when late results are supported.
-            // The launch answers when the window set above ends, while the child runs.
+            // The launch answers after `foreground_wait_window_ms`, while the child runs.
             Instant::now(),
         );
     }
