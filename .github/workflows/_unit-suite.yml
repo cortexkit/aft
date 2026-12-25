@@ -1813,10 +1813,8 @@ jobs:
   # real Windows runner — does NOT spin up OpenCode, that's the e2e job.
   #
   # Build the full non-watcher nextest archive once on a GitHub-hosted runner.
-  # Limit Cargo to two concurrent jobs on these 4-vCPU, 16 GB runners, and share
-  # the archive through artifacts. Integration cases run in three hash
-  # partitions and lib/bin cases in nine. Watcher tests retain their
-  # single-threaded libtest execution alongside the conformance gate.
+  # The shards below share it through artifacts. The watcher tests run one at a
+  # time in a job of their own, which also runs the tool conformance tests.
   #
   # These shards cover Windows-only cfg paths and native process/path/signal
   # behavior. Integration tests send filesystem paths in NDJSON requests through
