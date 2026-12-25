@@ -105,8 +105,10 @@ jobs:
         with:
           folder: linux-dev
 
+      # Without these target options Cargo also links every example program, and
+      # the archive then leaves them out. The input audit still builds them.
       - name: Build nextest archive (Linux Rust suite)
-        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)' --archive-file "$LINUX_NEXTEST_ARCHIVE"
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
 
@@ -1870,8 +1872,9 @@ jobs:
         with:
           folder: ${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}
 
+      # The target options leave out the example programs, as in the Linux archive.
       - name: Build nextest archive (Windows Rust suite)
-        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
+        run: cargo nextest archive --features "$env:AFT_CACHE_FEATURES" --workspace --lib --bins --tests -E "(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)" --archive-file "$env:WINDOWS_NEXTEST_ARCHIVE"
         shell: pwsh
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst

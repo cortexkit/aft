@@ -2215,7 +2215,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
     def test_linux_archive_covers_units_and_proves_the_uploaded_inventory(self) -> None:
         archive = self.jobs["unit-linux-nextest-archive"]
         commands = "\n".join(step.get("run", "") for step in archive["steps"])
-        self.assertIn("(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)", commands)
+        self.assertIn("--workspace --lib --bins --tests -E '(kind(lib) | kind(bin) | kind(test)) - binary(=watcher_integration)'", commands)
         proofs = self.jobs["unit-linux-inventory-proof"]
         self.assertEqual(proofs["needs"], ["unit-linux-nextest-archive", "unit-linux-native-inputs"])
         proof = next(step for step in proofs["steps"] if step.get("run") == "python3 scripts/rust-test-inventory-proof.py")
@@ -2478,7 +2478,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         archive = suite["jobs"]["unit-windows-nextest-archive"]
         commands = [step.get("run", "") for step in archive["steps"]]
         build = next(i for i, command in enumerate(commands) if command.startswith("cargo nextest archive "))
-        self.assertIn("--workspace", commands[build].split())
+        self.assertIn(" --workspace --lib --bins --tests -E ", commands[build])
         self.assertIn("kind(lib)", commands[build])
         upload = next(i for i, step in enumerate(archive["steps"]) if step.get("uses") == UPLOAD_RETRY)
 
