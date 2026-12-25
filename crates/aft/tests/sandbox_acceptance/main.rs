@@ -5,6 +5,7 @@
 #[path = "../helpers/aft_binary.rs"]
 mod aft_binary;
 mod app_launch;
+mod closed_login;
 mod credentials;
 mod developer_tools;
 mod launch;

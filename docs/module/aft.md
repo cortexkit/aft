@@ -292,7 +292,7 @@ On every system:
 
 With `/github/shim` on, AFT checks each `gh` command that an agent runs:
 
-- **Reading** passes, with your own GitHub login.
+- **Reading** passes, with your own GitHub login if the command can reach it (see "Your own GitHub login" below).
 - **Posting** goes out as the GitHub bot of the repository. Examples are a comment, a review, a new issue or a pull request. If the repository has no bot, AFT refuses, unless the agent puts `GH_SHIM_BYPASS=operator` in front of the command. Then it posts with your login, and AFT writes it to a list.
 - **Managing** is refused at first. Examples are a merge, a release and repository settings. An agent can run such a command under your login only if it says `GH_SHIM_BYPASS=operator`. AFT writes each of these to a list. The words are only a statement by the agent; they don't prove that you agreed.
 - **Commands that AFT doesn't know** are refused, and so are changes to your GitHub login.
@@ -304,9 +304,11 @@ This keeps an agent from posting as you by accident. It isn't a wall:
 - It doesn't cover `git push`, or other programs that talk to GitHub.
 - For workers, the ban on writing is strongest at `standard` and `strict` on macOS and on Linux with bubblewrap. At other levels and on Windows, a worker that tries can get around it.
 
-Without this setting, the same rules apply only to repositories that have a bot. Everywhere else, a Fonso uses `gh` with your own login. If AFT can't tell whether a command writes to a repository with a bot, it refuses.
+Without this setting, the same rules apply only to repositories that have a bot. Everywhere else, `gh` works as it does without AFT. If AFT can't tell whether a command writes to a repository with a bot, it refuses.
 
-With `/github/shim` off, a Fonso uses `gh` with your own login. A worker's `gh` doesn't get your login at `standard` and `strict` on macOS and on Linux with bubblewrap.
+With `/github/shim` off, `gh` works as it does without AFT. A worker's `gh` doesn't get your login at `standard` and `strict` on macOS and on Linux with bubblewrap.
+
+**Your own GitHub login** is one of your saved logins, and a sandbox closes those. So `gh` can use it only in a command without a sandbox: when the level for Fonsos is `off`, or when you allow the command to run outside the sandbox. Otherwise `gh` says that nobody is logged in. The Fonso can ask you, and on the card you can allow `gh` for the whole project.
 
 ### Secrets
 

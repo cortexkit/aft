@@ -11,6 +11,9 @@ use std::sync::atomic::AtomicU64;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/always.rs"]
 mod always;
+#[cfg(unix)]
+#[path = "sandbox_escape_tests/closed_login.rs"]
+mod closed_login;
 #[path = "sandbox_escape_tests/desktop.rs"]
 mod desktop;
 #[cfg(unix)]

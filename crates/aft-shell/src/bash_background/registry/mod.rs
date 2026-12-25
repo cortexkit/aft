@@ -709,6 +709,8 @@ pub struct BgTaskSnapshot {
     pub sudo_refusal: Option<crate::local_secret::refusal::SudoRefusal>,
     #[serde(skip_serializing_if = "is_false")]
     pub app_launch_blocked: bool,
+    #[serde(skip)]
+    pub missed_login: Option<super::closed_login::MissedLogin>,
     #[serde(
         rename = "_bash_changed_files",
         skip_serializing_if = "Option::is_none"
@@ -2496,6 +2498,9 @@ mod adopted_kill_race_tests;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod app_launch_notice_tests;
+
+#[cfg(test)]
+mod closed_login_notice_tests;
 
 #[cfg(test)]
 mod tests {

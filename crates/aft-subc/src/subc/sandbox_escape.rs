@@ -207,6 +207,17 @@ pub(in crate::subc) fn offered(ctx: &AppContext, identity: &RouteIdentity) -> bo
         && level(ctx, identity, access_grants::alfonso_worker(identity)) != SandboxMode::Off
 }
 
+/// While this lives, AFT's lines about a command started on this thread name
+/// `escape_sandbox` only if the session's bash schema has that argument.
+pub(in crate::subc) fn offered_scope(
+    ctx: &AppContext,
+    identity: Option<&RouteIdentity>,
+) -> crate::bash_background::closed_login::CanAskScope {
+    crate::bash_background::closed_login::can_ask_scope(
+        identity.is_some_and(|identity| offered(ctx, identity)),
+    )
+}
+
 fn remote_requested(arguments: &Value) -> bool {
     args(arguments)
         .get("runon")

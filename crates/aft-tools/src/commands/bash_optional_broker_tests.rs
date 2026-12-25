@@ -1,6 +1,7 @@
 #[cfg(test)]
 use aft_engine::test_bridge::bash_remote::SpawnPlanTestExt as _;
 use super::*;
+use crate::bash_background::persistence::{read_task, resolve_task_layout, session_tasks_dir};
 use std::time::{Duration, Instant};
 
 struct StopProjectTasksOnDrop<'a> {
@@ -161,6 +162,21 @@ fn exercise_profile(
             assert!(!temp.join(".gh-read-capability").exists());
             assert!(!temp.with_file_name("000000000001.gh-read.sock").exists());
         }
+        // The broker explains a read that it doesn't serve, so AFT's line
+        // about closed logins must know which commands have one.
+        let record = resolve_task_layout(
+            &session_tasks_dir(
+                &crate::bash_background::task_storage_dir(&ctx),
+                "sandbox-spawn-test",
+            ),
+            task,
+        )
+        .and_then(|task| read_task(&task.paths.json))
+        .unwrap();
+        assert_eq!(
+            record.closed_logins.map(|closed| closed.gh_broker),
+            (mode != SandboxMode::Off).then_some(broker_expected)
+        );
         if kind == "promoted" {
             assert!(ctx
                 .bash_background()

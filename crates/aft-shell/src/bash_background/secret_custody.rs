@@ -49,6 +49,19 @@ impl BgTaskRegistry {
             .store(enabled, Ordering::Release);
     }
 
+    /// Keep what the end of a command needs to know about the logins that its
+    /// sandbox closes. Git's approval cards for logins come with the setting
+    /// for local secrets.
+    pub(super) fn note_closed_logins(
+        &self,
+        metadata: &mut PersistedTask,
+        plan: &SpawnPlan,
+        env: &HashMap<String, String>,
+    ) {
+        let git_cards = self.inner.local_secret_scrubbing.load(Ordering::Acquire);
+        crate::bash_background::closed_login::note_launch(metadata, plan, env, git_cards);
+    }
+
     #[cfg(unix)]
     pub(super) fn local_secret_pipe_masks(&self) -> Option<&crate::local_secret::scrub::Sessions> {
         self.inner
