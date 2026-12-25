@@ -31,7 +31,6 @@ fn a_negated_loop_or_branch_shows_the_commands_in_it() {
         "! for i in a; do ! if true; then git stash; fi; done",
         "! if [ -f a ]; then git stash; fi",
         "! ! for i in a; do git stash; done",
-        "! { git stash; }",
     ] {
         let asks = scan(line);
         assert!(asks.iter().all(|ask| !ask.unreadable), "{line}: {asks:?}");
@@ -96,7 +95,8 @@ fn a_command_and_its_folder_are_found_in_each_compound_form() {
                         ask.kind == PermissionKind::ExternalDirectory
                             || format!("{:?}", ask.directories).contains("/srv/other")
                     });
-                let opaque = OPAQUE.contains(name) || (*name == "function" && !lead.is_empty());
+                let opaque = OPAQUE.contains(name)
+                    || (["function", "group"].contains(name) && !lead.is_empty());
                 if (readable && !(listed && folder)) || (!folder && !opaque) {
                     failures.push(format!(
                         "{sign}{name} lines={lines}: readable={readable} listed={listed} folder={folder}"
@@ -115,6 +115,7 @@ fn a_shell_word_as_a_program_is_not_readable() {
     for line in [
         "time for i in a; do git stash; done",
         "coproc for i in a; do git stash; done",
+        "! { git stash; }",
         "! f() { git stash; }",
         "do git stash",
     ] {
@@ -139,4 +140,59 @@ fn text_that_only_looks_like_a_negated_loop_stays_as_it_is() {
         let asks = scan(line);
         assert!(bash_patterns(&asks).contains(&expected), "{line}: {asks:?}");
     }
+}
+
+/// `!` turns the exit status around, so what `&&` and `||` start is the
+/// opposite of what the statement without the `!` starts.
+#[test]
+fn a_command_behind_a_negated_statement_is_not_skipped() {
+    let mut failures = Vec::new();
+    for lead in ["!", "! !", "ls; !", "! ! !"] {
+        for status in ["true", "false", ":", "cd /srv/other", "ls"] {
+            for form in [
+                "for i in a; do X; done",
+                "while X; do break; done",
+                "until X; do break; done",
+                "if true; then X; fi",
+                "if X; then ls; fi",
+                "if false; then ls; else X; fi",
+                "case a in a) X;; esac",
+                "{ X; }",
+                "( X )",
+                "X",
+            ] {
+                for operator in ["&&", "||"] {
+                    let line = format!(
+                        "{lead} {} {operator} rm /srv/other/a",
+                        form.replace('X', status)
+                    );
+                    // The simple command and the subshell have their own rule.
+                    let certain = match (form, lead.matches('!').count() % 2, status, operator) {
+                        ("X", 1, "true" | ":", "&&") | ("X", 1, "false", "||") => true,
+                        ("X", 0, "true" | ":", "||") | ("X", 0, "false", "&&") => true,
+                        _ => false,
+                    };
+                    let asks = scan(&line);
+                    let seen = asks
+                        .iter()
+                        .any(|ask| ask.unreadable || ask.kind == PermissionKind::ExternalDirectory);
+                    if !seen && !certain {
+                        failures.push(line);
+                    }
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn many_negations_take_linear_time() {
+    let start = std::time::Instant::now();
+    for tail in ["end", "for i in a; do ls; done"] {
+        let comment = format!("ls # {}{tail}", "! ".repeat(50_000));
+        assert!(bash_patterns(&scan(&comment)).contains(&"ls"), "{tail}");
+    }
+    scan(&"! for i in a; do ls; done; ".repeat(1_500));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
