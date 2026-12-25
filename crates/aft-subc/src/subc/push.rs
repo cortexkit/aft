@@ -2835,6 +2835,8 @@ mod tests {
             config.project_root = Some(root.as_path().into());
             config.storage_dir = Some(storage.path().into());
             config.experimental_bash_background = true;
+            // The launch answers when this window ends, because the command runs on.
+            config.foreground_wait_window_ms = 1_000;
         });
         ctx.set_progress_sender(Some(sender));
         let executor = Arc::new(Executor::new());
