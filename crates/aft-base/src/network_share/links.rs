@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 /// after 63. So a chain that is too long for this check leads nowhere.
 const MAX_LINKS: usize = 64;
 /// How long a folder counts as one that is no link. Lookups come in groups for
-/// the same few folders, and each one would read all its parents again.
-const REMEMBERED: Duration = Duration::from_millis(500);
+/// the same few folders, and each one would read all its parents again. A longer
+/// time saves little, and a command could put a link in the folder's place.
+const REMEMBERED: Duration = Duration::from_millis(20);
 const MAX_REMEMBERED: usize = 4096;
 
 static PLAIN_FOLDERS: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);

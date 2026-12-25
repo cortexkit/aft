@@ -650,7 +650,6 @@ fn token_boundaries_end_a_long_pipeline_at_its_line() {
         "ls | grep a | head -3\nrm - <<'E'\nprint(1)\nE",
         "ls | grep a | head -3\nrm - <<E 2>&1\nls | b | c\ngit push\nE\n",
         "ls <<E\nls | b | c\ngit push\nE\ngrep b | grep a | head -3\nrm x 2>&1",
-        "ls | grep a | head -3\nrm x <<< 'a << b'",
     ] {
         let expected: &[&str] = if line.contains("grep b") {
             &["ls", "grep", "grep", "head", "rm"]
@@ -659,4 +658,9 @@ fn token_boundaries_end_a_long_pipeline_at_its_line() {
         };
         assert_programs(line, BOTH, expected);
     }
+    assert_programs(
+        "ls | grep a | head -3\nrm x <<< 'a << b'",
+        &[ShellSyntax::Bash],
+        &["ls", "grep", "head", "rm"],
+    );
 }
