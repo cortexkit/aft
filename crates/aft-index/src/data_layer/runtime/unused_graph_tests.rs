@@ -152,6 +152,9 @@ impl NewWorktree {
                 .args(["-c", "user.name=AFT Test"])
                 .args(["-c", "user.email=aft@example.test"])
                 .args(["-c", "commit.gpgsign=false"])
+                // The main folder is written here with LF. Git for Windows would
+                // give the worktree CRLF, so that every file differed.
+                .args(["-c", "core.autocrlf=false"])
                 .args(args)
                 .current_dir(&main)
                 .output()

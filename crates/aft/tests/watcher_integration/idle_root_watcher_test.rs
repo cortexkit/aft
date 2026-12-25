@@ -155,19 +155,35 @@ fn idle_reap_stops_real_watcher_releases_fd_and_rebind_forces_strict_verify() {
     wait_for_watcher_count(&ctx, 0);
 }
 
-/// The paths of every event up to the one that names `last`.
-fn reported_until(ctx: &AppContext, last: &Path) -> Vec<PathBuf> {
+/// The paths of every event after `write` up to the one that names `last`.
+fn reported_until(ctx: &AppContext, last: &Path, write: impl Fn()) -> Vec<PathBuf> {
     let deadline = Instant::now() + SETTLE_BUDGET;
     let mut reported = Vec::new();
+    let mut others = Vec::new();
+    write();
     while !reported.iter().any(|path| path == last) {
         let left = deadline.saturating_duration_since(Instant::now());
         let events = ctx.watcher_rx().lock().clone().expect("watcher installed");
-        match events.recv_timeout(left).expect("the last write's event") {
+        let Ok(event) = events.recv_timeout(left) else {
+            panic!("no event names {last:?}: {reported:?}, {others:?}");
+        };
+        match event {
             WatcherDispatchEvent::Paths(paths)
             | WatcherDispatchEvent::ContentOnlyPaths(paths)
             | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => reported.extend(paths),
             WatcherDispatchEvent::Error(error) => panic!("{error}"),
-            _ => {}
+            // macOS can report the edit made before the watcher started. The
+            // watcher holds its events until the rules are loaded again.
+            event @ WatcherDispatchEvent::IgnoreRulesChanged { .. } => {
+                others.push(event);
+                ctx.rebuild_gitignore();
+            }
+            // Events were lost, perhaps these.
+            event @ WatcherDispatchEvent::RescanRequired(_) => {
+                others.push(event);
+                write();
+            }
+            event => others.push(event),
         }
     }
     reported
@@ -220,9 +236,10 @@ fn a_reopened_root_knows_its_ignore_rules_before_the_first_event() {
     );
     wait_for_watcher_count(&ctx, 1);
     let (ignored, last) = (root.join("notes/a.tmp"), root.join("notes/b.log"));
-    std::fs::write(&ignored, "ignored\n").unwrap();
-    std::fs::write(&last, "not ignored any more\n").unwrap();
-    let reported = reported_until(&ctx, &last);
+    let reported = reported_until(&ctx, &last, || {
+        std::fs::write(&ignored, "ignored\n").unwrap();
+        std::fs::write(&last, "not ignored any more\n").unwrap();
+    });
     assert!(!reported.contains(&ignored), "{reported:?}");
 
     ctx.stop_watcher_runtime_in_background();
