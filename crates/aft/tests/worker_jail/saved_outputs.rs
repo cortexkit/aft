@@ -241,9 +241,12 @@ async fn a_sandboxed_command_reads_only_its_sessions_folder() {
         let mut jail = start(profile).await;
         shell(&mut jail, HEAD, "true".into()).await;
         // Without bubblewrap, Standard can't close a folder on Linux, and the
-        // launcher says so. Only the reads of the own file hold then.
+        // launcher says so. Only the reads of the own file hold then. On macOS
+        // the launcher writes no such report.
         let mask = format!("mask:{}", jail.data.join("cortexkit").display());
-        let hidden = profile == "strict" || !jail.launch_reports().contains(&mask);
+        let hidden = !cfg!(target_os = "linux")
+            || profile == "strict"
+            || !jail.launch_reports().contains(&mask);
         // Nothing was saved yet: the command runs, and the parent stays closed.
         let root = outputs(&jail);
         let list = format!("printf 'RAN\\n'; ls -R {} || echo CLOSED", quote(&root));
