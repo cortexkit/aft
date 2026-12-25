@@ -418,7 +418,7 @@ pub(crate) struct DeleteStopped {
 pub(crate) type AuthorizeRoot<'a> =
     &'a mut dyn FnMut(&Path) -> Result<PathBuf, crate::protocol::Response>;
 
-/// The tree root's location changed between finding it and authorizing it.
+/// The system can't tell where the open folder is.
 #[cfg(any(unix, windows))]
 fn location_unknown(req_id: &str, root: &Path) -> DeleteStopped {
     refused(
@@ -431,6 +431,8 @@ fn location_unknown(req_id: &str, root: &Path) -> DeleteStopped {
     )
 }
 
+/// The tree root's location changed between finding it and authorizing it.
+#[cfg(any(unix, windows))]
 fn root_changed(req_id: &str, root: &Path) -> DeleteStopped {
     refused(
         root,
