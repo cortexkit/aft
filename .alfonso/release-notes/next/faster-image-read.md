@@ -1,1 +1,1 @@
-- In tests, the read tool shrank large pictures about 4× faster on Apple silicon and 8× faster on x64 Linux, at the same output dimensions.
+- Agents get large pictures faster: shrinking one takes about a fourth of the time on Apple silicon and an eighth on x64 Linux.
