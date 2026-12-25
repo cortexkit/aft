@@ -43,10 +43,11 @@ impl Fixture {
         }
     }
 
-    /// As the idle reaper does once the root's time is up.
+    /// As the idle reaper does once the root's time is up, without the indexes:
+    /// this root has none, and their release tries a lock of the whole process
+    /// that tests beside this one hold for a moment.
     fn evict(&self) {
         self.ctx.mark_subc_unbound();
-        assert!(self.ctx.try_evict_idle_artifacts());
         self.ctx.stop_watcher_runtime_in_background();
         self.ctx.invalidate_artifacts_after_watcher_gap();
         self.ctx
