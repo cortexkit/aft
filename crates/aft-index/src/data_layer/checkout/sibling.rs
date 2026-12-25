@@ -29,6 +29,12 @@ use aft_store::family::StateRef;
 #[cfg(test)]
 pub(super) mod tests;
 
+/// How often the closest state is looked for when the checkout that published
+/// it publishes again, or is retired, before it can be taken over. Its new
+/// state is usually as close, and the comparison takes far less time than the
+/// scan before it, so one that is edited all the time is soon caught.
+const TRIES: usize = 4;
+
 /// Another checkout's published state, close to this one's files.
 struct Sibling {
     published_as: StateRef,
@@ -39,8 +45,8 @@ struct Sibling {
 
 /// How starting from another checkout's publication ended.
 pub(super) enum SiblingStart {
-    /// None was close enough, or it was published again or retired before
-    /// this checkout could take it over. Nothing changed.
+    /// None was close enough, or each one found was published again or
+    /// retired before this checkout could take it over. Nothing changed.
     Nowhere,
     Done(Built),
     /// This checkout's publication is the other one's state now, but
@@ -208,39 +214,51 @@ impl Checkout {
         if snapshot.manifest().checkout(self.checkout).is_some() {
             return Ok(SiblingStart::Nowhere);
         }
-        let mut siblings = siblings(&snapshot, self.checkout).peekable();
-        if siblings.peek().is_none() {
+        let mut found = siblings(&snapshot, self.checkout).peekable();
+        if found.peek().is_none() {
             return Ok(SiblingStart::Nowhere);
         }
         checkpoint()?;
         let started = Instant::now();
         let scanned = scan(&self.root, &self.layer.policy, None, &ContentOnly)
             .map_err(|error| DataError::Scan(error.to_string()))?;
-        let Some(sibling) = closest(siblings, &scanned.state, usize::MAX - 1)? else {
-            return Ok(SiblingStart::Nowhere);
-        };
-        drop(snapshot);
-        let paths = scanned.state.paths().len().max(sibling.state.paths().len());
-        if sibling.differing * 4 > paths {
-            return Ok(SiblingStart::Nowhere);
-        }
         let scan_ms = elapsed_ms(started);
-        checkpoint()?;
-        match self.take_over(&sibling, &scanned.state, None, attempt)? {
-            TakeOver::Serving => {}
-            TakeOver::Superseded => {
-                self.adopt_newest()?;
-                return Ok(SiblingStart::Done(
-                    BuildReport {
-                        superseded: true,
-                        ..BuildReport::default()
-                    }
-                    .into(),
-                ));
+        let mut sibling = closest(found, &scanned.state, usize::MAX - 1)?;
+        drop(snapshot);
+        let mut tries = 1;
+        let sibling = loop {
+            let Some(close) = sibling.take().filter(|sibling| {
+                let paths = scanned.state.paths().len();
+                sibling.differing * 4 <= paths.max(sibling.state.paths().len())
+            }) else {
+                return Ok(SiblingStart::Nowhere);
+            };
+            checkpoint()?;
+            match self.take_over(&close, &scanned.state, None, attempt)? {
+                TakeOver::Serving => break close,
+                TakeOver::Superseded => {
+                    self.adopt_newest()?;
+                    return Ok(SiblingStart::Done(
+                        BuildReport {
+                            superseded: true,
+                            ..BuildReport::default()
+                        }
+                        .into(),
+                    ));
+                }
+                TakeOver::Gone if tries < TRIES => {
+                    tries += 1;
+                    let snapshot = self.family.snapshot().map_err(DataError::store)?;
+                    sibling = closest(
+                        siblings(&snapshot, self.checkout),
+                        &scanned.state,
+                        usize::MAX - 1,
+                    )?;
+                }
+                TakeOver::Gone => return Ok(SiblingStart::Nowhere),
+                TakeOver::Unreadable => return Ok(SiblingStart::GaveUp),
             }
-            TakeOver::Gone => return Ok(SiblingStart::Nowhere),
-            TakeOver::Unreadable => return Ok(SiblingStart::GaveUp),
-        }
+        };
         course.gave_up_at = sibling.differing;
         course.started_from_sibling = Some(sibling.differing);
         course.text_ready_ms = Some(elapsed_ms(build_started));
@@ -265,7 +283,12 @@ impl Checkout {
             return Ok(None);
         }
         let started = self.disk_write_attempt(WriteClass::Large, |attempt| {
-            self.take_closer_sibling(course, attempt)
+            for _ in 0..TRIES {
+                if let Some(end) = self.take_closer_sibling(course, attempt)? {
+                    return Ok(end);
+                }
+            }
+            Ok(SiblingStart::Nowhere)
         });
         match started {
             Ok(SiblingStart::Nowhere) => Ok(None),
@@ -296,14 +319,16 @@ impl Checkout {
         }
     }
 
+    /// One try of [`Self::start_from_closer_sibling`]; `None` when the state
+    /// it found was replaced before it could be taken over.
     fn take_closer_sibling(
         &self,
         course: &mut BuildCourse,
         attempt: &mut DiskWrite<'_>,
-    ) -> Result<SiblingStart, DataError> {
+    ) -> Result<Option<SiblingStart>, DataError> {
         let started = Instant::now();
         let Some(now) = self.current_contents() else {
-            return Ok(SiblingStart::Nowhere);
+            return Ok(Some(SiblingStart::Nowhere));
         };
         let most = self.most_worth_taking_over(&now, course);
         let snapshot = self.family.snapshot().map_err(DataError::store)?;
@@ -315,7 +340,7 @@ impl Checkout {
                 "call-graph refresh gave up: root={} no other checkout differs in at most {most} files; compared in {compare_ms:.0} ms",
                 self.root.display()
             );
-            return Ok(SiblingStart::Nowhere);
+            return Ok(Some(SiblingStart::Nowhere));
         };
         if let Some(damaged) = self.damage_in(&snapshot, &sibling.state)? {
             course.damaged = damaged;
@@ -323,7 +348,7 @@ impl Checkout {
                 "data layer: {} does not start from another checkout's index, because part of it is damaged",
                 self.root.display()
             );
-            return Ok(SiblingStart::Nowhere);
+            return Ok(Some(SiblingStart::Nowhere));
         }
         drop(snapshot);
         checkpoint()?;
@@ -331,18 +356,19 @@ impl Checkout {
         self.clear_engine_for_build();
         match self.take_over(&sibling, &now, before.as_ref(), attempt)? {
             TakeOver::Serving => course.previous = previous,
+            TakeOver::Gone => return Ok(None),
             // The build finds the other process's publication and serves it.
-            TakeOver::Superseded | TakeOver::Gone => return Ok(SiblingStart::Nowhere),
+            TakeOver::Superseded => return Ok(Some(SiblingStart::Nowhere)),
             TakeOver::Unreadable => {
                 course.previous = previous;
-                return Ok(SiblingStart::GaveUp);
+                return Ok(Some(SiblingStart::GaveUp));
             }
         }
         course.gave_up_at = sibling.differing;
         let text_ready_ms = course.text_ready_ms;
         checkpoint()?;
         let Some(settled) = self.resolve_differing(attempt)? else {
-            return Ok(SiblingStart::GaveUp);
+            return Ok(Some(SiblingStart::GaveUp));
         };
         if let Some(previous) = course.previous.take() {
             let snapshot = self.family.snapshot().map_err(DataError::store)?;
@@ -359,7 +385,7 @@ impl Checkout {
             elapsed_ms(started)
         );
         self.sibling_built(&sibling, 0.0, text_ready_ms, settled)
-            .map(SiblingStart::Done)
+            .map(|built| Some(SiblingStart::Done(built)))
     }
 
     /// The files this checkout holds now, as far as its recorded changes say.

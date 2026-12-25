@@ -2,6 +2,7 @@ use super::*;
 use crate::data_layer::checkout::cold_build_probe;
 use crate::data_layer::checkout::composed_checks::{callers_of, candidates_for, family, write};
 use std::cell::Cell;
+use std::rc::Rc;
 
 type Meanwhile = Box<dyn FnOnce(&Checkout)>;
 
@@ -307,6 +308,61 @@ fn a_checkout_that_changes_during_the_comparison_is_not_taken_over() {
         assert_eq!(main.whole_builds(), before + 1);
         main.assert_equals_a_whole_build(&main.checkout);
     }
+}
+
+/// Publishes one more file in `other` each time a state of it is about to be
+/// taken over, `times` times.
+fn publish_before_take_over(other: &Rc<Folder>, times: usize) {
+    if times == 0 {
+        return;
+    }
+    let other = Rc::clone(other);
+    BEFORE_TAKE_OVER.set(Some(Box::new(move |_| {
+        let name = format!("later{times}.ts");
+        write(other.dir.path(), &name, "export function later() {}\n");
+        other.checkout.record_paths(&[name.into_bytes()]).unwrap();
+        other.checkout.refresh_callgraph().unwrap().unwrap();
+        other.checkout.publish_changes().unwrap().unwrap();
+        publish_before_take_over(&other, times - 1);
+    })));
+}
+
+/// A checkout that is being edited publishes while a new worktree scans its
+/// files. Its new state is taken over instead, a few times, and only then is
+/// everything built.
+#[test]
+fn a_sibling_that_publishes_during_the_scan_is_taken_over_as_it_is_then() {
+    for (publishes, taken) in [(1, Some(1)), (TRIES - 1, Some(TRIES - 1)), (TRIES, None)] {
+        let repository = Repository::new();
+        let sibling = Rc::new(repository.built(&tree("alpha")));
+        let worktree = repository.folder(&tree("alpha"));
+        // `taken` files of the sibling are not in the worktree.
+        publish_before_take_over(&sibling, publishes);
+
+        let report = worktree.checkout.build().unwrap();
+
+        BEFORE_TAKE_OVER.take();
+        assert_eq!(
+            report.started_from_sibling, taken,
+            "{publishes}: {report:?}"
+        );
+        assert_eq!(worktree.whole_builds(), usize::from(taken.is_none()));
+        worktree.assert_equals_a_whole_build(&worktree.checkout);
+    }
+}
+
+#[test]
+fn a_refresh_that_gives_up_follows_a_checkout_that_publishes_meanwhile() {
+    let repository = Repository::new();
+    let main = repository.built(&tree("alpha"));
+    let other = Rc::new(repository.built(&tree("beta")));
+    main.switch(&tree("beta"));
+    publish_before_take_over(&other, 1);
+
+    let stats = main.refresh_giving_up();
+
+    assert_eq!((stats.cold_build, stats.changed_paths), (false, 1));
+    main.assert_equals_a_whole_build(&main.checkout);
 }
 
 /// Another process published this checkout meanwhile: its publication is
