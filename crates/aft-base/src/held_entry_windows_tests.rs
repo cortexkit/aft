@@ -346,6 +346,8 @@ fn files_can_be_used_where_windows_gives_no_usual_name() {
         overwrite(&path, b"again").unwrap();
         let file = File::open(&path).unwrap();
         crate::call_places::check_member(&path, &file).unwrap();
+        // Windows renames no folder in which a file is open.
+        drop(file);
         HeldEntry::with_folders(&f.root.join("new").join("file"), &mut Vec::new()).unwrap();
 
         // What was refused stays refused: a replaced folder and a second name
@@ -358,6 +360,7 @@ fn files_can_be_used_where_windows_gives_no_usual_name() {
         assert!(crate::call_places::read(&path).is_err());
         let file = File::open(&path).unwrap();
         assert!(crate::call_places::check_member(&path, &file).is_err());
+        drop(file);
         fs::remove_dir(f.root.join("folder")).unwrap();
 
         let closed = f.root.with_file_name("closed");

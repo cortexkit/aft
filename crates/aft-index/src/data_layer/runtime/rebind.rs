@@ -258,6 +258,59 @@ impl Work {
     /// the last whole comparison is old. A change it finds that nothing
     /// reported tells of a kind of change the watcher misses, so it is
     /// logged.
+    /// Reads files again that the scan left out only because AFT couldn't tell
+    /// yet whether they are second names of closed files. No change on disk
+    /// follows when it can. Lasts as long as the returned listener.
+    pub(super) fn read_again_when_answered(self: &Arc<Self>) -> aft_base::opened_floor::Listener {
+        let work = Arc::downgrade(self);
+        let listener: aft_base::opened_floor::Listener = Arc::new(move || {
+            if let Some(work) = work.upgrade() {
+                work.read_unread_files();
+            }
+        });
+        aft_base::opened_floor::tell_when_complete(&listener);
+        // The answer can have come after the scan and before this.
+        if !self.checkout.unread_paths().is_empty() {
+            self.read_unread_files();
+        }
+        listener
+    }
+
+    fn read_unread_files(self: &Arc<Self>) {
+        let work = Arc::clone(self);
+        self.runner
+            .run("data-layer-unread-files", Pool::Refresh, move || {
+                if work.stopped.load(Ordering::Acquire) {
+                    return;
+                }
+                // A build that scanned before publishes the files as unread.
+                let weak = Arc::downgrade(&work);
+                if work.checkout.defer_while_building(move || {
+                    if let Some(work) = weak.upgrade() {
+                        work.read_unread_files();
+                    }
+                }) {
+                    return;
+                }
+                let unread: Vec<_> = work.checkout.unread_paths().into_iter().collect();
+                if unread.is_empty() {
+                    return;
+                }
+                match record_paths(&work.checkout, &unread) {
+                    Ok(()) => {
+                        if let Some(settle) = &work.settle {
+                            settle.note_change();
+                        }
+                        work.catch_up(Publish::WhenMany, false);
+                    }
+                    Err(error) => crate::slog_warn!(
+                        "data layer could not read files of {} again: {error}",
+                        work.checkout.root().display()
+                    ),
+                }
+            });
+    }
+
     fn compare_in_background_if_due(self: &Arc<Self>) {
         let coverage = {
             let rebind = self.rebind.lock();
