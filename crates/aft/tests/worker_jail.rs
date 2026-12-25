@@ -2659,6 +2659,17 @@ fn linux_launcher_has_landlock() -> bool {
     true
 }
 
+/// How the launcher confines commands on this computer: `bwrap` or `landlock`.
+#[cfg(target_os = "linux")]
+fn linux_backend() -> String {
+    let output = Command::new(aft_binary::aft_binary())
+        .args(["sandbox-launch", "--support"])
+        .output()
+        .unwrap();
+    let support: Value = serde_json::from_slice(&output.stdout).unwrap();
+    support["backend"].as_str().unwrap_or_default().to_owned()
+}
+
 fn native_available() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -4208,11 +4219,17 @@ printf 'ISOLATION_OK\n'
         output.contains("CROSS_CONNECT_DENIED") && output.contains("ALIAS_CONNECT_DENIED"),
         "{output}"
     );
+    // Without bubblewrap the launcher makes the connections and refuses every
+    // socket that isn't this command's own.
     #[cfg(target_os = "linux")]
-    assert!(
-        output.contains("CROSS_CONNECT_ALLOWED"),
-        "Landlock pathname AF_UNIX measurement changed: {output}"
-    );
+    if linux_backend() == "bwrap" {
+        assert!(output.contains("CROSS_CONNECT_ALLOWED"), "{output}");
+    } else {
+        assert!(
+            output.contains("CROSS_CONNECT_DENIED") && output.contains("ALIAS_CONNECT_DENIED"),
+            "{output}"
+        );
+    }
     let status = jail
         .tool_reply("bash_status", json!({"taskId":first_task}))
         .await;

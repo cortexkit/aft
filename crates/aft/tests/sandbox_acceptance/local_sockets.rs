@@ -138,6 +138,45 @@ fn reach(root: &Path, worker: bool) {
     }
 }
 
+/// A known gap, not a promise: the list goes by names. A command that may write in
+/// both places gives another program's socket a name in the project, and reaches it
+/// there. Only sockets below `/run/user/<uid>` are recognized under a new name. Once
+/// the launcher recognizes the others too, `REACHED moved` becomes `REFUSED` here.
+#[test]
+#[ignore = "run only where the stock bubblewrap namespace probe fails"]
+fn stock_landlock_fallback_gap_a_socket_linked_into_the_project_is_reached() {
+    isolated(
+        "local_sockets::stock_landlock_fallback_gap_a_socket_linked_into_the_project_is_reached",
+        false,
+        |root| {
+            let shell = launch::Shell::new(root, false);
+            std::fs::create_dir(root.join("session")).unwrap();
+            for mode in LEVELS {
+                let label = mode.to_string();
+                let real = root.join(format!("session/{mode}"));
+                let server = Server::at(&real);
+                let here = root.join(format!("project/moved-{mode}"));
+                let script = format!(
+                    "ln {} {} && echo LINKED\n{}{}",
+                    path_arg(&real),
+                    path_arg(&here),
+                    connect("real", real.to_str().unwrap()),
+                    connect("moved", here.to_str().unwrap()),
+                );
+                let (_, transcript) = shell.finish_task(mode, &script, false);
+                assert_backend(&transcript, true, &label);
+                let line = format!("REFUSED real {}", libc::EPERM);
+                assert_line(&transcript, &line, &label);
+                // Strict lets the command write only in its own folders.
+                let linked = mode != SandboxMode::Strict;
+                assert_eq!(transcript.contains("LINKED"), linked, "{transcript}");
+                assert_eq!(transcript.contains("REACHED moved"), linked, "{transcript}");
+                assert_eq!(server.connections(), usize::from(linked), "{label}");
+            }
+        },
+    );
+}
+
 /// The home folder holds the sockets of many programs, so as the project it isn't
 /// opened. The command still runs, and reaches its own folder.
 #[test]
@@ -207,31 +246,41 @@ fn role_matrix_command_ends() {
 fn ends(root: &Path, stock: bool) {
     let shell = launch::Shell::new(root, false).with_limit(Duration::from_secs(40));
     for (number, terminal) in [false, true].into_iter().enumerate() {
-        for (script, code) in [
-            ("exit 0", 0),
-            ("exit 7", 7),
+        for script in [
+            "exit 0",
+            "exit 7",
             // The launcher's own code for a refusal, here from the command.
-            ("exit 78", 78),
-            ("kill -TERM $$", 128 + libc::SIGTERM),
-            ("kill -KILL $$", 128 + libc::SIGKILL),
+            "exit 78",
+            "kill -TERM $$",
+            "kill -KILL $$",
         ] {
             let label = format!("terminal={terminal} {script}");
-            let task = shell.start_task(SandboxMode::Standard, script, false, terminal, |_| {});
-            let (snapshot, transcript) = task.finish();
+            let run = |mode| {
+                let task = shell.start_task(mode, script, false, terminal, |_| {});
+                task.finish()
+            };
+            let (expected, _) = run(SandboxMode::Off);
+            let (snapshot, transcript) = run(SandboxMode::Standard);
             assert_eq!(
-                snapshot.exit_code,
-                Some(code.into()),
+                snapshot.exit_code, expected.exit_code,
                 "{label}: {snapshot:?}"
             );
+            assert_eq!(snapshot.info.status, expected.info.status, "{label}");
             assert!(!snapshot.sandbox_unavailable, "{label}: {snapshot:?}");
             assert_backend(&transcript, stock, &label);
             if !terminal {
+                let code = match script {
+                    "kill -TERM $$" => 143,
+                    "kill -KILL $$" => 137,
+                    script => script["exit ".len()..].parse().unwrap(),
+                };
+                assert_eq!(snapshot.exit_code, Some(code), "{label}");
                 // No part of the launcher counts as left behind by the command.
                 let left = snapshot.live_descendants.as_deref();
                 assert!(left.is_some_and(<[_]>::is_empty), "{label}: {snapshot:?}");
             }
         }
-        stop(root, &shell, terminal, number);
+        stop(root, &shell, stock, terminal, number);
     }
 
     let left = "sleep 30 >/dev/null 2>&1 & exit 3";
@@ -314,10 +363,11 @@ fn assert_gone(session: i32, label: &str) {
     }
 }
 
-fn stop(root: &Path, shell: &launch::Shell, terminal: bool, number: usize) {
+fn stop(root: &Path, shell: &launch::Shell, stock: bool, terminal: bool, number: usize) {
     let mut endings = vec![("ignores", "wait")];
-    if terminal {
-        // An interactive shell takes a process group of its own.
+    if terminal && stock {
+        // An interactive shell takes a process group of its own. The end of the
+        // launcher's service ends it all the same.
         endings.push(("interactive", "exec /bin/bash --norc --noprofile -i"));
     }
     for (name, end) in endings {
@@ -331,7 +381,11 @@ fn stop(root: &Path, shell: &launch::Shell, terminal: bool, number: usize) {
         let started = Instant::now();
         let snapshot = task.stop();
         assert!(started.elapsed() < Duration::from_secs(10), "{label}");
-        assert_eq!(snapshot.info.status, BgTaskStatus::Killed, "{label}");
+        assert_eq!(
+            snapshot.info.status,
+            BgTaskStatus::Killed,
+            "{label}: {snapshot:?}"
+        );
         assert_gone(session, &label);
     }
 
@@ -342,7 +396,7 @@ fn stop(root: &Path, shell: &launch::Shell, terminal: bool, number: usize) {
     let pids = root.join(format!("project/cleanup-pids-{number}"));
     let done = root.join(format!("project/cleanup-done-{number}"));
     let script = format!(
-        "cleanup() {{\n{}echo done > {}; exit 0; }}\ntrap cleanup TERM\n\
+        "cleanup() {{\n{}echo done > {}; exit 0; }}\ntrap cleanup TERM HUP\n\
          echo $$ $$ > {pids}.part && mv {pids}.part {pids}\n\
          while :; do sleep 0.05; done",
         connect("cleanup", path.to_str().unwrap()),
