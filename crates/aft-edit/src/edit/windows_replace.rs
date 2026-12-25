@@ -423,7 +423,7 @@ fn eligible(
     prepare_metadata(destination, source, temp)
 }
 
-fn ordinary_component_preserves_name(component: &str) -> bool {
+pub(super) fn ordinary_component_preserves_name(component: &str) -> bool {
     if component.is_empty()
         || component.ends_with([' ', '.'])
         || component
