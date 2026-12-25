@@ -1158,6 +1158,90 @@ mod local_launch_tests {
         drop(directory);
     }
 
+    /// Commands with a placeholder and commands with a saved Git login both use a
+    /// proxy of AFT's, and the company's must not take its place.
+    #[test]
+    fn a_command_with_a_saved_key_gets_afts_own_proxy_and_not_the_companys() {
+        const NAME: &str = "bash_background::secrets::local_launch_tests::a_command_with_a_saved_key_gets_afts_own_proxy_and_not_the_companys";
+        if !aft_base::test_proxy::alone(NAME) {
+            return;
+        }
+        aft_base::platform_tls::install_default_provider();
+        let company = "http://proxy.test:8080";
+        for key in PROXY_KEYS.iter().chain(&REMOVE_KEYS) {
+            std::env::set_var(key, company);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let scope = crate::secret::SecretScope::from_stamp(
+            &serde_json::from_value(serde_json::json!({
+                "owner":{"kind":"reserved","module_id":"prefrontal-core"},
+                "owner_authorized":true,"kind":"head","ref":"company-proxy","scope_epoch":1
+            }))
+            .unwrap(),
+        );
+        let config = ProxyConfig::new(
+            Arc::new(UnavailableVault),
+            scope.clone(),
+            scope.clone(),
+            vec!["test".into()],
+            None,
+            None,
+            "company-proxy".into(),
+        );
+        let tls = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let runtime = Arc::new(Mutex::new(Runtime {
+            proxy: SecretProxy::start_for_test(config, tls).unwrap(),
+            bundle: root.join("bundle.pem"),
+            lifetime: scope.clone(),
+            authorization: scope,
+            armed: false,
+            local: false,
+            schannel_git: false,
+            ssh: None,
+            ended_ssh_lines: Vec::new(),
+        }));
+        let own = runtime.lock().unwrap().proxy.proxy_url().to_string();
+        let task = super::super::persistence::allocate_task_layout(&root, "company-proxy").unwrap();
+        let request = HashMap::new();
+        let policy = SpawnPlan::Unenforced {
+            mode: crate::config::SandboxMode::Credentials,
+            worker_gh_fence: false,
+        };
+        let environment = crate::sandbox_spawn::approved_environment_for_plan(&policy, &request);
+        let prepared = crate::sandbox_spawn::prepare_task_payload(
+            &task,
+            b"true",
+            &root,
+            &root,
+            &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+            Path::new("/bin/sh"),
+            &environment,
+        )
+        .unwrap();
+        let plan = policy.with_prepared_task(prepared);
+        let values = |expected: [Option<&str>; 2]| {
+            let mut command = std::process::Command::new("true");
+            crate::sandbox_spawn::apply_sandbox_environment(&plan, &mut command, &request);
+            for (keys, expected) in [PROXY_KEYS, REMOVE_KEYS].into_iter().zip(expected) {
+                for key in keys {
+                    let value = command.get_envs().find(|(name, _)| *name == key);
+                    let value = value.and_then(|(_, value)| value?.to_str());
+                    assert_eq!(value, expected, "{key}");
+                }
+            }
+        };
+        values([Some(company), Some(company)]);
+        plan.prepared_task()
+            .unwrap()
+            .set_secret_runtime(runtime.clone());
+        values([Some(&own), None]);
+        runtime.lock().unwrap().local = true;
+        values([None, None]);
+    }
+
     #[test]
     fn local_proxy_bundle_and_native_host_off_plans_keep_signer_private() {
         use rustls::pki_types::pem::PemObject as _;

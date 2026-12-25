@@ -10,6 +10,7 @@ pub(crate) fn launcher_environment(
     profile: &SandboxProfile,
 ) -> ChildEnvironment {
     let mut environment = sandboxed_child_environment(overrides, &profile.temp_dir);
+    crate::sandbox_spawn::proxy_variables::add(&mut environment, overrides);
     if cfg!(unix) && profile.mode == SandboxMode::Strict {
         use_task_gradle_home(&mut environment, &profile.temp_dir);
     }
