@@ -546,8 +546,20 @@ pub struct JudgedCallGuard {
 pub fn judged_call_guard(
     project: impl FnOnce() -> crate::access_policy::AccessPolicy + Send + 'static,
 ) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::new(project))
+}
+
+/// The same for a call that is confined to the roots of `policy`, which judges
+/// its paths. What an earlier record of the call allowed ends here.
+#[doc(hidden)]
+#[must_use]
+pub fn confined_judged_call_guard(policy: crate::access_policy::AccessPolicy) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::confined(policy))
+}
+
+fn enter_judged_call(judged: crate::judged_call::JudgedCall) -> JudgedCallGuard {
     let mut fence = capture();
-    fence.judged = Some(Arc::new(crate::judged_call::JudgedCall::new(project)));
+    fence.judged = Some(Arc::new(judged));
     JudgedCallGuard {
         _fence: FenceScope::enter(fence),
     }

@@ -29,6 +29,9 @@ pub struct JudgedCall {
     /// knows the project and the locations that are never open to file tools,
     /// such as login files, but nothing that a person allowed.
     project: LazyLock<AccessPolicy, BuildPolicy>,
+    /// Whether the call may use nothing outside the project except the exact
+    /// places that its checks allowed.
+    confined: bool,
 }
 
 type BuildPolicy = Box<dyn FnOnce() -> AccessPolicy + Send>;
@@ -80,7 +83,28 @@ impl JudgedCall {
         Self {
             state: RwLock::default(),
             project: LazyLock::new(Box::new(project)),
+            confined: false,
         }
+    }
+
+    /// The record of a call that is confined to the roots of `policy`, which
+    /// also judges the paths that the call names. A permission that `policy`
+    /// has for another place doesn't count.
+    pub fn confined(policy: AccessPolicy) -> Self {
+        Self {
+            confined: true,
+            ..Self::new(move || policy)
+        }
+    }
+
+    /// Whether the call can't use `location` whatever its policies say.
+    fn is_fenced_off(&self, location: &Path) -> bool {
+        self.confined
+            && !self
+                .project
+                .roots
+                .iter()
+                .any(|root| location.starts_with(root))
     }
 
     /// Let the call read `path`, a document that AFT itself wrote for this
@@ -165,9 +189,10 @@ impl CallPlaces for JudgedCall {
             .values()
             .chain(state.entries.values())
             .any(|judged| judged.starts_with(location))
-            || state.policies.iter().any(|(_, policy)| {
-                policy.decide_file_write(location, location, true) == AccessDecision::Allow
-            })
+            || !self.is_fenced_off(location)
+                && state.policies.iter().any(|(_, policy)| {
+                    policy.decide_file_write(location, location, true) == AccessDecision::Allow
+                })
     }
 
     fn admits_read(&self, named: &Path, opened: &Path) -> bool {
@@ -178,6 +203,9 @@ impl CallPlaces for JudgedCall {
             // was judged by its name.
             None if named == opened && state.covering(named).is_some() => return true,
             _ => {}
+        }
+        if self.is_fenced_off(opened) {
+            return false;
         }
         let project = &*self.project;
         named == opened && project.roots.iter().any(|root| opened.starts_with(root))
@@ -224,6 +252,39 @@ mod tests {
         assert!(call.admits_read(&named, &named));
         assert!(call.admits_read(&named, &root.join("other.py")));
         assert!(!call.admits_read(&named, Path::new("/elsewhere/file.py")));
+    }
+
+    #[test]
+    fn a_confined_call_gets_nothing_outside_from_a_permission_or_the_setting() {
+        let root = Path::new("/project-of-this-test");
+        let mut open = AccessPolicy::clone(&policy(root));
+        open.outside = AccessDecision::Allow;
+        let named = root.join("folder/file.py");
+        let elsewhere = Path::new("/elsewhere/file.py");
+        let own = Path::new("/storage-of-this-test/output.txt");
+        for confined in [false, true] {
+            let policy = open.clone();
+            let call = if confined {
+                JudgedCall::confined(policy)
+            } else {
+                JudgedCall::new(move || policy)
+            };
+            call.record(
+                1,
+                &Arc::new(open.clone()),
+                &named,
+                &named,
+                JudgedUse::Read,
+                false,
+            );
+            assert_eq!(call.admits_read(&named, elsewhere), !confined);
+            assert_eq!(call.admits_write(elsewhere), !confined);
+            assert!(call.admits_read(&named, &root.join("other.py")));
+            assert!(call.admits_write(&root.join("other.py")));
+            // A place that a check of this call allowed by itself.
+            call.record_own(own);
+            assert!(call.admits_read(own, own));
+        }
     }
 
     #[test]

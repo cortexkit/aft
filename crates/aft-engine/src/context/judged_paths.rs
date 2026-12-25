@@ -11,6 +11,8 @@ impl super::AppContext {
     /// Remember what the path checks of the call on this thread decide, until
     /// the guard is dropped (see [`crate::context::confinement`]). `restricted`
     /// says that the call may not leave the project, whatever the setting is.
+    /// The call's route and what it may use of the saved permissions have to be
+    /// installed before, because other threads can't see them.
     #[must_use]
     pub fn judged_call_guard(
         &self,
@@ -22,11 +24,17 @@ impl super::AppContext {
             .project_root
             .as_ref()
             .map(|root| self.resolved_path_restriction_root(root));
+        let scope_grants_denial = access_policy::scope_grants_denial();
+        let cannot_ask = cannot_ask();
         crate::context::confinement::judged_call_guard(move || {
+            let _grants = access_policy::scope_grants_guard(scope_grants_denial);
             let home = aft_base::read_deny::home_folder();
             let anywhere = root.is_none();
             let mut policy =
                 AccessPolicy::from_config(&config, &storage, root.into_iter().collect(), &home);
+            if cannot_ask && policy.outside == AccessDecision::Allow {
+                policy.outside = AccessDecision::Ask;
+            }
             if anywhere {
                 // Without a project there is no outside, as for checked paths.
                 policy.outside = AccessDecision::Allow;
@@ -36,6 +44,16 @@ impl super::AppContext {
             }
             policy
         })
+    }
+
+    /// [`Self::judged_call_guard`] for a request that can be part of a call
+    /// which already has a record. That one stays: it knows who is calling, and
+    /// how much of the project the caller may leave.
+    #[must_use]
+    pub fn judged_request_guard(&self) -> Option<crate::context::confinement::JudgedCallGuard> {
+        crate::context::confinement::judged_call()
+            .is_none()
+            .then(|| self.judged_call_guard(false))
     }
 
     /// Validate a write location without following its final path component.
@@ -76,11 +94,7 @@ impl super::AppContext {
         // Files are also opened on threads without this call's route, where
         // the policy can't see that nobody could be asked. The exemption for
         // the session's own scratch was for this path alone.
-        let cannot_ask = policy.outside == AccessDecision::Allow
-            && matches!(
-                access_policy::current_ask_route(),
-                AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny
-            );
+        let cannot_ask = policy.outside == AccessDecision::Allow && cannot_ask();
         let policy = if cannot_ask || policy.standalone_owned_scratch {
             let mut plain = AccessPolicy::clone(policy);
             plain.standalone_owned_scratch = false;
@@ -100,6 +114,14 @@ impl super::AppContext {
         }
         Ok(identity)
     }
+}
+
+/// Whether nobody can be asked for permission in the call on this thread.
+fn cannot_ask() -> bool {
+    matches!(
+        access_policy::current_ask_route(),
+        AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny
+    )
 }
 
 /// The entry `path` under its name on disk, if that is written differently:
@@ -144,4 +166,57 @@ fn an_entry_in_another_case_is_also_recorded_under_its_name_on_disk() {
         let entry = root.join(name);
         assert_eq!(places.entry_target(&entry), Some(entry));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn other_threads_judge_a_call_by_what_its_own_thread_may_use() {
+    use crate::context::confinement::{judged_call, with_root};
+    use access_policy::{ask_route_guard, scope_grants_guard, ScopeGrantsDenial};
+    use aft_base::call_places::CallPlaces;
+    let dir = tempfile::tempdir().unwrap();
+    let base = crate::policy_path::policy_path(dir.path());
+    let root = base.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let mut config = crate::config::Config {
+        project_root: Some(root.clone()),
+        storage_dir: Some(base.join("store")),
+        ..Default::default()
+    };
+    config.file_access.outside_project = crate::config::OutsideProject::Allow;
+    let ctx = super::AppContext::new(Box::new(crate::language::StubProvider), config);
+    // Whether the running call may read a file outside, asked on a new thread.
+    let admits = || {
+        let judged = judged_call().unwrap();
+        let (named, opened) = (root.join("folder/file"), base.join("outside/file"));
+        std::thread::spawn(move || {
+            assert!(judged.admits_read(&named, &named));
+            judged.admits_read(&named, &opened)
+        })
+        .join()
+        .unwrap()
+    };
+    {
+        let _judged = ctx.judged_call_guard(false);
+        assert!(admits());
+        // A request inside the call keeps the record of the call.
+        let record = judged_call().unwrap();
+        assert!(ctx.judged_request_guard().is_none());
+        assert!(Arc::ptr_eq(&record, &judged_call().unwrap()));
+        // A confined call is judged as strictly as the paths it names.
+        let confined = with_root(&ctx, "confined", || {
+            assert!(ctx.judged_request_guard().is_none());
+            Ok(admits())
+        });
+        assert!(!confined.unwrap());
+        assert!(Arc::ptr_eq(&record, &judged_call().unwrap()));
+    }
+    {
+        let _grants = scope_grants_guard(Some(ScopeGrantsDenial::Flow));
+        let _judged = ctx.judged_call_guard(false);
+        assert!(!admits());
+    }
+    let _route = ask_route_guard(Some(AskRoute::Deny));
+    let _judged = ctx.judged_call_guard(false);
+    assert!(!admits());
 }

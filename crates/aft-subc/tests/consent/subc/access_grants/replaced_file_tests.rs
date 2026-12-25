@@ -1,5 +1,5 @@
 //! A file that is replaced by a second name of a protected file after a tool
-//! checked its path.
+//! checked its path, and a folder that is replaced while a confined call runs.
 use super::replaced_folder::{Fixture, SECRET};
 use super::*;
 use aft_base::call_places::test_hook::{before, is_waiting, Step};
@@ -105,5 +105,55 @@ fn a_file_replaced_by_a_protected_one_is_not_read() {
             assert_eq!(std::fs::read_to_string(&secret).unwrap(), SECRET, "{tool}");
         }
         assert!(reached > 0, "{tool}");
+    }
+}
+
+/// A confined session stays in its project, also when the person lets other
+/// sessions use files everywhere.
+#[test]
+fn a_confined_call_reads_nothing_outside_whatever_the_setting_is() {
+    for setting in [
+        OutsideProject::Allow,
+        OutsideProject::Ask,
+        OutsideProject::Refuse,
+    ] {
+        for is_replaced in [false, true] {
+            let f = Fixture::new();
+            set_outside(&f.ctx, setting);
+            let _io = crate::fixture_io::enter();
+            let path = if is_replaced {
+                let (folder, kept, outside) = (f.folder(), f.kept(), f.outside());
+                before(Step::Open, &f.file(), move || {
+                    std::fs::rename(&folder, &kept).unwrap();
+                    std::os::unix::fs::symlink(&outside, &folder).unwrap();
+                });
+                f.file()
+            } else {
+                f.outside().join("file.py")
+            };
+            let request: RawRequest = serde_json::from_value(json!({
+                "id": "confined", "command": "read", "session_id": f.worker.session, "file": path
+            }))
+            .unwrap();
+            let reply = call_policy::with_tool_call_policy(
+                &f.ctx,
+                &f.worker,
+                "confined",
+                ask_route(&f.worker),
+                f.worker.trust,
+                "read",
+                json!({}),
+                |_| {
+                    aft_engine::context::confinement::with_root(&f.ctx, "confined", || {
+                        Ok(aft_tools::commands::read::handle_read(&request, &f.ctx))
+                    })
+                    .unwrap_or_else(|refusal| refusal)
+                },
+                |reply| reply.unwrap_or_else(|refusal| refusal),
+            );
+            assert!(!is_waiting(Step::Open, &f.file()));
+            assert!(!reply.success, "{setting:?} {reply:?}");
+            assert!(!shows_secret(&reply), "{setting:?} {reply:?}");
+        }
     }
 }
