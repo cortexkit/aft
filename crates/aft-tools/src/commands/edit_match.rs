@@ -1385,9 +1385,15 @@ fn handle_glob_edit_match_inner(
                 &req.id,
                 "syntax_invalid",
                 format!(
-                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid; rolled back. Affected: {}{}",
+                    "edit_match (glob): replacement would leave {} of {} file(s) syntax-invalid{}. Affected: {}{}",
                     syntax_failures.len(),
                     pending.len(),
+                    // Not one file is back if none holds what was written.
+                    if changed.len() < pending.len() {
+                        "; rolled back"
+                    } else {
+                        ""
+                    },
                     summary,
                     not_rolled_back_note(&changed),
                 ),

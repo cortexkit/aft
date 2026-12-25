@@ -182,7 +182,10 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
     };
     match real_location(named, file) {
         Ok(location) if places.admits_read(named, &location) => Ok(()),
-        _ => Err(refused(named)),
+        // The name led to another file meanwhile.
+        Err(error) if crate::opened_floor::protected_alias(&error).is_some() => Err(error),
+        Ok(_) => Err(refused(named)),
+        Err(_) => Err(crate::opened_floor::location_unknown(named)),
     }
 }
 
@@ -190,8 +193,12 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
 /// links, before its content is stored for the project.
 pub fn check_member(real: &Path, file: &File) -> io::Result<()> {
     #[cfg(windows)]
-    if plain(&crate::task_temp_reads::opened_location_as(file, real)?) != plain(real) {
-        return Err(refused(real));
+    {
+        let location = crate::task_temp_reads::opened_location_as(file, real)
+            .map_err(|_| crate::opened_floor::location_unknown(real))?;
+        if plain(&location) != plain(real) {
+            return Err(refused(real));
+        }
     }
     let _ = (real, file);
     Ok(())

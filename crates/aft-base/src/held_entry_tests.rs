@@ -289,6 +289,26 @@ mod replaced {
         refused(HeldEntry::with_folders(&path, &mut Vec::new()));
     }
 
+    /// As on Linux without `/proc`.
+    #[test]
+    fn a_system_that_names_no_open_file_gets_its_own_refusal() {
+        use crate::opened_floor::LOCATION_UNKNOWN;
+        use crate::opened_location::unnamed_for_test::{below, Question};
+        let f = Fixture::new();
+        let path = f.root.join("folder/file");
+        fs::write(&path, "content").unwrap();
+        let _call = f.call();
+        crate::call_places::read(&path).unwrap();
+        let _unnamed = below(&f.root, Question::Usual);
+        for error in [
+            crate::call_places::read(&path).unwrap_err(),
+            HeldEntry::of(&path).unwrap_err(),
+        ] {
+            assert!(protected_alias(&error).is_some());
+            assert_eq!(error.to_string(), LOCATION_UNKNOWN);
+        }
+    }
+
     /// The system reports another location than the judged one, as it does for
     /// a name in another case. What counts is whether the call may write there.
     #[test]

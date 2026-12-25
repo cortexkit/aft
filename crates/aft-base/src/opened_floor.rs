@@ -100,11 +100,17 @@ pub fn register(
     let _ = (trees, data_roots);
 }
 
+/// What a refusal says when the system can't tell where an open file or folder
+/// is. No rule denies the path then, but nothing can be compared either.
+pub const LOCATION_UNKNOWN: &str =
+    "AFT can't tell where this file really lies, so it doesn't open it.";
+
 /// The refusal for an opened file that is also a protected file.
 #[derive(Debug)]
 pub struct ProtectedAlias {
     protected: Option<PathBuf>,
     opened: PathBuf,
+    is_location_unknown: bool,
 }
 
 impl ProtectedAlias {
@@ -113,10 +119,18 @@ impl ProtectedAlias {
     pub fn protected(&self) -> Option<&Path> {
         self.protected.as_deref()
     }
+
+    /// Whether the file was refused with [`LOCATION_UNKNOWN`].
+    pub fn is_location_unknown(&self) -> bool {
+        self.is_location_unknown
+    }
 }
 
 impl std::fmt::Display for ProtectedAlias {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_location_unknown {
+            return formatter.write_str(LOCATION_UNKNOWN);
+        }
         // The access policy's generic floor refusal, so callers that only
         // show the error text use the wording a direct path would get.
         write!(
@@ -135,11 +149,25 @@ pub fn protected_alias(error: &io::Error) -> Option<&ProtectedAlias> {
 }
 
 pub(crate) fn refusal(opened: &Path, protected: Option<PathBuf>) -> io::Error {
+    refusal_because(opened, protected, false)
+}
+
+/// The refusal for `opened` with the text [`LOCATION_UNKNOWN`].
+pub(crate) fn location_unknown(opened: &Path) -> io::Error {
+    refusal_because(opened, None, true)
+}
+
+fn refusal_because(
+    opened: &Path,
+    protected: Option<PathBuf>,
+    is_location_unknown: bool,
+) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         ProtectedAlias {
             protected,
             opened: opened.to_path_buf(),
+            is_location_unknown,
         },
     )
 }

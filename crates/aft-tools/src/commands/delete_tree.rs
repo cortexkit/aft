@@ -420,6 +420,17 @@ pub(crate) type AuthorizeRoot<'a> =
 
 /// The tree root's location changed between finding it and authorizing it.
 #[cfg(any(unix, windows))]
+fn location_unknown(req_id: &str, root: &Path) -> DeleteStopped {
+    refused(
+        root,
+        crate::protocol::Response::error(
+            req_id,
+            "path_changed",
+            aft_base::opened_floor::LOCATION_UNKNOWN,
+        ),
+    )
+}
+
 fn root_changed(req_id: &str, root: &Path) -> DeleteStopped {
     refused(
         root,
@@ -557,8 +568,8 @@ fn replaced(path: &Path) -> DeleteStopped {
 #[cfg(unix)]
 mod platform {
     use super::{
-        refused, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped, NodeKind,
-        TreeEntry,
+        location_unknown, refused, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -685,7 +696,8 @@ mod platform {
         // still there.
         let parent_folder =
             std::fs::File::from(parent_fd.try_clone().map_err(|e| stopped(parent, e))?);
-        let locate = || held_folder(&parent_folder, parent).map_err(|_| root_changed(req_id, root));
+        let locate =
+            || held_folder(&parent_folder, parent).map_err(|_| location_unknown(req_id, root));
         let located = locate()?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
@@ -930,8 +942,8 @@ pub(crate) mod win {
 mod platform {
     use super::win::{dispose, location, open_child, open_entry};
     use super::{
-        refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped,
-        NodeKind, TreeEntry,
+        location_unknown, refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -959,7 +971,7 @@ mod platform {
         if !metadata.is_dir() {
             return Err(root_changed(req_id, root));
         }
-        let located = location(&root_handle, root).map_err(|_| root_changed(req_id, root))?;
+        let located = location(&root_handle, root).map_err(|_| location_unknown(req_id, root))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged = authorize(&located).map_err(|response| refused(root, response))?;

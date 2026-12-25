@@ -1090,6 +1090,15 @@ fn no_entry_name(req: &RawRequest, path: &Path) -> UnlinkError {
     ))
 }
 
+#[cfg(any(unix, windows))]
+fn location_unknown(req: &RawRequest) -> UnlinkError {
+    UnlinkError::Refused(Response::error(
+        &req.id,
+        "path_changed",
+        aft_base::opened_floor::LOCATION_UNKNOWN,
+    ))
+}
+
 /// Remove one non-directory entry (a file, symlink or socket; a symlink itself,
 /// never its target) at an authorized `path`.
 ///
@@ -1135,7 +1144,7 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     // Ask the open directory itself where it is. Resolving the parent path
     // again would ask whatever stands there now, and a folder that keeps
     // changing places with a link could give the right answer each time.
-    let located = held_folder(&directory, parent).map_err(|_| changed())?;
+    let located = held_folder(&directory, parent).map_err(|_| location_unknown(req))?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     // Authorize the entry at that location. The policy resolves the path
@@ -1205,7 +1214,7 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     if entry.metadata().map_err(UnlinkError::Io)?.is_dir() {
         return Err(changed());
     }
-    let located = location(&entry, path).map_err(|_| changed())?;
+    let located = location(&entry, path).map_err(|_| location_unknown(req))?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     let (_, judged) = ctx
