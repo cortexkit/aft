@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "Ninth batch: GitHub's test runs store compiled third-party crates only, pictures are shrunk faster and stored smaller, fewer forced writes of the database, worker checkouts build their call graph on demand, and saved keys behind the word token. No search file changes."
+}
