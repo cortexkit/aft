@@ -234,7 +234,9 @@ impl Runtime {
         #[cfg(unix)]
         let mut runtime = runtime;
         #[cfg(unix)]
-        let mut keys = ssh_key_copies::named_in(command, &runtime.home, &trust_plan);
+        let keys = ssh_key_copies::named_in(command, &runtime.home, &trust_plan);
+        #[cfg(all(unix, any(test, feature = "test-support")))]
+        let mut keys = keys;
         #[cfg(all(unix, any(test, feature = "test-support")))]
         TEST_SETUP.with(|slot| {
             if let Some(setup) = slot.borrow().as_ref() {
