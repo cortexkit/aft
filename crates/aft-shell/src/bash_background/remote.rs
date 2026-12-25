@@ -40,8 +40,8 @@ use crate::exec_remote::types::*;
 use crate::exec_remote::{
     self as exec, ExecRemoteClient, OutputSink, ResumePoint, StreamProgress, Verdict,
 };
-use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
+use crate::shell_format::thousands;
 use crate::windows_path::display_path_text;
 use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
 use refusal_text::remote_refusal_message;

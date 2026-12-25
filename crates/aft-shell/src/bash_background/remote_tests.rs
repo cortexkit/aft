@@ -480,6 +480,7 @@ async fn assert_new_remote_changed_files(fallback: bool) {
         journal.clone(),
         crate::config::BashChangedFiles::List,
         false,
+        Arc::new(crate::bash_changed_files::test_fixture::FlushAnswer(false)),
     );
     let mut launch = launch(daemon.connection.clone());
     launch.explicit_runon = !fallback;

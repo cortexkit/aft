@@ -49,6 +49,9 @@ macro_rules! test_support_visibility {
     };
 }
 
+// `process` names this crate by its package name, like the crates above it do.
+extern crate self as aft_base;
+
 pub mod agent_commands;
 pub mod alert_records;
 pub mod alloc_trace;
@@ -150,6 +153,7 @@ pub mod prefrontal;
 pub mod privacy_spawn;
 #[doc(hidden)]
 pub mod private_storage;
+pub mod process;
 #[doc(hidden)]
 pub mod process_group;
 pub mod process_identity;

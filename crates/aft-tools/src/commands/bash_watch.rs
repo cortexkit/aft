@@ -3012,7 +3012,7 @@ mod tests {
         struct StopChild(i32);
         impl Drop for StopChild {
             fn drop(&mut self) {
-                let _ = aft_inspect::process::terminate_pgid(self.0, None);
+                let _ = aft_base::process::terminate_pgid(self.0, None);
             }
         }
         let _stop = StopChild(metadata.pgid.unwrap());
