@@ -813,7 +813,7 @@ impl DaemonControl {
         self.describe_scope(&parent.owner, &parent.scope_ref).await
     }
 
-    async fn describe_scope(
+    pub(super) async fn describe_scope(
         &self,
         owner: &subc_protocol::Principal,
         scope_ref: &str,

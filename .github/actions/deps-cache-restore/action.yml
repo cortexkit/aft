@@ -1,0 +1,33 @@
+name: Restore stored dependencies
+description: >-
+  Unpack main's stored folder of compiled third-party crates into target/.
+  Only .github/workflows/dependency-cache.yml writes these folders. Give the
+  step the name "Restore stored dependencies": the daily check looks for it.
+inputs:
+  folder:
+    description: Folder name from the matrix in dependency-cache.yml
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        DEPS_FOLDER: ${{ inputs.folder }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-deps-cache.py key --folder "$DEPS_FOLDER"
+
+    # After a lockfile change the previous folder still serves every crate the
+    # change left alone; Cargo compiles the rest.
+    - uses: actions/cache/restore@v4
+      id: restore
+      with:
+        path: target
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.prefix }}
+
+    - shell: bash
+      env:
+        DEPS_FOLDER: ${{ inputs.folder }}
+        DEPS_KEY: ${{ steps.key.outputs.key }}
+        DEPS_MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+      run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci-deps-cache.py restored --folder "$DEPS_FOLDER" --key "$DEPS_KEY" --matched "$DEPS_MATCHED"

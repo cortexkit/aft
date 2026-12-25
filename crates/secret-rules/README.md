@@ -36,6 +36,36 @@ in any spelling the scrubber decodes. The guarantee covers the keys the caller
 passes, so a caller passes every key it holds. `Debug` on the record prints
 field lengths, not field text.
 
+## Where a key may go
+
+`authorization_bearer` fills an `Authorization` value that is exactly
+`Bearer <placeholder>` or `token <placeholder>`: the word in any case, one
+space, and nothing else. GitHub's `gh` writes `token`. Every other word, and
+`Token token="..."`, is left alone. Audit records call both words `bearer`.
+
+The word goes out as the program wrote it, so a caller must not write its own:
+
+- `HeaderEdit::replacement` for a whole value already starts with that word.
+- `encode_for_location` takes the word as its last argument. Get it with
+  `bearer_scheme(value)` from the `Authorization` value of the request. At other
+  locations the argument is ignored; pass `b""`.
+- A caller that splits the value itself and passes only the credential
+  (`HeaderField::bearer_credential`) keeps the word it found.
+
+`can_be_filled(request, label)` says whether any location at all could take the
+key. Ask it before the vault, so that no person gets a card for a request that
+can't work. The key's real location comes with the release: if
+`RequestOutcome::substituted()` is false then, don't send the request.
+
+### Changes for callers
+
+- 0.75.0: `encode_for_location` needs a fourth argument, the word before the key
+  from `bearer_scheme`; code written for an older version doesn't compile until
+  it passes it.
+- 0.75.0: `RequestRefusal` has the new value `LoneSurrogate`. The JSON body is
+  fine except for half of a surrogate pair (such as `\ud83d` alone). No key goes
+  into such a body, but a caller may send it unchanged.
+
 ## Vault scopes
 
 `scope::SecretScope::parse_input(kind, fields)` accepts only scope fields:

@@ -214,6 +214,11 @@ fn is_typescript_sync_timeout(reason: &str, sdk_majors: &[&str]) -> bool {
         .is_some_and(|(major, _)| sdk_majors.contains(&major))
 }
 
+fn is_typescript_startup_timeout(cause: &Value) -> bool {
+    cause["producer"] == "typescript"
+        && cause["reason"] == "startup wait budget exhausted; retry aft_inspect"
+}
+
 impl TypeScriptInspectReadiness {
     fn still_pending(&mut self, report: &Value, sdk_majors: &[&str]) -> bool {
         let Some(gaps) = report["gaps"].as_array() else {
@@ -242,6 +247,10 @@ impl TypeScriptInspectReadiness {
         report["complete"] == false
             && !gaps.is_empty()
             && gaps.iter().all(|gap| match gap["kind"].as_str() {
+                // On a busy machine the server can need longer to start than
+                // one inspect waits. The next inspect starts it again.
+                Some("failed_producer") if is_typescript_startup_timeout(gap) => true,
+                Some("uncovered_file") if is_typescript_startup_timeout(&gap["cause"]) => true,
                 Some("failed_producer") => {
                     gap["producer"] == "typescript"
                         && gap["reason"] == "server not responding"
@@ -305,6 +314,19 @@ fn typescript_5_inspect_readiness_retries_only_the_timed_out_files() {
     let mut readiness = TypeScriptInspectReadiness::default();
     let mut pending = |gaps| readiness.still_pending(&report(gaps), &["5"]);
     assert!(!pending(vec![unresponsive.clone()]));
+
+    let starting = "startup wait budget exhausted; retry aft_inspect";
+    let not_started = json!({
+        "kind": "failed_producer", "producer": "typescript", "root": ".", "reason": starting
+    });
+    assert!(pending(vec![
+        not_started.clone(),
+        uncovered("current.ts", ".", starting),
+    ]));
+    assert!(!pending(vec![
+        not_started,
+        uncovered("current.ts", ".", "server exited"),
+    ]));
 
     let timeout = "typescript_sync_timeout: timed out waiting for 'workspace/executeCommand' response from TypeScript(Some(\"5.9.3\")); retry aft_inspect";
     assert!(!pending(vec![uncovered(

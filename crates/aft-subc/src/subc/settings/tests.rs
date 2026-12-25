@@ -894,6 +894,81 @@ async fn settings_changed_fetches_and_applies_pending_generation_before_ack() {
     .unwrap();
 }
 
+#[tokio::test]
+async fn settings_changes_apply_after_approval_is_turned_off() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (writer, mut written) = mpsc::channel(16);
+        let replies = readiness::PendingControlReplies::default();
+        let metrics = Arc::new(DispatchPathMetrics::new());
+        let control = Arc::new(readiness::DaemonControl::new(
+            writer.clone(),
+            metrics.clone(),
+            PROTOCOL_VERSION,
+            vec![],
+            vec![],
+            replies.clone(),
+            2,
+        ));
+        let view = |generation, on_edit: bool, status| {
+            ConfigView::new(
+                generation,
+                json!({"format_on_edit": on_edit}),
+                Default::default(),
+                vec![],
+                status,
+            )
+        };
+        let approved = view(3, true, ConfigStatus::Active);
+        let session = Arc::new(Session::new(
+            Arc::new(Schema::new(sample_schema()).unwrap()),
+            crate::subc::test_support::test_ctx(),
+            validate_user(&approved.effective).unwrap(),
+            approved,
+            false,
+        ));
+        session.mark_ready();
+        let task = {
+            let session = session.clone();
+            tokio::spawn(async move { session.run(control, Arc::new(Executor::new())).await })
+        };
+        // The second edit comes while approval is off, the last one after it
+        // was turned on again. An approval older than that counts no more.
+        for (generation, on_edit, status, expected) in [
+            (0, false, ConfigStatus::Unstamped, false),
+            (0, true, ConfigStatus::Unstamped, true),
+            (5, false, ConfigStatus::Active, false),
+            (4, true, ConfigStatus::Active, false),
+        ] {
+            let mut changed = json_as::<Value>(golden!("config_changed"));
+            changed.as_object_mut().unwrap().remove("project_id");
+            let push = frame(FrameType::Push, 0, changed);
+            assert!(session.intercept(&push, &writer, &metrics).await.unwrap());
+            let (corr, get) = next(&mut written).await;
+            assert_eq!(get, json_as::<Value>(golden!("config_get_request")));
+            let reply = ConfigGetReply::new(Some(view(generation, on_edit, status)), None);
+            let reply = serde_json::to_value(reply).unwrap();
+            assert!(replies.resolve(frame(FrameType::Response, corr, reply)));
+            let expected = json!({"format_on_edit": expected}).to_string();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while generation != 4 && session.user.snapshot().doc != expected {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{generation} {on_edit}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        // The refused answer is behind this one, which the loop asks for after it.
+        session.notify_user_changed();
+        let _ = next(&mut written).await;
+        assert_eq!(session.user.snapshot().doc, r#"{"format_on_edit":false}"#);
+        task.abort();
+        let _ = task.await;
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn settings_standalone_observation_still_reads_file_and_project() {
     let directory = tempfile::tempdir().unwrap();

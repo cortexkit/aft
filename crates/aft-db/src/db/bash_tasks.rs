@@ -116,7 +116,10 @@ pub struct BashTaskRow {
 }
 
 pub fn upsert_bash_task(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<()> {
-    if update_starting_task_child(conn, row)? {
+    if update_starting_task_child(conn, row)?
+        || update_task_metadata(conn, row)?
+        || update_task_progress(conn, row)?
+    {
         return Ok(());
     }
     upsert_every_column(conn, row)
@@ -230,6 +233,80 @@ fn update_starting_task_child(conn: &Connection, row: &BashTaskRow) -> rusqlite:
             row.compressed,
             row.timeout_ms,
             row.completion_delivered,
+        ],
+    ))?;
+    Ok(updated > 0)
+}
+
+/// Save a snapshot that changes only the metadata or the output size, as the
+/// saves after a command's end do. Returns false, having written nothing,
+/// unless the saved row matches in every other column. No index holds the
+/// output size, and only the replay index depends on the metadata, so all
+/// other index entries stay as they are.
+fn update_task_metadata(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<bool> {
+    // A saved delivery stands whatever the snapshot says; a snapshot that
+    // would set it needs one of the statements that do.
+    execute_narrow_update(
+        conn,
+        row,
+        "UPDATE bash_tasks SET output_bytes = ?18, metadata = ?19
+         WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
+           AND project_key IS ?4 AND command IS ?5 AND cwd IS ?6
+           AND started_at IS ?11 AND stdout_path IS ?13 AND stderr_path IS ?14
+           AND compressed IS ?15 AND timeout_ms IS ?16
+           AND status IS ?7 AND exit_code IS ?8 AND pid IS ?9 AND pgid IS ?10
+           AND completed_at IS ?12 AND completion_delivered >= ?17",
+    )
+}
+
+/// Save a snapshot of a task that started running, ended or was delivered.
+/// Returns false, having written nothing, unless the saved row matches in
+/// every column that is fixed when the task is created. The indexes on those
+/// columns alone stay as they are.
+fn update_task_progress(conn: &Connection, row: &BashTaskRow) -> rusqlite::Result<bool> {
+    // As in the full upsert, a snapshot can set the delivery, never undo it.
+    execute_narrow_update(
+        conn,
+        row,
+        "UPDATE bash_tasks
+         SET status = ?7, exit_code = ?8, pid = ?9, pgid = ?10, completed_at = ?12,
+             completion_delivered = completion_delivered OR ?17,
+             output_bytes = ?18, metadata = ?19
+         WHERE harness = ?1 AND session_id = ?2 AND task_id = ?3
+           AND project_key IS ?4 AND command IS ?5 AND cwd IS ?6
+           AND started_at IS ?11 AND stdout_path IS ?13 AND stderr_path IS ?14
+           AND compressed IS ?15 AND timeout_ms IS ?16",
+    )
+}
+
+/// Run an update that names every column of `row`, in the order of the table.
+fn execute_narrow_update(
+    conn: &Connection,
+    row: &BashTaskRow,
+    sql: &str,
+) -> rusqlite::Result<bool> {
+    let updated = record_store_write(conn.execute(
+        sql,
+        params![
+            row.harness,
+            row.session_id,
+            row.task_id,
+            row.project_key,
+            row.command,
+            row.cwd,
+            row.status,
+            row.exit_code,
+            row.pid,
+            row.pgid,
+            row.started_at,
+            row.completed_at,
+            row.stdout_path,
+            row.stderr_path,
+            row.compressed,
+            row.timeout_ms,
+            row.completion_delivered,
+            row.output_bytes,
+            row.metadata,
         ],
     ))?;
     Ok(updated > 0)

@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -125,11 +126,15 @@ def verify_binary(data: dict, executable: Path, dsym: Path | None = None) -> Non
             raise ValueError("native release MXC launcher checksum mismatch")
 
 
-def extract_verified(archive: Path, target: str, root: Path, want_dsym: bool = False) -> tuple[dict, Path, Path | None]:
-    """Extract a binary bundle and check release identity and bytes without the producer's Rust compiler."""
+def extract_verified(archive: Path, target: str, root: Path, want_dsym: bool = False,
+                     commit: str = "") -> tuple[dict, Path, Path | None]:
+    """Extract a binary bundle and check release identity and bytes without the producer's Rust compiler.
+
+    The bundle must come from `commit`, or from the checked-out one if that is empty.
+    """
     safe_extract(archive, root, ("target", "native-release-manifest.json", "native-release-dsym.zip"))
     data = json.loads((root / "native-release-manifest.json").read_text())
-    expected = {"schema": 1, "git_sha": output("git", "rev-parse", "HEAD"),
+    expected = {"schema": 1, "git_sha": commit or output("git", "rev-parse", "HEAD"),
                 "profile": "release", "target": target,
                 "profile_manifest_sha256": manifest_digest()}
     for name, value in expected.items():
@@ -172,10 +177,10 @@ def pack_signed(archive: Path, target: str, signed: Path, destination: Path) -> 
     print(f"Signed release binary SHA256 {data['binary_sha256']} replaces {unsigned} from {data['git_sha']} / {target} / Rust {data['rust_version']}")
 
 
-def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | None) -> None:
+def unpack_published(archive: Path, target: str, executable: Path, dsym: Path | None, commit: str = "") -> None:
     # Signing and publication run on machines without the producer's compiler.
     with tempfile.TemporaryDirectory(prefix="aft-release-") as temp:
-        data, source, debug = extract_verified(archive, target, Path(temp), dsym is not None)
+        data, source, debug = extract_verified(archive, target, Path(temp), dsym is not None, commit)
         executable.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, executable)
         if target.endswith("windows-msvc"):
@@ -195,6 +200,10 @@ def main() -> None:
     parser.add_argument("--target", default="")
     parser.add_argument("--dsym", type=Path)
     parser.add_argument("--binary", type=Path)
+    # A release publishes the bundles of an earlier run, made on a commit with the
+    # same files (release-tested-run.py checks that). Empty is an error, so that a
+    # lost value can't turn into the default.
+    parser.add_argument("--commit", help="unpack-published: the commit the bundle was built from (default: HEAD)")
     parser.add_argument("--output", type=Path, help="where pack-signed writes the new bundle")
     args = parser.parse_args()
     if args.mode == "pack-signed":
@@ -205,7 +214,9 @@ def main() -> None:
     if args.mode == "unpack-published":
         if not args.target or args.binary is None:
             parser.error("unpack-published requires --target and --binary")
-        unpack_published(args.archive, args.target, args.binary, args.dsym)
+        if args.commit is not None and re.fullmatch(r"[0-9a-f]{40}", args.commit) is None:
+            parser.error("--commit must be a full commit id")
+        unpack_published(args.archive, args.target, args.binary, args.dsym, args.commit or "")
         return
     if args.mode == "verify-binary":
         with tarfile.open(args.archive) as bundle:

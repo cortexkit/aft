@@ -139,7 +139,10 @@ fn windows_bash_job_reopens_after_aft_restart() {
     let mut aft = start();
     aft.configure(project.path());
     let gate = test_gate::gate_with_limit("release", "sleep 0.1", 60, "-f");
-    let command = format!("printf started > started; {gate}; printf finished > finished");
+    // Windows ends a job's processes one after another. A gate that lost its
+    // `date` or `sleep` ends early, so the last step checks the file itself.
+    let command =
+        format!("printf started > started; {gate}; [ -f release ] && printf finished > finished");
     let response = aft.send(
         &json!({"id":"win-job-detach","command":"bash",
         "params":{"command":command,"workdir":project.path(),"background":true}})

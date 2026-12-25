@@ -3,8 +3,17 @@
 
 use super::test_support::lifecycle_running_fixture;
 use super::*;
-use crate::bash_background::app_launch_block::{blocked, NOTICE, SAMPLE};
+use crate::bash_background::app_launch_block::{NOTICE, SAMPLE};
 use crate::bash_background::persistence::{read_task, write_task};
+use crate::bash_background::sandbox_refusal::{Enforced, Found};
+
+fn blocked(metadata: &PersistedTask, buffer: &BgBuffer, mounts: Option<bool>) -> bool {
+    let enforced = Enforced {
+        mounts,
+        ..Enforced::default()
+    };
+    Found::search(metadata, Some(1), buffer, &enforced).app_launch
+}
 
 fn occurrences(text: &str) -> usize {
     text.matches(NOTICE).count()

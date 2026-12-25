@@ -159,6 +159,139 @@ fn display_read_store_totals_follow_older_writes_and_reconcile_on_open() {
     assert_eq!(totals(&reopened).unwrap(), (1, 4));
 }
 
+fn stored(conn: &Connection) -> usize {
+    let stored = totals(conn).unwrap().0;
+    let counted = conn
+        .query_row("SELECT count(*) FROM display_records", [], |row| {
+            read_usize(row, 0)
+        })
+        .unwrap();
+    assert_eq!(stored, counted);
+    stored
+}
+
+#[test]
+fn expired_records_are_removed_at_every_64th_new_one() {
+    let conn = database();
+    let start = 1_000_000;
+    for index in 0..60 {
+        let id = format!("old:{index}");
+        assert!(persist(&conn, &id, b"old", start).unwrap());
+        acknowledged(&conn, &id, start).unwrap();
+    }
+    let now = start + 600_001;
+    for index in 0..3 {
+        assert!(persist(&conn, &format!("new:{index}"), b"new", now).unwrap());
+    }
+    // Repeating a record adds none, and no read hands out an expired one.
+    assert!(persist(&conn, "new:0", b"new", now).unwrap());
+    assert_eq!(stored(&conn), 63);
+    assert!(read(&conn, "old:0", now).unwrap().is_none());
+    // The 64th record removes all that expired.
+    assert!(persist(&conn, "new:3", b"new", now).unwrap());
+    assert_eq!(stored(&conn), 4);
+}
+
+#[test]
+fn a_backlog_of_expired_records_shrinks_while_as_many_arrive() {
+    let conn = database();
+    let start = 1_000_000;
+    for index in 0..640 {
+        assert!(persist(&conn, &format!("old:{index}"), b"old", start).unwrap());
+    }
+    let now = start + 86_400_001;
+    for index in 0..640 {
+        assert!(persist(&conn, &format!("new:{index}"), b"new", now).unwrap());
+    }
+    assert_eq!(stored(&conn), 640);
+    assert!(read(&conn, "new:0", now).unwrap().is_some());
+}
+
+/// The limits hold between sweeps, too: a full store removes expired records
+/// at once, however recent the last sweep was.
+#[test]
+fn a_full_store_removes_expired_records_without_waiting_for_the_64th() {
+    let conn = database();
+    let start = 1_000_000;
+    let bytes = vec![b'x'; MAX_BYTES / 4];
+    for index in 0..4 {
+        assert!(persist(&conn, &index.to_string(), &bytes, start).unwrap());
+    }
+    assert!(!persist(&conn, "next", b"next", start).unwrap());
+    acknowledged(&conn, "0", start).unwrap();
+    let now = start + 600_001;
+    assert!(persist(&conn, "next", b"next", now).unwrap());
+    assert_eq!(totals(&conn).unwrap(), (4, 3 * bytes.len() + 4));
+}
+
+#[test]
+fn an_expired_record_does_not_stop_a_new_one_with_its_id() {
+    let conn = database();
+    let now = 1_000_000;
+    let later = now + 86_400_001;
+    assert!(persist(&conn, "record", b"first", now).unwrap());
+    assert!(!persist(&conn, "record", b"second", now).unwrap());
+    assert!(persist(&conn, "record", b"second", later).unwrap());
+    assert_eq!(
+        read(&conn, "record", later).unwrap(),
+        Some(b"second".to_vec())
+    );
+
+    let notice = "notice:awaited:a";
+    for at in [now, later] {
+        assert!(prepare_awaited_notice(&conn, notice, b"card", at).unwrap());
+        assert!(commit_awaited_notice(&conn, notice, at).unwrap());
+        activate_awaited_notice(&conn, notice, at).unwrap();
+        assert!(read(&conn, notice, at).unwrap().is_some());
+    }
+}
+
+#[test]
+fn acknowledgements_written_together_take_one_commit_and_skip_missing_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.db");
+    let conn = crate::db::open(&path).unwrap();
+    let watcher = Connection::open(&path).unwrap();
+    let now = now_ms();
+    for id in ["a", "b"] {
+        assert!(persist(&conn, id, b"bytes", now).unwrap());
+    }
+    let version = || -> i64 {
+        watcher
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = version();
+    acknowledged_together(&conn, [("a", now + 1), ("gone", now + 2), ("b", now + 3)]).unwrap();
+    assert_eq!(version(), before + 1);
+    for (id, acked) in [("a", now + 1), ("b", now + 3)] {
+        assert!(read(&conn, id, acked + 600_000).unwrap().is_some());
+        assert!(read(&conn, id, acked + 600_001).unwrap().is_none());
+    }
+}
+
+/// A stopping process waits for the connection only as long as it may.
+#[test]
+fn acknowledgements_at_stop_wait_a_bounded_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    let now = now_ms();
+    assert!(persist(&conn, "a", b"bytes", now).unwrap());
+    let db = crate::db::DbMutex::new(conn);
+    let wakes = std::collections::HashMap::from([("a".to_string(), now)]);
+    std::thread::scope(|scope| {
+        let held = db.lock().unwrap();
+        assert!(acknowledged_at_stop(&db, &wakes, Duration::from_millis(20)).is_err());
+        let writing =
+            scope.spawn(|| acknowledged_at_stop(&db, &wakes, Duration::from_secs(30)).unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        drop(held);
+        writing.join().unwrap();
+    });
+    let conn = db.lock().unwrap();
+    assert!(read(&conn, "a", now + 600_001).unwrap().is_none());
+}
+
 #[test]
 fn display_read_store_eviction_log_is_limited_to_one_running_total_per_minute() {
     let start = Instant::now();

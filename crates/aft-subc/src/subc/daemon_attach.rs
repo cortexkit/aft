@@ -116,6 +116,7 @@ pub(super) fn run_subc_mode_on_runtime_thread(
     let exit_started = Instant::now();
     let actor_contexts = executor.actor_contexts();
     log::info!("subc exit phase=drain_done elapsed_ms=0");
+    super::rich_ui::display::stop();
     let mut clients = Vec::new();
     for actor_ctx in &actor_contexts {
         actor_ctx.provisional_identity_retry().shutdown();

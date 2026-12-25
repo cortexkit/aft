@@ -651,6 +651,27 @@ fn refusal_explanation_unknown_code_warns_about_rerunning_for_all_retry_metadata
     }
 }
 
+/// As Plexus recorded it, and once more after an earlier step went out.
+#[test]
+fn a_permission_the_person_has_not_given_names_no_operator() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "../fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json"
+    ))
+    .unwrap();
+    let sentence = "Plexus refused the bot write: bot_permission_not_given. Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card.";
+    let mut reply = recorded["reply"].clone();
+    assert_eq!(
+        refusal_explanation(reply.clone()),
+        format!("{sentence} Nothing reached GitHub.")
+    );
+    let result = reply["result"].as_object_mut().unwrap();
+    result.remove("transmission");
+    result.insert("legs_sent".into(), json!(["issue.comment"]));
+    let after_a_step = refusal_explanation(reply);
+    assert!(after_a_step.starts_with(sentence), "{after_a_step}");
+    assert!(!after_a_step.contains("Nothing"), "{after_a_step}");
+}
+
 #[test]
 fn refusal_explanation_names_already_sent_steps() {
     assert_eq!(refusal_explanation(json!({"result": {
@@ -2358,6 +2379,9 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
 /// never runs under the person's login.
 #[test]
 fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
+    // Other tests of this process set the operator bypass.
+    let _env_lock = crate::test_env::process_env_lock();
+    let _bypass = super::super::v22_tests::EnvGuard::set("GH_SHIM_BYPASS", None);
     let samples: Value = serde_json::from_str(include_str!(
         "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
     ))
@@ -2908,6 +2932,7 @@ fn terminal_setup_and_unknown_codes_are_not_retried() {
         "delegation_withdrawn",
         "scope_unverifiable",
         "agent_identity_conflict",
+        "bot_permission_not_given",
     ] {
         let harness = harness(ticket_gated(vec![plexus_refused(code)]));
         let (status, upstream) = dispatch_comment(&harness, live.value(), "hi");

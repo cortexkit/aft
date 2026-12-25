@@ -23,7 +23,8 @@ pub use audit::{
     AuditReason, AuditRecordV1, AuditRefusal, Decision, MatchedPrefix, ScopeRef, AUDIT_VERSION_V1,
 };
 pub use location::{
-    apply_target_edits, evaluate_request_with_connect, is_json_content_type, location_kind_token,
+    apply_target_edits, bearer_scheme, can_be_filled, evaluate_request_with_connect,
+    is_json_content_type, is_json_string_value, json_string_texts, location_kind_token,
     parse_vault_location, Edit, HeaderEdit, HeaderEditKind, HeaderField, HeaderValueForm,
     LabelOutcome, LabelRule, Location, RequestOutcome, RequestRefusal, RequestView,
 };
