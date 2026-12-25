@@ -246,7 +246,7 @@ fn shells_v1_local_store_writer_generations_cover_insert_update_delete_and_rollb
 }
 
 #[test]
-fn shells_v1_production_task_store_writers_are_generation_tracked() {
+fn shells_v1_source_guard_task_store_writers_are_generation_tracked() {
     fn sources(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
@@ -352,6 +352,9 @@ fn shells_v1_production_task_store_writers_are_generation_tracked() {
     let mut count = 0;
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
+        if !writer.is_match(&source) {
+            continue;
+        }
         let tree = parser.parse(&source, None).unwrap();
         visit(tree.root_node(), &source, &file, &writer, &mut count);
     }

@@ -2925,7 +2925,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_process_creation_sites_cannot_bypass_the_child_environment_funnel() {
+    fn source_guard_agent_process_creation_sites_cannot_bypass_the_child_environment_funnel() {
         use std::collections::BTreeSet;
         use std::ffi::OsString;
 

@@ -374,7 +374,9 @@ impl Guard {
                     }
                 }
                 match self.scan {
-                    Scan::Engine | Scan::Area => self.check(child, path, source),
+                    Scan::Engine | Scan::Area => {
+                        self.check(child, node.kind(), path, source);
+                    }
                     Scan::UpperRegistration if child_scope.test => {
                         self.check_registration(child, path, source, &aliases);
                     }
@@ -442,7 +444,9 @@ impl Guard {
         self.report(node, path, source);
     }
 
-    fn check(&mut self, node: Node<'_>, path: &Path, source: &str) {
+    /// `parent` is the parent's kind. The caller knows it, while `Node::parent`
+    /// searches for it from the root of the tree.
+    fn check(&mut self, node: Node<'_>, parent: &str, path: &Path, source: &str) {
         if matches!(self.scan, Scan::Area)
             && matches!(
                 node.kind(),
@@ -466,17 +470,15 @@ impl Guard {
             ),
             "scoped_identifier" | "scoped_type_identifier" | "scoped_use_list" => {
                 // The containing import was already checked with its full prefix.
-                if node.parent().is_some_and(|parent| {
-                    matches!(
-                        parent.kind(),
-                        "scoped_identifier"
-                            | "scoped_type_identifier"
-                            | "scoped_use_list"
-                            | "use_list"
-                            | "use_as_clause"
-                            | "use_declaration"
-                    )
-                }) {
+                if matches!(
+                    parent,
+                    "scoped_identifier"
+                        | "scoped_type_identifier"
+                        | "scoped_use_list"
+                        | "use_list"
+                        | "use_as_clause"
+                        | "use_declaration"
+                ) {
                     return;
                 }
                 use_paths(node, source, &mut Vec::new())
