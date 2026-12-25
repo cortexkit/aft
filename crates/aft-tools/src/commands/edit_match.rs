@@ -986,14 +986,13 @@ fn handle_glob_edit_match_inner(
     let mut pending: Vec<PendingEdit> = Vec::new();
     let needles = line_ending_variants(match_str);
 
+    let judged = crate::context::confinement::judged_call();
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
         // after matching, so unrelated glob candidates do not require permission.
+        let location = crate::policy_path::policy_path(path);
         if policy
-            .file_floor(
-                AccessOperation::Write,
-                &crate::policy_path::policy_path(path),
-            )
+            .file_floor(AccessOperation::Write, &location)
             .is_some()
         {
             skipped_files.push(SkippedGlobEditFile {
@@ -1001,6 +1000,9 @@ fn handle_glob_edit_match_inner(
                 reason: GlobEditSkipReason::DeniedFloor,
             });
             continue;
+        }
+        if let Some(judged) = &judged {
+            judged.record_candidate(path, location);
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
         let read = match CapturedRegularFile::read(path) {

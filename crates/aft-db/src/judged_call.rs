@@ -86,7 +86,13 @@ impl JudgedCall {
     /// Let the call read `path`, a document that AFT itself wrote for this
     /// call, such as a fetched page or a file taken from a Git revision.
     pub fn record_own(&self, path: &Path) {
-        let location = crate::policy_path::policy_path(path);
+        self.record_candidate(path, crate::policy_path::policy_path(path));
+    }
+
+    /// Let the call read `path` at `location`, which is not a closed place, to
+    /// see whether the file matters at all. Its content must not get into a
+    /// reply before the path is checked in full.
+    pub fn record_candidate(&self, path: &Path, location: PathBuf) {
         self.state
             .write()
             .locations

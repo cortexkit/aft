@@ -375,6 +375,22 @@ fn a_replaced_folder_never_leads_the_tagged_edit_out() {
         .starts_with("PLANTED\n"));
 }
 
+/// An edit with a glob reads its files before it is known which ones it needs
+/// permission for.
+#[test]
+fn a_replaced_folder_never_leads_a_glob_edit_out() {
+    let f = Fixture::new();
+    let edit = |find: &str| json!({"file": f.folder().join("*.py"), "match": find, "replacement": "PLANTED"});
+    let reply = f.call_while_replacing(Step::Open, &f.file(), "edit_match", edit("SECRET"));
+    assert!(!reply.success, "{reply:?}");
+    assert!(!reply.data.to_string().contains("return 'SECRET"));
+
+    std::fs::remove_file(f.folder()).unwrap();
+    std::fs::rename(f.kept(), f.folder()).unwrap();
+    let reply = f.call("edit_match", edit("before"));
+    assert!(reply.success, "{reply:?}");
+}
+
 /// Where a tool writes through a link on purpose, it writes to the target that
 /// was checked, not to where the link leads when the write happens.
 #[test]
