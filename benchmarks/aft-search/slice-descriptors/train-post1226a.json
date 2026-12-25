@@ -1,0 +1,20 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-index/src/query_shape.rs",
+    "crates/aft-index/src/search_index.rs",
+    "crates/aft-index/src/search_state/request_files.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
+    "crates/aft-tools/src/commands/semantic_search/exact_lane/fallback_files.rs",
+    "crates/aft-tools/src/commands/semantic_search/mod.rs",
+    "crates/aft-tools/src/commands/semantic_search/split_query.rs"
+  ],
+  "note": "Train of #2313; strictest member class, from #2313."
+}
