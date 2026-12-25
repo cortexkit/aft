@@ -12,8 +12,9 @@
 //! routes bind the root, and whenever a
 //! reader that needs exact answers waits for it ([`DataCheckout::fresh_view`]).
 //! On a root that only worker routes bind, a bind refreshes a published call
-//! graph only after the first such reader: many of those folders are bound
-//! again after every restart and never asked for their call graph.
+//! graph only after the first such reader, and the first build of a folder that
+//! starts from another checkout leaves the files that differ pending too: many
+//! of those folders are opened and never asked for their call graph.
 //! A refresh resolves every change recorded since the last one in one pass,
 //! so a burst of edits costs one update.
 //!
@@ -554,8 +555,6 @@ struct Work {
     /// Worker-only routes leave changes pending until an exact read, or a
     /// bind after the first one.
     background_refresh: AtomicBool,
-    /// A reader has asked this checkout for an exact call graph.
-    graph_used: AtomicBool,
     /// A bind left its refresh out, since only workers bind the root and
     /// nobody has used its call graph.
     bind_left_out: AtomicBool,
@@ -1410,9 +1409,8 @@ impl Work {
     /// up at every bind. A refresh left out here runs once a session other
     /// than a worker's joins.
     fn bind_refreshes(&self) -> bool {
-        let refreshes = || {
-            self.background_refresh.load(Ordering::SeqCst) || self.graph_used.load(Ordering::SeqCst)
-        };
+        let refreshes =
+            || self.background_refresh.load(Ordering::SeqCst) || self.checkout.graph_was_read();
         if refreshes() || !self.checkout.planes().callgraph || self.checkout.needs_build() {
             return true;
         }
@@ -2051,7 +2049,6 @@ impl DataCheckout {
         let work = Arc::new_cyclic(|weak: &Weak<Work>| Work {
             stopped: AtomicBool::new(false),
             background_refresh: AtomicBool::new(background_refresh),
-            graph_used: AtomicBool::new(false),
             bind_left_out: AtomicBool::new(false),
             refresh_requested: AtomicBool::new(false),
             runner: Runner {
@@ -2414,7 +2411,7 @@ impl DataCheckout {
         now: impl Fn() -> Instant,
         mut wait_for_change: impl FnMut(&mut u64, Duration),
     ) -> Fresh {
-        self.work.graph_used.store(true, Ordering::SeqCst);
+        self.work.checkout.note_graph_read();
         self.request_refresh();
         // Work already queued for the checkout moves up once a call waits.
         Pool::Refresh.start_ready();

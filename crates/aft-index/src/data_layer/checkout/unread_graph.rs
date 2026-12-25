@@ -1,0 +1,131 @@
+//! A new checkout that only workers use, whose call graph nobody has read.
+//!
+//! It starts from the closest checkout of its repository, so its text is
+//! searchable within about a second. Resolving the call graph for the files
+//! that differ can take minutes, and few workers ever ask for it. So those
+//! files stay pending over the other checkout's graph, as the changes found
+//! after a restart do, until a reader asks for the call graph or a session
+//! other than a worker's joins. They need no record in the store: the next
+//! bind finds them again by comparing the folder with its published state.
+
+use super::*;
+use std::sync::atomic::Ordering;
+
+/// What a new checkout did for the files that differ from the checkout it
+/// started from.
+#[derive(Default)]
+pub(super) struct DifferingFiles {
+    pub(super) resolve_ms: f64,
+    pub(super) publish_ms: f64,
+    /// `None` when nothing was published, as when the files stay pending.
+    pub(super) delta: Option<DeltaReport>,
+}
+
+impl Checkout {
+    /// Notes that a reader has asked for this checkout's exact call graph.
+    pub(in crate::data_layer) fn note_graph_read(&self) {
+        self.graph_read.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a reader has asked for this checkout's exact call graph.
+    pub(in crate::data_layer) fn graph_was_read(&self) -> bool {
+        self.graph_read.load(Ordering::SeqCst)
+    }
+
+    /// Resolves and publishes the call graph for the files that differ from
+    /// the checkout this one started from, or leaves them pending. Whoever
+    /// asks for the graph from then on gets it: once this build has ended a
+    /// request starts the refresh itself, and until then the code that started
+    /// the build does so when it ends (see `Work::start_build`).
+    pub(super) fn settle_differing(
+        &self,
+        attempt: &mut DiskWrite<'_>,
+    ) -> Result<DifferingFiles, DataError> {
+        // Meaning search splits most files into the pieces it embeds from their
+        // text alone. A language whose grammar is downloaded is the exception:
+        // its files are embedded only once the store holds their parse, which
+        // the refresh below publishes. So a difference in one does not wait.
+        if self.only_workers.load(Ordering::SeqCst)
+            && !self.graph_was_read()
+            && !self.has_unpublished_grammar_changes()
+        {
+            crate::slog_info!(
+                "data layer left the call graph of {} until its first use: {} files differ",
+                self.root.display(),
+                self.changed_paths()
+            );
+            #[cfg(test)]
+            wait_while_publication_held_for_test(&self.root);
+            return Ok(DifferingFiles::default());
+        }
+        let started = Instant::now();
+        let update = self.refresh_callgraph_as(Some(attempt))?;
+        log::debug!("sibling callgraph update: {update:?}");
+        attempt.next_phase()?;
+        let resolve_ms = elapsed_ms(started);
+        let started = Instant::now();
+        #[cfg(feature = "test-hooks")]
+        super::super::refresh_probe::stage("publication");
+        let delta = self.publish_changes_as(true, attempt)?;
+        Ok(DifferingFiles {
+            resolve_ms,
+            publish_ms: elapsed_ms(started),
+            delta,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::composed_checks::{callers_of, candidates_for, family, write};
+    use super::*;
+
+    #[test]
+    fn text_and_markers_are_complete_while_the_graph_waits() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = tempfile::tempdir().unwrap();
+        for root in [one.path(), two.path()] {
+            write(root, "src/lib.rs", "pub fn target() {}\n");
+            write(
+                root,
+                "src/old.rs",
+                "fn old() { crate::target(); } // TODO: before\n",
+            );
+            for note in 0..12 {
+                write(
+                    root,
+                    &format!("notes/{note}.txt"),
+                    &format!("note {note}\n"),
+                );
+            }
+        }
+        let now = "fn renamed() { crate::target(); } // TODO: after\n";
+        write(two.path(), "src/old.rs", now);
+        let layer = Arc::new(DataLayer::new(8 << 20, 2));
+        let main = Checkout::bind(Arc::clone(&layer), store.path(), family(), one.path()).unwrap();
+        main.build().unwrap();
+        let worker = Checkout::bind(layer, store.path(), family(), two.path()).unwrap();
+        worker.set_only_workers(true);
+        let report = worker.build().unwrap();
+        assert_eq!(report.started_from_sibling, Some(1));
+
+        let view = worker.view().unwrap();
+        assert_eq!(view.status().text, PlaneStatus::Ready);
+        assert_eq!(view.status().callgraph_pending, 1);
+        assert_eq!(source_work_for_test(worker.root()).resolutions, 0);
+        assert_eq!(candidates_for(&view, "renamed"), ["src/old.rs"]);
+        assert!(candidates_for(&view, "before").is_empty());
+        let todos = worker
+            .todo_markers(&view, &[b"src/old.rs".to_vec()], 1 << 20)
+            .unwrap();
+        assert!(format!("{todos:?}").contains("after"), "{todos:?}");
+
+        // Its first refresh gives what the build used to.
+        worker.note_graph_read();
+        worker.refresh_callgraph().unwrap().unwrap();
+        let view = worker.view().unwrap();
+        assert_eq!(view.status().callgraph, PlaneStatus::Ready);
+        let callers = callers_of(&view, "src/lib.rs", "target");
+        assert!(callers.contains("renamed"), "{callers}");
+    }
+}

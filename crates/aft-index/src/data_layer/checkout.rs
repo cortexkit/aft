@@ -90,6 +90,7 @@ mod stored_records;
 use stored_records::StoredRecords;
 mod text_build;
 mod text_query;
+mod unread_graph;
 use text_build::TextBuild;
 #[cfg(test)]
 mod grammar_parity_tests;
@@ -479,6 +480,8 @@ pub struct Checkout {
     /// Whether only workers use the checkout, which then keeps no copy of its
     /// previous call graph (see [`kept_graph`]).
     only_workers: std::sync::atomic::AtomicBool,
+    /// Whether a reader has asked for the exact call graph.
+    graph_read: std::sync::atomic::AtomicBool,
 }
 
 /// A checkout's call graph kept up to date between publications.
@@ -1042,6 +1045,7 @@ impl Checkout {
             todo_counts: Mutex::new(TodoCountMemo::default()),
             used: storage_upkeep::UseMark::default(),
             only_workers: Default::default(),
+            graph_read: Default::default(),
         };
         // Renewed before its publication is read: comparing the files with it
         // can take seconds, in which an upkeep pass could retire a checkout
@@ -1762,11 +1766,13 @@ impl Checkout {
     /// the files that differ from it are read and recorded as changes, as a
     /// bind records what changed while nothing watched; the call graph is
     /// resolved again for them and every file their changes reach; and the
-    /// changes are published. A worktree made from another checkout differs
-    /// from it in a handful of files, and every new one used to read and
-    /// parse every file and resolve the whole call graph again (15 to 60 s
-    /// on 6 to 8 cores for a large repository), only for its build to find
-    /// nearly every unit already stored.
+    /// changes are published. When only workers use this checkout, that waits
+    /// for the first reader of its call graph (see [`unread_graph`]). A
+    /// worktree made from another checkout differs from it in a handful of
+    /// files, and every new one used to read and parse every file and resolve
+    /// the whole call graph again (15 to 60 s on 6 to 8 cores for a large
+    /// repository), only for its build to find nearly every unit already
+    /// stored.
     ///
     /// Every input the call graph records is keyed by a path inside the
     /// checkout: a symlink is recorded by its target's bytes, which differ
@@ -1901,16 +1907,8 @@ impl Checkout {
         attempt.next_phase()?;
         let text_ready_ms = elapsed_ms(build_started);
         checkpoint()?;
-        let started = Instant::now();
-        let update = self.refresh_callgraph_as(Some(attempt))?;
-        log::debug!("sibling callgraph update: {update:?}");
-        attempt.next_phase()?;
-        let resolve_ms = elapsed_ms(started);
-        let started = Instant::now();
-        #[cfg(feature = "test-hooks")]
-        super::refresh_probe::stage("publication");
-        let delta = self.publish_changes_as(true, attempt)?;
-        let publish_ms = elapsed_ms(started);
+        let settled = self.settle_differing(attempt)?;
+        let delta = settled.delta.as_ref();
         let segment_bytes = self
             .family
             .snapshot()
@@ -1923,15 +1921,15 @@ impl Checkout {
         Ok(Some(BuildReport {
             files: start.paths().len(),
             started_from_sibling: Some(differing),
-            shared: delta.as_ref().map(|delta| delta.shared).unwrap_or_default(),
-            text_units: delta.as_ref().map_or(0, |delta| delta.text_units),
+            shared: delta.map(|delta| delta.shared).unwrap_or_default(),
+            text_units: delta.map_or(0, |delta| delta.text_units),
             scan_ms,
-            resolve_ms,
-            publish_ms,
+            resolve_ms: settled.resolve_ms,
+            publish_ms: settled.publish_ms,
             text_ready_ms: Some(text_ready_ms),
             segment_bytes,
-            retired_segments: delta.as_ref().map_or(0, |delta| delta.retired_segments),
-            retired_checkouts: delta.as_ref().map_or(0, |delta| delta.retired_checkouts),
+            retired_segments: delta.map_or(0, |delta| delta.retired_segments),
+            retired_checkouts: delta.map_or(0, |delta| delta.retired_checkouts),
             ..BuildReport::default()
         }))
     }

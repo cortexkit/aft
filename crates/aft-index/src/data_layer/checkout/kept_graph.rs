@@ -207,7 +207,7 @@ impl Checkout {
     /// Notes whether only workers use the checkout from now on.
     pub(in crate::data_layer) fn set_only_workers(&self, only_workers: bool) {
         self.only_workers
-            .store(only_workers, std::sync::atomic::Ordering::Release);
+            .store(only_workers, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn adopt_at_bind(&self) -> Result<(), DataError> {

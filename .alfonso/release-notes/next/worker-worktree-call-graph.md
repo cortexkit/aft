@@ -1,0 +1,1 @@
+- Opening a new worktree that only workers use no longer resolves its whole call graph, which took up to two minutes of several processor cores and wrote up to a gigabyte. Text and meaning search are complete as before. The first `callgraph` or dead-code question in that folder starts the work and waits for it; your own sessions' worktrees are prepared ahead as before.
