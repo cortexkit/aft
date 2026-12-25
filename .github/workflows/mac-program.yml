@@ -1,0 +1,75 @@
+name: Mac program
+
+# Starts the signed, notarized program of a release run on the oldest macOS that
+# CortexKit supports.
+on:
+  push:
+    branches: ['preview/**']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  start:
+    name: Start the release program on macOS 15
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      RUN_ID: 51669345893
+      COMMIT: cc66afa3a4bbc643c8c5eb52f656138e6d496844
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-assets
+          run-id: ${{ env.RUN_ID }}
+          github-token: ${{ github.token }}
+          path: package
+      - name: Start it
+        run: |
+          set -euxo pipefail
+          sw_vers
+          cd package
+          shasum -a 256 --check ck-aft-darwin-arm64.zip.sha256
+          mkdir program && unzip -q ck-aft-darwin-arm64.zip -d program
+          program=$(find "$PWD/program" -name ck-aft -type f)
+          # What a download through a browser carries: the system then asks Apple
+          # about the program before its first start.
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" "$program"
+          codesign --verify --strict --verbose=2 "$program"
+          # A plain program can't carry Apple's ticket, so this asks for it online.
+          codesign --test-requirement='=notarized' --check-notarization --verify --verbose=2 "$program"
+          "$program" --version
+          "$program" --formats
+      - name: Work with it
+        run: |
+          set -euo pipefail
+          cat > work.py <<'PY'
+          import json, os, pathlib, subprocess, tempfile
+          program = next(p for p in pathlib.Path("package/program").rglob("ck-aft") if p.is_file()).resolve()
+          root = pathlib.Path(tempfile.mkdtemp()).resolve()
+          home, project = root / "home", root / "project"
+          (home / ".config/cortexkit").mkdir(parents=True); project.mkdir()
+          (home / ".config/cortexkit/aft.jsonc").write_text(json.dumps({"sandbox": {"profile": {"head": "strict"}}}))
+          (project / "a.rs").write_text("fn first() { second() }\nfn second() {}\n")
+          env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(root)}
+          aft = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=project, text=True)
+          def call(command, **params):
+              request = {"id": command, "command": command, **params}
+              aft.stdin.write(json.dumps(request) + "\n"); aft.stdin.flush()
+              while True:
+                  line = aft.stdout.readline()
+                  assert line, "the program ended"
+                  reply = json.loads(line)
+                  if reply.get("id") == command:
+                      print(command, json.dumps(reply)[:700], flush=True)
+                      return reply
+          assert call("configure", harness="opencode", project_root=str(project), storage_dir=str(root / "store"))["success"]
+          assert "second" in json.dumps(call("read", file=str(project / "a.rs")))
+          assert call("write", file=str(project / "b.txt"), content="written\n")["success"]
+          assert "first" in json.dumps(call("outline", file=str(project / "a.rs")))
+          reply = call("bash", params={"command": f"cat b.txt; echo no > {home}/outside; ls {home}/outside; sw_vers", "timeout": 30000})
+          assert "written" in json.dumps(reply)
+          aft.stdin.close(); print("exit", aft.wait(30))
+          PY
+          python3 work.py
