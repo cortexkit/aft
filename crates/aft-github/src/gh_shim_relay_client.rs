@@ -282,7 +282,6 @@ const REFUSAL_EXPLANATIONS: &[(&str, &str, &str, GithubReach, RefusalActor)] = &
     ("approval_agent_mismatch", "", "The approval belongs to another agent.", GithubReach::Never, RefusalActor::Agent),
     ("approval_denied", "", "Approval for this write was denied.", GithubReach::Never, RefusalActor::Operator),
     ("approval_expired", "", "The approval has expired.", GithubReach::Never, RefusalActor::Agent),
-    ("bot_permission_not_given", "", "Your GitHub bot doesn't have the permission for this yet. The person gives it on an approval card.", GithubReach::Maybe, RefusalActor::Person),
     ("call_mode_unsupported", "", "This call mode cannot make bot writes.", GithubReach::Never, RefusalActor::Agent),
     ("comment_author_mismatch", "", "The comment was not written by the expected bot.", GithubReach::ReadsOnly, RefusalActor::Agent),
     ("connector_home_not_held", "", "This machine does not hold permission to send GitHub requests.", GithubReach::Never, RefusalActor::Operator),
@@ -482,7 +481,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     text.push_str(match (reach, actor) {
         (Some(GithubReach::ReadsOnly), _) => "",
         (Some(GithubReach::Never), Some(RefusalActor::Nobody)) => " Rerunning the command is safe.",
-        (Some(GithubReach::Never), Some(_)) => "",
+        (Some(GithubReach::Never), _) => "",
         (Some(GithubReach::Maybe | GithubReach::Yes), _) => {
             " Check GitHub before rerunning; a rerun may repeat the steps that were sent."
         }

@@ -653,18 +653,11 @@ fn refusal_explanation_unknown_code_warns_about_rerunning_for_all_retry_metadata
 
 #[test]
 fn a_permission_the_person_has_not_given_names_no_operator() {
-    let reply = |detail: Value| {
-        json!({"result": {
+    assert_eq!(
+        refusal_explanation(json!({"result": {
             "status": "refused", "refusal_code": "bot_permission_not_given",
-            "transmission": "not_sent", "detail": detail,
-        }})
-    };
-    assert_eq!(
-        refusal_explanation(reply(Value::Null)),
-        "Plexus refused the bot write: bot_permission_not_given. Your GitHub bot doesn't have the permission for this yet. The person gives it on an approval card. Nothing reached GitHub."
-    );
-    assert_eq!(
-        refusal_explanation(reply(json!({"message": "Plexus names the permission."}))),
+            "transmission": "not_sent", "detail": {"message": "Plexus names the permission."},
+        }})),
         "Plexus refused the bot write: bot_permission_not_given. Plexus names the permission. Nothing reached GitHub."
     );
 }
@@ -2376,6 +2369,9 @@ fn recorded_answers_on_workflow_runs_become_the_output() {
 /// never runs under the person's login.
 #[test]
 fn commands_that_service_connections_does_not_know_yet_end_in_one_refusal() {
+    // Other tests of this process set the operator bypass.
+    let _env_lock = crate::test_env::process_env_lock();
+    let _bypass = super::super::v22_tests::EnvGuard::set("GH_SHIM_BYPASS", None);
     let samples: Value = serde_json::from_str(include_str!(
         "../fixtures/test-vectors/plexus-bot-request-runs-v1/samples.json"
     ))
