@@ -2800,6 +2800,7 @@ mod tests {
         let mut config = Config::default();
         let key = crate::give_way::CONTROL_ENV;
         let mut environment = HashMap::from([(key.to_owned(), "1".to_owned())]);
+        config.bash.priority = crate::config::CommandPriority::Low;
         inject(&config, root.path(), &mut environment, None).unwrap();
         assert!(crate::give_way::requested(&environment));
         config.bash.priority = crate::config::CommandPriority::Normal;

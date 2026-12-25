@@ -974,7 +974,7 @@ fn command_priority_declaration_is_live_and_user_only() {
     let schema = validated();
     let setting = &schema.normalized()["properties"]["bash"]["properties"]["priority"];
     assert_eq!(setting["title"], "Priority of commands");
-    assert_eq!(setting["default"], "low");
+    assert!(setting.get("default").is_none(), "it depends on the system");
     assert_eq!(setting["x-ck-apply"], "live");
     assert_eq!(setting["x-ck-layers"], json!(["user"]));
     let context = ValidationContext::default();

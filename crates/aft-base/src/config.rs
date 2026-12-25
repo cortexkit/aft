@@ -804,14 +804,24 @@ pub enum BashChangedFiles {
 
 /// The CPU priority that local commands start with: below the person's own
 /// apps, or the same as any other program.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CommandPriority {
-    #[default]
     Low,
     Normal,
+}
+
+impl Default for CommandPriority {
+    /// macOS already prefers the app in front, and it runs lowered programs on a
+    /// few cores only, also while the others are idle: on an M5 Max with macOS
+    /// 27.3, nine busy programs at once reached an eighth of their normal speed.
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Normal
+        } else {
+            Self::Low
+        }
+    }
 }
 
 #[derive(

@@ -413,7 +413,7 @@ const BashFeaturesSchema = z.object({
     })
     .optional(),
   memory_limit_mib: z.number().int().min(1).max(4_294_967_295).optional(),
-  /** User-only CPU priority of local commands. `low`, the default, gives way to the person's apps. */
+  /** User-only CPU priority of local commands. `low` gives way to the person's apps; it's the default except on macOS. */
   priority: z.enum(["low", "normal"]).optional(),
   /** Linux daemon scopes are on by default. Projects cannot change this containment. */
   linux_scope: z.boolean().optional(),
