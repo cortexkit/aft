@@ -15,8 +15,9 @@
 import * as http from "node:http";
 import * as https from "node:https";
 import { connect as connectTcp, isIP, type Socket } from "node:net";
-import { Readable } from "node:stream";
+import { type Duplex, pipeline, Readable } from "node:stream";
 import { connect as connectTls } from "node:tls";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 import {
   bracketed,
@@ -143,10 +144,31 @@ function readResponse(answer: http.IncomingMessage, method: string): Response {
     headers.append(answer.rawHeaders[i], answer.rawHeaders[i + 1]);
   }
   const isEmpty = method === "HEAD" || [204, 205, 304].includes(status);
-  const stream = isEmpty ? null : (Readable.toWeb(answer) as ReadableStream<Uint8Array>);
+  const stream = isEmpty
+    ? null
+    : (Readable.toWeb(decoded(answer, headers)) as ReadableStream<Uint8Array>);
   const response = new Response(stream, { status, statusText: answer.statusMessage, headers });
   if (isEmpty) answer.resume();
   return response;
+}
+
+/** The readable content. Some servers compress it although the request asks them not to. */
+function decoded(answer: http.IncomingMessage, headers: Headers): Readable {
+  const decoders: Record<string, () => Duplex> = {
+    gzip: createGunzip,
+    "x-gzip": createGunzip,
+    deflate: createInflate,
+    br: createBrotliDecompress,
+  };
+  const encodings = (headers.get("content-encoding") ?? "").toLowerCase().split(",");
+  let content: Readable = answer;
+  // The last one in the list was applied last.
+  for (const encoding of encodings.reverse()) {
+    const decoder = decoders[encoding.trim()]?.();
+    // An error reaches whoever reads the content, so nothing is left to do with it here.
+    if (decoder) content = pipeline(content, decoder, () => {});
+  }
+  return content;
 }
 
 function clientOf(proxy: OutboundProxy): typeof http | typeof https {

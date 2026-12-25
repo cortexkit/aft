@@ -11,6 +11,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { type AddressInfo, connect, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 
 import { downloadBinary } from "../../downloader.js";
 import { outboundFetch } from "../../outbound-fetch.js";
@@ -113,6 +114,24 @@ const cases: Record<string, () => Promise<unknown>> = {
     const got = await outcome("https://203.0.113.5/visible");
     finish(got === "ANSWERED 200 from the server" ? "kept" : got);
   },
+  "compressed-answer": async () => {
+    answer = (request, response) => {
+      const text = "from the server";
+      if (request.url === "/broken") {
+        response.writeHead(200, { "content-encoding": "gzip" }).end(text);
+      } else if (request.url === "/gzip") {
+        response.writeHead(200, { "content-encoding": "gzip" }).end(gzipSync(text));
+      } else {
+        response.writeHead(200, { "content-encoding": "br" }).end(brotliCompressSync(text));
+      }
+    };
+    await proxyWith(leadTo(await serverWith("server.test")));
+    const got = [];
+    for (const path of ["gzip", "br", "broken"])
+      got.push(await outcome(`https://server.test/${path}`));
+    const isRead = got.slice(0, 2).every((one) => one === "ANSWERED 200 from the server");
+    finish(isRead && got[2].startsWith("error") ? "kept" : got.join("; "));
+  },
   "odd-status": async () => {
     await proxyWith(() => {});
     const got = await outcome("http://server.test/");
@@ -155,7 +174,16 @@ const cases: Record<string, () => Promise<unknown>> = {
       const asset = request.url?.split("/").pop();
       response.end(
         asset === "checksums.sha256"
-          ? `${hash}  aft-linux-x64\n${hash}  aft-linux-arm64\n`
+          ? [
+              "linux-x64",
+              "linux-arm64",
+              "darwin-x64",
+              "darwin-arm64",
+              "win32-x64.exe",
+              "win32-arm64.exe",
+            ]
+              .map((name) => `${hash}  aft-${name}\n`)
+              .join("")
           : served,
       );
     };

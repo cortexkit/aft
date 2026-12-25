@@ -13,6 +13,7 @@ const CASES = [
   "untrusted",
   "address-with-the-proxys-certificate",
   "address-with-its-own-certificate",
+  "compressed-answer",
   "odd-status",
   "endless-head",
   "silent-after-connect",
