@@ -132,7 +132,7 @@ fn settings_notes_of_write_edit_and_undo_chain() {
     assert_eq!(edited, [f.note("aft.jsonc", Some(a), Some(b))]);
     let appended = f.done(
         "edit_match",
-        json!({"file": path, "append_content": "// end\n"}),
+        json!({"file": path, "op": "append", "append_content": "// end\n"}),
     );
     let c = "{\"a\": 2}\n// end\n";
     assert_eq!(read(&path), c);
@@ -147,7 +147,7 @@ fn settings_notes_of_an_append_that_creates_the_file_and_its_undo() {
     let path = f.settings.join("new.jsonc");
     let created = f.done(
         "edit_match",
-        json!({"file": path, "append_content": "{}\n"}),
+        json!({"file": path, "op": "append", "append_content": "{}\n"}),
     );
     assert_eq!(created, [f.note("new.jsonc", None, Some("{}\n"))]);
     let undone = f.done("undo", json!({}));
@@ -172,7 +172,7 @@ fn settings_notes_of_a_patch() {
         at("old.jsonc"),
         at("new.jsonc"),
     );
-    let mut notes = f.done("apply_patch", json!({"patch": patch}));
+    let mut notes = f.done("apply_patch", json!({"patch_text": patch}));
     notes.sort_by(|a, b| a.path.cmp(&b.path));
     assert_eq!(
         notes,

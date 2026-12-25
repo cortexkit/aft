@@ -80,7 +80,7 @@ async fn settings_notes_of_a_routes_tool_calls_name_its_agent() {
             other => panic!("{other}"),
         };
         let corr = corr as u64 + 1;
-        call_tool(
+        let answer = call_tool(
             &case.executor,
             &case.routes,
             corr,
@@ -94,7 +94,7 @@ async fn settings_notes_of_a_routes_tool_calls_name_its_agent() {
             if let Some(note) = notes.0.lock().unwrap().pop() {
                 break note;
             }
-            assert!(Instant::now() < until, "{tool} gives a note");
+            assert!(Instant::now() < until, "{tool} gives a note: {answer:?}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(note.path, file);

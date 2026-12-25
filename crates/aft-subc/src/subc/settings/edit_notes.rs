@@ -46,7 +46,7 @@ impl EditNotes {
             let control = control.clone();
             tokio::spawn(async move {
                 while let Some((note, author)) = waiting.recv().await {
-                    // Finding the head of a worker reads the database.
+                    // Finding the agent that a worker works for reads the database.
                     let author = tokio::task::spawn_blocking(author).await;
                     if let Some(body) = author.ok().flatten().and_then(|who| body(&note, &who)) {
                         deliver(&control, &body).await;

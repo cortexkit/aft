@@ -42,8 +42,7 @@ impl Service {
 
     /// A route of a session that the service has given this scope.
     fn with_scope(&self, stamp: Value) -> RouteIdentity {
-        let mut scope: ScopeStamp = serde_json::from_value(stamp).unwrap();
-        scope.owner_authorized = true;
+        let scope: ScopeStamp = serde_json::from_value(stamp).unwrap();
         let (_dir, root) = test_root("settings-notes-scope");
         let mut identity = route_identity(&root, "settings-notes");
         Arc::get_mut(&mut identity.0).unwrap().scope = Some(scope);
@@ -83,6 +82,7 @@ fn head(agent: &str) -> Value {
         "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
         "ref": "head", "scope_epoch": 3, "kind": "head",
         "attributes": {"agent_id": agent},
+        "owner_authorized": true,
     })
 }
 
@@ -93,6 +93,7 @@ fn worker() -> Value {
         "attributes": {"agent_id": "agent_of_the_worker"},
         "parent": {"owner": owner, "ref": "head", "scope_epoch": 3},
         "parent_state": "linked",
+        "owner_authorized": true,
     })
 }
 
