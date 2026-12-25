@@ -5675,7 +5675,6 @@ mod tests {
         assert!(response.success, "{}", response.data);
         super::drain_deferred_configure_maintenance(&ctx);
         assert!(!storage.path().join("views").exists());
-        assert!(true);
         assert!(ctx.build_status_snapshot().get("views").is_none());
         assert!(
             serde_json::to_value(ctx.try_health_snapshot(project.path()))
@@ -8891,13 +8890,11 @@ mod tests {
             assert!(!ctx.config().indexes.trigram);
             assert!(!ctx.config().indexes.semantic);
             assert!(!ctx.config().indexes.callgraph);
-            assert!(!false);
             assert!(ctx.semantic_index_rx().lock().is_none());
             assert!(
                 ctx.data_checkout().is_none(),
                 "broad root must bind no checkout"
             );
-            assert!(true);
             assert!(crate::parent_search::session_for_root(root).is_none());
             assert!(!ctx.watcher_runtime_active());
         };
