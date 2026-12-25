@@ -1,7 +1,7 @@
 //! Tool calls on a route give notes about CortexKit settings files.
 
 use super::*;
-use aft_base::settings_notes::{By, FindAuthor, Note, Outlet};
+use aft_base::settings_notes::{Author, By, FindAuthor, Note, Outlet};
 
 #[derive(Default)]
 struct Notes(StdMutex<Vec<(Note, FindAuthor)>>);
@@ -13,13 +13,13 @@ impl Outlet for Notes {
 }
 
 #[tokio::test]
-async fn settings_notes_of_a_routes_tool_calls_name_its_agent() {
+async fn settings_notes_come_from_file_tools_and_commands_of_a_route() {
     const CHILD: &str = "AFT_TEST_SETTINGS_NOTES_ROUTE";
     if std::env::var_os(CHILD).is_none() {
         // The settings folder comes from the environment of the process.
         let test = concat!(
             module_path!(),
-            "::settings_notes_of_a_routes_tool_calls_name_its_agent"
+            "::settings_notes_come_from_file_tools_and_commands_of_a_route"
         );
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test.split_once("::").unwrap().1, "--nocapture"])
@@ -33,21 +33,12 @@ async fn settings_notes_of_a_routes_tool_calls_name_its_agent() {
         return;
     }
 
-    let mut case = grant_case(
+    let case = grant_case(
         "settings-notes",
         tool_provider::RouteRole::Legacy,
         BindTrust::FirstParty,
     );
-    let identity = case.routes.get_mut(&route_key(41, 1)).unwrap();
-    let root = identity.root.clone();
-    Arc::get_mut(&mut identity.0).unwrap().scope = Some(
-        serde_json::from_value(json!({
-            "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
-            "ref": "head", "scope_epoch": 1, "kind": "head",
-            "attributes": {"agent_id": "agent_a"}, "owner_authorized": true,
-        }))
-        .unwrap(),
-    );
+    let root = case.routes[&route_key(41, 1)].root.clone();
     let ctx = case.executor.actor_context(&root).unwrap();
     ctx.update_config(|config| config.bash_permissions = false);
     let config_home = root.as_path().join("config");
@@ -99,7 +90,11 @@ async fn settings_notes_of_a_routes_tool_calls_name_its_agent() {
         };
         assert_eq!(note.path, file);
         assert_eq!(note.by, by, "{tool}");
-        assert_eq!(author().unwrap().agent_id.as_deref(), Some("agent_a"));
+        let session = Author {
+            agent_id: None,
+            worker: false,
+        };
+        assert_eq!(author(), Some(session), "a session without an agent");
         expected.push((note.before, note.after));
     }
     assert_eq!(expected[0].0, None);

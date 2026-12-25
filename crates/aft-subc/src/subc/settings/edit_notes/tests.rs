@@ -79,7 +79,7 @@ impl Service {
 
 fn head(agent: &str) -> Value {
     json!({
-        "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
+        "owner": {"kind": "reserved", "module_id": "prefrontal"},
         "ref": "head", "scope_epoch": 3, "kind": "head",
         "attributes": {"agent_id": agent},
         "owner_authorized": true,
@@ -87,7 +87,7 @@ fn head(agent: &str) -> Value {
 }
 
 fn worker() -> Value {
-    let owner = json!({"kind": "reserved", "module_id": "prefrontal-core"});
+    let owner = json!({"kind": "reserved", "module_id": "prefrontal"});
     json!({
         "owner": owner, "ref": "worker", "scope_epoch": 1, "kind": "worker",
         "attributes": {"agent_id": "agent_of_the_worker"},
