@@ -1,0 +1,1 @@
+- Searches use less processor time and give the same answers. The gain is largest for a search of another repository with a pattern, and for a search in a new worktree whose text index is still being built.
