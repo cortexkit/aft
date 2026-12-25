@@ -158,6 +158,8 @@ pub struct Budget {
     /// The request's own agent workspace. Parallel readers enter the budget on
     /// threads that know nothing else about the request.
     own_workspace: Option<crate::cortexkit_data::AgentWorkspace>,
+    /// What the request's path checks decided, for the same readers.
+    call_places: Option<Arc<dyn crate::call_places::CallPlaces>>,
     /// Set once the end of the budget has been kept back for the reply.
     reply_margin_kept: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -218,6 +220,7 @@ impl Budget {
             walk_names: Arc::default(),
             walk_root: None,
             own_workspace: crate::project_content::own_agent_workspace(),
+            call_places: crate::call_places::current(),
             reply_margin_kept: false,
             #[cfg(any(test, feature = "test-support"))]
             measurements: Arc::new(Measurements::default()),
@@ -976,12 +979,17 @@ pub struct Scope {
     budget: Option<Budget>,
     /// The thread's earlier workspace, when the budget brought one along.
     workspace: Option<Option<crate::cortexkit_data::AgentWorkspace>>,
+    /// The same for what the thread's earlier call decided about paths.
+    places: Option<Option<Arc<dyn crate::call_places::CallPlaces>>>,
 }
 impl Drop for Scope {
     fn drop(&mut self) {
         CURRENT.with(|current| *current.borrow_mut() = self.budget.take());
         if let Some(earlier) = self.workspace.take() {
             crate::project_content::replace_own_agent_workspace(earlier);
+        }
+        if let Some(earlier) = self.places.take() {
+            crate::call_places::replace_current(earlier);
         }
     }
 }
@@ -993,6 +1001,7 @@ pub fn current() -> Option<Budget> {
 pub fn capture() -> Option<Budget> {
     let mut budget = CURRENT.with(|current| current.borrow().clone())?;
     budget.own_workspace = crate::project_content::own_agent_workspace();
+    budget.call_places = crate::call_places::current();
     Some(budget)
 }
 
@@ -1149,9 +1158,14 @@ pub fn enter(budget: Option<Budget>) -> Scope {
         .as_ref()
         .and_then(|budget| budget.own_workspace.clone())
         .map(|own| crate::project_content::replace_own_agent_workspace(Some(own)));
+    let places = budget
+        .as_ref()
+        .and_then(|budget| budget.call_places.clone())
+        .map(|places| crate::call_places::replace_current(Some(places)));
     Scope {
         budget: CURRENT.with(|current| current.replace(budget)),
         workspace,
+        places,
     }
 }
 /// Keep the last `margin` of the current request's budget for its reply:
@@ -2025,6 +2039,8 @@ fn run_with_timeout<T: Send + 'static>(
     let budget = current();
     // A guarded read's open checks must follow the read onto the helper.
     let checked_folder = crate::task_temp_reads::checked_folder();
+    let for_itself = crate::call_places::ForItself::is_active();
+    let project_work = crate::call_places::ProjectWork::of_this_thread();
     let alloc_label = crate::alloc_trace::carry();
     let carry = capture_carry(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -2040,6 +2056,8 @@ fn run_with_timeout<T: Send + 'static>(
     permit.send(Box::new(move || {
             let _alloc_label = alloc_label.enter();
             let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
+            let _for_itself = crate::call_places::ForItself::enter(for_itself);
+            let _project_work = project_work.enter();
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {
@@ -2651,10 +2669,11 @@ impl Reader {
     }
 }
 
-/// Open project content without waiting for a FIFO writer. Judge the opened
-/// handle so replacing an admitted path cannot bypass the regular-file check.
+/// Open a file that AFT reads for itself, such as a manifest, without waiting
+/// for a FIFO writer. Judge the opened handle so replacing an admitted path
+/// cannot bypass the regular-file check.
 pub fn open_content_file(path: &Path) -> io::Result<std::fs::File> {
-    open_content_file_with_observation(path, false, false)
+    crate::call_places::for_itself(|| open_content_file_with_observation(path, false, false))
 }
 
 /// Open content after a successful stat of a regular file. On Windows this
@@ -2664,7 +2683,7 @@ pub fn open_observed_content_file(path: &Path) -> io::Result<std::fs::File> {
     open_content_file_with_observation(path, false, true)
 }
 
-/// Read UTF-8 project content with the same opened-handle requirement.
+/// Read a UTF-8 file that AFT reads for itself, like [`open_content_file`].
 pub fn read_content_to_string(path: impl AsRef<Path>) -> io::Result<String> {
     std::io::read_to_string(open_content_file(path.as_ref())?)
 }
@@ -2692,6 +2711,8 @@ fn open_content_file_opened(
     if crate::network_share::withheld(path) {
         return Err(crate::network_share::withheld_error());
     }
+    #[cfg(any(test, feature = "test-support"))]
+    crate::call_places::test_hook::run(crate::call_places::test_hook::Step::Open, path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -2727,6 +2748,9 @@ fn open_content_file_opened(
     // Path floors judged the name; a hard link can give a protected file this
     // name too. Judge the opened file before the caller reads any byte.
     crate::opened_floor::check(path, &file, &metadata, at)?;
+    // A folder on the way can have been replaced since the running call's
+    // check, so compare where the opened file really is with what was judged.
+    crate::call_places::check_opened(path, &file)?;
     Ok((file, metadata.len()))
 }
 
@@ -2768,6 +2792,10 @@ fn regular_read(path: &Path, no_follow: bool, at: Option<Instant>) -> io::Result
         .content_read_bytes
         .fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
     Ok(bytes)
+}
+/// [`read`] a manifest or configuration file that AFT reads for itself.
+pub fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    crate::call_places::for_itself(|| read(path, None))
 }
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path, None)?)

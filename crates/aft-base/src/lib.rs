@@ -57,6 +57,7 @@ pub mod bash_env;
 pub mod bounded_io;
 pub mod cache_freshness;
 pub mod cache_location;
+pub mod call_places;
 pub mod clock;
 pub mod cold_build_limiter;
 pub mod config;
@@ -94,6 +95,7 @@ pub mod give_way;
 pub mod grammar_state;
 pub mod harness;
 pub mod harness_partition_guard;
+pub mod held_entry;
 pub mod host_tool_names;
 pub mod inspect_category;
 #[doc(hidden)]

@@ -133,7 +133,7 @@ fn build_prepare_rename_response(
     request_position: Position,
     response: PrepareRenameResponse,
 ) -> Result<serde_json::Value, std::io::Error> {
-    let source = std::fs::read_to_string(file_path)?;
+    let source = aft_base::call_places::read_to_string(file_path)?;
 
     match response {
         PrepareRenameResponse::Range(range) => Ok(can_rename_body(

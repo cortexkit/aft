@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 
 use crate::context::AppContext;
@@ -158,7 +159,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
     if create_dirs {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
+                if let Err(e) = HeldEntry::create_folders_above(path.as_path()) {
                     if !existed {
                         ctx.backup()
                             .lock()

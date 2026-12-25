@@ -2658,7 +2658,7 @@ fn cached_symbol_count(
 fn inspect_outline_file_content(path: &Path) -> std::io::Result<OutlineFileContentStats> {
     #[cfg(all(test, unix))]
     crate::bounded_io::tests::note_open(path);
-    let mut file = std::fs::File::open(path)?;
+    let mut file = aft_base::call_places::open(path)?;
     let mut sample = [0u8; BINARY_SAMPLE_BYTES];
     let sample_len = file.read(&mut sample)?;
     if sample_len > 0 && content_inspector::inspect(&sample[..sample_len]).is_binary() {

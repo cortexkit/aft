@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use aft_base::held_entry::HeldEntry;
 use lsp_types::FileChangeType;
 use serde_json::{json, Value};
 
@@ -440,7 +441,7 @@ fn line_count(content: &str) -> usize {
 fn ensure_parent_dirs(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)
+            HeldEntry::create_folders_above(path)
                 .map_err(|error| format!("failed to create directories: {error}"))?;
         }
     }

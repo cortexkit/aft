@@ -12,11 +12,11 @@ pub mod indent;
 pub mod patch;
 pub mod symbol_diff;
 
-#[cfg(unix)]
-pub(crate) use aft_base::pinned_dir;
 use aft_base::process_spawn;
 #[cfg(all(test, windows))]
 pub(crate) use aft_base::windows_command;
+#[cfg(windows)]
+pub(crate) use aft_base::windows_path;
 pub(crate) use aft_base::{
     bounded_io, config, cross_volume, developer_tools, durability, durable_dir, effective_path,
     environment, error, executor, file_identity, fs_lock, harness, interrupted_storage, logging,
@@ -26,8 +26,6 @@ pub(crate) use aft_base::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use aft_base::{executable_cache, process_identity, test_gate};
-#[cfg(windows)]
-pub(crate) use aft_base::{policy_path, windows_path};
 #[cfg(test)]
 pub(crate) use aft_base::{test_env, test_support};
 pub(crate) use aft_db::{access_policy, persisted_format, reader_floor, write_ledger};

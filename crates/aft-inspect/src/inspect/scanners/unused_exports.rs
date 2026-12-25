@@ -99,10 +99,14 @@ fn run_unused_exports_legacy_scan(job: &InspectJob, started: Instant) -> Inspect
     let package_warnings = public_api_entries.warnings().to_vec();
     let progress = crate::tool_progress::FileProgress::current();
 
+    let work = aft_base::call_places::project_work(&project_root);
     let per_file = job
         .scope_files
         .par_iter()
-        .filter_map(|path| scan_file(path, &project_root))
+        .filter_map(|path| {
+            let _work = work.enter();
+            scan_file(path, &project_root)
+        })
         .inspect(|_| {
             if let Some(progress) = &progress {
                 progress.finished();

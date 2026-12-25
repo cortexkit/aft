@@ -1,0 +1,1 @@
+- File tools now open exactly the file or folder they checked, also when a folder on the way is replaced by a link in the meantime.

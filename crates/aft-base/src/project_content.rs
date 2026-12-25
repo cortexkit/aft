@@ -757,6 +757,13 @@ pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+/// [`read_to_string`] a file that a walk of the project at `root` found (see
+/// [`crate::call_places::project_work`]).
+pub fn read_member_to_string(root: &Path, path: &Path) -> std::io::Result<String> {
+    let _work = crate::call_places::project_work(root).enter();
+    read_to_string(path)
+}
+
 pub fn open(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
     let path = path.as_ref();
     let observed_file = admit(path, None)?;

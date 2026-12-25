@@ -959,7 +959,7 @@ fn go_inputs(skeleton: Option<&DeadCodeContribution>) -> Option<u64> {
 /// they did.
 fn config_unchanged(config: &[(PathBuf, String)]) -> bool {
     config.iter().all(|(path, hash)| {
-        crate::project_content::read(path)
+        aft_base::call_places::for_itself(|| crate::project_content::read(path))
             .is_ok_and(|bytes| blake3::hash(&bytes).to_hex().to_string() == *hash)
     })
 }

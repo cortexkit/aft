@@ -31,6 +31,9 @@ mod found_file;
 mod handed_over;
 #[path = "outside_setting_tests.rs"]
 mod outside_setting;
+#[cfg(unix)]
+#[path = "replaced_folder_tests.rs"]
+mod replaced_folder;
 
 fn identity(root: &Path, name: &str, kind: &str, parent: Option<&str>) -> RouteIdentity {
     let stamp = serde_json::from_value(json!({"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":name,"scope_epoch":7,"kind":kind,"parent":parent.map(|name|json!({"owner":{"kind":"reserved","module_id":"prefrontal"},"ref":name,"scope_epoch":7})),"owner_authorized":true,"attributes":{"agent_id":match kind {"head"=>Some(name),"ephemeral" if parent.is_none()=>Some("head"),_=>None}}})).unwrap();

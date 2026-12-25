@@ -4,6 +4,10 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+use aft_base::held_entry::EntryKind;
+use aft_base::held_entry::HeldEntry;
+
 #[doc(hidden)]
 pub fn refused(path: &Path) -> io::Error {
     io::Error::new(
@@ -96,54 +100,48 @@ pub fn check_at(dir: std::os::fd::RawFd, name: &std::ffi::CStr, path: &Path) -> 
     check_count(unsafe { stat.assume_init() }.st_nlink as u64, path)
 }
 
+/// [`check_path`] for a name in a folder that is held open.
+#[doc(hidden)]
+pub fn check_entry(entry: &HeldEntry) -> io::Result<()> {
+    if !aft_db::read_fence::remote_mutation() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        if matches!(entry.kind()?, None | Some(EntryKind::Folder)) {
+            return Ok(());
+        }
+        let (folder, name) = entry.at()?;
+        check_at(folder, &name, entry.shown())
+    }
+    #[cfg(not(unix))]
+    check_path(&entry.location())
+}
+
+/// Remove the file or link at `path` from the folder that was checked for it.
 #[doc(hidden)]
 pub fn unlink(path: &Path) -> io::Result<()> {
     aft_base::settings_approval::before_remove(path)?;
-    #[cfg(unix)]
-    if aft_db::read_fence::remote_mutation() {
-        let (dir, name) = pin_parent(path)?;
-        check_at(dir.as_raw_fd(), &name, path)?;
-        // SAFETY: the pinned directory and single-component C string are live.
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(());
-    }
+    let entry = HeldEntry::of(path)?;
     #[cfg(windows)]
     if aft_db::read_fence::remote_mutation() {
         use super::delete_tree_win::{dispose, location, open_entry};
-        let file = open_entry(path)?;
-        if location(&file)? != crate::policy_path::policy_path(path) {
+        let file = open_entry(&entry.location())?;
+        if location(&file)? != entry.location() {
             return Err(refused(path));
         }
         check_open(&file, path)?;
         return dispose(&file);
     }
-    std::fs::remove_file(path)
+    check_entry(&entry)?;
+    entry.remove_file()
 }
 
-#[cfg(unix)]
-#[doc(hidden)]
-pub fn pin_parent(path: &Path) -> io::Result<(crate::pinned_dir::PinnedDir, std::ffi::CString)> {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(refused(path));
-    };
-    let pinned = crate::pinned_dir::PinnedDir::open(parent)?;
-    if !pinned.same_identity(&crate::pinned_dir::PinnedDir::open(parent)?)? {
-        return Err(refused(path));
-    }
-    Ok((pinned, crate::pinned_dir::os_cstring(name)?))
-}
-
-/// Rollback is also a source write. Keep local rollback's old behavior, but
-/// never truncate an unchecked descriptor when restoring a remote edit, and
-/// check a settings file written without a permission like any other write of it.
+/// Put back the content that `path` had. A rollback is a source write like any
+/// other, with the same checks of the place it lands in.
 #[doc(hidden)]
 pub fn restore(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if aft_db::read_fence::remote_mutation() || aft_base::settings_approval::is_admitted(path) {
-        return super::atomic_write_source(path, bytes).map(|_| ());
-    }
-    std::fs::write(path, bytes)
+    super::atomic_write_source(path, bytes).map(|_| ())
 }
 
 #[cfg(all(test, unix))]
@@ -173,7 +171,7 @@ mod tests {
         fs::hard_link(&target, &alias).unwrap();
         let error = aft_db::read_fence::with_remote_mutation(true, || {
             super::super::write_source_in_place(
-                &target,
+                &HeldEntry::of(&target).unwrap(),
                 &fs::metadata(&target).unwrap(),
                 b"blocked",
                 &mut |_, _| panic!("multi-link descriptor reached the source writer"),
