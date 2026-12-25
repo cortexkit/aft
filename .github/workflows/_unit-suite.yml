@@ -587,7 +587,8 @@ jobs:
     name: Real-daemon tool-provider tests (Linux)
     if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 19
+    # Usually 10 minutes; fetching the code from GitHub alone has taken 10 more.
+    timeout-minutes: 30
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
