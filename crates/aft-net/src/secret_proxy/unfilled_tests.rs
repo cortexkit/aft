@@ -63,6 +63,18 @@ fn the_lines_are_the_approved_texts() {
         line("test", "example.com", Cause::PlainHttp(80), false),
         "The saved key `test` wasn't filled in for example.com:80: AFT fills keys in only over HTTPS. The request wasn't sent."
     );
+    let start = "The saved key `test` wasn't filled in for example.com:";
+    for (cause, rest) in [
+        (Cause::Open { notice: true }, "the person hasn't answered the card yet. The request wasn't sent. You get a notice when they answer. If they allow it, run the command again."),
+        (Cause::Open { notice: false }, "the person hasn't answered the card yet. The request wasn't sent. Once they allow it, run the command again."),
+        (Cause::Declined, "the person declined. The request wasn't sent."),
+        (Cause::Expired, "nobody answered the card in time. The request wasn't sent."),
+    ] {
+        assert_eq!(
+            line("test", "example.com", cause, false),
+            format!("{start} {rest}")
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -317,11 +329,55 @@ async fn a_refusal_does_not_wait_for_a_person_who_was_asked_about_another_key() 
     let reply = client.request("/approved", headers, "");
     assert_eq!(reply["status"], 403, "{reply}");
     assert!(server.seen.lock().is_empty());
+    // The card about the first key stays open, so the agent learns of it too.
     assert_eq!(
         proxy.saved_key_lines(),
-        [REFUSED.replace("`test`", "`second`")]
+        [
+            line("test", "localhost", Cause::Open { notice: false }, false),
+            REFUSED.replace("`test`", "`second`")
+        ]
     );
     condition(|| proxy.approval_status().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_reason_replaces_the_persons_no_and_a_released_key_ends_it() {
+    let server = Server::new("echo-request").await;
+    let vault = Vault::new();
+    let (proxy, mut client) = start(&server, vault.clone(), &["test"]);
+    let declined = || {
+        proxy.state.approval_refused(
+            "test",
+            "localhost",
+            super::super::diagnostics::Reason::ApprovalDeclined,
+        );
+        assert_eq!(
+            proxy.saved_key_lines(),
+            [line("test", "localhost", Cause::Declined, false)]
+        );
+    };
+    client.connect(false);
+    declined();
+    // The name stands only in the body now, so this request goes out.
+    assert_eq!(client.request("/outside", json_body(), NOTE)["status"], 200);
+    assert_eq!(proxy.saved_key_lines(), [SENT]);
+    declined();
+    // The key is released, but the site doesn't take the request.
+    let silent: TestUpstream = Arc::new(
+        |_| -> std::pin::Pin<Box<dyn std::future::Future<Output = Response<Body>> + Send>> {
+            panic!("this site never answers")
+        },
+    );
+    let broken = Server::with_upstream("plain", Some(silent)).await;
+    let (proxy, mut client) = start(&broken, Vault::new(), &["test"]);
+    proxy.state.approval_refused(
+        "test",
+        "localhost",
+        super::super::diagnostics::Reason::ApprovalDeclined,
+    );
+    client.connect(false);
+    assert_eq!(client.request("/approved", bearer(), "")["status"], 403);
+    assert!(proxy.saved_key_lines().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
