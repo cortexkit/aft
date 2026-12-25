@@ -1028,6 +1028,9 @@ pub(crate) enum UnlinkStage {
     /// After the caller's authorization, before the parent directory (Unix)
     /// or the entry itself (Windows) is opened.
     BeforePin,
+    /// After the parent directory was opened (Unix), before it is located.
+    #[cfg(unix)]
+    Pinned,
     /// After the opened directory or entry was located, before that location
     /// is authorized.
     BeforeAuthorize,
@@ -1099,6 +1102,7 @@ fn no_entry_name(req: &RawRequest, path: &Path) -> UnlinkError {
 /// that open directory. Swaps after that check cannot move the unlink.
 #[cfg(unix)]
 fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), UnlinkError> {
+    use aft_base::call_places::{held_folder, plain};
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1126,15 +1130,12 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
             ),
         ))
     };
-    // Find where the open directory is now: resolve the parent path and
-    // accept it only if it is the same directory (device and inode) as the
-    // one held open.
-    let pinned = directory.metadata().map_err(UnlinkError::Io)?;
-    let located = std::fs::canonicalize(parent).map_err(|_| changed())?;
-    let current = std::fs::metadata(&located).map_err(|_| changed())?;
-    if current.dev() != pinned.dev() || current.ino() != pinned.ino() {
-        return Err(changed());
-    }
+    #[cfg(test)]
+    unlink_seam(UnlinkStage::Pinned);
+    // Ask the open directory itself where it is. Resolving the parent path
+    // again would ask whatever stands there now, and a folder that keeps
+    // changing places with a link could give the right answer each time.
+    let located = held_folder(&directory, parent).map_err(|_| changed())?;
     #[cfg(test)]
     unlink_seam(UnlinkStage::BeforeAuthorize);
     // Authorize the entry at that location. The policy resolves the path
@@ -1146,13 +1147,10 @@ fn unlink_pinned(req: &RawRequest, ctx: &AppContext, path: &Path) -> Result<(), 
     #[cfg(test)]
     unlink_seam(UnlinkStage::AfterAuthorize);
     // So check again: the directory the policy judged must be the located
-    // one, and that path must still lead to the directory held open. Only
-    // then is the open directory known to be an authorized location.
-    let judged_parent = judged.parent().map(Path::to_path_buf);
-    let relocated = std::fs::metadata(&located).map_err(|_| changed())?;
-    if judged_parent.as_deref() != Some(located.as_path())
-        || relocated.dev() != pinned.dev()
-        || relocated.ino() != pinned.ino()
+    // one, and the directory held open must still be there. Only then is the
+    // open directory known to be an authorized location.
+    if judged.parent().map(plain).as_ref() != Some(&located)
+        || held_folder(&directory, parent).ok().as_ref() != Some(&located)
     {
         return Err(changed());
     }

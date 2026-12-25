@@ -290,9 +290,16 @@ fn name_through_folder(named: &Path, opened: &std::fs::Metadata) -> io::Result<P
     Ok(plain(&entry.compared_location()))
 }
 
+/// Where the folder is that was opened as `named`, in the form that the checks
+/// compare. It is the open folder's own answer: resolving `named` again could
+/// lead to another folder.
+pub fn held_folder(folder: &File, named: &Path) -> io::Result<PathBuf> {
+    crate::task_temp_reads::opened_location_as(folder, named).map(|location| plain(&location))
+}
+
 /// `location`, as the operating system reports it for a handle, in the form
-/// that the checks use.
-pub(crate) fn plain(location: &Path) -> PathBuf {
+/// that the checks compare.
+pub fn plain(location: &Path) -> PathBuf {
     crate::path_aliases::fold(crate::path_identity::normalize_path(location))
 }
 

@@ -1137,6 +1137,67 @@ fn audit4_pinned_unlink_refuses_a_held_directory_moved_after_authorization() {
     );
 }
 
+/// The folder and a link to an outside folder trade places all the time, so
+/// that each look at the path finds the one that would let the delete pass.
+/// The open folder itself says that it is outside.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_keeps_changing_places_never_leads_a_delete_out() {
+    use crate::commands::delete_file::{install_unlink_seam_for_test, UnlinkStage};
+    for delete_folder in [false, true] {
+        let s = AuthorizeSwap::new();
+        let _route = s.f.plugin();
+        for folder in [&s.sub, &s.outside_dir] {
+            std::fs::create_dir(folder.join("tree")).unwrap();
+            std::fs::write(folder.join("tree/leaf.txt"), "leaf").unwrap();
+        }
+        let (sub, outside) = (s.sub.clone(), s.outside_dir.clone());
+        let gone = s.f.root.join("sub-gone");
+        let mut is_link = false;
+        let mut show = move |link: bool| {
+            if link == is_link {
+                return;
+            }
+            if link {
+                std::fs::rename(&sub, &gone).unwrap();
+                std::os::unix::fs::symlink(&outside, &sub).unwrap();
+            } else {
+                std::fs::remove_file(&sub).unwrap();
+                std::fs::rename(&gone, &sub).unwrap();
+            }
+            is_link = link;
+        };
+        // The link is there when the folder is opened, the folder when its
+        // path is resolved or judged, and the link again when it is compared.
+        let mut looks = 0;
+        let _seam = install_unlink_seam_for_test(Box::new(move |stage| match stage {
+            UnlinkStage::BeforePin | UnlinkStage::AfterAuthorize => show(true),
+            UnlinkStage::BeforeAuthorize => show(false),
+            UnlinkStage::Pinned => {
+                looks += 1;
+                show(looks % 2 == 0);
+            }
+            UnlinkStage::BeforeUnlink => {}
+        }));
+        let target = s
+            .sub
+            .join(if delete_folder { "tree" } else { "victim.txt" });
+        let response = crate::commands::delete_file::handle_delete_file(
+            &request(
+                "delete_file",
+                json!({"file": target, "recursive": delete_folder}),
+            ),
+            &s.f.ctx,
+        );
+        assert!(!response.success, "{:?}", response.data);
+        assert_eq!(
+            std::fs::read_to_string(s.outside_dir.join("victim.txt")).unwrap(),
+            "outside"
+        );
+        assert!(s.outside_dir.join("tree/leaf.txt").exists());
+    }
+}
+
 /// On Windows the entry is deleted through a handle bound to the entry
 /// itself. A parent replaced by a junction to an outside directory after the
 /// caller's authorization makes the handle open the outside entry; its real
