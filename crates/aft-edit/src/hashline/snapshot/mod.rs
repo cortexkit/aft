@@ -2080,6 +2080,25 @@ mod tests {
         assert!(store.contains(&path, &snapshot.tag));
     }
 
+    /// The raw text of a read keeps `\r\n`, so the limit must count both of its
+    /// characters. In JSON a line `a\r\n` takes five bytes and `a\n` three.
+    #[test]
+    fn raw_text_limit_counts_both_characters_of_a_crlf() {
+        let rows = |bytes: &[u8]| {
+            let rendering = render_tagged_snapshot_with_options(
+                &snapshot(bytes, 1..=2),
+                "file.txt",
+                RenderOptions {
+                    max_raw_text_json_bytes: Some(9),
+                    ..RenderOptions::default()
+                },
+            );
+            (rendering.rendered_lines.len(), rendering.raw_text_truncated)
+        };
+        assert_eq!(rows(b"a\r\nb\r\n"), (1, true));
+        assert_eq!(rows(b"a\nb\n"), (2, false));
+    }
+
     #[test]
     fn line_limit_elides_rows_past_the_reserved_lines_and_leaves_them_unseen() {
         let temp = tempfile::tempdir().unwrap();

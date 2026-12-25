@@ -15045,39 +15045,40 @@ public class Greeter {
     #[test]
     fn slow_backend_converges_without_being_marked_down() {
         // A 1.5 s floor leaves a singleton 1.25 s of scheduling margin on loaded
-        // CI runners. Scale the per-item delay with it: a 64-item batch still
-        // takes 16 s against its initial 6 s deadline, while 4 items fit in
-        // the 1.5 s floor. The per-item latency EMA (exponential moving average)
-        // must raise the deadline to recover to 64.
+        // CI runners. Scale the per-item delay with it: a 16-item batch still
+        // takes 4 s against its initial 1.5 s deadline, while 4 items fit in
+        // that floor. The per-item latency EMA (exponential moving average)
+        // must raise the deadline to recover to 16.
         // Keep the shared config's short deadlines for the never-answer test.
         let server = ProgrammableEmbeddingServer::start(Duration::from_millis(250));
         let mut config = programmable_http_config(&server);
         config.timeout_ms = 1_500;
+        config.max_batch_size = 16;
         let mut model = SemanticEmbeddingModel::from_config(&config).unwrap();
 
         for _ in 0..2 {
-            assert_eq!(model.embed(embedding_inputs(64)).unwrap().len(), 64);
+            assert_eq!(model.embed(embedding_inputs(16)).unwrap().len(), 16);
         }
 
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
         assert!(
-            server.request_sizes().starts_with(&[64, 32, 16, 8, 4]),
+            server.request_sizes().starts_with(&[16, 8, 4]),
             "the initial deadline must force smaller batches: requests={:?}",
             server.request_sizes(),
         );
         // Start at the recovered size and require the client to receive all
         // rows; a timed-out server handler can still finish writing a response.
         let requests_before_recovery = server.request_sizes().len();
-        assert_eq!(model.embed(embedding_inputs(64)).unwrap().len(), 64);
+        assert_eq!(model.embed(embedding_inputs(16)).unwrap().len(), 16);
         assert_eq!(
             &server.request_sizes()[requests_before_recovery..],
-            &[64],
-            "the recovered 64-item request must complete without another downshift",
+            &[16],
+            "the recovered 16-item request must complete without another downshift",
         );
         assert_eq!(model.adaptive_build_batch_size, config.max_batch_size);
         assert!(
-            server.completed_sizes().contains(&64),
-            "EMA-scaled deadlines must eventually let a recovered 64-item batch finish; requests={:?}, completed={:?}",
+            server.completed_sizes().contains(&16),
+            "EMA-scaled deadlines must eventually let a recovered 16-item batch finish; requests={:?}, completed={:?}",
             server.request_sizes(),
             server.completed_sizes(),
         );

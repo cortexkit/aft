@@ -174,6 +174,11 @@ fn command_receiver(
 }
 
 fn raw_launches(source: &str, nodes: &[Node<'_>]) -> BTreeMap<usize, &'static str> {
+    // `Command` in some form, `new_command` and `spawn_command`, or libc: every
+    // rule below but the argument-free `.spawn()` needs one of them.
+    if !source.contains("ommand") && !source.contains("libc") && !source.contains("spawn") {
+        return BTreeMap::new();
+    }
     let mut aliases = BTreeSet::from(["Command".to_owned()]);
     for node in nodes.iter().filter(|node| node.kind() == "use_as_clause") {
         let words: Vec<_> = text(*node, source).split_whitespace().collect();
@@ -191,17 +196,24 @@ fn raw_launches(source: &str, nodes: &[Node<'_>]) -> BTreeMap<usize, &'static st
         })
         .collect();
     let mut bindings = BTreeSet::new();
-    loop {
-        let before = bindings.len();
-        for node in nodes {
+    let patterns: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.child_by_field_name("pattern").is_some())
+        .map(|node| {
             let typed = node
                 .child_by_field_name("type")
                 .is_some_and(|kind| command_type(text(kind, source), &aliases));
+            (node, typed)
+        })
+        .collect();
+    loop {
+        let before = bindings.len();
+        for (node, typed) in &patterns {
             let initialized = node.kind() == "let_declaration"
                 && node.child_by_field_name("value").is_some_and(|value| {
                     command_receiver(value, source, &aliases, &bindings, &factories)
                 });
-            if typed || initialized {
+            if *typed || initialized {
                 if let Some(pattern) = node.child_by_field_name("pattern") {
                     let name = text(pattern, source).trim_start_matches("mut ").trim();
                     if name.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {

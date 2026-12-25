@@ -6175,7 +6175,11 @@ mod guard_tests {
         job.callgraph_writer = false;
         let manager = InspectManager::new();
         manager.read_dead_code_from_data_layer(&root, &checkout);
+        // The hold keeps the graph from finishing however long the run waits.
+        let wait = &crate::inspect::data_sources::SNAPSHOT_WAIT_FOR_TEST;
+        wait.set(Some(Duration::from_secs(1)));
         let result = manager.tier2_run_with_reuse_job_result(job.clone());
+        wait.set(None);
         InspectManager::store_completion(
             &manager.caches,
             &manager.cache_writer_waits,

@@ -34,8 +34,8 @@ mod gh_shim_wire_goldens_test;
 mod grep_paging;
 #[path = "../health_digest.rs"]
 mod health_digest;
-#[path = "../launch_nonce_source_scan_test.rs"]
-mod launch_nonce_source_scan_test;
+#[path = "../launch_nonce_source_guard_test.rs"]
+mod launch_nonce_source_guard_test;
 #[path = "../logging_test.rs"]
 mod logging_test;
 #[path = "../lsp_fresh_worktree_test.rs"]

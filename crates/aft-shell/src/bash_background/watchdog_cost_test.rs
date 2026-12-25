@@ -818,19 +818,25 @@ fn metadata_persistence_equal_terminal_retry_clears_dirty_without_replacement() 
     assert_eq!(work_counts::get().renames, 0);
 }
 
+/// Tasks kept in the store while a test checks what one sweep pass looks at.
+/// Three passes can't cover them, so a pass that scanned the whole store would
+/// go over every limit below. More tasks only make the fixture slower: each one
+/// costs tens of milliseconds of file work on Windows.
+const RETAINED_HISTORY: usize = 400;
+
 #[test]
 fn watchdog_cost_persisted_gc_selects_newly_eligible_history() {
     let storage = tempfile::tempdir().unwrap();
     let registry = BgTaskRegistry::default();
     let mut paths = Vec::new();
-    for _ in 0..4_000 {
+    for _ in 0..RETAINED_HISTORY {
         paths.push(fixture(storage.path(), "session", false, 2).1);
     }
     work_counts::reset();
     let start = Instant::now();
     registry.maybe_gc_persisted(storage.path()).unwrap();
     eprintln!(
-        "4000-task cold invocation: {:?}, {:?}",
+        "{RETAINED_HISTORY}-task cold invocation: {:?}, {:?}",
         start.elapsed(),
         work_counts::get()
     );
@@ -839,17 +845,17 @@ fn watchdog_cost_persisted_gc_selects_newly_eligible_history() {
     let start = Instant::now();
     registry.maybe_gc_persisted(storage.path()).unwrap();
     eprintln!(
-        "4000-task warm invocation: {:?}, {:?}",
+        "{RETAINED_HISTORY}-task warm invocation: {:?}, {:?}",
         start.elapsed(),
         work_counts::get()
     );
-    for path in paths.iter().step_by(397).take(10) {
+    for path in paths.iter().step_by(RETAINED_HISTORY / 10).take(10) {
         rewrite_fixture(path, |metadata| metadata.completion_delivered = true);
     }
     work_counts::reset();
     let deleted = registry.maybe_gc_persisted(storage.path()).unwrap();
     let counts = work_counts::get();
-    eprintln!("4000 tasks / 10 newly eligible: deleted={deleted}, {counts:?}");
+    eprintln!("{RETAINED_HISTORY} tasks / 10 newly eligible: deleted={deleted}, {counts:?}");
     assert_eq!(
         deleted, 10,
         "newly eligible tasks waited behind unrelated history"
@@ -948,7 +954,7 @@ fn persisted_gc_expiration_work(task_count: usize) -> work_counts::Counts {
 #[test]
 fn watchdog_cost_persisted_gc_deadlines_bypass_paced_validation() {
     let control = persisted_gc_expiration_work(10);
-    let history = persisted_gc_expiration_work(4_000);
+    let history = persisted_gc_expiration_work(RETAINED_HISTORY);
     // Windows bundle removal performs more identity checks than Unix. Measure
     // the deadline gate separately, then compare the same ten expirations with
     // and without retained history instead of assuming a platform's stat cost.
@@ -1142,7 +1148,7 @@ fn persisted_gc_retires_stale_delivered_pipe_launches_but_not_ambiguous_starts()
 #[test]
 fn watchdog_cost_persisted_gc_many_roots_share_one_store_sweep() {
     let storage = tempfile::tempdir().unwrap();
-    for _ in 0..4_000 {
+    for _ in 0..RETAINED_HISTORY {
         fixture(storage.path(), "session", false, 2);
     }
     let registries: Vec<_> = (0..170).map(|_| BgTaskRegistry::default()).collect();
@@ -1163,7 +1169,7 @@ fn watchdog_cost_persisted_gc_many_roots_share_one_store_sweep() {
         .map(|registry| registry.inner.persisted_gc_runs.load(Ordering::SeqCst))
         .sum();
     eprintln!(
-        "170 roots / one 4000-task store: {runs} sweeps in {:?}",
+        "170 roots / one {RETAINED_HISTORY}-task store: {runs} sweeps in {:?}",
         start.elapsed()
     );
     assert_eq!(runs, 1, "project roots multiplied shared-store work");

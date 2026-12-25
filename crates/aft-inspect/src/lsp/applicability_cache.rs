@@ -121,6 +121,21 @@ const INITIAL_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_INCOMPLETE_BACKOFF: Duration = Duration::from_secs(10 * 60);
 const WALK_SETTLE: Duration = Duration::from_millis(100);
 
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that walks hundreds of times and never invalidates during
+    /// a walk, so there is nothing to settle.
+    pub(super) static SKIP_WALK_SETTLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn walk_settle() -> Duration {
+    #[cfg(test)]
+    if SKIP_WALK_SETTLE.get() {
+        return Duration::ZERO;
+    }
+    WALK_SETTLE
+}
+
 struct IncompleteWalk {
     error: ApplicabilityResolutionError,
     retry_at: Instant,
@@ -1234,7 +1249,7 @@ impl ApplicabilityCache {
                 // Reserve the flight before settling. Invalidations in this fixed,
                 // bounded window join the queued scan rather than invalidate it.
                 std::thread::sleep(
-                    WALK_SETTLE.min(deadline.saturating_duration_since(Instant::now())),
+                    walk_settle().min(deadline.saturating_duration_since(Instant::now())),
                 );
                 let mut state = flight.state.lock();
                 if Instant::now() >= deadline {
