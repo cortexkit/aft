@@ -1,1 +1,0 @@
-- Agents get large pictures faster: shrinking one takes about a fourth of the time on Apple silicon and an eighth on x64 Linux.

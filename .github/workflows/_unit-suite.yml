@@ -424,6 +424,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_release_tested_run.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
       - name: Nightly cost gate measurement checks
         run: |

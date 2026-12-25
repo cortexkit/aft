@@ -640,13 +640,13 @@
           "minimum": 0
         },
         "priority": {
-          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
           "type": "string",
           "enum": [
             "low",
             "normal"
           ],
-          "default": "low"
+          "default": "normal"
         },
         "linux_scope": {
           "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",
@@ -1637,13 +1637,13 @@
                 "minimum": 0
               },
               "priority": {
-                "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                "description": "Choose Give way to your apps if builds, tests and other commands of your Fonsos slow your own apps down. Those then stay quick, but large builds take longer, on a Mac several times as long.",
                 "type": "string",
                 "enum": [
                   "low",
                   "normal"
                 ],
-                "default": "low"
+                "default": "normal"
               },
               "linux_scope": {
                 "description": "On Linux, group each shell command's processes so AFT can limit and stop them together.",

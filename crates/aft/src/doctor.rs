@@ -4,6 +4,8 @@ mod config;
 #[cfg(any(target_os = "linux", test))]
 mod sandbox;
 mod store;
+#[cfg(any(windows, test))]
+mod windows_sandbox;
 
 use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
@@ -67,6 +69,10 @@ fn run_module(args: &[OsString]) -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         findings.extend(sandbox::check(home_path("XDG_CONFIG_HOME").as_deref()));
+        #[cfg(windows)]
+        findings.extend(windows_sandbox::check(
+            home_path("XDG_CONFIG_HOME").as_deref(),
+        ));
         Ok::<_, CheckError>(findings)
     };
     let preflight = |_: &Finding| {

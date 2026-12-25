@@ -263,6 +263,29 @@ fn windows_mxc_denies_a_file_and_enforces_readonly_nested_in_a_writable_checkout
 }
 
 #[test]
+fn windows_mxc_closes_an_absent_name_in_a_project_of_the_person_alone() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    let user = std::env::var("USERNAME").unwrap();
+    let private = Command::new("icacls.exe")
+        .arg(&fixture.project)
+        .args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
+        .output()
+        .unwrap();
+    assert!(private.status.success(), "{private:?}");
+    let mut aft = fixture.daemon(false, 0);
+    expect(&mut aft, r".\guest.exe write other.txt", "WRITE_OK", 0);
+    expect(
+        &mut aft,
+        r".\guest.exe write blocked.txt",
+        "WRITE_DENIED",
+        31,
+    );
+    assert!(!fixture.project.join("blocked.txt").exists());
+}
+
+#[test]
 fn windows_mxc_bootstrap_child_cannot_write_outside_grants() {
     let Some(fixture) = Fixture::new() else {
         return;

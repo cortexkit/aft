@@ -9,10 +9,14 @@ pub(crate) enum Unavailable {
 }
 
 #[cfg(windows)]
-pub(crate) fn probe_shell() -> Result<&'static WindowsShell, &'static Unavailable> {
-    static SHELL: std::sync::OnceLock<Result<WindowsShell, Unavailable>> =
-        std::sync::OnceLock::new();
-    SHELL.get_or_init(detect).as_ref()
+pub(crate) fn probe_shell() -> Result<WindowsShell, Unavailable> {
+    static SHELL: std::sync::Mutex<Option<WindowsShell>> = std::sync::Mutex::new(None);
+    let mut found = SHELL.lock().unwrap_or_else(|poison| poison.into_inner());
+    if found.is_none() {
+        // Not remembered when there is none: the person can install one.
+        *found = Some(detect()?);
+    }
+    Ok(found.clone().expect("set above"))
 }
 
 pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Unavailable> {
@@ -24,7 +28,7 @@ pub(crate) fn shell_for_launch(requested: BashShell) -> Result<WindowsShell, Una
         return Ok(shell);
     }
     #[cfg(windows)]
-    return probe_shell().cloned().map_err(|error| *error);
+    return probe_shell();
     #[cfg(not(windows))]
     Err(Unavailable::ShellMissing)
 }
@@ -36,25 +40,27 @@ fn detect() -> Result<WindowsShell, Unavailable> {
     use std::process::{Command, Stdio};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-    let git_bash = which::which("git.exe").ok().and_then(|git| {
-        let bash = git.parent()?.parent()?.join("bin").join("bash.exe");
-        if !bash.is_file() {
-            return None;
-        }
-        let version = Command::new(git)
-            .arg("--version")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output_locked()
-            .ok()?;
-        let version = version.status.success().then_some(version.stdout)?;
-        supported_git(std::str::from_utf8(&version).ok()?).then_some(bash)
-    });
+    let git_bash = crate::effective_path::which_installed("git.exe")
+        .ok()
+        .and_then(|git| {
+            let bash = git.parent()?.parent()?.join("bin").join("bash.exe");
+            if !bash.is_file() {
+                return None;
+            }
+            let version = Command::new(git)
+                .arg("--version")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output_locked()
+                .ok()?;
+            let version = version.status.success().then_some(version.stdout)?;
+            supported_git(std::str::from_utf8(&version).ok()?).then_some(bash)
+        });
     let shells = super::bash_tool_candidates(BashShell::Bash);
     choose_shell(shells.first(), git_bash, |binary| {
-        which::which(binary).is_ok()
+        crate::effective_path::which_installed(binary).is_ok()
     })
 }
 

@@ -33,6 +33,40 @@ pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
         }
         filesystem[field] = serde_json::to_value(prepared)?;
     }
+    close_absent_names(filesystem)
+}
+
+/// Windows creates no sandbox at all when a denied path doesn't exist and its
+/// own services can't look into its folder. A sandboxed command reaches
+/// no file outside its grants, neither to read nor to write, so a path out
+/// there needs no rule. For one inside a grant, let Windows look.
+fn close_absent_names(filesystem: &mut Value) -> io::Result<()> {
+    let list = |field: &str| -> io::Result<Vec<PathBuf>> {
+        serde_json::from_value(filesystem[field].clone()).map_err(io::Error::other)
+    };
+    let mut grants = list("readwritePaths")?;
+    grants.extend(list("readonlyPaths")?);
+    let mut kept = Vec::new();
+    for path in list("deniedPaths")? {
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(folder) = path.parent() else {
+                    continue;
+                };
+                if !grants
+                    .iter()
+                    .any(|grant| aft_base::policy_path::contains_resolved(folder, grant))
+                {
+                    continue;
+                }
+                super::system_access::ensure(folder)?;
+            }
+            // Its own rule decides, also when it can't be looked at.
+            _ => {}
+        }
+        kept.push(path);
+    }
+    filesystem["deniedPaths"] = serde_json::to_value(kept)?;
     Ok(())
 }
 
@@ -104,6 +138,28 @@ fn first_missing_component(path: &Path) -> io::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_absent_name_is_closed_only_inside_a_grant() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (project, private) = (root.join("project"), root.join("private"));
+        std::fs::create_dir(&project).unwrap();
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("here"), b"x").unwrap();
+        let mut filesystem = serde_json::json!({
+            "readwritePaths": [project],
+            "readonlyPaths": [],
+            "deniedPaths": [project.join(".git"), private.join("here"), private.join("absent")],
+        });
+        super::prepare(&mut filesystem).unwrap();
+        let spelled =
+            |path: std::path::PathBuf| aft_base::windows_path::normalize_windows_path(&path);
+        assert_eq!(
+            filesystem["deniedPaths"],
+            serde_json::json!([spelled(private.join("here")), spelled(project.join(".git"))])
+        );
+    }
+
     #[test]
     fn mxc_filesystem_denies_absent_readonly_names_and_keeps_existing_ones() {
         let root = tempfile::tempdir().unwrap();
