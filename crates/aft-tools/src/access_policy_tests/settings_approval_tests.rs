@@ -42,7 +42,7 @@ impl Fixture {
         let dir = tempfile::tempdir().unwrap();
         let base = crate::path_identity::canonicalize_normalized(dir.path());
         let root = base.join("project");
-        let settings = base.join("config/cortexkit");
+        let settings = base.join("config").join("cortexkit");
         for folder in [&root, &settings.join("nested")] {
             std::fs::create_dir_all(folder).unwrap();
         }
