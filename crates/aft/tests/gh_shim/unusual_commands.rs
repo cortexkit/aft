@@ -529,3 +529,47 @@ fn an_alias_with_the_name_of_a_read_or_behind_help_does_not_run() {
         }
     }
 }
+
+/// A named pipe waits for its other end when it is opened. Whatever has the name
+/// of a state file counts as a record that can't be read, and nothing waits.
+#[test]
+fn a_named_pipe_in_the_state_folder_stops_no_command() {
+    // A command that still waits after 20 seconds is ended by a signal, so it has
+    // neither of the expected exit codes.
+    let ends = |args: &[&'static str]| {
+        let limit = ["perl", "-e", "alarm 20; exec @ARGV", "gh"];
+        [&limit[..], args].concat()
+    };
+    let write = ends(&["issue", "comment", "7", "-b", "x"]);
+    let read = ends(&["issue", "list"]);
+    for (mode, marks) in modes() {
+        let shell = Shell::with(Record::Gone);
+        shell.checkout("bots", &[("origin", b"git@github.com:example/project.git")]);
+        let marks = [&marks[..], &saved_list(&shell)].concat();
+        for name in [
+            "gh-live-owners.json",
+            "gh-known-bots.json",
+            "gh-live-owners.lock",
+            "gh-former-names.json",
+            "rung-cache.json",
+            "rung-cache.json.tmp",
+            "last-probe.json",
+            "last-probe.tmp",
+            "seam-state.json",
+            "seam-state.tmp",
+            "operator-bypass.jsonl",
+        ] {
+            let path = shell.root.path().join("state").join(name);
+            let made = Command::new("mkfifo").arg(&path).status().unwrap();
+            assert!(made.success());
+        }
+        assert_eq!(shell.code("bots", &marks, &write).0, REFUSED, "{mode}");
+        let bypass = [&marks[..], &[BYPASS]].concat();
+        assert_eq!(shell.code("bots", &bypass, &write).0, REFUSED, "{mode}");
+        assert_eq!(shell.code("bots", &marks, &read).0, PERSON, "{mode}");
+        if mode == "true" {
+            let (code, error) = shell.code("bots", &marks, &ends(&["--status"]));
+            assert_eq!(code, 0, "{error}");
+        }
+    }
+}

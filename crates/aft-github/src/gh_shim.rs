@@ -63,7 +63,8 @@ mod state_paths;
 pub mod switched_on;
 #[cfg(test)]
 use state_paths::gh_shim_state_dir_from;
-use state_paths::StatePaths;
+pub(crate) use state_paths::read_plain;
+use state_paths::{open_plain, write_plain, StatePaths};
 #[doc(hidden)]
 pub mod live_owners;
 mod local_text;
@@ -2156,13 +2157,13 @@ fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.last_probe.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.last_probe);
     }
 }
 
 fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
-    serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.last_probe).ok()?).ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5378,11 +5379,8 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
     crate::private_storage::open_root(&paths.root)?;
     let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
     let temporary = paths.seam_state.with_extension("tmp");
-    let mut file = crate::private_storage::options()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut options = crate::private_storage::options();
+    let mut file = open_plain(&temporary, options.create(true).truncate(true).write(true))?;
     file.write_all(&bytes)?;
     // A governed result is visible only after its self-report transition is
     // durable enough to survive a process exit. Failure stays on the seam path
@@ -5392,7 +5390,7 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
 }
 
 fn seam_state(paths: &StatePaths) -> SeamState {
-    fs::read(&paths.seam_state)
+    read_plain(&paths.seam_state)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -5873,7 +5871,7 @@ fn disabled_last_rung_report() -> LastRungReport {
 }
 
 fn last_rung_report(paths: &StatePaths) -> LastRungReport {
-    match fs::read(&paths.rung) {
+    match read_plain(&paths.rung) {
         Ok(bytes) => match serde_json::from_slice::<RungRecord>(&bytes) {
             Ok(record) => LastRungReport {
                 rung: Some(record.rung.label()),
@@ -5947,7 +5945,7 @@ fn summarize_bypass_audit(paths: &StatePaths) -> Result<(usize, VecDeque<Value>)
 
 fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<(), String> {
     let unavailable = |error| format!("bypass audit is unavailable: {error}");
-    let file = match fs::File::open(&paths.bypass_audit) {
+    let file = match open_plain(&paths.bypass_audit, fs::OpenOptions::new().read(true)) {
         Ok(file) => file,
         // The audit file is created on the first bypass, so absence means no entries yet.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -5967,7 +5965,7 @@ fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Resul
 }
 
 fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&fs::read(&paths.unexpected_gh_route_advertisers).ok()?)
+    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
         .ok()
         .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
 }
@@ -5986,7 +5984,7 @@ fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[Str
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
     }
 }

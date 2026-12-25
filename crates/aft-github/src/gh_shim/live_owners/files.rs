@@ -5,6 +5,7 @@
 //! older list over a newer one, and a write to a repository whose bot is in no
 //! file goes out in the person's name.
 
+use super::super::{open_plain, read_plain};
 use super::*;
 
 /// What this process knows about the content of the files.
@@ -31,7 +32,7 @@ pub(super) enum Content {
     /// The file surely isn't there.
     #[default]
     Absent,
-    /// It is there but can't be read, so any bot may be in it.
+    /// It is there but can't be read or is no plain file, so any bot may be in it.
     Unreadable,
     Bytes(Vec<u8>),
 }
@@ -40,7 +41,7 @@ impl Content {
     pub(super) fn of(path: &Path) -> Self {
         let read = when_free(|| {
             let mut bytes = Vec::new();
-            fs::File::open(path)?
+            open_plain(path, fs::OpenOptions::new().read(true))?
                 .take(MAX_FILE_BYTES + 1)
                 .read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -142,7 +143,7 @@ fn lock(root: &Path, wait: Duration) -> Lock {
     let mut options = crate::private_storage::options();
     options.write(true).create(true);
     let file = crate::private_storage::create_dir_all(root)
-        .and_then(|()| when_free(|| options.open(root.join(LOCK_FILE_NAME))));
+        .and_then(|()| when_free(|| open_plain(&root.join(LOCK_FILE_NAME), &mut options)));
     let file = match file {
         Ok(file) => file,
         Err(error) => return impossible(error),
@@ -394,7 +395,7 @@ impl LiveOwners {
 
     pub(in crate::gh_shim) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if fs::read(path).is_ok_and(|current| current == bytes) {
+        if read_plain(path).is_ok_and(|current| current == bytes) {
             return Ok(());
         }
         if let Some(root) = path.parent() {

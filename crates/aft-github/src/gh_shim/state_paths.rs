@@ -1,6 +1,8 @@
 use super::GH_SHIM_STATE_DIR_ENV;
 use std::ffi::{OsStr, OsString};
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub(super) struct StatePaths {
@@ -89,6 +91,38 @@ pub(super) fn gh_shim_state_dir_from(
         .join("cortexkit")
         .join("aft")
         .join("gh-shim")
+}
+
+/// Open a file of the state folder. A shell can put anything there under the
+/// name of a file, and opening a named pipe waits for its other end, so only a
+/// plain file is opened.
+pub(super) fn open_plain(path: &Path, options: &mut fs::OpenOptions) -> io::Result<fs::File> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(io::Error::other("it is no plain file")),
+        Err(error) => return Err(error),
+    }
+    // Something else can take its place in between.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+/// Write a file of the state folder, unless something else has its name.
+pub(super) fn write_plain(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = crate::private_storage::options();
+    open_plain(path, options.write(true).create(true).truncate(true))?.write_all(bytes)
+}
+
+/// Read a file of the state folder, if it is a plain one.
+pub(crate) fn read_plain(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_plain(path, fs::OpenOptions::new().read(true))?.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 #[cfg(all(test, windows))]

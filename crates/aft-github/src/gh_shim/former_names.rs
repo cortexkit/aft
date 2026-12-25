@@ -48,7 +48,7 @@ impl Record {
     fn read(root: &Path) -> Self {
         let read = || {
             let mut bytes = Vec::new();
-            let file = fs::File::open(root.join(FILE_NAME)).ok()?;
+            let file = open_plain(&root.join(FILE_NAME), fs::OpenOptions::new().read(true)).ok()?;
             file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
             serde_json::from_slice::<Self>(&bytes).ok()
         };

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::live_owners::OwnerView;
 use super::{
-    canonical_repository_key, executing_image, Rung, RungDetermination, StatePaths,
-    TargetRepository, DISCOVERY_BUDGET, DISCOVERY_CACHE_TTL, RECENTLY_REACHABLE_WINDOW,
+    canonical_repository_key, executing_image, read_plain, write_plain, Rung, RungDetermination,
+    StatePaths, TargetRepository, DISCOVERY_BUDGET, DISCOVERY_CACHE_TTL, RECENTLY_REACHABLE_WINDOW,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -102,7 +102,7 @@ pub(super) fn for_target(
 }
 
 pub(super) fn load_rung_record(paths: &StatePaths) -> Option<RungRecord> {
-    serde_json::from_slice(&fs::read(&paths.rung).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.rung).ok()?).ok()
 }
 
 pub(super) fn write_rung_record_silently(paths: &StatePaths, record: &RungRecord) {
@@ -111,7 +111,7 @@ pub(super) fn write_rung_record_silently(paths: &StatePaths, record: &RungRecord
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.root.join("rung-cache.json.tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.rung);
     }
 }

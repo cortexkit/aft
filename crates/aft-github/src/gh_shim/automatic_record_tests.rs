@@ -404,6 +404,38 @@ fn a_file_that_cant_be_read_may_hold_any_bot_until_the_next_answer() {
     }
 }
 
+/// The daemon looks at the files at each start of a command, while it holds the
+/// lock of its owners. A named pipe there must not keep it, and is replaced.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_place_of_a_file_is_replaced_without_waiting_for_it() {
+    let _lock = crate::test_env::process_env_lock();
+    for name in [FILE_NAME, KNOWN_FILE] {
+        let computer = Automatic::new();
+        let root = computer.root().to_path_buf();
+        let owners = process(&root);
+        reads(&owners, 3, &[REPO]);
+        let path = root.join(name);
+        let _ = fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        refused(&comment_on(REPO));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            owners.restore_file();
+            reads(&owners, 4, &[REPO]);
+            done.send(owners).unwrap();
+        });
+        let owners = finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the daemon waits for the other end of a pipe");
+        assert!(owners.knows_a_bot());
+        let plain = fs::symlink_metadata(root.join(FILE_NAME)).unwrap();
+        assert!(plain.is_file(), "{name}");
+        refused(&comment_on(REPO));
+    }
+}
+
 /// A permission is given back, and only one of two processes knows it yet.
 #[test]
 fn a_bot_that_can_be_used_again_is_not_refused_for_good() {
