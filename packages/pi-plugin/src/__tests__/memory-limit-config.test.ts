@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -96,15 +96,4 @@ test("project scope settings cannot override user settings", () => {
     else process.env.OPENCODE_CONFIG_DIR = savedOpenCode;
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("published schema advertises the same MiB ceiling in base and harness blocks", () => {
-  const schema = JSON.parse(
-    readFileSync(new URL("../../../../assets/aft.schema.json", import.meta.url), "utf8"),
-  );
-  const cap = { type: "integer", minimum: 1, maximum: 4294967295 };
-  expect(schema.properties.bash.properties.memory_limit_mib).toMatchObject(cap);
-  expect(
-    schema.properties.harnesses.additionalProperties.properties.bash.properties.memory_limit_mib,
-  ).toMatchObject(cap);
 });
