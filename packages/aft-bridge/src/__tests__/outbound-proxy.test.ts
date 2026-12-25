@@ -9,6 +9,7 @@ import {
   parseWindowsSettings,
   proxyFor,
   proxyLabel,
+  readWindowsSettings,
   type SystemProxySettings,
 } from "../outbound-proxy.js";
 
@@ -138,6 +139,24 @@ describe("proxyFor", () => {
     expect(await choice("https://x.test/", {}, each)).toBe("http://b.test:2");
     expect(await choice("https://x.test/", {}, registry("web.test:8080", "0x0"))).toBeNull();
     expect(await choice("https://x.test/", {}, parseWindowsSettings(""))).toBeNull();
+  });
+
+  test("a policy of Windows can set one proxy for all accounts", async () => {
+    const settings = (server: string) =>
+      `\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    ${server}\r\n`;
+    const chosen = async (policy: string | null) => {
+      const system = await readWindowsSettings(async (key) => {
+        if (key.startsWith("HKLM\\Software\\Policies\\")) {
+          if (policy === null) throw new Error("no such key");
+          return `\r\n    ProxySettingsPerUser    REG_DWORD    ${policy}\r\n`;
+        }
+        return settings(key.startsWith("HKLM\\") ? "computer.test:1" : "account.test:2");
+      });
+      return choice("https://x.test/", {}, system);
+    };
+    expect(await chosen("0x0")).toBe("http://computer.test:1");
+    expect(await chosen("0x1")).toBe("http://account.test:2");
+    expect(await chosen(null)).toBe("http://account.test:2");
   });
 
   test("a setting that can't be used isn't left out, and a password isn't shown", async () => {

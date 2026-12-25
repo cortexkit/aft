@@ -274,10 +274,30 @@ export function parseMacSettings(text: string): SystemProxySettings {
   };
 }
 
-/** The settings that `reg query` prints for the account's key on Windows. */
+const WINDOWS_SETTINGS = "Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+
+/**
+ * The proxy settings of Windows. Each account has its own, unless a policy says that
+ * all accounts share those of the computer. `query` gives what `reg query` prints for
+ * a key, and rejects if there is no such key.
+ */
+export async function readWindowsSettings(
+  query: (key: string) => Promise<string>,
+): Promise<SystemProxySettings> {
+  const policy = await query(`HKLM\\Software\\Policies\\${WINDOWS_SETTINGS}`).catch(() => "");
+  const perAccount = registryValue(policy, "ProxySettingsPerUser");
+  const isShared = perAccount !== "" && Number(perAccount) === 0;
+  const root = isShared ? "HKLM" : "HKCU";
+  return parseWindowsSettings(await query(`${root}\\Software\\${WINDOWS_SETTINGS}`));
+}
+
+function registryValue(text: string, name: string): string {
+  return new RegExp(`^\\s*${name}\\s+REG_\\w+\\s+(.*)$`, "im").exec(text)?.[1].trim() ?? "";
+}
+
+/** The settings that `reg query` prints for the key that holds them. */
 export function parseWindowsSettings(text: string): SystemProxySettings {
-  const value = (name: string) =>
-    new RegExp(`^\\s*${name}\\s+REG_\\w+\\s+(.*)$`, "im").exec(text)?.[1].trim() ?? "";
+  const value = (name: string) => registryValue(text, name);
   if (Number(value("ProxyEnable")) !== 1) return { proxies: {}, exceptions: [] };
   // One proxy for everything, or one for each kind: `http=a:80;https=b:80;socks=c:1080`.
   const found: Record<string, OutboundProxy> = {};
@@ -300,9 +320,9 @@ const READ_LIMIT_MS = 3_000;
 const FRESH_MS = 30_000;
 
 /** Prints the settings, or rejects. */
-function readSystemText(file: string, args: string[]): Promise<string> {
+function readSystemText(file: string, args: string[], signal: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout: READ_LIMIT_MS, encoding: "utf8" }, (error, stdout) => {
+    execFile(file, args, { signal, encoding: "utf8" }, (error, stdout) => {
       if (error) reject(error);
       else resolve(String(stdout));
     });
@@ -310,13 +330,14 @@ function readSystemText(file: string, args: string[]): Promise<string> {
 }
 
 async function readSystemSettings(): Promise<SystemProxySettings | null> {
+  const signal = AbortSignal.timeout(READ_LIMIT_MS);
   if (process.platform === "darwin") {
-    return parseMacSettings(await readSystemText("/usr/sbin/scutil", ["--proxy"]));
+    return parseMacSettings(await readSystemText("/usr/sbin/scutil", ["--proxy"], signal));
   }
   if (process.platform === "win32") {
     const reg = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "reg.exe");
-    const key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
-    return parseWindowsSettings(await readSystemText(reg, ["query", key]));
+    // The 64-bit view, because Windows shows a 32-bit program other keys below HKLM.
+    return readWindowsSettings((key) => readSystemText(reg, ["query", key, "/reg:64"], signal));
   }
   return null;
 }

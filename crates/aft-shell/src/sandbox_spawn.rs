@@ -142,6 +142,7 @@ pub mod remote;
 pub mod remote_shell_guard;
 
 mod local_secrets;
+pub(crate) mod proxy_variables;
 mod requirement;
 use requirement::worker_jail_refusal;
 
@@ -441,7 +442,6 @@ struct PreparedTaskInner {
 }
 
 /// A materialized payload whose bytes have already been validated through held handles.
-
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
@@ -4962,10 +4962,12 @@ pub(crate) fn isolated_environment_for_plan(
             }
             Some(environment)
         }
-        SpawnPlan::Unenforced { .. } => Some(sandboxed_child_environment(
-            request_environment,
-            &std::env::temp_dir(),
-        )),
+        SpawnPlan::Unenforced { .. } => {
+            let mut environment =
+                sandboxed_child_environment(request_environment, &std::env::temp_dir());
+            proxy_variables::add(&mut environment, request_environment);
+            Some(environment)
+        }
         SpawnPlan::Unsandboxed | SpawnPlan::Refused { .. } => None,
         #[cfg(unix)]
         SpawnPlan::Prepared { .. } => unreachable!("policy() unwraps prepared plans"),
@@ -5237,7 +5239,6 @@ pub(crate) fn disclaim_command_for_plan(
 /// The gh shim ticket is kept out of the isolated environment above because
 /// that environment is written to the task's payload file on disk, and the
 /// ticket must exist only in memory. It is added back here, at exec time.
-
 fn memory_only_ticket(request_environment: &HashMap<String, String>) -> Option<&str> {
     request_environment
         .get(crate::gh_shim_paths::GH_SHIM_TICKET_ENV)
@@ -5245,7 +5246,6 @@ fn memory_only_ticket(request_environment: &HashMap<String, String>) -> Option<&
 }
 
 /// Build a PTY `CommandBuilder` while enforcing the required launch plan.
-
 pub(crate) fn pty_command_for_plan(
     plan: &SpawnPlan,
     program: &OsStr,

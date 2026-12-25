@@ -9,7 +9,7 @@ use std::sync::Weak;
 
 impl SemanticEmbeddingEngine {
     /// The same backend for a query handle: the local query worker, the
-    /// Synapse client and the HTTP connection pool are shared, not rebuilt.
+    /// Synapse client is shared, not rebuilt.
     pub(super) fn share(&self) -> Self {
         match self {
             Self::Local(engine) => Self::Local(LocalEmbeddingEngine {
@@ -17,24 +17,24 @@ impl SemanticEmbeddingEngine {
                 query_worker: Arc::clone(&engine.query_worker),
             }),
             Self::OpenAiCompatible {
-                client,
+                url_is_private,
                 model,
                 base_url,
                 api_key,
                 usage,
             } => Self::OpenAiCompatible {
-                client: client.clone(),
+                url_is_private: *url_is_private,
                 model: model.clone(),
                 base_url: base_url.clone(),
                 api_key: api_key.clone(),
                 usage: usage.clone(),
             },
             Self::Ollama {
-                client,
+                url_is_private,
                 model,
                 base_url,
             } => Self::Ollama {
-                client: client.clone(),
+                url_is_private: *url_is_private,
                 model: model.clone(),
                 base_url: base_url.clone(),
             },
@@ -132,6 +132,23 @@ pub(super) fn probe_error(error: String, private_url: bool) -> String {
     } else {
         error
     }
+}
+
+/// The HTTP client for one request to the embedding server. The error means that
+/// the server can't be found now, so another try later makes sense.
+pub(super) fn server_client(
+    base_url: &str,
+    url_is_private: bool,
+    policy: EmbeddingRequestPolicy,
+) -> Result<Client, String> {
+    let url = Url::parse(base_url).map_err(|error| format!("invalid base_url: {error}"))?;
+    aft_net::model_server::client(&url, policy.request_timeout()).map_err(|error| {
+        let error = format!(
+            "embedding backend unreachable (connection refused or connect failure): {error}"
+        );
+        let error = probe_error(error, url_is_private);
+        format!("{TRANSIENT_EMBEDDING_MARKER}{error}")
+    })
 }
 
 fn normalized_config_url(raw: &str, config: &SemanticBackendConfig) -> Result<String, String> {
@@ -281,7 +298,7 @@ impl SemanticEmbeddingModel {
                 };
 
                 SemanticEmbeddingEngine::OpenAiCompatible {
-                    client: crate::platform_tls::blocking_client()?,
+                    url_is_private: config.base_url_template.is_some(),
                     model,
                     base_url,
                     api_key,
@@ -296,7 +313,7 @@ impl SemanticEmbeddingModel {
                 let base_url = normalized_config_url(raw, config)?;
 
                 SemanticEmbeddingEngine::Ollama {
-                    client: crate::platform_tls::blocking_client()?,
+                    url_is_private: config.base_url_template.is_some(),
                     model,
                     base_url,
                 }
@@ -352,7 +369,7 @@ impl SemanticEmbeddingModel {
 }
 
 pub(super) fn embed_openai(
-    client: &Client,
+    url_is_private: bool,
     model: &str,
     base_url: &str,
     api_key: Option<&OpenAiApiKey>,
@@ -361,6 +378,7 @@ pub(super) fn embed_openai(
     usage: Option<(&Provider, Owner)>,
 ) -> Result<Vec<Vec<f32>>, String> {
     let endpoint = build_openai_embeddings_endpoint(base_url);
+    let client = server_client(base_url, url_is_private, policy)?;
     // Embed arbitrary source text as text even if the server accepts image inputs.
     let sanitized_texts: Vec<Cow<'_, str>> = texts
         .iter()

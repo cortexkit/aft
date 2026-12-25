@@ -215,6 +215,9 @@ pub(super) fn apply_secret_runtime(
         for key in secret_runtime_removals(runtime.is_local()) {
             command.env_remove(key);
         }
+        if runtime.is_local() {
+            super::proxy_variables::remove_from_command(plan, command, request_environment);
+        }
         runtime.configure_command(command, request_environment);
         // The command's shell reads no startup file, so nothing puts another ssh
         // before the starter. A terminal needs no starter: it never gets a local

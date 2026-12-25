@@ -104,7 +104,9 @@ async function throughProxy(
     const tunnel = await openTunnel(proxy, host, port, signal);
     const isEncrypted = url.protocol === "https:";
     const socket = isEncrypted
-      ? connectTls({ socket: tunnel, servername: isIP(host) ? undefined : host })
+      ? // A numeric address can't be a server name. Without `host` the certificate would
+        // be compared with the name of the socket below, which is the proxy's.
+        connectTls({ socket: tunnel, host, servername: isIP(host) ? undefined : host })
       : tunnel;
     request = (isEncrypted ? https : http).request({
       ...options,
@@ -121,24 +123,30 @@ async function throughProxy(
       reject(isProxys ? proxyError(proxy, NO_ANSWER, cause) : cause);
     });
     request.on("response", (answer) => {
-      const status = answer.statusCode ?? 0;
-      const answerHeaders = new Headers();
-      for (let i = 0; i < answer.rawHeaders.length; i += 2) {
-        answerHeaders.append(answer.rawHeaders[i], answer.rawHeaders[i + 1]);
+      // Nobody could catch an error in here, and it would end the whole program.
+      try {
+        resolve(readResponse(answer, method));
+      } catch (error) {
+        answer.destroy();
+        reject(error);
       }
-      const isEmpty = method === "HEAD" || [204, 205, 304].includes(status);
-      if (isEmpty) answer.resume();
-      const stream = isEmpty ? null : (Readable.toWeb(answer) as ReadableStream<Uint8Array>);
-      resolve(
-        new Response(stream, {
-          status,
-          statusText: answer.statusMessage,
-          headers: answerHeaders,
-        }),
-      );
     });
     request.end(body);
   });
+}
+
+/** Throws for a status that a `Response` can't have, such as 999. */
+function readResponse(answer: http.IncomingMessage, method: string): Response {
+  const status = answer.statusCode ?? 0;
+  const headers = new Headers();
+  for (let i = 0; i < answer.rawHeaders.length; i += 2) {
+    headers.append(answer.rawHeaders[i], answer.rawHeaders[i + 1]);
+  }
+  const isEmpty = method === "HEAD" || [204, 205, 304].includes(status);
+  const stream = isEmpty ? null : (Readable.toWeb(answer) as ReadableStream<Uint8Array>);
+  const response = new Response(stream, { status, statusText: answer.statusMessage, headers });
+  if (isEmpty) answer.resume();
+  return response;
 }
 
 function clientOf(proxy: OutboundProxy): typeof http | typeof https {
@@ -203,8 +211,13 @@ async function openTunnel(
         const refused = `refused the connection to this server (${status}).`;
         return reject(status === 407 ? signInError(proxy) : proxyError(proxy, refused));
       }
-      if (first.length) socket.unshift(first);
-      resolve(socket);
+      try {
+        if (first.length) socket.unshift(first);
+        resolve(socket);
+      } catch (error) {
+        socket.destroy();
+        reject(error);
+      }
     });
     request.end();
   });
