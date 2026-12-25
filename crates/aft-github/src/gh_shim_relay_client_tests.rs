@@ -652,6 +652,24 @@ fn refusal_explanation_unknown_code_warns_about_rerunning_for_all_retry_metadata
 }
 
 #[test]
+fn a_permission_the_person_has_not_given_names_no_operator() {
+    let reply = |detail: Value| {
+        json!({"result": {
+            "status": "refused", "refusal_code": "bot_permission_not_given",
+            "transmission": "not_sent", "detail": detail,
+        }})
+    };
+    assert_eq!(
+        refusal_explanation(reply(Value::Null)),
+        "Plexus refused the bot write: bot_permission_not_given. Your GitHub bot doesn't have the permission for this yet. The person gives it on an approval card. Nothing reached GitHub."
+    );
+    assert_eq!(
+        refusal_explanation(reply(json!({"message": "Plexus names the permission."}))),
+        "Plexus refused the bot write: bot_permission_not_given. Plexus names the permission. Nothing reached GitHub."
+    );
+}
+
+#[test]
 fn refusal_explanation_names_already_sent_steps() {
     assert_eq!(refusal_explanation(json!({"result": {
         "status": "refused", "refusal_code": "transport_not_sent", "retry_same_nonce": true,
@@ -2908,6 +2926,7 @@ fn terminal_setup_and_unknown_codes_are_not_retried() {
         "delegation_withdrawn",
         "scope_unverifiable",
         "agent_identity_conflict",
+        "bot_permission_not_given",
     ] {
         let harness = harness(ticket_gated(vec![plexus_refused(code)]));
         let (status, upstream) = dispatch_comment(&harness, live.value(), "hi");

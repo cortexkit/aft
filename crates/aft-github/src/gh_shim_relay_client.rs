@@ -222,7 +222,8 @@ pub(super) fn classify_code(code: &str) -> CodeClass {
         | "nonce_payload_mismatch"
         | "policy_blocked"
         | "agent_grant_absent"
-        | "agent_grant_excludes_request" => CodeClass::Terminal,
+        | "agent_grant_excludes_request"
+        | "bot_permission_not_given" => CodeClass::Terminal,
         "module_grant_absent"
         | "agent_handle_unknown"
         | "agent_handle_mismatch"
@@ -281,6 +282,7 @@ const REFUSAL_EXPLANATIONS: &[(&str, &str, &str, GithubReach, RefusalActor)] = &
     ("approval_agent_mismatch", "", "The approval belongs to another agent.", GithubReach::Never, RefusalActor::Agent),
     ("approval_denied", "", "Approval for this write was denied.", GithubReach::Never, RefusalActor::Operator),
     ("approval_expired", "", "The approval has expired.", GithubReach::Never, RefusalActor::Agent),
+    ("bot_permission_not_given", "", "Your GitHub bot doesn't have the permission for this yet. The person gives it on an approval card.", GithubReach::Maybe, RefusalActor::Person),
     ("call_mode_unsupported", "", "This call mode cannot make bot writes.", GithubReach::Never, RefusalActor::Agent),
     ("comment_author_mismatch", "", "The comment was not written by the expected bot.", GithubReach::ReadsOnly, RefusalActor::Agent),
     ("connector_home_not_held", "", "This machine does not hold permission to send GitHub requests.", GithubReach::Never, RefusalActor::Operator),

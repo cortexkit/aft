@@ -161,7 +161,9 @@ impl NewWorktree {
         git(&["init"]);
         git(&["add", "."]);
         git(&["commit", "-m", "Initial commit"]);
-        git(&["worktree", "add", "--detach", root.to_str().unwrap()]);
+        // Named from the main folder: Git refuses the `\\?\` form of a canonical
+        // Windows path here.
+        git(&["worktree", "add", "--detach", "../worker"]);
         let main = DataCheckout::open(&main, &storage, None).unwrap();
         assert!(matches!(
             main.fresh_view(Duration::from_secs(60)),
