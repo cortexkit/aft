@@ -50,7 +50,6 @@ jobs:
           root = pathlib.Path(tempfile.mkdtemp()).resolve()
           home, project = pathlib.Path.home() / "aft-start-home", root / "project"
           (home / ".config/cortexkit").mkdir(parents=True); project.mkdir()
-          (home / ".config/cortexkit/aft.jsonc").write_text(json.dumps({"sandbox": {"profile": {"head": "strict"}}}))
           (project / "a.rs").write_text("fn first() { second() }\nfn second() {}\n")
           env = {"HOME": str(home), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR": str(root)}
           aft = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, cwd=project, text=True)
@@ -64,7 +63,8 @@ jobs:
                   if reply.get("id") == command:
                       print(command, json.dumps(reply)[:700], flush=True)
                       return reply
-          assert call("configure", harness="opencode", project_root=str(project), storage_dir=str(root / "store"))["success"]
+          assert call("configure", harness="opencode", project_root=str(project), storage_dir=str(root / "store"),
+                      config=[{"tier": "user", "source": "aft.jsonc", "doc": json.dumps({"sandbox": {"profile": {"head": "strict"}}})}])["success"]
           assert "second" in json.dumps(call("read", file=str(project / "a.rs")))
           assert call("write", file=str(project / "b.txt"), content="written\n")["success"]
           assert "first" in json.dumps(call("outline", file=str(project / "a.rs")))
