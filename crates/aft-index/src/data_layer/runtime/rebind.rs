@@ -254,10 +254,6 @@ impl Work {
         drop(waiting.map(Waiting::abandon));
     }
 
-    /// Compares every file on one thread, without holding up a query, when
-    /// the last whole comparison is old. A change it finds that nothing
-    /// reported tells of a kind of change the watcher misses, so it is
-    /// logged.
     /// Reads files again that the scan left out only because AFT couldn't tell
     /// yet whether they are second names of closed files. No change on disk
     /// follows when it can. Lasts as long as the returned listener.
@@ -311,6 +307,10 @@ impl Work {
             });
     }
 
+    /// Compares every file on one thread, without holding up a query, when
+    /// the last whole comparison is old. A change it finds that nothing
+    /// reported tells of a kind of change the watcher misses, so it is
+    /// logged.
     fn compare_in_background_if_due(self: &Arc<Self>) {
         let coverage = {
             let rebind = self.rebind.lock();
