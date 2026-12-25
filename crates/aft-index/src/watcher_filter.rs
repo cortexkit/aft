@@ -21,6 +21,8 @@ mod loss_burst;
 mod loss_burst_tests;
 mod permissions;
 pub mod raw_inbox;
+#[doc(hidden)]
+pub mod root_checks;
 pub(crate) mod watch_error;
 
 pub use raw_inbox::{
@@ -88,6 +90,9 @@ const WATCHER_DROPPED_CANDIDATE_LOG_LIMIT: usize = 3;
 // 0.2 per second per root. With a draining dispatch receiver, RootDeleted is
 // dispatched within five seconds plus scheduling latency, even with no events.
 const ROOT_DELETED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// The same for a thread whose root the daemon checks (see [`root_checks`]):
+/// it only has to be a wait that ends some time.
+const ROOT_CHECKED_BY_DAEMON_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const GITIGNORE_REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DISPATCH_SEND_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often the watcher thread retries handing held events to a dispatch
@@ -155,6 +160,9 @@ pub struct WatcherFilterConfig {
     /// its config. Checked before any ignore filtering: the file is config
     /// whether or not the project ignores `.cortexkit`.
     config_reload: Option<Arc<crate::watcher_filter::config_events::ConfigReloadSignal>>,
+    /// The daemon looks whether the root still exists, so the thread needs no
+    /// timer for it.
+    root_checked_by_daemon: bool,
 }
 
 impl WatcherFilterConfig {
@@ -165,7 +173,15 @@ impl WatcherFilterConfig {
             git_common_dir,
             counters,
             config_reload: None,
+            root_checked_by_daemon: false,
         }
+    }
+
+    /// Leaves looking for a deleted root to the daemon, which calls
+    /// [`root_checks::wake_watchers_of_missing_roots`] regularly.
+    pub fn with_root_checked_by_daemon(mut self, by_daemon: bool) -> Self {
+        self.root_checked_by_daemon = by_daemon;
+        self
     }
 
     pub fn with_config_reload_signal(
@@ -2779,6 +2795,13 @@ pub fn run_watcher_thread<W, E, F>(
                 dispatch_tx,
                 shutdown,
             );
+            let _root_checks = filter.config.root_checked_by_daemon.then(|| {
+                root_checks::register(
+                    root_path,
+                    Arc::clone(&filter.root_check_requested),
+                    raw_rx.waker(),
+                )
+            });
             filter.run(raw_rx);
         }
         Err(error) => {
@@ -2809,6 +2832,8 @@ struct WatcherFilterThread {
     folder_warnings: watch_error::Warnings,
     flush_deadline: Option<Instant>,
     next_root_check: Instant,
+    /// Set when the daemon found the root missing.
+    root_check_requested: Arc<AtomicBool>,
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
@@ -2855,6 +2880,7 @@ impl WatcherFilterThread {
             folder_warnings: watch_error::Warnings::default(),
             flush_deadline: None,
             next_root_check: Instant::now(),
+            root_check_requested: Arc::new(AtomicBool::new(false)),
             backlog: VecDeque::new(),
             overflow_burst: None,
             loss_burst: loss_burst::LossBurst::default(),
@@ -2889,7 +2915,8 @@ impl WatcherFilterThread {
             if !self.retry_backlog() || !self.finish_ended_loss_burst() {
                 return;
             }
-            if self.stop_for_deleted_root(false) {
+            let root_missing = self.root_check_requested.swap(false, Ordering::AcqRel);
+            if self.stop_for_deleted_root(root_missing) {
                 return;
             }
             if self.flush_deadline_reached() {
@@ -3143,7 +3170,12 @@ impl WatcherFilterThread {
         if now < self.next_root_check {
             return false;
         }
-        self.next_root_check = now + ROOT_DELETED_CHECK_INTERVAL;
+        self.next_root_check = now
+            + if self.config.root_checked_by_daemon {
+                ROOT_CHECKED_BY_DAEMON_INTERVAL
+            } else {
+                ROOT_DELETED_CHECK_INTERVAL
+            };
         #[cfg(test)]
         WATCHER_TEST_ROOT_PROBES.with(|calls| calls.set(calls.get() + 1));
         !self.config.project_root.exists()
