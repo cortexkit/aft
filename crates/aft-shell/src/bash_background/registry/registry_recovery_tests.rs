@@ -1226,61 +1226,6 @@ fn project_replay_failed_recording_is_reported_and_retried() {
 }
 
 #[test]
-#[ignore = "manual replay bind-path benchmark: 5,000 tasks in 300 sessions"]
-fn measure_project_replay_5000_tasks_300_sessions() {
-    let project = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let (registry, db, _) = registry_with_db_and_frames(storage.path());
-    let mut rows = Vec::new();
-    let mut task_index = 0usize;
-
-    for session_index in 0..300 {
-        let session = format!("replay-benchmark-session-{session_index:03}");
-        let session_tasks = if session_index < 200 { 17 } else { 16 };
-        for task_in_session in 0..session_tasks {
-            let task_id = format!("bash-{task_index:016x}");
-            write_running_project_task(storage.path(), project.path(), &session, &task_id);
-            if task_in_session == 0 {
-                let paths = task_paths(storage.path(), &session, &task_id).unwrap();
-                let metadata = read_task(&paths.json).unwrap();
-                rows.push(metadata.to_bash_task_row("opencode", &paths).unwrap());
-            }
-            task_index += 1;
-        }
-    }
-    assert_eq!(task_index, 5_000);
-
-    let conn = db.lock().unwrap();
-    let tx = conn.unchecked_transaction().unwrap();
-    for row in rows {
-        crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
-    }
-    tx.commit().unwrap();
-    drop(conn);
-
-    let started = Instant::now();
-    let (result, logs) = crate::logging::capture_log_lines(|| {
-        registry.replay_session_for_project(storage.path(), "replay-benchmark-bind", project.path())
-    });
-    result.unwrap();
-    let elapsed = started.elapsed();
-    let recovered = registry.inner.tasks.lock().unwrap().len();
-    let examined = registry
-        .project_replay_scan_total_examined_for_test()
-        .unwrap_or_default();
-    let incomplete = logs
-        .iter()
-        .find(|line| line.contains("replay merged ") && line.contains("scan incomplete"))
-        .cloned()
-        .unwrap_or_else(|| "complete".to_string());
-    println!(
-            "REPLAY_BENCHMARK sessions=300 task_dirs=5000 recovered={recovered} examined={examined} elapsed_ms={} scan={incomplete}",
-            elapsed.as_millis()
-        );
-    registry.detach();
-}
-
-#[test]
 fn bash_background_replay_prefers_exit_marker_written_during_process_probe() {
     for status in [
         BgTaskStatus::Starting,
