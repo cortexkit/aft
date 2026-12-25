@@ -150,7 +150,8 @@ pub fn scan_with_cwd(
 /// Ownership is decided by
 /// [`crate::bash_background::BgTaskRegistry::is_session_owned_artifact_path`],
 /// the same exact check the file read policy uses: the canonical
-/// path must equal a registered artifact of a task owned by this session.
+/// path must equal a registered artifact of a task owned by this session. A
+/// tool output that a runner saved for the calling session is exempt as well.
 /// There is no `bash-tasks` prefix rule, so other sessions' artifacts and
 /// unregistered files next to an artifact still ask. The exemption covers
 /// only read-only uses, such as Bash's `cat` arguments and `<` input redirects
@@ -200,8 +201,10 @@ pub fn scan_with_cwd_for_session_and_launch_env(
             return vec![parse_failed_ask(true)];
         }
         let registry = ctx.bash_background();
-        let owned_artifact =
-            |path: &Path| registry.is_session_owned_artifact_path(session_id, path);
+        let owned_artifact = |path: &Path| {
+            registry.is_session_owned_artifact_path(session_id, path)
+                || crate::saved_outputs::is_own(path)
+        };
         scan_in_launch_shell(
             command,
             &project_root,

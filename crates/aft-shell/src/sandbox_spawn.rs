@@ -1681,8 +1681,7 @@ fn build_native_profile(
         policy.private_stores.read_allow.sort_unstable();
         policy.private_stores.read_allow.dedup();
         policy.private_stores.write_allow = project_roots.clone();
-        policy.add_session_store_floor(session_store.clone());
-        policy.private_stores.session_task_read_dir = Some(session_store.clone());
+        linux_mount_policy::grant_session_reads(&mut policy, &session_store);
         let mut write_deny_nested = Vec::new();
         let mut shell_write_deny = Vec::new();
         let mut shell_read_deny = Vec::new();

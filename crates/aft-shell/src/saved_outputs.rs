@@ -170,3 +170,7 @@ fn folders_in(roots: &[PathBuf], route: &Route) -> Vec<PathBuf> {
     folders.dedup();
     folders
 }
+
+#[cfg(test)]
+#[path = "saved_outputs_tests.rs"]
+mod tests;

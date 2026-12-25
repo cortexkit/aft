@@ -2226,6 +2226,9 @@ fn submit_admitted_bash(
         .as_ref()
         .is_none_or(|identity| identity.allows_inline_bg_completions());
     let program_held = secret_identity.as_ref().is_some_and(running_hold_route);
+    let saved_output_route = secret_identity
+        .as_ref()
+        .and_then(|identity| identity.saved_output_route());
     let task_identity = secret_identity
         .as_ref()
         .and_then(|identity| identity.run_owner.as_ref())
@@ -2634,6 +2637,7 @@ fn submit_admitted_bash(
                 let _task_identity = crate::bash_background::task_identity_scope(
                     task_identity,
                 );
+                let _saved_outputs = crate::saved_outputs::enter(saved_output_route);
                 let _progress = crate::context::progress_origin_guard(
                     &request_id_for_spawn, route.channel, route.epoch, corr,
                 );

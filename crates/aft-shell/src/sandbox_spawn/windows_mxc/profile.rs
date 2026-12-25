@@ -27,6 +27,16 @@ pub(super) fn build(
         .map_err(|error| error.data.to_string())?;
     access.roots = vec![checkout.clone()];
     access.private_stores.deny.push(session_dir.to_path_buf());
+    // The runners' data folder is in the local application data, which the
+    // policy doesn't close as a whole.
+    access
+        .private_stores
+        .deny
+        .extend(access.saved_outputs().to_vec());
+    access
+        .private_stores
+        .read_allow
+        .extend(crate::saved_outputs::own_folders());
     access.private_stores.read_allow.push(checkout.clone());
     access.private_stores.write_allow.push(checkout.clone());
     let folders = if mode == SandboxMode::Strict {
