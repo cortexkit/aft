@@ -29,6 +29,7 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 
+mod missing;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
@@ -2364,7 +2365,7 @@ fn handle_read_file(
     let path = match ctx.validate_read_path(&req.id, req.session(), requested) {
         Ok(path) => path,
         Err(resp) if resp.data["code"] == "path_not_found" => {
-            return read_file_not_found(&req.id, &ctx.resolve_relative_path(requested));
+            return missing::response(req, ctx, &ctx.resolve_relative_path(requested));
         }
         Err(resp) => return resp,
     };
@@ -2456,18 +2457,14 @@ fn handle_read_file(
             // Decoding, resizing and base64 encoding are CPU work, not OS access.
             // Run them after the filesystem helper returns so a slow image uses
             // the image-processing timeout rather than the filesystem deadline.
-            response.into_response(&req.id)
+            let response = response.into_response(&req.id);
+            if response.data["code"] == "not_found" {
+                return missing::response(req, ctx, &path);
+            }
+            response
         }
         Err(error) => Response::error(&req.id, "read_blocked", error.to_string()),
     }
-}
-
-fn read_file_not_found(id: &str, path: &Path) -> Response {
-    Response::error(
-        id,
-        "not_found",
-        format!("read: file not found: {}", path.display()),
-    )
 }
 
 fn handle_read_path(
@@ -2480,7 +2477,7 @@ fn handle_read_path(
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return PreparedPathRead::Response(read_file_not_found(&req.id, path));
+            return PreparedPathRead::Response(missing::plain(&req.id, path));
         }
         Err(e) => {
             return PreparedPathRead::Response(Response::error(

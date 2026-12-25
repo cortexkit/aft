@@ -122,6 +122,11 @@ plainly that the chat cannot receive it and suggests rendering its pages to imag
 large for the 3 MiB tool-result limit gets the same recovery with its size. Output is capped at
 50KB.
 
+If the file does not exist, the reply names the nearest folder that exists and up to three similar
+names in it, but only when a read of that folder needs no question. It looks at the first 2,000
+entries of the folder. As in the listing of a folder, a name can appear whose file an OpenCode
+`read` rule denies.
+
 For symbol inspection with call-graph annotations, use `aft_zoom`.
 
 On OpenCode 1 and 2, `read` rules govern `read`, `aft_outline` and `aft_zoom`.
