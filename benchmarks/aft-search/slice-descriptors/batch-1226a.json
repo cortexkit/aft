@@ -1,9 +1,13 @@
 {
-  "slice_class": "non_ranking",
+  "slice_class": "engine_unwired",
   "targeted_mechanism": "none",
   "kind": "harness",
   "fixtures": [
-    "harness-goldens"
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
   ],
-  "note": "Ninth batch: GitHub's test runs store compiled third-party crates only, pictures are shrunk faster and stored smaller, fewer forced writes of the database, worker checkouts build their call graph on demand, and saved keys behind the word token. No search file changes."
+  "fenced_files": [
+    "crates/aft-tools/src/commands/semantic_search/entry.rs",
+    "crates/aft-tools/src/commands/semantic_search/entry/outside_folder_tests.rs"
+  ],
+  "note": "Ninth batch: a search that names a folder outside the project finds that folder's files when access outside the project is allowed. Everything else is outside search. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
 }

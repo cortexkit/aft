@@ -1924,9 +1924,11 @@ fn grants_revived_launch_drops_and_logs_revoked_head_and_floor() {
     ctx.update_config(|config| config.sandbox.read_deny.push(denied.clone()));
     register(&head, &ctx).unwrap();
     let revived = at_epoch(&worker, 2);
-    let (result, lines) =
+    let (result, mut lines) =
         aft_engine::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
     result.unwrap();
+    // A slow disk is reported too, and says nothing about the grants.
+    lines.retain(|line| !line.contains("long database connection hold"));
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (path, reason) in [(&revoked, "head_not_held"), (&denied, "denied_floor")] {
         assert!(
@@ -1960,9 +1962,11 @@ fn grants_revived_launch_drops_and_logs_revoked_head_and_floor() {
         assert_eq!(saved, raw);
         store::revoke(&conn, &scope_key(&revived), &policy_path(&held)).unwrap();
     }
-    let (result, lines) =
+    let (result, mut lines) =
         aft_engine::logging::capture_log_lines(|| restore_launch(&revived, &ctx, "worker"));
     result.unwrap();
+    // A slow disk is reported too, and says nothing about the grants.
+    lines.retain(|line| !line.contains("long database connection hold"));
     assert!(
         lines.is_empty(),
         "repeat call must not revalidate: {lines:?}"
