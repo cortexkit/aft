@@ -61,7 +61,7 @@ mod stored;
 use aft_base::read_deny::{self, ReadDeny};
 use left_out::LeftOut;
 pub(super) use member_files::memory as member_lists_memory;
-use member_files::{Prepared, PreparedSlot, SearchFile, FILES};
+use member_files::{position_of, FileMembers, Prepared, PreparedSlot, SearchFile, FILES};
 pub(super) use stored::memory as stored_vectors_memory;
 use stored::StoredVectors;
 
@@ -717,7 +717,11 @@ impl Members {
     ) -> Result<Arc<Prepared>, DataError> {
         let (prepared, now) = self
             .prepared
-            .members(&self.files, included, |members| index.member_set(members))
+            .members(&self.files, included, |files| {
+                let mut members = Vec::with_capacity(self.count.unwrap_or(0));
+                files.for_each(|file| file.members.add_to(index, &mut members));
+                index.member_set(&members)
+            })
             .map_err(store_error)?;
         if now {
             self.memory_epoch
@@ -878,8 +882,8 @@ impl Members {
                 files.push(SearchFile {
                     path: file.path.clone(),
                     content: file.content,
-                    holder: *holder,
-                    members: found.into_boxed_slice(),
+                    holder: index.segments()[*holder as usize].id(),
+                    members: FileMembers::new(index, &found),
                     chunks: (missing || refused).then(|| positions.into_boxed_slice()),
                 });
             }
@@ -1011,7 +1015,9 @@ impl MeaningSnapshot {
             return Ok(None);
         };
         let index = shared.index();
-        let set = index.member_set(&file.members).map_err(store_error)?;
+        let mut of_file = Vec::with_capacity(file.members.len());
+        file.members.add_to(&index, &mut of_file);
+        let set = index.member_set(&of_file).map_err(store_error)?;
         let found = index
             .search(
                 &set,
@@ -1025,7 +1031,12 @@ impl MeaningSnapshot {
         let Some(hit) = found.hits.first() else {
             return Ok(None);
         };
-        let details = Loaded::details(&index, file.holder, file.content, &file.path)?;
+        let details = Loaded::details(
+            &index,
+            position_of(&index, file.holder),
+            file.content,
+            &file.path,
+        )?;
         let detail = &details.chunks[file.chunk_of(hit.member as usize)];
         if kind_of(detail.kind).is_none() {
             return Err(DataError::Store(
@@ -1101,7 +1112,7 @@ impl MeaningSnapshot {
             if let std::collections::hash_map::Entry::Vacant(slot) = details.entry(file_index) {
                 slot.insert(Loaded::details(
                     &index,
-                    file.holder,
+                    position_of(&index, file.holder),
                     file.content,
                     &file.path,
                 )?);

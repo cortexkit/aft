@@ -13,20 +13,107 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use aft_store::cache::ByteLru;
 use aft_store::heap::{HeapBytes, Seen};
-use aft_store::ids::ContentKey;
+use aft_store::ids::{ContentKey, SegmentId};
 use aft_store::names::PathName;
 use aft_store::shared_list::{BlockTable, BlocksMemory, ListEntry, SharedList};
-use aft_store::vector::{Member, MemberSet};
+use aft_store::vector::{Member, MemberSet, UnitRef, VectorIndex};
+
+/// A file's members. Their segments are named by id: checkouts read different
+/// sets of segments, so a segment's position is another one in each.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) enum FileMembers {
+    /// All in one segment, as most files' are: each member's ordinal there,
+    /// with the top bit set when the member is exported.
+    Together(SegmentId, Box<[u32]>),
+    Spread(Box<[(SegmentId, u32, bool)]>),
+}
+
+const EXPORTED: u32 = 1 << 31;
+
+impl FileMembers {
+    /// `members`, which name their segments by position in `index`.
+    pub(super) fn new(index: &VectorIndex<'_>, members: &[Member]) -> Self {
+        let id = |member: &Member| index.segments()[member.unit.segment as usize].id();
+        if let Some(first) = members.first() {
+            let segment = first.unit.segment;
+            let together = members
+                .iter()
+                .all(|member| member.unit.segment == segment && member.unit.ordinal < EXPORTED);
+            if together {
+                let packed = members
+                    .iter()
+                    .map(|member| member.unit.ordinal | if member.exported { EXPORTED } else { 0 });
+                return Self::Together(id(first), packed.collect());
+            }
+        }
+        let spread = members
+            .iter()
+            .map(|member| (id(member), member.unit.ordinal, member.exported));
+        Self::Spread(spread.collect())
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Together(_, members) => members.len(),
+            Self::Spread(members) => members.len(),
+        }
+    }
+
+    /// Adds the members to `list` as `index` names them.
+    pub(super) fn add_to(&self, index: &VectorIndex<'_>, list: &mut Vec<Member>) {
+        match self {
+            Self::Together(segment, members) => {
+                let segment = position_of(index, *segment);
+                list.extend(members.iter().map(|packed| Member {
+                    unit: UnitRef {
+                        segment,
+                        ordinal: packed & !EXPORTED,
+                    },
+                    exported: packed & EXPORTED != 0,
+                }));
+            }
+            Self::Spread(members) => {
+                list.extend(members.iter().map(|(segment, ordinal, exported)| Member {
+                    unit: UnitRef {
+                        segment: position_of(index, *segment),
+                        ordinal: *ordinal,
+                    },
+                    exported: *exported,
+                }));
+            }
+        }
+    }
+}
+
+impl HeapBytes for FileMembers {
+    fn heap_bytes(&self, _seen: &mut Seen) -> usize {
+        match self {
+            Self::Together(_, members) => size_of_val::<[_]>(members),
+            Self::Spread(members) => size_of_val::<[_]>(members),
+        }
+    }
+}
+
+/// Where `index` has the segment `id`. A list is only used with the vectors it
+/// was made for, so the segment is there.
+pub(super) fn position_of(index: &VectorIndex<'_>, id: SegmentId) -> u32 {
+    let position = index
+        .segments()
+        .iter()
+        .position(|segment| segment.id() == id);
+    let position = position.expect("a listed segment is one of the index's");
+    u32::try_from(position).expect("an index holds below 2^32 segments")
+}
 
 /// One file whose chunks a search may return.
 #[derive(Clone, PartialEq)]
 pub(super) struct SearchFile {
     pub(super) path: PathName,
     pub(super) content: ContentKey,
-    /// The position of the segment holding its chunk map.
-    pub(super) holder: u32,
+    /// The segment holding its chunk map.
+    pub(super) holder: SegmentId,
     /// Its chunks with a vector, in order.
-    pub(super) members: Box<[Member]>,
+    pub(super) members: FileMembers,
     /// The chunks its members are, as positions in its chunk map. `None` when
     /// every chunk has a vector: its members are all its chunks then.
     pub(super) chunks: Option<Box<[u32]>>,
@@ -66,7 +153,10 @@ impl ListEntry for SearchFile {
         // The same content can have another vector for a chunk after a merge
         // of segments.
         self.members.len().hash(state);
-        self.members.first().map(|member| member.unit).hash(state);
+        match &self.members {
+            FileMembers::Together(segment, members) => (segment, members.first()).hash(state),
+            FileMembers::Spread(members) => members.first().hash(state),
+        }
     }
 }
 
@@ -109,7 +199,7 @@ impl PreparedSlot {
         &self,
         files: &SharedList<SearchFile>,
         included: Vec<bool>,
-        prepare: impl FnOnce(&[Member]) -> Result<MemberSet, Error>,
+        prepare: impl FnOnce(&mut dyn Iterator<Item = &SearchFile>) -> Result<MemberSet, Error>,
     ) -> Result<(Arc<Prepared>, bool), Error> {
         debug_assert_eq!(files.len(), included.len());
         if let Some(kept) = prepared().as_mut().and_then(|kept| kept.get(&self.0)) {
@@ -117,17 +207,13 @@ impl PreparedSlot {
                 return Ok((Arc::clone(kept), false));
             }
         }
-        let members = files
+        let mut kept = files
             .iter()
             .zip(&included)
-            .filter(|(_, kept)| **kept)
-            .flat_map(|(file, _)| &file.members)
-            .copied()
-            .collect::<Vec<_>>();
-        let made = Arc::new(Prepared {
-            included,
-            set: prepare(&members)?,
-        });
+            .filter_map(|(file, kept)| kept.then_some(file));
+        let set = prepare(&mut kept)?;
+        drop(kept);
+        let made = Arc::new(Prepared { included, set });
         let bytes = aft_store::heap::heap_bytes_of(&made);
         let mut slots = prepared();
         let kept = slots.get_or_insert_with(|| ByteLru::new(PREPARED_BYTES));

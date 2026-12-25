@@ -49,9 +49,14 @@ fn ends_block(path: &[u8]) -> bool {
     hash >> (u64::BITS - BLOCK_BITS) == 0
 }
 
+/// Entries in a box of their own: a table keeps weak references, and those
+/// keep the shared allocation after the last list is gone, which must not be
+/// the entries.
+type Block<E> = Arc<Box<[E]>>;
+
 #[derive(Debug)]
 struct Slot<E> {
-    block: Weak<[E]>,
+    block: Weak<Box<[E]>>,
     /// The block's bytes, its own allocation included.
     bytes: usize,
 }
@@ -93,7 +98,7 @@ impl<E: ListEntry> BlockTable<E> {
 
     /// The block to use for `entries`: an equal one of another list if there
     /// is one.
-    fn block(&self, entries: Vec<E>) -> Arc<[E]> {
+    fn block(&self, entries: Vec<E>) -> Block<E> {
         let mut hasher = DefaultHasher::new();
         hasher.write_usize(entries.len());
         // The first name tells blocks of different places apart; hashing all
@@ -111,13 +116,13 @@ impl<E: ListEntry> BlockTable<E> {
         if let Some(listed) = listed {
             // Different blocks with one hash are rare. The later one stays
             // with its list, unlisted.
-            return if *listed == *entries {
+            return if **listed == *entries {
                 listed
             } else {
-                entries.into()
+                Arc::new(entries.into_boxed_slice())
             };
         }
-        let block: Arc<[E]> = entries.into();
+        let block = Arc::new(entries.into_boxed_slice());
         let slot = Slot {
             block: Arc::downgrade(&block),
             bytes: block_bytes(&block, &mut Seen::new()),
@@ -155,8 +160,8 @@ impl<E: ListEntry> BlockTable<E> {
 }
 
 impl<E> State<E> {
-    /// A slot whose block is gone still holds the block's allocation, so they
-    /// are cleared before there are more of them than of the others.
+    /// The slots whose block is gone are cleared before there are more of them
+    /// than of the others.
     fn sweep_when_due(&mut self) {
         let Some(slots) = &mut self.slots else {
             return;
@@ -169,15 +174,22 @@ impl<E> State<E> {
     }
 }
 
-fn block_bytes<E: HeapBytes>(block: &Arc<[E]>, seen: &mut Seen) -> usize {
-    COUNTS + size_of_val::<[E]>(block) + block.heap_bytes(seen)
+fn block_bytes<E: HeapBytes>(block: &Block<E>, seen: &mut Seen) -> usize {
+    let entries: &[E] = block;
+    COUNTS
+        + size_of::<Box<[E]>>()
+        + size_of_val(entries)
+        + entries
+            .iter()
+            .map(|entry| entry.heap_bytes(seen))
+            .sum::<usize>()
 }
 
 /// A list in path order, whose blocks equal lists of the process share.
 #[derive(Debug)]
 pub struct SharedList<E> {
     /// Each block with the position of its first entry.
-    blocks: Box<[(u32, Arc<[E]>)]>,
+    blocks: Box<[(u32, Block<E>)]>,
     len: usize,
 }
 
@@ -306,7 +318,7 @@ impl<'l, E> IntoIterator for &'l SharedList<E> {
 /// The entries of a [`SharedList`], in order.
 #[derive(Debug)]
 pub struct Iter<'l, E> {
-    blocks: std::slice::Iter<'l, (u32, Arc<[E]>)>,
+    blocks: std::slice::Iter<'l, (u32, Block<E>)>,
     entries: std::slice::Iter<'l, E>,
     left: usize,
 }
@@ -335,7 +347,7 @@ impl<E> ExactSizeIterator for Iter<'_, E> {}
 #[derive(Debug)]
 pub struct SharedListBuilder<E: 'static> {
     table: &'static BlockTable<E>,
-    blocks: Vec<(u32, Arc<[E]>)>,
+    blocks: Vec<(u32, Block<E>)>,
     open: Vec<E>,
     len: usize,
 }

@@ -134,6 +134,6 @@ fn caches_of_two_worktrees_keep_only_their_times_apart() {
     assert_eq!(answers(&second, Path::new(roots[1]), 5_000), expected);
     assert_eq!(
         first.settled.own_bytes(),
-        FILES * size_of::<Mtime>() + 24 * blocks
+        FILES * size_of::<Mtime>() + size_of::<(u32, Arc<()>)>() * blocks
     );
 }
