@@ -332,3 +332,39 @@ async fn released_without_a_place(path: &str, headers: Value, body: &'static str
     assert!(server.seen.lock().is_empty(), "{case} was sent");
     assert!(proxy.state.test_fills.lock().is_empty(), "{case}");
 }
+
+/// Python's `json.dumps` writes an emoji as two `\u` escapes, and some programs
+/// send half of such a pair. AFT doesn't change these bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_in_a_header_goes_out_next_to_json_with_escaped_emoji() {
+    let server = Server::new("binary-request").await;
+    let vault = Vault::new();
+    let (_proxy, mut client) = start(&server, vault.clone());
+    let headers =
+        json!({"authorization":format!("Bearer {MARKER}"),"content-type":"application/json"});
+    client.connect(false);
+    for body in [
+        r#"{"text":"\ud83d\ude00"}"#,
+        r#"{"\ud83d\ude00":1,"\ud83d\ude01":2}"#,
+        r#"{"text":"cut \ud83d"}"#,
+        r#"{"text":"\ude00 \ud83d\ud83d\ude00"}"#,
+    ] {
+        let reply = client.request("/approved", headers.clone(), body);
+        assert_eq!(reply["status"], 204, "{body}: {reply}");
+        let seen = server.seen.lock().pop().unwrap();
+        assert_received_body(&seen, body);
+        assert_eq!(
+            seen["headers"]["authorization"],
+            format!("Bearer {}", key())
+        );
+    }
+    // The same name twice, once as the character and once as its escapes.
+    let twice = r#"{"😀":1,"\ud83d\ude00":2}"#;
+    assert_eq!(
+        client.request("/approved", headers, twice)["status"],
+        403,
+        "a repeated name is still found"
+    );
+    assert_eq!(vault.calls.load(Ordering::SeqCst), 4);
+    assert!(server.seen.lock().is_empty());
+}
