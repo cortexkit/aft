@@ -1,1 +1,0 @@
-- Remote Builds: a job on a Windows build server is no longer reported as never started when its start arrives while AFT cancels it.
