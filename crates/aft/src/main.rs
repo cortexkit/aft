@@ -11,6 +11,8 @@ mod standalone_input;
 
 #[cfg(test)]
 mod backup_bookkeeping_dispatch_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod network_share_matrix_tests;
 
 /// Every heap allocation of the binary passes through the tracer, which
 /// names the operation behind a large allocation or a burst of many.
@@ -1872,6 +1874,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
     ) && ctx.config().sandbox.close_cortexkit_data;
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let _own_workspace = ctx.own_workspace_guard();
     let _judged = ctx.judged_call_guard(false);
     let wraps_tool = req.command == "tool_call";

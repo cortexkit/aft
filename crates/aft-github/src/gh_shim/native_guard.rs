@@ -85,6 +85,18 @@ pub(super) fn native_sandbox_active() -> bool {
     jailed
 }
 
+/// Whether this is a worker's shell, by any of the marks that one can have. A
+/// worker reads through the daemon's broker and never uses the person's `gh`.
+pub(super) fn of_a_worker(relay: &RelayContext) -> bool {
+    let signals = ShellSignals::from_process();
+    relay.worker_broker.is_some()
+        || signals.sandboxed
+        || signals.worker_marked
+        || crate::environment::non_empty_var(crate::gh_shim_speech::start_view::WORKER_POLICY_ENV)
+            .as_deref()
+            == Some("1")
+}
+
 /// Set to any value to print the canary probe's raw results on stderr.
 pub(super) const CANARY_DIAGNOSTICS_ENV: &str = "AFT_GH_SHIM_CANARY_DIAGNOSTICS";
 pub(super) const WORKER_MARKED_REFUSAL: &str =
@@ -196,7 +208,7 @@ fn delegate_allowed(guard: Option<&manifest_guard::ManifestGuard<'_>>, args: &[O
         )
     };
     // The ticket lookup can wait on the daemon while policy changes.
-    // Recheck the routing manifest and its pinned signing key just before execution.
+    // Look at the owners again just before execution.
     match guard {
         Some(guard) => guard.delegate(args, execute),
         None => execute(args),

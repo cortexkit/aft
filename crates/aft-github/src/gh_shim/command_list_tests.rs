@@ -164,7 +164,7 @@ fn without_a_daemon_a_write_is_refused_and_a_read_runs() {
 }
 
 /// Every command the classifier knows for bots or the person is in the list, in
-/// the class that the newest signed lists gave it.
+/// the class that the newest downloaded lists gave it.
 #[test]
 fn no_command_the_classifier_knows_is_missing_from_the_list() {
     let list = built_in();
@@ -302,7 +302,7 @@ fn owners(paths: &StatePaths, rows: Option<&[(&str, &str)]>) {
     forget_for_test(&paths.root);
 }
 
-/// A computer that never had a signed list or a signing key.
+/// A computer that never heard of a bot.
 fn empty_computer() -> RunWithFixture {
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     fs::remove_dir_all(&fixture.paths.root).unwrap();
@@ -352,11 +352,8 @@ fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = empty_computer();
     let paths = &fixture.paths;
-    assert!(matches!(
-        resolve_manifest(paths, unix_seconds()),
-        ManifestResolution::Dormant
-    ));
-    assert!(capture_speech_policy().unwrap().is_none());
+    assert!(list_in_force(paths).is_none());
+    assert!(capture_speech_policy().is_none());
 
     owners(paths, Some(&[(REPO, BOT)]));
     // The bot's repository only lacks a running daemon here.
@@ -368,8 +365,7 @@ fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
         run_command(&os(&["issue", "list", "--repo", OTHER_REPO])),
         (0, true, Vec::new())
     );
-    let (policy, bindings, _) = capture_speech_policy().unwrap().unwrap();
-    assert!(policy.is_built_in_now() && bindings.is_empty());
+    assert!(capture_speech_policy().unwrap().is_built_in_now());
 
     // A list without rows is a full answer: nobody has a bot.
     owners(paths, Some(&[]));
@@ -386,14 +382,6 @@ fn an_empty_computer_follows_the_built_in_list_with_the_live_owners() {
         assert!(lines[0].contains(&format!(
             "AFT could not read from Service Connections which bot belongs to {repository}"
         )));
-    }
-    // Resolving a list never writes the traces of a signed one.
-    for path in [
-        &paths.manifest,
-        &paths.last_valid_manifest,
-        &paths.version_high_water,
-    ] {
-        assert!(!path.exists());
     }
 }
 
@@ -480,33 +468,39 @@ fn a_command_on_a_workflow_run_is_read_again_from_its_saved_input() {
         let invocation = request.invocation.clone().unwrap();
         let wire = governed_wire_request(&super::super::v22_tests::rung(), BOT, request);
         let own = snapshot();
-        let checked = validate_speech_policy_for(&own, &own, &wire, &invocation, false);
+        let checked = validate_speech_policy(&own, &own, &wire, &invocation);
         assert!(checked.is_ok(), "{args:?}: {checked:?}");
         let mut other = wire.clone();
         other["target"] = json!({"run_id": 124});
-        assert!(validate_speech_policy_for(&own, &own, &other, &invocation, false).is_err());
+        assert!(validate_speech_policy(&own, &own, &other, &invocation).is_err());
+    }
+}
+
+/// The files of an AFT that downloaded a signed list. This one reads none.
+fn leave_files_of_a_signed_list(paths: &StatePaths) {
+    for name in [
+        "gh-routing-manifest.json",
+        "trust-root.json",
+        "trust-root-generation.json",
+        "last-valid-manifest.json",
+        "manifest-version-high-water.json",
+        "ever-governed",
+    ] {
+        fs::write(paths.root.join(name), "{}").unwrap();
     }
 }
 
 #[test]
-fn a_command_that_only_the_signed_list_allows_is_refused_once_the_built_in_one_decides() {
+fn a_command_the_list_no_longer_has_is_refused_in_a_shell_that_started_with_it() {
     let _lock = crate::test_env::process_env_lock();
-    let mut signed = super::super::tests::fixture_manifest();
-    signed.bindings = BTreeMap::from([(REPO.to_string(), BOT.to_string())]);
-    let fixture = RunWithFixture::new(&signed);
+    // The start view of this fixture holds the list with the command.
+    let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     let paths = &fixture.paths;
-    let _older = OtherVersionForTest::with("issue comment", None);
     let write = comment_on(REPO);
-    assert_eq!(
-        bot_way(paths, &write),
-        "not_r3",
-        "the signed list allows it"
-    );
-
     owners(paths, Some(&[(REPO, BOT)]));
+    assert_eq!(bot_way(paths, &write), "not_r3");
+    let _newer = OtherVersionForTest::with("issue comment", None);
     assert_eq!(bot_way(paths, &write), "not_governed");
-    // Also for a shell that started under the signed list, whose start view
-    // this fixture writes, and for one that carries no policy.
     for provisioned in [None, Some(OsStr::new("1"))] {
         let _provisioned = Env::set(PROVISIONED_ENV, provisioned);
         let (status, native, lines) = run_command(&write);
@@ -516,74 +510,21 @@ fn a_command_that_only_the_signed_list_allows_is_refused_once_the_built_in_one_d
             "{lines:?}"
         );
     }
-
-    // A signed list that arrives or breaks meanwhile changes nothing.
-    fs::write(&paths.manifest, "damaged").unwrap();
-    let list = resolve_manifest(paths, unix_seconds());
-    assert!(matches!(&list, ManifestResolution::Active(list) if list.is_built_in()));
-    fs::remove_file(paths.root.join(FILE_NAME)).unwrap();
-    forget_for_test(&paths.root);
-    assert!(matches!(
-        resolve_manifest(paths, unix_seconds()),
-        ManifestResolution::Regressed { .. }
-    ));
 }
 
 #[test]
-fn a_signed_list_that_changes_during_a_command_stops_it_only_while_it_decides() {
+fn nothing_a_person_or_agent_reads_names_a_signed_list() {
     let _lock = crate::test_env::process_env_lock();
-    let signed = super::super::tests::fixture_manifest();
-    let fixture = RunWithFixture::new(&signed);
-    let paths = &fixture.paths;
-    let read = os(&["issue", "list", "--repo", REPO]);
-    let run = || {
-        let status = run_with(
-            &read,
-            |_| 0,
-            |_, _, _, _| {
-                let mut newer = signed.clone();
-                newer.issued_at_unix_secs += 1;
-                super::super::tests::write_signed_manifest(paths, newer, unix_seconds());
-                Ok(None)
-            },
-        );
-        super::super::tests::write_signed_manifest(paths, signed.clone(), unix_seconds());
-        status
-    };
-    owners(paths, Some(&[(REPO, BOT)]));
-    assert_eq!(run(), 0);
-    fs::remove_file(paths.root.join(FILE_NAME)).unwrap();
-    assert_eq!(run(), REFUSAL_EXIT_STATUS);
-}
-
-#[test]
-fn nothing_a_person_or_agent_reads_names_a_signed_list_while_the_built_in_one_decides() {
-    let _lock = crate::test_env::process_env_lock();
-    let signed = super::super::tests::fixture_manifest();
-    for with_signed_list in [false, true] {
-        let fixture = if with_signed_list {
-            RunWithFixture::new(&signed)
-        } else {
-            empty_computer()
-        };
+    for with_old_files in [false, true] {
+        let fixture = empty_computer();
         let paths = &fixture.paths;
+        if with_old_files {
+            leave_files_of_a_signed_list(paths);
+        }
         owners(paths, Some(&[(REPO, BOT)]));
         let status: Value =
             serde_json::from_str(&render_self_report(paths, false).unwrap()).unwrap();
-        assert_eq!(
-            status["cached_manifest"],
-            json!({
-                "version": null,
-                "issued_at_unix_secs": null,
-                "verified_by_key_id": null,
-                "pinned_trust_root_key_id": null,
-                "version_error": null,
-                "state": "built_in",
-                "state_error": null,
-                "diagnostics": [],
-                "diagnostic_guidance": null,
-            })
-        );
+        assert_eq!(status["cached_manifest"], json!({"state": "built_in"}));
         let AuthStatusAnswer::Report { text, .. } = answer_auth_status(
             &os(&["auth", "status"]),
             paths,
@@ -591,7 +532,7 @@ fn nothing_a_person_or_agent_reads_names_a_signed_list_while_the_built_in_one_de
             Some(r#"{"github":{"shim":true}}"#),
             || Some(REPO.to_string()),
         ) else {
-            panic!("the shim answers while the built-in list decides");
+            panic!("the shim answers while the list is in force");
         };
         assert!(text.contains(&format!(
             "\n  - Command list: built into AFT {}\n",
@@ -625,59 +566,59 @@ fn nothing_a_person_or_agent_reads_names_a_signed_list_while_the_built_in_one_de
             &["secret", "list", "--repo", REPO],
             &["pr", "merge", "7", "--repo", REPO],
         ];
-        for provisioned in [None, Some(OsStr::new("1"))] {
-            let _provisioned = Env::set(PROVISIONED_ENV, provisioned);
-            for command in commands {
-                let (status, native, lines) = run_command(&os(command));
-                assert_eq!(
-                    (status, native),
-                    (REFUSAL_EXIT_STATUS, false),
-                    "{command:?}"
-                );
-                let line = lines.concat().to_lowercase();
-                assert!(!line.is_empty(), "{command:?}");
-                assert!(!line.contains("manifest"), "{command:?}: {line}");
-                assert!(!line.contains("signed"), "{command:?}: {line}");
+        // The second round is a computer where nobody decides about bots.
+        for decided in [true, false] {
+            if !decided {
+                fs::remove_file(paths.root.join(FILE_NAME)).unwrap();
+                forget_for_test(&paths.root);
+            }
+            for provisioned in [None, Some(OsStr::new("1"))] {
+                let _provisioned = Env::set(PROVISIONED_ENV, provisioned);
+                for command in commands {
+                    let (status, native, lines) = run_command(&os(command));
+                    assert_eq!(
+                        (status, native),
+                        (REFUSAL_EXIT_STATUS, false),
+                        "{command:?}"
+                    );
+                    let line = lines.concat().to_lowercase();
+                    let line = line.replace("gh_shim_manifest_unavailable", "");
+                    let line = line.replace("current_manifest_unverifiable", "");
+                    assert!(!line.is_empty(), "{command:?}");
+                    assert!(!line.contains("manifest"), "{command:?}: {line}");
+                    assert!(!line.contains("signed"), "{command:?}: {line}");
+                    assert!(!line.contains("policy root"), "{command:?}: {line}");
+                }
             }
         }
+        let status: Value =
+            serde_json::from_str(&render_self_report(paths, false).unwrap()).unwrap();
+        assert_eq!(status["cached_manifest"], json!({"state": "none"}));
     }
 }
 
 #[test]
-fn the_texts_of_both_lists_are_exact() {
-    let mut signed = super::super::tests::fixture_manifest();
-    signed.manifest_version = 41;
-    let own = built_in();
+fn the_texts_of_the_list_are_exact() {
     let args = os(&["issue", "transfer", "7"]);
     let place = "AFT's list of GitHub commands for bots";
-    assert_eq!(texts::undeclared(&args, &signed), "verb \"issue transfer\" is not declared in manifest 41 (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration");
-    assert_eq!(texts::undeclared(&args, &own), format!("verb \"issue transfer\" is not in {place} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"));
-    assert_eq!(texts::undeclared_read("secret list", &signed), "read verb \"secret list\" is not declared in manifest 41; ask the operator to update the manifest.");
+    assert_eq!(texts::undeclared(&args), format!("verb \"issue transfer\" is not in {place} (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"));
     assert_eq!(
-        texts::undeclared_read("secret list", &own),
+        texts::undeclared_read("secret list"),
         format!("read verb \"secret list\" is not in {place}")
     );
     assert_eq!(
-        texts::undeclared_operation("environment secret deletion", &signed),
-        "environment secret deletion is not declared in the signed manifest"
-    );
-    assert_eq!(
-        texts::undeclared_operation("environment secret deletion", &own),
+        texts::undeclared_operation("environment secret deletion"),
         format!("environment secret deletion is not in {place}")
     );
-    assert_eq!(texts::undeclared_bot_write(false), "this GitHub command is not declared in the signed manifest (not_governed); ask the operator to update the manifest and start the command again.");
     assert_eq!(
-        texts::undeclared_bot_write(true),
+        texts::undeclared_bot_write(),
         format!("this GitHub command is not in {place} (not_governed).")
     );
     assert_eq!(
-        texts::no_bot_route("label create", "ROW", &signed),
-        "verb \"label create\" has no bot-speech route in manifest 41; ROW"
-    );
-    assert_eq!(
-        texts::no_bot_route("label create", "ROW", &own),
+        texts::no_bot_route("label create", "ROW"),
         "verb \"label create\" has no bot-speech route; ROW"
     );
+    assert_eq!(texts::NO_LIST, "This GitHub write is refused because Service Connections hasn't said which repositories have a GitHub bot. Nothing was sent. Start the command again. If it repeats, ask the person to check that Service Connections is installed and running, or to turn off `github.shim`. Otherwise the write could go out under the person's own GitHub login where a bot should write. Reads still work.");
 }
 
 /// Freeze a comment as the shim sends it to the daemon.
@@ -706,7 +647,7 @@ fn a_saved_list_counts_by_its_commands_and_never_by_a_number() {
     owners(&fixture.paths, Some(&[(REPO, BOT)]));
     let (request, invocation) = frozen_comment();
     let check = |start: &PolicySnapshot| {
-        validate_speech_policy_for(start, &snapshot(), &request, &invocation, false)
+        validate_speech_policy(start, &snapshot(), &request, &invocation)
             .map_err(|error| error.reason)
     };
     let saved = |command: &str, class: Option<&str>| {
@@ -759,7 +700,7 @@ fn a_worker_on_an_empty_computer_gets_the_reads_of_its_repositorys_bot() {
     let visible = |repository: &str| verified_worker_read_repository(Some(repository));
     assert_eq!(
         visible(REPO).unwrap_err(),
-        "worker read relay requires a verified active manifest"
+        "AFT can't tell which repositories have a bot, so it can't read as one; Service Connections doesn't say"
     );
     owners(source, Some(&[(REPO, BOT)]));
     assert_eq!(visible(REPO).unwrap(), REPO);
@@ -778,9 +719,7 @@ fn a_worker_on_an_empty_computer_gets_the_reads_of_its_repositorys_bot() {
         .collect();
     assert_eq!(names, [FILE_NAME], "a worker needs only the owners");
     let shell = StatePaths::from_root(shell);
-    let list = resolve_manifest(&shell, unix_seconds())
-        .into_manifest()
-        .unwrap();
+    let list = list_in_force(&shell).unwrap();
     for platform in ["macos", "linux"] {
         assert!(worker_reads::candidate(
             &os(&["issue", "view", "7"]),
@@ -791,10 +730,10 @@ fn a_worker_on_an_empty_computer_gets_the_reads_of_its_repositorys_bot() {
     assert_eq!(list.bindings[REPO], BOT);
 }
 
-/// An older AFT found no signed list and recorded that for this repository. The
-/// record is seconds old when the new version starts.
+/// The shim found no list in force and recorded that for this repository. A few
+/// seconds later Service Connections decides.
 #[test]
-fn a_missing_signed_list_recorded_by_an_older_version_does_not_hold() {
+fn a_recorded_missing_list_does_not_hold_once_one_is_in_force() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = empty_computer();
     let paths = &fixture.paths;
@@ -803,7 +742,7 @@ fn a_missing_signed_list_recorded_by_an_older_version_does_not_hold() {
     let now = unix_seconds();
     let record =
         RungDetermination::r2(now, R2Reason::ManifestUnavailable, None, &provenance).record;
-    let holds = || live_owners::cached_rung_holds(paths, &record, &target, &paths.root, now);
+    let holds = || live_owners::cached_rung_holds(paths, &record, &target, &paths.root);
     assert!(holds());
     owners(paths, Some(&[(REPO, BOT)]));
     assert!(!holds());
@@ -815,7 +754,7 @@ fn a_shell_start_asks_for_the_first_answer_once_a_minute_until_one_comes() {
     let temp = tempfile::tempdir().unwrap();
     let owners = for_root(temp.path());
     let now = Instant::now();
-    let first = |seconds| owners.describe_first(now + Duration::from_secs(seconds));
+    let first = |seconds| owners.describe_due(now + Duration::from_secs(seconds));
     assert!(first(0));
     assert!(!first(59));
     assert!(first(60));

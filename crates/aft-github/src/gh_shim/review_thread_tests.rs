@@ -16,7 +16,6 @@ use super::tests::ScopedTestEnvVar as Env;
 use super::v22_tests::{binding, rung, EnvGuard};
 use super::*;
 use crate::gh_shim_relay::{BINDINGS_READ_OPERATION, BOT_REQUEST_OPERATION};
-use sha2::Digest;
 
 /// The exact argv an agent ran from a bound checkout when every resolve was
 /// refused with `task_gh_policy_denied (classification_changed)`.
@@ -33,16 +32,6 @@ fn live_resolve_args() -> Vec<OsString> {
         .collect()
 }
 
-fn snapshot(manifest: &Manifest) -> crate::gh_shim_speech::model::PolicySnapshot {
-    let bytes = serde_json::to_vec(&super::tests::signed(manifest, unix_seconds())).unwrap();
-    crate::gh_shim_speech::model::PolicySnapshot {
-        artifact_id: manifest.artifact_id.clone(),
-        version: manifest.manifest_version,
-        digest: sha2::Sha256::digest(&bytes).to_vec(),
-        signed_envelope: bytes,
-    }
-}
-
 /// The relay re-reads the frozen invocation under the start and current
 /// policy. The shim used to freeze the resolved repository by appending
 /// `--repo <repository>` after the GraphQL document, and the strict
@@ -52,7 +41,6 @@ fn snapshot(manifest: &Manifest) -> crate::gh_shim_speech::model::PolicySnapshot
 fn a_resolved_repository_frozen_into_a_review_thread_invocation_still_classifies() {
     let _lock = crate::test_env::process_env_lock();
     let state = tempfile::tempdir().unwrap();
-    super::tests::write_fixture_pin(&StatePaths::from_root(state.path().to_path_buf()));
     let _state = EnvGuard::set(GH_SHIM_STATE_DIR_ENV, state.path().to_str());
     let manifest = manifest();
     let args = live_resolve_args();
@@ -74,7 +62,7 @@ fn a_resolved_repository_frozen_into_a_review_thread_invocation_still_classifies
     };
     let _no_repo = EnvGuard::set("GH_REPO", None);
     let wire = governed_wire_request(&rung(), &binding().agent_id, request);
-    let policy = snapshot(&manifest);
+    let policy = command_list::snapshot();
     validate_speech_policy(&policy, &policy, &wire, &invocation)
         .expect("the relay must accept the frozen copy of an admitted resolve");
 }
@@ -165,16 +153,18 @@ fn plexus_reply(name: &str) -> Value {
 /// unless it is a review thread in the request's repository, and for a
 /// resolve also unless the pull request's author is the calling bot. Only a
 /// request that passes every check is recorded as written to GitHub.
-fn stand_in_plexus(writes: Arc<Mutex<Vec<Value>>>) -> Arc<dyn Fn(&Value) -> Value + Send + Sync> {
+fn stand_in_plexus(
+    writes: Arc<Mutex<Vec<Value>>>,
+    asking: Arc<Mutex<(String, String)>>,
+) -> Arc<dyn Fn(&Value) -> Value + Send + Sync> {
     Arc::new(move |body: &Value| {
         let operation = body["op"].as_str().unwrap_or_default();
         if operation == BINDINGS_READ_OPERATION {
+            // Service Connections answers with the bots of the asking agent only.
+            let (repository, agent) = asking.lock().unwrap().clone();
             return json!({"op": operation, "status": "ok", "data": {"result": {
                 "repo_binding_generation": 1,
-                "bindings": [
-                    {"repository": "cortexkit/aft", "app_handle_id": "h-aft", "agent_id": "alfonso-aft"},
-                    {"repository": "cortexkit/plexus", "app_handle_id": "h-plexus", "agent_id": "alfonso-plexus"},
-                ],
+                "bindings": [{"repository": repository, "app_handle_id": "h", "agent_id": agent}],
             }}});
         }
         assert_eq!(operation, BOT_REQUEST_OPERATION);
@@ -208,6 +198,8 @@ struct Rig {
     daemon: FakeRelayDaemon,
     connection_file: PathBuf,
     writes: Arc<Mutex<Vec<Value>>>,
+    /// The repository and the agent of the session that writes.
+    asking: Arc<Mutex<(String, String)>>,
     temp: tempfile::TempDir,
     _env: Vec<Env>,
     _guard: crate::test_env::GhShimStateGuard,
@@ -265,9 +257,11 @@ impl Rig {
             .insert("cortexkit/plexus".into(), "alfonso-plexus".into());
         manifest.validate().unwrap();
         let paths = StatePaths::from_process();
-        super::tests::write_signed_manifest(&paths, manifest.clone(), unix_seconds());
+        super::tests::connect_bots(&paths, &manifest);
         let writes = Arc::new(Mutex::new(Vec::new()));
-        let daemon = FakeRelayDaemon::spawn(stand_in_plexus(Arc::clone(&writes)));
+        let asking = Arc::new(Mutex::new(("cortexkit/aft".into(), "alfonso-aft".into())));
+        let daemon =
+            FakeRelayDaemon::spawn(stand_in_plexus(Arc::clone(&writes), Arc::clone(&asking)));
         let connection_file = temp.path().join("subc-connection.json");
         daemon.write_connection_file(&connection_file);
         Self {
@@ -276,6 +270,7 @@ impl Rig {
             daemon,
             connection_file,
             writes,
+            asking,
             temp,
             _env: env,
             _guard: guard,
@@ -310,6 +305,7 @@ impl Rig {
             &cwd,
         )
         .unwrap_or_else(|| panic!("{case}: no binding for {raw:?}"));
+        *self.asking.lock().unwrap() = (binding.repo.clone(), binding.agent_id.clone());
         let status = dispatch_r3_with_relay_at(
             &args,
             classification,
@@ -397,12 +393,12 @@ impl Rig {
     }
 
     /// AFT's relay re-checks the frozen invocation in another process, under
-    /// the start and the current signed policy, before it reserves the send.
+    /// the start and the current list, before it reserves the send.
     fn assert_relay_admits(&self, body: &Value) {
         let invocation: crate::gh_shim_speech::invocation::Invocation =
             serde_json::from_value(body["params"]["invocation"].clone()).unwrap();
         let _no_checkout = Env::set("GH_REPO", None);
-        let policy = snapshot(&self.manifest);
+        let policy = command_list::snapshot();
         validate_speech_policy(&policy, &policy, &body["params"]["request"], &invocation)
             .expect("the relay admits the frozen review-thread invocation");
     }
@@ -831,7 +827,7 @@ fn operator_bypass_full_entry_reaches_native_gh_on_a_bound_repository() {
     let provenance = RungRecordProvenance::for_target(&target, &cwd);
     let record =
         RungDetermination::r3(unix_seconds(), manifest.manifest_version, &provenance).record;
-    write_rung_record_silently(&fixture.paths, &record);
+    super::tests::write_rung_under_owners(&fixture.paths, &record);
 
     let mut native_calls = 0;
     let status = run_with(

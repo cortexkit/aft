@@ -3,6 +3,7 @@ use rustls::pki_types::pem::PemObject as _;
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 use std::process::Child;
 use std::process::ChildStdin;
@@ -951,6 +952,10 @@ mod vault_card_tests;
 
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
+
+#[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 #[path = "unfilled_tests.rs"]

@@ -126,7 +126,7 @@ async fn project_folder_registry_checks_versions_before_reenumerating() {
             async { panic!("an unreachable resolve should not enumerate") }
         )
         .await,
-        Change::Unchanged
+        Change::Unanswered
     ));
 }
 
@@ -269,11 +269,84 @@ async fn missing_file_id_keeps_only_existing_holders_and_retries_same_version() 
             snapshot: Some(incomplete),
             routes: HashSet::from([first, second]),
             next_check: Some(Instant::now() + CHECK_INTERVAL),
-            checking: false,
+            ..Default::default()
         },
     );
     let holds = projects.observe(&routes, &live_roots, Path::new("no-live-registry"));
     assert_eq!(holds[&side].channels, HashSet::from([first]));
+}
+
+/// Without an answer from the registry nobody knows whether the person still
+/// approves a folder. Its reads end after a while; its index waits.
+#[tokio::test]
+async fn approved_reads_end_while_the_registry_does_not_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let create = |name| {
+        let path = tmp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        ProjectRootId::from_path(&path).unwrap()
+    };
+    let (primary, side) = (create("primary"), create("side"));
+    let path = side.as_path();
+    let Change::Replace(Some(snapshot)) = refresh(
+        "project-one",
+        None,
+        std::future::ready(Ok(resolution(primary.as_path(), 1, "fixture"))),
+        std::future::ready(Ok(catalog(&[path], &[record(path, "approved")], 1))),
+    )
+    .await
+    else {
+        panic!("the registry approves the folder");
+    };
+    let channel = route_key(7, 1);
+    let mut route = test_support::route_identity(&primary, "session");
+    let mut stamp = ScopeStamp::new(
+        subc_protocol::Principal::Direct,
+        "session",
+        1,
+        ScopeKind::Head,
+    );
+    stamp.project_id = Some("project-one".into());
+    Arc::get_mut(&mut route.0).unwrap().scope = Some(stamp);
+    let routes = HashMap::from([(channel, route)]);
+    let ctx = test_support::test_ctx();
+    ctx.set_canonical_cache_root(primary.as_path().to_path_buf());
+
+    let mut projects = Projects::default();
+    projects.projects.insert(
+        "project-one".into(),
+        Project {
+            routes: HashSet::from([channel]),
+            next_check: Some(Instant::now() + CHECK_INTERVAL),
+            ..Default::default()
+        },
+    );
+    let start = Instant::now();
+    let readable = |projects: &mut Projects, now| {
+        let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
+        assert!(holds.contains_key(&side), "the index stays");
+        let mut readers = Default::default();
+        projects.record_approved_folders(&routes, &mut readers, now);
+        ctx.app().publish_project_folder_readers(readers);
+        !ctx.approved_project_folders("session").is_empty()
+    };
+    let settle = |projects: &mut Projects, answered, change, now| {
+        let project = projects.projects.get_mut("project-one").unwrap();
+        project.settle(answered, change, now);
+    };
+    settle(&mut projects, true, Change::Replace(Some(snapshot)), start);
+    for (check, open) in [(1, true), (2, true), (3, false)] {
+        settle(&mut projects, false, Change::Unanswered, start);
+        assert_eq!(readable(&mut projects, start), open, "check {check}");
+    }
+    settle(&mut projects, true, Change::Unchanged, start);
+    assert!(readable(&mut projects, start));
+    // Checks can also take too long to fail three times.
+    let late = start + MAX_ANSWER_AGE;
+    assert!(readable(&mut projects, late - Duration::from_secs(1)));
+    assert!(!readable(&mut projects, late));
+    settle(&mut projects, true, Change::Unchanged, late);
+    assert!(readable(&mut projects, late));
 }
 
 #[test]
@@ -494,7 +567,7 @@ async fn project_folder_binds_share_indexes_and_release_after_the_last_route() {
             snapshot: Some(snapshot),
             routes: HashSet::from([channel_a, channel_b]),
             next_check: Some(Instant::now() + CHECK_INTERVAL),
-            checking: false,
+            ..Default::default()
         },
     );
     let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
@@ -886,7 +959,7 @@ async fn approved_folder_inside_another_held_folder_is_not_held_twice() {
             snapshot: Some(snapshot),
             routes: HashSet::from([channel]),
             next_check: Some(Instant::now() + CHECK_INTERVAL),
-            checking: false,
+            ..Default::default()
         },
     );
     let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));
@@ -1004,7 +1077,7 @@ async fn denied_chat_gets_no_index_answer_from_a_held_folder_publication() {
             snapshot: Some(snapshot),
             routes: HashSet::from([channel]),
             next_check: Some(Instant::now() + CHECK_INTERVAL),
-            checking: false,
+            ..Default::default()
         },
     );
     let holds = projects.observe(&routes, &HashMap::new(), Path::new("no-live-registry"));

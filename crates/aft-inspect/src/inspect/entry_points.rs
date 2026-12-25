@@ -1,5 +1,5 @@
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobSetBuilder};
@@ -219,22 +219,32 @@ pub(super) fn manifest_walk_builder(project_root: &Path) -> ignore::WalkBuilder 
     let mut builder = ignore::WalkBuilder::new(project_root);
     // A vanished child filesystem can make directory cleanup abort; stay on
     // the root filesystem instead of opening directories on child mounts.
+    builder.same_file_system(true).hidden(true);
+    read_ignore_files(&mut builder, project_root);
     builder
-        .same_file_system(true)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .require_git(false)
-        .add_custom_ignore_filename(".aftignore");
+}
+
+/// Apply the ignore files of the project, as in a repository, unless one of
+/// them leads to a network share.
+fn read_ignore_files(builder: &mut ignore::WalkBuilder, walk_root: &Path) {
+    let allowed = crate::project_walk::may_read_ignore_files(walk_root);
     builder
+        .ignore(allowed)
+        .parents(allowed)
+        .git_ignore(allowed)
+        .git_global(allowed)
+        .git_exclude(allowed)
+        .require_git(false);
+    if allowed {
+        builder.add_custom_ignore_filename(".aftignore");
+    }
 }
 
 pub(super) fn manifest_walk_entry_is_included(
     entry: &ignore::DirEntry,
     worktrees: &crate::project_content::NestedWorktreeBoundary,
 ) -> bool {
-    !crate::search_index::is_nested_worktree_entry(entry, worktrees)
+    !crate::project_walk::walk_leaves_out(entry, worktrees)
         && (!entry.file_type().is_some_and(|kind| kind.is_dir())
             || !should_skip_manifest_dir(entry.path()))
 }
@@ -314,9 +324,10 @@ fn collect_cargo_auxiliary_targets(
     if let Some(targets) = value.get(section).and_then(toml::Value::as_array) {
         for target in targets {
             if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
-                insert_existing_entry_point(
+                insert_written_entry_point(
                     entry_points,
-                    &package_dir.join(path),
+                    package_dir,
+                    path,
                     EntryPointKind::LivenessRoot,
                 );
             } else if let Some(name) = target.get("name").and_then(toml::Value::as_str) {
@@ -338,12 +349,12 @@ fn collect_cargo_auxiliary_targets(
     if !has_package || !package_autodiscovery_enabled(value, autodiscovery_key) {
         return;
     }
-    let Ok(entries) = fs::read_dir(package_dir.join(directory)) else {
+    let Ok(entries) = look::read_dir(package_dir.join(directory)) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        if look::is_dir(&path) {
             // Cargo also discovers `<dir>/<name>/main.rs` multi-file targets.
             insert_existing_entry_point(
                 entry_points,
@@ -364,11 +375,7 @@ fn collect_cargo_lib_target(
 ) {
     if let Some(lib) = value.get("lib") {
         if let Some(path) = lib.get("path").and_then(toml::Value::as_str) {
-            insert_existing_entry_point(
-                entry_points,
-                &package_dir.join(path),
-                EntryPointKind::PublicApi,
-            );
+            insert_written_entry_point(entry_points, package_dir, path, EntryPointKind::PublicApi);
         } else {
             insert_existing_entry_point(
                 entry_points,
@@ -397,14 +404,15 @@ fn collect_cargo_bin_targets(
     if let Some(bins) = value.get("bin").and_then(toml::Value::as_array) {
         for bin in bins {
             if let Some(path) = bin.get("path").and_then(toml::Value::as_str) {
-                insert_existing_entry_point(
+                insert_written_entry_point(
                     entry_points,
-                    &package_dir.join(path),
+                    package_dir,
+                    path,
                     EntryPointKind::LivenessRoot,
                 );
             } else if let Some(name) = bin.get("name").and_then(toml::Value::as_str) {
                 let named_bin = package_dir.join("src/bin").join(format!("{name}.rs"));
-                if named_bin.is_file() {
+                if look::is_file(&named_bin) {
                     insert_existing_entry_point(
                         entry_points,
                         &named_bin,
@@ -447,13 +455,14 @@ fn package_autodiscovery_enabled(value: &toml::Value, key: &str) -> bool {
 
 fn collect_cargo_src_bin_targets(package_dir: &Path, entry_points: &mut EntryPointSet) {
     let src_bin = package_dir.join("src/bin");
-    let Ok(entries) = fs::read_dir(src_bin) else {
+    let Ok(entries) = look::read_dir(src_bin) else {
         return;
     };
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("rs") && path.is_file()
+        if path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+            && look::is_file(&path)
         {
             insert_existing_entry_point(entry_points, &path, EntryPointKind::LivenessRoot);
         }
@@ -525,7 +534,7 @@ fn collect_package_manifest_entry_points(manifest: &Path, entry_points: &mut Ent
                     let base = source_root.join(entry.trim_start_matches("./"));
                     if let Some(path) = candidate_paths(&base)
                         .into_iter()
-                        .find(|path| path.is_file())
+                        .find(|path| look::is_file(&path))
                     {
                         insert_resolved_entry_point(entry_points, &path, kind);
                     }
@@ -557,9 +566,11 @@ fn package_source_root(package_dir: &Path) -> PathBuf {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
+    let root_dir = root_dir
+        .and_then(|root_dir| aft_base::network_share::join_from_file(package_dir, root_dir));
     if let Some(root_dir) = root_dir {
-        package_dir.join(root_dir)
-    } else if package_dir.join("src").is_dir() {
+        root_dir
+    } else if look::is_dir(&package_dir.join("src")) {
         package_dir.join("src")
     } else {
         package_dir.to_path_buf()
@@ -648,30 +659,24 @@ fn framework_route_walk_files(package_dir: &Path) -> Vec<PathBuf> {
     // A vanished framework mount could otherwise make ReadDir::drop abort on ENXIO.
     let mut builder = ignore::WalkBuilder::new(&package_dir);
     let package_root = package_dir.clone();
-    builder
-        .same_file_system(true)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .require_git(false)
-        .add_custom_ignore_filename(".aftignore")
-        .filter_entry(move |entry| {
-            if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
-                return false;
-            }
-            if !entry
-                .file_type()
-                .is_some_and(|file_type| file_type.is_dir())
-            {
-                return true;
-            }
-            if should_skip_manifest_dir(entry.path()) {
-                return false;
-            }
-            let path = snapshot_path(entry.path());
-            path == package_root || !path.join("package.json").is_file()
-        });
+    builder.same_file_system(true).hidden(true);
+    read_ignore_files(&mut builder, &package_dir);
+    builder.filter_entry(move |entry| {
+        if crate::project_walk::walk_leaves_out(entry, &worktrees) {
+            return false;
+        }
+        if !entry
+            .file_type()
+            .is_some_and(|file_type| file_type.is_dir())
+        {
+            return true;
+        }
+        if should_skip_manifest_dir(entry.path()) {
+            return false;
+        }
+        let path = snapshot_path(entry.path());
+        path == package_root || !look::is_file(&path.join("package.json"))
+    });
 
     let mut files = builder
         .build()
@@ -715,8 +720,11 @@ fn collect_script_entry_points(
         if !is_source {
             continue;
         }
-        let candidate = normalize_path(&package_dir.join(token));
-        if candidate.is_file() {
+        let Some(candidate) = aft_base::network_share::join_from_file(package_dir, token) else {
+            continue;
+        };
+        let candidate = normalize_path(&candidate);
+        if look::is_file(&candidate) {
             insert_resolved_entry_point(entry_points, &candidate, EntryPointKind::LivenessRoot);
         }
     }
@@ -883,7 +891,7 @@ fn resolve_package_entry(package_dir: &Path, entry: &str) -> Option<PathBuf> {
         .iter()
         .flat_map(|base| candidate_paths(base))
         .map(|candidate| normalize_path(&candidate))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| look::is_file(&candidate))
 }
 
 /// Map a built entry path (`dist/index.js`) to its likely source location
@@ -981,12 +989,25 @@ fn conventional_entry_point_kind(project_root: &Path, file: &Path) -> Option<Ent
     }
 }
 
+/// [`insert_existing_entry_point`] for `written`, a path in the manifest of the
+/// package in `package_dir`.
+fn insert_written_entry_point(
+    entry_points: &mut EntryPointSet,
+    package_dir: &Path,
+    written: &str,
+    kind: EntryPointKind,
+) {
+    if let Some(path) = aft_base::network_share::join_from_file(package_dir, written) {
+        insert_existing_entry_point(entry_points, &path, kind);
+    }
+}
+
 fn insert_existing_entry_point(
     entry_points: &mut EntryPointSet,
     path: &Path,
     kind: EntryPointKind,
 ) {
-    if path.is_file() {
+    if look::is_file(&path) {
         insert_resolved_entry_point(entry_points, path, kind);
     }
 }
@@ -1221,6 +1242,8 @@ pub(crate) fn top_preview_symbols(items: &[Value]) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     #[cfg(unix)]
     #[test]
     fn non_regular_entry_point_reads_do_not_wait_for_fifo_writers() {

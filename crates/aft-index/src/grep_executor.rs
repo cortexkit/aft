@@ -1959,7 +1959,7 @@ fn target_walk_builder(
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
         }
-        if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
+        if crate::project_walk::walk_leaves_out(entry, &worktrees) {
             floor_disclosure.record_source_exclusion(entry.path());
             return false;
         }
@@ -2076,7 +2076,7 @@ impl TargetIgnoreRules {
     }
 
     fn load(matchers: &mut Vec<Arc<ignore::gitignore::Gitignore>>, root: &Path, file: &Path) {
-        if !file.is_file() {
+        if !aft_base::network_share::look::is_file(file) {
             return;
         }
         let mut builder = ignore::gitignore::GitignoreBuilder::new(root);

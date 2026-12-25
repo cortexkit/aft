@@ -59,10 +59,14 @@ use subc_protocol::{ErrorBody, FrameType};
 pub const RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
 pub const SWEEP_BATCH: usize = 64;
 /// The contract's retention bounds (CONTRACT.md section 7): at most this many
-/// unacked results per custodian and this many expired entries per scope
-/// owner. The carrier holds custody even when another principal owns the scope.
-/// The oldest entries are dropped first.
+/// unacked results per session, and expired entries, which are counted per
+/// custodian. The carrier holds custody even when another principal owns the
+/// scope. The oldest entries are dropped first.
 pub const UNACKED_RESULTS_MAX: usize = 1_000;
+/// How many of one custodian's newest results keep their content. On a busy
+/// computer a result with its copies takes about 60 KB (24 December 2026), so
+/// this is about 600 MB, and more than an hour of calls.
+pub const PAYLOADS_KEPT_MAX: usize = 10_000;
 pub const EXPIRED_ENTRIES_MAX: usize = 1_000;
 /// Most entries one `late_results` page reads, whatever `limit` asks for, so a
 /// pull never walks an unbounded log.
@@ -146,7 +150,7 @@ pub fn record_running_update(
     tx.execute("INSERT INTO call_ledger_ack(custodian,last_seq) VALUES (?1,1) ON CONFLICT(custodian) DO UPDATE SET last_seq=last_seq+1", [&custodian])?;
     let seq = head_seq(&tx, &custodian)?;
     tx.execute("INSERT INTO call_ledger_updates(carrier,call_key,approval_key,ordinal,custodian,seq,event_id,settled_at,entry) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![key.carrier,key.call_key,approval_key,bind_u64(ordinal)?,custodian,bind_u64(seq)?,entry.event_id,now,serde_json::to_string(&entry).expect("held entry is JSON")])?;
-    enforce_retention_bounds(&tx, &custodian)?;
+    enforce_retention_bounds(&tx, &custodian, &scope)?;
     tx.commit()?;
     Ok(true)
 }
@@ -187,7 +191,9 @@ pub(super) fn ensure_first_reply_held(conn: &Connection) -> rusqlite::Result<()>
     }
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_call_ledger_held_settled ON call_ledger(settled_at)
-           WHERE state='Settled' AND first_reply_held=1",
+           WHERE state='Settled' AND first_reply_held=1;
+         CREATE INDEX IF NOT EXISTS idx_call_ledger_session
+           ON call_ledger(custodian,scope_ref,seq)",
     )
 }
 
@@ -1234,8 +1240,8 @@ fn settle_row_with_body(
     // held. Only the original hold write records that fact.
     tx.execute("UPDATE call_ledger SET state='Settled',frame_type=?3,frame_body=?4,outcome=?5,settled_at=?6,seq=?7,late_entry=?8,withdraw_answer=COALESCE(withdraw_answer,?10),tool_result_source=?11 WHERE carrier=?1 AND call_key=?2 AND state=?9",
         params![key.carrier,key.call_key,frame.type_name(),frame.body,outcome,now,seq.map(bind_u64).transpose()?,entry,row.state.as_str(),never_ran_answer,tool_result_source])?;
-    if let Some(custodian) = &row.custodian {
-        enforce_retention_bounds(tx, custodian)?;
+    if let (Some(custodian), Some(scope)) = (&row.custodian, &row.scope) {
+        enforce_retention_bounds(tx, custodian, scope)?;
     }
     Ok(())
 }
@@ -1450,38 +1456,38 @@ pub fn ack(conn: &Connection, custodian: &str, through: u64) -> rusqlite::Result
     Ok(deleted + updates)
 }
 
-/// Drops one custodian's oldest late entries beyond [`UNACKED_RESULTS_MAX`]
-/// unacked results and [`EXPIRED_ENTRIES_MAX`] expired entries (the
-/// tool-provider contract's retention bounds), deleting their rows as an ack
-/// would, and clears held-update payloads beyond [`UNACKED_RESULTS_MAX`].
-/// Every settle and held update runs this in its own transaction, so the
-/// bounds hold after each of them; `late_results` runs it again before
-/// reading to enforce the bounds on existing rows.
+/// Keeps the tool-provider contract's bound on unacked results after a new one
+/// settled in `scope`: at most [`UNACKED_RESULTS_MAX`] of that session stay, and
+/// the oldest rows go first, as an ack would remove them. Another session's
+/// results don't count. Its runner may be unable to ack them, because one ack
+/// covers all sessions of a custodian up to a position, and a single long call
+/// holds that position back. Without its result, such a call would wait forever.
 ///
-/// Its cost must not follow the size of the stored results, since a late
-/// entry can carry a whole tool result. A custodian with no more rows than
-/// either bound is skipped after reading only its index. Otherwise one pass
-/// visits each late entry, newest first, and reads its frame type from the
-/// row's first page. Only a row with an `Error` frame can hold an `expired`
-/// entry, because [`reduce_expired`] writes that frame and that kind in one
-/// update; every other late entry counts as unexpired without being read.
-/// The entries of `Error` rows are small (a not-started, not-retained or
-/// protocol error body) and are classified by their `kind`, with the same
-/// SQL comparison as before, so an entry whose kind is missing still counts
-/// against neither bound.
-fn enforce_retention_bounds(conn: &Connection, custodian: &str) -> rusqlite::Result<()> {
-    let fewest_kept = UNACKED_RESULTS_MAX.min(EXPIRED_ENTRIES_MAX) as i64;
-    let over_either_bound = conn
+/// So the ledger can grow far beyond one session's bound. Past the custodian's
+/// newest [`PAYLOADS_KEPT_MAX`] numbers, a result keeps only its outcome, which
+/// still ends the call. Held-update payloads are cleared beyond
+/// [`UNACKED_RESULTS_MAX`].
+///
+/// Every settle and held update runs this in its own transaction. Its cost must
+/// not follow the size of the stored results, since a late entry can carry a
+/// whole tool result: below the bounds it reads only indexes.
+fn enforce_retention_bounds(
+    conn: &Connection,
+    custodian: &str,
+    scope: &ScopeIdentity,
+) -> rusqlite::Result<()> {
+    let over_session_bound = conn
         .query_row(
-            "SELECT 1 FROM call_ledger WHERE custodian=?1 LIMIT 1 OFFSET ?2",
-            params![custodian, fewest_kept],
+            "SELECT 1 FROM call_ledger WHERE custodian=?1 AND scope_ref=?2 LIMIT 1 OFFSET ?3",
+            params![custodian, scope.scope_ref, UNACKED_RESULTS_MAX as i64],
             |_| Ok(()),
         )
         .optional()?
         .is_some();
-    if over_either_bound {
-        drop_late_entries_over_bounds(conn, custodian)?;
+    if over_session_bound {
+        drop_session_results_over_bound(conn, custodian, scope)?;
     }
+    reduce_old_payloads(conn, custodian, PAYLOADS_KEPT_MAX)?;
     let over_update_bound = conn
         .query_row(
             "SELECT 1 FROM call_ledger_updates WHERE custodian=?1 LIMIT 1 OFFSET ?2",
@@ -1492,6 +1498,35 @@ fn enforce_retention_bounds(conn: &Connection, custodian: &str) -> rusqlite::Res
         .is_some();
     if over_update_bound {
         conn.execute("UPDATE call_ledger_updates SET entry=NULL WHERE rowid IN (SELECT rowid FROM call_ledger_updates WHERE custodian=?1 AND entry IS NOT NULL ORDER BY seq DESC LIMIT -1 OFFSET ?2)", params![custodian,UNACKED_RESULTS_MAX as i64])?;
+    }
+    Ok(())
+}
+
+/// Reduces the results that just moved past the custodian's newest `kept`
+/// numbers. Every settle and every held update takes the next number and then
+/// calls this, so each result passes the bound in one of these calls. The window
+/// behind the bound also catches the numbers of calls that failed in between.
+fn reduce_old_payloads(conn: &Connection, custodian: &str, kept: usize) -> rusqlite::Result<()> {
+    const WINDOW: i64 = 64;
+    let mut stmt = conn.prepare(
+        "WITH bound(seq) AS (SELECT last_seq - ?2 FROM call_ledger_ack WHERE custodian=?1)
+         SELECT carrier,call_key FROM call_ledger, bound
+         WHERE custodian=?1 AND call_ledger.seq > bound.seq - ?3 AND call_ledger.seq <= bound.seq
+         AND frame_type IS NOT 'Error'",
+    )?;
+    let keys = stmt
+        .query_map(params![custodian, bind_usize(kept)?, WINDOW], |row| {
+            Ok(Key {
+                carrier: row.get(0)?,
+                call_key: row.get(1)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in keys {
+        // A reduced row has an `Error` frame, and a real error is small.
+        if let Some(row) = get(conn, &key)? {
+            reduce_payload(conn, &row)?;
+        }
     }
     Ok(())
 }
@@ -1509,42 +1544,47 @@ fn drop_expired_entries_over_bound(conn: &Connection, custodian: &str) -> rusqli
     Ok(())
 }
 
-/// The row deletions of [`enforce_retention_bounds`]: newest first, the
-/// unexpired entries past the first [`UNACKED_RESULTS_MAX`] and the expired
-/// entries past the first [`EXPIRED_ENTRIES_MAX`].
-fn drop_late_entries_over_bounds(conn: &Connection, custodian: &str) -> rusqlite::Result<()> {
-    let over_bounds = {
-        // `late_entry IS NOT NULL` reads only the row header, and the CASE
-        // reads the entry itself only for `Error` rows.
+/// Deletes the session's unacked results past the newest
+/// [`UNACKED_RESULTS_MAX`]. Only a row with an `Error` frame can hold an
+/// `expired` entry, because [`reduce_expired`] writes that frame and that kind in
+/// one update, so no other entry is read. An expired entry has its own bound
+/// ([`drop_expired_entries_over_bound`]), and an `Error` entry whose kind is
+/// missing counts against neither.
+fn drop_session_results_over_bound(
+    conn: &Connection,
+    custodian: &str,
+    scope: &ScopeIdentity,
+) -> rusqlite::Result<()> {
+    let over_bound = {
         let mut stmt = conn.prepare(
-            "SELECT rowid, CASE WHEN frame_type='Error'
-                 THEN json_extract(late_entry,'$.kind')='expired' ELSE 0 END
-             FROM call_ledger WHERE custodian=?1 AND late_entry IS NOT NULL
-             ORDER BY seq DESC",
+            "SELECT rowid FROM call_ledger
+             WHERE custodian=?1 AND scope_ref=?2 AND owner=?3 AND late_entry IS NOT NULL
+             AND CASE WHEN frame_type='Error'
+                 THEN json_extract(late_entry,'$.kind')!='expired' ELSE 1 END
+             ORDER BY seq DESC LIMIT -1 OFFSET ?4",
         )?;
-        let mut rows = stmt.query([custodian])?;
-        let (mut unexpired, mut expired) = (0, 0);
-        let mut over_bounds = Vec::new();
-        while let Some(row) = rows.next()? {
-            let kept = match row.get::<_, Option<bool>>(1)? {
-                Some(false) => {
-                    unexpired += 1;
-                    unexpired <= UNACKED_RESULTS_MAX
-                }
-                Some(true) => {
-                    expired += 1;
-                    expired <= EXPIRED_ENTRIES_MAX
-                }
-                None => true,
-            };
-            if !kept {
-                over_bounds.push(row.get::<_, i64>(0)?);
-            }
-        }
-        over_bounds
+        let rows = stmt.query_map(
+            params![
+                custodian,
+                scope.scope_ref,
+                scope.owner,
+                bind_usize(UNACKED_RESULTS_MAX)?
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
+    if over_bound.is_empty() {
+        return Ok(());
+    }
+    // The caller of a dropped result may still wait for it.
+    log::warn!(
+        "late results: dropped {} unacknowledged result(s) of session {} for {custodian}: more than {UNACKED_RESULTS_MAX} were waiting",
+        over_bound.len(),
+        scope.scope_ref
+    );
     let mut delete = conn.prepare("DELETE FROM call_ledger WHERE rowid=?1")?;
-    for rowid in over_bounds {
+    for rowid in over_bound {
         delete.execute([rowid])?;
     }
     Ok(())
@@ -1815,9 +1855,8 @@ fn head_seq(conn: &Connection, custodian: &str) -> rusqlite::Result<u64> {
 /// that would push the encoded reply past `max_body` and says `more: true`;
 /// an entry that would overflow `max_body` on its own is reduced to its
 /// outcome, and its row with it, before it is served. An entry past the
-/// retention period is turned into an `expired` entry in place first, and the
-/// retention bounds ([`UNACKED_RESULTS_MAX`], [`EXPIRED_ENTRIES_MAX`]) are
-/// applied before reading. At most [`LATE_RESULTS_PAGE_MAX`] rows are read.
+/// retention period is turned into an `expired` entry in place first, and
+/// [`EXPIRED_ENTRIES_MAX`] is applied afterwards. At most [`LATE_RESULTS_PAGE_MAX`] rows are read.
 pub fn late_results(
     conn: &Connection,
     custodian: &str,
@@ -1855,7 +1894,6 @@ pub fn late_results_for_consumer(
     if let Err(error) = check_since(incarnation, head, since) {
         return Ok(Err(error));
     }
-    enforce_retention_bounds(&tx, custodian)?;
     let since_seq = since.map_or(0, |cursor| cursor.seq);
     let cap = limit
         .unwrap_or(LATE_RESULTS_PAGE_MAX)
@@ -4237,7 +4275,7 @@ pub mod tests {
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    /// A settle enforces the retention bounds over all of the custodian's late
+    /// A settle enforces the retention bound over all of the session's late
     /// entries. Its reads must not depend on how large the stored results
     /// are: each unexpired result here is either about 8 KB or 18 KB, and the
     /// settle must read exactly the same pages and parse none of them.
@@ -4249,8 +4287,8 @@ pub mod tests {
         const SMALL_PAD: usize = 8_300;
         const ADDED_PAGES: usize = 5;
         let dir = tempfile::tempdir().unwrap();
-        // Fewer late entries than either bound, then more than the bounds
-        // allow: one expired entry too many, which this settle must drop.
+        // Fewer rows than the bound, then more: expired entries aren't counted
+        // as results, but the settle has to look at them to know that.
         for expired in [0, EXPIRED_ENTRIES_MAX + 1] {
             let mut measured = Vec::new();
             for (size, pad) in [
@@ -4270,16 +4308,9 @@ pub mod tests {
                     .unwrap();
                 assert_eq!(
                     owner_rows,
-                    RESULTS + 1 + expired.min(EXPIRED_ENTRIES_MAX),
-                    "{size}: the settle kept every result and dropped only the expired entry over its bound"
+                    RESULTS + 1 + expired,
+                    "{size}: the settle kept every row"
                 );
-                if expired > EXPIRED_ENTRIES_MAX {
-                    let oldest = Key {
-                        carrier: "carrier".into(),
-                        call_key: "expired-1".into(),
-                    };
-                    assert!(get(&conn, &oldest).unwrap().is_none(), "{size}");
-                }
                 measured.push((overflow_pages, cost));
             }
             let [(small_overflow, small), (large_overflow, large)] = &measured[..] else {
@@ -4298,6 +4329,78 @@ pub mod tests {
             assert_eq!(
                 small.pages_read, large.pages_read,
                 "settle page reads grew with the size of stored results ({expired} expired): {small:?} vs {large:?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_busy_session_drops_only_its_own_results() {
+        let conn = database();
+        let session = |name: &str| ScopeIdentity {
+            scope_ref: name.into(),
+            ..scope("owner")
+        };
+        let key = |name: &str| Key {
+            carrier: "carrier".into(),
+            call_key: name.into(),
+        };
+        let settle_in = |name: &str, session: &ScopeIdentity| {
+            admit(
+                &conn,
+                &key(name),
+                "digest",
+                Some(session),
+                State::DispatchStarted,
+            )
+            .unwrap();
+            settle(&conn, &key(name), &success(), "ok", None, 100).unwrap();
+        };
+        settle_in("waiting", &session("quiet"));
+        for index in 0..UNACKED_RESULTS_MAX + 1 {
+            settle_in(&format!("busy-{index}"), &session("busy"));
+        }
+        assert!(get(&conn, &key("waiting")).unwrap().is_some());
+        assert!(get(&conn, &key("busy-0")).unwrap().is_none());
+        assert!(get(&conn, &key("busy-1")).unwrap().is_some());
+        let first = page(&conn, "carrier", None, None, 100, usize::MAX);
+        assert_eq!(first["entries"][0]["call_key"], "waiting");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn an_old_result_keeps_its_outcome_when_its_content_goes() {
+        let conn = database();
+        let key = |index: usize| Key {
+            carrier: "carrier".into(),
+            call_key: format!("k{index}"),
+        };
+        for index in 0..4 {
+            admit(
+                &conn,
+                &key(index),
+                "digest",
+                Some(&scope("owner")),
+                State::DispatchStarted,
+            )
+            .unwrap();
+            settle(&conn, &key(index), &success(), "ok", None, 100).unwrap();
+        }
+        for _ in 0..2 {
+            reduce_old_payloads(&conn, "carrier", 2).unwrap();
+            let entries = page(&conn, "carrier", None, None, 100, usize::MAX)["entries"].clone();
+            let content: Vec<_> = (0..4)
+                .map(|index| {
+                    (
+                        entries[index].get("result").is_some(),
+                        &entries[index]["outcome"],
+                    )
+                })
+                .collect();
+            let gone = (false, &json!("ok"));
+            assert_eq!(
+                content,
+                [gone, gone, (true, &Value::Null), (true, &Value::Null)]
             );
         }
     }
@@ -4381,7 +4484,8 @@ pub mod tests {
         let expected = build();
         drop_over_bounds_by_parsing_every_entry(&expected, "owner");
         let actual = build();
-        enforce_retention_bounds(&actual, "owner").unwrap();
+        enforce_retention_bounds(&actual, "owner", &scope("owner")).unwrap();
+        drop_expired_entries_over_bound(&actual, "owner").unwrap();
         assert_eq!(remaining(&actual), remaining(&expected));
         // Both bounds were exceeded, so the comparison covers each of them.
         let kept: Vec<(bool, usize)> = {
@@ -4402,6 +4506,48 @@ pub mod tests {
         );
         assert!(get(&actual, &key("running")).unwrap().is_some());
     }
+    /// Held updates share the numbers of the results, so the bound can move by
+    /// several numbers between two results. None of them may be passed over.
+    #[test]
+    fn every_result_past_the_bound_keeps_only_its_outcome() {
+        const KEPT: usize = 5;
+        let conn = database();
+        let mut last = 0;
+        for call in 0..30 {
+            last += 1 + call % 4;
+            let key = key(&format!("call-{call}"));
+            let entry = json!({"kind": "result", "result": {"content": "long"}});
+            conn.execute(
+                "INSERT INTO call_ledger(carrier,call_key,digest,state,owner,scope_ref,scope_epoch,
+                     custodian,frame_type,frame_body,outcome,event_id,settled_at,seq,late_entry)
+                 VALUES (?1,?2,'digest','Settled','owner','ref',7,'owner','Response',x'7b7d','ok',?2,100,?3,?4)",
+                params![key.carrier, key.call_key, last, entry.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO call_ledger_ack(custodian,last_seq) VALUES ('owner',?1)
+                 ON CONFLICT(custodian) DO UPDATE SET last_seq=?1",
+                [last],
+            )
+            .unwrap();
+            reduce_old_payloads(&conn, "owner", KEPT).unwrap();
+            let count = |condition: &str| -> i64 {
+                conn.query_row(
+                    &format!("SELECT count(*) FROM call_ledger WHERE {condition}"),
+                    [last - KEPT as i64],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            let reduced = "json_extract(late_entry,'$.reduced') AND json_extract(late_entry,'$.outcome')='ok'";
+            assert_eq!(
+                count(&format!("seq <= ?1 AND NOT coalesce({reduced},0)")),
+                0
+            );
+            assert_eq!(count(&format!("seq > ?1 AND coalesce({reduced},0)")), 0);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     /// Wall-clock settle time on ledgers of 20 KB results, printed for a
     /// manual before-and-after comparison. Run it with

@@ -15,6 +15,9 @@ impl BgTaskRegistry {
     /// prefix exception would expose unrelated files and could be widened
     /// through symlinks or directory replacement.
     pub fn is_session_owned_artifact_path(&self, session_id: &str, path: &Path) -> bool {
+        if aft_base::network_share::withheld(path) {
+            return false;
+        }
         let Ok(requested) = fs::canonicalize(path) else {
             return false;
         };

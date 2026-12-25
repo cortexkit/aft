@@ -552,10 +552,6 @@ fn record_embedding_backend_build_failure(project_root: &Path, error: &str) {
 /// neither waiting for the probe nor calling the backend reachable.
 pub const CHECKING_EMBEDDING_BACKEND_STAGE: &str = "checking_embedding_backend";
 
-/// Longest one connect attempt of the backend probe may take. The probe runs on
-/// its own thread, so this bounds how long a result takes to arrive, not how
-/// long any request waits.
-const REMOTE_BACKEND_PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a finished probe result is reused before the next probe starts.
 /// The last result keeps being reported while that next probe runs.
 const REMOTE_BACKEND_PROBE_TTL: Duration = Duration::from_secs(30);
@@ -592,6 +588,8 @@ fn root_backend_probes() -> &'static Mutex<HashMap<PathBuf, RootBackendProbe>> {
     PROBES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+mod backend_probe;
+use backend_probe::probe_remote_backend;
 mod model;
 use model::normalize_base_url;
 mod root_state;
@@ -774,42 +772,6 @@ fn apply_remote_backend_probe_outcome(root: &Path, outcome: &Result<(), String>)
             }
         }
     }
-}
-
-/// One TCP connect to the backend's host and port, name resolution included.
-/// Runs only on the probe thread. The wording matches the build's own
-/// connect-failure message so the reader sees one vocabulary whichever side
-/// noticed first.
-fn probe_remote_backend(base_url: &str) -> Result<(), String> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let unreachable = |detail: String| {
-        format!("embedding backend unreachable (connection refused or connect failure): {detail}")
-    };
-    let url = Url::parse(base_url).map_err(|error| format!("invalid base_url: {error}"))?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| "invalid base_url: no host".to_string())?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| "invalid base_url: no port".to_string())?;
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|error| unreachable(format!("cannot resolve {host}: {error}")))?
-        .collect::<Vec<_>>();
-    let mut last_error = None;
-    for addr in addrs {
-        match TcpStream::connect_timeout(&addr, REMOTE_BACKEND_PROBE_CONNECT_TIMEOUT) {
-            Ok(_) => return Ok(()),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(unreachable(match last_error {
-        Some(error) => format!("tcp connect to {host}:{port} failed: {error}"),
-        None => format!("{host} resolved to no address"),
-    }))
 }
 
 /// Records that a fill of the data layer's meaning plane for the root at
@@ -1868,14 +1830,15 @@ enum SemanticEmbeddingEngine {
     /// backend string stays "fastembed" for index-fingerprint compatibility.
     Local(LocalEmbeddingEngine),
     OpenAiCompatible {
-        client: Client,
+        /// The settings took the address from a variable, so messages leave it out.
+        url_is_private: bool,
         model: String,
         base_url: String,
         api_key: Option<model::OpenAiApiKey>,
         usage: Option<aft_base::spend_usage::Provider>,
     },
     Ollama {
-        client: Client,
+        url_is_private: bool,
         model: String,
         base_url: String,
     },
@@ -3613,7 +3576,7 @@ impl SemanticEmbeddingModel {
                 .embed(&texts)
                 .map_err(|error| format!("failed to embed batch: {error}")),
             SemanticEmbeddingEngine::OpenAiCompatible {
-                client,
+                url_is_private,
                 model,
                 base_url,
                 api_key,
@@ -3627,7 +3590,7 @@ impl SemanticEmbeddingModel {
                 };
                 let usage = usage.as_ref().map(|provider| (provider, owner));
                 let vectors = model::embed_openai(
-                    client,
+                    *url_is_private,
                     model,
                     base_url,
                     api_key.as_ref(),
@@ -3639,12 +3602,13 @@ impl SemanticEmbeddingModel {
                 Ok(vectors)
             }
             SemanticEmbeddingEngine::Ollama {
-                client,
+                url_is_private,
                 model,
                 base_url,
             } => {
                 let expected_text_count = texts.len();
                 let endpoint = build_ollama_embeddings_endpoint(base_url);
+                let client = model::server_client(base_url, *url_is_private, policy)?;
 
                 #[derive(Serialize)]
                 struct OllamaPayload<'a> {
@@ -3659,10 +3623,8 @@ impl SemanticEmbeddingModel {
 
                 let raw = send_embedding_request(
                     || {
-                        // `.json(&payload)` sets Content-Type automatically.
-                        // Same duplicate-header trap as the OpenAI branch above
-                        // — most Ollama servers tolerate it, but the
-                        // single-Content-Type form is the correct one.
+                        // `.json(&payload)` sets Content-Type; most Ollama
+                        // servers tolerate a second one, but it isn't correct.
                         client.post(&endpoint).json(&payload)
                     },
                     "ollama",

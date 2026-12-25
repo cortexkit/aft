@@ -124,7 +124,6 @@ struct Jail {
     stream: TcpStream,
     next_corr: u64,
     pending_frames: std::collections::VecDeque<Frame>,
-    policy_root: gh_shim_attached::PolicyRootPeer,
     read_holder: std::sync::Arc<std::sync::Mutex<worker_gh_read::ReadHolder>>,
     read_router: tokio::task::JoinHandle<()>,
 }
@@ -750,10 +749,9 @@ impl Jail {
         .unwrap();
         let hello = next_frame(&mut stream).await;
         assert_eq!(hello.header.ty, FrameType::Hello);
-        let policy_root = gh_shim_attached::PolicyRootPeer::new(&base);
         let ack = ModuleHelloAckBody {
             negotiated_ver: PROTOCOL_VERSION,
-            subc_ops: policy_root.advertised_ops(),
+            subc_ops: vec![],
             subc_capabilities: vec![],
             storage: None,
             machine_id: None,
@@ -791,14 +789,10 @@ impl Jail {
             stream,
             next_corr: 100,
             pending_frames: std::collections::VecDeque::new(),
-            policy_root,
             read_holder,
             read_router,
         };
         jail.bind_worker().await;
-        if jail.policy_root.expects_pin_after_worker_bind() {
-            jail.wait_for_fixture_pin().await;
-        }
         jail
     }
 
@@ -946,7 +940,7 @@ impl Jail {
             return self.pending_frames.remove(index).unwrap();
         }
         loop {
-            let frame = self.next_non_policy_frame().await;
+            let frame = next_frame(&mut self.stream).await;
             if frame.header.channel == channel && frame.header.corr == corr {
                 return frame;
             }
@@ -1115,6 +1109,16 @@ impl Jail {
             String::from_utf8_lossy(&frame.body)
         );
         serde_json::from_slice(&frame.body).unwrap()
+    }
+
+    /// Send `body` as it is and return the reply's JSON.
+    async fn request_on_channel(&mut self, channel: u16, body: Value) -> Value {
+        let corr = self.next_corr;
+        self.next_corr += 1;
+        let body = serde_json::to_vec(&body).unwrap();
+        let frame = Frame::build(FrameType::Request, flags(), channel, 1, corr, body).unwrap();
+        write_frame(&mut self.stream, &frame).await.unwrap();
+        serde_json::from_slice(&self.reply_frame(channel, corr).await.body).unwrap()
     }
 
     async fn tool_reply_on_channel(&mut self, channel: u16, name: &str, arguments: Value) -> Value {
@@ -1955,6 +1959,10 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
             let mut value: Value =
                 serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
             value["sandbox"]["profile"]["head"] = json!("standard");
+            // Without this, only the temporary folder that holds the fixture
+            // would open these folders to the head, and a head can't pass that
+            // on to a worker.
+            value["file_access"]["outside_project"] = json!("allow");
             std::fs::write(config, value.to_string()).unwrap();
         })
         .await;
@@ -2033,6 +2041,9 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
         }
     }
 }
+
+#[path = "worker_jail/saved_outputs.rs"]
+mod saved_outputs;
 
 #[cfg(target_os = "linux")]
 #[path = "worker_jail/standard_shims.rs"]
@@ -4834,7 +4845,6 @@ async fn gh_shim_router_host_lookup_transport_failures_record_their_stage() {
             )
             .env("XDG_CONFIG_HOME", jail.base.join("xdg/config"))
             .env("AFT_GH_SHIM_STATE_DIR", &state)
-            .env("AFT_GH_SHIM_TRUST_ANCHOR", worker_gh_read::TRUST_ANCHOR)
             .env("AFT_GH_SHIM_WORKER", "1")
             .env("AFT_GH_READ_CAPABILITY_FILE", &capability);
         if case != "missing" {

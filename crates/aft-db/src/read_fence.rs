@@ -7,7 +7,7 @@ use aft_base::cortexkit_data::AgentWorkspace;
 use aft_base::project_content::{own_agent_workspace, replace_own_agent_workspace};
 #[doc(hidden)]
 pub use aft_base::read_deny;
-use aft_base::read_deny::ReadDeny;
+use aft_base::{network_share::Allowance, read_deny::ReadDeny};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
@@ -29,6 +29,7 @@ thread_local! {
             own_workspace: None,
             read_deny: None,
             judged: None,
+            network_shares: None,
         })
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -54,6 +55,8 @@ pub struct Fence {
     read_deny: Option<ReadDeny>,
     /// What this call's path checks decided, for the files it opens.
     judged: Option<Arc<crate::judged_call::JudgedCall>>,
+    /// The network shares this call may touch.
+    network_shares: Option<Allowance>,
 }
 
 #[derive(Default)]
@@ -69,6 +72,7 @@ impl PartialEq for Fence {
             && self.close_cortexkit_data == other.close_cortexkit_data
             && self.own_workspace == other.own_workspace
             && self.read_deny == other.read_deny
+            && self.network_shares == other.network_shares
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -107,6 +111,15 @@ impl Fence {
         self
     }
 
+    /// Where a reply collects the closed paths it left out. The runners' saved
+    /// tool outputs are never named: they are no part of any search, and no
+    /// other request would open them.
+    fn omissions_for(&self, path: &Path) -> Option<&parking_lot::Mutex<FloorOmissions>> {
+        self.floor_omissions
+            .as_deref()
+            .filter(|_| !crate::project_content::in_saved_outputs(path))
+    }
+
     #[doc(hidden)]
     pub fn for_floor_filter_root(mut self, root: &Path) -> Self {
         self.floor_filter_root = Some(root.to_path_buf());
@@ -116,14 +129,14 @@ impl Fence {
     /// The caller already matched this candidate with its discovery filters.
     #[doc(hidden)]
     pub fn record_matched_floor(&self, path: &Path) {
-        if let Some(omissions) = &self.floor_omissions {
+        if let Some(omissions) = self.omissions_for(path) {
             omissions.lock().paths.insert(path.to_path_buf());
         }
     }
 
     #[doc(hidden)]
     pub fn record_floor(&self, path: &Path) {
-        if let Some(omissions) = &self.floor_omissions {
+        if let Some(omissions) = self.omissions_for(path) {
             let is_dir = path.is_dir();
             let mut omissions = omissions.lock();
             if is_dir
@@ -178,6 +191,9 @@ impl Fence {
     /// path is remembered so the reply can say how many paths were left out.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
+        if crate::project_content::in_saved_outputs(path) {
+            return false;
+        }
         if self.close_cortexkit_data
             && crate::project_content::is_cortexkit_data_outside_carveouts(path)
             && !self
@@ -225,6 +241,7 @@ mod ignore_probe_tests {
             own_workspace: None,
             read_deny: None,
             judged: None,
+            network_shares: None,
         };
         let detached = original.clone().without_floor_disclosure();
         assert_eq!(detached.requests, original.requests);
@@ -300,6 +317,11 @@ impl ReadGate {
     }
 
     fn admits(&self, path: &Path) -> bool {
+        // A saved output of the calling session lies outside every root. The
+        // call was allowed to open this one file.
+        if aft_base::task_temp_reads::is_admitted_saved_output(path) {
+            return true;
+        }
         if let Some(known) = self.decided.lock().get(path) {
             return *known;
         }
@@ -426,6 +448,7 @@ fn replace_fence(fence: Fence) -> Fence {
     };
     crate::project_content::set_close_cortexkit_data(fence.close_cortexkit_data);
     read_deny::set_current(fence.read_deny.clone());
+    aft_base::network_share::set_current(fence.network_shares.clone());
     aft_base::confined_read::set_current(fence.active().then(|| {
         let check = ReadCheck::of(&fence);
         Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
@@ -591,6 +614,24 @@ pub fn carry_read_deny(deny: Option<ReadDeny>) -> Option<ReadDenyGuard> {
     Some(ReadDenyGuard {
         _fence: FenceScope::enter(fence),
     })
+}
+
+/// Restores the thread's earlier allowance for network shares when dropped.
+#[doc(hidden)]
+pub struct NetworkShareGuard {
+    _fence: FenceScope,
+}
+
+/// Let the call on this thread, and the helper threads that work for it,
+/// touch only the network shares in `allowance` until the guard is dropped.
+#[doc(hidden)]
+#[must_use]
+pub fn allow_network_shares(allowance: Allowance) -> NetworkShareGuard {
+    let mut fence = capture();
+    fence.network_shares = Some(allowance);
+    NetworkShareGuard {
+        _fence: FenceScope::enter(fence),
+    }
 }
 
 /// How many paths this thread's call has left out because the read policy
@@ -773,7 +814,8 @@ const LOCATION_KEYS: [&str; 6] = ["path", "filePath", "target", "directory", "fi
 
 /// The value of each location key `value` holds. Tools trim argument keys, so
 /// a padded key names a location too.
-fn locations(value: &Value) -> impl Iterator<Item = &Value> {
+#[doc(hidden)]
+pub fn locations(value: &Value) -> impl Iterator<Item = &Value> {
     value
         .as_object()
         .into_iter()

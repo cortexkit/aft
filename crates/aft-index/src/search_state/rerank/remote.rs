@@ -102,12 +102,14 @@ impl RerankBackend for RemoteReranker {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        deadline
+        let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
             .ok_or(RerankError::Timeout)?;
-        let client = crate::platform_tls::blocking_client()
-            .map_err(|_| RerankError::Unavailable("cannot initialize rerank HTTP client".into()))?;
+        let url = url::Url::parse(&self.endpoint)
+            .map_err(|_| RerankError::Refused("invalid rerank endpoint".into()))?;
+        let client =
+            aft_net::model_server::client(&url, remaining).map_err(RerankError::Unavailable)?;
         let documents: Vec<_> = docs.iter().map(|doc| doc.text).collect();
         let body = if self.tei {
             json!({"query": query, "texts": documents})
@@ -157,7 +159,7 @@ impl RerankBackend for RemoteReranker {
                 .as_deref()
                 .map(environment_bearer)
                 .transpose()?;
-            // Recompute after client construction so setup consumes the caller's budget.
+            // Recompute after the name was looked up, so that consumes the caller's budget.
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|time| !time.is_zero())

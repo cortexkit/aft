@@ -57,6 +57,16 @@ struct TopFileMetric {
 
 static METRICS_MEMO: OnceLock<Tier1FileMemo<CachedFileMetric>> = OnceLock::new();
 
+/// What the line counts kept for every inspected folder's files take, for the
+/// memory census.
+pub fn retained_memory() -> crate::memory::MemoryEstimate {
+    METRICS_MEMO.get().map_or_else(
+        || crate::memory::MemoryEstimate::estimated(0).count("entries", 0),
+        // Each value repeats the path of its entry.
+        |memo| memo.memory(1),
+    )
+}
+
 /// Rows in `top_files_by_loc`.
 const TOP_FILES_LIMIT: usize = 20;
 const ANALYSIS_INCOMPLETE: &str = "analysis did not finish";

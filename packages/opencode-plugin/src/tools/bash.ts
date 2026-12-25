@@ -48,11 +48,7 @@ import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
-import {
-  trackV2BackgroundTask,
-  v2StopEpoch,
-  v2SubagentIsWoken,
-} from "../v2-session-lifecycle.js";
+import { trackV2BackgroundTask, v2StopEpoch, v2SubagentIsWoken } from "../v2-session-lifecycle.js";
 import {
   callBashBridge,
   coerceOptionalInt,

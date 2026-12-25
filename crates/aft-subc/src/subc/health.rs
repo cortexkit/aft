@@ -2549,7 +2549,6 @@ fn priority_health_field(field: &str, value: &Value) -> bool {
             | "memory"
             | "sqlite"
             | "runner_notices"
-            | "manifest_sync"
             | "bus"
             | "display"
             | "indexing"
@@ -4718,10 +4717,6 @@ pub fn assemble_health_report(
         None => cached_mutating_lanes.unwrap_or_else(|| json!({ "scheduler_busy": true })),
     };
     metrics.insert("snapshot_age_ms".to_string(), json!(snapshot_age_ms));
-    metrics.insert(
-        "manifest_sync".into(),
-        crate::gh_shim::manifest_sync::health(),
-    );
     metrics.insert("bus".into(), crate::late_result_bus::health());
     metrics.insert("display".into(), super::rich_ui::display::health());
     metrics.insert("age_ms".to_string(), json!(snapshot_age_ms));

@@ -74,6 +74,10 @@ pub(crate) fn command(
         } else {
             root.join(input)
         };
+        // The handler asks for a network folder by its name first.
+        if aft_base::network_share::outside_allowance(&path) {
+            continue;
+        }
         name_walk_root(&path, Path::new(input));
         #[cfg(test)]
         COMMAND_INPUT_PROBES.with(|probes| probes.set(probes.get() + 1));

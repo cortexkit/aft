@@ -28,6 +28,77 @@ pub fn is_nested_worktree_entry(
         && worktrees.is_nested_worktree_root(entry.path())
 }
 
+/// The ignore files that walks read in each folder.
+const IGNORE_FILE_NAMES: [&str; 3] = [".gitignore", ".ignore", ".aftignore"];
+
+/// Whether an ignore file in `folder` is a link to a network share that nobody
+/// chose. A walker opens these files by itself and would sign in there.
+fn links_ignore_rules(folder: &Path) -> bool {
+    crate::network_share::rule_applies()
+        && IGNORE_FILE_NAMES.iter().any(|name| {
+            let file = folder.join(name);
+            // The folder is known already, so only the file can be a link.
+            file.symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                && !crate::network_share::project_may_name(&file)
+        })
+}
+
+/// Whether a folder directly in `folder` [links its ignore rules](links_ignore_rules).
+fn holds_linked_ignore_rules(folder: &Path) -> bool {
+    crate::network_share::rule_applies()
+        && std::fs::read_dir(folder).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && links_ignore_rules(&entry.path())
+            })
+        })
+}
+
+/// Whether a walk that starts at `walk_root` may let the walker read ignore
+/// files: none that it opens at once is a link to a network share.
+pub fn may_read_ignore_files(walk_root: &Path) -> bool {
+    !crate::network_share::rule_applies()
+        || !walk_root.ancestors().any(links_ignore_rules) && !holds_linked_ignore_rules(walk_root)
+}
+
+/// For the scan of the shared store, which has no entries of this walker:
+/// whether it must leave the ignore files in `folder` alone. At the root of the
+/// walk that is the opposite of [`may_read_ignore_files`], and below it the
+/// same as [`has_linked_ignore_file`].
+pub fn leaves_ignore_files(folder: &Path, is_root: bool) -> bool {
+    if is_root {
+        !may_read_ignore_files(folder)
+    } else {
+        holds_linked_ignore_rules(folder)
+    }
+}
+
+/// Whether a walk must stay out of the folder `entry`, because reading the
+/// ignore files of a folder in it would reach a network share. The walker opens
+/// the ignore files of every folder it finds, also of one that a filter turns
+/// down, so the folder around such a folder has to be left out. Every walker
+/// that reads ignore files asks this before it goes into a folder, most of them
+/// through [`walk_leaves_out`].
+pub fn has_linked_ignore_file(entry: &ignore::DirEntry) -> bool {
+    entry.depth() > 0
+        && entry
+            .file_type()
+            .as_ref()
+            .is_some_and(std::fs::FileType::is_dir)
+        && holds_linked_ignore_rules(entry.path())
+}
+
+/// Whether a project walk must stay out of the folder `entry`: a
+/// [nested worktree](is_nested_worktree_entry), or a folder that
+/// [has a linked ignore file](has_linked_ignore_file).
+pub fn walk_leaves_out(
+    entry: &ignore::DirEntry,
+    worktrees: &crate::project_content::NestedWorktreeBoundary,
+) -> bool {
+    is_nested_worktree_entry(entry, worktrees) || has_linked_ignore_file(entry)
+}
+
 /// Apply the ignore rules every AFT project traversal honours to `builder`.
 ///
 /// This is the one definition the project walkers share (search index build
@@ -50,6 +121,9 @@ pub fn is_nested_worktree_entry(
 /// git. `.git/info/exclude` has nothing to contribute there.
 ///
 /// Call it after `standard_filters`, which would otherwise reset these flags.
+///
+/// When an ignore file at the walk root is a link to a network share, or one in
+/// a folder around or directly in it, the walk reads no ignore files at all.
 pub fn apply_project_ignore_rules<'a>(
     builder: &'a mut ignore::WalkBuilder,
     walk_root: &Path,
@@ -57,6 +131,7 @@ pub fn apply_project_ignore_rules<'a>(
 ) -> &'a mut ignore::WalkBuilder {
     if access == IgnoreFileAccess::Fenced
         || crate::project_content::has_closed_cortexkit_ancestor(walk_root)
+        || !may_read_ignore_files(walk_root)
     {
         // Ignore files can themselves be symlinks to another checkout. A
         // confined walk or a walk below a closed data folder loads its own

@@ -23,6 +23,9 @@ use crate::{
 #[cfg(target_os = "linux")]
 pub(super) mod system_ssh_config;
 
+#[cfg(test)]
+mod saved_output_tests;
+
 pub(super) fn configured_shell_read_denies(
     ctx: &dyn SandboxHost,
     home: &Path,
@@ -143,6 +146,21 @@ pub(super) fn strict(
     Ok(())
 }
 
+/// Close the session's task store to a Strict command, and open what the
+/// session itself may read in private folders: the outputs of its own tasks
+/// there, and the tool results that a runner saved for it.
+pub(super) fn grant_session_reads(
+    policy: &mut crate::access_policy::AccessPolicy,
+    session_store: &Path,
+) {
+    policy.add_session_store_floor(session_store.to_path_buf());
+    policy.private_stores.session_task_read_dir = Some(session_store.to_path_buf());
+    policy
+        .private_stores
+        .read_allow
+        .extend(crate::saved_outputs::own_folders());
+}
+
 /// Build Standard's protected-path list without predicting the caches, sockets
 /// or services a build will need. Each backend reports which denies it enforces.
 pub(super) fn build_relaxed_profile(
@@ -205,6 +223,9 @@ pub(super) fn build_relaxed_profile(
     stores
         .read_allow
         .extend([temp.to_path_buf(), task_io.to_path_buf()]);
+    stores
+        .read_allow
+        .extend(crate::saved_outputs::own_folders());
     stores
         .write_allow
         .extend([temp.to_path_buf(), task_io.to_path_buf()]);

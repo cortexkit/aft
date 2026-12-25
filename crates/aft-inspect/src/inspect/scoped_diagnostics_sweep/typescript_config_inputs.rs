@@ -2,6 +2,7 @@ use super::{hash_mtime, hash_path, Probe};
 use crate::lsp::tsconfig_membership::{
     extends_candidates, has_wildcard, parse_tsconfig_source, RawTsConfig, MAX_EXTENDS_DEPTH,
 };
+use aft_base::network_share::look;
 use aft_base::path_identity::normalize_path;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -189,7 +190,7 @@ impl Probe {
             return Some(names);
         };
         self.charge_metadata_op()?;
-        let mut entries = match fs::read_dir(target) {
+        let mut entries = match look::read_dir(target) {
             Ok(entries) => entries,
             Err(error) if is_absent(&error) => return Some(names),
             Err(_) => return None,
@@ -203,7 +204,7 @@ impl Probe {
     fn canonical_input(&mut self, path: &Path, boundary: &Path) -> Option<Option<PathBuf>> {
         debug_assert!(path.starts_with(boundary));
         self.charge_metadata_op()?;
-        let target = match fs::canonicalize(path) {
+        let target = match look::canonicalize(path) {
             Ok(target) => normalize_path(&target),
             Err(error) if is_absent(&error) => return Some(None),
             Err(_) => return None,

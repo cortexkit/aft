@@ -463,7 +463,7 @@ fn handle_glob_inner(
         "glob",
         |path| match ctx.validate_read_path(&req.id, req.session(), path) {
             Ok(_) => Ok(true),
-            Err(response) if response.data["code"] == "denied_floor" => {
+            Err(response) if crate::access_policy::closes_path(&response) => {
                 // A path under `sandbox.read_deny`, reached through a link,
                 // is counted in the reply but never named.
                 if !crate::context::confinement::read_deny::leaves_out_target(path) {

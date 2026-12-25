@@ -1370,18 +1370,19 @@ fn collect_ts_js_files(root: &Path, out: &mut Vec<PathBuf>, source_path: &Path, 
     )
     .filter_entry(|entry| {
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
-            return !matches!(
-                entry.file_name().to_string_lossy().as_ref(),
-                "node_modules"
-                    | "target"
-                    | ".git"
-                    | "__pycache__"
-                    | ".tox"
-                    | ".venv"
-                    | "venv"
-                    | "dist"
-                    | "build"
-            );
+            return !crate::project_walk::has_linked_ignore_file(entry)
+                && !matches!(
+                    entry.file_name().to_string_lossy().as_ref(),
+                    "node_modules"
+                        | "target"
+                        | ".git"
+                        | "__pycache__"
+                        | ".tox"
+                        | ".venv"
+                        | "venv"
+                        | "dist"
+                        | "build"
+                );
         }
         true
     })

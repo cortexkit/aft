@@ -1076,13 +1076,18 @@ impl StoredSlices {
         self.located(file).map(|located| located.record_key)
     }
 
-    /// `file`'s record key and parse, read and decoded now. A read that
-    /// fails is recorded in [`Self::failures`].
+    /// `file`'s record key and parse: the one another reader of the same
+    /// record holds, or read and decoded now. A read that fails is recorded in
+    /// [`Self::failures`].
     pub(crate) fn parse_of(
         &self,
         file: &str,
     ) -> Option<(String, Arc<crate::callgraph_store::join::ParseBlob>)> {
         let located = self.located(file)?;
+        let shared = super::shared_files::parses();
+        if let Some(parse) = shared.get(located.record_key) {
+            return Some((located.record_key(), parse));
+        }
         let read = || -> Result<_, String> {
             let record = self
                 .content(located.record.0)?
@@ -1096,7 +1101,10 @@ impl StoredSlices {
             }
         };
         match read() {
-            Ok(parse) => Some((located.record_key(), Arc::new(parse))),
+            Ok(parse) => Some((
+                located.record_key(),
+                shared.keep(located.record_key, Arc::new(parse)),
+            )),
             Err(error) => {
                 self.fail(format!("parse of {file}: {error}"));
                 None

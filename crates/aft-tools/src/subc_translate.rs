@@ -2613,7 +2613,10 @@ fn normalize_glob(pattern: &str) -> String {
 }
 
 fn search_path_exists(project_root: &Path, raw: &str) -> bool {
-    resolve_path_from_project_root(project_root, raw).exists()
+    let path = resolve_path_from_project_root(project_root, raw);
+    // A network folder without permission is left alone. The path goes on as
+    // written, so that the tool asks for it.
+    aft_base::network_share::outside_allowance(&path) || path.exists()
 }
 
 /// Split search path arguments into their resolved root and path filter.
@@ -2845,9 +2848,10 @@ fn translate_outline(args: Value, project_root: &Path) -> Result<Translated, Tra
     })?;
 
     let resolved = resolve_path_from_project_root(project_root, target_str);
-    let is_dir = std::fs::metadata(&resolved)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+    let is_dir = !aft_base::network_share::outside_allowance(&resolved)
+        && std::fs::metadata(&resolved)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
 
     if files_flag {
         if is_dir {

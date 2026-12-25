@@ -7495,7 +7495,7 @@ fn collect_degraded_grep_files(
                 return false;
             }
             if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref())
-                || crate::search_index::is_nested_worktree_entry(entry, &worktrees)
+                || crate::project_walk::walk_leaves_out(entry, &worktrees)
                 || (entry.depth() > 0 && !fence.admits_walk_entry(entry.path()))
             {
                 return false;

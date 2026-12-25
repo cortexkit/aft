@@ -806,8 +806,8 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "db/call_ledger.rs",
-        enclosing_item: "enforce_retention_bounds, drop_expired_entries_over_bound",
-        location_or_primitive: "UNACKED_RESULTS_MAX (1000), EXPIRED_ENTRIES_MAX (1000), SQL OFFSET",
+        enclosing_item: "enforce_retention_bounds, reduce_old_payloads, drop_session_results_over_bound, drop_expired_entries_over_bound",
+        location_or_primitive: "UNACKED_RESULTS_MAX (1000), PAYLOADS_KEPT_MAX (10000), EXPIRED_ENTRIES_MAX (1000), SQL OFFSET",
         reason: "durable protocol retention quotas bound stored terminal answers and non-terminal update payloads rather than shortening a command result list; acknowledged updates keep deduplication keys until their admitted call is removed",
     },
     ExclusionEntry {

@@ -238,9 +238,23 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    // One file with the whole text of a cut tool result. The search then takes
+    // its resolved path, the only one that this call may open.
+    let mut saved_output = None;
+    if let Some(path) = saved_output_candidate(&req.params) {
+        match ctx.open_saved_output(&req.id, Path::new(path)) {
+            Some(Ok(saved)) => saved_output = Some(saved),
+            Some(Err(refusal)) => return refusal,
+            None => {}
+        }
+    }
+    let saved_path = saved_output
+        .as_ref()
+        .map(|saved| serde_json::json!(saved.path()));
+
     let (scope, missing_roots) = match grep_executor::resolve_partial_grep_scope(
         ctx,
-        req.params.get("path"),
+        saved_path.as_ref().or_else(|| req.params.get("path")),
         max_results,
         &req.id,
         req.session(),
@@ -248,6 +262,9 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         &|path| held_text_source(req, ctx, path),
     ) {
         Ok(scope) => scope,
+        Err(response) if saved_output.is_some() && response.data["code"] == "path_not_found" => {
+            return crate::context::OpenSavedOutput::gone(&req.id);
+        }
         Err(response) => return response,
     };
     let project_root = grep_executor::project_root(ctx);
@@ -601,6 +618,15 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         });
     }
     response
+}
+
+/// The path of a search that names exactly one place.
+fn saved_output_candidate(params: &serde_json::Value) -> Option<&str> {
+    let path = params.get("path")?;
+    path.as_str().or_else(|| match path.as_array()?.as_slice() {
+        [only] => only.as_str(),
+        _ => None,
+    })
 }
 
 fn closed_cortexkit_data_path(path: &Path, _: &Path) -> bool {

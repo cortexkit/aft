@@ -33,8 +33,10 @@ struct SearchRoot {
 
 #[allow(clippy::too_many_arguments)]
 // Searches supply a read session; replacement scopes retain write authorization.
+// `session` is the calling session for both.
 pub(crate) fn collect_ast_files(
     req_id: &str,
+    session: &str,
     read_session: Option<&str>,
     command: &str,
     ctx: &AppContext,
@@ -70,7 +72,13 @@ pub(crate) fn collect_ast_files(
         )
     };
     let skipped = SkippedFolders::default();
-    let files = walk_roots(project_root, &roots, lang, globs, &skipped).map_err(incomplete)?;
+    let mut files = walk_roots(project_root, &roots, lang, globs, &skipped).map_err(incomplete)?;
+    // Only the named folders were checked so far. A replacement shows what it
+    // finds too, so it leaves out the same files as a search.
+    if files.iter().any(|file| !file.starts_with(project_root)) {
+        let readable = ctx.found_file_check(req_id, session)?;
+        files.retain(|file| file.starts_with(project_root) || readable(file));
+    }
     let scope_warnings =
         scope_warnings(project_root, &roots, lang, globs, &files).map_err(incomplete)?;
     let no_files_matched_scope = files.is_empty();
@@ -370,10 +378,11 @@ fn walk_root(
                     .push(entry.path().to_path_buf());
                 return false;
             }
-            return !matches!(
-                name.as_ref(),
-                "node_modules" | ".venv" | ".git" | "__pycache__" | ".tox"
-            );
+            return !crate::project_walk::has_linked_ignore_file(entry)
+                && !matches!(
+                    name.as_ref(),
+                    "node_modules" | ".venv" | ".git" | "__pycache__" | ".tox"
+                );
         }
         true
     });
@@ -472,6 +481,7 @@ mod tests {
         let canon_before = work_counters::FILE_CANONICALIZATIONS.with(|count| count.get());
         let scope = match collect_ast_files(
             "scope",
+            "scope-session",
             Some("scope-session"),
             "ast_search",
             &ctx,

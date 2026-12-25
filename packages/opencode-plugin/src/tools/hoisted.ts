@@ -17,6 +17,7 @@ import {
   isFindReplaceOnlyEdit,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
+  reachesNetworkShare,
   revisionReadsOffered,
   revisionRefArg,
   toolErrorFromResponse,
@@ -616,13 +617,17 @@ export function createReadTool(ctx: PluginContext): ToolDefinition {
 
         // GitHub resources can embed images. For local media extensions, exclude
         // directories before negotiating capability; all other reads dispatch directly.
+        // The engine asks for a network folder before anything looks at it.
+        const onNetwork = (): boolean =>
+          reachesNetworkShare(resolvePathFromProjectRoot(projectRoot, file), projectRoot);
         const mediaCandidate =
           isGithubResourcePath(file) ||
           (/\.(png|jpe?g|gif|webp|pdf)$/i.test(filePath) &&
-            (await stat(filePath).then(
-              (info) => info.isFile(),
-              () => false,
-            )));
+            (onNetwork() ||
+              (await stat(filePath).then(
+                (info) => info.isFile(),
+                () => false,
+              ))));
         const visionCapability = mediaCandidate
           ? await measurePreStage("capability", () =>
               currentSessionVisionCapability(ctx.client, context.sessionID),

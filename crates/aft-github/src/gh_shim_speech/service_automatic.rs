@@ -58,10 +58,7 @@ fn prepare_briefly(context: &LaunchContext) -> PreparedLaunch {
     let late = || {
         let mut prepared = context.unprepared();
         prepared.provisioned = true;
-        prepared.classification = crate::gh_shim::capture_speech_policy()
-            .ok()
-            .flatten()
-            .map(|(policy, _, _)| policy);
+        prepared.classification = crate::gh_shim::capture_speech_policy();
         prepared.denial = Some(binding_unverifiable("start_binding_read_timeout"));
         prepared
     };

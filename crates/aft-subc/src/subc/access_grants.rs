@@ -636,6 +636,7 @@ pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
+    handed_over: store::handed_over::HandedOver,
     role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
@@ -649,6 +650,7 @@ impl PartialEq for PolicySnapshot {
         self.mode == other.mode
             && self.role == other.role
             && self.grants == other.grants
+            && self.handed_over == other.handed_over
             && self.person_could_cover == other.person_could_cover
             && match (
                 serde_json::to_value(&self.config),
@@ -677,17 +679,27 @@ pub fn policy_snapshot(
     };
     let outside = ctx.current_outside_project(config.harness.as_ref());
     config.file_access.outside_project = outside;
-    let rows = store::list_for_policy(conn, key, hold_person, |grant| {
+    let could_cover = |grant: &AccessGrant| {
         requested.is_some_and(|request| {
             grant.covers_kind(request.operation, &request.path, request.kind)
         })
-    })?;
+    };
+    let rows = store::list_for_policy(conn, key, hold_person, could_cover)?;
+    let handed_over = store::handed_over::still_allowed(
+        conn,
+        key,
+        rows.handed_over,
+        hold_person,
+        could_cover,
+        |head| ctx.current_outside_project(head.harness.as_ref()),
+    )?;
     Ok(Some(PolicySnapshot {
         config,
         mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
         role: store::scope_role(conn, key)?,
-        person_could_cover: rows.person_could_cover,
+        person_could_cover: rows.person_could_cover || handed_over.person_could_cover,
+        handed_over,
     }))
 }
 
@@ -710,7 +722,9 @@ impl PolicySnapshot {
         policy.mode = self.mode;
         // Built-in library reads resolve daemon-owned roots on disk, so they
         // are installed here rather than while the database lock is held.
-        policy.install_scope_grants(self.grants, self.role);
+        let mut grants = self.grants;
+        grants.extend(self.handed_over.resolve());
+        policy.install_scope_grants(grants, self.role);
         policy
     }
 }
@@ -886,6 +900,7 @@ pub fn validate(
             head_key,
         ));
     }
+    let _shares = head.and_then(AccessPolicy::allow_network_shares);
     let mut grants: Vec<AccessGrant> = Vec::new();
     for (index, entry) in list.iter().enumerate() {
         let path_value = entry.get("path").cloned().unwrap_or(Value::Null);
@@ -925,6 +940,11 @@ pub fn validate(
                 head_key,
             ));
         };
+        // Resolving a network folder signs in at its server, so one that the
+        // head has no permission for is refused by its text.
+        if aft_base::network_share::outside_allowance(Path::new(path)) {
+            return Err(param_refused(index, path_value, "head_not_held", head_key));
+        }
         // `/proc/self/cwd` and its kin would become the folder this daemon
         // finds there, which is not the one the worker finds.
         if differs_per_process(Path::new(path)) {
@@ -982,7 +1002,17 @@ fn missing_target(error: &std::io::Error) -> bool {
     )
 }
 
+/// Let this thread look at the folder of a saved permission, also when it is
+/// on a network share.
+fn look_at_granted(path: &Path) -> Option<aft_db::read_fence::NetworkShareGuard> {
+    use aft_base::network_share::{network_share_of, Allowance};
+    network_share_of(path).map(|_| {
+        aft_db::read_fence::allow_network_shares(Allowance::with_current([path.to_path_buf()]))
+    })
+}
+
 fn save_launch_target(path: &Path) -> std::io::Result<LaunchTarget> {
+    let _share = look_at_granted(path);
     match crate::bounded_io::metadata(path) {
         Ok(_) => Ok(LaunchTarget::Existing {}),
         Err(error) if missing_target(&error) => {
@@ -1028,6 +1058,7 @@ fn restorable_launch_target(
         .map(|target| serde_json::from_value::<LaunchTarget>(target.clone()))
         .transpose()
         .map_err(|error| restore_refusal(&grant.path, "invalid_launch_target", error))?;
+    let _share = look_at_granted(&grant.path);
     // Grants name canonical paths, not inodes: an atomic save replaces the
     // object without changing the path authority delegated by the head.
     match (crate::bounded_io::metadata(&grant.path), target) {

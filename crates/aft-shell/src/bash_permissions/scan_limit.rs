@@ -97,6 +97,17 @@ pub(super) fn expired() -> bool {
     expired
 }
 
+/// Ends the running scan as if its time were over, because its results grow
+/// too large. The answer is that of a line that can't be read.
+pub(super) fn give_up() {
+    if let Some(limit) = RUNNING.get() {
+        RUNNING.set(Some(Limit {
+            expired: true,
+            ..limit
+        }));
+    }
+}
+
 /// The tree of `source`, syntax errors included; `None` when the limit stops
 /// the parser before it is done.
 pub(super) fn parse(source: &str, language: &Language) -> Option<Tree> {

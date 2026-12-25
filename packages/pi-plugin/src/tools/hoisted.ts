@@ -27,6 +27,7 @@ import {
   isFindReplaceOnlyEdit,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
+  reachesNetworkShare,
   relativePathEscapesRoot,
   revisionReadsOffered,
   revisionRefArg,
@@ -221,8 +222,11 @@ function absoluteSearchPath(cwd: string, target: string): string {
 }
 
 async function searchPathExists(cwd: string, target: string): Promise<boolean> {
+  const absolute = absoluteSearchPath(cwd, target);
+  // The engine asks for a network folder before anything looks at it.
+  if (reachesNetworkShare(absolute, cwd)) return true;
   try {
-    await stat(absoluteSearchPath(cwd, target));
+    await stat(absolute);
     return true;
   } catch {
     return false;
@@ -1537,6 +1541,7 @@ export function renderMutationResult(
 export async function resolvePathArg(cwd: string, path: string): Promise<string> {
   const expanded = normalizePathInput(path);
   const abs = absoluteSearchPath(cwd, path);
+  if (reachesNetworkShare(abs, cwd)) return abs;
   try {
     await stat(abs);
     return abs;

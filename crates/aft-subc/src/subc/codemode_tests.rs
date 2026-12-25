@@ -2032,3 +2032,37 @@ fn worker_run_carrying_delegation_flow_or_an_agent_is_refused() {
     let (f, _) = worker_fixture(unauthorized);
     assert_eq!(worker_refusal(&f)["reason"], "run_owner_unauthorized");
 }
+
+/// Saved tool outputs belong to the harness and session of a route. A program
+/// uses those of the agent or worker it runs for, and its own session's stay
+/// closed to it.
+#[test]
+fn a_program_opens_the_saved_outputs_of_its_owner() {
+    let read = call("read", json!({"path":"notes.txt"}));
+    let f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
+    let head = f.routes[&channel(1)].saved_output_route().unwrap();
+    let run = f.routes[&channel(9)].saved_output_route().unwrap();
+    assert_eq!(head.session, "head-a-session");
+    assert_ne!(run, head);
+    let program = owner(admit(&f.routes, channel(9), Some(&read)));
+    assert_eq!(program.saved_output_route(), Some(head));
+}
+
+#[test]
+fn an_untrusted_or_observing_route_opens_no_saved_outputs() {
+    let mut f = fixture(run_stamp("agent-a", "head-a", Some("linked")));
+    let head = Arc::get_mut(&mut f.routes.get_mut(&channel(1)).unwrap().0).unwrap();
+    head.trust = BindTrust::Untrusted;
+    let read = call("read", json!({"path":"notes.txt"}));
+    let program = owner(admit(&f.routes, channel(9), Some(&read)));
+    assert_eq!(program.saved_output_route(), None);
+    drop(program);
+
+    let head = Arc::get_mut(&mut f.routes.get_mut(&channel(1)).unwrap().0).unwrap();
+    head.trust = BindTrust::FirstParty;
+    let AuthenticatedPrincipal::RouteBind { principal_id, .. } = &mut head.spawn_principal else {
+        unreachable!()
+    };
+    *principal_id = Some("reserved:occipital".into());
+    assert_eq!(f.routes[&channel(1)].saved_output_route(), None);
+}

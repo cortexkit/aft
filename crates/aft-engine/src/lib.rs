@@ -213,6 +213,7 @@ pub use aft_index::ort_pin;
 pub mod os_metadata;
 #[doc(hidden)]
 pub use aft_shell::output_store;
+pub use aft_shell::saved_outputs;
 #[doc(hidden)]
 pub mod page_collect;
 pub mod parent_search;

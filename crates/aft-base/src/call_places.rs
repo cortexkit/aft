@@ -184,6 +184,9 @@ pub fn check_opened(named: &Path, file: &File) -> io::Result<()> {
 pub fn open(path: &Path) -> io::Result<File> {
     #[cfg(any(test, feature = "test-support"))]
     test_hook::run(test_hook::Step::Open, path);
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

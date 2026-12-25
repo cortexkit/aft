@@ -144,6 +144,9 @@ impl HeldEntry {
                 // Not a path that was checked by this name: a backup key, or a
                 // temporary name. Judge the place it leads to now; the folder
                 // opened below has to be that place.
+                if crate::network_share::withheld(path) {
+                    return Err(crate::network_share::withheld_error());
+                }
                 let (parent, name) = split(path)?;
                 let target = crate::policy_path::try_policy_path(parent)?.join(name);
                 if places

@@ -64,6 +64,7 @@ static IMAGE_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
         .redirect(Policy::none())
         .connect_timeout(IMAGE_CONNECT_TIMEOUT)
         .timeout(IMAGE_REQUEST_TIMEOUT)
+        .proxy(aft_base::outbound_proxy::for_reqwest())
         .use_preconfigured_tls(tls)
         .build()
         .map_err(|error| format!("failed to build GitHub image client: {error}"))

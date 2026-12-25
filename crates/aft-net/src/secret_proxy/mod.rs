@@ -72,6 +72,7 @@ mod request;
 mod request_headers;
 mod response;
 pub(crate) mod unfilled;
+mod upstream;
 mod websocket;
 #[cfg(windows)]
 pub mod windows_roots;
@@ -94,7 +95,7 @@ use parking_lot::Mutex;
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use secret_rules::scrub::{MatcherSet, Scrubber};
 use secret_rules::target::ConnectAuthority;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -238,53 +239,6 @@ pub(crate) struct State {
 }
 
 impl State {
-    async fn resolve_upstream(
-        &self,
-        authority: &ConnectAuthority,
-    ) -> std::io::Result<Vec<SocketAddr>> {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(address) = self.test_upstream.lock().get(&authority.host).copied() {
-            return Ok(vec![address]);
-        }
-        let addresses = tokio::net::lookup_host((network_host(&authority.host), authority.port))
-            .await?
-            .collect::<Vec<_>>();
-        if self.local.is_some()
-            && (addresses.is_empty()
-                || addresses
-                    .iter()
-                    .any(|address| !local_target_allowed(address.ip())))
-        {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        }
-        if addresses
-            .iter()
-            .any(|address| self.sandbox_forbids(*address))
-        {
-            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        }
-        Ok(addresses)
-    }
-
-    /// Other loopback services stay open: a command's calls to its own test
-    /// server can go through the proxy too.
-    fn sandbox_forbids(&self, address: SocketAddr) -> bool {
-        // Connecting to the unspecified address reaches this computer as well.
-        let ip = address.ip().to_canonical();
-        (ip.is_loopback() || ip.is_unspecified())
-            && self
-                .config
-                .forbidden_loopback_ports
-                .contains(&address.port())
-    }
-
-    async fn upstream_socket(&self, authority: &ConnectAuthority) -> std::io::Result<TcpStream> {
-        // Connect to checked addresses, never a second DNS lookup, so rebinding
-        // between CONNECT and a later HTTPS request cannot reach a denied IP.
-        let addresses = self.resolve_upstream(authority).await?;
-        TcpStream::connect(addresses.as_slice()).await
-    }
-
     fn is_https_port(&self, port: u16) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if self.config.test_https_port == Some(port) {
@@ -956,7 +910,7 @@ async fn connect(
     }
     if state.local.is_some() {
         if !matches!(
-            tokio::time::timeout(state.idle_timeout(), state.resolve_upstream(&authority)).await,
+            tokio::time::timeout(state.idle_timeout(), state.upstream_route(&authority)).await,
             Ok(Ok(_))
         ) {
             return refused(Reason::ConnectAuthority);

@@ -3520,7 +3520,7 @@ fn project_walk_builder_pruned(
     )
     .filter_entry(move |entry| {
         project_walk_admits_entry(entry, excludes)
-            && !is_nested_worktree_entry(entry, &worktrees)
+            && !crate::project_walk::walk_leaves_out(entry, &worktrees)
             && descend(entry)
             && !(entry.depth() > 0
                 && read_deny
@@ -4457,18 +4457,19 @@ fn collect_ignore_rule_files(
     .filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
         if entry.file_type().map_or(false, |ft| ft.is_dir()) {
-            return !matches!(
-                name.as_ref(),
-                ".git"
-                    | "node_modules"
-                    | "target"
-                    | "venv"
-                    | ".venv"
-                    | "__pycache__"
-                    | ".tox"
-                    | "dist"
-                    | "build"
-            );
+            return !crate::project_walk::has_linked_ignore_file(entry)
+                && !matches!(
+                    name.as_ref(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | "venv"
+                        | ".venv"
+                        | "__pycache__"
+                        | ".tox"
+                        | "dist"
+                        | "build"
+                );
         }
         true
     });

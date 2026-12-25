@@ -136,6 +136,23 @@ impl RouteIdentity {
         self.0.task_identity()
     }
 
+    /// The route for which `read`, `grep` and shell commands open saved tool
+    /// outputs. The runner names a session's folder after the two values that
+    /// its route was opened with, so they are taken as they are, not as the
+    /// label that AFT files tasks under. A program that calls tools for an
+    /// agent or worker runs with that one's identity and opens its outputs.
+    ///
+    /// `None` for callers that aren't trusted, which include other computers,
+    /// and for the module that only looks at a session to show it.
+    pub(super) fn saved_output_route(&self) -> Option<crate::saved_outputs::Route> {
+        (matches!(self.trust, BindTrust::FirstParty) && !carrier_read_only::restricted(self)).then(
+            || crate::saved_outputs::Route {
+                harness: self.harness.clone(),
+                session: self.session.clone(),
+            },
+        )
+    }
+
     pub(super) fn reply_policy(&self) -> wire::ToolResponsePolicy {
         self.into()
     }

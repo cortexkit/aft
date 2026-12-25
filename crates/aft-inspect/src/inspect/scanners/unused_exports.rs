@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -749,7 +750,7 @@ fn contribution_with_relative_file(
 
 fn scan_non_js_empty_file(path: &Path, project_root: &Path) -> Option<FileScan> {
     let file_path = absolute_path(project_root, path);
-    if !file_path.is_file() {
+    if !look::is_file(&file_path) {
         return None;
     }
     if is_js_ts_path(&file_path) {
@@ -842,7 +843,7 @@ fn suppress_public_api_exports(
 
 fn scan_file(path: &Path, project_root: &Path) -> Option<FileScan> {
     let file_path = absolute_path(project_root, path);
-    if !file_path.is_file() {
+    if !look::is_file(&file_path) {
         return None;
     }
 
@@ -1557,7 +1558,7 @@ fn resolve_local_module(base: &Path, project_root: &Path) -> Option<PathBuf> {
     candidate_paths(base)
         .into_iter()
         .map(|candidate| normalize_path(&candidate))
-        .find(|candidate| candidate.starts_with(project_root) && candidate.is_file())
+        .find(|candidate| candidate.starts_with(project_root) && look::is_file(&candidate))
 }
 
 fn resolve_node_package(module_path: &str, project_root: &Path) -> Option<PathBuf> {
@@ -1623,7 +1624,7 @@ fn resolve_package_entry(package_dir: &Path, entry: &str) -> Option<PathBuf> {
     candidate_paths(&entry_path)
         .into_iter()
         .map(|candidate| normalize_path(&candidate))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| look::is_file(&candidate))
 }
 
 fn candidate_paths(base: &Path) -> Vec<PathBuf> {
@@ -1733,10 +1734,9 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
         return slash_path(relative);
     }
 
-    if let (Ok(canonical_root), Ok(canonical_path)) = (
-        std::fs::canonicalize(project_root),
-        std::fs::canonicalize(path),
-    ) {
+    if let (Ok(canonical_root), Ok(canonical_path)) =
+        (look::canonicalize(project_root), look::canonicalize(path))
+    {
         let canonical_root = normalize_path(&canonical_root);
         let canonical_path = normalize_path(&canonical_path);
         if let Ok(relative) = canonical_path.strip_prefix(&canonical_root) {

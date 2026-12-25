@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { requireStringArray, UNDO_FILES_REFUSAL } from "@cortexkit/aft-bridge";
+import { reachesNetworkShare, requireStringArray, UNDO_FILES_REFUSAL } from "@cortexkit/aft-bridge";
 import type { ToolContext, ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { prepareToolMap } from "../normalize-schemas.js";
@@ -194,9 +194,13 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
           // every saved path the purge would remove, and each one is asked
           // for too; any denial refuses the purge before anything is removed.
           const absolutePath = resolveAbsolutePath(context, args.path as string);
+          const projectRoot = await resolveProjectRoot(ctx, context);
+          // The engine asks for a network folder before anything looks at it, so
+          // here it is asked for like a file and like a directory.
+          const onNetwork = reachesNetworkShare(absolutePath, projectRoot);
           let isDirectory = false;
           try {
-            isDirectory = fs.statSync(absolutePath).isDirectory();
+            isDirectory = !onNetwork && fs.statSync(absolutePath).isDirectory();
           } catch {
             // A deleted path is asked for as itself plus its saved copies below.
           }
@@ -217,7 +221,8 @@ export function safetyTools(ctx: PluginContext): Record<string, ToolDefinition> 
             if (previewDenial) return permissionDeniedResponse(previewDenial, context);
           }
           const pattern = resolveRelativePatternFromAbsolute(context, absolutePath);
-          const patterns = isDirectory ? [pattern, path.join(pattern, "*")] : [pattern];
+          const patterns =
+            isDirectory || onNetwork ? [pattern, path.join(pattern, "*")] : [pattern];
           for (const previewPattern of relativePatternsFromPaths(context, previewPaths)) {
             if (!patterns.includes(previewPattern)) patterns.push(previewPattern);
           }

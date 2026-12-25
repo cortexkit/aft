@@ -343,6 +343,27 @@ pub fn is_access_request(response: &crate::protocol::Response) -> bool {
     )
 }
 
+/// Whether `response` keeps the caller away from the path it is about, by a
+/// refusal or by a question. A listing leaves such a match out and counts it:
+/// nobody named the file, so it must not fail the listing or put a card for
+/// each file in front of the person. A read that failed is something else.
+pub fn closes_path(response: &crate::protocol::Response) -> bool {
+    is_access_request(response)
+        || matches!(
+            response
+                .data
+                .get("code")
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "denied_floor"
+                    | "unsafe_temp_path"
+                    | "path_outside_root"
+                    | "path_access_denied"
+                    | PERMISSION_ASK_UNAVAILABLE
+            )
+        )
+}
+
 thread_local! {
     static ASK_ROUTE: std::cell::RefCell<Option<AskRoute>> = const { std::cell::RefCell::new(None) };
     static ASK_ROUTE_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -375,6 +396,22 @@ pub fn current_ask_route() -> AskRoute {
     ASK_ROUTE
         .with(|slot| slot.borrow().clone())
         .unwrap_or_default()
+}
+
+/// Whether the call comes from a trusted plugin over its own connection. Only
+/// such a call may carry fields that the plugin adds and an agent doesn't see.
+pub fn called_by_plugin() -> bool {
+    ASK_ROUTE.with(|slot| matches!(slot.borrow().as_ref(), Some(AskRoute::Plugin { .. })))
+}
+
+/// The route of a trusted plugin's call, for tests of what only a plugin may do.
+#[cfg(any(test, feature = "test-support"))]
+pub fn plugin_call_for_test() -> AskRouteGuard {
+    let connection = std::sync::Arc::new(());
+    ask_route_guard(Some(AskRoute::Plugin {
+        scope: plugin::Scope::new(&connection, "plugin-call"),
+        once: Vec::new(),
+    }))
 }
 
 fn route_requires_ask_refusal() -> bool {
@@ -529,6 +566,8 @@ pub enum FloorRule {
     CortexkitDatabase,
     CortexkitCredential,
     CortexkitModuleState,
+    /// The runners' folder of saved tool outputs.
+    SavedOutputs,
     AftStorage,
     #[cfg(unix)]
     SessionStore,
@@ -547,6 +586,7 @@ impl FloorRule {
             Self::CortexkitDatabase => "cortexkit_database",
             Self::CortexkitCredential => "cortexkit_credential",
             Self::CortexkitModuleState => "cortexkit_module_state",
+            Self::SavedOutputs => "saved_outputs",
             Self::AftStorage => "aft_storage",
             #[cfg(unix)]
             Self::SessionStore => "session_store",
@@ -569,6 +609,7 @@ impl FloorRule {
             Self::CortexkitModuleState => {
                 "module state store under ~/.local/state/cortexkit/<module>"
             }
+            Self::SavedOutputs => "saved tool outputs of the CortexKit runners",
             Self::AftStorage => "AFT storage directory",
             #[cfg(unix)]
             Self::SessionStore => "session storage directory",
@@ -620,6 +661,22 @@ thread_local! {
     static PATH_ONLY: std::cell::Cell<PathOnly> = const { std::cell::Cell::new(PathOnly::Off) };
 }
 
+/// Make a decision without reading anything from disk, and tell whether it
+/// would have needed the file.
+fn by_path_alone(decide: impl FnOnce() -> AccessDecision) -> (AccessDecision, bool) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH_ONLY.with(|state| state.set(PathOnly::Off));
+        }
+    }
+    PATH_ONLY.with(|state| state.set(PathOnly::On));
+    let _restore = Restore;
+    let decision = decide();
+    let needs_file = PATH_ONLY.with(std::cell::Cell::get) == PathOnly::NeedsFile;
+    (decision, needs_file)
+}
+
 pub(crate) use crate::error::aft_storage_denial_message;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -669,6 +726,10 @@ pub struct AccessPolicy {
     linked_worktrees: Option<linked_worktree::Project>,
     /// Folders the person approved for the project of the calling main agent.
     project_folders: Vec<PathBuf>,
+    /// The folders where the runners save the whole text of cut tool results.
+    /// Every session's outputs lie there, so only a read of one file that was
+    /// found to belong to the calling session gets past this floor.
+    saved_outputs: Vec<PathBuf>,
 }
 
 /// The rule for paths outside a worker's checkout, given the person's
@@ -892,6 +953,10 @@ impl AccessPolicy {
                 .collect(),
             private_store_carveouts,
             own_workspace,
+            saved_outputs: cortexkit_data::saved_output_roots(home)
+                .iter()
+                .map(|root| policy_path(root))
+                .collect(),
         }
     }
 
@@ -1073,23 +1138,53 @@ impl AccessPolicy {
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
     pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                PATH_ONLY.with(|state| state.set(PathOnly::Off));
-            }
-        }
-        PATH_ONLY.with(|state| state.set(PathOnly::On));
-        let _restore = Restore;
-        let decision = self.decide_inner(
-            AccessOperation::Read,
-            path,
-            false,
-            PathCheck::StaticMember,
-            self.linked_worktrees.as_ref(),
-            FloorView::FileTools,
-        );
-        (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
+        let (decision, needs_file) = by_path_alone(|| {
+            self.decide_inner(
+                AccessOperation::Read,
+                path,
+                false,
+                PathCheck::StaticMember,
+                self.linked_worktrees.as_ref(),
+                FloorView::FileTools,
+            )
+        });
+        (!needs_file).then_some(decision)
+    }
+
+    /// Let this thread touch only the network shares that this policy allows
+    /// without a question, for a check that runs outside a tool call. `None`
+    /// on a system without such paths.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allow_network_shares(&self) -> Option<crate::read_fence::NetworkShareGuard> {
+        use aft_base::network_share::{rule_applies, Allowance};
+
+        rule_applies().then(|| {
+            let everywhere = self.mode == ApprovalMode::FullAccess
+                || (self.outside == AccessDecision::Allow && self.scope_grants_denial.is_none());
+            let folders = self.roots.iter().cloned();
+            let folders = folders.chain(self.grants.iter().map(|grant| grant.path.clone()));
+            let home = std::iter::once(aft_base::read_deny::home_folder());
+            crate::read_fence::allow_network_shares(
+                Allowance::with_current(folders.chain(home)).everywhere(everywhere),
+            )
+        })
+    }
+
+    /// The decision for `path`, a network folder that nothing may look at
+    /// yet, judged by its text alone. The usual checks follow once it may.
+    pub fn decide_by_text(&self, operation: AccessOperation, path: &Path) -> AccessDecision {
+        by_path_alone(|| {
+            self.decide_inner(
+                operation,
+                path,
+                false,
+                PathCheck::Resolved,
+                None,
+                FloorView::FileTools,
+            )
+        })
+        .0
     }
 
     fn decide_inner(
@@ -1354,6 +1449,12 @@ impl AccessPolicy {
                 return Some(login_floor(login));
             }
         }
+        // Not even a project or a grant above the folder opens it.
+        if !(operation == AccessOperation::Read && owned_artifact) {
+            if let Some(floor) = self.saved_outputs_floor(path, contains) {
+                return Some(floor);
+            }
+        }
         // Project roots and capability grants cannot admit AFT's SQLite files:
         // closing a second descriptor releases the process's SQLite locks.
         // Ownership-checked task output keeps its separate, non-SQLite read path.
@@ -1446,9 +1547,29 @@ impl AccessPolicy {
             return None;
         }
         let floor = self
-            .closed_cortexkit_data_floor(path, floor_contains_resolved)
+            .saved_outputs_floor(path, floor_contains_resolved)
+            .or_else(|| self.closed_cortexkit_data_floor(path, floor_contains_resolved))
             .or_else(|| self.cortexkit_file_floor(AccessOperation::Write, path))?;
         self.cortexkit_file_denial_message(&floor, path, path)
+    }
+
+    /// The folders of saved tool outputs that this policy closes.
+    pub fn saved_outputs(&self) -> &[PathBuf] {
+        &self.saved_outputs
+    }
+
+    fn saved_outputs_floor(
+        &self,
+        path: &Path,
+        contains: fn(&Path, &Path) -> bool,
+    ) -> Option<PolicyFloor> {
+        self.saved_outputs
+            .iter()
+            .find(|root| contains(path, root))
+            .map(|root| PolicyFloor {
+                path: root.clone(),
+                rule: FloorRule::SavedOutputs,
+            })
     }
 
     fn closed_cortexkit_data_floor(
@@ -1537,7 +1658,12 @@ impl AccessPolicy {
                     return Some(login_floor(login));
                 }
             }
-            for floor in self.absolute_floor.iter().chain(&self.private_stores.deny) {
+            for floor in self
+                .absolute_floor
+                .iter()
+                .chain(&self.private_stores.deny)
+                .chain(&self.saved_outputs)
+            {
                 if floor_contains(floor, path) {
                     if let Some(matched) =
                         self.floor_for_path_using(operation, floor, false, false, view)
@@ -1763,10 +1889,13 @@ impl AccessPolicy {
 
     /// Select held shell capabilities without widening file grants to directories.
     /// A subtree must be usable in full; a denied descendant cannot be delegated.
+    /// The built-in library folders are for a worker's shell. A main agent reads
+    /// them with its file tools only.
     pub fn shell_grants(&self, operation: AccessOperation) -> Vec<PathBuf> {
+        let libraries = self.library_read_grants.iter().filter(|_| self.worker);
         self.grants
             .iter()
-            .chain(&self.library_read_grants)
+            .chain(libraries)
             .filter(|grant| {
                 grant.covers(operation, &grant.path)
                     && match operation {
@@ -1840,6 +1969,7 @@ fn cortexkit_data_denial_message(rule: FloorRule, path: &Path) -> Option<String>
         FloorRule::CortexkitModuleData => format!("AFT's file tools never open files in the CortexKit data folder (~/.local/share/cortexkit/), because modules keep live databases there. Ask the owner of the CortexKit daemon about '{path}'."),
         FloorRule::CortexkitBusDataWrite => format!("path '{path}' is in a CortexKit message-bus data folder. AFT's file tools never write there, because the module rewrites these files while it runs."),
         FloorRule::CortexkitDatabase => format!("path '{path}' is a CortexKit database file. AFT's file tools never open it, because modules manage their own databases. Use the owning module's own commands."),
+        FloorRule::SavedOutputs => format!("path '{path}' is in the folder for saved tool outputs. Only `read`, `grep` and shell commands open a file there, and only for the session it was saved for. Nothing can change it."),
         FloorRule::CortexkitCredential => format!("path '{path}' is a CortexKit credential file. AFT's file tools never open it, because it may contain passwords, tokens or keys."),
         _ => return None,
     })
@@ -1932,9 +2062,10 @@ fn floor_location(path: &Path) -> Cow<'_, Path> {
     // Resolve short-name aliases and missing descendants through their nearest
     // existing ancestor. Preserve a final symlink's location for unlink checks.
     Cow::Owned(
-        if path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        if !aft_base::network_share::withheld(path)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
             match (path.parent(), path.file_name()) {
                 (Some(parent), Some(name)) => policy_path(parent).join(name),

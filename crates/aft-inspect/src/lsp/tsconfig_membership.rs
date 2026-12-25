@@ -1,5 +1,5 @@
+use aft_base::network_share::look;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
@@ -103,7 +103,7 @@ impl TsconfigMembershipCache {
                 CONFIG_MARKERS
                     .iter()
                     .map(|name| dir.join(name))
-                    .find(|path| path.exists())
+                    .find(|path| look::exists(&path))
             });
         let Some(config_path) = config_path else {
             return false;
@@ -285,7 +285,7 @@ fn resolve_tsconfig_fields(
 }
 
 fn parse_tsconfig(tsconfig_path: &Path) -> Result<RawTsConfig, String> {
-    let source = fs::read_to_string(tsconfig_path)
+    let source = look::read_to_string(tsconfig_path)
         .map_err(|err| format!("read {}: {err}", tsconfig_path.display()))?;
     parse_tsconfig_source(&source)
         .map_err(|err| format!("parse {}: {err}", tsconfig_path.display()))
@@ -342,7 +342,8 @@ fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<
             field
                 .value
                 .iter()
-                .map(|file| canonical_or_normalized(&field.origin_dir.join(file)))
+                .filter_map(|file| aft_base::network_share::join_from_file(&field.origin_dir, file))
+                .map(|file| canonical_or_normalized(&file))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -372,11 +373,11 @@ fn build_resolved_config(tsconfig_dir: &Path, fields: ResolvedFields) -> Option<
             "bower_components".to_string(),
             "jspm_packages".to_string(),
         ];
-        if let Some(out_dir) = fields.out_dir.as_ref() {
-            defaults.push(path_relative_to(
-                tsconfig_dir,
-                &out_dir.origin_dir.join(&out_dir.value),
-            ));
+        let out_dir = fields.out_dir.as_ref().and_then(|out_dir| {
+            aft_base::network_share::join_from_file(&out_dir.origin_dir, &out_dir.value)
+        });
+        if let Some(out_dir) = out_dir {
+            defaults.push(path_relative_to(tsconfig_dir, &out_dir));
         }
         PatternGroup::new(vec![compile_origin_globs(tsconfig_dir, &defaults)?])
     };
@@ -464,11 +465,7 @@ fn resolve_extends_path(origin_dir: &Path, extends: &str) -> Option<PathBuf> {
         || raw == "."
         || raw == ".."
     {
-        let base = if raw_path.is_absolute() {
-            raw_path.to_path_buf()
-        } else {
-            origin_dir.join(raw_path)
-        };
+        let base = aft_base::network_share::join_from_file(origin_dir, raw_path)?;
         return find_extends_candidate(&base);
     }
 
@@ -488,7 +485,7 @@ fn resolve_extends_path(origin_dir: &Path, extends: &str) -> Option<PathBuf> {
         let node_modules = directory.join("node_modules");
         // A symlinked node_modules must not turn an ancestor lookup into a
         // read outside that ancestor's tree.
-        if node_modules.exists()
+        if look::exists(&node_modules)
             && !canonical_or_normalized(&node_modules)
                 .starts_with(canonical_or_normalized(directory))
         {
@@ -506,7 +503,7 @@ fn resolve_extends_path(origin_dir: &Path, extends: &str) -> Option<PathBuf> {
 fn find_extends_candidate(base: &Path) -> Option<PathBuf> {
     extends_candidates(base)
         .into_iter()
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| look::is_file(&candidate))
         .map(|candidate| canonical_or_normalized(&candidate))
 }
 
@@ -534,11 +531,13 @@ fn find_package_extends_candidate(
             && canonical_or_normalized(&package_json)
                 .starts_with(canonical_or_normalized(node_modules))
         {
-            if let Ok(source) = fs::read_to_string(package_json) {
+            if let Ok(source) = look::read_to_string(package_json) {
                 if let Ok(value) = serde_json::from_str::<Value>(&source) {
                     if let Some(field) = string_field(&value, "tsconfig") {
-                        let target = package_dir.join(field);
-                        if let Some(found) = find_extends_candidate(&target) {
+                        let target = aft_base::network_share::join_from_file(&package_dir, field);
+                        if let Some(found) =
+                            target.and_then(|target| find_extends_candidate(&target))
+                        {
                             if found.starts_with(canonical_or_normalized(node_modules)) {
                                 return Some(found);
                             }

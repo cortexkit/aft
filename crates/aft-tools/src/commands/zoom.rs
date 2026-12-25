@@ -797,9 +797,12 @@ fn finalize_zoom_read_paths(
     }
 }
 
+/// The files a plugin leaves out after its own read rules refused them. An
+/// agent can't set this field.
 fn excluded_read_paths(req: &RawRequest) -> impl Iterator<Item = PathBuf> + '_ {
     req.params
         .get("_exclude_read_paths")
+        .filter(|_| crate::access_policy::called_by_plugin())
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
@@ -4387,6 +4390,7 @@ mod tests {
             .unwrap()
             .contains("PRIVATE_BODY"));
 
+        let _plugin = crate::access_policy::plugin_call_for_test();
         req.params["_exclude_read_paths"] = serde_json::json!([secret]);
         let filtered = handle_zoom(&req, &ctx);
         let denied = &filtered.data["targets"][0]["response"];
@@ -4510,6 +4514,7 @@ mod tests {
             .collect();
         assert_eq!(response.data["content_files"], serde_json::json!(expected));
 
+        let _plugin = crate::access_policy::plugin_call_for_test();
         request.params["_exclude_read_paths"] = serde_json::json!([secret]);
         let filtered = serde_json::to_value(handle_zoom(&request, ctx)).unwrap();
         assert_eq!(filtered["code"], "permission_denied", "{filtered}");

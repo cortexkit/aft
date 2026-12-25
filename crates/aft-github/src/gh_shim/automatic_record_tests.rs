@@ -326,6 +326,31 @@ fn a_shell_knows_the_bots_that_its_daemon_couldnt_write_yet() {
     unread(&computer, "damaged");
 }
 
+/// A shell writes a list without bots and with a high generation over the daemon's.
+/// The daemon knows better, and the shells it starts later must know it as well.
+#[test]
+fn a_list_that_a_shell_wrote_hides_no_bot_from_the_next_shell() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(5, &[REPO]));
+    let owners = for_root(computer.root());
+    let forged = r#"{"format_version":1,"generation":1000000,"repositories":{}}"#;
+    fs::write(computer.root().join(FILE_NAME), forged).unwrap();
+    let starts = |why: &str| {
+        let variables = shell_environment();
+        let value = variables.iter().find(|(name, _)| *name == UNWRITTEN_ENV);
+        let value = value.map(|(_, value)| OsString::from(value));
+        let _shell = Env::set(UNWRITTEN_ENV, value.as_deref());
+        unread(&computer, why);
+        assert_eq!(run_command(&comment_on("example/none")), untouched());
+    };
+    starts("before the daemon looks at the file");
+    owners.restore_file();
+    starts("after it looked");
+    computer.answers(list(5, &[REPO]));
+    starts("after a fresh answer");
+}
+
 /// The bot is always in one of the two files, but not always in the same.
 #[test]
 fn a_shell_never_misses_a_bot_that_moves_between_the_files() {
@@ -404,6 +429,38 @@ fn a_file_that_cant_be_read_may_hold_any_bot_until_the_next_answer() {
     }
 }
 
+/// The daemon looks at the files at each start of a command, while it holds the
+/// lock of its owners. A named pipe there must not keep it, and is replaced.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_in_place_of_a_file_is_replaced_without_waiting_for_it() {
+    let _lock = crate::test_env::process_env_lock();
+    for name in [FILE_NAME, KNOWN_FILE] {
+        let computer = Automatic::new();
+        let root = computer.root().to_path_buf();
+        let owners = process(&root);
+        reads(&owners, 3, &[REPO]);
+        let path = root.join(name);
+        let _ = fs::remove_file(&path);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        refused(&comment_on(REPO));
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            owners.restore_file();
+            reads(&owners, 4, &[REPO]);
+            done.send(owners).unwrap();
+        });
+        let owners = finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the daemon waits for the other end of a pipe");
+        assert!(owners.knows_a_bot());
+        let plain = fs::symlink_metadata(root.join(FILE_NAME)).unwrap();
+        assert!(plain.is_file(), "{name}");
+        refused(&comment_on(REPO));
+    }
+}
+
 /// A permission is given back, and only one of two processes knows it yet.
 #[test]
 fn a_bot_that_can_be_used_again_is_not_refused_for_good() {
@@ -432,10 +489,7 @@ fn a_bot_that_can_be_used_again_is_not_refused_for_good() {
     assert!(!refused(), "the answer that just came counts");
     two.restore_file();
     assert!(known::Bots::read(root).has(REPO));
-    assert!(
-        two.describe_first(std::time::Instant::now()),
-        "it asks again"
-    );
+    assert!(two.describe_due(std::time::Instant::now()), "it asks again");
     reads(&two, true);
     one.restore_file();
     assert!(!refused());

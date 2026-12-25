@@ -1,7 +1,7 @@
+use aft_base::network_share::look;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -355,6 +355,8 @@ struct Tier1MemoState<T> {
     lru: VecDeque<LruNode>,
     next_generation: u64,
     capacity: usize,
+    /// The bytes of the paths in `entries`, for the memory census.
+    path_bytes: usize,
 }
 
 impl<T> Default for Tier1MemoState<T> {
@@ -364,6 +366,7 @@ impl<T> Default for Tier1MemoState<T> {
             lru: VecDeque::new(),
             next_generation: 0,
             capacity: TIER1_FILE_MEMO_MAX_ENTRIES,
+            path_bytes: 0,
         }
     }
 }
@@ -372,15 +375,24 @@ impl<T> Tier1MemoState<T> {
     fn insert(&mut self, path: PathBuf, mut entry: Tier1MemoEntry<T>) {
         let generation = self.allocate_generation();
         entry.generation = generation;
-        self.entries.insert(path.clone(), entry);
+        let path_bytes = path.as_os_str().len();
+        if self.entries.insert(path.clone(), entry).is_none() {
+            self.path_bytes += path_bytes;
+        }
         self.lru.push_back(LruNode { path, generation });
         self.compact_lru_if_needed();
         self.evict_lru();
     }
 
     fn remove(&mut self, path: &Path) {
-        self.entries.remove(path);
+        self.remove_entry(path);
         self.compact_lru_if_needed();
+    }
+
+    fn remove_entry(&mut self, path: &Path) {
+        if self.entries.remove(path).is_some() {
+            self.path_bytes -= path.as_os_str().len();
+        }
     }
 
     fn touch(&mut self, path: &Path) {
@@ -453,7 +465,7 @@ impl<T> Tier1MemoState<T> {
                 .get(&node.path)
                 .is_some_and(|entry| entry.generation == node.generation)
             {
-                self.entries.remove(&node.path);
+                self.remove_entry(&node.path);
             }
         }
         self.compact_lru_if_needed();
@@ -493,9 +505,15 @@ impl<T> Tier1FileMemo<T> {
             .map(PathBuf::as_path)
             .collect::<HashSet<_>>();
         if let Ok(mut state) = self.state.lock() {
+            let mut gone = 0;
             state.entries.retain(|path, _| {
-                !path.starts_with(project_root) || live_paths.contains(path.as_path())
+                let kept = !path.starts_with(project_root) || live_paths.contains(path.as_path());
+                if !kept {
+                    gone += path.as_os_str().len();
+                }
+                kept
             });
+            state.path_bytes -= gone;
             // These memos are process-wide. Finishing a small checkout must
             // not evict the retained corpus of a concurrently scanned root.
             state.capacity = state
@@ -506,6 +524,33 @@ impl<T> Tier1FileMemo<T> {
             state.retain_live_lru_nodes();
             state.evict_lru();
         }
+    }
+}
+
+impl<T> Tier1FileMemo<T> {
+    /// What the memo holds for the memory census, without walking it: its
+    /// tables, and each path once in its entry, once for each place in the
+    /// order of use and `paths_in_value` times in the entry's value. What else
+    /// the values own is not counted. Never waits.
+    pub(crate) fn memory(&self, paths_in_value: usize) -> crate::memory::MemoryEstimate {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                return crate::memory::MemoryEstimate::busy();
+            }
+        };
+        let entries = state.entries.len();
+        let mean_path = state.path_bytes.checked_div(entries).unwrap_or(0);
+        let bytes = aft_store::heap::hash_table_bytes(
+            state.entries.capacity(),
+            size_of::<(PathBuf, Tier1MemoEntry<T>)>(),
+        ) + state.path_bytes * (1 + paths_in_value)
+            + state.lru.capacity() * size_of::<LruNode>()
+            + state.lru.len() * mean_path;
+        crate::memory::MemoryEstimate::partial(crate::memory::usize_to_u64(bytes))
+            .count("entries", entries)
+            .gap("values")
     }
 }
 
@@ -1986,14 +2031,14 @@ fn resolve_inspect_target(
     for _ in 0..5 {
         if let Some(generation) = read_inspect_pointer(inspect_dir, project_key) {
             let path = inspect_dir.join(&generation);
-            if path.is_file() {
+            if look::is_file(&path) {
                 return Some((path, Some(generation)));
             }
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
         let legacy = inspect_legacy_sqlite_path(inspect_dir, project_key);
-        return legacy.is_file().then_some((legacy, None));
+        return look::is_file(&legacy).then_some((legacy, None));
     }
     None
 }
@@ -2015,7 +2060,7 @@ fn inspect_legacy_sqlite_path(inspect_dir: &Path, project_key: &str) -> PathBuf 
 }
 
 fn read_inspect_pointer(inspect_dir: &Path, project_key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(inspect_pointer_path(inspect_dir, project_key)).ok()?;
+    let text = look::read_to_string(inspect_pointer_path(inspect_dir, project_key)).ok()?;
     let name = text.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -2048,7 +2093,7 @@ fn publish_inspect_pointer(
 }
 
 fn gc_old_inspect_generations(inspect_dir: &Path, project_key: &str, current: &str) {
-    let Ok(entries) = std::fs::read_dir(inspect_dir) else {
+    let Ok(entries) = look::read_dir(inspect_dir) else {
         return;
     };
     let prefix = format!("{project_key}.g");
@@ -2441,7 +2486,7 @@ fn visit_resolver_config_fingerprint_entries(
     mut visit: impl FnMut(&str, blake3::Hash),
 ) -> std::io::Result<()> {
     let manifest_root =
-        fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        look::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     for config in collect_resolver_config_dependency_files(project_root) {
         let relative_path = config
             .strip_prefix(&manifest_root)
@@ -2528,7 +2573,7 @@ fn walk_resolver_config_files(project_root: &Path) -> BTreeSet<PathBuf> {
     .filter_entry(move |entry| {
         #[cfg(any(test, feature = "test-support"))]
         super::walk_profile::entry();
-        if crate::search_index::is_nested_worktree_entry(entry, &worktrees) {
+        if crate::project_walk::walk_leaves_out(entry, &worktrees) {
             return false;
         }
         let name = entry.file_name().to_string_lossy();
@@ -2620,7 +2665,8 @@ fn resolve_resolver_config_extends(
     let config_dir = config.parent().unwrap_or(project_root);
     let spec_path = Path::new(spec);
     if spec_path.is_absolute() || spec.starts_with('.') {
-        return resolver_config_extends_target(&config_dir.join(spec_path))
+        return aft_base::network_share::join_from_file(config_dir, spec_path)
+            .and_then(|target| resolver_config_extends_target(&target))
             .map(ResolverConfigDependency::resolver_config)
             .into_iter()
             .collect();
@@ -2634,13 +2680,13 @@ fn node_modules_resolver_config_dependencies(
     project_root: &Path,
     spec: &str,
 ) -> Vec<ResolverConfigDependency> {
-    let boundary = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let config_dir = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let boundary = look::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let config_dir = look::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
     let enforce_project_boundary = config_dir.starts_with(&boundary);
     let is_bare_package = is_bare_package_extends_spec(spec);
     let mut dependencies = Vec::new();
     for ancestor in config_dir.ancestors() {
-        let ancestor = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        let ancestor = look::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
         if enforce_project_boundary && !ancestor.starts_with(&boundary) {
             break;
         }
@@ -2692,7 +2738,8 @@ fn package_json_resolver_config_dependencies(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("tsconfig.json");
-    if let Some(target) = resolver_config_extends_target(&package_root.join(selected_config)) {
+    let selected = aft_base::network_share::join_from_file(&package_root, selected_config);
+    if let Some(target) = selected.and_then(|base| resolver_config_extends_target(&base)) {
         dependencies.push(ResolverConfigDependency::resolver_config(target));
     }
 
@@ -2727,10 +2774,10 @@ fn resolver_config_extends_candidates(base: &Path) -> Vec<PathBuf> {
 }
 
 fn canonical_file_path(path: PathBuf) -> Option<PathBuf> {
-    if !path.is_file() {
+    if !look::is_file(&path) {
         return None;
     }
-    Some(fs::canonicalize(&path).unwrap_or(path))
+    Some(look::canonicalize(&path).unwrap_or(path))
 }
 
 fn update_manifest_fingerprint_hash(
@@ -2766,7 +2813,7 @@ fn relative_string(project_root: &Path, path: &Path) -> String {
     }
 
     if let (Ok(canonical_root), Ok(canonical_path)) =
-        (fs::canonicalize(project_root), fs::canonicalize(path))
+        (look::canonicalize(project_root), look::canonicalize(path))
     {
         if let Ok(relative) = canonical_path.strip_prefix(canonical_root) {
             return relative.to_string_lossy().to_string();
@@ -3209,6 +3256,44 @@ pub(crate) mod tests {
         })));
         ensure_cache_version(&mut conn, reader.project_key()).unwrap();
     }
+    /// The census reads the memo's figure without walking it, so the running
+    /// total has to follow every way an entry comes and goes.
+    #[test]
+    fn a_file_memos_memory_follows_its_entries() {
+        let memo = Tier1FileMemo::<usize>::default();
+        assert_eq!(memo.memory(0).estimated_bytes, Some(0));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        let entry = |value| Tier1MemoEntry {
+            freshness: SourceStamp::new(&metadata, blake3::hash(b"")),
+            value,
+            generation: 0,
+        };
+        let paths = (0..50)
+            .map(|index| PathBuf::from(format!("/root/src/file_{index}.rs")))
+            .collect::<Vec<_>>();
+        for path in paths.iter().chain(&paths[..10]) {
+            memo.state.lock().unwrap().insert(path.clone(), entry(1));
+        }
+        memo.state.lock().unwrap().remove(&paths[49]);
+        memo.state.lock().unwrap().remove(&paths[49]);
+        memo.prune_to_scope(Path::new("/root"), &paths[..20]);
+        let state = memo.state.lock().unwrap();
+        let expected = paths[..20].iter().map(|path| path.as_os_str().len());
+        assert_eq!(state.path_bytes, expected.sum::<usize>());
+        assert_eq!(state.entries.len(), 20);
+        assert_eq!(memo.memory(0).status, "busy", "the census never waits");
+        drop(state);
+        let [memory, with_paths] = [0, 1].map(|paths| memo.memory(paths));
+        assert_eq!(memory.counts["entries"], 20);
+        let bytes = memory.estimated_bytes.unwrap();
+        assert!(bytes > 20 * 100);
+        assert_eq!(
+            with_paths.estimated_bytes.unwrap() - bytes,
+            20 * "/root/src/file_0.rs".len() as u64 + 10
+        );
+    }
+
     #[test]
     fn audit05_memo_refresh_does_not_replace_a_newer_generation() {
         let temp = tempfile::tempdir().unwrap();

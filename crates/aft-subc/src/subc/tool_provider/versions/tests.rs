@@ -408,3 +408,47 @@ fn every_served_legacy_variant_and_permanent_view_is_in_the_history() {
         );
     }
 }
+
+/// `output.read/v1` tells a runner which tools open a saved tool output. A
+/// running session holds the pins from before the tag, so the tag must leave
+/// every pin as it was.
+#[test]
+fn the_output_read_tag_is_on_its_tools_and_in_no_pin() {
+    let tag = cortexkit_role_tool_provider::OUTPUT_READ_TOOL_TAG;
+    let mut marked = std::collections::BTreeSet::new();
+    for tool in current_pin_tools() {
+        let has_tag = tool.capabilities.iter().any(|entry| entry == tag);
+        assert_eq!(
+            has_tag,
+            matches!(tool.name.as_str(), "read" | "grep" | "bash"),
+            "{}",
+            tool.name
+        );
+        if has_tag {
+            marked.insert(tool.name.as_str());
+        }
+        let mut before = tool.clone();
+        before.capabilities.retain(|entry| entry != tag);
+        assert_eq!(
+            before.schema_pin().encode().unwrap(),
+            tool.schema_pin().encode().unwrap()
+        );
+    }
+    assert_eq!(marked.len(), 3);
+    for preset in CatalogPreset::ALL {
+        for served in served_tools(preset) {
+            let mut before = served.catalog.clone();
+            before.capabilities.retain(|entry| entry != tag);
+            let arguments = match before.name.as_str() {
+                "read" => json!({"path":"src/main.rs"}),
+                "grep" => json!({"pattern":"main"}),
+                "bash" => json!({"command":"true", "description":"Do nothing"}),
+                _ => continue,
+            };
+            let mut call = ToolCallRequest::new(&before.name, arguments);
+            call.preset = Some(preset.name().into());
+            call.schema_pin = Some(before.schema_pin().encode().unwrap());
+            admit(&call).unwrap();
+        }
+    }
+}
