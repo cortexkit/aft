@@ -321,10 +321,13 @@ impl Declarations {
                     std::fs::create_dir_all(parent)?;
                 }
                 let bytes = serde_json::to_vec(&roots)?;
+                // The replacement is atomic, but not forced to disk: the list
+                // names running processes, and none of them survives a power
+                // loss. A restarted AFT reads the new file without any sync.
                 crate::durability::atomic_write(
                     &path,
                     &bytes,
-                    crate::durability::AtomicWriteDurability::FileAndDirectory,
+                    crate::durability::AtomicWriteDurability::None,
                 )
             })
             .await;
@@ -994,6 +997,40 @@ mod tests {
         assert_eq!(batch.known, Some(vec![root]));
         reply.send(Ok(())).unwrap();
         connection.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_commands_replaces_the_saved_list_without_forcing_it_to_disk() {
+        // Durability events are recorded per thread, so all writes must run on
+        // the one blocking thread that the events are read from.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let storage = tempfile::tempdir().unwrap();
+                let hub = Arc::new(Declarations::default());
+                hub.load(storage.path());
+                hub.started(root(42), None);
+                let (connection, mut rx) = sender(&hub);
+                let (_, reply) = receive_after_persist(&mut rx, "send after the save").await;
+                reply.send(Ok(())).unwrap();
+                let events = tokio::task::spawn_blocking(crate::durability::take)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    events,
+                    [(
+                        crate::durability::EventKind::AtomicReplace,
+                        storage.path().join("agent-command-roots.json"),
+                    )],
+                    "the list is replaced once, with no sync of the file or its folder"
+                );
+                connection.stop().await;
+            });
     }
 
     #[cfg(unix)]
