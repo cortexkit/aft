@@ -260,16 +260,22 @@ jobs:
         run: bun run --cwd packages/aft-bridge build
       - name: Bun typecheck
         run: bun run typecheck
+      # The suites are independent and mostly wait for processes they start.
+      # The longest come first, so that none of them runs on alone at the end.
       - name: Source and workflow guards
         run: |
           python3 --version
-          python3 scripts/test-ci-rust-quality.py
+          python3 scripts/ci-run-parallel.py --jobs 4 <<'COMMANDS'
+          bash scripts/land-pr.test.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
+          bash scripts/train-push.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
+          python3 scripts/test-ci-rust-quality.py
           python3 -m unittest discover -s scripts/lib -p test_module_page.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
           python3 -m unittest discover -s scripts/telemetry -p test_mac_cost_gate.py -v
-          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
@@ -281,17 +287,16 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
           python3 -m unittest discover -s scripts/lib -p test_crates_publication.py -v
-          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v
           python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
-          bash scripts/train-push.test.sh
-          bash scripts/land-pr.test.sh
           bash scripts/release-ci-gate.test.sh
           bash scripts/lib/card-source-gate.test.sh
           bash scripts/lib/card-declaration.test.sh
           bash scripts/lib/ci-build-provenance.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
+          COMMANDS
       - name: Validate publication shapes and release notes
         run: |
           node scripts/validate-packages.mjs

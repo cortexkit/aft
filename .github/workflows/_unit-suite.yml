@@ -424,12 +424,17 @@ jobs:
       - name: Bun lint
         run: bun run lint
 
-      - name: CI workflow and stored-dependency invariant guards
+      # As in the pull request's checks: independent suites, the longest first.
+      - name: Workflow, merge queue and search contract guards
         run: |
+          python3 --version
+          python3 scripts/ci-run-parallel.py --jobs 4 <<'COMMANDS'
+          bash scripts/land-pr.test.sh
           python3 -m unittest discover -s scripts/lib -p test_workflow_gates.py -v
+          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_build_pi_changelog.py -v
           python3 -m unittest scripts.lib.test_ci_download_artifact -v
-          python3 -m unittest discover -s scripts/lib -p test_rust_gate_collection.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_macos_integration_archive.py -v
           python3 -m unittest discover -s scripts/lib -p test_macos_failure_diagnostics.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
@@ -441,19 +446,16 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
+          python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
+          bash scripts/release-ci-gate.test.sh
+          python3 -m unittest discover -s scripts/lib -p test_ci_run_parallel.py -v
+          COMMANDS
       - name: Nightly cost gate measurement checks
         run: |
           python3 scripts/telemetry/test_cpu_precision.py
           python3 scripts/telemetry/test_index_census_slow_lines.py
           scripts/telemetry/cost-gate.sh --self-test
-      - name: Merge queue workflow and search contracts
-        run: |
-          python3 --version
-          python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
-          python3 -m unittest discover -s scripts/lib -p test_landing_policy.py -v
-          python3 -m unittest discover -s scripts/lib -p test_docker_ci_images.py -v
-          bash scripts/land-pr.test.sh
-          bash scripts/release-ci-gate.test.sh
 
 
       # The publish job refuses a package.json shape this validator rejects,
