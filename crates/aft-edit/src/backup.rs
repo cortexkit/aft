@@ -21,7 +21,7 @@ mod bridge_fixture;
 mod capture_reads;
 #[cfg(test)]
 mod interrupted_step_tests;
-mod keys;
+pub mod keys;
 mod locks;
 use locks::*;
 pub mod latency;

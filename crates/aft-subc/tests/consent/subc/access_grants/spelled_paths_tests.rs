@@ -109,6 +109,13 @@ impl Project {
             call("undo", json!({}));
             assert_eq!(content(), before);
         }
+        // No tool gave the file the name that it was called by.
+        let names = std::fs::read_dir(real.parent().unwrap()).unwrap();
+        let names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+        assert!(
+            names.contains(&real.file_name().unwrap().into()),
+            "{names:?}"
+        );
     }
 }
 

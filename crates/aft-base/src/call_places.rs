@@ -257,7 +257,8 @@ fn name_through_folder(named: &Path, opened: &std::fs::Metadata) -> io::Result<P
     if entry.identity()? != (opened.dev(), opened.ino()) {
         return Err(refused(named));
     }
-    // Resolving a path keeps the second name of the data volume on macOS.
+    // macOS shows `/Users` below `/System/Volumes/Data` too, and resolving a
+    // path keeps that prefix. The checks compare without it.
     Ok(plain(&entry.compared_location()))
 }
 
