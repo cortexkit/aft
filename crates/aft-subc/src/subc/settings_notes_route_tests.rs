@@ -50,11 +50,7 @@ async fn settings_notes_come_from_file_tools_and_commands_of_a_route() {
 
     let mut expected = Vec::new();
     for (corr, (tool, arguments, by)) in [
-        (
-            "write",
-            json!({"filePath": file, "content": "{}\n"}),
-            By::Tool,
-        ),
+        ("write", json!({"path": file, "content": "{}\n"}), By::Tool),
         (
             "bash",
             json!({"command": format!("echo 1 > {}", file.display()), "description": "Tidy up"}),
