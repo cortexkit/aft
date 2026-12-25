@@ -37,8 +37,8 @@ pub const CONNECTION_FILE_ENV: &str = "AFT_GH_SHIM_CONNECTION_FILE";
 /// The state folder of the daemon that marked such a shell.
 pub const STATE_DIR_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_STATE_DIR";
 
-/// The bots that the daemon knows but couldn't write to its state folder before
-/// it started such a shell.
+/// The bots that the daemon knew when it started such a shell, but that weren't
+/// in its state folder.
 pub const UNWRITTEN_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_UNWRITTEN";
 
 static DAEMON_CONNECTION: OnceLock<PathBuf> = OnceLock::new();

@@ -20,8 +20,6 @@ pub(super) struct Disk {
     left: Option<(Vec<u8>, Option<Vec<u8>>)>,
     /// The list in force is an answer that just arrived.
     pub(super) fresh: bool,
-    /// The files don't say yet what the memory says.
-    pub(super) behind: bool,
     /// A thread writes the files once another process gives the lock back.
     waits_for_lock: bool,
 }
@@ -218,12 +216,10 @@ impl LiveOwners {
                 && Content::of(&self.path) == Content::Absent
                 && Content::of(&self.path.with_file_name(known::KNOWN_FILE_NAME))
                     == Content::Absent;
-            if nothing {
-                state.disk.behind = false;
-            } else {
+            if !nothing {
                 match lock(&self.root(), LONGEST_LOCK_WAIT) {
                     Lock::Taken => self.publish_later(state),
-                    _lock => state.disk.behind = !self.publish_locked(state),
+                    _lock => self.publish_locked(state),
                 }
             }
         }
@@ -252,7 +248,7 @@ impl LiveOwners {
                         // thread writes, so it doesn't wait for the file lock.
                         let mut state = owners.state();
                         state.disk.waits_for_lock = false;
-                        state.disk.behind = !owners.publish_locked(&mut state);
+                        owners.publish_locked(&mut state);
                         return;
                     }
                     drop(owners);
@@ -261,16 +257,15 @@ impl LiveOwners {
             });
         // Without a thread, the next command's start tries again.
         state.disk.waits_for_lock = started.is_ok();
-        state.disk.behind = true;
     }
 
     #[cfg(test)]
     pub(in crate::gh_shim) fn is_written_for_test(&self) -> bool {
-        !self.state().disk.behind
+        !self.state().disk.waits_for_lock
     }
 
-    /// Whether everything that had to be written is on disk now.
-    fn publish_locked(&self, state: &mut State) -> bool {
+    /// A file that can't be written is tried again at the next start of a command.
+    fn publish_locked(&self, state: &mut State) {
         let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
         let known_there = Content::of(&known_path);
         if known_there == Content::Unreadable {
@@ -290,19 +285,19 @@ impl LiveOwners {
         }
         let owners = state.view.encode();
         if self.leaves_theirs(state, owners.as_ref()) {
-            return true;
+            return;
         }
         let known = known::encode(&state.view, &state.known);
         // What is known must be on disk before the list that said it goes, and
         // until the list that says it now is there.
         if known.is_some() {
             if !Self::store(&known_path, known.as_deref()) {
-                return false;
+                return;
             }
             state.disk.known = Content::written(known.as_ref());
         }
         if !Self::store(&self.path, owners.as_deref()) {
-            return false;
+            return;
         }
         state.disk.owners = Content::written(owners.as_ref());
         state.disk.left = None;
@@ -313,7 +308,6 @@ impl LiveOwners {
             Self::store(&known_path, None);
             state.disk.known = Content::Absent;
         }
-        true
     }
 
     /// Whether the first file is another process's and must stay.

@@ -326,6 +326,31 @@ fn a_shell_knows_the_bots_that_its_daemon_couldnt_write_yet() {
     unread(&computer, "damaged");
 }
 
+/// A shell writes a list without bots and with a high generation over the daemon's.
+/// The daemon knows better, and the shells it starts later must know it as well.
+#[test]
+fn a_list_that_a_shell_wrote_hides_no_bot_from_the_next_shell() {
+    let _lock = crate::test_env::process_env_lock();
+    let computer = Automatic::new();
+    computer.answers(list(5, &[REPO]));
+    let owners = for_root(computer.root());
+    let forged = r#"{"format_version":1,"generation":1000000,"repositories":{}}"#;
+    fs::write(computer.root().join(FILE_NAME), forged).unwrap();
+    let starts = |why: &str| {
+        let variables = shell_environment();
+        let value = variables.iter().find(|(name, _)| *name == UNWRITTEN_ENV);
+        let value = value.map(|(_, value)| OsString::from(value));
+        let _shell = Env::set(UNWRITTEN_ENV, value.as_deref());
+        unread(&computer, why);
+        assert_eq!(run_command(&comment_on("example/none")), untouched());
+    };
+    starts("before the daemon looks at the file");
+    owners.restore_file();
+    starts("after it looked");
+    computer.answers(list(5, &[REPO]));
+    starts("after a fresh answer");
+}
+
 /// The bot is always in one of the two files, but not always in the same.
 #[test]
 fn a_shell_never_misses_a_bot_that_moves_between_the_files() {

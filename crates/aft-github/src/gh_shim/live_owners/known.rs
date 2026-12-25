@@ -157,8 +157,8 @@ pub(super) fn any(view: &OwnerView, known: &Known) -> bool {
         }
 }
 
-/// The bots that the daemon knew when it started a shell, but couldn't write to
-/// the files yet. The files count alone once they hold a newer list.
+/// The bots that the daemon knew when it started a shell, but that weren't in the
+/// files. The shell forgets them once the files hold a newer list.
 struct Unwritten {
     generation: u64,
     /// `None` stands for any repository.
@@ -205,14 +205,15 @@ impl Unwritten {
 
 impl LiveOwners {
     /// What a shell that starts now has to know beside the files, as the value
-    /// of [`UNWRITTEN_ENV`].
+    /// of [`UNWRITTEN_ENV`]. The files can lack a bot although this process wrote
+    /// them: a shell can put another list there, and its generation can be higher than
+    /// any real one. So every start compares them with the memory, and the value
+    /// carries the higher generation of both.
     pub(in crate::gh_shim) fn unwritten(&self) -> Option<String> {
         let state = self.state();
-        if !state.disk.behind {
-            return None;
-        }
         let bots = |(view, known)| Bots { view, known };
         let on_disk = bots(of_files(&files::Disk::load(self.path.parent()?)));
+        let generation = on_disk.generation();
         let on_disk: BTreeSet<_> = on_disk.names().collect();
         let mine = bots((state.view.clone(), state.known.clone()));
         let names: BTreeSet<_> = mine
@@ -226,7 +227,7 @@ impl LiveOwners {
         if names.len() > MAX_UNWRITTEN_NAMES {
             names = ANY_REPOSITORY.to_string();
         }
-        Some(format!("{} {names}", mine.generation()))
+        Some(format!("{} {names}", generation.max(mine.generation())))
     }
 }
 
