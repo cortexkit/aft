@@ -81,7 +81,7 @@ waits at most 250 ms for the answer; a later answer counts for the next command.
 A session without an agent asks only while no answer has come since AFT started,
 or while the list is missing, at most once a minute.
 
-Four limits remain:
+Five limits remain:
 
 - Until AFT has its first answer from Service Connections, commands run under
   your own GitHub login.
@@ -92,6 +92,10 @@ Four limits remain:
   under today's name. If GitHub doesn't answer, the write is refused.
 - The shim sees only the command line. What an extension sends to GitHub by
   itself outside a checkout with a bot goes out under your own login.
+- A login shell inside an agent's shell (`bash -lc`, `zsh -lc`) reads your
+  profile. If that puts another folder with a `gh` in front of the `PATH`, as
+  `brew shellenv` does, the login shell runs that `gh` under your own login. This
+  holds with `github.shim: true`, too.
 
 A shell or tool that AFT marks as a worker's never runs `gh` under your login. It
 reads and writes only as the bot. `gh auth git-credential` works when git calls
