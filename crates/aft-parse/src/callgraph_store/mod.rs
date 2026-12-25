@@ -10,6 +10,7 @@ use dispatch_type_hints::*;
 pub mod disk_facts;
 pub mod fact_answers;
 pub mod facts;
+mod file_surface;
 test_support_visibility! {
     mod go_dispatch;
 }
@@ -537,14 +538,7 @@ struct ResolvedRef {
     dependencies: BTreeSet<String>,
 }
 
-impl DbFileIndex {
-    /// The modules this file declares, each with the file it names.
-    pub fn declared_module_targets(&self) -> &HashMap<String, Option<String>> {
-        &self.declared_module_targets
-    }
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DbFileIndex {
     #[cfg(any(test, feature = "test-support"))]
     pub lang: Option<LangId>,
@@ -593,7 +587,7 @@ pub struct DbFileIndex {
     pub rust_scopes: Option<Arc<rust_scope::Scopes>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReexportIndex {
     #[cfg(any(test, feature = "test-support"))]
     pub target_file: Option<String>,
