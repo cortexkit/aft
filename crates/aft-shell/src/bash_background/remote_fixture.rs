@@ -848,11 +848,18 @@ pub async fn start_saved_term_ignoring_task(
 ) -> (String, u32) {
     let previous = registry();
     let pid_file = storage.join("term-ignoring-pid");
+    // Git Bash counts its processes itself; `$$` can be the number of an
+    // unrelated Windows process.
+    let own_pid = if cfg!(windows) {
+        "$(cat /proc/$$/winpid)"
+    } else {
+        "$$"
+    };
     let task = super::super::with_scope_spawn(Some(scope.clone()), || {
         previous.spawn_with_shell_in_slot(
             SpawnPlan::Unsandboxed,
             &format!(
-                "trap '' TERM; echo $$ > '{}'; while :; do /bin/sleep 0.05; done",
+                "trap '' TERM; echo {own_pid} > '{}'; while :; do /bin/sleep 0.05; done",
                 pid_file.display()
             ),
             crate::bash_background::BashShell::Bash,
