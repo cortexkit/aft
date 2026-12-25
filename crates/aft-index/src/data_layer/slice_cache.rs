@@ -10,8 +10,17 @@
 //! file again takes well under a millisecond for most files, so a bounded
 //! cache that keeps the recently used files of all checkouts costs little
 //! time and caps the memory.
+//!
+//! Worktrees of one repository store the same facts about most files, so a
+//! stored file is cached once for all of them, under its fragment's key: that
+//! key covers the file's content, its path and how it was resolved, which is
+//! all a decoded file is made of. An entry remembers which open sets of files
+//! used it and goes with the last of them, so closed checkouts leave nothing
+//! behind.
 
 use aft_store::cache::ByteLru;
+use aft_store::graph::FragmentKey;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,8 +32,8 @@ use super::slice::FileSlice;
 /// evicts as it goes rather than growing past it.
 pub(crate) const BUDGET_BYTES: usize = 256 << 20;
 
-/// A process-wide id for one opened set of stored call-graph files, so the
-/// files of a closed or replaced set are never served to another.
+/// A process-wide id for one opened set of call-graph files: the stored files
+/// of a publication, or the files one refresh resolved again.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub(crate) struct SourceToken(u64);
 
@@ -55,8 +64,40 @@ pub(crate) struct SliceCache {
     state: Mutex<State>,
 }
 
+/// What names a decoded file, together with its path.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Name {
+    /// A stored file: every set that names this fragment reads the same.
+    Stored(FragmentKey),
+    /// A file only this set holds, not stored yet.
+    Own(SourceToken),
+}
+
+impl Name {
+    fn of(source: SourceToken, fragment: Option<FragmentKey>) -> Self {
+        fragment.map_or(Self::Own(source), Self::Stored)
+    }
+}
+
+struct Cached {
+    slice: Arc<FileSlice>,
+    /// The open sets that used the file since it was cached. The cache's lock
+    /// guards it with the rest of the state.
+    users: RefCell<Vec<SourceToken>>,
+}
+
+impl Cached {
+    fn used_by(&self, source: SourceToken) -> Arc<FileSlice> {
+        let mut users = self.users.borrow_mut();
+        if !users.contains(&source) {
+            users.push(source);
+        }
+        Arc::clone(&self.slice)
+    }
+}
+
 struct State {
-    entries: ByteLru<(SourceToken, String), Arc<FileSlice>>,
+    entries: ByteLru<(Name, String), Cached>,
     hits: u64,
     misses: u64,
 }
@@ -79,11 +120,19 @@ impl SliceCache {
         }
     }
 
-    /// The cached slice of `path` in `source`, counted as a hit or a miss.
-    pub(crate) fn get(&self, source: SourceToken, path: &str) -> Option<Arc<FileSlice>> {
+    /// The cached slice of `path` for `source`, counted as a hit or a miss.
+    /// `fragment` is the key of the file's stored fragment, or `None` for a
+    /// file that is not stored, which no other set can share.
+    pub(crate) fn get(
+        &self,
+        source: SourceToken,
+        fragment: Option<FragmentKey>,
+        path: &str,
+    ) -> Option<Arc<FileSlice>> {
         let mut state = self.lock();
-        let key = (source, path.to_string());
-        let Some(slice) = state.entries.get(&key).cloned() else {
+        let key = (Name::of(source, fragment), path.to_string());
+        let cached = state.entries.get(&key).map(|cached| cached.used_by(source));
+        let Some(slice) = cached else {
             state.misses += 1;
             return None;
         };
@@ -98,6 +147,7 @@ impl SliceCache {
     pub(crate) fn insert(
         &self,
         source: SourceToken,
+        fragment: Option<FragmentKey>,
         path: &str,
         slice: Arc<FileSlice>,
     ) -> Arc<FileSlice> {
@@ -108,24 +158,33 @@ impl SliceCache {
                 + path.len()
         };
         let mut state = self.lock();
-        let key = (source, path.to_string());
+        let key = (Name::of(source, fragment), path.to_string());
         if let Some(cached) = state.entries.peek(&key) {
-            return Arc::clone(cached);
+            return cached.used_by(source);
         }
-        state.entries.insert(key, Arc::clone(&slice), bytes, |_| {});
+        let cached = Cached {
+            slice: Arc::clone(&slice),
+            users: RefCell::new(vec![source]),
+        };
+        state.entries.insert(key, cached, bytes, |_| {});
         slice
     }
 
-    /// Drops every file of `source`, so a closed set's memory is released
-    /// at once rather than waiting for eviction.
+    /// Notes that `source` is closed. The files only it used go at once rather
+    /// than waiting for eviction; one that another open set used stays.
     pub(crate) fn forget(&self, source: SourceToken) {
         let mut state = self.lock();
-        let doomed: Vec<(SourceToken, String)> = state
+        let doomed = state
             .entries
             .keys()
-            .filter(|(token, _)| *token == source)
+            .filter(|key| {
+                let cached = state.entries.peek(*key).expect("a listed key is cached");
+                let mut users = cached.users.borrow_mut();
+                users.retain(|user| *user != source);
+                users.is_empty()
+            })
             .cloned()
-            .collect();
+            .collect::<Vec<_>>();
         for key in doomed {
             state.entries.remove(&key);
         }
@@ -170,20 +229,20 @@ mod tests {
         let one = {
             let cache = SliceCache::new(usize::MAX);
             let token = SourceToken::next();
-            cache.insert(token, "a.rs", Arc::clone(&probe));
+            cache.insert(token, None, "a.rs", Arc::clone(&probe));
             cache.stats().unwrap().resident_bytes
         };
         // Room for two files, not three.
         let cache = SliceCache::new(one * 2 + one / 2);
         let token = SourceToken::next();
-        cache.insert(token, "a.rs", slice("a.rs"));
-        cache.insert(token, "b.rs", slice("b.rs"));
+        cache.insert(token, None, "a.rs", slice("a.rs"));
+        cache.insert(token, None, "b.rs", slice("b.rs"));
         // Using a.rs makes b.rs the oldest.
-        assert!(cache.get(token, "a.rs").is_some());
-        cache.insert(token, "c.rs", slice("c.rs"));
-        assert!(cache.get(token, "b.rs").is_none());
-        assert!(cache.get(token, "a.rs").is_some());
-        assert!(cache.get(token, "c.rs").is_some());
+        assert!(cache.get(token, None, "a.rs").is_some());
+        cache.insert(token, None, "c.rs", slice("c.rs"));
+        assert!(cache.get(token, None, "b.rs").is_none());
+        assert!(cache.get(token, None, "a.rs").is_some());
+        assert!(cache.get(token, None, "c.rs").is_some());
         let stats = cache.stats().unwrap();
         assert_eq!((stats.slices, stats.evictions), (2, 1));
         assert!(stats.resident_bytes <= stats.budget_bytes);
@@ -193,20 +252,58 @@ mod tests {
     fn forgetting_a_source_releases_only_its_files() {
         let cache = SliceCache::new(usize::MAX);
         let (first, second) = (SourceToken::next(), SourceToken::next());
-        cache.insert(first, "a.rs", slice("a.rs"));
-        cache.insert(second, "a.rs", slice("a.rs"));
+        cache.insert(first, None, "a.rs", slice("a.rs"));
+        cache.insert(second, None, "a.rs", slice("a.rs"));
         cache.forget(first);
-        assert!(cache.get(first, "a.rs").is_none());
-        assert!(cache.get(second, "a.rs").is_some());
+        assert!(cache.get(first, None, "a.rs").is_none());
+        assert!(cache.get(second, None, "a.rs").is_some());
         assert_eq!(cache.stats().unwrap().slices, 1);
+    }
+
+    fn fragment(number: u8) -> Option<FragmentKey> {
+        let digest = aft_store::ids::Digest128::from_bytes([number; 16]);
+        Some(FragmentKey::from_digest(digest))
+    }
+
+    #[test]
+    fn a_stored_file_is_cached_once_for_every_set_that_names_its_fragment() {
+        let cache = SliceCache::new(usize::MAX);
+        let (first, second) = (SourceToken::next(), SourceToken::next());
+        let kept = cache.insert(first, fragment(1), "a.rs", slice("a.rs"));
+        assert!(Arc::ptr_eq(
+            &kept,
+            &cache.get(second, fragment(1), "a.rs").unwrap()
+        ));
+        // Another resolution of the file, and another file, are others.
+        assert!(cache.get(second, fragment(2), "a.rs").is_none());
+        assert!(cache.get(second, fragment(1), "b.rs").is_none());
+        assert_eq!(cache.stats().unwrap().slices, 1);
+    }
+
+    #[test]
+    fn a_stored_file_goes_with_the_last_set_that_used_it() {
+        let cache = SliceCache::new(usize::MAX);
+        let sources: [SourceToken; 3] = std::array::from_fn(|_| SourceToken::next());
+        for source in sources {
+            cache.insert(source, fragment(1), "a.rs", slice("a.rs"));
+        }
+        cache.insert(sources[0], fragment(2), "b.rs", slice("b.rs"));
+        cache.forget(sources[0]);
+        assert_eq!(cache.stats().unwrap().slices, 1, "b.rs had one user");
+        cache.forget(sources[2]);
+        assert!(cache.get(sources[1], fragment(1), "a.rs").is_some());
+        cache.forget(sources[1]);
+        let stats = cache.stats().unwrap();
+        assert_eq!((stats.slices, stats.resident_bytes), (0, 0));
+        assert_eq!(stats.evictions, 0);
     }
 
     #[test]
     fn a_file_is_cached_once_per_source() {
         let cache = SliceCache::new(usize::MAX);
         let token = SourceToken::next();
-        let first = cache.insert(token, "a.rs", slice("a.rs"));
-        let second = cache.insert(token, "a.rs", slice("a.rs"));
+        let first = cache.insert(token, None, "a.rs", slice("a.rs"));
+        let second = cache.insert(token, None, "a.rs", slice("a.rs"));
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(cache.stats().unwrap().slices, 1);
     }

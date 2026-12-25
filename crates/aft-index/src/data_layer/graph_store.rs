@@ -939,7 +939,7 @@ pub struct StoredSlices {
     files: Vec<Located>,
     /// Where each fragment's file is in `files`, sorted by fragment.
     by_fragment: Vec<((u32, u32), u32)>,
-    /// This set's key in the process's shared cache of decoded files
+    /// What the process's shared cache of decoded files knows this set by
     /// ([`super::slice_cache`]), which bounds what all checkouts hold.
     token: super::slice_cache::SourceToken,
     failures: Mutex<Vec<String>>,
@@ -1416,13 +1416,14 @@ fn record_key_of(key: &str) -> Result<RecordKey, String> {
 
 impl SliceSource for StoredSlices {
     fn slice(&self, path: &str) -> Option<Arc<FileSlice>> {
+        let located = self.located(path)?;
         let cache = super::slice_cache::shared();
-        if let Some(slice) = cache.get(self.token, path) {
+        let fragment = Some(located.fragment_key);
+        if let Some(slice) = cache.get(self.token, fragment, path) {
             return Some(slice);
         }
-        let located = self.located(path)?;
         match self.load(path, located) {
-            Ok(slice) => Some(cache.insert(self.token, path, Arc::new(slice))),
+            Ok(slice) => Some(cache.insert(self.token, fragment, path, Arc::new(slice))),
             Err(error) => {
                 self.fail(format!("{path}: {error}"));
                 None
