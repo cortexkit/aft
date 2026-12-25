@@ -112,7 +112,9 @@ impl GroupEvidence {
     /// claim an exit the command made on its own.
     #[cfg(unix)]
     pub(super) fn leader_running(&self) -> bool {
-        self.identities.iter().any(|identity| {
+        self.owned_leader.is_some_and(|pid| {
+            i32::try_from(pid) == Ok(self.pgid) && super::super::process::child_running(pid)
+        }) || self.identities.iter().any(|identity| {
             i32::try_from(identity.pid) == Ok(self.pgid)
                 && super::super::process::is_running_in_group(identity, self.pgid)
                 && !super::super::process::has_exited(identity.pid)
@@ -1007,11 +1009,17 @@ pub(super) fn polling_as_kill() -> bool {
 /// without the task's state lock (listing a group can be slow): the leader is
 /// still running then, so it proves the group, and the members listed then
 /// prove it after the leader is gone. The caller re-checks the leader under
-/// the lock before the hangup.
+/// the lock before the hangup. `leader_unreaped` says that the leader is a child
+/// of this process whose exit nobody has seen. That proves it also where the
+/// system hides it from `/proc`, as it can hide the sandbox launcher.
 #[cfg(unix)]
-pub(super) fn pty_evidence_before_hangup(metadata: &PersistedTask) -> Option<GroupEvidence> {
+pub(super) fn pty_evidence_before_hangup(
+    metadata: &PersistedTask,
+    leader_unreaped: bool,
+) -> Option<GroupEvidence> {
     let pgid = metadata.pgid?;
-    let mut evidence = GroupEvidence::for_task(metadata, pgid, None);
+    let leader = metadata.child_pid.filter(|_| leader_unreaped);
+    let mut evidence = GroupEvidence::for_task(metadata, pgid, leader);
     evidence.remember_members();
     Some(evidence)
 }

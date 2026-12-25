@@ -189,7 +189,7 @@ impl BgTaskRegistry {
         let survivors_at_exit = should_sample
             && self
                 .sample_task_process_group(task)
-                .is_some_and(|listing| !listing.is_clean());
+                .is_some_and(|listing| !listing.shows_no_survivor());
         if !survivors_at_exit {
             if self.defer_watchdog_display(task, emit_frame, token_policy) {
                 return Ok(());
@@ -216,7 +216,10 @@ impl BgTaskRegistry {
                         task.task_id
                     );
                 }
-                if settled.as_ref().is_some_and(|listing| !listing.is_clean()) {
+                if settled
+                    .as_ref()
+                    .is_some_and(|listing| !listing.shows_no_survivor())
+                {
                     std::thread::sleep(Duration::from_millis(1_700));
                     let _ = registry.sample_task_process_group(&task);
                 }

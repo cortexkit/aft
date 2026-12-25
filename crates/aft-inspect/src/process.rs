@@ -53,6 +53,9 @@ pub struct GroupListing {
     /// The group may have members the listing could not see or read, so
     /// `members` may be only part of it.
     pub incomplete: bool,
+    /// How many members look like AFT's sandbox launcher and are therefore not in
+    /// `members`. They still run, so a group that has one hasn't ended.
+    pub launchers: usize,
     /// The identities of every member found, not only the ones in `members`, and
     /// also of the sandbox launcher's own processes, which `members` leaves out,
     /// up to [`GROUP_IDENTITY_CAP`]. A later kill uses them to recognise the
@@ -89,6 +92,7 @@ impl GroupListing {
             members: Vec::new(),
             omitted: 0,
             incomplete: false,
+            launchers: 0,
             identities: Vec::new(),
             identities_truncated: false,
         }
@@ -96,6 +100,13 @@ impl GroupListing {
 
     /// The group has no live member and the listing saw every process.
     pub fn is_clean(&self) -> bool {
+        self.launchers == 0 && self.shows_no_survivor()
+    }
+
+    /// The command left nothing behind that its reader should hear of. Decide with
+    /// [`Self::is_clean`] whether a kill or a cleanup is done: any program can give
+    /// itself the launcher's arguments.
+    pub fn shows_no_survivor(&self) -> bool {
         self.members.is_empty() && self.omitted == 0 && !self.incomplete
     }
 }
@@ -542,6 +553,7 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
     });
     if let GroupWalk::Listed(listing) = &mut walk {
         // They prove the group as well as the command's own processes do.
+        listing.launchers = launchers.len();
         let room = GROUP_IDENTITY_CAP.saturating_sub(listing.identities.len());
         let launchers = launchers.into_iter().take(room);
         listing
@@ -554,8 +566,9 @@ fn linux_group_walk(pgid: i32, describe: bool) -> Result<GroupWalk, LiveDescenda
 /// Whether a process is AFT's sandbox launcher and not a program of the command.
 /// Without bubblewrap a part of it stays in the command's group to make the
 /// command's connections, until the last program that has them has ended. It is
-/// never what the command left behind. A program of the command that takes these
-/// arguments is only missing from the list that the agent reads.
+/// never what the command left behind. A program of the command can take these
+/// arguments too, so this decides only what a report names, never whether a kill
+/// is done.
 #[cfg(target_os = "linux")]
 fn linux_is_sandbox_launcher(pid: u32) -> bool {
     use std::io::Read as _;
@@ -593,6 +606,7 @@ fn group_listing<C>(
         members,
         omitted,
         incomplete,
+        launchers: 0,
         identities,
         identities_truncated,
     })
@@ -1155,6 +1169,25 @@ pub fn child_unreaped(pid: u32) -> bool {
     }
 }
 
+/// Whether `pid` is a child of this process that still runs. Unlike a look into
+/// `/proc`, this also sees a child that the system hides there: with the mount
+/// option `hidepid`, one that forbids others to read its memory.
+#[cfg(unix)]
+pub fn child_running(pid: u32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `info` is a valid buffer, zeroed before the call. The kernel leaves
+    // the process number in it zero if the child hasn't exited.
+    unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        ) == 0
+            && info.assume_init().si_pid() == 0
+    }
+}
+
 /// How many of `identities` are still the same running processes but no
 /// longer in process group `pgid`: processes recorded for a task that a
 /// signal to that group did not reach.
@@ -1469,10 +1502,6 @@ fn lifecycle_empty_group_avoids_proc_scan() {
     );
 }
 
-/// A stale reading of a process that has exited is recognised by its zombie
-/// state, which is what keeps a kill from waiting for a process that is
-/// already gone. The helper it needs reads `kinfo_proc`, so it lives in a
-/// module of its own that is left out on other targets.
 /// Without bubblewrap, a part of the sandbox launcher outlives the command for a
 /// moment, and for as long as a program that the command has left behind.
 #[cfg(all(test, target_os = "linux"))]
@@ -1505,7 +1534,8 @@ fn the_sandbox_launcher_proves_the_group_but_is_no_survivor() {
         let mut child = start(script);
         let pgid = child.id() as i32;
         let listing = listed(pgid, members);
-        assert_eq!(listing.is_clean(), members == 0, "{listing:?}");
+        assert_eq!(listing.shows_no_survivor(), members == 0, "{listing:?}");
+        assert!(!listing.is_clean() && !group_exited(pgid), "{listing:?}");
         assert!(!listing.incomplete, "{listing:?}");
         assert!(listing.members.iter().all(|member| member.comm == "sleep"));
         // SAFETY: the group belongs to the child, which hasn't been waited for.
@@ -1514,6 +1544,10 @@ fn the_sandbox_launcher_proves_the_group_but_is_no_survivor() {
     }
 }
 
+/// A stale reading of a process that has exited is recognised by its zombie
+/// state, which is what keeps a kill from waiting for a process that is
+/// already gone. The helper it needs reads `kinfo_proc`, so it lives in a
+/// module of its own that is left out on other targets.
 #[cfg(all(test, target_os = "macos"))]
 mod macos_zombie_tests {
     use super::*;
