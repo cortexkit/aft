@@ -106,6 +106,8 @@ pub struct PipeIo<'a> {
     pub stderr: &'a File,
     pub exit: RawFd,
     pub failure: RawFd,
+    /// Gets the number after the failure marker's in the child, if there is one.
+    pub channel: Option<RawFd>,
 }
 
 type AddChdir =
@@ -180,6 +182,7 @@ fn discover() -> SpawnBackend {
             stderr: &null,
             exit: null.as_raw_fd(),
             failure: null.as_raw_fd(),
+            channel: None,
         },
         functions,
     )
@@ -574,6 +577,7 @@ fn spawn_native(
             io.failure,
         ]
         .into_iter()
+        .chain(io.channel)
         .map(high_copy)
         .collect::<io::Result<Vec<_>>>()?;
         for (target, source) in sources.iter().enumerate() {
@@ -585,7 +589,10 @@ fn spawn_native(
         }
         check((functions.chdir)(&mut actions.0, cwd.as_ptr()))?;
         #[cfg(not(target_os = "macos"))]
-        check((functions.closefrom)(&mut actions.0, 5))?;
+        check((functions.closefrom)(
+            &mut actions.0,
+            sources.len() as RawFd,
+        ))?;
         let mut pid = 0;
         let mut spawn = || {
             crate::process_spawn::posix_spawn(
@@ -643,6 +650,7 @@ mod tests {
                 stderr: &files[1],
                 exit: files[2].as_raw_fd(),
                 failure: files[3].as_raw_fd(),
+                channel: None,
             },
         )
         .unwrap_or_else(|| panic!("modern libc required for native tests: {}", health()))
@@ -869,6 +877,7 @@ mod tests {
                     stderr: &file,
                     exit: file.as_raw_fd(),
                     failure: file.as_raw_fd(),
+                    channel: None,
                 },
             )
             .unwrap()

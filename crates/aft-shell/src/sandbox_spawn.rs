@@ -1625,7 +1625,7 @@ fn build_native_profile(
             #[cfg(target_os = "linux")]
             {
                 enter_profile_step(ProfileStep::Backend);
-                linux_mount_policy::permissive(&mut profile, ctx, &home)?;
+                linux_mount_policy::permissive(&mut profile, ctx, &home, &project_roots)?;
             }
             enter_profile_step(ProfileStep::Credentials);
             add_credential_floor(&mut profile, &env_home, &project_roots)?;
@@ -4901,7 +4901,7 @@ pub(crate) fn spawn_detached_for_plan(
     // Old libcs cannot express the session/fd contract through file actions.
     // Keep their existing fork path rather than weaken isolation or break bash.
     crate::bash_background::process::start_new_session(command);
-    apply_marker_fd_allowlist(command, io.exit, io.failure).map_err(std::io::Error::other)?;
+    apply_pipe_io_fds(command, io).map_err(std::io::Error::other)?;
     command
         .stdin(if io.gated_stdin {
             std::process::Stdio::piped()

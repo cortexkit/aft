@@ -219,6 +219,29 @@ pub struct LinuxMountPolicy {
     /// refuses an included configuration file whose owner is unknown in the sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_owned_files: Vec<PathBuf>,
+    /// Decides which local sockets the command reaches where bubblewrap is missing.
+    #[serde(default, skip_serializing_if = "LocalSocketFolders::is_empty")]
+    pub local_sockets: LocalSocketFolders,
+}
+
+/// Folders that decide which local sockets a Linux command without bubblewrap may
+/// connect to. The launcher adds the task's own folder and sockets to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSocketFolders {
+    /// The call's project folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<PathBuf>,
+    /// The person's home folder. Many programs keep their sockets in it, so it is
+    /// never opened as a whole, even if it is the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
+}
+
+impl LocalSocketFolders {
+    fn is_empty(&self) -> bool {
+        self.projects.is_empty() && self.home.is_none()
+    }
 }
 
 /// The daemon's values of the two variables that place a Linux session bus.

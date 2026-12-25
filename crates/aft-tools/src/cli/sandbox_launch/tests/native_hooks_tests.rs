@@ -195,6 +195,31 @@ fn fallback_hooks_report_strict_lines_for_both_causes() {
     }
 }
 
+#[test]
+fn the_list_of_local_sockets_is_reported_and_closes_the_session_bus() {
+    let root = tempfile::tempdir().unwrap();
+    for mode in [
+        SandboxMode::Credentials,
+        SandboxMode::Standard,
+        SandboxMode::Strict,
+    ] {
+        let aft = profile(root.path(), mode, true);
+        let shared = translated(&aft);
+        let mut hooks = hooks(&aft, Vec::new());
+        hooks.report(&LaunchEvent::LandlockReport {
+            profile: &shared,
+            effective_abi: 6,
+            required_abi: 1,
+            unenforced: &[],
+        });
+        hooks.report(&LaunchEvent::LocalSockets { served: true });
+        let lines = hooks.reports.lines();
+        assert!(!lines[0].contains("session_dbus_keyring"), "{lines:?}");
+        assert_eq!(lines[1..], ["sandbox-launch: local_sockets=served"]);
+    }
+    assert!(reports::local_sockets_line(false).contains("local_sockets=closed (kernel.yama"));
+}
+
 fn marker_args(root: &Path) -> (LaunchArgs, PathBuf, PathBuf, File) {
     let marker = root.join("marker");
     let fd_path = root.join("fd");

@@ -157,6 +157,9 @@ pub(super) fn spawn_detached_child(
             super::super::process::PAYLOAD_WRAPPER_ENV,
             &payload.wrapper_text,
         );
+        // Closes here with the end of this function. The runtime keeps its own until
+        // the command has started.
+        let agent_channel = spawn_plan.agent_channel();
         let child = super::super::start_error::or_injected(|| {
             crate::sandbox_spawn::spawn_detached_for_plan(
                 spawn_plan,
@@ -168,6 +171,7 @@ pub(super) fn spawn_detached_child(
                     stderr: &stderr,
                     exit: exit.as_raw_fd(),
                     failure: failure.as_raw_fd(),
+                    channel: agent_channel.as_ref().map(AsRawFd::as_raw_fd),
                 },
             )
         })

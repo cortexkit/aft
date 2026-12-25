@@ -13,7 +13,7 @@ use super::{
     worker_reads::{grant_worker_pool_reads, worker_cargo_configs, worker_target_roots},
 };
 #[cfg(target_os = "linux")]
-use crate::sandbox_profile::{LinuxMountPolicy, LoginSession};
+use crate::sandbox_profile::{LinuxMountPolicy, LocalSocketFolders, LoginSession};
 use crate::{
     bash_background::profile_steps::{enter_profile_step, ProfileStep},
     config::SandboxMode,
@@ -96,6 +96,7 @@ pub(super) fn permissive(
     profile: &mut SandboxProfile,
     ctx: &dyn SandboxHost,
     home: &Path,
+    project_roots: &[PathBuf],
 ) -> Result<(), String> {
     let (nested, deferred_read_only) = super::protected_folders::split_mounts(profile);
     let mut mounts = if profile.mode == SandboxMode::Credentials {
@@ -116,6 +117,7 @@ pub(super) fn permissive(
     };
     mounts.login_session = Some(LoginSession::from_env());
     mounts.user_owned_files = system_ssh_config::included_files();
+    mounts.local_sockets = local_socket_folders(home, project_roots);
     profile.linux_mounts = Some(mounts);
     Ok(())
 }
@@ -147,9 +149,18 @@ pub(super) fn strict(
         read_only,
         login_session: Some(LoginSession::from_env()),
         user_owned_files: system_ssh_config::included_files(),
+        local_sockets: local_socket_folders(home, project_roots),
         ..Default::default()
     });
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn local_socket_folders(home: &Path, project_roots: &[PathBuf]) -> LocalSocketFolders {
+    LocalSocketFolders {
+        projects: project_roots.to_vec(),
+        home: Some(home.to_path_buf()),
+    }
 }
 
 /// Close the session's task store to a Strict command, and open what the

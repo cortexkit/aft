@@ -54,6 +54,55 @@ pub(crate) fn apply_marker_fd_allowlist(
     Ok((CHILD_EXIT_FD, CHILD_FAILURE_FD))
 }
 
+/// The number of a sandbox launcher's channel to the call's SSH agent.
+pub(crate) const CHILD_CHANNEL_FD: RawFd = 5;
+
+/// [`apply_marker_fd_allowlist`] for everything that a piped command inherits.
+pub(super) fn apply_pipe_io_fds(
+    command: &mut Command,
+    io: &crate::posix_spawn::PipeIo<'_>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    apply_marker_fd_allowlist(command, io.exit, io.failure)?;
+    let Some(channel) = io.channel else {
+        return Ok(());
+    };
+    // This process holds the number for its whole life, like those below it, so that
+    // no channel of `Command::spawn` can get it and be overwritten in the child.
+    static RESERVED: Mutex<Option<OwnedFd>> = Mutex::new(None);
+    let mut reserved = RESERVED.lock().unwrap_or_else(PoisonError::into_inner);
+    if reserved.is_none() {
+        // Opened close-on-exec, and so is its copy.
+        let null = OwnedFd::from(File::open("/dev/null").map_err(|error| error.to_string())?);
+        // SAFETY: the call takes the lowest free number from this one on, so it
+        // replaces nothing, and its result is checked.
+        let copy =
+            unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, CHILD_CHANNEL_FD) };
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: this descriptor is new and has no other owner.
+        let copy = unsafe { OwnedFd::from_raw_fd(copy) };
+        *reserved = [null, copy]
+            .into_iter()
+            .find(|fd| fd.as_raw_fd() == CHILD_CHANNEL_FD);
+    }
+    drop(reserved);
+    // SAFETY: the closure uses only calls that are allowed between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            // The original can have the target's number itself.
+            let copy = libc::fcntl(channel, libc::F_DUPFD_CLOEXEC, CHILD_CHANNEL_FD + 1);
+            if copy < 0 || libc::dup2(copy, CHILD_CHANNEL_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
 /// Descriptors this process holds open, for its whole life, on the fixed low
 /// descriptors `CHILD_EXIT_FD` (3) and `CHILD_FAILURE_FD` (4).
 ///

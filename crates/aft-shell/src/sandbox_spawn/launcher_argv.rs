@@ -96,6 +96,12 @@ exit "$code""#,
         OsString::from(failure_fd.to_string()),
     ];
     wrapped.extend(report_option);
+    if prepared.is_some_and(|task| task.agent_channel(profile).is_some()) {
+        wrapped.extend([
+            OsString::from("--agent-channel-fd"),
+            OsString::from(super::CHILD_CHANNEL_FD.to_string()),
+        ]);
+    }
     #[cfg(feature = "test-timing-hooks")]
     if let Some(gate) = std::env::var_os("AFT_TEST_SANDBOX_START_GATE") {
         wrapped.extend([OsString::from("--test-start-gate"), gate]);
