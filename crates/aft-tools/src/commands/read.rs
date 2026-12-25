@@ -14,10 +14,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::codecs::{gif::GifEncoder, jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ExtendedColorType, GenericImageView, ImageDecoder, ImageEncoder};
+use image::{DynamicImage, GenericImageView, ImageDecoder};
 use serde_json::Value;
 
 use crate::context::AppContext;
@@ -29,6 +28,10 @@ use crate::github_read::{
 use crate::protocol::{RawRequest, Response};
 use crate::response_finalize::{DispatchOutcome, PendingResponse};
 
+use image_encode::{
+    caller_is_broca, encode_fitted_image, encode_jpeg, encode_resized_image, image_is_opaque,
+};
+mod image_encode;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
@@ -538,6 +541,9 @@ fn process_image_with_budget_timeout(
     let (tx, rx) = crossbeam_channel::bounded(1);
     #[cfg(test)]
     let hold = HOLD_IMAGE_DECODER.take();
+    // The route's task identity is thread-local, so ask who the caller is here
+    // and carry only the answer onto the image worker thread.
+    let allow_webp = caller_is_broca();
     // The worker owns admission until decoding actually ends, including after a
     // caller timeout.
     let spawned = std::thread::Builder::new()
@@ -551,8 +557,10 @@ fn process_image_with_budget_timeout(
                 let _ = release.recv();
             }
             let result = match budget {
-                Some(budget) => process_image_fitting(raw_bytes, kind, budget, deadline),
-                None => process_image(raw_bytes, kind),
+                Some(budget) => {
+                    process_image_fitting(raw_bytes, kind, budget, deadline, allow_webp)
+                }
+                None => process_image(raw_bytes, kind, allow_webp),
             };
             let _ = tx.send(result);
         });
@@ -580,39 +588,12 @@ fn process_image_with_budget_timeout(
     .map_err(ImageReadError::Omitted)
 }
 
-fn image_is_opaque(image: &DynamicImage) -> bool {
-    match image {
-        DynamicImage::ImageLumaA8(image) => image.pixels().all(|pixel| pixel.0[1] == u8::MAX),
-        DynamicImage::ImageRgba8(image) => image.pixels().all(|pixel| pixel.0[3] == u8::MAX),
-        DynamicImage::ImageLumaA16(image) => image.pixels().all(|pixel| pixel.0[1] == u16::MAX),
-        DynamicImage::ImageRgba16(image) => image.pixels().all(|pixel| pixel.0[3] == u16::MAX),
-        DynamicImage::ImageRgba32F(image) => image.pixels().all(|pixel| pixel.0[3] == 1.0),
-        _ => !image.color().has_alpha(),
-    }
-}
-
-fn encode_fitted_image(
-    image: &DynamicImage,
-    kind: ImageKind,
-    allow_lossy: bool,
-) -> Result<(Vec<u8>, &'static str), String> {
-    if kind == ImageKind::Jpeg && allow_lossy {
-        return encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime()));
-    }
-    // PNG retains alpha (including 16-bit alpha); GIF palette conversion and
-    // JPEG's RGB conversion cannot be used for transparent fitted images.
-    let mut output = Cursor::new(Vec::new());
-    image
-        .write_to(&mut output, image::ImageFormat::Png)
-        .map_err(format_image_processing_error)?;
-    Ok((output.into_inner(), ImageKind::Png.mime()))
-}
-
 fn process_image_fitting(
     raw_bytes: Vec<u8>,
     kind: ImageKind,
     budget: usize,
     deadline: Instant,
+    allow_webp: bool,
 ) -> Result<ProcessedImage, String> {
     if Instant::now() >= deadline {
         return Err("image processing timed out while fitting reply".into());
@@ -661,7 +642,7 @@ fn process_image_fitting(
         decoded
     };
     let mut result = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
-        let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy)?;
+        let (bytes, mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp)?;
         ProcessedImage {
             bytes,
             mime,
@@ -715,7 +696,7 @@ fn process_image_fitting(
         if Instant::now() >= deadline {
             return Err("image processing timed out while fitting reply".into());
         }
-        let (mut bytes, mut mime) = encode_fitted_image(&current, kind, allow_lossy)?;
+        let (mut bytes, mut mime) = encode_fitted_image(&current, kind, allow_lossy, allow_webp)?;
         if mime != ImageKind::Jpeg.mime()
             && base64_len(bytes.len()).is_none_or(|bytes| bytes > budget)
             && allow_lossy
@@ -756,7 +737,11 @@ fn image_decode_limits() -> image::Limits {
     limits
 }
 
-fn process_image(raw_bytes: Vec<u8>, kind: ImageKind) -> Result<ProcessedImage, String> {
+fn process_image(
+    raw_bytes: Vec<u8>,
+    kind: ImageKind,
+    allow_webp: bool,
+) -> Result<ProcessedImage, String> {
     let source_mime = kind.mime();
     let mut reader =
         image::ImageReader::with_format(Cursor::new(raw_bytes.as_slice()), kind.format());
@@ -793,7 +778,7 @@ fn process_image(raw_bytes: Vec<u8>, kind: ImageKind) -> Result<ProcessedImage, 
     let (oriented_width, oriented_height) = decoded.dimensions();
     let (target_width, target_height) = resized_dimensions(oriented_width, oriented_height);
     let resized = decoded.resize_exact(target_width, target_height, FilterType::Lanczos3);
-    let (bytes, mime) = encode_resized_image(&resized, kind)?;
+    let (bytes, mime) = encode_resized_image(&resized, kind, allow_webp)?;
 
     Ok(ProcessedImage {
         bytes,
@@ -822,73 +807,6 @@ fn resized_dimensions(width: u32, height: u32) -> (u32, u32) {
     let target_width = ((width as f64 * scale).round() as u32).max(1);
     let target_height = ((height as f64 * scale).round() as u32).max(1);
     (target_width, target_height)
-}
-
-fn encode_resized_image(
-    image: &DynamicImage,
-    kind: ImageKind,
-) -> Result<(Vec<u8>, &'static str), String> {
-    match kind {
-        ImageKind::Png => encode_png(image).map(|bytes| (bytes, ImageKind::Png.mime())),
-        ImageKind::Jpeg => encode_jpeg(image).map(|bytes| (bytes, ImageKind::Jpeg.mime())),
-        ImageKind::Gif => encode_gif(image).map(|bytes| (bytes, ImageKind::Gif.mime())),
-        ImageKind::WebP => {
-            let mut candidates = Vec::new();
-            if let Ok(bytes) = encode_webp_lossless(image) {
-                candidates.push((bytes, ImageKind::WebP.mime()));
-            }
-            if let Ok(bytes) = encode_png(image) {
-                candidates.push((bytes, ImageKind::Png.mime()));
-            }
-            if let Ok(bytes) = encode_jpeg(image) {
-                candidates.push((bytes, ImageKind::Jpeg.mime()));
-            }
-            candidates
-                .into_iter()
-                .min_by_key(|(bytes, _)| bytes.len())
-                .ok_or_else(|| "image encode failed: no WebP resize encoder succeeded".to_string())
-        }
-    }
-}
-
-fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let mut output = Vec::new();
-    PngEncoder::new(&mut output)
-        .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
-        .map_err(|err| format!("image encode failed: {err}"))?;
-    Ok(output)
-}
-
-fn encode_jpeg(image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let rgb = image.to_rgb8();
-    let (width, height) = rgb.dimensions();
-    let mut output = Vec::new();
-    JpegEncoder::new_with_quality(&mut output, 85)
-        .write_image(rgb.as_raw(), width, height, ExtendedColorType::Rgb8)
-        .map_err(|err| format!("image encode failed: {err}"))?;
-    Ok(output)
-}
-
-fn encode_gif(image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let mut output = Vec::new();
-    GifEncoder::new(&mut output)
-        .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
-        .map_err(|err| format!("image encode failed: {err}"))?;
-    Ok(output)
-}
-
-fn encode_webp_lossless(image: &DynamicImage) -> Result<Vec<u8>, String> {
-    let rgba = image.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let mut output = Vec::new();
-    WebPEncoder::new_lossless(&mut output)
-        .write_image(rgba.as_raw(), width, height, ExtendedColorType::Rgba8)
-        .map_err(|err| format!("image encode failed: {err}"))?;
-    Ok(output)
 }
 
 fn is_animated_image(bytes: &[u8], kind: ImageKind) -> bool {
@@ -3382,6 +3300,7 @@ mod tests {
             serde_json::json!([".aft-flush-not-private", "visible.rs"])
         );
     }
+    use super::image_encode::{encode_gif, encode_png, encode_webp_lossless};
     use super::*;
     use std::path::{Path, PathBuf};
 
@@ -3751,7 +3670,7 @@ mod tests {
     /// Image decoding admits at most `MAX_IMAGE_DECODERS` process-wide. Tests
     /// that decode images run serially so a parallel test holding the slots
     /// cannot turn an expected attachment into a capacity omission.
-    fn image_decoder_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn image_decoder_test_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4361,9 +4280,22 @@ mod tests {
     fn oversized_image_after_resize_is_omitted_with_reason() {
         let _decoder_guard = image_decoder_test_guard();
         let temp = tempfile::tempdir().expect("tempdir");
-        let noisy = rgba_image(1536, 1536, true);
-        let bytes = encode_png(&noisy).unwrap();
-        let path = write_fixture(temp.path(), "noisy.png", &bytes);
+        // An opaque 8-bit PNG shrunk to 1024 now drops alpha and fits under the
+        // inline base64 cap. Incompressible 16-bit samples keep all 16 bits in
+        // PNG and still exceed that cap after resizing to 1024.
+        let mut state = 0x1234_5678u32;
+        let noisy = image::ImageBuffer::from_fn(1536, 1536, |_, _| {
+            let mut channel = || {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 16) as u16
+            };
+            image::Rgb([channel(), channel(), channel()])
+        });
+        let mut encoded = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb16(noisy)
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let path = write_fixture(temp.path(), "noisy.png", &encoded.into_inner());
 
         let response = read_response(temp.path(), &path, json!({}));
 
