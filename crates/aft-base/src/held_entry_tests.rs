@@ -132,6 +132,65 @@ fn missing_folders_are_created_and_reported() {
     assert!(f.root.join("a/b").is_dir());
 }
 
+#[test]
+fn a_location_gets_the_exact_form_only_when_asked() {
+    for (location, expected) in [
+        (r"C:\folder\file ", r"\\?\C:\folder\file "),
+        (r"\\server\share\file", r"\\?\UNC\server\share\file"),
+        (r"\\?\C:\folder", r"\\?\C:\folder"),
+    ] {
+        assert_eq!(exact(Path::new(location), true), Path::new(expected));
+        assert_eq!(exact(Path::new(location), false), Path::new(location));
+    }
+}
+
+/// Windows removes the space from a name that is not given in the exact form,
+/// and then every step would work on the other file.
+#[cfg(windows)]
+#[test]
+fn a_name_that_ends_with_a_space_keeps_it_in_the_exact_form() {
+    let f = Fixture::new();
+    let folder = fs::canonicalize(f.root.join("folder")).unwrap();
+    let (spaced, neighbor) = (folder.join("file "), folder.join("file"));
+    for path in [&spaced, &neighbor] {
+        fs::write(path, "before").unwrap();
+    }
+    let places = |path: &PathBuf| Some((path.clone(), plain(path)));
+    for _call in [
+        None,
+        Some(InCall::enter(Places {
+            root: f.root.clone(),
+            content: places(&spaced),
+            entry: places(&spaced),
+        })),
+    ] {
+        HeldEntry::overwrite(&spaced, b"after").unwrap();
+        assert_eq!(fs::read(&spaced).unwrap(), b"after");
+        let entry = HeldEntry::of(&spaced).unwrap();
+        entry.remove_file().unwrap();
+        assert_eq!(fs::read(&neighbor).unwrap(), b"before");
+        entry.create_new(None).unwrap();
+        let below = folder.join("new ").join("file");
+        HeldEntry::with_folders(&below, &mut Vec::new()).unwrap();
+        assert!(folder.join("new ").is_dir());
+        fs::remove_dir(folder.join("new ")).unwrap();
+    }
+}
+
+/// Resolving the path keeps `/System/Volumes/Data`, which the checks don't.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_file_with_two_names_is_judged_by_its_usual_place() {
+    let f = Fixture::new();
+    let path = f.root.join("folder/file");
+    fs::write(&path, "content").unwrap();
+    fs::hard_link(&path, f.outside.join("second")).unwrap();
+    let through = Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+    assert_eq!(fs::canonicalize(&through).unwrap(), through);
+    let _call = f.call();
+    assert_eq!(crate::call_places::read(&through).unwrap(), b"content");
+}
+
 #[cfg(unix)]
 mod replaced {
     use super::*;

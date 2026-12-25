@@ -258,7 +258,7 @@ fn name_through_folder(named: &Path, opened: &std::fs::Metadata) -> io::Result<P
         return Err(refused(named));
     }
     // Resolving a path keeps the second name of the data volume on macOS.
-    Ok(plain(&entry.location()))
+    Ok(plain(&entry.compared_location()))
 }
 
 /// `location`, as the operating system reports it for a handle, in the form

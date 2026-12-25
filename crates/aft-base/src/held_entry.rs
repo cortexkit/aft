@@ -30,6 +30,9 @@ pub struct HeldEntry {
     name: OsString,
     /// The path as the caller spelled it, for messages.
     shown: PathBuf,
+    /// Whether the caller gave a Windows path in its exact form (see
+    /// [`exact`]).
+    is_exact: bool,
 }
 
 /// What stands at a name, without following a link there.
@@ -120,9 +123,10 @@ impl HeldEntry {
     pub(crate) fn in_real_folder(location: &Path) -> io::Result<Self> {
         let (parent, name) = split(location)?;
         Ok(Self {
-            folder: Arc::new(hold(parent, None, location)?),
+            folder: Arc::new(hold(parent, None, location, false)?),
             name: name.to_os_string(),
             shown: location.to_path_buf(),
+            is_exact: false,
         })
     }
 
@@ -159,10 +163,12 @@ impl HeldEntry {
             }
         };
         let (parent, name) = split(&target)?;
+        let is_exact = is_exact(path);
         Ok(Self {
-            folder: Arc::new(hold(parent, created, path)?),
+            folder: Arc::new(hold(parent, created, path, is_exact)?),
             name: name.to_os_string(),
             shown: path.clone(),
+            is_exact,
         })
     }
 
@@ -173,6 +179,7 @@ impl HeldEntry {
             folder: Arc::clone(&self.folder),
             name: name.to_os_string(),
             shown: self.shown.with_file_name(name),
+            is_exact: self.is_exact,
         }
     }
 
@@ -181,9 +188,14 @@ impl HeldEntry {
         &self.shown
     }
 
-    /// The real location of the entry.
-    pub fn location(&self) -> PathBuf {
+    /// The real location of the entry in the form that the checks compare.
+    pub fn compared_location(&self) -> PathBuf {
         self.folder.path.join(&self.name)
+    }
+
+    /// The real location of the entry, for a call by path.
+    pub fn location(&self) -> PathBuf {
+        exact(&self.folder.path, self.is_exact).join(&self.name)
     }
 
     /// Whether `other` is a name in the same folder.
@@ -216,6 +228,7 @@ impl HeldEntry {
             folder: Arc::new(self.open_folder()?),
             name: name.to_os_string(),
             shown: self.shown.join(name),
+            is_exact: self.is_exact,
         })
     }
 
@@ -442,7 +455,8 @@ impl HeldEntry {
     /// itself is followed by the open and refused here.
     fn checked(&self, file: File) -> io::Result<File> {
         #[cfg(windows)]
-        if plain(&crate::task_temp_reads::opened_location(&file)?) != plain(&self.location())
+        if plain(&crate::task_temp_reads::opened_location(&file)?)
+            != plain(&self.compared_location())
             && self.stat_kind()? == EntryKind::Link
         {
             return Err(refused(&self.shown));
@@ -487,7 +501,7 @@ impl HeldEntry {
     }
 
     fn open_folder(&self) -> io::Result<PinnedDir> {
-        open_folder(&self.location())
+        open_folder(&self.compared_location(), self.is_exact)
     }
 
     /// Create a folder at this name. Fails if anything stands there.
@@ -538,7 +552,7 @@ impl HeldEntry {
 
     /// The names in the open folder, or none if it can't be listed.
     pub fn sibling_names(&self) -> Vec<OsString> {
-        std::fs::read_dir(&self.folder.path).map_or_else(
+        std::fs::read_dir(exact(&self.folder.path, self.is_exact)).map_or_else(
             |_| Vec::new(),
             |entries| entries.flatten().map(|entry| entry.file_name()).collect(),
         )
@@ -564,8 +578,9 @@ fn hold(
     location: &Path,
     created: Option<&mut Vec<PathBuf>>,
     shown: &Path,
+    is_exact: bool,
 ) -> io::Result<PinnedDir> {
-    match open_folder(location) {
+    match open_folder(location, is_exact) {
         Ok(folder) => {
             // The path was resolved when it was judged, so the folder is at
             // exactly this location unless something on the way was replaced.
@@ -582,12 +597,12 @@ fn hold(
             else {
                 return Err(error);
             };
-            let above = hold(parent, Some(created), shown)?;
-            create_and_open(&above, name, created)
+            let above = hold(parent, Some(created), shown, is_exact)?;
+            create_and_open(&above, name, created, is_exact)
         }
         // A link stands where the check saw a folder.
         Err(_)
-            if std::fs::symlink_metadata(location)
+            if std::fs::symlink_metadata(exact(location, is_exact))
                 .is_ok_and(|metadata| metadata.file_type().is_symlink()) =>
         {
             Err(refused(shown))
@@ -602,6 +617,7 @@ fn create_and_open(
     above: &PinnedDir,
     name: &OsStr,
     created: &mut Vec<PathBuf>,
+    is_exact: bool,
 ) -> io::Result<PinnedDir> {
     let location = above.path.join(name);
     #[cfg(unix)]
@@ -611,20 +627,49 @@ fn create_and_open(
         done(unsafe { libc::mkdirat(above.as_raw_fd(), name.as_ptr(), 0o777) })
     };
     #[cfg(not(unix))]
-    let made = std::fs::create_dir(&location);
+    let made = std::fs::create_dir(exact(&location, is_exact));
     match made {
         Ok(()) => created.push(location.clone()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     #[cfg(unix)]
-    return above.open_dir_at(name);
+    {
+        let _ = is_exact;
+        above.open_dir_at(name)
+    }
     #[cfg(not(unix))]
-    open_folder(&location)
+    open_folder(&location, is_exact)
+}
+
+/// Whether `path` is a Windows path that begins with `\\?\`. Windows takes
+/// such a path as it is. From any other path it removes a space or a dot at
+/// the end of a name, which can lead to the file next to it.
+fn is_exact(path: &Path) -> bool {
+    cfg!(windows) && path.as_os_str().as_encoded_bytes().starts_with(br"\\?\")
+}
+
+/// The real location `location` for a call by path, in the exact form if the
+/// caller used it. Locations are compared without the prefix.
+fn exact(location: &Path, is_exact: bool) -> PathBuf {
+    let text = location.as_os_str().as_encoded_bytes();
+    if !is_exact || text.starts_with(br"\\?\") {
+        return location.to_path_buf();
+    }
+    let (prefix, rest) = if text.starts_with(br"\\") {
+        (r"\\?\UNC", 1)
+    } else {
+        (r"\\?\", 0)
+    };
+    let mut exact = OsString::from(prefix);
+    // SAFETY: the text comes from an `OsStr`, and what is cut off its start is
+    // one ASCII character at most.
+    exact.push(unsafe { OsStr::from_encoded_bytes_unchecked(&text[rest..]) });
+    PathBuf::from(exact)
 }
 
 #[cfg(unix)]
-fn open_folder(location: &Path) -> io::Result<PinnedDir> {
+fn open_folder(location: &Path, _is_exact: bool) -> io::Result<PinnedDir> {
     match PinnedDir::open(location) {
         // Files can be created in a folder that may not be listed.
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -635,7 +680,7 @@ fn open_folder(location: &Path) -> io::Result<PinnedDir> {
 }
 
 #[cfg(windows)]
-fn open_folder(location: &Path) -> io::Result<PinnedDir> {
+fn open_folder(location: &Path, is_exact: bool) -> io::Result<PinnedDir> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     let file = std::fs::OpenOptions::new()
@@ -646,7 +691,7 @@ fn open_folder(location: &Path) -> io::Result<PinnedDir> {
             crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT
                 | crate::pinned_dir::FILE_FLAG_BACKUP_SEMANTICS,
         )
-        .open(location)?;
+        .open(exact(location, is_exact))?;
     crate::pinned_dir::validate_directory_handle(&file)?;
     Ok(PinnedDir::from_open_file(
         file,

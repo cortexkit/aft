@@ -272,7 +272,7 @@ fn remove_source_after_fallback(src_path: &Path) -> MoveOutcome {
 /// file-only contract.
 fn target_is_folder(source: &HeldEntry, target: &Path) -> bool {
     cfg!(windows)
-        && source.location().parent().is_some_and(|folder| {
+        && source.compared_location().parent().is_some_and(|folder| {
             fs::metadata(folder.join(target)).is_ok_and(|metadata| metadata.is_dir())
         })
 }
