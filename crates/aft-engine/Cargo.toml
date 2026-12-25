@@ -18,6 +18,7 @@ required-features = ["test-support"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 
 [features]
+built-in-windows-launcher = ["aft-shell/built-in-windows-launcher"]
 # Source builds need CMake 3.18+ only when downloaded grammars are enabled.
 wasm-grammars = ["tree-sitter/wasm", "aft-index/wasm-grammars", "aft-inspect/wasm-grammars", "aft-parse/wasm-grammars"]
 # Offline call-graph measurements only; never enabled by production builds.

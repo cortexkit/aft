@@ -21,6 +21,8 @@ pub mod bash_permissions;
 pub mod bash_rewrite;
 #[doc(hidden)]
 pub mod blocking_wait;
+#[cfg(any(test, all(windows, feature = "built-in-windows-launcher")))]
+mod built_in_launcher;
 pub mod exec_remote;
 #[doc(hidden)]
 pub mod gh_shim_worker_broker;

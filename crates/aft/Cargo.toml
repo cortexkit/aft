@@ -129,6 +129,8 @@ required-features = ["semantic-chunk-census"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
 
 [features]
+# Windows release builds only; see the feature in aft-shell.
+built-in-windows-launcher = ["aft-engine/built-in-windows-launcher"]
 # Source builds need CMake 3.18+ only when downloaded grammars are enabled.
 wasm-grammars = ["aft-engine/wasm-grammars", "aft-tools/wasm-grammars"]
 # Offline call-graph measurements only; never enabled by production builds.

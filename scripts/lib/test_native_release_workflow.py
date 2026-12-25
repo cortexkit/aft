@@ -682,6 +682,14 @@ class NativeReleaseWorkflowTests(unittest.TestCase):
                     step.get("id") == "bundle" or step.get("with", {}).get("name") == f"win32-{arch}"
                 ))
                 self.assertLess(max(stage, launcher), check)
+                # CortexKit installs only AFT's program, so it must carry the launcher.
+                builds = [i for i, step in enumerate(steps) if "-p agent-file-tools" in step.get("run", "")]
+                self.assertTrue(builds)
+                for build in builds:
+                    self.assertLess(launcher, build)
+                    self.assertRegex(steps[build]["run"], r"--features \S*\bbuilt-in-windows-launcher\b")
+                    self.assertEqual(steps[build]["env"]["AFT_WINDOWS_LAUNCHER"],
+                                     f"${{{{ github.workspace }}}}/target/{target}/release/aft-mxc-launch.exe")
                 self.assertLess(check, artifact)
                 self.assertNotIn("if", steps[check])
                 self.assertNotIn("continue-on-error", steps[check])
