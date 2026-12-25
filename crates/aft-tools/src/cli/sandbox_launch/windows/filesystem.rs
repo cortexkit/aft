@@ -37,9 +37,9 @@ pub(super) fn prepare(filesystem: &mut Value) -> io::Result<()> {
 }
 
 /// Windows creates no sandbox at all when a denied path doesn't exist and its
-/// own services can't look into its folder. A sandboxed command reaches
-/// no file outside its grants, neither to read nor to write, so a path out
-/// there needs no rule. For one inside a grant, let Windows look.
+/// own services can't look into its folder. A sandboxed command reaches no file
+/// outside its grants, neither to read nor to write, so a path out there
+/// needs no rule. For one inside a grant, let Windows look.
 fn close_absent_names(filesystem: &mut Value) -> io::Result<()> {
     let list = |field: &str| -> io::Result<Vec<PathBuf>> {
         serde_json::from_value(filesystem[field].clone()).map_err(io::Error::other)

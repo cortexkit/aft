@@ -2,6 +2,7 @@
 //! this Windows lacks something that AFT's sandbox needs.
 
 use aft_base::config_resolve::{resolve_config_for_maintenance, ConfigTier};
+use aft_base::harness::Harness;
 use cortexkit_doctor::{Evidence, EvidenceValue, Finding, SetupStepId, Severity};
 
 /// CortexKit's setup knows this name. Its step installs PowerShell 7.
@@ -35,25 +36,33 @@ pub(super) fn check(config_home: Option<&std::path::Path>) -> Vec<Finding> {
     }
 }
 
-/// Whether the person's settings name a sandbox level. AFT refuses commands
-/// without a sandbox only then; its own default gives way.
+/// Whether the person's settings name a sandbox level, for every program or for
+/// one of them. AFT refuses commands without a sandbox only then; its own
+/// default gives way.
 fn level_chosen(settings: Option<&str>) -> bool {
     use aft_base::config::SandboxMode::Off;
     let Some(doc) = settings else {
         return false;
     };
-    let sandbox = resolve_config_for_maintenance(
-        &[ConfigTier {
-            tier: "user".into(),
-            source: "aft.jsonc".into(),
-            doc: doc.into(),
-        }],
+    let tier = ConfigTier {
+        tier: "user".into(),
+        source: "aft.jsonc".into(),
+        doc: doc.into(),
+    };
+    [
         None,
-    )
-    .config
-    .sandbox;
-    (sandbox.profile_explicit.head && sandbox.profile.head != Off)
-        || (sandbox.profile_explicit.worker && sandbox.profile.worker != Off)
+        Some(Harness::Runner),
+        Some(Harness::Opencode),
+        Some(Harness::Pi),
+    ]
+    .iter()
+    .any(|harness| {
+        let sandbox = resolve_config_for_maintenance(std::slice::from_ref(&tier), harness.as_ref())
+            .config
+            .sandbox;
+        (sandbox.profile_explicit.head && sandbox.profile.head != Off)
+            || (sandbox.profile_explicit.worker && sandbox.profile.worker != Off)
+    })
 }
 
 fn findings(blocker: Blocker) -> Vec<Finding> {
@@ -128,6 +137,7 @@ mod tests {
         for level in [
             r#"{"sandbox":{"profile":{"head":"credentials"}}}"#,
             r#"{"sandbox":{"profile":{"head":"off","worker":"strict"}}}"#,
+            r#"{"harnesses":{"opencode":{"sandbox":{"profile":{"head":"strict"}}}}}"#,
         ] {
             assert!(level_chosen(Some(level)), "{level}");
         }
