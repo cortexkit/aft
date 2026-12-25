@@ -29,7 +29,9 @@ async fn every_local_spawn_entrypoint_executes_command_once() {
         "pty",
         "deferred-wait",
         "replay-running",
+        #[cfg(unix)]
         "remote-fallback",
+        #[cfg(unix)]
         "replay-fallback",
     ] {
         let dir = tempfile::tempdir().unwrap();

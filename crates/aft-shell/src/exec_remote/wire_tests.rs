@@ -192,7 +192,6 @@ async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
     let daemon = daemon_with_catalog_sequence(&[
@@ -284,7 +283,6 @@ async fn capability_checks_read_the_catalog_once_per_route() {
         "the cached catalog still enables progress"
     );
     assert_eq!(catalog_lists(), connected + 1);
-    #[cfg(unix)]
     {
         client.reopen_route().await.unwrap();
         assert!(client.supports_submission_key().await.unwrap());

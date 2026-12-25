@@ -610,10 +610,7 @@ impl BgTaskRegistry {
             return None;
         }
         if !metadata.is_terminal() {
-            #[cfg(unix)]
             let remote_proof = remote::terminal_metadata_from_proof(&mut metadata).is_some();
-            #[cfg(not(unix))]
-            let remote_proof = false;
             if !remote_proof {
                 let marker = read_exit_marker(&resolved.paths).ok()??;
                 metadata = terminal_metadata_from_marker(metadata, marker, None);
@@ -934,7 +931,6 @@ impl BgTaskRegistry {
         paths: TaskPaths,
         resume_remote: bool,
     ) -> Result<(), String> {
-        #[cfg(unix)]
         if !resume_remote && metadata.remote.is_some() && !metadata.is_terminal() {
             // Kill settlement also needs a worker, but its cancellation must
             // be durable before the worker can consider a local fallback.

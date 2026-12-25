@@ -1,4 +1,5 @@
 use super::*;
+use aft_base::test_links::RealPath as _;
 use cortexkit_exec_remote_types::*;
 
 fn job_id() -> Uuid {
@@ -627,7 +628,7 @@ fn published_unary_replies_have_explicit_grades() {
 #[test]
 fn request_copies_shell_inputs_without_executor_metadata() {
     let root = tempfile::tempdir().unwrap();
-    let worktree = root.path().canonicalize().unwrap();
+    let worktree = root.path().real_path().unwrap();
     let cwd = worktree.join("subdir");
     std::fs::create_dir(&cwd).unwrap();
     let env = std::collections::BTreeMap::from([
@@ -699,7 +700,7 @@ fn request_copies_shell_inputs_without_executor_metadata() {
 #[test]
 fn runon_memory_request_builder_omits_unrequested_memory() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     for memory_mib in [None, Some(16_384)] {
         let request = build_request(
             &root,
@@ -728,7 +729,7 @@ fn runon_memory_request_builder_omits_unrequested_memory() {
 #[test]
 fn windows_runon_request_carries_memory_on_the_wire() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let resolved = policy::parse_demand("windows,16gb").unwrap();
     let request = build_request(
         &root,
@@ -755,7 +756,7 @@ fn windows_runon_request_carries_memory_on_the_wire() {
 #[test]
 fn linux_request_retains_the_pre_platform_wire_bytes() {
     let root = tempfile::tempdir().unwrap();
-    let root = root.path().canonicalize().unwrap();
+    let root = root.path().real_path().unwrap();
     for (demand, options) in [
         ("linux", ""),
         ("linux,4c", ",\"weight_hint\":4"),
@@ -813,7 +814,7 @@ fn windows_exit_outcomes_preserve_all_32_bits() {
 #[test]
 fn request_strips_secret_shaped_and_control_environment_names() {
     let root = tempfile::tempdir().unwrap();
-    let root = root.path().canonicalize().unwrap();
+    let root = root.path().real_path().unwrap();
     let denied = [
         "MY_TOKEN",
         "SHELL_SECRET",
@@ -868,14 +869,13 @@ fn request_strips_secret_shaped_and_control_environment_names() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn cwd_symlink_escape_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
-    let worktree = root.path().canonicalize().unwrap();
+    let worktree = root.path().real_path().unwrap();
     let link = worktree.join("escape");
-    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    aft_base::test_links::link_dir(outside.path(), &link).unwrap();
     assert!(build_request(
         &worktree,
         &worktree,

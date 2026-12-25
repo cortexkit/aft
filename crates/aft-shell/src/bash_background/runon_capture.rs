@@ -67,7 +67,6 @@ pub(super) fn render_warning(
 }
 
 /// Notes for a job about to be submitted: the files it returns, as they are now.
-#[cfg(unix)]
 pub(super) fn capture_notes(
     workdir: &Path,
     return_paths: &[String],
@@ -173,6 +172,7 @@ fn activity() -> MutexGuard<'static, Activity> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(unix)]
 pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) {
     task.local_capture_command
         .get_or_init(|| LocalCommand::start(task, workdir, command, shell));
@@ -181,7 +181,30 @@ pub(super) fn track_local(task: &BgTask, workdir: &Path, command: &str, shell: B
 pub(super) struct LocalCommand(String);
 
 impl LocalCommand {
+    #[cfg(unix)]
     pub(super) fn start(task: &BgTask, workdir: &Path, command: &str, shell: BashShell) -> Self {
+        Self::start_before_task(
+            &task.task_id,
+            task.db_harness.clone(),
+            &task.session_id,
+            task.changed_files.clone(),
+            workdir,
+            command,
+            shell,
+        )
+    }
+
+    /// Like `start`, for a command whose process runs before its task is
+    /// registered, as piped commands on Windows do.
+    pub(super) fn start_before_task(
+        task_id: &str,
+        harness: Option<String>,
+        session: &str,
+        changes: Option<Arc<Capture>>,
+        workdir: &Path,
+        command: &str,
+        shell: BashShell,
+    ) -> Self {
         let workdir = super::canonicalized_path(workdir);
         let write_paths = if shell == BashShell::Bash {
             complete_write_paths(command, &workdir).map(Arc::from)
@@ -189,14 +212,14 @@ impl LocalCommand {
             None
         };
         let command = Command {
-            harness: task.db_harness.clone(),
-            session: task.session_id.clone(),
+            harness,
+            session: session.to_owned(),
             workdir,
             overlap: Overlap {
                 short_line: short_command(command),
                 started_at_ms: super::unix_millis(),
                 after_progress: false,
-                changes: task.changed_files.clone(),
+                changes,
                 write_paths,
             },
         };
@@ -206,11 +229,11 @@ impl LocalCommand {
             if copy.includes(&command) {
                 let mut overlap = command.overlap.clone();
                 overlap.after_progress = copy.progress_seen;
-                copy.overlaps.insert(task.task_id.clone(), overlap);
+                copy.overlaps.insert(task_id.to_owned(), overlap);
             }
         }
-        activity.foreground.insert(task.task_id.clone(), command);
-        Self(task.task_id.clone())
+        activity.foreground.insert(task_id.to_owned(), command);
+        Self(task_id.to_owned())
     }
 
     pub(super) fn finish(&self) {
@@ -246,7 +269,9 @@ impl Submission {
     pub(super) fn new(task: Arc<BgTask>, checkout: &Path) -> Self {
         Self {
             task,
-            checkout: checkout.to_owned(),
+            // Local commands are matched by their resolved folder, which on
+            // Windows is spelled differently from the one in the request.
+            checkout: super::canonicalized_path(checkout),
         }
     }
 
@@ -396,13 +421,15 @@ impl Drop for Copy {
             // Don't wait for commands or their watcher flush on the remote
             // stream. Clear an overlap when the command has no write targets in
             // the checkout or a completed, gap-free report shows no changes.
+            let checkout = super::remote::compared_path(window.checkout.clone());
             let mut overlaps: Overlaps = window
                 .overlaps
                 .into_iter()
                 .filter(|(_, overlap)| {
-                    let outside_checkout = overlap.write_paths.as_ref().is_some_and(|paths| {
-                        paths.iter().all(|path| !path.starts_with(&window.checkout))
-                    });
+                    let outside_checkout = overlap
+                        .write_paths
+                        .as_ref()
+                        .is_some_and(|paths| paths.iter().all(|path| !path.starts_with(&checkout)));
                     !outside_checkout
                         && !overlap.changes.as_ref().is_some_and(|changes| {
                             changes.finished_without_worktree_changes(&window.checkout)
@@ -497,7 +524,7 @@ pub fn control_test_capture_wait(checkout: &Path) -> CaptureWaitGate {
     CaptureWaitGate { checkout, wait }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bash_background::registry::remote::fixture::persist_accepted_with_snapshot;

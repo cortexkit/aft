@@ -650,9 +650,6 @@ fn catalog_runon_policy(
     project_off: bool,
     preview: Option<&crate::exec_remote::FrozenParams>,
 ) -> Result<(), &'static str> {
-    if !cfg!(unix) {
-        return Err("platform");
-    }
     if project_off {
         return Err("project_off");
     }
@@ -1018,7 +1015,6 @@ pub(super) fn lookup(
             let config = ctx.config();
             config.remote_exec.enabled.then(|| {
                 let connection_file = connection_file(ctx);
-                #[cfg(unix)]
                 let refresh_workdir_folders = (|| {
                     Some(super::project_folders::runon::for_project(
                         connection_file.clone()?,
@@ -1050,7 +1046,6 @@ pub(super) fn lookup(
                     } else {
                         Vec::new()
                     },
-                    #[cfg(unix)]
                     refresh_workdir_folders,
                 }
             })
@@ -1071,7 +1066,6 @@ pub(super) fn lookup(
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
-                #[cfg(unix)]
                 refresh_workdir_folders: None,
             })
         }

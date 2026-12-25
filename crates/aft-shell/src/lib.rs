@@ -1,4 +1,6 @@
 //! Shell execution, sandbox provisioning, and background task state.
+// Some helpers of the tests are only used by tests that Windows leaves out.
+#![cfg_attr(all(test, windows), allow(dead_code))]
 
 #[cfg(test)]
 use aft_base::test_allocations;
@@ -44,7 +46,7 @@ pub use aft_base::{slog_debug, slog_error, slog_info, slog_warn};
 #[cfg(all(test, unix))]
 use aft_base::executable_cache;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use aft_base::test_gate;
 #[cfg(windows)]
 use aft_base::windows_command;
@@ -60,12 +62,11 @@ use aft_base::{
 use aft_base::{developer_tools, posix_spawn};
 #[cfg(test)]
 use aft_base::{durability, test_support, walk_boundary};
-#[cfg(any(test, all(unix, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 use aft_base::{logging, test_env};
 use aft_compress::compress;
 #[cfg(test)]
 use aft_db::reader_floor;
-#[cfg(unix)]
 use aft_db::root_identity;
 use aft_db::{
     access_policy, db, fs_lock, path_identity, persisted_format, production_storage,
@@ -79,7 +80,6 @@ use aft_github::worker_jail_canary;
 use aft_github::{gh_shim, gh_shim_relay, gh_shim_speech};
 use aft_index::list_surfaces;
 use aft_index::{watcher_backend, watcher_filter};
-#[cfg(unix)]
 use aft_inspect::{inspect, lsp};
 use aft_net::secret;
 

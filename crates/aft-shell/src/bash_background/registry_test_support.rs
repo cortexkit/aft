@@ -71,7 +71,6 @@ pub(super) fn without_named_task_scope<T>(run: impl FnOnce() -> T) -> T {
 #[path = "memory_test_fixture.rs"]
 pub mod memory;
 
-#[cfg(unix)]
 pub mod remote {
     pub use super::super::remote::{fixture::*, seams::*};
 }

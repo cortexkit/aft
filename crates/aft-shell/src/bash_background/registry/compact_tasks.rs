@@ -130,7 +130,6 @@ struct KeptFlags {
     descendant_sampling_started: bool,
     root_reclaim_group_unowned: bool,
     remote_launch_ready: bool,
-    #[cfg(unix)]
     runon_launch_published: bool,
     output_rendered: bool,
 }
@@ -178,7 +177,6 @@ impl CompactTask {
                 descendant_sampling_started: state.descendant_sampling_started,
                 root_reclaim_group_unowned: state.root_reclaim_group_unowned,
                 remote_launch_ready: task.remote_launch_ready.load(Ordering::Acquire),
-                #[cfg(unix)]
                 runon_launch_published: task
                     .runon_launch_state
                     .get_mut()
@@ -508,7 +506,6 @@ impl BgTaskRegistry {
                 return None;
             }
         }
-        #[cfg(unix)]
         if task.remote_worker_running.load(Ordering::SeqCst) {
             return None;
         }
@@ -656,7 +653,6 @@ impl BgTaskRegistry {
             self.ensure_terminal_output_cache(&task);
         }
         if let Some(metadata) = task.lock_state().ok().map(|state| {
-            #[cfg(unix)]
             if kept.runon_launch_published {
                 task.publish_runon_launch_state(&state);
             }

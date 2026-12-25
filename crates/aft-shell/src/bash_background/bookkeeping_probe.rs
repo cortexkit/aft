@@ -2,6 +2,13 @@
 use super::*;
 use crate::bash_background::persistence::work_counts;
 
+/// The probe measures CPU time on Unix only; on Windows it prints zero there.
+#[cfg(windows)]
+fn cpu_micros() -> u64 {
+    0
+}
+
+#[cfg(unix)]
 fn cpu_micros() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // RUSAGE_SELF includes cleanup workers as well as this test thread.

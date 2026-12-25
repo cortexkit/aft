@@ -84,7 +84,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -112,8 +111,6 @@ pub struct SpawnReceipt {
     deadline: std::time::Instant,
     reply_clock: crate::blocking_wait::ReplyBudget,
     log_route: Option<(u16, u32, u64)>,
-    // Only the Unix-only code that watches a job's copy of its folder reads it.
-    #[cfg_attr(not(unix), allow(dead_code))]
     earlier_step_calls: Vec<std::sync::Arc<EarlierStepCall>>,
     startup_steps: std::sync::Mutex<StartupSteps>,
     // Sample successful profile helper spawns without taking either receipt lock.
@@ -869,7 +866,6 @@ pub fn enter_runon_phase(phase: &'static str) {
     });
 }
 
-#[cfg(unix)]
 fn take_runon_timings() -> crate::exec_remote::LaunchTimings {
     CURRENT_RUNON_TIMINGS.with(|current| {
         current.borrow_mut().take().unwrap_or_else(|| {
@@ -883,14 +879,9 @@ fn take_runon_timings() -> crate::exec_remote::LaunchTimings {
 pub struct RemoteLaunch {
     pub requested_platform: Option<crate::exec_remote::types::Platform>,
     pub params: crate::exec_remote::FrozenParams,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub explicit_runon: bool,
-    // Remote dispatch runs only on Unix; Windows carries the policy but never dials.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub connection_file: Option<PathBuf>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub harness: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub session: String,
     pub requested_vcpus: Option<u32>,
     pub requested_memory_mib: Option<u64>,
@@ -902,26 +893,21 @@ pub struct RemoteLaunch {
     pub configured_env_names: Vec<String>,
     /// Files to copy back after the command, relative to its workdir. Set
     /// only for an explicit `runon` call that passed `return_paths`.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub return_paths: Vec<String>,
     /// Currently approved project folders for this head's runon workdir.
     /// Each path carries the directory identity recorded at approval time.
     /// They do not grant file access or cause additional checkouts to be copied.
     pub approved_workdir_folders: Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>,
-    #[cfg(unix)]
     pub refresh_workdir_folders: Option<WorkdirFolderRefresh>,
 }
 
-#[cfg(unix)]
 type WorkdirFolders = Vec<(PathBuf, aft_base::dir_identity::DirIdentity)>;
 
 /// A registry read deferred until an explicit runon misses its published folders.
-#[cfg(unix)]
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct WorkdirFolderRefresh(pub Arc<dyn Fn() -> WorkdirFolders + Send + Sync>);
 
-#[cfg(unix)]
 impl std::fmt::Debug for WorkdirFolderRefresh {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("WorkdirFolderRefresh")
@@ -944,11 +930,6 @@ pub fn remote_for_runon(
 ) -> Result<RemoteLaunch, String> {
     if !config.remote_exec.enabled && !config.remote_exec.project_off {
         return Err("Remote execution is disabled. Run locally if appropriate, or ask the person to enable remote builds.".into());
-    }
-    if cfg!(not(unix)) {
-        return Err(
-            "runon is not available on Windows: remote runs need AFT on macOS or Linux".into(),
-        );
     }
     if pty {
         return Err("runon cannot be combined with pty:true: a remote run has no terminal".into());
@@ -1400,9 +1381,11 @@ pub fn spawn_with_secrets(
     let mut env = env.unwrap_or_default();
     let config = ctx.config();
     let child_storage_root = self::storage_dir(config.storage_dir.as_deref());
-    // Windows has no native `yes`; only Unix workers get these shims.
-    #[cfg(not(unix))]
-    let _ = worker_session;
+    // Windows has no native `yes`, so only a worker's build jobs get these
+    // shims there.
+    #[cfg(windows)]
+    let worker_shims =
+        worker_session.then(crate::agent_child_env::worker_shell::Shims::for_remote_jobs);
     #[cfg(unix)]
     let worker_shims = match worker_session
         .then(|| crate::agent_child_env::worker_shell::install(&child_storage_root))
@@ -1799,7 +1782,6 @@ pub fn spawn_with_secrets(
     #[cfg(unix)]
     ctx.bash_background()
         .set_db_schema_hints(ctx.config().bash.db_schema_hints);
-    #[cfg(unix)]
     let remote_result = remote.map(|launch| {
         ctx.bash_background().spawn_remote_typed(
             launch,
@@ -1820,11 +1802,6 @@ pub fn spawn_with_secrets(
             worker_shims.as_ref(),
         )
     });
-    #[cfg(not(unix))]
-    let remote_result: Option<Result<String, registry::RegistryError>> = {
-        let _ = remote;
-        None
-    };
     let spawn_result = if let Some(result) = remote_result {
         result
     } else if pty {
@@ -2271,12 +2248,7 @@ pub fn note_storage_root(storage_root: &std::path::Path) {
             return;
         }
     }
-    #[cfg(unix)]
-    {
-        let _ = registry::BgTaskRegistry::start_owed_cancel_pass(storage_root);
-    }
-    #[cfg(not(unix))]
-    let _ = storage_root;
+    let _ = registry::BgTaskRegistry::start_owed_cancel_pass(storage_root);
 }
 
 pub use crate::storage_path::{cache_artifact_root, storage_dir};

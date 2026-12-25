@@ -351,7 +351,7 @@ pub fn note_ask() {
     ASK_CALLS.with(|calls| calls.set(calls.get() + 1));
 }
 
-#[cfg(all(any(test, feature = "test-support"), unix))]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn ask_calls() -> usize {
     ASK_CALLS.with(|calls| calls.get())

@@ -1,13 +1,16 @@
 //! PATH shims for commands looked up by scripts running in worker shells.
 
+#[cfg(unix)]
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::exec_remote::types::{Platform, RunRequest};
+#[cfg(unix)]
 use crate::sandbox_spawn::SpawnPlan;
 
 const PROGRAMS: [&str; 2] = ["yes", "stress"];
+#[cfg(unix)]
 pub(super) const PATH_MARKER: &str = "AFT_WORKER_SHIMS_DIR";
 const REFUSAL: &str = "is refused in worker shells: synthetic CPU load is not allowed. Prove timing with a paused clock or an awaited event instead.";
 
@@ -18,6 +21,7 @@ fn script(program: &str) -> String {
 #[derive(Clone)]
 pub(crate) struct Shims(PathBuf);
 
+#[cfg(unix)]
 pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {
     // Keep the worker entries out of gh's shared PATH directory. Use the
     // stable storage path rather than one tied to a particular AFT executable.
@@ -32,11 +36,19 @@ pub(crate) fn install(storage_root: &Path) -> Result<Shims, String> {
 }
 
 impl Shims {
+    /// For a worker's build jobs alone. The job makes its own scripts, and
+    /// commands of this computer get none, because Windows has no such program.
+    #[cfg(windows)]
+    pub(crate) fn for_remote_jobs() -> Self {
+        Self(PathBuf::new())
+    }
+
     #[cfg(unix)]
     pub(super) fn path(&self) -> &Path {
         &self.0
     }
 
+    #[cfg(unix)]
     pub(crate) fn prepend_path(
         &self,
         environment: &mut HashMap<String, String>,
@@ -56,6 +68,7 @@ impl Shims {
         Ok(())
     }
 
+    #[cfg(unix)]
     pub(crate) fn grant_execution(&self, plan: &mut SpawnPlan) -> Result<(), String> {
         // Grant only the two generated executables, not the rest of AFT's
         // private storage. The worker must not be able to replace them.
@@ -65,6 +78,7 @@ impl Shims {
 
 /// Lets a sandboxed command read `files` in `dir`, a folder in AFT's private
 /// storage, and change nothing there.
+#[cfg(unix)]
 pub(super) fn grant_files(
     dir: &Path,
     files: &[PathBuf],
@@ -135,6 +149,7 @@ pub(crate) fn add_task_mktemp_path(
     }
 }
 
+#[cfg(unix)]
 pub(super) fn scrub_inherited_path() {
     // When a worker starts a new AFT daemon, remove the inherited shims so
     // shells launched for primary sessions in that daemon do not get them.

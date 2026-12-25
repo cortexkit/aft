@@ -4,13 +4,11 @@ use crate::bash_background::registry::{
     BgCompletion, BgTaskRegistry, BgTaskSnapshot, ShellReader, ShellSnapshot,
 };
 use crate::bash_background::SpawnReceipt;
-#[cfg(unix)]
-use crate::bash_background::{
-    registry::RegistryError, BashShell, HardKill, RemoteLaunch, TaskSlot,
-};
+#[cfg(target_os = "linux")]
+use crate::bash_background::{registry::RegistryError, BashShell};
+use crate::bash_background::{HardKill, RemoteLaunch, TaskSlot};
 use crate::blocking_wait::ReplyBudget;
 use crate::db::bash_tasks::BashTaskRow;
-#[cfg(unix)]
 use crate::exec_remote::Verdict;
 #[cfg(unix)]
 use crate::sandbox_profile::SandboxProfile;
@@ -18,7 +16,6 @@ use crate::sandbox_profile::SandboxProfile;
 use crate::sandbox_spawn::PreparedTask;
 use crate::sandbox_spawn::SpawnPlan;
 use serde_json::Value;
-#[cfg(unix)]
 use std::collections::HashMap;
 use std::{
     path::{Path, PathBuf},
@@ -42,16 +39,12 @@ pub trait BgTaskRegistryTestExt: Sized {
     fn task_access_work(&self) -> (usize, usize, usize);
     fn set_project_replay_scan_budget_for_test(&self, entries: usize, duration: Duration);
     fn project_replay_scan_total_examined_for_test(&self) -> Option<usize>;
-    #[cfg(unix)]
     fn expire_project_replay_backoff_for_test(&self);
-    #[cfg(unix)]
     fn pause_watchdog_registration_for_test(
         &self,
     ) -> (tokio::sync::oneshot::Receiver<String>, impl Drop);
     fn scope_fence_unlocked_for_test(&self) -> bool;
-    #[cfg(unix)]
     fn task_registration_identity_for_test(&self, task_id: &str) -> Option<usize>;
-    #[cfg(unix)]
     fn forget_task_record_for_test(&self, task_id: &str);
     fn route_delivery_snapshot(&self) -> Arc<std::collections::HashSet<String>>;
     fn task_for_test(&self, task_id: &str) -> Option<Arc<BgTask>>;
@@ -85,10 +78,8 @@ pub trait BgTaskRegistryTestExt: Sized {
 
     fn task_exit_path(&self, task_id: &str, session_id: &str) -> Option<PathBuf>;
 
-    #[cfg(unix)]
     fn hard_kill_limit_ms_for_test(&self, task_id: &str, session_id: &str) -> Option<u64>;
 
-    #[cfg(unix)]
     fn set_hard_kill_limit_ms_for_test(&self, task_id: &str, session_id: &str, limit_ms: u64);
 
     #[cfg(unix)]
@@ -138,7 +129,6 @@ pub trait BgTaskRegistryTestExt: Sized {
     #[cfg(unix)]
     fn stop_secret_proxy(&self, task_id: &str);
 
-    #[cfg(unix)]
     fn spawn_remote(
         &self,
         launch: RemoteLaunch,
@@ -157,7 +147,6 @@ pub trait BgTaskRegistryTestExt: Sized {
         root: Option<PathBuf>,
     ) -> Result<String, String>;
 
-    #[cfg(unix)]
     fn remote_terminal(&self, task: &Arc<BgTask>, verdict: Verdict, error: Option<String>);
 
     fn insert_shell_fixture(&self, metadata: PersistedTask, paths: TaskPaths)
@@ -216,11 +205,9 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
     fn project_replay_scan_total_examined_for_test(&self) -> Option<usize> {
         Self::project_replay_scan_total_examined_for_test(self)
     }
-    #[cfg(unix)]
     fn expire_project_replay_backoff_for_test(&self) {
         Self::expire_project_replay_backoff_for_test(self);
     }
-    #[cfg(unix)]
     fn pause_watchdog_registration_for_test(
         &self,
     ) -> (tokio::sync::oneshot::Receiver<String>, impl Drop) {
@@ -229,11 +216,9 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
     fn scope_fence_unlocked_for_test(&self) -> bool {
         Self::scope_fence_unlocked_for_test(self)
     }
-    #[cfg(unix)]
     fn task_registration_identity_for_test(&self, task_id: &str) -> Option<usize> {
         Self::task_registration_identity_for_test(self, task_id)
     }
-    #[cfg(unix)]
     fn forget_task_record_for_test(&self, task_id: &str) {
         Self::forget_task_record_for_test(self, task_id);
     }
@@ -297,12 +282,10 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
         BgTaskRegistry::task_exit_path(self, task_id, session_id)
     }
 
-    #[cfg(unix)]
     fn hard_kill_limit_ms_for_test(&self, task_id: &str, session_id: &str) -> Option<u64> {
         BgTaskRegistry::hard_kill_limit_ms_for_test(self, task_id, session_id)
     }
 
-    #[cfg(unix)]
     fn set_hard_kill_limit_ms_for_test(&self, task_id: &str, session_id: &str, limit_ms: u64) {
         BgTaskRegistry::set_hard_kill_limit_ms_for_test(self, task_id, session_id, limit_ms)
     }
@@ -387,7 +370,6 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
         BgTaskRegistry::stop_secret_proxy(self, task_id)
     }
 
-    #[cfg(unix)]
     fn spawn_remote(
         &self,
         launch: RemoteLaunch,
@@ -424,7 +406,6 @@ impl BgTaskRegistryTestExt for BgTaskRegistry {
         )
     }
 
-    #[cfg(unix)]
     fn remote_terminal(&self, task: &Arc<BgTask>, verdict: Verdict, error: Option<String>) {
         BgTaskRegistry::remote_terminal(self, task, verdict, error)
     }
@@ -768,12 +749,10 @@ impl BgTaskTestExt for BgTask {
     }
 }
 
-#[cfg(unix)]
 pub trait TaskSinkTestExt: Sized {
     fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> std::io::Result<Self>;
 }
 
-#[cfg(unix)]
 impl TaskSinkTestExt for crate::bash_background::registry::remote::TaskSink {
     fn new(registry: &BgTaskRegistry, task: Arc<BgTask>) -> std::io::Result<Self> {
         Self::new(registry, task)

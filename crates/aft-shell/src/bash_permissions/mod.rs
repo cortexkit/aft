@@ -13,7 +13,6 @@ pub mod scan_report;
 pub mod synthetic_load;
 #[doc(hidden)]
 pub mod unsafe_kill;
-#[cfg(unix)]
 pub(crate) mod writes;
 
 #[cfg(test)]

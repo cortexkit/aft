@@ -1,4 +1,5 @@
 use crate::bash_background::persistence::{read_task, write_task, TaskPaths};
+use aft_base::test_links::RealPath as _;
 pub use aft_shell::bash_background::registry::test_support::remote::*;
 use std::{
     fs,
@@ -57,11 +58,11 @@ fn fixture_task_storage(project: &Path) -> PathBuf {
             .prefix("aft-fixture-storage-")
             .tempdir()
             .unwrap();
-        parent.keep().canonicalize().unwrap()
+        parent.keep().real_path().unwrap()
     });
     static PROJECTS: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> = LazyLock::new(Mutex::default);
     let project = project
-        .canonicalize()
+        .real_path()
         .unwrap_or_else(|_| project.to_path_buf());
     let mut projects = PROJECTS.lock().unwrap_or_else(PoisonError::into_inner);
     let next = projects.len();
@@ -75,13 +76,11 @@ fn fixture_task_storage(project: &Path) -> PathBuf {
         .clone()
 }
 
-#[cfg(unix)]
 pub fn remote_test_context(root: &Path) -> crate::context::AppContext {
     ensure_git_fixture(root);
     restarted_context(root)
 }
 
-#[cfg(unix)]
 pub fn remote_test_context_with_runon(root: &Path, enabled: bool) -> crate::context::AppContext {
     ensure_git_fixture(root);
     restarted_context_with_runon(root, enabled)
@@ -110,7 +109,7 @@ pub fn grant_sibling_read(
         .validate_read_path_without_approval(
             "sibling-read",
             "session",
-            &sibling.canonicalize().unwrap()
+            &sibling.real_path().unwrap()
         )
         .is_err());
     let storage = tempfile::tempdir().unwrap();

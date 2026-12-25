@@ -171,13 +171,14 @@ async fn refresh(
 mod tests {
     use super::super::tests::{catalog, record, resolution};
     use super::*;
+    use aft_base::test_links::RealPath as _;
     use std::future::{pending, ready};
 
     #[tokio::test]
     async fn concurrent_runon_misses_share_verified_generation_only() {
         let project = "project-one";
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = temp.path().real_path().unwrap();
         let approved = catalog(&[&root], &[record(&root, "approved")], 1);
         let resolve = || ready(Ok(resolution(&root, 1, "fixture")));
         let cache = Arc::default();

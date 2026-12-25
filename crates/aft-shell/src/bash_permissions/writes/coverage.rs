@@ -1,6 +1,8 @@
 //! Proof of coverage for the advisory runon copy warning.
 
-use super::super::{folder_options, path_resolution, redirect_args, scan, working_directory};
+use super::super::{
+    folder_options, msys_path, path_resolution, redirect_args, scan, working_directory,
+};
 use super::{file_redirect_parts, redirect_writes, resolve, shape, Shape};
 use crate::bash_parse::decode_literal_word;
 use std::path::{Component, Path, PathBuf};
@@ -9,6 +11,10 @@ use tree_sitter::Node;
 /// Unlike the preflight's best-effort targets, `None` means some part of the
 /// command could write to a path we cannot account for.
 pub(crate) fn complete_write_paths(source: &str, cwd: &Path) -> Option<Vec<PathBuf>> {
+    // The words below are read as bash reads them.
+    if !msys_path::runs_known_bash() {
+        return None;
+    }
     let tree = scan::parse_tree(source)?;
     let mut paths = Vec::new();
     let root = tree.root_node();
@@ -54,7 +60,7 @@ fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -
                 None => return None,
             };
             if redirect_writes(operator, target.as_deref())? {
-                let target = target?;
+                let target = local_path(target?)?;
                 let literal = Path::new(&target);
                 // If the file is missing, `resolve` can drop `link/..` before
                 // following `link` to a different directory. Keep the warning
@@ -78,6 +84,20 @@ fn collect(node: Node<'_>, source: &str, cwd: &Path, paths: &mut Vec<PathBuf>) -
         _ => return None,
     }
     Some(())
+}
+
+/// A redirect target as a path of this computer. Git Bash reads `/c/x` as
+/// `C:\x`; a colon anywhere else than after a drive letter names a folder that
+/// depends on the drive, or a stream of another file.
+fn local_path(target: String) -> Option<String> {
+    let target = match msys_path::to_native(&target) {
+        msys_path::Native::Same => target,
+        msys_path::Native::Mapped(native) => native,
+        msys_path::Native::Unknown => return None,
+    };
+    let drive = Path::new(&target).is_absolute() && target.as_bytes().get(1) == Some(&b':');
+    let rest = if drive { &target[2..] } else { &target };
+    (!cfg!(windows) || !rest.contains(':')).then_some(target)
 }
 
 /// Whether a write to `path` changes only the file at that name. A regular
@@ -168,6 +188,7 @@ fn edition(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aft_base::test_links::RealPath as _;
 
     #[test]
     fn runon_capture_write_coverage_proves_literal_revision_and_formatter_checks() {
@@ -224,7 +245,7 @@ mod tests {
     #[test]
     fn runon_capture_write_coverage_uses_the_preflights_literal_redirect_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = dir.path().real_path().unwrap();
         let command = "printf 'hello' > 'inside file'; git rev-parse HEAD > ../outside";
         let preflight = super::super::literal_write_targets(command, &root, &Path::is_dir);
         let preflight: Vec<_> = preflight.into_iter().map(|target| target.path).collect();
@@ -241,7 +262,7 @@ mod tests {
     #[test]
     fn runon_capture_write_coverage_leaves_a_hard_linked_target_unknown() {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().real_path().unwrap();
         let checkout = base.join("checkout");
         std::fs::create_dir(&checkout).unwrap();
         std::fs::write(checkout.join("tracked.txt"), "tracked").unwrap();

@@ -128,7 +128,6 @@ pub mod context {
         pub use crate::context::policy_load_probe::Probe;
     }
 
-    #[cfg(unix)]
     pub mod confinement {
         pub fn ask_calls() -> usize {
             crate::data_layer::read_fence::ask_calls()

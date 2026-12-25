@@ -119,7 +119,7 @@ impl BashDeferredCompletion {
         self.result.as_ref().map(|result| result.text.as_str())
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(super) fn reply_frame_for_test(
         &self,
         policy: super::wire::ToolResponsePolicy,
@@ -729,7 +729,7 @@ mod frame_loop_lock_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 fn stateful_module_drain_reply_for_test(
     registry: &crate::bash_background::BgTaskRegistry,
     task_id: &str,
@@ -5262,7 +5262,7 @@ use timing_hooks::BASH_TIMING_FOR_TEST;
 #[cfg(any(test, all(unix, feature = "test-hooks")))]
 pub(super) use timing_hooks::{with_bash_timing_for_test, BashTimingForTest};
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) async fn assert_deferred_wait_entrypoint_for_test(
     command: &str,
     release: &std::path::Path,
@@ -6838,7 +6838,6 @@ mod grant_path_tests {
         assert_eq!(done.response_for_test().data["code"], "bash_start_deadline");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn remote_timeout_metadata_cannot_hold_capped_bash_past_promotion() {
         use aft_engine::test_bridge::bash_remote::remote_support::accepted_task_past_runner_timeout_for_test;
@@ -6886,13 +6885,11 @@ mod grant_path_tests {
 
     /// The fake runner's connection file for [`remote_runon_stub`]; a dispatch
     /// function is a plain `fn`, so it cannot capture one.
-    #[cfg(unix)]
     static REMOTE_RUNON_CONNECTION: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, PathBuf>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     /// Runs the bash handler with a remote policy pointing at the fake runner.
-    #[cfg(unix)]
     fn remote_runon_stub(mut req: RawRequest, ctx: &AppContext) -> Response {
         req.params
             .as_object_mut()
@@ -6929,7 +6926,6 @@ mod grant_path_tests {
         })
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn subc_blocking_runon_queued_past_its_timeout_answers_with_job_and_phase() {
         use aft_engine::test_bridge::bash_remote::remote_wire::{daemon, id, Script};
@@ -7025,7 +7021,6 @@ mod grant_path_tests {
         assert_eq!(cancels(), 0);
     }
 
-    #[cfg(unix)]
     mod held_bash_contract {
         use super::*;
         use crate::bash_background::{registry::SCOPE_REVOKED_REASON, BgTaskStatus};
@@ -7160,6 +7155,7 @@ mod grant_path_tests {
             owner_status(ctx, task_id)
         }
 
+        #[cfg(unix)]
         #[tokio::test]
         async fn held_local_worker_cancel_stops_the_command() {
             let (dir, root, executor, ctx) = local_codemode_fixture();
@@ -7415,7 +7411,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     async fn capture_fixture(
         script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
     ) -> (
@@ -7429,7 +7424,6 @@ mod grant_path_tests {
     }
 
     /// [`capture_fixture`] with a runner that advertises `claims`.
-    #[cfg(unix)]
     async fn capture_fixture_with_claims(
         script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
         claims: &[&str],
@@ -7471,7 +7465,6 @@ mod grant_path_tests {
         (daemon, dir, root, executor, ctx)
     }
 
-    #[cfg(unix)]
     fn capture_call(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -7489,7 +7482,6 @@ mod grant_path_tests {
     /// before it returns, until the test releases `BashTimingForTest::result`.
     /// The launch reply is decided only after this dispatch returns, so a test
     /// can let the runner accept or finish the job first and fix that ordering.
-    #[cfg(unix)]
     fn held_remote_runon_stub(req: RawRequest, ctx: &AppContext) -> Response {
         let timing = BASH_TIMING_FOR_TEST.with(|slot| slot.borrow().clone().unwrap());
         let response = remote_runon_stub(req, ctx);
@@ -7511,7 +7503,6 @@ mod grant_path_tests {
     /// Starts a call through [`held_remote_runon_stub`] with the given timing
     /// and wait signals. Returns once the task is registered, with its id; the
     /// dispatch stays held until the test releases `timing.result`.
-    #[cfg(unix)]
     async fn held_capture_call(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -7533,7 +7524,6 @@ mod grant_path_tests {
 
     /// [`held_capture_call`] with the caller's dispatch metrics, which hold the
     /// call's entry in the held-bash-call table the module loop answers from.
-    #[cfg(unix)]
     async fn held_capture_call_with_metrics(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -7568,7 +7558,6 @@ mod grant_path_tests {
 
     /// Polls the task registry until `ready` holds; `what` names the state
     /// in the failure message. The timeout is only a hang watchdog.
-    #[cfg(unix)]
     async fn wait_for_task_state(
         ctx: &AppContext,
         what: &str,
@@ -7583,7 +7572,6 @@ mod grant_path_tests {
         .unwrap_or_else(|_| panic!("the remote task never reached: {what}"));
     }
 
-    #[cfg(unix)]
     fn capture_cancel() -> BashWaitCancel {
         BashWaitCancel {
             keepalive: None,
@@ -7598,7 +7586,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn runon_progress_replaces_admission_text_in_launch_and_promotion_replies() {
         let note =
@@ -7645,14 +7632,12 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[derive(Clone, Copy)]
     enum ReplyDecided {
         AfterAcceptance,
         BeforeAcceptance,
     }
 
-    #[cfg(unix)]
     fn assert_launch_reply(
         done: &BashDeferredCompletion,
         task_id: &str,
@@ -7712,7 +7697,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_draining_retry_waits_for_accepted() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -7758,7 +7742,6 @@ mod grant_path_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_draining_retry_can_be_killed_after_launch_reply() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -7847,7 +7830,6 @@ mod grant_path_tests {
         assert_eq!(completion.status, crate::protocol::BgTaskStatus::Killed);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_blocking_wait_keeps_its_own_limit() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -7885,7 +7867,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_pre_acceptance_refusal_ends_subc_worker_wait_promptly() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -7950,7 +7931,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_pre_submission_failures_end_subc_worker_wait_promptly() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -7997,7 +7977,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_status_is_starting_until_accepted() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8057,7 +8036,6 @@ mod grant_path_tests {
         );
     }
 
-    #[cfg(unix)]
     async fn capture_interrupt_call(drain: bool) {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
         let (daemon, _dir, root, executor, ctx) = capture_fixture(Script::GatedAcceptance).await;
@@ -8140,7 +8118,6 @@ mod grant_path_tests {
         daemon.acceptance_gate().notify_one();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bash_keepalive_runon_local_capture_wait_observes_quiet_remote_job() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8188,19 +8165,16 @@ mod grant_path_tests {
         assert_eq!(completed.response_for_test().data["exit_code"], 0);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_client_cancel_releases_task_handle() {
         capture_interrupt_call(false).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_module_drain_releases_task_handle() {
         capture_interrupt_call(true).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_restart_module_loop_reports_pending_until_accepted() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8348,7 +8322,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn prepared_wait_limit_reply_follows_a_job_that_starts_before_the_deadline() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8426,7 +8399,6 @@ mod grant_path_tests {
     /// `runon_capture_restart_module_loop_reports_pending_until_accepted`.
     /// The remote handler is held until Accepted is recorded, so the call
     /// reaches the module loop's held-call table only afterwards.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_module_loop_drain_after_accepted_keeps_running_reply() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8531,7 +8503,6 @@ mod grant_path_tests {
     /// their own. No timer competes with them here: the capture deadline is
     /// pushed out to an hour and the foreground window to ten minutes, and the
     /// runner holds Accepted until the test releases it.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_cancellation_and_drain_signals_interrupt_wait() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8618,7 +8589,6 @@ mod grant_path_tests {
 
     /// A background runon reply keeps local background launch wording and names
     /// the registered task before acceptance, then delivers completion on that id.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_replies_at_registration_before_acceptance() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8696,7 +8666,6 @@ mod grant_path_tests {
     /// A background runon with return_paths still replies at registration with
     /// its task id; the requested files are copied back when the job ends and
     /// its completion lists them.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_with_return_paths_replies_at_once_and_copies_back_at_completion() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8769,7 +8738,6 @@ mod grant_path_tests {
 
     /// A returned file replaces the edit made to it while the job ran. The
     /// completion says so, and undo in the same session brings the edit back.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_return_over_a_local_edit_is_undoable_in_the_session() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8828,7 +8796,6 @@ mod grant_path_tests {
 
     /// A runner refusal after the early launch reply still reaches the caller
     /// through the completion for the task id that reply named.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_refusal_after_reply_is_a_task_completion() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -8876,7 +8843,6 @@ mod grant_path_tests {
             .is_some_and(|reason| reason.to_ascii_lowercase().contains("unreachable")));
     }
 
-    #[cfg(unix)]
     async fn assert_background_runon_launch_failure(case: &str, worker: bool, written: bool) {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
         let script = if case == "capacity" {
@@ -9038,31 +9004,26 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_checkout_edit_refusal_is_delivered_once() {
         assert_background_runon_launch_failure("tracked edit", false, true).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_checkout_boundary_refusal_is_delivered_once() {
         assert_background_runon_launch_failure("checkout boundary", false, true).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_capacity_refusal_is_delivered_once_for_worker() {
         assert_background_runon_launch_failure("capacity", true, true).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_missing_capability_refusal_is_delivered_once() {
         assert_background_runon_launch_failure("capability", false, true).await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_lost_refusal_reply_leaves_completion_pending() {
         assert_background_runon_launch_failure("tracked edit", false, false).await;
@@ -9153,7 +9114,6 @@ mod grant_path_tests {
     /// The runner refuses a background job while the launch reply is on its way
     /// out, so the refusal replaces that reply. The caller has it then, and
     /// must not get it again as a completion.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_refusal_swapped_into_the_reply_is_not_queued_again() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -9205,7 +9165,6 @@ mod grant_path_tests {
     /// its runner route (before `exec.run` is sent) ends the task there: the
     /// worker checks for the cancellation before dispatch and never submits
     /// the command.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_kill_before_submission_never_dispatches() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -9271,7 +9230,6 @@ mod grant_path_tests {
     /// Start a background runon whose runner holds admission, and return its
     /// launch reply (the task id, before Accepted) with the caller's transport
     /// deadline.
-    #[cfg(unix)]
     async fn background_admission_reply(
         daemon: &aft_engine::test_bridge::bash_remote::remote_wire::Daemon,
         executor: &Arc<Executor>,
@@ -9308,7 +9266,6 @@ mod grant_path_tests {
         (reply, transport_deadline)
     }
 
-    #[cfg(unix)]
     fn admission_status(ctx: &AppContext, task_id: &str) -> Response {
         crate::commands::bash_status::handle(
             &RawRequest {
@@ -9325,7 +9282,6 @@ mod grant_path_tests {
     /// Killing during placement must retain the observation until a job id
     /// arrives. Request-level Cancel only detaches, so only exec.cancel can stop
     /// the job and the runner's terminal can confirm that it never ran.
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_runon_remote_cancel_placement_waits_for_id_and_terminal() {
         use aft_engine::test_bridge::bash_remote::remote_wire::{id, Script};
@@ -9429,7 +9385,6 @@ mod grant_path_tests {
         assert!(log.iter().any(|(_, body)| body["method"] == "exec.attach"));
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_remote_runon_is_unconfirmed_until_the_runner_settles() {
         use aft_engine::test_bridge::bash_remote::remote_wire::{id, Script};
@@ -9516,7 +9471,6 @@ mod grant_path_tests {
     /// under the run's parent scope, in the head's session `deadline-session`.
     /// Returns the admitted identity, the call's wait state as the frame loop
     /// builds it from that identity, and the run's and the head's scopes.
-    #[cfg(unix)]
     fn codemode_run_call(
         root: &ProjectRootId,
     ) -> (
@@ -9594,7 +9548,6 @@ mod grant_path_tests {
 
     /// Send `arguments` as the codemode run call [`codemode_run_call`] built,
     /// through `dispatch`, and return its launch reply's task id.
-    #[cfg(unix)]
     async fn codemode_background_launch(
         executor: &Arc<Executor>,
         root: &ProjectRootId,
@@ -9640,7 +9593,6 @@ mod grant_path_tests {
     /// run route closes, which cancels the route's signal, and the daemon then
     /// confirms the run scope ended, which kills that scope's tasks exactly as
     /// `scope_describe` does on a confirmed end.
-    #[cfg(unix)]
     async fn end_codemode_run(
         ctx: &AppContext,
         cancel: &BashWaitCancel,
@@ -9689,7 +9641,6 @@ mod grant_path_tests {
     }
 
     /// The task's status as its owner (the head's session) reads it.
-    #[cfg(unix)]
     fn owner_status(ctx: &AppContext, task_id: &str) -> crate::bash_background::BgTaskInfo {
         ctx.bash_background()
             .observed_status(task_id, "deadline-session", 0)
@@ -9698,7 +9649,6 @@ mod grant_path_tests {
     }
 
     /// The completion the head's session receives for `task_id`.
-    #[cfg(unix)]
     async fn owner_completion(
         ctx: &AppContext,
         task_id: &str,
@@ -9789,7 +9739,6 @@ mod grant_path_tests {
     /// with the run ending before the build server accepts the job (its
     /// submission is still in flight) and after it has. Neither must cancel
     /// the job: it runs to its end and its completion reaches the head.
-    #[cfg(unix)]
     #[tokio::test]
     async fn codemode_background_runon_outlives_its_run_before_and_after_acceptance() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -9877,7 +9826,6 @@ mod grant_path_tests {
     /// the one-second window may end it. The reply must carry the task id, say
     /// the job awaits admission and must not be rerun, and the job's later
     /// completion must arrive on that same task as a background completion.
-    #[cfg(unix)]
     #[tokio::test]
     async fn foreground_runon_replies_within_its_window_when_admission_is_slow() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -9956,7 +9904,6 @@ mod grant_path_tests {
     /// While a job waits, the launch reply, the restart handoff and bash_status
     /// say whether its files may change. A job with an ID already counts as
     /// running then, so the status text can't rely on the "starting" status.
-    #[cfg(unix)]
     #[tokio::test]
     async fn waiting_runon_replies_say_whether_the_files_are_copied() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10012,7 +9959,6 @@ mod grant_path_tests {
     /// A remote job the runner accepts and finishes inside the foreground
     /// window answers inline with its result, exactly like a fast local
     /// command: no promotion, no capture warning, no background completion.
-    #[cfg(unix)]
     #[tokio::test]
     async fn fast_foreground_runon_answers_inline_without_promotion() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10043,7 +9989,6 @@ mod grant_path_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_refusal_preserves_existing_error() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10123,7 +10068,6 @@ mod grant_path_tests {
     /// the task as outcome unknown. A background call can already have returned its
     /// task ID with the pending-capture warning; a foreground call waits for and
     /// reports the saved outcome directly.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_connection_drop_before_accepted_reports_outcome_unknown() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10182,7 +10126,6 @@ mod grant_path_tests {
     /// A deadline or drain can use the launch projection before terminal output
     /// rendering finishes. Hold that rendering so the reply must get the saved
     /// unknown-outcome advice from the same publication as the terminal status.
-    #[cfg(unix)]
     #[test]
     fn runon_capture_cached_unknown_reply_before_terminal_render_keeps_advice() {
         let fixture =
@@ -10224,7 +10167,6 @@ mod grant_path_tests {
     /// the formatted body as the text's prefix, so the repeat breaker still
     /// places its reminder before that trailing text. The finished result is
     /// acknowledged, as finalization does for a finished reply.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_ready_reply_swap_keeps_finalization() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10355,7 +10297,6 @@ mod grant_path_tests {
     /// already accepted the command, its reply is the ordinary launch response;
     /// otherwise the task id and pending-capture warning arrive first. In either
     /// ordering, a later result belongs to the same task.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_accepted_then_completed_keeps_launch_reply() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10462,19 +10403,16 @@ mod grant_path_tests {
 
     /// A saturated blocking pool must not turn an already accepted launch back
     /// into a pending launch. The dispatch stays held while the reply is chosen.
-    #[cfg(unix)]
     #[test]
     fn runon_capture_accepted_reply_does_not_queue_for_blocking_pool() {
         assert_capture_reply_without_blocking_pool(false);
     }
 
-    #[cfg(unix)]
     #[test]
     fn runon_capture_refused_reply_does_not_queue_for_blocking_pool() {
         assert_capture_reply_without_blocking_pool(true);
     }
 
-    #[cfg(unix)]
     fn assert_capture_reply_without_blocking_pool(refused: bool) {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -10554,7 +10492,6 @@ mod grant_path_tests {
     /// the runner has accepted the job. Hold dispatch and startup handoff until
     /// acceptance is observed, except for the explicitly gated pending case.
     /// A completed job still returns its task handle, not the finished result.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_wait_ended_after_accepted_keeps_launch_reply() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10684,7 +10621,6 @@ mod grant_path_tests {
     /// for the worker to settle, and an expired capture deadline decides it
     /// from whatever state is saved by then. The remote handler is held until
     /// the refusal is recorded, so the reply is decided only afterwards.
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_wait_ended_after_accepted_then_refused_reports_refusal() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10757,7 +10693,6 @@ mod grant_path_tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_replies_before_client_deadline() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -10796,7 +10731,6 @@ mod grant_path_tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn runon_capture_deadline_shares_timeout_and_warns_with_task_id() {
         use aft_engine::test_bridge::bash_remote::remote_wire::Script;

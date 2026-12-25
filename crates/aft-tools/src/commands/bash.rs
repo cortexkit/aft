@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::bash_permissions::scan::ScanShell;
 use crate::context::AppContext;
 #[cfg(all(unix, test))]
 use crate::protocol::ERROR_PERMISSION_REQUIRED;
@@ -611,10 +612,13 @@ fn handle_with_preflight(
     crate::bash_background::enter_runon_phase("permission_preflight");
     let requires_strict = crate::sandbox_spawn::principal_requires_strict(&principal);
     let local_trusted_shell = !remote_requested && remote.is_none() && !requires_strict;
-    let use_mxc_shell = cfg!(windows)
-        && !remote_requested
-        && remote.is_none()
-        && crate::sandbox_spawn::native_sandbox_enforced(ctx, &principal);
+    let scan_shell = if remote_requested || remote.is_some() {
+        ScanShell::BuildServer
+    } else if cfg!(windows) && crate::sandbox_spawn::native_sandbox_enforced(ctx, &principal) {
+        ScanShell::WindowsSandbox
+    } else {
+        ScanShell::ThisComputer
+    };
     if host_requested && requires_strict {
         return Response::error(
             &req.id,
@@ -721,7 +725,7 @@ fn handle_with_preflight(
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
-                    use_mxc_shell,
+                    scan_shell,
                 );
                 // A scan run only to collect arguments must not introduce
                 // ordinary shell asks on a route with those asks disabled.
@@ -996,7 +1000,7 @@ fn handle_with_preflight(
             launch_names.as_ref(),
             safe_locale,
             may_use_cdpath,
-            use_mxc_shell,
+            scan_shell,
         )
     };
     let mut escape_targets = crate::bash_permissions::scan::EscapeTargets::default();
@@ -1166,7 +1170,7 @@ fn handle_with_preflight(
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
-                    use_mxc_shell,
+                    scan_shell,
                 );
             },
         ) {
@@ -1514,7 +1518,7 @@ fn scanner_permission_asks(
     launch_names: Option<&std::collections::HashSet<String>>,
     safe_locale: bool,
     may_use_cdpath: bool,
-    use_mxc_shell: bool,
+    scan_shell: ScanShell,
 ) -> Vec<crate::bash_permissions::PermissionAsk> {
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
@@ -1527,7 +1531,7 @@ fn scanner_permission_asks(
             launch_names,
             safe_locale,
             may_use_cdpath,
-            use_mxc_shell,
+            scan_shell,
         )
     } else {
         Vec::new()
@@ -1704,11 +1708,8 @@ fn attach_return_paths(
     // The runner copies the checkout containing workdir, which may be a linked
     // worktree outside the session's project. Containment still applies even
     // when the session permits other tools to write outside its project.
-    #[cfg(unix)]
     let (resolved_workdir, checkout) =
         crate::bash_background::registry::remote::return_paths_workdir(workdir);
-    #[cfg(not(unix))]
-    let (resolved_workdir, checkout) = (workdir.to_path_buf(), None::<PathBuf>);
     let config = ctx.config();
     let root = checkout
         .as_deref()

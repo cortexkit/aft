@@ -110,12 +110,10 @@ aft-base = { path = "../aft-base", version = "0.74.0", features = ["test-support
 aft-net = { path = "../aft-net", version = "0.74.0", features = ["test-support"] }
 aft-db = { path = "../aft-db", version = "0.74.0", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.74.0", features = ["test-support"] }
+aft-inspect = { path = "../aft-inspect", version = "0.74.0", features = ["test-support"] }
 cortexkit-role-tool-provider = { version = "=0.15.41", features = ["test-vectors"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-aft-inspect = { path = "../aft-inspect", version = "0.74.0", features = ["test-support"] }

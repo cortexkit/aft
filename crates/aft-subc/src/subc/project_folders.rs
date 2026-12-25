@@ -8,7 +8,6 @@ use std::future::Future;
 use subc_protocol::scope::{ScopeKind, ScopeStamp};
 use tokio::task::JoinSet;
 
-#[cfg(unix)]
 pub(super) mod runon;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);

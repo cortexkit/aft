@@ -48,6 +48,7 @@ fn start_runon(ctx: &crate::context::AppContext, daemon: &Daemon) -> String {
     response.data["task_id"].as_str().unwrap().into()
 }
 
+#[cfg(unix)]
 fn start_remote_editor(
     ctx: &crate::context::AppContext,
     daemon: &Daemon,
@@ -180,6 +181,7 @@ async fn runon_capture_waits_for_foreground_edit_in_a_checkout_subdirectory() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn runon_capture_waits_for_foreground_local_fallback() {
     let refused = daemon(Script::KnownRefused, "exec-remote/v1").await;
@@ -214,6 +216,7 @@ async fn runon_capture_waits_for_foreground_local_fallback() {
     }));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn runon_capture_does_not_wait_or_warn_after_fallback_spawn_failure() {
     let refused = daemon(
@@ -226,7 +229,7 @@ async fn runon_capture_does_not_wait_or_warn_after_fallback_spawn_failure() {
     .await;
     let capture = daemon(Script::CaptureCheckout { gated: false }, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let ctx = remote_test_context(&root);
     let workdir = root.join("editor");
     fs::create_dir(&workdir).unwrap();
@@ -261,7 +264,7 @@ async fn runon_capture_submits_after_cap_and_warns_once() {
     let daemon = daemon(Script::CaptureCheckout { gated: true }, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let ctx = remote_test_context(dir.path());
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let wait = control_test_capture_wait(&root);
     let local = local_command(&ctx, &root, "session", Foreground, EDIT);
     let logs = start_log_capture(&root);
@@ -302,7 +305,7 @@ async fn runon_capture_ignores_background_promoted_other_checkout_and_other_sess
     fs::create_dir(&root).unwrap();
     fs::create_dir(&other).unwrap();
     let ctx = remote_test_context(&root);
-    let root = root.canonicalize().unwrap();
+    let root = root.real_path().unwrap();
     let _cap = control_test_capture_wait(&root);
     let background = local_command(&ctx, &root, "session", Background { max: 8 }, HOLD);
     let promoted = local_command(&ctx, &root, "session", Foreground, HOLD);
@@ -372,7 +375,7 @@ async fn runon_capture_names_only_the_writer_in_a_mixed_overlap() {
 #[tokio::test]
 async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = dir.path().real_path().unwrap();
     let root = base.join("checkout");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("tracked.txt"), "fixture\n").unwrap();
@@ -390,17 +393,16 @@ async fn runon_capture_warns_for_a_write_through_an_outside_hard_link() {
     assert_warning(&done, Some(&format!("Copied while another command in this checkout was still running (`{writer}`); its changes may be missing from the job.")));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn runon_capture_warns_for_a_write_after_parent_traversal_through_a_symlink() {
     let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().canonicalize().unwrap();
+    let base = dir.path().real_path().unwrap();
     let root = base.join("checkout");
     let subdir = root.join("subdir");
     let outside = base.join("out");
     fs::create_dir_all(&subdir).unwrap();
     fs::create_dir(&outside).unwrap();
-    std::os::unix::fs::symlink(&subdir, outside.join("link")).unwrap();
+    aft_base::test_links::link_dir(&subdir, outside.join("link")).unwrap();
 
     let writer = "printf hi > ../out/link/../new.txt";
     let done = run_overlaps_in(&root, &[(writer, None, true)]).await;
@@ -410,7 +412,7 @@ async fn runon_capture_warns_for_a_write_after_parent_traversal_through_a_symlin
 
 async fn run_with_overlaps(commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
     let dir = tempfile::tempdir().unwrap();
-    run_overlaps_in(&dir.path().canonicalize().unwrap(), commands).await
+    run_overlaps_in(&dir.path().real_path().unwrap(), commands).await
 }
 
 async fn run_overlaps_in(root: &Path, commands: &[(&str, Option<&str>, bool)]) -> BgTaskSnapshot {
@@ -504,7 +506,7 @@ async fn runon_capture_warns_with_one_name_and_counts_other_overlapping_tasks() 
     let daemon = daemon(Script::CaptureCheckout { gated: true }, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
     let ctx = remote_test_context(dir.path());
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let wait = control_test_capture_wait(&root);
     let first = local_command(&ctx, &root, "session", Foreground, HOLD);
     let job = start_runon(&ctx, &daemon);

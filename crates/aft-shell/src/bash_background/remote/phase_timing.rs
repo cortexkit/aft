@@ -1,14 +1,9 @@
 use super::RemoteTask;
 use crate::bash_background::notice_text::remote_running_duration;
 use crate::bash_background::persistence::{unix_millis, PersistedTask};
-#[cfg(unix)]
-use crate::exec_remote::types::Progress;
-use crate::exec_remote::types::ProgressPhase;
-#[cfg(unix)]
+use crate::exec_remote::types::{Progress, ProgressPhase};
 use crate::lsp::manager::format_retry_delay;
 use crate::protocol::BashRemoteTiming;
-#[cfg(not(unix))]
-use aft_inspect::lsp::manager::format_retry_delay;
 use std::path::Path;
 use std::time::Duration;
 
@@ -93,9 +88,9 @@ fn elapsed_at(elapsed_ms: u64, received_at_ms: u64, now_ms: u64) -> u64 {
 }
 
 pub(crate) fn admission_now_ms(_root: Option<&Path>) -> u64 {
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     return super::source_cancel::runner_wall_now_ms(_root);
-    #[cfg(not(all(unix, any(test, feature = "test-support"))))]
+    #[cfg(not(any(test, feature = "test-support")))]
     unix_millis()
 }
 
@@ -119,7 +114,6 @@ pub(crate) struct RemoteAdmissionProgress {
 }
 
 impl RemoteAdmissionProgress {
-    #[cfg(unix)]
     pub(super) fn from_frame(progress: &Progress, received_at_ms: u64) -> Option<Self> {
         let phase = progress.phase();
         let detail = progress
@@ -148,7 +142,6 @@ impl RemoteAdmissionProgress {
     }
 
     /// Whether this line may replace what replies show for the job now.
-    #[cfg(unix)]
     pub(super) fn is_current(&self, metadata: &PersistedTask, line_shown: bool) -> bool {
         if !awaits_start(metadata) {
             return false;
@@ -305,11 +298,11 @@ pub(crate) fn remote_phase_note(metadata: &PersistedTask, now_ms: u64) -> Option
     Some(format!("queued on the runner ({queued_s} s)"))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "waiting_line_tests.rs"]
 mod waiting_line_tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::bash_background::persistence::{read_task, unix_millis};

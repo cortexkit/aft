@@ -27,7 +27,7 @@ async fn runon_capture_ignores_commands_started_after_first_progress() {
     )
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let registry = registry();
     let job = start_runon_retry(&registry, &root, daemon.connection.clone());
     let task = registry.task(&job).unwrap();
@@ -51,7 +51,7 @@ async fn runon_capture_ignores_commands_started_after_first_progress() {
 async fn assert_no_copy_warning_for_refusal(script: Script, reason: &str) {
     let daemon = daemon(script, "exec-remote/v1").await;
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let registry = registry();
     let job = start_runon_retry(&registry, &root, daemon.connection.clone());
     daemon.wait_for_requests("exec.run", 1).await;
@@ -255,7 +255,7 @@ fn runon_capture_time_is_saved_from_the_first_record_that_has_it() {
 #[tokio::test]
 async fn runon_capture_counts_edits_until_the_record_with_the_copy_time() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = dir.path().real_path().unwrap();
     let (registry, task_id, _) =
         persist_accepted_with_snapshot(&root, root.join("unused"), "cargo test");
     let task = registry.task(&task_id).unwrap();
@@ -367,7 +367,7 @@ async fn runon_capture_warns_for_its_steps_command_running_in_another_folder() {
         ("finished", None, None),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path().canonicalize().unwrap();
+        let base = dir.path().real_path().unwrap();
         let (root, other) = (base.join("job"), base.join("other"));
         fs::create_dir(&root).unwrap();
         fs::create_dir(&other).unwrap();

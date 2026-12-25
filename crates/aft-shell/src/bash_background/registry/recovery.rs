@@ -185,7 +185,7 @@ impl BgTaskRegistry {
 
     // Only the Unix unreadable-session replay test uses this; Windows cannot
     // make a session directory unreadable the same way.
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn expire_project_replay_backoff_for_test(&self) {
         if let Some(cursor) = self.inner.project_replay_scan.lock().unwrap().as_mut() {
             for failure in cursor.failures.values_mut() {
@@ -1276,20 +1276,17 @@ impl BgTaskRegistry {
                 }
             }
         }
-        #[cfg(unix)]
         if metadata.remote.is_some() && metadata.is_terminal() {
             remote::persist_terminal_artifacts(&paths, &mut metadata);
             self.persist_task(&paths, &metadata)
                 .map_err(|error| error.to_string())?;
         }
-        #[cfg(unix)]
         if metadata.remote.is_some() && !metadata.is_terminal() {
             return self.restore_claimed_remote_task(metadata, paths, false);
         }
         // A finished remote task can still owe its runner a cancellation (an
         // owner pause marks the task finished before its worker sends it).
         // Its worker is started once the task is registered below.
-        #[cfg(unix)]
         let owed_cancel =
             remote::needs_terminal_recovery(&metadata).then(|| metadata.task_id.clone());
         // A saved folder grant this command's sandbox holds may have been
@@ -1411,7 +1408,6 @@ impl BgTaskRegistry {
             }
             _ => {}
         }
-        #[cfg(unix)]
         if let Some(task_id) = owed_cancel {
             if !self.hold_remote_worker(&task_id) {
                 self.resume_remote_task(&task_id)?;

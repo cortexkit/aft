@@ -151,7 +151,6 @@ pub(super) fn compound_statements(root: Node<'_>) -> Vec<(Node<'_>, Node<'_>)> {
 
 /// The compound statements whose redirects bash opens just before `node`
 /// runs: those [`compound_statements`] pairs with `node`.
-#[cfg(unix)]
 pub(super) fn compound_statements_of(node: Node<'_>) -> Vec<Node<'_>> {
     let mut out = Vec::new();
     let mut child = node;

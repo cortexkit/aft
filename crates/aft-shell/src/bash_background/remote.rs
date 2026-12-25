@@ -1,13 +1,10 @@
 //! Remote jobs use the ordinary task registry and its raw output artifacts.
-#[cfg(unix)]
 #[path = "remote/admission.rs"]
 mod admission;
-#[cfg(all(unix, test))]
+#[cfg(test)]
 use admission::{admission_progress_detail, admission_progress_line};
-#[cfg(unix)]
 #[path = "remote/disclosures.rs"]
 mod disclosures;
-#[cfg(unix)]
 #[path = "remote/output_progress.rs"]
 mod output_progress;
 #[path = "remote/phase_timing.rs"]
@@ -17,93 +14,68 @@ pub(crate) use phase_timing::{
     admission_now_ms, awaits_start, command_not_started, remote_phase_note, remote_reminder_timing,
     RemoteAdmissionProgress,
 };
-#[cfg(unix)]
 #[path = "remote/reattach.rs"]
 mod reattach;
-#[cfg(unix)]
 use reattach::Attached;
-#[cfg(unix)]
 #[path = "remote/preflight.rs"]
 mod preflight;
 #[path = "remote/refusal_text.rs"]
 mod refusal_text;
-#[cfg(unix)]
 #[path = "remote_scope_fallback.rs"]
 mod scope_fallback;
-#[cfg(unix)]
 #[path = "remote/stream_wait.rs"]
 pub(super) mod stream_wait;
-#[cfg(unix)]
 #[path = "remote/submission_recovery.rs"]
 mod submission_recovery;
-#[cfg(unix)]
 #[path = "remote/terminal_proof.rs"]
 mod terminal_proof;
-#[cfg(unix)]
 #[path = "remote_worker.rs"]
 mod worker;
-#[cfg(unix)]
 #[path = "remote/worktree_inputs.rs"]
 mod worktree_inputs;
-#[cfg(unix)]
 pub use super::return_files::return_paths_root;
-#[cfg(unix)]
 use super::*;
-#[cfg(unix)]
 use crate::agent_child_env::worker_shell;
 use crate::exec_remote::types::*;
-#[cfg(unix)]
 use crate::exec_remote::{
     self as exec, ExecRemoteClient, OutputSink, ResumePoint, StreamProgress, Verdict,
 };
-#[cfg(unix)]
 use crate::inspect::thousands;
 pub use crate::protocol::RemoteOomKill;
-#[cfg(unix)]
+use crate::windows_path::display_path_text;
 use disclosures::{append_environment_disclosure, append_executor_environment_disclosure};
-#[cfg(unix)]
 use refusal_text::remote_refusal_message;
-#[cfg(unix)]
+#[cfg(any(unix, test, feature = "test-support"))]
 pub(crate) use refusal_text::rendered_refusal_reason;
 #[cfg(unix)]
 use refusal_text::return_paths_unsupported;
 pub(crate) use refusal_text::RemotePreStartRefusal;
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use refusal_text::RETURN_PATHS_UNSUPPORTED_MESSAGE;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 pub(super) use source_cancel::unknown_remote_cancel_job;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "remote_scrub_tests.rs"]
 mod remote_scrub_tests;
-#[cfg(unix)]
 #[path = "remote_snapshot_paths.rs"]
 mod snapshot_paths;
-#[cfg(unix)]
 use snapshot_paths::{runon_snapshot_directory_known, runon_snapshot_write_target};
-#[cfg(unix)]
 use std::ffi::OsStr;
-#[cfg(unix)]
 use std::io;
-#[cfg(all(unix, test))]
+#[cfg(test)]
 use std::io::Write;
-#[cfg(unix)]
 use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
-#[cfg(unix)]
 use submission_recovery::{
     new_submission_key, recovery_pause, PRE_ACCEPTANCE_RECOVERY_ATTEMPTS,
     SUBMISSION_RECOVERY_ATTEMPTS,
 };
-#[cfg(unix)]
 pub(super) use terminal_proof::{
     awaiting_proof as awaiting_terminal_proof, needs_terminal_recovery,
     terminal_metadata_from_proof,
 };
-#[cfg(unix)]
 pub(crate) use worker::remote_report;
-#[cfg(unix)]
 use worker::{
     on_heap, proves_no_start, remote_unknown_outcome, resubmit, run_diagnosed, terminal_outcome,
     RemoteFinish,
@@ -141,7 +113,6 @@ impl RemoteOomKillText for RemoteOomKill {
 }
 
 pub(super) fn remote_oom_kill(metadata: &super::PersistedTask) -> Option<RemoteOomKill> {
-    #[cfg(unix)]
     if (!metadata.is_terminal() || metadata.status == BgTaskStatus::Killed)
         && terminal_proof::confirmed_caller_cancel(metadata)
     {
@@ -173,7 +144,6 @@ fn retry_duration(ms: u64) -> String {
 /// the refused job was waiting on its workspace owner. ck-motor reports
 /// `waiting_on=workspace owner; ...; holders=[job=<id> workspace=<key> ...; ...]; ...`;
 /// the detail is quoted text, so anything else yields no IDs.
-#[cfg(unix)]
 fn workspace_owner_holders(detail: &str) -> Vec<Uuid> {
     let Some(rest) = detail.strip_prefix("waiting_on=workspace owner;") else {
         return Vec::new();
@@ -201,33 +171,26 @@ pub(crate) use refusal_text::remote_refusal;
 /// How long AFT keeps re-attaching after a job's own limits have passed, and
 /// after the last record it received from the job. It covers the runner's
 /// terminal delivery, ck-motor restarts and clock differences between machines.
-#[cfg(unix)]
 const REMOTE_REATTACH_GRACE: Duration = Duration::from_secs(5 * 60);
 
 /// The first pause before re-attaching after a lost stream; each failed attempt
 /// without progress doubles it, up to [`REATTACH_BACKOFF_MAX`].
-#[cfg(unix)]
 const REATTACH_BACKOFF_FIRST: Duration = Duration::from_millis(100);
-#[cfg(unix)]
 const REATTACH_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// The pause before re-attach attempt `attempt` (0-based) since the last progress.
-#[cfg(unix)]
 fn reattach_backoff(attempt: u32) -> Duration {
     REATTACH_BACKOFF_FIRST
         .saturating_mul(1_u32 << attempt.min(16))
         .min(REATTACH_BACKOFF_MAX)
 }
 
-#[cfg(unix)]
 const DRAINING_RETRY_BUDGET_MS: u64 = 10 * 60 * 1000;
 
 /// Longest time the saved copy of a draining wait's note may lag the note
 /// shown in this process. The note reports only how long the wait has run.
-#[cfg(unix)]
 const DRAINING_NOTE_SAVE_INTERVAL_MS: u64 = 5_000;
 
-#[cfg(unix)]
 fn retries_draining(remote: &RemoteTask, verdict: &Verdict) -> bool {
     remote.explicit_runon
         && matches!(
@@ -246,7 +209,6 @@ fn retries_draining(remote: &RemoteTask, verdict: &Verdict) -> bool {
 /// a stopped agent, a broken SSH config) come without a hint and are not
 /// listed. Add a reason or detail here only when the runner guarantees that
 /// such a refusal never ran the command and clears up by itself.
-#[cfg(unix)]
 const HINTED_RETRY_REFUSALS: &[(&str, &[&str])] = &[(
     "runner_authentication_failed",
     &["runner_sign_unavailable", "runner_sign_invalid_response"],
@@ -254,7 +216,6 @@ const HINTED_RETRY_REFUSALS: &[(&str, &[&str])] = &[(
 
 /// The most times AFT resubmits one job after hinted refusals, however long
 /// the runner keeps asking it to retry.
-#[cfg(unix)]
 const HINTED_RETRY_MAX_RESUBMITS: u32 = 5;
 
 /// The runner's retry hint for a refusal AFT may resubmit by itself, or
@@ -263,7 +224,6 @@ const HINTED_RETRY_MAX_RESUBMITS: u32 = 5;
 /// The record must say `ran: "none"`: that, with `refused_before_start`, is
 /// the runner's proof that the command never started, so sending it again
 /// cannot run it twice. A missing or unrecognised `ran` could hide a run.
-#[cfg(unix)]
 fn hinted_retry_after_ms(terminal: &TerminalRecord) -> Option<u64> {
     if terminal.ran != Some(Ran::None) {
         return None;
@@ -285,7 +245,6 @@ fn hinted_retry_after_ms(terminal: &TerminalRecord) -> Option<u64> {
 
 /// How long the runner gives a job to be admitted, counted from its first
 /// submission. Hinted resubmissions must fit inside it.
-#[cfg(unix)]
 fn hinted_retry_budget_ms(_root: &Path, request: &RunRequest) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ms) = seams::hinted_retry_budget_ms(_root) {
@@ -299,7 +258,6 @@ fn hinted_retry_budget_ms(_root: &Path, request: &RunRequest) -> u64 {
 /// draining wait, also when a restarted daemon sends it) starts its own. It
 /// lives only in that worker: a hinted refusal saved before a restart reaches
 /// the caller unchanged.
-#[cfg(unix)]
 struct HintedRetry {
     request: RunRequest,
     /// When the runner's admission limit for the fresh submission passes, on
@@ -308,7 +266,6 @@ struct HintedRetry {
     resubmits: u32,
 }
 
-#[cfg(unix)]
 impl HintedRetry {
     /// The state for `request`, which is about to be submitted fresh: its
     /// admission time counts from now.
@@ -322,7 +279,6 @@ impl HintedRetry {
     }
 }
 
-#[cfg(unix)]
 enum HintedRetryStep {
     /// Report the refusal as it is.
     Surface,
@@ -332,7 +288,6 @@ enum HintedRetryStep {
     Resubmitted(exec::RemoteStream),
 }
 
-#[cfg(unix)]
 fn draining_delay_ms(
     attempt: u32,
     retry_after_ms: Option<u64>,
@@ -348,7 +303,6 @@ fn draining_delay_ms(
     delay.saturating_add(jitter(delay / 5))
 }
 
-#[cfg(unix)]
 fn retry_jitter_for_task(_task: &BgTask) -> impl FnOnce(u64) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     let clock = seams::task_draining_clock(_task);
@@ -376,7 +330,6 @@ fn retry_jitter_for_task(_task: &BgTask) -> impl FnOnce(u64) -> u64 {
     }
 }
 
-#[cfg(unix)]
 fn draining_budget_ms(_root: &Path) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(ms) = seams::draining_budget_ms(_root) {
@@ -385,7 +338,6 @@ fn draining_budget_ms(_root: &Path) -> u64 {
     DRAINING_RETRY_BUDGET_MS
 }
 
-#[cfg(unix)]
 fn draining_now_ms(_root: &Path) -> u64 {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(clock) = seams::draining_clock(_root) {
@@ -394,7 +346,6 @@ fn draining_now_ms(_root: &Path) -> u64 {
     unix_millis()
 }
 
-#[cfg(unix)]
 async fn draining_retry_sleep(_root: &Path, _now: u64, delay: u64) {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(clock) = seams::draining_clock(_root) {
@@ -406,21 +357,17 @@ async fn draining_retry_sleep(_root: &Path, _now: u64, delay: u64) {
 
 /// Without a job id, AFT cannot send job cancellation or confirm from the runner
 /// that the job has finished, even after the local observation ends.
-#[cfg(unix)]
 pub(crate) const PRE_ACCEPTANCE_CANCEL_UNCONFIRMED: &str =
     "remote cancellation unconfirmed; no job id was received, so the job may still run";
 
 /// The remote runner AFT dispatches to; named in every remote reply header.
-#[cfg(unix)]
 const RUNNER_ID: &str = "ck-motor";
 
-#[cfg(unix)]
 pub(super) fn platform_acknowledged(remote: &RemoteTask) -> bool {
     remote.requested_platform != Some(Platform::Windows)
         || (remote.accepted && remote.accepted_platform == Some(Platform::Windows))
 }
 
-#[cfg(unix)]
 fn remote_execution_note(remote: &RemoteTask) -> String {
     let job_id = remote
         .job_id
@@ -461,7 +408,7 @@ fn remote_execution_note(remote: &RemoteTask) -> String {
 
 /// This machine's operating system as a reader names it, for the header of a
 /// run that fell back to it.
-#[cfg(unix)]
+#[cfg(any(unix, feature = "test-support"))]
 pub(crate) fn local_os_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "macOS",
@@ -479,7 +426,6 @@ pub(crate) fn local_os_name() -> &'static str {
 /// submission of it) have passed, and never sooner than [`REMOTE_REATTACH_GRACE`]
 /// after recovery began. Accepted jobs can disappear with a wiped runner state;
 /// AFT must not resubmit them.
-#[cfg(unix)]
 struct ReattachBudget {
     grace: Duration,
     /// When the job's own limits have passed.
@@ -509,7 +455,6 @@ struct ReattachBudget {
     clock_deadline: Option<Duration>,
 }
 
-#[cfg(unix)]
 impl ReattachBudget {
     fn new(_root: &Path, metadata: &PersistedTask) -> Self {
         let grace = REMOTE_REATTACH_GRACE;
@@ -743,7 +688,6 @@ impl ReattachBudget {
     }
 }
 
-#[cfg(unix)]
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -962,7 +906,6 @@ impl RemoteProgress {
     }
 }
 
-#[cfg(unix)]
 impl RemoteTask {
     fn resubmit_for_recovery(&self) -> bool {
         // A confirmed terminal needs only output recovery. Attach preserves the
@@ -1003,7 +946,6 @@ impl RemoteTask {
     }
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct DirtyOutput {
     stdout: bool,
@@ -1011,7 +953,6 @@ struct DirtyOutput {
     unknown: bool,
 }
 
-#[cfg(unix)]
 impl DirtyOutput {
     fn sync(
         &mut self,
@@ -1040,7 +981,6 @@ impl DirtyOutput {
     }
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputProgress {
     last_seq: Option<u64>,
@@ -1050,7 +990,6 @@ struct OutputProgress {
     output_limit_dropped_bytes: u64,
 }
 
-#[cfg(unix)]
 impl OutputProgress {
     fn of(remote: &RemoteTask) -> Self {
         Self {
@@ -1071,7 +1010,6 @@ impl OutputProgress {
     }
 }
 
-#[cfg(unix)]
 pub(crate) use remote_types::TaskSink;
 
 /// Longest time the saved output cursor of a running remote task may lag the
@@ -1088,10 +1026,8 @@ pub(crate) use remote_types::TaskSink;
 /// records are reported as lost output, never skipped silently. State
 /// changes (acceptance, start, terminal proof, truncation, gap recovery) are
 /// saved at once and do not wait for this interval.
-#[cfg(unix)]
 const PROGRESS_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 
-#[cfg(unix)]
 impl TaskSink {
     fn suppress_interrupted_masks(&self) {
         for mask in [&self.stdout_mask, &self.stderr_mask, &self.unknown_mask]
@@ -1424,7 +1360,6 @@ impl TaskSink {
     }
 }
 
-#[cfg(unix)]
 fn open_task_artifact_for_remote(task: &BgTask, artifact: TaskArtifact) -> io::Result<fs::File> {
     if let Some(handles) = &task
         .state
@@ -1442,7 +1377,6 @@ fn open_task_artifact_for_remote(task: &BgTask, artifact: TaskArtifact) -> io::R
         .open_file(OsStr::new(artifact.file_name()), true)
 }
 
-#[cfg(unix)]
 pub(super) fn persist_terminal_artifacts(paths: &TaskPaths, metadata: &mut PersistedTask) {
     use super::super::persistence::{persist_terminal_exit, record_terminal_artifact};
     persist_terminal_exit(paths, metadata);
@@ -1485,7 +1419,6 @@ pub(super) fn persist_terminal_artifacts(paths: &TaskPaths, metadata: &mut Persi
     };
 }
 
-#[cfg(unix)]
 impl OutputSink for TaskSink {
     fn return_request(&mut self, request: &RunRequest, retry: bool) -> io::Result<bool> {
         let cap = request
@@ -1854,7 +1787,6 @@ impl OutputSink for TaskSink {
     }
 }
 
-#[cfg(unix)]
 impl TaskSink {
     /// Save staging files and directories in the task record before the
     /// receiver creates them.
@@ -1917,12 +1849,10 @@ impl TaskSink {
     }
 }
 
-#[cfg(unix)]
 fn save_retry_request(task: &BgTask, request: &RunRequest) -> Result<String, String> {
     save_named_retry_request(task, request, "remote-retry-request")
 }
 
-#[cfg(unix)]
 fn save_named_retry_request(
     task: &BgTask,
     request: &RunRequest,
@@ -1939,7 +1869,6 @@ fn save_named_retry_request(
     Ok(retry_request_digest(task, &bytes))
 }
 
-#[cfg(unix)]
 fn retry_request_digest(task: &BgTask, bytes: &[u8]) -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(task.task_id.as_bytes());
@@ -1947,7 +1876,6 @@ fn retry_request_digest(task: &BgTask, bytes: &[u8]) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-#[cfg(unix)]
 pub(crate) fn restore_retry_request(task: &BgTask, expected: &str) -> Result<RunRequest, String> {
     use std::io::Read;
     let layout =
@@ -1966,6 +1894,10 @@ pub(crate) fn restore_retry_request(task: &BgTask, expected: &str) -> Result<Run
     Err("remote retry request digest mismatch; command not resubmitted".into())
 }
 
+/// What running the command here takes, for a refused job that may fall back.
+#[cfg(windows)]
+struct LocalFallback;
+
 #[derive(Clone)]
 #[cfg(unix)]
 struct LocalFallback {
@@ -1979,14 +1911,12 @@ struct LocalFallback {
     linux_scope_max_runtime_secs: u64,
 }
 
-#[cfg(unix)]
 enum RemoteRequestError {
     Build(exec::Error),
     CdOutsideCheckout(String),
     EditsCheckout(String),
 }
 
-#[cfg(unix)]
 impl std::fmt::Display for RemoteRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1996,22 +1926,28 @@ impl std::fmt::Display for RemoteRequestError {
     }
 }
 
-#[cfg(unix)]
 const RUNON_CD_OUTSIDE_CHECKOUT_MESSAGE: &str = "runon refused: the command changes into <path>, which is outside the checkout the build server copies (<checkout root>); the command did not run. Set the bash tool's workdir to that folder instead of using cd.";
-#[cfg(unix)]
 const RUNON_CD_WINDOWS_ABSOLUTE_MESSAGE: &str = "runon refused: the command changes into <path>, which is not valid on the Windows runner because absolute command paths are not translated (checkout <checkout root>); the command did not run. Set the bash tool's workdir to that folder instead of using cd.";
-#[cfg(unix)]
 const RUNON_EDITS_CHECKOUT_MESSAGE: &str = "runon refused: this command writes <path>, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.";
 
-#[cfg(unix)]
+/// `path` as the checks of a remote command compare it. On Windows one folder
+/// can be spelled with and without a `\\?\` prefix, and those never match.
+pub(super) fn compared_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    let path = crate::windows_path::normalize_windows_path(&path);
+    path
+}
+
 fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
     let deadline = Instant::now() + Duration::from_secs(2);
-    let checkout = Path::new(&request.workspace_key);
-    let cwd = Path::new(&request.cwd);
+    let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
+    let checkout = checkout.as_path();
+    let cwd = compared_path(PathBuf::from(&request.cwd));
+    let cwd = cwd.as_path();
     let returned: Vec<_> = request
         .return_paths
         .iter()
-        .map(|path| crate::system_temp::resolve_with_existing_ancestors(&cwd.join(path)))
+        .map(|path| crate::system_temp::resolve_as_bash(&cwd.join(path)))
         .collect();
     let paths = crate::bash_permissions::writes::runon_targets(command, cwd, checkout, &|path| {
         runon_snapshot_directory_known(checkout, path, Path::new("git"), deadline)
@@ -2035,19 +1971,17 @@ fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
         .map(|target| target.path)
         .collect();
     let first = paths.first()?;
-    let mut display = first.display().to_string();
+    let mut display = display_path_text(first).into_owned();
     if paths.len() > 1 {
         display.push_str(&format!(" (and {} more)", paths.len() - 1));
     }
     Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &display))
 }
 
-#[cfg(unix)]
 fn runon_cd_refusal(command: &str, request: &RunRequest) -> Result<Option<String>, exec::Error> {
     runon_cd_refusal_with_git(command, request, Path::new("git"))
 }
 
-#[cfg(unix)]
 fn runon_cd_refusal_with_git(
     command: &str,
     request: &RunRequest,
@@ -2056,8 +1990,10 @@ fn runon_cd_refusal_with_git(
     // All directory probes share one budget so a long cd list cannot delay
     // remote dispatch by spending a fresh timeout on every destination.
     let deadline = Instant::now() + Duration::from_secs(2);
-    let checkout = Path::new(&request.workspace_key);
-    let cwd = exec::DirectoryKind::WorkingDirectory.canonicalize(Path::new(&request.cwd))?;
+    let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
+    let checkout = checkout.as_path();
+    let cwd =
+        compared_path(exec::DirectoryKind::WorkingDirectory.canonicalize(Path::new(&request.cwd))?);
     // Sibling wire paths are absolute and are not rebased on Linux. A linked
     // worktree also gets a mount beside the workspace under each sibling name.
     let alias_parent = checkout
@@ -2068,10 +2004,10 @@ fn runon_cd_refusal_with_git(
     let mut siblings = Vec::new();
     for sibling in &request.siblings {
         let path = Path::new(sibling);
-        siblings.push(
-            path.canonicalize()
-                .unwrap_or_else(|_| crate::path_identity::lexical_normalize(path)),
-        );
+        siblings
+            .push(compared_path(path.canonicalize().unwrap_or_else(|_| {
+                crate::path_identity::lexical_normalize(path)
+            })));
         if let Some((parent, name)) = alias_parent.zip(path.file_name()) {
             siblings.push(crate::path_identity::lexical_normalize(&parent.join(name)));
         }
@@ -2088,6 +2024,7 @@ fn runon_cd_refusal_with_git(
                 .unwrap_or_else(|_| crate::path_identity::lexical_normalize(&home)),
         );
     }
+    let homes: Vec<PathBuf> = homes.into_iter().map(compared_path).collect();
     let windows = request.platform == Some(Platform::Windows);
     let copied = |path: &Path| {
         path.starts_with(checkout) || siblings.iter().any(|sibling| path.starts_with(sibling))
@@ -2141,14 +2078,13 @@ fn runon_cd_refusal_with_git(
                 };
                 Some(
                     template
-                        .replace("<checkout root>", &checkout.display().to_string())
-                        .replace("<path>", &target.path.display().to_string()),
+                        .replace("<checkout root>", &display_path_text(checkout))
+                        .replace("<path>", &display_path_text(&target.path)),
                 )
             }),
     )
 }
 
-#[cfg(unix)]
 impl BgTaskRegistry {
     #[cfg(any(test, feature = "test-support"))]
     #[allow(clippy::too_many_arguments)]
@@ -2194,7 +2130,7 @@ impl BgTaskRegistry {
     pub(crate) fn spawn_remote_typed(
         &self,
         launch: super::super::RemoteLaunch,
-        mut plan: SpawnPlan,
+        plan: SpawnPlan,
         command: &str,
         shell_path: PathBuf,
         session_id: String,
@@ -2215,12 +2151,25 @@ impl BgTaskRegistry {
         let canonical_project_root = canonicalized_path(root.as_deref().unwrap_or(&workdir));
         let admission = self.background_admission_guard(slot);
         self.check_background_slot_typed(slot, &session_id)?;
-        let layout = match plan.prepared_task() {
-            Some(p) => p.resolved_task(),
+        #[cfg(windows)]
+        if !launch.explicit_runon {
+            return Err("only an explicit runon can run remotely on Windows"
+                .to_string()
+                .into());
+        }
+        #[cfg(unix)]
+        let prepared = plan.prepared_task().map(|task| task.resolved_task());
+        #[cfg(windows)]
+        let prepared = None;
+        let layout = match prepared {
+            Some(layout) => layout,
             None => allocate_task_layout(&storage_dir, &session_id).map_err(|e| e.to_string())?,
         };
         let layout_cleanup = UncommittedLayout::new(&layout);
         timings.enter("sandbox_payload");
+        #[cfg(unix)]
+        let mut plan = plan;
+        #[cfg(unix)]
         if plan.prepared_task().is_none() {
             let environment =
                 crate::sandbox_spawn::approved_payload_environment(&env, &std::env::temp_dir());
@@ -2309,6 +2258,7 @@ impl BgTaskRegistry {
         metadata.pipeline_segments = single_top_level_pipeline(command)
             .map(|p| p.segments.into_iter().map(|s| s.label).collect())
             .unwrap_or_default();
+        #[cfg(unix)]
         let capture_pipeline = should_capture_pipeline_status(
             &plan,
             !metadata.pipeline_segments.is_empty(),
@@ -2316,19 +2266,23 @@ impl BgTaskRegistry {
         );
         attach_sandbox_metadata(&mut metadata, &plan);
         timings.enter("fallback_snapshot");
+        #[cfg(unix)]
         let linux_scope_max_runtime_secs = self.inner.task_scopes.max_runtime().as_secs();
-        let digest = crate::sandbox_spawn::save_local_launch(
-            &plan,
-            root.as_deref().unwrap_or(&workdir),
-            &workdir,
-            &crate::sandbox_spawn::current_authenticated_principal(),
-            &shell_path,
-            linux_scope,
-            memory_limit_mib,
-            linux_scope_max_runtime_secs,
-            crate::give_way::requested(&env),
-        )?;
-        metadata.remote.as_mut().unwrap().fallback_digest = Some(digest);
+        #[cfg(unix)]
+        {
+            let digest = crate::sandbox_spawn::save_local_launch(
+                &plan,
+                root.as_deref().unwrap_or(&workdir),
+                &workdir,
+                &crate::sandbox_spawn::current_authenticated_principal(),
+                &shell_path,
+                linux_scope,
+                memory_limit_mib,
+                linux_scope_max_runtime_secs,
+                crate::give_way::requested(&env),
+            )?;
+            metadata.remote.as_mut().unwrap().fallback_digest = Some(digest);
+        }
         timings.enter("task_registration");
         let handles =
             TaskIoHandles::create(&layout, BgMode::Pipes, true).map_err(|e| e.to_string())?;
@@ -2380,12 +2334,18 @@ impl BgTaskRegistry {
         // never filtered. `commands::bash_remote_env` owns the disclosure of
         // what a job does not receive.
         let configured_env_names = launch.configured_env_names.clone();
+        // Windows takes `foo` and `FOO` for one variable.
+        let is_configured = |name: &str| {
+            configured_env_names.iter().any(|configured| {
+                configured == name || (cfg!(windows) && configured.eq_ignore_ascii_case(name))
+            })
+        };
         let shell_environment: crate::sandbox_spawn::ChildEnvironment =
             if !plan.is_native_launcher() && plan.host_shell_path().is_none() {
                 std::env::vars_os()
                     .filter(|(key, _)| {
                         !key.to_str()
-                            .is_some_and(|name| configured_env_names.iter().any(|n| n == name))
+                            .is_some_and(|name| is_configured(name))
                     })
                     .chain(env.clone().into_iter().map(|(k, v)| (k.into(), v.into())))
                     // Kept in `env` for a local fallback; it is no variable of the command.
@@ -2469,6 +2429,13 @@ impl BgTaskRegistry {
         if let Err(error) = preflight::persist(self, &task, Some(stripped), ready) {
             return Ok(self.refuse_registered(&task, &error)?);
         }
+        #[cfg(windows)]
+        let fallback = {
+            // These describe a run on this computer, which can't follow here.
+            let _ = (plan, shell_path, linux_scope, memory_limit_mib);
+            LocalFallback
+        };
+        #[cfg(unix)]
         let fallback = LocalFallback {
             plan,
             shell_path,
@@ -4194,7 +4161,6 @@ impl BgTaskRegistry {
 
 /// Who in this process is sending a saved remote task's owed runner cancel
 /// (`RemoteTask::cancel_pending`).
-#[cfg(unix)]
 enum OwedCancelOwner {
     /// The task's remote worker is running; it sends the cancel itself.
     Worker,
@@ -4206,7 +4172,6 @@ enum OwedCancelOwner {
     },
 }
 
-#[cfg(unix)]
 #[derive(Default)]
 struct OwedCancels {
     /// At most one sender per task id, so the cancel goes out once per job.
@@ -4220,7 +4185,6 @@ struct OwedCancels {
 /// The one claim table for owed cancels in this process. Taken with no lock
 /// held except, in `start_remote_worker`, the saved-task claim lock (which is
 /// always outermost); a task's `state` may be taken while it is held.
-#[cfg(unix)]
 fn owed_cancels() -> &'static Mutex<OwedCancels> {
     static OWED: std::sync::OnceLock<Mutex<OwedCancels>> = std::sync::OnceLock::new();
     OWED.get_or_init(Default::default)
@@ -4228,7 +4192,6 @@ fn owed_cancels() -> &'static Mutex<OwedCancels> {
 
 /// A remote worker stopped: the startup pass may send the task's cancel if
 /// it is still owed.
-#[cfg(unix)]
 fn release_worker_owed_cancel_claim(task_id: &str) {
     let mut owed = owed_cancels()
         .lock()
@@ -4240,7 +4203,6 @@ fn release_worker_owed_cancel_claim(task_id: &str) {
 
 /// Record in a task held in memory the outcome of the startup pass's
 /// attempt to send its owed cancel.
-#[cfg(unix)]
 fn apply_owed_cancel_outcome(task: &BgTask, outcome: &str) {
     if let Ok(mut state) = task.state.lock() {
         if let Some(remote) = state.metadata.remote.as_mut() {
@@ -4267,12 +4229,10 @@ fn apply_owed_cancel_outcome(task: &BgTask, outcome: &str) {
 /// If writing a marker fails (logged), that cancel is not indexed: replay of
 /// its project still sends it, but the startup pass will not find it. The
 /// pass lists only these markers.
-#[cfg(unix)]
 const OWED_CANCEL_MARKERS: &str = "bash-owed-cancels";
 
 /// The owed-cancel marker for a task, beside its storage directory's
 /// `bash-tasks` (see `OWED_CANCEL_MARKERS`).
-#[cfg(unix)]
 fn owed_cancel_marker(paths: &TaskPaths) -> Option<PathBuf> {
     let storage_dir = paths.session_dir.parent()?.parent()?;
     Some(storage_dir.join(OWED_CANCEL_MARKERS).join(&paths.task_id))
@@ -4281,7 +4241,6 @@ fn owed_cancel_marker(paths: &TaskPaths) -> Option<PathBuf> {
 /// Index a cancel the task's record is about to owe. A failure is logged:
 /// the record still owes the cancel, and replay still sends it, but the
 /// startup pass will not find it.
-#[cfg(unix)]
 fn write_owed_cancel_marker(paths: &TaskPaths) {
     let Some(marker) = owed_cancel_marker(paths) else {
         return;
@@ -4302,14 +4261,12 @@ fn write_owed_cancel_marker(paths: &TaskPaths) {
 }
 
 /// Drop a task's owed-cancel marker once its saved record owes nothing.
-#[cfg(unix)]
 fn remove_owed_cancel_marker(paths: &TaskPaths) {
     if let Some(marker) = owed_cancel_marker(paths) {
         remove_marker_file(&marker);
     }
 }
 
-#[cfg(unix)]
 fn remove_marker_file(marker: &Path) {
     match fs::remove_file(marker) {
         Ok(()) => {}
@@ -4324,15 +4281,13 @@ fn remove_marker_file(marker: &Path) {
 /// Connection attempts per owed cancel, and the first wait between them; the
 /// wait doubles after each failed attempt: 1, 2, 4, 8 and 16 seconds in
 /// production, from 50 ms in test builds.
-#[cfg(unix)]
 const OWED_CANCEL_ATTEMPTS: u32 = 6;
-#[cfg(all(unix, not(any(test, feature = "test-support"))))]
+#[cfg(not(any(test, feature = "test-support")))]
 const OWED_CANCEL_FIRST_BACKOFF: Duration = Duration::from_secs(1);
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 const OWED_CANCEL_FIRST_BACKOFF: Duration = Duration::from_millis(50);
 
 /// What one startup pass did, for its log line and for tests.
-#[cfg(unix)]
 #[derive(Debug, Default)]
 pub(crate) struct OwedCancelReport {
     /// Owed-cancel markers read; no other task record is opened.
@@ -4347,7 +4302,6 @@ pub(crate) struct OwedCancelReport {
     pub stale_markers: usize,
 }
 
-#[cfg(unix)]
 impl BgTaskRegistry {
     /// Send the runner cancels that saved, finished remote tasks under
     /// `storage_root` still owe, without waiting for their projects to bind.
@@ -4410,7 +4364,6 @@ impl BgTaskRegistry {
 
 /// One indexed owed cancel: its marker, the task's session directory and
 /// its task id.
-#[cfg(unix)]
 struct OwedCancelMarker {
     marker: PathBuf,
     session_dir: PathBuf,
@@ -4420,7 +4373,6 @@ struct OwedCancelMarker {
 /// The owed-cancel markers under `storage_root`: its own index and each
 /// harness directory's (see `OWED_CANCEL_MARKERS`). A marker whose name is
 /// not a task id, or that cannot be read, is skipped and logged.
-#[cfg(unix)]
 fn owed_cancel_markers(storage_root: &Path) -> Vec<OwedCancelMarker> {
     let mut index_dirs = vec![storage_root.join(OWED_CANCEL_MARKERS)];
     if let Ok(entries) = fs::read_dir(storage_root) {
@@ -4471,7 +4423,6 @@ fn owed_cancel_markers(storage_root: &Path) -> Vec<OwedCancelMarker> {
     markers
 }
 
-#[cfg(unix)]
 async fn send_owed_cancels(storage_root: &Path) -> OwedCancelReport {
     let markers = owed_cancel_markers(storage_root);
     let mut report = OwedCancelReport {
@@ -4539,7 +4490,6 @@ async fn send_owed_cancels(storage_root: &Path) -> OwedCancelReport {
     report
 }
 
-#[cfg(unix)]
 enum OwedCancelOutcome {
     /// Nothing was sent, and the marker was removed: the record is gone, or
     /// owes no cancel (a worker settled it first, or a crash left the marker
@@ -4558,7 +4508,6 @@ enum OwedCancelOutcome {
 }
 
 /// What sending one owed cancel did, before it is saved.
-#[cfg(unix)]
 enum OwedCancelSend {
     /// The record is gone or owes no cancel.
     NotOwed,
@@ -4572,7 +4521,6 @@ enum OwedCancelSend {
 /// `owner_pause_cancel`, merged into the latest record under its write lock;
 /// no other field is written back. The record is finished, so it is written
 /// directly: `update_task_at` keeps a finished record's fields unchanged.
-#[cfg(unix)]
 fn save_owed_cancel_outcome(
     session_dir: &Path,
     task_id: &str,
@@ -4626,7 +4574,6 @@ fn save_owed_cancel_outcome(
 }
 
 /// Send one saved task's owed cancel.
-#[cfg(unix)]
 async fn send_owed_cancel(session_dir: &Path, task_id: &str) -> OwedCancelSend {
     // Read under the claim: a worker that stopped before the claim was
     // taken may have sent the cancel already.
@@ -4677,7 +4624,6 @@ async fn send_owed_cancel(session_dir: &Path, task_id: &str) -> OwedCancelSend {
 
 /// Connect to the task's runner and send `exec.cancel` for `job_id`,
 /// retrying a failed connection or call with doubling waits.
-#[cfg(unix)]
 async fn cancel_with_backoff(
     _metadata: &PersistedTask,
     remote: &RemoteTask,
@@ -4726,18 +4672,14 @@ async fn cancel_with_backoff(
     Err(last_error)
 }
 
-#[cfg(unix)]
 #[path = "remote/checkout.rs"]
 mod checkout;
-#[cfg(all(unix, test))]
+#[cfg(test)]
 use checkout::build_remote_request;
-#[cfg(unix)]
 pub use checkout::return_paths_workdir;
-#[cfg(unix)]
 pub(crate) use checkout::worktree_root_containing;
 
 /// Why records between the saved cursor and a later one are missing.
-#[cfg(unix)]
 #[derive(Clone, Copy)]
 enum MissingRecords {
     /// The runner trimmed them from its retained history.
@@ -4756,17 +4698,14 @@ enum MissingRecords {
 /// `RemoteTask::expired_gap_unverified`. `{first}` and `{last}` are the seqs;
 /// a single record reads "records N to N", like the lost-output line beside
 /// it.
-#[cfg(unix)]
 pub(crate) const EXPIRED_GAP_UNVERIFIED_TEXT: &str = "records {first} to {last} could not be verified: they may be expired returned-file data or lost output, and the runner did not report chunk counts";
 
-#[cfg(unix)]
 fn expired_gap_unverified_line(first: u64, last: u64) -> String {
     EXPIRED_GAP_UNVERIFIED_TEXT
         .replace("{first}", &first.to_string())
         .replace("{last}", &last.to_string())
 }
 
-#[cfg(unix)]
 fn append_output_loss(metadata: &mut PersistedTask) {
     append_environment_disclosure(metadata);
     append_executor_environment_disclosure(metadata);
@@ -4809,7 +4748,6 @@ fn append_output_loss(metadata: &mut PersistedTask) {
 /// to this machine; they are left out of the changed-files list. The
 /// untracked-files list is printed as sent: ck-motor does not send it, and
 /// the contract does not state its path base.
-#[cfg(unix)]
 pub(crate) fn render_terminal_report(terminal: &TerminalRecord, copied: &[&str]) -> Option<String> {
     // Paths come from another machine; escaping keeps one per line.
     fn path(path: &str) -> String {
@@ -4972,26 +4910,18 @@ pub(crate) fn render_terminal_report(terminal: &TerminalRecord, copied: &[&str])
     (!blocks.is_empty()).then(|| blocks.join("\n"))
 }
 
-#[cfg(not(unix))]
-pub(crate) fn remote_report(
-    _metadata: &crate::bash_background::persistence::PersistedTask,
-) -> Option<String> {
-    None
-}
-
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "remote_fixture.rs"]
 pub(crate) mod fixture;
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 #[path = "remote_test_support.rs"]
 pub(crate) mod seams;
-#[cfg(unix)]
 #[path = "remote/source_cancel.rs"]
 mod source_cancel;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "remote/reattach_tests.rs"]
 mod reattach_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[path = "remote_tests.rs"]
 mod tests;

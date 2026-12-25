@@ -1229,7 +1229,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn scope_background_tasks_excludes_locally_ended_remote_kill_from_saved_rows() {
         use crate::bash_background::BgTaskStatus;

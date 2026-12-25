@@ -1,4 +1,5 @@
 use crate::exec_remote::{self, types::RunRequest, DirectoryKind, Error, PresetParams};
+use crate::windows_path::display_path_text;
 use aft_base::dir_identity::{dir_identity, DirIdentity};
 use std::{
     collections::BTreeMap,
@@ -74,7 +75,7 @@ impl Workspace {
                 let Ok(canonical) = folder.canonicalize() else {
                     return false;
                 };
-                canonical == *folder
+                is_spelled(&canonical, folder)
                     && canonical.is_dir()
                     && dir_identity(&canonical) == Some(*identity)
                     && checkout_containing(&canonical).is_some_and(same_repository)
@@ -105,6 +106,19 @@ impl Workspace {
             preset,
         )
     }
+}
+
+/// Whether `folder` is the canonical path itself. An approved folder on Windows
+/// is recorded without the `\\?\` prefix that `canonicalize` adds.
+#[cfg(windows)]
+fn is_spelled(canonical: &Path, folder: &Path) -> bool {
+    use crate::windows_path::normalize_windows_path;
+    normalize_windows_path(canonical) == normalize_windows_path(folder)
+}
+
+#[cfg(not(windows))]
+fn is_spelled(canonical: &Path, folder: &Path) -> bool {
+    canonical == folder
 }
 
 /// Resolve the workdir and find the same checkout the runner would copy.
@@ -147,14 +161,14 @@ fn workdir_outside_session_repository(
     let reason = match workdir_checkout {
         None => format!(
             "workdir {} is not inside a git checkout; this session's checkout is {}",
-            workdir.display(),
-            session_checkout.display()
+            display_path_text(&workdir),
+            display_path_text(session_checkout)
         ),
         Some(checkout) => format!(
             "workdir {} is in the checkout {}, which belongs to a different repository than this session's checkout {}. {APPROVE_REPOSITORY_GUIDANCE}",
-            workdir.display(),
-            checkout.display(),
-            session_checkout.display()
+            display_path_text(&workdir),
+            display_path_text(checkout),
+            display_path_text(session_checkout)
         ),
     };
     Error::Protocol(format!("cwd resolves outside the workspace key: {reason}"))

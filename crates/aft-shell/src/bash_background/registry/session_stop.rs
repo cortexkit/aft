@@ -106,7 +106,6 @@ impl SessionStopTask {
                         return proof;
                     }
                 }
-                #[cfg(unix)]
                 if self.display.kind == SessionStopKind::RemoteBuild
                     && task.lock_state().is_ok_and(|state| {
                         state
@@ -145,7 +144,6 @@ impl SessionStopTask {
     }
 
     fn claim_remote_cancel(&self, task: &Arc<BgTask>) -> bool {
-        #[cfg(unix)]
         if self.display.kind == SessionStopKind::RemoteBuild {
             // Save the owed cancel before the runner confirms it, so a new
             // AFT process can retry even if the project never opens again.
@@ -160,8 +158,6 @@ impl SessionStopTask {
                 }
             };
         }
-        #[cfg(not(unix))]
-        let _ = task;
         false
     }
 }
@@ -307,7 +303,6 @@ impl BgTaskRegistry {
         #[allow(unused_mut)]
         let mut claimed = HashSet::new();
         for registry in &recovered {
-            #[cfg(unix)]
             for task in registry.task_arcs() {
                 match registry.claim_session_stop_cancel(&task) {
                     Ok(true) => {
@@ -500,7 +495,6 @@ mod tests {
         assert_eq!(selected.stop(), SessionStopOutcome::AlreadyFinished);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn stop_session_uses_remote_proof_for_a_task_of_unknown_fate() {
         use crate::exec_remote::types::{Outcome, TerminalRecord};

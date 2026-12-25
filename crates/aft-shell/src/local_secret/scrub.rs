@@ -353,7 +353,6 @@ impl Sink {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn suppress_after_interruption(&self) {
         let mut state = self.state.lock().unwrap();
         if !state.scrubber.is_empty() {

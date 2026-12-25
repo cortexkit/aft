@@ -5,7 +5,6 @@ pub use cortexkit_exec_remote_types as types;
 use types::{Killed, Outcome, Ran, TerminalRecord};
 
 mod client;
-#[cfg(unix)]
 pub(crate) mod connections;
 pub mod persistence;
 pub mod policy;
@@ -16,14 +15,11 @@ mod sibling_read_policy;
 pub use sibling_read_policy::SiblingReadPolicy;
 mod stream;
 pub(crate) use client::LaunchTimings;
-#[cfg(unix)]
 pub(crate) use client::RunDiagnostics;
 #[doc(hidden)]
 pub use client::CAPABILITY;
 pub use client::{ExecRemoteClient, RemoteStream, StreamProgress};
 pub use reply::{decode_reply, grade_reply, Reply, ReplyVerdict};
-// Only the Unix remote-dispatch path filters environment names.
-#[cfg(unix)]
 pub(crate) use request::denied_environment_name;
 pub use request::{
     build_request, return_max_bytes, FrozenParams, PresetParams, RootConfinement,
@@ -64,7 +60,6 @@ impl std::fmt::Display for DirectoryKind {
 #[derive(Debug)]
 pub enum Error {
     Protocol(String),
-    #[cfg(unix)]
     CancelledBeforeCapture,
     ResolveDirectory {
         kind: DirectoryKind,
@@ -93,7 +88,6 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Protocol(message) => write!(f, "remote execution protocol: {message}"),
-            #[cfg(unix)]
             Self::CancelledBeforeCapture => write!(f, "remote capture cancelled before dispatch"),
             Self::ResolveDirectory { kind, path, source } => {
                 write!(f, "could not resolve {kind} {}: {source}", path.display())

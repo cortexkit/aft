@@ -428,6 +428,7 @@ async fn configure_sends_an_owed_runner_cancel_without_binding_its_project() {
 /// pass saw it remote, the second would see it local, so neither would stop
 /// it. The pause must cover it anyway: its local fallback never starts, and
 /// the reply names it as stopped.
+#[cfg(unix)]
 #[tokio::test]
 async fn bash_kill_scope_stops_a_task_that_falls_back_to_local_between_its_passes() {
     let daemon = daemon(Script::GatedAdmission { refuse: true }, "exec-remote/v1").await;
@@ -974,7 +975,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     // Unix temporary root so this workdir cannot inherit that repository.
     let workdir = tempfile::Builder::new()
         .prefix("aft-runon-non-git-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(aft_base::test_links::outside_home())
         .unwrap();
     assert!(
         worktree_root_containing(workdir.path(), exec::DirectoryKind::WorkingDirectory)
@@ -1007,7 +1008,7 @@ async fn runon_non_git_workdir_is_refused_by_name_before_dispatch() {
     }
     let named = format!(
         "workdir {} is not inside a git checkout; this session's checkout is ",
-        workdir.path().canonicalize().unwrap().display()
+        workdir.path().real_path().unwrap().display()
     );
     assert!(done.output_preview.contains(&named), "{done:?}");
 
@@ -1168,6 +1169,8 @@ async fn runon_completion_reports_an_accepted_job_refusal_once() {
     assert_notice(&replayed);
 }
 
+// The credential is in a folder name with a `?`, which Windows allows in no name.
+#[cfg(unix)]
 #[tokio::test]
 async fn runon_completion_masks_and_deduplicates_a_refusal_naming_a_credential() {
     const SECRET: &str = "fixture-query-token";
@@ -1177,7 +1180,7 @@ async fn runon_completion_masks_and_deduplicates_a_refusal_naming_a_credential()
     let project = tempfile::tempdir().unwrap();
     let ctx = restarted_context(project.path());
     ctx.update_config(|config| config.experimental_bash_background = true);
-    let outside = tempfile::tempdir_in("/var/tmp").unwrap();
+    let outside = tempfile::tempdir_in(aft_base::test_links::outside_home()).unwrap();
     let workdir = outside.path().join(format!("workdir?token={SECRET}"));
     fs::create_dir(&workdir).unwrap();
     let response = handle_with_policy(
@@ -1294,7 +1297,7 @@ async fn runon_cd_refusal_has_distinct_code_and_no_execution() {
     );
     let expected = format!(
         "runon refused: the command changes into {}, which is outside the checkout the build server copies ({}); the command did not run. Set the bash tool's workdir to that folder instead of using cd.",
-        other.canonicalize().unwrap().display(), checkout.canonicalize().unwrap().display()
+        other.real_path().unwrap().display(), checkout.real_path().unwrap().display()
     );
     assert_eq!(refusal.data["message"], expected);
     assert_eq!(
@@ -1344,11 +1347,11 @@ async fn runon_cd_declared_siblings_are_allowed() {
     // The grant arrives through a symlinked parent, while runon checks the
     // canonical sibling spelling. Grant storage must give both one identity.
     let alias = dir.path().join("parent-alias");
-    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    aft_base::test_links::link_dir(dir.path(), &alias).unwrap();
     let granted = alias.join("commons");
-    assert_ne!(granted, commons.canonicalize().unwrap());
+    assert_ne!(granted, commons.real_path().unwrap());
     let _read = grant_sibling_read(&ctx, &granted);
-    let commons = commons.canonicalize().unwrap();
+    let commons = commons.real_path().unwrap();
     for (sibling, line) in [
         (&commons, "cd ../commons && printf remote"),
         (&granted, "pushd ../commons/nested; printf remote"),
@@ -1390,8 +1393,8 @@ async fn runon_cd_linked_worktree_sibling_alias_is_allowed() {
     add_git_worktree(&main, &worktree, "cd-sibling-alias");
     let ctx = remote_test_context(&worktree);
     let _read = grant_sibling_read(&ctx, &commons);
-    let worktree = worktree.canonicalize().unwrap();
-    let commons = commons.canonicalize().unwrap();
+    let worktree = worktree.real_path().unwrap();
+    let commons = commons.real_path().unwrap();
     assert!(!worktree.parent().unwrap().join("commons").exists());
     for line in [
         "cd ../commons && printf remote",
@@ -1447,7 +1450,7 @@ async fn assert_runon_sibling_checkout(
     git_fixture(&commons);
     let ctx = remote_test_context(&checkout);
     let alias = dir.path().join("parent-alias");
-    std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+    aft_base::test_links::link_dir(dir.path(), &alias).unwrap();
     let granted = alias.join("commons");
     let _read = grant_sibling_read(&ctx, &granted);
     let mut policy = launch(daemon.connection().clone());
@@ -1467,7 +1470,7 @@ async fn assert_runon_sibling_checkout(
     assert_eq!(done.info.status, BgTaskStatus::Completed, "{done:?}");
     let runs = exec_runs(&daemon);
     assert_eq!(runs.len(), 1);
-    let commons = commons.canonicalize().unwrap();
+    let commons = commons.real_path().unwrap();
     if platform == "windows" {
         assert_eq!(runs[0]["platform"], "windows");
         assert_eq!(runs[0]["siblings"], serde_json::json!([]));
@@ -1499,8 +1502,8 @@ async fn runon_cd_windows_absolute_targets_are_refused() {
     git_fixture(&commons);
     let ctx = remote_test_context(&checkout);
     let _read = grant_sibling_read(&ctx, &commons);
-    let checkout = checkout.canonicalize().unwrap();
-    let commons = commons.canonicalize().unwrap();
+    let checkout = checkout.real_path().unwrap();
+    let commons = commons.real_path().unwrap();
     let marker = checkout.join("must-not-run-locally");
     for target in [&checkout, &commons, &PathBuf::from("/tmp")] {
         let daemon = windows_daemon(Some(0), true).await;
@@ -1529,7 +1532,12 @@ async fn runon_cd_windows_absolute_targets_are_refused() {
         assert_eq!(refusal.data["code"], "runon_cd_outside_checkout");
         let expected = format!(
             "runon refused: the command changes into {}, which is not valid on the Windows runner because absolute command paths are not translated (checkout {}); the command did not run. Set the bash tool's workdir to that folder instead of using cd.",
-            target.canonicalize().unwrap().display(), checkout.display()
+            // Windows has no `/tmp`; it reads that as a folder of the drive.
+            target.real_path().map_or_else(
+                |_| aft_base::test_links::native(&checkout.join(target)),
+                |target| target.display().to_string(),
+            ),
+            checkout.display()
         );
         assert_eq!(refusal.data["message"], expected);
         assert!(exec_runs(&daemon).is_empty(), "a refusal must never submit");
@@ -1547,7 +1555,7 @@ async fn runon_cd_windows_relative_targets_are_allowed() {
     fs::create_dir(checkout.join("nested")).unwrap();
     let ctx = remote_test_context(&checkout);
     let _read = grant_sibling_read(&ctx, &commons);
-    let commons = commons.canonicalize().unwrap();
+    let commons = commons.real_path().unwrap();
     for line in [
         "cd nested && printf remote",
         "cd ../commons && printf remote",
@@ -1586,11 +1594,11 @@ async fn runon_cd_system_and_missing_non_home_paths_are_allowed() {
     let ctx = remote_test_context(dir.path());
     let outside = tempfile::Builder::new()
         .prefix("aft-runon-system-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(aft_base::test_links::outside_home())
         .unwrap();
-    let outside = outside.path().canonicalize().unwrap();
+    let outside = outside.path().real_path().unwrap();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     assert!(!outside.starts_with(home));
     assert!(aft_engine::test_bridge::search_misc::nearest_git_marker(&outside)
@@ -1632,11 +1640,11 @@ async fn runon_cd_other_local_checkout_outside_home_is_refused() {
     let ctx = remote_test_context(dir.path());
     let outside = tempfile::Builder::new()
         .prefix("aft-runon-other-repo-")
-        .tempdir_in("/var/tmp")
+        .tempdir_in(aft_base::test_links::outside_home())
         .unwrap();
-    let outside = outside.path().canonicalize().unwrap();
+    let outside = outside.path().real_path().unwrap();
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     assert!(!outside.starts_with(home));
     git_fixture(&outside);
@@ -1672,8 +1680,8 @@ async fn runon_cd_outside_checkout_is_refused_before_submit() {
     fs::create_dir_all(&sibling).unwrap();
     git_fixture(&sibling);
     let ctx = remote_test_context(&checkout);
-    let checkout = checkout.canonicalize().unwrap();
-    let sibling = sibling.canonicalize().unwrap();
+    let checkout = checkout.real_path().unwrap();
+    let sibling = sibling.real_path().unwrap();
     let marker = checkout.join("must-not-run-locally");
     let home_target =
         PathBuf::from(std::env::var_os("HOME").unwrap()).join("aft-runon-outside-checkout");
@@ -1728,7 +1736,7 @@ async fn runon_cd_outside_checkout_is_refused_before_submit() {
 #[tokio::test]
 async fn runon_cd_unknown_set_keeps_known_folder_for_definite_exits() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-unknown-set-")
@@ -1777,7 +1785,7 @@ async fn runon_cd_unknown_set_keeps_known_folder_for_definite_exits() {
 #[tokio::test]
 async fn runon_cd_unknown_mode_requires_both_resolutions_to_be_invalid() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-mode-pair-")
@@ -1791,9 +1799,9 @@ async fn runon_cd_unknown_mode_requires_both_resolutions_to_be_invalid() {
     fs::create_dir(&deep).unwrap();
     fs::create_dir_all(outside.path().join("a/b/c")).unwrap();
     fs::create_dir_all(deep.join("a/b/c")).unwrap();
-    std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
-    std::os::unix::fs::symlink(outside.path().join("a/b/c"), deep.join("jump")).unwrap();
-    std::os::unix::fs::symlink("a/b/c", deep.join("reenter")).unwrap();
+    aft_base::test_links::link_dir("..", deep.join("link")).unwrap();
+    aft_base::test_links::link_dir(outside.path().join("a/b/c"), deep.join("jump")).unwrap();
+    aft_base::test_links::link_dir("a/b/c", deep.join("reenter")).unwrap();
     let ctx = remote_test_context(checkout.path());
     for (line, refused) in [
         ("set \"$OPTS\"; cd link/..", false),
@@ -1841,7 +1849,7 @@ async fn runon_cd_unknown_mode_requires_both_resolutions_to_be_invalid() {
 #[tokio::test]
 async fn runon_cd_background_jobs_preserve_foreground_directory() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-background-")
@@ -1902,7 +1910,7 @@ async fn runon_cd_background_jobs_preserve_foreground_directory() {
 #[tokio::test]
 async fn runon_cd_shell_physical_option_tracks_later_changes() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-set-mode-")
@@ -1910,7 +1918,7 @@ async fn runon_cd_shell_physical_option_tracks_later_changes() {
         .unwrap();
     let deep = checkout.path().join("deep");
     fs::create_dir(&deep).unwrap();
-    std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
+    aft_base::test_links::link_dir("..", deep.join("link")).unwrap();
     let ctx = remote_test_context(checkout.path());
     let marker = checkout.path().join("must-not-run-locally");
     for (line, refused) in [
@@ -1973,7 +1981,7 @@ async fn runon_cd_shell_physical_option_tracks_later_changes() {
 #[tokio::test]
 async fn runon_cd_logical_symlinks_and_physical_mode_are_distinct() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-logical-")
@@ -1981,7 +1989,7 @@ async fn runon_cd_logical_symlinks_and_physical_mode_are_distinct() {
         .unwrap();
     let deep = checkout.path().join("deep");
     fs::create_dir(&deep).unwrap();
-    std::os::unix::fs::symlink("..", deep.join("link")).unwrap();
+    aft_base::test_links::link_dir("..", deep.join("link")).unwrap();
     let ctx = remote_test_context(checkout.path());
     let marker = checkout.path().join("must-not-run-locally");
     for (line, refused) in [
@@ -2045,7 +2053,7 @@ async fn runon_cd_logical_symlinks_and_physical_mode_are_distinct() {
 #[tokio::test]
 async fn runon_cd_skipped_changes_do_not_hide_checkout_exits() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-branches-")
@@ -2112,7 +2120,7 @@ async fn runon_cd_skipped_changes_do_not_hide_checkout_exits() {
 #[tokio::test]
 async fn runon_cd_sequences_use_existing_copied_directories() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let dir = tempfile::Builder::new()
         .prefix("aft-runon-copied-cwd-")
@@ -2196,7 +2204,7 @@ async fn runon_write_python_heredoc_refusal_never_submits_or_spawns() {
     assert_eq!(done.child_pid, None);
     let refusal = refusal_response(done);
     assert_eq!(refusal.data["code"], "runon_edits_checkout");
-    let expected = format!("runon refused: this command writes {}, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", dir.path().canonicalize().unwrap().join("source.rs").display());
+    let expected = format!("runon refused: this command writes {}, and a build-server job's changes to checkout files are not copied back. Edit it in a local call, or name it in return_paths to regenerate it remotely. For files the job needs only while it runs, use a temporary folder ($TMPDIR) instead.", dir.path().real_path().unwrap().join("source.rs").display());
     assert_eq!(refusal.data["message"], expected);
     let task = ctx.bash_background().test_task(task_id).unwrap();
     let state = task.test_state().lock().unwrap();
@@ -2279,7 +2287,7 @@ async fn runon_write_check_never_refuses_without_runon() {
 #[tokio::test]
 async fn runon_cd_sequential_targets_follow_the_shell_cwd() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap())
-        .canonicalize()
+        .real_path()
         .unwrap();
     let checkout = tempfile::Builder::new()
         .prefix("aft-runon-cwd-")
@@ -2316,7 +2324,7 @@ async fn runon_cd_sequential_targets_follow_the_shell_cwd() {
             assert_eq!(refusal.data["code"], "runon_cd_outside_checkout");
             let expected = format!(
                 "runon refused: the command changes into {}, which is outside the checkout the build server copies ({}); the command did not run. Set the bash tool's workdir to that folder instead of using cd.",
-                home.display(), checkout.path().canonicalize().unwrap().display()
+                home.display(), checkout.path().real_path().unwrap().display()
             );
             assert_eq!(refusal.data["message"], expected);
             assert!(exec_runs(&daemon).is_empty(), "a refusal must never submit");
@@ -3156,10 +3164,10 @@ async fn runon_return_paths_side_worktree_uses_copied_checkout_for_submit_and_co
     let temp = tempfile::tempdir().unwrap();
     let main = temp.path().join("main");
     git_fixture(&main);
-    let main = main.canonicalize().unwrap();
+    let main = main.real_path().unwrap();
     let linked = temp.path().join("linked");
     add_git_worktree(&main, &linked, "returned-files");
-    let linked = linked.canonicalize().unwrap();
+    let linked = linked.real_path().unwrap();
     assert!(!linked.starts_with(&main));
     assert!(linked.join(".git").is_file());
     let ctx = restarted_context(&main);
@@ -3205,7 +3213,7 @@ async fn runon_return_paths_side_worktree_uses_copied_checkout_for_submit_and_co
         if checkout == &linked {
             // This points back into the session project: project containment
             // alone would incorrectly allow a return outside the copied tree.
-            std::os::unix::fs::symlink(&main, cwd.join("link-to-main")).unwrap();
+            aft_base::test_links::link_dir(&main, cwd.join("link-to-main")).unwrap();
             let mut refused = return_call(&["link-to-main/escaped.txt"]);
             refused["workdir"] = serde_json::json!(cwd);
             let response = crate::bash_background::with_remote_policy(
@@ -3366,7 +3374,7 @@ fn runon_return_paths_outside_the_project_are_refused_before_anything_runs() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let ctx = restarted_context(dir.path());
-    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    aft_base::test_links::link_dir(outside.path(), dir.path().join("link")).unwrap();
     let marker = dir.path().join("local-spawn-proof");
     let cases: [(serde_json::Value, Option<&str>, &str); 4] = [
         (

@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools_test_support::{handle_with_policy, rendered_status};
+use aft_base::test_links::RealPath as _;
 
 include!("orchestration_tests.rs");
 include!("recovery_tests.rs");

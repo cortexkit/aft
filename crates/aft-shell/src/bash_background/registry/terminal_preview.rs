@@ -25,7 +25,6 @@ pub(super) fn append_bash_output_envelope(
     }
 }
 
-#[cfg(unix)]
 impl BgTaskState {
     pub(super) fn invalidate_terminal_preview(&mut self) {
         self.terminal_output_revision = self.terminal_output_revision.wrapping_add(1);
@@ -163,10 +162,7 @@ impl BgTaskRegistry {
         };
 
         // A locally ended remote job may still be writing at its original offsets.
-        #[cfg(unix)]
         let awaiting_proof = remote::awaiting_terminal_proof(&metadata);
-        #[cfg(not(unix))]
-        let awaiting_proof = false;
         let disk_truncation = if awaiting_proof {
             DiskTruncation::default()
         } else {

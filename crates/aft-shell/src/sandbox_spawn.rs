@@ -754,7 +754,6 @@ impl SpawnPlan {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn host_shell_path(&self) -> Option<&Path> {
         match self.policy() {
             Self::Host { shell_path, .. } => Some(shell_path),
@@ -937,7 +936,6 @@ pub fn principal_is_first_party(principal: &AuthenticatedPrincipal) -> bool {
     )
 }
 
-#[cfg(unix)]
 pub fn approved_payload_environment(
     overrides: &HashMap<String, String>,
     temp_dir: &Path,
@@ -5184,7 +5182,6 @@ pub(crate) fn sandbox_base_environment_key(key: &OsStr) -> bool {
     })
 }
 
-#[cfg(unix)]
 pub(crate) fn approved_environment_for_plan(
     plan: &SpawnPlan,
     request_environment: &HashMap<String, String>,

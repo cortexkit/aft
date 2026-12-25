@@ -4,9 +4,7 @@ use crate::log_redact::aft_redactor;
 use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
 
-#[cfg(unix)]
 pub(super) const RAN_REMOTELY_NOTE: &str = "ran remotely on ck-motor";
-#[cfg(unix)]
 pub(super) const NEVER_STARTED_NOTE: &str = "command never started on ck-motor";
 
 pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::Uuid>) -> String {
@@ -16,7 +14,6 @@ pub(super) fn remote_refusal_heading(job_id: Option<crate::exec_remote::types::U
     )
 }
 
-#[cfg(unix)]
 pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
     metadata.status == BgTaskStatus::Killed
         && metadata.status_reason.as_deref() == Some(OWNER_PAUSED_REASON)
@@ -30,7 +27,6 @@ pub(super) fn windows_pause_never_started(metadata: &PersistedTask) -> bool {
         })
 }
 
-#[cfg(unix)]
 pub(super) fn correct_no_start_heading(preview: &mut String) {
     // Replace only the generated execution heading, preserving the rest of the
     // already-rendered and masked preview.
@@ -92,7 +88,6 @@ pub(super) fn rendered_execution_note(metadata: &PersistedTask) -> Option<String
     } else {
         note
     };
-    #[cfg(unix)]
     let note = runon_capture::render_warning(metadata, note);
     if metadata.status == BgTaskStatus::Completed && metadata.exit_code == Some(0) {
         return note;
@@ -553,7 +548,6 @@ impl BgTaskRegistry {
         }
         // An owner pause may have rendered this preview before the build server
         // confirmed the command never started.
-        #[cfg(unix)]
         let preview = {
             let mut preview = preview;
             if windows_pause_never_started(&state.metadata) {

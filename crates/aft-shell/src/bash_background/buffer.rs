@@ -21,7 +21,7 @@ pub(super) const RUNNING_DISK_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 pub(super) const OUTPUT_LIMIT_REASON: &str = "Command stopped: output exceeded the 1 GiB limit.";
 
 pub(super) fn running_disk_limit_bytes(_session_dir: &Path) -> u64 {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(limit) = TEST_LIMITS.lock().unwrap().get(_session_dir) {
         return *limit;
     }
@@ -35,11 +35,11 @@ pub(super) fn running_disk_limit_bytes(_session_dir: &Path) -> u64 {
     RUNNING_DISK_LIMIT_BYTES
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 static TEST_LIMITS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, u64>>> =
     std::sync::LazyLock::new(Mutex::default);
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) fn limit_for_test(session_dir: PathBuf, bytes: u64) -> impl Drop {
     struct Restore(PathBuf);
     impl Drop for Restore {
@@ -358,12 +358,12 @@ impl BgBuffer {
 
     pub(super) fn stderr_reader(&self) -> Option<impl io::BufRead> {
         let source = self.source(StreamKind::Stderr)?;
-        #[cfg(all(unix, any(test, feature = "test-support")))]
+        #[cfg(any(test, feature = "test-support"))]
         record_stderr_scan(source.path(), 0, true);
         source.open().ok().map(|file| {
             io::BufReader::new(ScanReader {
                 inner: file,
-                #[cfg(all(unix, any(test, feature = "test-support")))]
+                #[cfg(any(test, feature = "test-support"))]
                 path: source.path().to_path_buf(),
             })
         })
@@ -540,25 +540,25 @@ pub(crate) fn tail_read_count(path: &Path) -> usize {
 /// the bytes read through it.
 struct ScanReader<R> {
     inner: R,
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     path: PathBuf,
 }
 
 impl<R: io::Read> io::Read for ScanReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buf)?;
-        #[cfg(all(unix, any(test, feature = "test-support")))]
+        #[cfg(any(test, feature = "test-support"))]
         record_stderr_scan(&self.path, read as u64, false);
         Ok(read)
     }
 }
 
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static STDERR_SCANS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<PathBuf, (usize, u64)>>,
 > = std::sync::OnceLock::new();
 
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 fn record_stderr_scan(path: &Path, bytes: u64, opened: bool) {
     if let Ok(mut scans) = STDERR_SCANS.get_or_init(Default::default).lock() {
         let entry = scans.entry(path.to_path_buf()).or_default();
@@ -568,7 +568,7 @@ fn record_stderr_scan(path: &Path, bytes: u64, opened: bool) {
 }
 
 /// Opens of `path` for a stderr scan, and the bytes read through them.
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn take_stderr_scans(path: &Path) -> (usize, u64) {
     STDERR_SCANS
         .get_or_init(Default::default)

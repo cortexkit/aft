@@ -206,7 +206,6 @@ impl BgTaskRegistry {
     /// serialized the shared metadata, which already holds this cursor, and
     /// this older snapshot must not replace it: the checkpoint is skipped.
     /// Returns whether it was written.
-    #[cfg(unix)]
     pub(super) fn persist_task_checkpoint(
         &self,
         task: &BgTask,
@@ -229,7 +228,6 @@ impl BgTaskRegistry {
     }
 
     /// The task's JSON write count, read with its state lock held.
-    #[cfg(unix)]
     pub(super) fn json_writes_seen(task: &BgTask) -> u64 {
         *task.db_write_order.lock_json_writes()
     }

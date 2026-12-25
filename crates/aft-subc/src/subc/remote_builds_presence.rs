@@ -89,19 +89,19 @@ pub(super) fn observe_catalog(modules: Option<&[CatalogEntry]>) -> Option<Durati
 }
 
 pub(super) fn known_absent() -> bool {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     if let Some(absent) = TEST_ABSENCE.get() {
         return absent;
     }
     matches!(*PRESENCE.lock(), Presence::Absent)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 thread_local! {
     static TEST_ABSENCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(super) fn with_test_presence<T>(presence: &Presence, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<bool>);
     impl Drop for Restore {

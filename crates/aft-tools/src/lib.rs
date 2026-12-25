@@ -64,7 +64,7 @@ pub(crate) use aft_engine::access_policy;
 mod access_policy_tests;
 #[cfg(test)]
 mod boundary_source_guard_tests;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) use aft_base::agent_commands;
 pub(crate) use aft_engine::agent_child_env;
 pub(crate) use aft_engine::alert_state;

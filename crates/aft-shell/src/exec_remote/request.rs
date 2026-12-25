@@ -288,6 +288,17 @@ pub(crate) fn denied_environment_name(name: &str) -> bool {
         || name == "RUST_TEST_THREADS"
 }
 
+/// An absolute path as the request spells it.
+#[cfg(windows)]
+fn wire_path(path: &str) -> String {
+    crate::windows_path::wire_path_text(path)
+}
+
+#[cfg(not(windows))]
+fn wire_path(path: &str) -> String {
+    path.to_owned()
+}
+
 /// Build the caller request from bash's launch inputs. Secret-shaped and
 /// AFT/CortexKit control variables are removed before any off-host request.
 /// Timeout is run time in seconds, independently of the queue wait limit.
@@ -308,7 +319,7 @@ pub fn build_request(
             )));
         }
         path.to_str()
-            .map(str::to_owned)
+            .map(wire_path)
             .ok_or_else(|| Error::Protocol("path is not Unicode".into()))
     }
     let key = absolute(worktree_root)?;
@@ -321,16 +332,18 @@ pub fn build_request(
             "cwd resolves outside the workspace key".into(),
         ));
     }
-    for sibling in &preset.siblings {
-        absolute(Path::new(sibling))?;
-    }
+    let siblings = preset
+        .siblings
+        .iter()
+        .map(|sibling| absolute(Path::new(sibling)))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut request = RunRequest::new(key, repository, cwd_string, command)
         .with_env(
             env.into_iter()
                 .filter(|(name, _)| !denied_environment_name(name))
                 .collect(),
         )
-        .with_siblings(preset.siblings.clone());
+        .with_siblings(siblings);
     if let Some(platform) = &preset.platform {
         request = request.with_platform(platform.clone());
     }
