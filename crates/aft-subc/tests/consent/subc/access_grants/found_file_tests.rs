@@ -52,6 +52,9 @@ fn code(response: &Response) -> &str {
 
 struct TempFiles {
     _cleanup: Cleanup,
+    /// The agent's temporary folder is `/tmp` here, also on macOS, where the
+    /// account has one of its own and the shared one asks.
+    _temp: aft_engine::access_policy::temp::RootsOverride,
     /// In the scratch folder of another session's command.
     scratch: PathBuf,
     /// Has a second hard link beside it.
@@ -65,6 +68,7 @@ fn temp_files(name: &str) -> TempFiles {
     let folder = PathBuf::from("/tmp").join(format!("aft-found-file-{name}"));
     let files = TempFiles {
         _cleanup: Cleanup(vec![session.clone(), folder.clone()]),
+        _temp: aft_engine::access_policy::temp::override_roots_for_test(vec!["/tmp".into()]),
         scratch: session.join("found_scratch.py"),
         linked: folder.join("found_linked.py"),
         folder,

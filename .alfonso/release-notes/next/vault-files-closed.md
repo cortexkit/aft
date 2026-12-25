@@ -1,0 +1,1 @@
+- The files of CortexKit's vault, and the key file that `ck setup --key-path` names, are closed to agents' commands at every sandbox level and to file tools.

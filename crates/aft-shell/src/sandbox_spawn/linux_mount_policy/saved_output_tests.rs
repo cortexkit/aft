@@ -64,14 +64,16 @@ fn a_command_reads_only_its_sessions_folder_of_saved_outputs() {
         )
         .unwrap()
     };
-    // Strict starts no command in a project that contains the data folder.
+    // Strict starts no command in a project that contains the data folder, and
+    // macOS starts no worker there.
     let modes = [
         (0, SandboxMode::Standard),
         (0, SandboxMode::Strict),
         (1, SandboxMode::Standard),
     ]
     .into_iter()
-    .flat_map(|(host, mode)| [false, true].map(|worker| (host, worker, mode)));
+    .flat_map(|(host, mode)| [false, true].map(|worker| (host, worker, mode)))
+    .filter(|&(host, worker, _)| !(cfg!(target_os = "macos") && worker && host == 1));
 
     // Before anything was saved, the command starts and the folder is closed.
     for mode in modes.clone() {

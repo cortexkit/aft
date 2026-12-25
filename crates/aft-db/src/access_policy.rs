@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::config::{Config, OutsideProject};
-use crate::login_files::{LoginFloor, LOGINS_CLOSED_TO_ESCAPES};
+use crate::login_files::{closed_to_escapes, LoginFloor};
 use crate::sandbox_profile::{SandboxDataPolicy, SandboxProfile, SandboxProfileError};
 
 thread_local! {
@@ -633,7 +633,7 @@ enum FloorView {
     FileTools,
     /// A question about a path, a saved permission, or a command's target.
     /// Commands reach the person's logins under the sandbox's own rules, so
-    /// only the logins in [`LOGINS_CLOSED_TO_ESCAPES`] count.
+    /// only those of [`closed_to_escapes`] count.
     Capability,
     /// The grants of a sandboxed command.
     Shell,
@@ -787,10 +787,9 @@ impl AccessPolicy {
             })
             .collect::<Vec<_>>();
         let logins = LoginFloor::load(home, &roots);
-        let shell_write_floor = LOGINS_CLOSED_TO_ESCAPES
-            .into_iter()
+        let shell_write_floor = closed_to_escapes(home, |key| std::env::var_os(key))
             .map(|path| {
-                let path = policy_path(&home.join(path));
+                let path = policy_path(&path);
                 floor_rules.push(PolicyFloor {
                     path: path.clone(),
                     rule: FloorRule::CredentialPath,

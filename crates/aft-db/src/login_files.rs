@@ -11,18 +11,34 @@
 //! ([`CREDENTIAL_LOCATION_ENV_VARS`]). A project's own `.npmrc` isn't one.
 //! Where a tool keeps its login in one file among others, only that file is
 //! listed, so the rest of `~/.docker`, `~/.kube` and `~/.cargo` stays open.
+//! CortexKit's own vault is on the list with its folder and its key file.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
+
+mod vault;
 
 use crate::policy_path::{contains_resolved, policy_path};
 use aft_base::bash_env::{CredentialLocation, CREDENTIAL_LOCATION_ENV_VARS};
 
 /// The logins below the home folder that even a command outside the sandbox
 /// may not name.
-pub const LOGINS_CLOSED_TO_ESCAPES: [&str; 5] =
-    [".ssh", ".aws", ".gnupg", ".config/gcloud", ".azure"];
+const LOGINS_CLOSED_TO_ESCAPES: [&str; 5] = [".ssh", ".aws", ".gnupg", ".config/gcloud", ".azure"];
+
+/// Every place that even a command outside the sandbox may not name: the
+/// logins above, and the vault with its key file.
+pub fn closed_to_escapes(
+    home: &Path,
+    getenv: impl Fn(&str) -> Option<OsString>,
+) -> impl Iterator<Item = PathBuf> {
+    LOGINS_CLOSED_TO_ESCAPES
+        .into_iter()
+        .map(|path| home.join(path))
+        .chain(vault::locations(home, &getenv))
+        .collect::<Vec<_>>()
+        .into_iter()
+}
 
 /// The other logins below the home folder. The person can still approve one
 /// command outside the sandbox that opens them.
@@ -41,13 +57,10 @@ const OTHER_LOGINS: [&str; 9] = [
 /// Every listed login below `home`, except Cargo's, which are matched by the
 /// start of their name.
 fn home_logins(home: &Path, getenv: &impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-    let logins = LOGINS_CLOSED_TO_ESCAPES
-        .into_iter()
-        .chain(OTHER_LOGINS)
-        .map(|path| home.join(path));
+    let logins =
+        closed_to_escapes(home, getenv).chain(OTHER_LOGINS.into_iter().map(|path| home.join(path)));
     #[cfg(not(windows))]
     {
-        let _ = getenv;
         logins.collect()
     }
     #[cfg(windows)]
@@ -90,7 +103,13 @@ pub fn credential_floor_paths(
         }
     }
     for home in homes {
-        denies.extend(home_logins(&home, &getenv));
+        for login in home_logins(&home, &getenv) {
+            // The settings can name the vault's key file through a link.
+            denies.extend(
+                crate::sandbox_profile::resolve_env_deny_paths(login, "login")
+                    .map_err(|error| error.to_string())?,
+            );
+        }
         let (overrides, cargo) = relaxed_credential_paths(&home, roots, &getenv)?;
         denies.extend(overrides);
         cargo_homes.extend(cargo);
@@ -586,6 +605,62 @@ mod login_floor_tests {
         for open in [".npmrc", ".netrc", ".docker/config.json", "docker/other"] {
             assert!(floor.holding(&root.join(open)).is_none(), "{open}");
         }
+    }
+
+    /// With the vault's store and its key, every saved key is open. So nothing
+    /// opens them: no file tool, no sandboxed command, and no card for a
+    /// command outside the sandbox.
+    #[test]
+    fn the_vault_and_its_key_file_are_closed_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = policy_path(dir.path());
+        let home = base.join("home");
+        let settings = home.join(".config/cortexkit/subc.jsonc");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let key = home.join("keys/vault.key");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, "key").unwrap();
+        std::fs::write(
+            &settings,
+            serde_json::json!({"modules":{"claustrum":{"env":{"CK_MASTER_KEY_PATH":key}}}})
+                .to_string(),
+        )
+        .unwrap();
+        let store = home.join(".local/share/cortexkit/claustrum/store.db");
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, "store").unwrap();
+
+        let (denies, _) = credential_floor_paths(&home, None, &[], |_| None).unwrap();
+        let mut policy = AccessPolicy::from_config(
+            &Config {
+                project_root: Some(home.join("keys")),
+                ..Config::default()
+            },
+            &home.join(".local/share/cortexkit/aft"),
+            vec![home.join("keys")],
+            &home,
+        );
+        policy.outside = AccessDecision::Allow;
+        for closed in [&key, &store] {
+            assert!(
+                denies.iter().any(|deny| closed.starts_with(deny)),
+                "{closed:?}"
+            );
+            assert!(matches!(
+                policy.decide(AccessOperation::Read, closed, false),
+                AccessDecision::Deny(_)
+            ));
+            assert!(matches!(
+                policy.decide_command_target(AccessOperation::Read, closed),
+                AccessDecision::Deny(_)
+            ));
+        }
+        let beside = home.join("keys/notes.txt");
+        std::fs::write(&beside, "open").unwrap();
+        assert_eq!(
+            policy.decide(AccessOperation::Read, &beside, false),
+            AccessDecision::Allow
+        );
     }
 
     #[test]
