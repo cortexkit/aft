@@ -61,6 +61,7 @@ pub(crate) use key_order::Budget as KeyOrderBudget;
 use super::checkout::resume;
 use super::checkout::staged_records::{StagedAt, StagedRecords};
 use super::graph_rows::references_by_key;
+use super::graph_store::FiledFragment;
 use super::graph_store::StoredSlices;
 use super::incremental::{KeyHashes, UpdateError};
 use super::overlay::{CacheKey, PreparedSlice};
@@ -712,6 +713,12 @@ impl ResolutionSlot {
 pub(crate) struct EncodedResolution {
     record_key: Box<str>,
     bytes: Box<[u8]>,
+}
+
+impl AsRef<[u8]> for EncodedResolution {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl EncodedResolution {
@@ -3105,9 +3112,10 @@ impl MethodCallInputs {
         .map_err(UpdateError::unguarded)
     }
 
-    /// [`Self::resolve_sites`] with each file's whole resolution encoded, and
-    /// with `slices`, the file's slice for the shared slice cache to file
-    /// under that key: what both are made from is at hand here.
+    /// [`Self::resolve_sites`] with each file's whole resolution encoded. With
+    /// `slices`, also the file's slice, filed in the shared slice cache under
+    /// that key, and the key and terms a publication stores the file under:
+    /// the file's parse and resolution are decoded here already.
     pub(super) fn resolve_sites_encoded(
         &mut self,
         inputs: &CheckoutInputs,
@@ -3123,8 +3131,21 @@ impl MethodCallInputs {
             let slice = slices
                 .map(|cached_as| {
                     let (rows, sites) = (&before.rows, &file.sites);
-                    FileSlice::build_of(path, file.key, file.parse, rows, sites, guard)
-                        .map(|slice| PreparedSlice::of(&slice, file.key, cached_as))
+                    FileSlice::build_of(path, file.key, file.parse, rows, sites, guard).map(
+                        |slice| {
+                            let filed = FiledFragment::of(
+                                inputs,
+                                path,
+                                file.key,
+                                file.parse,
+                                &slice,
+                                before,
+                                &file.dependencies,
+                                &bytes,
+                            );
+                            (PreparedSlice::of(&slice, file.key, cached_as), filed)
+                        },
+                    )
                 })
                 .transpose()?;
             Ok(EncodedSites {
@@ -3212,7 +3233,7 @@ pub(super) struct EncodedSites {
     pub(super) resolution: EncodedResolution,
     /// The dependency keys resolving the sites read.
     pub(super) dependencies: KeyHashes,
-    pub(super) slice: Option<PreparedSlice>,
+    pub(super) slice: Option<(PreparedSlice, FiledFragment)>,
 }
 
 /// One file whose method-call sites were just resolved.

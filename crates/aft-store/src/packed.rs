@@ -49,21 +49,21 @@ impl PackedBuilder {
 
     /// Adds the next unit's bytes.
     pub(crate) fn push(&mut self, bytes: &[u8]) {
-        let (codec, stored) = pack(bytes);
+        self.push_stored(&StoredUnit::packed(bytes));
+    }
+
+    /// Adds the next unit, packed earlier.
+    pub(crate) fn push_stored(&mut self, unit: &StoredUnit) {
         self.index
             .extend_from_slice(&(self.data.len() as u64).to_le_bytes());
         self.index.extend_from_slice(
-            &u32::try_from(stored.len())
+            &u32::try_from(unit.bytes.len())
                 .expect("a unit is under 4 GiB")
                 .to_le_bytes(),
         );
-        self.index.extend_from_slice(
-            &u32::try_from(bytes.len())
-                .expect("a unit is under 4 GiB")
-                .to_le_bytes(),
-        );
-        self.index.push(codec);
-        self.data.extend_from_slice(&stored);
+        self.index.extend_from_slice(&unit.unpacked.to_le_bytes());
+        self.index.push(unit.codec);
+        self.data.extend_from_slice(&unit.bytes);
     }
 
     /// The data and index sections' bytes.
