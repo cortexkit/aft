@@ -4789,6 +4789,7 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
     std::fs::write(root1.join("stable.repeat-fixture"), "stable")
         .expect("write subc repeat fixture");
     bind_route1(&mut stream, &root1).await;
+    super::repeat_breaker_test::shorten_repeat_span(&executor, &root1);
     let mut texts = Vec::new();
 
     for (index, description) in super::repeat_breaker_test::DESCRIPTIONS
@@ -4820,7 +4821,7 @@ async fn drive_repeat_breaker_daemon(input: FakeDaemonInput) {
         )
         .await;
         if index < 2 {
-            tokio::time::sleep(Duration::from_secs(16)).await;
+            tokio::time::sleep(super::repeat_breaker_test::REPEAT_PAUSE).await;
         }
     }
 
