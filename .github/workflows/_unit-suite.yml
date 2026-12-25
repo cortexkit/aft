@@ -1879,6 +1879,8 @@ jobs:
 
       - uses: ./.github/actions/setup-nextest
 
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
@@ -1973,6 +1975,8 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
       - uses: ./.github/actions/setup-nextest
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
@@ -2184,6 +2188,8 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
+
+      - uses: ./.github/actions/windows-ci-sqlite
 
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
@@ -2430,6 +2436,10 @@ jobs:
         shell: bash
         run: bash scripts/check-cmake.sh
 
+      # The program built below switches it off again, because it is tested as
+      # people run it. The crates stored for the test builds need the same setting.
+      - uses: ./.github/actions/windows-ci-sqlite
+
       - name: Restore stored dependencies
         uses: ./.github/actions/deps-cache-restore
         with:
@@ -2449,6 +2459,7 @@ jobs:
         run: python scripts/ci-stage-aft.py cargo rustc --features wasm-grammars -p agent-file-tools --bin aft
         shell: pwsh
         env:
+          LIBSQLITE3_FLAGS: ""
           CARGO_TARGET_DIR: ${{ env.AFT_CI_JOB_DIR }}/cargo-target
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}/target
 

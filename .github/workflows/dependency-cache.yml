@@ -16,6 +16,7 @@ on:
       # Everything that names the Rust version or decides what is stored.
       - .github/workflows/dependency-cache.yml
       - .github/actions/windows-unit-rust/**
+      - .github/actions/windows-ci-sqlite/**
       - scripts/ci-deps-cache.py
   schedule:
     # Refill a folder that GitHub evicted, and check that full test runs
@@ -87,6 +88,10 @@ jobs:
       - name: Check CMake for wasm-grammars
         shell: bash
         run: bash scripts/check-cmake.sh
+
+      # The Windows test jobs of _unit-suite.yml read these folders and use it, too.
+      - uses: ./.github/actions/windows-ci-sqlite
+        if: endsWith(matrix.folder, '-dev')
 
       - id: key
         shell: bash

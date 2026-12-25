@@ -73,11 +73,12 @@ def dependency_digest(lockfile: str, packages: list[dict]) -> str:
 
 def compiler_digest() -> str:
     # The root manifest holds the build profiles; .cargo/config.toml holds the
-    # flags. Version lines change with every release and select nothing.
+    # flags. LIBSQLITE3_FLAGS changes the SQLite that is compiled. Version lines
+    # are left out: they change with every release, but not how crates compile.
     profiles = re.sub(r"^version = .*\n", "", Path("Cargo.toml").read_text(encoding="utf-8"), flags=re.M)
     settings = [command("rustc", "-vV"), command("cargo", "-V"), profiles,
                 Path(".cargo/config.toml").read_text(encoding="utf-8")]
-    settings += [os.environ.get(name, "") for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")]
+    settings += [os.environ.get(name, "") for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "LIBSQLITE3_FLAGS")]
     if os.environ["RUNNER_OS"] != "Linux":
         # C code compiled against another SDK may not link. On Linux one folder
         # serves two images on purpose: it is written on the older one, whose C
