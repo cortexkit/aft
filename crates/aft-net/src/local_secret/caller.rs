@@ -529,6 +529,8 @@ mod tests {
                 Err(error) => panic!("accept: {error}"),
             }
         };
+        // On macOS an accepted socket is non-blocking like its listener.
+        socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
