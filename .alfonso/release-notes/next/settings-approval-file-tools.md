@@ -1,1 +1,0 @@
-- While settings approval is on, AFT no longer asks for access when a Fonso or a worker edits the settings file of a CortexKit module that waits for your approval: you approve the change itself. For `aft.jsonc` and `magic-context.jsonc` it still asks. AFT also no longer updates old setting names in `aft.jsonc` by itself then.

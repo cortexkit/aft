@@ -21,7 +21,6 @@ async fn assert_shim_runs(aft: &mut Daemon, when: &str) {
 }
 
 #[tokio::test]
-#[ignore = "a strict shell can't start the pinned app's gh yet; the release packs no app until it can"]
 async fn pinned_executable_app_daemon_survives_replacement_and_restores_its_pin() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -113,7 +112,6 @@ async fn pinned_executable_sandboxed_command_cannot_change_what_later_launchers_
 }
 
 #[tokio::test]
-#[ignore = "a strict shell can't start the pinned app's gh yet; the release packs no app until it can"]
 async fn pinned_executable_sandboxed_command_cannot_change_the_app_of_later_launchers() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -155,7 +153,6 @@ async fn assert_commands_cannot_change_launchers(root: &Path, form: &str, progra
 }
 
 #[tokio::test]
-#[ignore = "a strict shell can't start the pinned app's gh yet; the release packs no app until it can"]
 async fn pinned_executable_app_update_keeps_the_pin_of_a_running_task() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
