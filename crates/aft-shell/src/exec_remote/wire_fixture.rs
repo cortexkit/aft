@@ -356,6 +356,9 @@ pub enum Script {
     /// The published expired replay reshaped as ck-motor sends it: its
     /// 10-byte file had one chunk, so the manifest follows at seq 4.
     MotorExpiredReplay,
+    /// Answer with the records of a sample recorded for a caller on Windows.
+    /// An attach gets those from the requested seq on.
+    WindowsCaller(&'static str),
 }
 
 pub struct Daemon {
@@ -661,6 +664,14 @@ async fn daemon_with_options(
                                 }
                                 replies.push(reply(FrameType::StreamEnd, Value::Null));
                             }
+                        }
+                        method @ ("exec.run" | "exec.attach") if matches!(script, Script::WindowsCaller(_)) => {
+                            let Script::WindowsCaller(name) = script else { unreachable!() };
+                            let from = (method == "exec.attach").then(|| body["params"]["from_seq"].as_u64().unwrap());
+                            for record in super::windows_caller_fixture::records(name, from) {
+                                replies.push(reply(FrameType::StreamData, record));
+                            }
+                            replies.push(Frame::build_with_version(header.ver, FrameType::StreamEnd, header.flags, header.channel, header.epoch, header.corr, vec![]).unwrap());
                         }
                         "exec.run" if matches!(script, Script::ReturnPathsUnsupported) => {
                             let terminal: Value = serde_json::from_str(include_str!("fixtures/motor/return-paths-unsupported.json")).unwrap();

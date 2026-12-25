@@ -9,6 +9,8 @@ mod admission;
 #[path = "bookkeeping_probe.rs"]
 mod bookkeeping_probe;
 mod placement_cancel;
+#[path = "remote_tests/windows_caller.rs"]
+mod windows_caller;
 #[path = "remote_tests/windows_cancel.rs"]
 mod windows_cancel;
 #[test]

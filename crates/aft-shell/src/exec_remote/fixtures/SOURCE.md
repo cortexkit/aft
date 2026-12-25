@@ -84,3 +84,9 @@ copied byte-for-byte from `cortexkit-exec-remote-types` 0.2.23,
 `test-vectors/exec-remote-v1/return-chunked/` (crate archive SHA-256
 `5440c96eacd9800616f64c767487fcea31e9d8d055b9c7a489fc85bb997c2fed`). The
 manifest marks a chunked file executable and an empty file non-executable.
+
+`windows-caller/` was copied byte-for-byte from ck-motor's own recordings of a
+caller on Windows (its README names the test that makes them). They cover a run
+that returns a file and the refusal of a folder on a network share. Tests check
+each `.jcs` against its `.sha256`, compare it with the readable `.json`, and
+send the records through the whole remote task.

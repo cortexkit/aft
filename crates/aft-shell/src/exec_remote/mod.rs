@@ -197,6 +197,8 @@ pub(crate) mod return_vectors;
 #[cfg(test)]
 mod tests;
 #[cfg(any(test, feature = "test-support"))]
+pub(crate) mod windows_caller_fixture;
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod wire_fixture;
 #[cfg(test)]
 mod wire_tests;
