@@ -122,7 +122,7 @@ impl HeldEntry {
     pub(crate) fn in_real_folder(location: &Path) -> io::Result<Self> {
         let (parent, name) = split(location)?;
         Ok(Self {
-            folder: Arc::new(hold(parent, None, location, false)?),
+            folder: Arc::new(hold(parent, name, None, location, false)?),
             name: name.to_os_string(),
             shown: location.to_path_buf(),
             is_exact: false,
@@ -164,7 +164,7 @@ impl HeldEntry {
         let (parent, name) = split(&target)?;
         let is_exact = is_exact(path);
         Ok(Self {
-            folder: Arc::new(hold(parent, created, path, is_exact)?),
+            folder: Arc::new(hold(parent, name, created, path, is_exact)?),
             name: name.to_os_string(),
             shown: path.clone(),
             is_exact,
@@ -224,7 +224,7 @@ impl HeldEntry {
     pub fn child(&self, name: impl AsRef<OsStr>) -> io::Result<Self> {
         let name = name.as_ref();
         Ok(Self {
-            folder: Arc::new(self.open_folder()?),
+            folder: Arc::new(self.open_folder(name)?),
             name: name.to_os_string(),
             shown: self.shown.join(name),
             is_exact: self.is_exact,
@@ -237,7 +237,8 @@ impl HeldEntry {
         use std::os::unix::fs::PermissionsExt;
         let permissions = std::fs::Permissions::from_mode(mode);
         if self.stat_kind()? == EntryKind::Folder {
-            return self.open_folder()?.file.set_permissions(permissions);
+            let folder = self.open_folder(OsStr::new(""))?;
+            return folder.file.set_permissions(permissions);
         }
         self.open(true, false)?.set_permissions(permissions)
     }
@@ -364,7 +365,7 @@ impl HeldEntry {
         )
     }
 
-    fn open_folder(&self) -> io::Result<PinnedDir> {
+    fn open_folder(&self, _next: &OsStr) -> io::Result<PinnedDir> {
         self.folder.open_dir_at(&self.name)
     }
 
@@ -507,8 +508,10 @@ impl HeldEntry {
             .open(self.location())
     }
 
-    fn open_folder(&self) -> io::Result<PinnedDir> {
-        open_folder(&self.compared_location(), self.is_exact)
+    fn open_folder(&self, next: &OsStr) -> io::Result<PinnedDir> {
+        let location = self.compared_location();
+        let folder = open_folder(&location, self.is_exact)?;
+        judged_folder(folder, &location, next, &self.shown, self.is_exact)
     }
 
     /// Create a folder at this name. Fails if anything stands there.
@@ -580,32 +583,30 @@ fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
 }
 
 /// Open the folder whose real location is `location`, creating what is missing
-/// if `created` is given. `shown` names the caller's path in a refusal.
+/// if `created` is given. `next` is the name that is wanted in it, and `shown`
+/// names the caller's path in a refusal.
 fn hold(
     location: &Path,
+    next: &OsStr,
     created: Option<&mut Vec<PathBuf>>,
     shown: &Path,
     is_exact: bool,
 ) -> io::Result<PinnedDir> {
     match open_folder(location, is_exact) {
-        Ok(folder) => {
-            // The path was resolved when it was judged, so the folder is at
-            // exactly this location unless something on the way was replaced.
-            let actual = plain(&crate::task_temp_reads::opened_location(&folder.file)?);
-            if actual == plain(location) {
-                Ok(folder)
-            } else {
-                Err(refused(shown))
-            }
-        }
+        Ok(folder) => judged_folder(folder, location, next, shown, is_exact),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let (Some(created), Some(parent), Some(name)) =
                 (created, location.parent(), location.file_name())
             else {
                 return Err(error);
             };
-            let above = hold(parent, Some(created), shown, is_exact)?;
-            create_and_open(&above, name, created, is_exact)
+            let above = hold(parent, name, Some(created), shown, is_exact)?;
+            let folder = create_and_open(&above, name, created, is_exact)?;
+            // On Unix the folder was opened by its name in the held one.
+            if cfg!(unix) {
+                return Ok(folder);
+            }
+            judged_folder(folder, &above.path.join(name), next, shown, is_exact)
         }
         // A link stands where the check saw a folder.
         Err(_)
@@ -616,6 +617,45 @@ fn hold(
         }
         Err(error) => Err(error),
     }
+}
+
+/// `folder`, which was opened as `location`, if it is the one that was judged.
+///
+/// The path was resolved when it was judged, so the folder is at exactly this
+/// location unless something on the way was replaced. The system can also
+/// report another spelling of the same folder, such as `docs` for a `Docs` that
+/// did not exist yet when it was judged. Then the running call has to be
+/// allowed to write `next` in the folder as it is reported.
+fn judged_folder(
+    mut folder: PinnedDir,
+    location: &Path,
+    next: &OsStr,
+    shown: &Path,
+    is_exact: bool,
+) -> io::Result<PinnedDir> {
+    // Without an answer nothing can be compared. Linux needs `/proc` for it.
+    let actual =
+        crate::task_temp_reads::opened_location(&folder.file).map_err(|_| refused(shown))?;
+    let actual = plain(&actual);
+    if actual == plain(location) {
+        return Ok(folder);
+    }
+    let is_admitted = call_places::current().is_some_and(|places| {
+        places.admits_write(&if next.is_empty() {
+            actual.clone()
+        } else {
+            actual.join(next)
+        })
+    });
+    let is_same = || -> io::Result<bool> {
+        let resolved = std::fs::canonicalize(exact(location, is_exact))?;
+        Ok(open_folder(&resolved, is_exact)?.identity()? == folder.identity()?)
+    };
+    if !is_admitted || !is_same().unwrap_or(false) {
+        return Err(refused(shown));
+    }
+    folder.path = actual;
+    Ok(folder)
 }
 
 /// Create the folder `name` in `above`, or use the one that somebody else
@@ -686,25 +726,82 @@ fn open_folder(location: &Path, _is_exact: bool) -> io::Result<PinnedDir> {
     }
 }
 
+/// Open the folder at `location` so that nobody can rename it meanwhile.
+///
+/// A link is refused. A folder where a disk is mounted has the same mark as a
+/// junction, so both are followed, and [`judged_folder`] compares where that
+/// led. Any other mark, such as that of a cloud folder, belongs to an ordinary
+/// folder.
 #[cfg(windows)]
 fn open_folder(location: &Path, is_exact: bool) -> io::Result<PinnedDir> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        // Without FILE_SHARE_DELETE, nobody can rename the folder meanwhile.
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(
-            crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT
-                | crate::pinned_dir::FILE_FLAG_BACKUP_SEMANTICS,
-        )
-        .open(exact(location, is_exact))?;
-    crate::pinned_dir::validate_directory_handle(&file)?;
+    use crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let path = exact(location, is_exact);
+    let mut file = open_unrenamable(&path, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    if reparse_tag(&file)? == Some(IO_REPARSE_TAG_MOUNT_POINT) {
+        file = open_unrenamable(&path, 0)?;
+    }
+    // This is false for a mark that stands for another name.
+    if !file.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
     Ok(PinnedDir::from_open_file(
         file,
         location.to_path_buf(),
         None,
     ))
+}
+
+/// A folder may be open to use but not to list, or the other way round. Either
+/// right counts as reading, so while the handle is open Windows refuses to
+/// rename the folder. A handle for its attributes alone would not stop that,
+/// so a folder that grants neither right is not opened.
+#[cfg(windows)]
+fn open_unrenamable(path: &Path, flags: u32) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    };
+    let open = |right| {
+        std::fs::OpenOptions::new()
+            .access_mode(right | FILE_READ_ATTRIBUTES)
+            // Without FILE_SHARE_DELETE, nobody can rename the folder.
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(flags | crate::pinned_dir::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    match open(FILE_TRAVERSE) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => open(FILE_LIST_DIRECTORY),
+        result => result,
+    }
+}
+
+/// The kind of mark that the opened file or folder has, if any.
+#[cfg(windows)]
+fn reparse_tag(file: &File) -> io::Result<Option<u32>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO,
+    };
+    let mut info = FILE_ATTRIBUTE_TAG_INFO {
+        FileAttributes: 0,
+        ReparseTag: 0,
+    };
+    // SAFETY: the handle is open, and `info` has the type and size that this
+    // class of information fills.
+    let done = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(info.ReparseTag))
 }
 
 #[cfg(test)]

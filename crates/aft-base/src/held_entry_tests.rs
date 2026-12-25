@@ -177,6 +177,33 @@ fn a_name_that_ends_with_a_space_keeps_it_in_the_exact_form() {
     }
 }
 
+/// Judged before either exists, the second folder is the first one.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn a_new_folder_named_in_another_case_is_the_one_that_was_just_created() {
+    let f = Fixture::new();
+    let (first, second) = (f.root.join("Docs/a.md"), f.root.join("docs/b.md"));
+    let _call = InCall::enter(Places {
+        root: f.root.clone(),
+        content: None,
+        entry: Some((second.clone(), second.clone())),
+    });
+    HeldEntry::with_folders(&first, &mut Vec::new()).unwrap();
+    if !f.root.join("docs").exists() {
+        return; // This volume distinguishes case.
+    }
+    let mut created = Vec::new();
+    let entry = HeldEntry::with_folders(&second, &mut created).unwrap();
+    assert!(created.is_empty());
+    assert_eq!(entry.compared_location(), f.root.join("Docs/b.md"));
+    entry.create_new(None).unwrap();
+    assert!(f.root.join("Docs/b.md").exists());
+}
+
+#[cfg(windows)]
+#[path = "held_entry_windows_tests.rs"]
+mod windows_folders;
+
 /// Resolving the path keeps `/System/Volumes/Data`, which the checks don't.
 #[cfg(target_os = "macos")]
 #[test]
@@ -252,6 +279,34 @@ mod replaced {
         refused(HeldEntry::of(&path));
         refused(HeldEntry::for_content(&path));
         refused(HeldEntry::with_folders(&path, &mut Vec::new()));
+    }
+
+    /// The system reports another location than the judged one, as it does for
+    /// a name in another case. What counts is whether the call may write there.
+    #[test]
+    fn a_folder_reported_elsewhere_is_used_only_where_the_call_may_write() {
+        let f = Fixture::new();
+        fs::create_dir(f.root.join("folder/inner")).unwrap();
+        symlink(f.root.join("folder"), f.root.join("way")).unwrap();
+        let path = f.root.join("way/inner/file");
+        for may_write in [true, false] {
+            let _call = InCall::enter(Places {
+                root: if may_write {
+                    f.root.clone()
+                } else {
+                    f.root.join("way")
+                },
+                content: None,
+                entry: Some((path.clone(), path.clone())),
+            });
+            let entry = HeldEntry::of(&path);
+            if may_write {
+                let real = f.root.join("folder/inner/file");
+                assert_eq!(entry.unwrap().compared_location(), real);
+            } else {
+                refused(entry);
+            }
+        }
     }
 
     #[test]

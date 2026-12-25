@@ -1,0 +1,248 @@
+//! Windows folders that are not simply open to everything: some may not be
+//! listed, some carry a mark, and some lead elsewhere.
+use super::*;
+use std::process::Command;
+
+fn icacls(folder: &Path, arguments: &[&str]) {
+    let output = Command::new("icacls")
+        .arg(folder)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+fn judged(f: &Fixture, path: &Path) -> InCall {
+    let judged = Some((path.to_path_buf(), path.to_path_buf()));
+    InCall::enter(Places {
+        root: f.root.clone(),
+        content: judged.clone(),
+        entry: judged,
+    })
+}
+
+/// Write to `path` the way that edits do: a new file, renamed over it.
+fn replace(path: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let entry = HeldEntry::of(path)?;
+    let temporary = entry.sibling("temporary");
+    temporary.create_new(None)?.write_all(b"after")?;
+    temporary.rename_over(&entry)
+}
+
+#[test]
+fn a_folder_that_may_not_be_listed_can_be_used_and_is_held_in_place() {
+    let f = Fixture::new();
+    let (folder, moved) = (f.root.join("folder"), f.root.join("moved"));
+    let path = folder.join("file");
+    fs::write(&path, "before").unwrap();
+    let _call = judged(&f, &path);
+    for denied in ["RD", "X"] {
+        icacls(&folder, &["/deny", &format!("*S-1-1-0:({denied})")]);
+        assert_eq!(fs::read_dir(&folder).is_err(), denied == "RD");
+        let result = replace(&path);
+        let entry = HeldEntry::of(&path);
+        // The folder can't be renamed while it is held, and can afterwards.
+        let while_held = fs::rename(&folder, &moved);
+        drop(entry);
+        let afterwards = fs::rename(&folder, &moved);
+        fs::rename(&moved, &folder).unwrap();
+        icacls(&folder, &["/remove:d", "*S-1-1-0"]);
+        result.unwrap();
+        assert!(while_held.is_err(), "{denied}");
+        afterwards.unwrap();
+    }
+}
+
+/// Nothing can hold such a folder in place, so it isn't written to.
+#[test]
+fn a_folder_that_grants_neither_listing_nor_passage_is_refused() {
+    let f = Fixture::new();
+    let folder = f.root.join("folder");
+    let path = folder.join("file");
+    let _call = judged(&f, &path);
+    icacls(&folder, &["/deny", "*S-1-1-0:(RD,X)"]);
+    let result = HeldEntry::of(&path);
+    icacls(&folder, &["/remove:d", "*S-1-1-0"]);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+}
+
+fn junction(at: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    let output = Command::new("cmd")
+        .raw_arg(format!(
+            "/D /C mklink /J \"{}\" \"{}\"",
+            at.display(),
+            target.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[test]
+fn a_junction_is_only_followed_to_a_place_that_the_call_may_write_to() {
+    let f = Fixture::new();
+    let outside = f.root.with_file_name("outside");
+    let inside = f.root.join("folder");
+    let way = f.root.join("way");
+    for (target, is_open) in [(&outside, false), (&inside, true)] {
+        junction(&way, target);
+        for path in [way.join("file"), way.join("new/file")] {
+            let _call = judged(&f, &path);
+            let entry = HeldEntry::with_folders(&path, &mut Vec::new());
+            assert_eq!(entry.is_ok(), is_open, "{} {entry:?}", path.display());
+        }
+        // The same one step below a held folder.
+        let _call = judged(&f, &way);
+        let below = HeldEntry::of(&way).unwrap().child("file");
+        assert_eq!(below.is_ok(), is_open, "{below:?}");
+        fs::remove_dir(&way).unwrap();
+    }
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(inside.join("new").is_dir());
+}
+
+type Handle = *mut std::ffi::c_void;
+
+#[repr(C)]
+struct Registration {
+    size: u32,
+    name: *const u16,
+    version: *const u16,
+    root_identity: *const std::ffi::c_void,
+    root_identity_length: u32,
+    file_identity: *const std::ffi::c_void,
+    file_identity_length: u32,
+    provider: [u8; 16],
+}
+
+#[repr(C)]
+struct Policies {
+    size: u32,
+    hydration: [u16; 2],
+    population: [u16; 2],
+    in_sync: u32,
+    hard_link: u32,
+    management: u32,
+}
+
+type RegisterRoot =
+    unsafe extern "system" fn(*const u16, *const Registration, *const Policies, u32) -> i32;
+type UnregisterRoot = unsafe extern "system" fn(*const u16) -> i32;
+type OpenWithOplock = unsafe extern "system" fn(*const u16, u32, *mut Handle) -> i32;
+type ConvertToPlaceholder = unsafe extern "system" fn(
+    Handle,
+    *const std::ffi::c_void,
+    u32,
+    u32,
+    *mut i64,
+    *mut std::ffi::c_void,
+) -> i32;
+type CloseCloudHandle = unsafe extern "system" fn(Handle);
+/// 1 hides from this process that a folder is a cloud folder, 2 shows it.
+type SetPlaceholderMode = unsafe extern "system" fn(i8) -> i8;
+
+/// Look up a system function when the test runs. Not every Windows has the
+/// cloud functions, and a missing import would stop the whole test program.
+///
+/// # Safety
+/// `F` has to be the type of the function `name`.
+unsafe fn function<F: Copy>(library: &str, name: &std::ffi::CStr) -> Option<F> {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    let library = LoadLibraryW(wide(Path::new(library)).as_ptr());
+    if library.is_null() {
+        return None;
+    }
+    let address = GetProcAddress(library, name.as_ptr().cast())?;
+    assert_eq!(size_of::<F>(), size_of_val(&address));
+    Some(std::mem::transmute_copy(&address))
+}
+
+fn wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// A folder that a program such as OneDrive keeps in the cloud.
+#[test]
+fn a_cloud_folder_is_an_ordinary_folder() {
+    use std::os::windows::fs::MetadataExt;
+    let f = Fixture::new();
+    let folder = f.root.join("folder");
+    let path = folder.join("file");
+    fs::write(&path, "before").unwrap();
+    let (name, version) = (wide(Path::new("AftTest")), wide(Path::new("1")));
+    let registration = Registration {
+        size: size_of::<Registration>() as u32,
+        name: name.as_ptr(),
+        version: version.as_ptr(),
+        root_identity: std::ptr::null(),
+        root_identity_length: 0,
+        file_identity: std::ptr::null(),
+        file_identity_length: 0,
+        provider: *b"aft-test-cloud-1",
+    };
+    let policies = Policies {
+        size: size_of::<Policies>() as u32,
+        hydration: [2, 0],
+        population: [3, 0],
+        in_sync: 0,
+        hard_link: 0,
+        management: 0,
+    };
+    let root = wide(&f.root);
+    // SAFETY: the types are those of the documented functions.
+    let functions = unsafe {
+        (|| {
+            Some((
+                function::<RegisterRoot>("cldapi.dll", c"CfRegisterSyncRoot")?,
+                function::<UnregisterRoot>("cldapi.dll", c"CfUnregisterSyncRoot")?,
+                function::<OpenWithOplock>("cldapi.dll", c"CfOpenFileWithOplock")?,
+                function::<ConvertToPlaceholder>("cldapi.dll", c"CfConvertToPlaceholder")?,
+                function::<CloseCloudHandle>("cldapi.dll", c"CfCloseHandle")?,
+                function::<SetPlaceholderMode>(
+                    "ntdll.dll",
+                    c"RtlSetProcessPlaceholderCompatibilityMode",
+                )?,
+            ))
+        })()
+    };
+    let Some((register, unregister, open, convert, close, set_mode)) = functions else {
+        eprintln!("skipped: this Windows has no cloud folders");
+        return;
+    };
+    // SAFETY: every pointer refers to a value that outlives the calls.
+    let mode = unsafe {
+        let registered = register(root.as_ptr(), &registration, &policies, 0);
+        if registered != 0 {
+            eprintln!("skipped: no cloud folders here ({registered:#x})");
+            return;
+        }
+        let mut handle: Handle = std::ptr::null_mut();
+        let opened = open(wide(&folder).as_ptr(), 1 | 2, &mut handle);
+        assert_eq!(opened, 0, "{opened:#x}");
+        let converted = convert(
+            handle,
+            b"id".as_ptr().cast(),
+            2,
+            1 | 8,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        close(handle);
+        assert_eq!(converted, 0, "{converted:#x}");
+        set_mode(2)
+    };
+    let attributes = fs::symlink_metadata(&folder).unwrap().file_attributes();
+    let _call = judged(&f, &path);
+    let result = replace(&path);
+    // SAFETY: restores what was set above, with the same root.
+    unsafe {
+        set_mode(mode);
+        unregister(root.as_ptr());
+    }
+    assert_ne!(attributes & 0x400, 0, "the mark has to be visible");
+    result.unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"after");
+}
