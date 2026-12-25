@@ -203,9 +203,33 @@ impl RequestFilesReport {
     }
 }
 
+/// The files a search without a text index goes through, in the order it
+/// reads them, and how far the walk that found them got.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct WalkedFiles {
+    pub files: Vec<PathBuf>,
+    pub walk_truncated: bool,
+    pub skipped_foreign_mounts: usize,
+    pub entries_visited: usize,
+}
+
+/// What a walk covered: the root, the folder the search is limited to, and
+/// whether test files count.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalkScope {
+    pub root: PathBuf,
+    pub folder: Option<Arc<Path>>,
+    pub include_tests: bool,
+}
+
 /// The candidate files of one request. See the module documentation.
 #[doc(hidden)]
 pub struct RequestFiles {
+    /// The request's walk of the checkout, for the passes that look for one
+    /// spelling after the other without a text index.
+    walked: Mutex<Option<(WalkScope, Arc<WalkedFiles>)>>,
     slots: Mutex<HashMap<PathBuf, Arc<Slot>>>,
     matching_lines: Mutex<HashMap<MatchingLineKey, Option<(u32, String)>>>,
     budget: usize,
@@ -228,6 +252,7 @@ impl Default for RequestFiles {
 impl RequestFiles {
     pub(crate) fn with_budget(budget: usize) -> Self {
         Self {
+            walked: Mutex::new(None),
             slots: Mutex::new(HashMap::new()),
             matching_lines: Mutex::new(HashMap::new()),
             budget,
@@ -240,6 +265,19 @@ impl RequestFiles {
             served: AtomicUsize::new(0),
             matching_line_hits: AtomicUsize::new(0),
         }
+    }
+
+    /// The files that `walk` finds in `scope`, walked once per request. A walk
+    /// that stopped early is kept too, and says so to every pass.
+    #[doc(hidden)]
+    pub fn walked(&self, scope: WalkScope, walk: impl FnOnce() -> WalkedFiles) -> Arc<WalkedFiles> {
+        let mut kept = self.walked.lock();
+        if let Some((_, files)) = kept.as_ref().filter(|(walked, _)| *walked == scope) {
+            return Arc::clone(files);
+        }
+        let files = Arc::new(walk());
+        *kept = Some((scope, Arc::clone(&files)));
+        files
     }
 
     fn slot(&self, path: &Path) -> Arc<Slot> {

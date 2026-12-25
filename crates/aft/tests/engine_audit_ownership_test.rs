@@ -151,6 +151,7 @@ fn slices() -> Vec<Slice> {
             fence: vec![
                 FenceRule::Prefix("benchmarks/aft-search/engine-fixtures/exact/"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/exact_lane.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/exact_lane/fallback_files.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_index/exact_lane.rs"),
                 FenceRule::Exact("crates/aft-index/src/search_state/memo.rs"),
                 FenceRule::Exact(
@@ -170,6 +171,7 @@ fn slices() -> Vec<Slice> {
                 "benchmarks/aft-search/engine-fixtures/exact/fallback_bounds.json",
                 "benchmarks/aft-search/engine-fixtures/exact/uncapped_ready.json",
                 "crates/aft-tools/src/commands/semantic_search/exact_lane.rs",
+                "crates/aft-tools/src/commands/semantic_search/exact_lane/fallback_files.rs",
                 "crates/aft-index/src/search_index/exact_lane.rs",
                 "crates/aft-index/src/search_index/path_order_held_rows_for_test.rs",
                 "crates/aft-index/src/search_state/memo.rs",
@@ -600,7 +602,7 @@ fn semantic_stage_modules_have_one_owner_and_the_first_slice_owns_the_seam() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         modules.len(),
-        60,
+        61,
         "every semantic lane/stage module is inventoried"
     );
     for module in modules {
