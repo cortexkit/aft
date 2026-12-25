@@ -252,12 +252,17 @@ impl Fixture {
             String::new()
         } else {
             // It holds the reports of the levels before, too, and this
-            // launch's own one can arrive after the command has ended.
+            // launch's own one can arrive after the command has ended. Only
+            // Linux has more than one backend and always names the one it
+            // used. On macOS most launches report nothing.
             let own = format!("sandbox-launch: profile={mode} ");
             let start = Instant::now();
             loop {
                 let report = crate::sandbox_spawn::launch_reports_for_test(None);
-                if report.contains(&own) || start.elapsed() > Duration::from_secs(20) {
+                if cfg!(target_os = "macos")
+                    || report.contains(&own)
+                    || start.elapsed() > Duration::from_secs(20)
+                {
                     break report;
                 }
                 std::thread::sleep(Duration::from_millis(15));
