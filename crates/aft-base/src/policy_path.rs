@@ -114,6 +114,66 @@ pub fn policy_path(path: &Path) -> PathBuf {
     try_policy_path(path).unwrap_or_else(|_| normalize_path(&absolute_policy_path(path)))
 }
 
+/// [`policy_path`] for many paths of one policy. It looks at each folder once,
+/// and once at an entry that doesn't exist: most places that a policy names
+/// don't, and resolving each from the root again takes most of its time.
+#[derive(Default)]
+pub struct PolicyPaths {
+    seen: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Resolved folders that don't exist, so nothing in them does either.
+    absent: std::collections::HashSet<PathBuf>,
+}
+
+impl PolicyPaths {
+    /// The same as `policy_path(path)`.
+    pub fn resolve(&mut self, path: &Path) -> PathBuf {
+        if let Some(resolved) = self.seen.get(path) {
+            return resolved.clone();
+        }
+        let resolved = match (path.parent(), path.file_name()) {
+            (Some(folder), Some(name)) if path.is_absolute() => {
+                let folder = self.folder(folder);
+                let entry = folder.join(name);
+                if self.absent.contains(&folder) || missing(&entry) {
+                    entry
+                } else {
+                    policy_path(path)
+                }
+            }
+            _ => policy_path(path),
+        };
+        self.seen.insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    /// The folder of `path`, resolved, with the entry's own name in it. For an
+    /// entry that is a link, this is the link and not where it leads.
+    pub fn entry(&mut self, path: &Path) -> Option<PathBuf> {
+        Some(self.folder(path.parent()?).join(path.file_name()?))
+    }
+
+    fn folder(&mut self, folder: &Path) -> PathBuf {
+        if let Some(resolved) = self.seen.get(folder) {
+            return resolved.clone();
+        }
+        let resolved = policy_path(folder);
+        if missing(&resolved) {
+            self.absent.insert(resolved.clone());
+        }
+        self.seen.insert(folder.to_path_buf(), resolved.clone());
+        resolved
+    }
+}
+
+/// Whether nothing has this name. `false` when that can't be told.
+fn missing(path: &Path) -> bool {
+    let look = |path: &Path| matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+    if BOUNDED_POLICY_PATHS.with(|slot| slot.borrow().is_some()) {
+        return crate::bounded_io::run(path, None, move |path| Ok(look(&path))).unwrap_or(false);
+    }
+    !crate::network_share::withheld(path) && look(path)
+}
+
 struct BoundedPolicyPaths {
     progress: std::sync::Arc<std::sync::Mutex<PathBuf>>,
     error: std::cell::RefCell<Option<std::io::Error>>,
@@ -364,6 +424,61 @@ mod tests {
         // `\\?\` prefix), so compare against the normalized ancestor.
         let ancestor = crate::path_identity::normalize_path(&dir.path().canonicalize().unwrap());
         assert_eq!(policy_path(&missing), ancestor.join("missing").join("leaf"));
+    }
+
+    #[test]
+    fn many_paths_resolve_to_what_each_resolves_to_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("real/inner")).unwrap();
+        std::fs::write(root.join("real/file"), "x").unwrap();
+        let mut paths: Vec<_> = [
+            "real",
+            "real/file",
+            "real/none",
+            "real/inner/none/deeper",
+            "none",
+            "none/deeper/leaf",
+            "real/inner/../file",
+            "none/../real/none",
+            "real/file/below",
+        ]
+        .map(|path| root.join(path))
+        .into();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(root.join("real"), root.join("link")).unwrap();
+            symlink(root.join("real/file"), root.join("file-link")).unwrap();
+            symlink(root.join("nowhere"), root.join("dangling")).unwrap();
+            symlink("loop", root.join("loop")).unwrap();
+            paths.extend(
+                [
+                    "link",
+                    "link/none",
+                    "link/file",
+                    "link/../none",
+                    "file-link",
+                    "dangling",
+                    "dangling/none",
+                    "loop",
+                    "loop/none",
+                ]
+                .map(|path| root.join(path)),
+            );
+        }
+        paths.extend([
+            "relative/none".into(),
+            root.ancestors().last().unwrap().into(),
+        ]);
+        let mut together = PolicyPaths::default();
+        for path in paths.iter().chain(paths.iter().rev()) {
+            assert_eq!(together.resolve(path), policy_path(path), "{path:?}");
+        }
+        assert_eq!(
+            together.entry(&root.join("link")).unwrap(),
+            policy_path(root).join("link")
+        );
     }
 
     #[test]

@@ -786,10 +786,11 @@ impl AccessPolicy {
                 aft_base::path_aliases::fold(crate::path_identity::normalize_path(&root))
             })
             .collect::<Vec<_>>();
-        let logins = LoginFloor::load(home, &roots);
+        let mut resolved = crate::policy_path::PolicyPaths::default();
+        let logins = LoginFloor::load(home, &roots, &mut resolved);
         let shell_write_floor = closed_to_escapes(home, |key| std::env::var_os(key))
             .map(|path| {
-                let path = policy_path(&path);
+                let path = resolved.resolve(&path);
                 floor_rules.push(PolicyFloor {
                     path: path.clone(),
                     rule: FloorRule::CredentialPath,
@@ -808,7 +809,7 @@ impl AccessPolicy {
                 ]
                 .into_iter()
                 .map(|path| {
-                    let path = policy_path(&path);
+                    let path = resolved.resolve(&path);
                     floor_rules.push(PolicyFloor {
                         path: path.clone(),
                         rule: FloorRule::CredentialPath,
@@ -819,7 +820,7 @@ impl AccessPolicy {
             .collect::<Vec<_>>();
         let mut absolute_floor = shell_write_floor.clone();
         absolute_floor.extend(config.sandbox.read_deny.iter().map(|path| {
-            let path = policy_path(&expand_home(path, home));
+            let path = resolved.resolve(&expand_home(path, home));
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule: FloorRule::ConfiguredReadDeny,
@@ -843,7 +844,7 @@ impl AccessPolicy {
         ]
         .into_iter()
         .map(|(path, rule)| {
-            let path = policy_path(&path);
+            let path = resolved.resolve(&path);
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule,
@@ -852,7 +853,7 @@ impl AccessPolicy {
         })
         .collect();
         if config.cache_dir.is_some() {
-            let path = policy_path(&crate::cache_location::cache_root(config));
+            let path = resolved.resolve(&crate::cache_location::cache_root(config));
             floor_rules.push(PolicyFloor {
                 path: path.clone(),
                 rule: FloorRule::AftStorage,
@@ -861,7 +862,7 @@ impl AccessPolicy {
         }
         if let Some(path) = &config.semantic.subc_connection_file {
             let path = expand_home(path, home);
-            let path = policy_path(&if path.is_absolute() {
+            let path = resolved.resolve(&if path.is_absolute() {
                 path
             } else {
                 home.join(path)
@@ -899,7 +900,7 @@ impl AccessPolicy {
         );
         let private_store_carveouts = cortexkit_data::data_roots(home)
             .into_iter()
-            .map(|data| policy_path(&data.join(cortexkit_data::WORKTREES)))
+            .map(|data| resolved.resolve(&data.join(cortexkit_data::WORKTREES)))
             .collect();
         // The roots hold the session's project alone, already resolved.
         let own_workspace = roots.first().and_then(|resolved| {
@@ -912,7 +913,7 @@ impl AccessPolicy {
             managed_paths
                 .into_iter()
                 .filter(|path| path.exists())
-                .map(|path| policy_path(&path)),
+                .map(|path| resolved.resolve(&path)),
         );
         Self {
             standalone_temp_roots: Vec::new(),
@@ -954,7 +955,7 @@ impl AccessPolicy {
             own_workspace,
             saved_outputs: cortexkit_data::saved_output_roots(home)
                 .iter()
-                .map(|root| policy_path(root))
+                .map(|root| resolved.resolve(root))
                 .collect(),
         }
     }
