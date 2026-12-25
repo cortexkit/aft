@@ -447,51 +447,6 @@ fn bash_changed_files_expired_git_capture_budget_starts_no_process() {
 }
 
 #[test]
-#[ignore = "manual 50k-file latency measurement; run cargo test -p agent-file-tools --lib -- bash_changed_files_50k_fixture_start_latency --ignored --nocapture --test-threads=1"]
-fn bash_changed_files_50k_fixture_start_latency() {
-    let _activity = filesystem_activity_lease();
-    let fixture_start = Instant::now();
-    let root = repo();
-    let many = root.path().join("many");
-    std::fs::create_dir(&many).unwrap();
-    for i in 0..50_000 {
-        std::fs::write(many.join(format!("file-{i}")), "fixture\n").unwrap();
-    }
-    git(root.path(), &["add", "."]);
-    git(root.path(), &["commit", "-qm", "50k files"]);
-    let fixture_elapsed = fixture_start.elapsed();
-    let start = Instant::now();
-    let (_, list) = capture(root.path(), BashChangedFiles::List);
-    let list_elapsed = start.elapsed();
-    let start = Instant::now();
-    let (_, diff) = capture(root.path(), BashChangedFiles::Diff);
-    let diff_elapsed = start.elapsed();
-    eprintln!("bash changed-files 50k fixture: fixture_build={fixture_elapsed:?}, list_start={list_elapsed:?}, git_capture_start={diff_elapsed:?}, git_available={}", diff.git.is_some());
-    assert!(list.git.is_none());
-}
-
-#[test]
-#[ignore = "manual tiny-repo Git startup measurement; run cargo test -p agent-file-tools --lib -- bash_changed_files_small_repo_git_capture_latency --ignored --nocapture --test-threads=1"]
-fn bash_changed_files_small_repo_git_capture_latency() {
-    let root = repo();
-    let mut times = Vec::new();
-    let mut captured = 0;
-    for _ in 0..10 {
-        let start = Instant::now();
-        captured += usize::from(GitStart::read(root.path()).is_some());
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    eprintln!(
-        "tiny Git capture os={} samples={} captured={} mean_ms={:.3} max_ms={:.3}",
-        std::env::consts::OS,
-        times.len(),
-        captured,
-        times.iter().sum::<f64>() / times.len() as f64,
-        times.iter().copied().fold(0.0_f64, f64::max),
-    );
-}
-
-#[test]
 fn bash_changed_files_sealed_window_excludes_later_events_and_overflow() {
     let root = tempfile::tempdir().unwrap();
     let (journal, capture) = capture(root.path(), BashChangedFiles::List);

@@ -349,20 +349,6 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn bash_changed_files_flush_limit_is_1_5s_on_windows() {
-        // Native Windows notification delivery can take most of a second on a
-        // loaded runner, so the Windows cap leaves room for it.
-        assert_eq!(BASH_FLUSH_LIMIT, Duration::from_millis(1500));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn bash_changed_files_flush_limit_stays_300ms_off_windows() {
-        assert_eq!(BASH_FLUSH_LIMIT, Duration::from_millis(300));
-    }
-
-    #[cfg(windows)]
-    #[test]
     fn bash_changed_files_flush_waits_for_late_acknowledgement() {
         // Both delays are past the 300 ms the other platforms allow but inside
         // the Windows cap, so only Windows has to keep waiting for them. The

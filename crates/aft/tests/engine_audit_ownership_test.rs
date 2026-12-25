@@ -162,7 +162,6 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft/tests/engine_content_binding_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_exact_test.rs"),
                 FenceRule::Exact("crates/aft/tests/engine_fallback_test.rs"),
-                FenceRule::Exact("crates/aft/tests/engine_restart_test.rs"),
             ],
             landed_paths: vec![
                 "benchmarks/aft-search/engine-fixtures/exact/alf_specimen.json",
@@ -180,7 +179,6 @@ fn slices() -> Vec<Slice> {
                 "crates/aft/tests/engine_content_binding_test.rs",
                 "crates/aft/tests/engine_exact_test.rs",
                 "crates/aft/tests/engine_fallback_test.rs",
-                "crates/aft/tests/engine_restart_test.rs",
             ],
         },
         Slice {

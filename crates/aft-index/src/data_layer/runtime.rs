@@ -666,6 +666,42 @@ impl Drop for BuildHold {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn callgraph_waits_for_test(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Duration>> {
+    static WAITS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Duration>>> =
+        OnceLock::new();
+    WAITS.get_or_init(Default::default)
+}
+
+/// Makes call-graph reads of the checkout at `root` wait `wait` instead of
+/// their usual limit until the returned guard drops, so a test that holds the
+/// build back gets its "still building" answer without waiting the full minute.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_callgraph_wait_for_test(root: &Path, wait: Duration) -> CallgraphWait {
+    callgraph_waits_for_test()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root.to_path_buf(), wait);
+    CallgraphWait(root.to_path_buf())
+}
+
+/// See [`set_callgraph_wait_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct CallgraphWait(PathBuf);
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for CallgraphWait {
+    fn drop(&mut self) {
+        callgraph_waits_for_test()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
 impl Work {
     #[cfg(any(test, feature = "test-support"))]
     fn settle_for_test(&self) -> &Arc<QuietTimer> {
@@ -2388,6 +2424,14 @@ impl DataCheckout {
     }
 
     fn callgraph_read_wait(&self) -> Duration {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(wait) = callgraph_waits_for_test()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(self.work.checkout.root())
+        {
+            return *wait;
+        }
         if self
             .view()
             .is_some_and(|view| view.status().callgraph_published)

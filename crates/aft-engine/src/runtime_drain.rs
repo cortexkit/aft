@@ -3795,9 +3795,13 @@ pub(crate) mod tests {
         assert!(ctx.watcher_counters().note_overflow(reason, Vec::new()));
         release.send(()).unwrap();
         drain.join().unwrap();
-        for _ in 0..200 {
+        // The recovery reports its end a moment after the file is there.
+        for _ in 0..500 {
             drain_watcher_events_bounded(&ctx, usize::MAX);
-            if has("second_loss.rs") {
+            if has("second_loss.rs")
+                && !checkout.view().unwrap().rescanning()
+                && !ctx.watcher_counters().rescan_in_progress()
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));

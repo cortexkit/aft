@@ -8130,35 +8130,6 @@ mod tests {
         );
     }
 
-    /// Counts an idle filter thread's wakeups over two seconds. A measurement
-    /// for reports, not a gate: run it with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "idle wakeup measurement"]
-    fn measure_idle_filter_wakeups() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let (tx, _rx) = watcher_dispatch_channel();
-        let (raw_tx, raw_rx) = raw_event_channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut filter = WatcherFilterThread::new(
-            WatcherFilterConfig::new(root, None),
-            Arc::new(RwLock::new(None)),
-            Arc::new(AtomicU64::new(0)),
-            tx,
-            Arc::clone(&shutdown),
-        );
-        let wakeups = Arc::clone(&filter.idle_wakeups_for_test);
-        let handle = thread::spawn(move || filter.run(raw_rx));
-        thread::sleep(Duration::from_secs(2));
-        eprintln!(
-            "idle filter wakeups in 2 s: {}",
-            wakeups.load(Ordering::Relaxed)
-        );
-        shutdown.store(true, Ordering::SeqCst);
-        drop(raw_tx);
-        handle.join().unwrap();
-    }
-
     /// A shutdown request wakes the filter thread through its inbox, without
     /// the wake counting as an event sender.
     #[test]

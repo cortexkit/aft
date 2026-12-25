@@ -6321,76 +6321,6 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
         }
     }
 
-    #[test]
-    #[ignore = "manual release-mode files planner performance probe"]
-    fn files_planner_perf_probe() {
-        let (nodes, files) = planner_fixture();
-        let mut times = Vec::new();
-        for _ in 0..21 {
-            let start = std::time::Instant::now();
-            let rows = plan_outline_file_rows(&[0], &nodes, &files, 30 * 1024);
-            std::hint::black_box(format_files_table(&rows, &nodes, &files, 30 * 1024));
-            times.push(start.elapsed().as_micros());
-        }
-        times.sort();
-        println!(
-            "PLANNER PERF entries=10000 p50_us={} p95_us={}",
-            times[10], times[19]
-        );
-    }
-
-    #[test]
-    #[ignore = "manual release-mode navigation performance probe"]
-    fn navigation_perf_probe() {
-        use std::time::Instant;
-        for lines in [1_000, 10_000] {
-            let temp = tempfile::tempdir().unwrap();
-            let source = "// padding\n".repeat(lines - 2)
-                + "export function alpha() {}\nfunction beta() {}\n";
-            let files = (0..200)
-                .map(|i| {
-                    let path = temp.path().join(format!("f{i:03}.ts"));
-                    std::fs::write(&path, &source).unwrap();
-                    path
-                })
-                .collect::<Vec<_>>();
-            let request = serde_json::from_value(
-                serde_json::json!({"id":"perf", "command":"outline", "files":files}),
-            )
-            .unwrap();
-            for cold in [true, false] {
-                let mut timings = Vec::new();
-                let mut ctx = crate::test_context(
-                    Box::new(TreeSitterProvider::new()),
-                    crate::config::Config::default(),
-                );
-                if !cold {
-                    handle_outline(&request, &ctx);
-                }
-                for _ in 0..11 {
-                    if cold {
-                        ctx = crate::test_context(
-                            Box::new(TreeSitterProvider::new()),
-                            crate::config::Config::default(),
-                        );
-                    }
-                    let start = Instant::now();
-                    let (response, reads, parses) = navigation_counts(&request, &ctx);
-                    timings.push(start.elapsed().as_micros());
-                    assert_eq!(response["files_shown"], 200);
-                    if timings.len() == 1 {
-                        println!("lines={lines} cold={cold} reads={reads} parses={parses}");
-                    }
-                }
-                timings.sort();
-                println!(
-                    "NAV PERF lines={lines} cold={cold} p50_us={} p95_us={}",
-                    timings[5], timings[10]
-                );
-            }
-        }
-    }
-
     /// The same harness can be appended to the older outline implementation.
     /// Comparing separately compiled revisions avoids a reference path that
     /// accidentally includes the optimization it is supposed to measure.
@@ -9287,53 +9217,6 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
         )];
         let text = format_files_table(&[OutlineTableRow::File(0)], &[], &files, 30 * 1024);
         assert!(text.contains("      - lines"), "binary row: {text}");
-    }
-
-    /// Manual release-mode probe for the directory walk paid by one outline
-    /// `files: true` request on a realistic 10k-file monorepo.
-    #[test]
-    #[ignore = "manual release-mode outline files performance probe"]
-    fn outline_files_walk_perf_probe() {
-        const DIRECTORIES: usize = 100;
-        const FILES_PER_DIRECTORY: usize = 100;
-        const SAMPLES: usize = 9;
-        const ITERATIONS: usize = 3;
-
-        let temp = tempfile::tempdir().expect("tempdir");
-        for directory in 0..DIRECTORIES {
-            let path = temp.path().join(format!("package-{directory:03}/src"));
-            std::fs::create_dir_all(&path).expect("create package directory");
-            for file in 0..FILES_PER_DIRECTORY {
-                std::fs::write(
-                    path.join(format!("module-{file:03}.ts")),
-                    b"export const value = 1;\n",
-                )
-                .expect("write source fixture");
-            }
-        }
-
-        let discovery = discover_outline_files(temp.path());
-        assert_eq!(discovery.files.len(), OUTLINE_FILE_WALK_CAP);
-        assert!(discovery.walk_truncated);
-
-        let mut micros_per_operation = Vec::with_capacity(SAMPLES);
-        for _ in 0..SAMPLES {
-            let started = std::time::Instant::now();
-            for _ in 0..ITERATIONS {
-                let discovery = discover_outline_files(std::hint::black_box(temp.path()));
-                std::hint::black_box(discovery);
-            }
-            micros_per_operation.push(started.elapsed().as_micros() / ITERATIONS as u128);
-        }
-        micros_per_operation.sort_unstable();
-        let median = micros_per_operation[SAMPLES / 2];
-
-        eprintln!(
-            "outline files walk: files={} samples={SAMPLES} iterations={ITERATIONS}",
-            DIRECTORIES * FILES_PER_DIRECTORY
-        );
-        eprintln!("microseconds per outline operation: {micros_per_operation:?}");
-        eprintln!("median: {median}us per outline operation");
     }
 }
 

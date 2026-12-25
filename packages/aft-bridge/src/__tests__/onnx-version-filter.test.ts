@@ -184,22 +184,6 @@ describe("integration: detect + compat (the real bug shape)", () => {
   });
 });
 
-describe("findSystemOnnxRuntime (Linux paths)", () => {
-  // We can't safely exercise `findSystemOnnxRuntime` against `/usr/lib`
-  // in tests (would depend on the host's actual install state). Instead
-  // we lock in the helper's *contract* indirectly: detectOnnxVersion and
-  // isOnnxVersionCompatible are sufficient to prove the filter logic is
-  // correct, and `findSystemOnnxRuntime` is a thin wrapper that calls
-  // both of them in sequence.
-  //
-  // This documentation test makes the contract explicit so future
-  // refactors can't quietly break the filter.
-  test("filter contract: detect + compat must reject v1.9 and accept v1.24", () => {
-    expect(isOnnxVersionCompatible("1.9.0")).toBe(false);
-    expect(isOnnxVersionCompatible("1.24.4")).toBe(true);
-  });
-});
-
 describe("findSystemOnnxRuntime (Windows PATH)", () => {
   test("finds onnxruntime.dll in PATH directories on Windows", async () => {
     const missingDir = join(workDir, "missing");

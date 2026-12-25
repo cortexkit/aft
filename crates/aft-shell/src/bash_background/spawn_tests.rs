@@ -545,66 +545,6 @@ fn bash_posix_spawn_zero_daemon_forks() {
 }
 
 #[test]
-#[ignore = "allocates a daemon-sized heap; run explicitly for spawn latency evidence"]
-fn bash_posix_spawn_heap_latency() {
-    if !crate::posix_spawn::native_backend_for_tests() {
-        return;
-    }
-    let mib: usize = std::env::var("AFT_SPAWN_HEAP_MIB")
-        .unwrap_or_else(|_| "4096".into())
-        .parse()
-        .unwrap();
-    let mut heap = Vec::new();
-    let mut bytes = 0;
-    let mut seed = 1u32;
-    while bytes < mib * 1024 * 1024 {
-        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-        let size = if heap.len() % 4 == 0 {
-            4096 + seed as usize % 262144
-        } else {
-            16 + seed as usize % 1024
-        };
-        heap.push(vec![seed as u8; size]);
-        bytes += size;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let registry = BgTaskRegistry::default();
-    let mut times = Vec::new();
-    for _ in 0..50 {
-        let start = Instant::now();
-        let id = spawn(&registry, dir.path(), "true", false);
-        times.push(start.elapsed().as_secs_f64() * 1000.0);
-        wait_done(&registry, &id);
-    }
-    times.sort_by(f64::total_cmp);
-    eprintln!("heap={} MiB blocks={} bash commands=50 registry spawn latency ms: p50={:.3} p90={:.3} mean={:.3}", bytes / 1024 / 1024, heap.len(), times[25], times[45], times.iter().sum::<f64>() / 50.0);
-    let _lock = COUNTER_LOCK.lock().unwrap();
-    start_fork_counter();
-    let mut pty_times = Vec::new();
-    for _ in 0..10 {
-        let pair = portable_pty::native_pty_system()
-            .openpty(portable_pty::PtySize::default())
-            .unwrap();
-        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
-        command.args(["-c", "true"]);
-        let start = Instant::now();
-        let mut child = pair.slave.spawn_command(command).unwrap();
-        pty_times.push(start.elapsed().as_secs_f64() * 1000.0);
-        assert!(child.wait().unwrap().success());
-    }
-    COUNT_FORKS.store(false, Ordering::Relaxed);
-    pty_times.sort_by(f64::total_cmp);
-    eprintln!(
-        "PTY heap={} MiB commands=10 forks={} spawn latency ms: p50={:.3} p90={:.3}",
-        bytes / 1024 / 1024,
-        FORKS.load(Ordering::Relaxed),
-        pty_times[5],
-        pty_times[9]
-    );
-    std::hint::black_box(heap);
-}
-
-#[test]
 fn bash_posix_spawn_fallback_session_fds_and_health() {
     let _lock = COUNTER_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

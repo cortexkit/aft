@@ -1557,10 +1557,6 @@ mod poll_tests;
 #[path = "bash_watch_scan_tests.rs"]
 mod scan_tests;
 
-#[cfg(all(test, unix))]
-#[path = "bash_watch_cost_tests.rs"]
-mod cost_tests;
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]

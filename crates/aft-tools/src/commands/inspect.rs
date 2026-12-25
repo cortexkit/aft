@@ -8721,25 +8721,6 @@ mod deferred_terminal_tests {
     }
 
     #[test]
-    #[ignore = "opt-in CPU measurement on the checkout containing the crate"]
-    fn live_cpu_root_stats_checkout_cost() {
-        let root =
-            std::fs::canonicalize(Path::new(crate::test_support::manifest_dir()).join("../.."))
-                .unwrap();
-        INSPECT_STAT_CALLS.with(|count| count.set(0));
-        crate::callgraph::PROJECT_WALK_ENTRIES.with(|count| count.set(0));
-        let started = Instant::now();
-        let initial = capture_inspect_root_stats_until(&root, None).unwrap();
-        let first = started.elapsed();
-        let started = Instant::now();
-        let final_stats = capture_inspect_root_stats_until(&root, None).unwrap();
-        let second = started.elapsed();
-        assert_eq!(initial, final_stats);
-        println!("inspect root stats (unchanged algorithm): files={} first={first:?} second={second:?} per_inspect={:?} stat_calls={} walk_entries={}",
-            initial.0.len(), first + second, INSPECT_STAT_CALLS.with(std::cell::Cell::get), crate::callgraph::PROJECT_WALK_ENTRIES.with(std::cell::Cell::get));
-    }
-
-    #[test]
     fn inspect_test_delay_holds_until_elapsed() {
         let started = Instant::now();
         wait_inspect_test_delay(

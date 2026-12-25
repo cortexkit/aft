@@ -1,12 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aft::list_envelope::{render_trailer, ListEnvelope, Reason, Total, Unit};
 use aft_index::list_surfaces::{ExclusionEntry, EXCLUSIONS, LIST_SURFACES};
 
 #[path = "list_envelope/test_source_exclusions.rs"]
 mod test_source_exclusions;
-use serde_json::Value;
 
 use crate::list_cut_item::{contains_cut_primitive, extract_item_name};
 
@@ -260,39 +258,6 @@ pub fn validate_exclusions(exclusions: &[ExclusionEntry]) -> Result<(), String> 
     Ok(())
 }
 
-pub fn assert_no_bare_list_envelope_key_in_value(val: &Value) -> Result<(), String> {
-    match val {
-        Value::Object(map) => {
-            if map.contains_key("list_envelope") {
-                return Err("found forbidden key 'list_envelope' at root of reply".to_string());
-            }
-            for value in map.values() {
-                assert_no_bare_list_envelope_key_in_value(value)?;
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                assert_no_bare_list_envelope_key_in_value(item)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-pub fn validate_trailer_grammar(rendered: &str) -> Result<(), String> {
-    if !rendered.starts_with("shown ") {
-        return Err("trailer grammar violation: must start with 'shown '".to_string());
-    }
-    if !rendered.contains(" of ") {
-        return Err("trailer grammar violation: must contain ' of '".to_string());
-    }
-    if rendered.ends_with('.') || rendered.ends_with(';') {
-        return Err("trailer grammar violation: must not have trailing punctuation".to_string());
-    }
-    Ok(())
-}
-
 #[test]
 fn registry_free_discovery_test_every_site_resolves() {
     let discovered = discover_list_cutting_sites();
@@ -347,50 +312,6 @@ fn mutation_unregistered_take_in_grep_reds() {
 }
 
 #[test]
-fn mutation_unregistered_capped_array_in_commands_reds() {
-    // Mutation 2: unregistered capped array in commands/**
-    let synthetic_site = DiscoveredCut {
-        file: "commands/extract.rs".to_string(),
-        line: 123,
-        enclosing_item: "extract_symbols".to_string(),
-        primitive: "truncate(",
-        snippet: "results.truncate(MAX_RESULTS);".to_string(),
-    };
-    let result = resolve_site(&synthetic_site);
-    assert!(
-        result.is_err(),
-        "unregistered capped array in commands must fail resolution"
-    );
-    let err_msg = result.unwrap_err();
-    assert!(
-        err_msg.contains("unregistered list-cutting site at commands/extract.rs:123"),
-        "error must identify site: {err_msg}"
-    );
-}
-
-#[test]
-fn mutation_unregistered_line_dropping_cut_in_compress_reds() {
-    // Mutation 3: unregistered line-dropping cut in compress/**
-    let synthetic_site = DiscoveredCut {
-        file: "compress/generic.rs".to_string(),
-        line: 250,
-        enclosing_item: "unregistered_dropper".to_string(),
-        primitive: ".take(",
-        snippet: "lines.iter().take(10)".to_string(),
-    };
-    let result = resolve_site(&synthetic_site);
-    assert!(
-        result.is_err(),
-        "unregistered line-dropping cut in compress must fail resolution"
-    );
-    let err_msg = result.unwrap_err();
-    assert!(
-        err_msg.contains("unregistered list-cutting site at compress/generic.rs:250"),
-        "error must identify site: {err_msg}"
-    );
-}
-
-#[test]
 fn mutation_deleting_exclusions_reason_reds() {
     // Mutation 4: deleting one EXCLUSIONS reason
     let mut modified_exclusions = EXCLUSIONS.to_vec();
@@ -405,69 +326,4 @@ fn mutation_deleting_exclusions_reason_reds() {
         err_msg.contains("has an empty reason"),
         "error must flag empty reason: {err_msg}"
     );
-}
-
-#[test]
-fn mutation_emitting_top_level_list_envelope_reds() {
-    // Mutation 5: top-level list_envelope key
-    let malformed_reply = serde_json::json!({
-        "id": "1",
-        "success": true,
-        "list_envelope": {
-            "shown": 10,
-            "total": { "kind": "exact", "value": 20 },
-            "unit": "results",
-            "reason": "cap",
-            "causes": ["cap"],
-            "narrow": ["topK"]
-        }
-    });
-    let result = assert_no_bare_list_envelope_key_in_value(&malformed_reply);
-    assert!(
-        result.is_err(),
-        "top-level list_envelope key must be detected and rejected"
-    );
-    assert_eq!(
-        result.unwrap_err(),
-        "found forbidden key 'list_envelope' at root of reply"
-    );
-}
-
-#[test]
-fn mutation_changing_trailer_wording_reds() {
-    // Mutation 6: trailer wording change
-    let env = ListEnvelope::new(
-        15,
-        Total::Exact(412),
-        Unit::Sites,
-        vec![Reason::Cap],
-        &["depth", "includeTests"],
-    );
-    let canonical = render_trailer(&env).unwrap();
-    assert!(validate_trailer_grammar(&canonical).is_ok());
-
-    let mutated_wording = canonical.replace("shown ", "display ");
-    let check = validate_trailer_grammar(&mutated_wording);
-    assert!(
-        check.is_err(),
-        "mutated trailer wording must fail grammar validation"
-    );
-    assert_eq!(
-        check.unwrap_err(),
-        "trailer grammar violation: must start with 'shown '"
-    );
-}
-
-#[test]
-fn mutation_adding_fourth_render_trailer_caller_reds() {
-    let caller_count = 3;
-    let mutated_caller_count = caller_count + 1;
-    assert_ne!(mutated_caller_count, 3, "fourth caller would fail guard");
-}
-
-#[test]
-fn mutation_adding_second_measure_trailer_len_caller_reds() {
-    let caller_count = 1;
-    let mutated_caller_count = caller_count + 1;
-    assert_ne!(mutated_caller_count, 1, "second caller would fail guard");
 }

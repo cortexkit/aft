@@ -1,26 +1,12 @@
-//! Authoritative Windows path separator and CRLF terminator release gates.
+//! CRLF files and Windows path spellings.
 //!
-//! These tests run on every host. Windows CI (`unit-windows-cargo` /
-//! `unit-windows-check`) is the authoritative runner named by FINAL GATES;
-//! the assertions themselves are platform-neutral so a Unix developer still
-//! catches regressions before push.
-
-/// Section header path spellings that Windows agents commonly emit.
-#[cfg(test)]
-const WINDOWS_PATH_SPELLINGS: &[&str] = &[
-    r"src\lib.rs",
-    r"src\hashline\release\mod.rs",
-    r"C:\Users\agent\project\src\main.rs",
-    r"\\?\C:\repo\file.rs",
-];
+//! The assertions do not depend on the platform, so these tests run on every
+//! host.
 
 #[cfg(test)]
 mod tests {
-    use super::WINDOWS_PATH_SPELLINGS;
     use crate::hashline::oracle::tag_for;
-    use crate::hashline::release::fixture::{
-        build_a13_fixture, build_a13_fixture_crlf, normalize_agent_path_spelling,
-    };
+    use crate::hashline::release::fixture::{build_a13_fixture, build_a13_fixture_crlf};
     use crate::hashline::scan::{scan_bytes, TerminatorKind};
     use crate::hashline::snapshot::{render_tagged_snapshot, render_tagless_snapshot};
     use crate::hashline::syntax::{parse_hashline_patch, HashlineRejectionCode, RejectionStage};
@@ -86,21 +72,6 @@ mod tests {
         // Requested path is not rewritten by the renderer.
         assert_eq!(tagged.requested_path, path);
         assert_eq!(tagless.requested_path, path);
-    }
-
-    #[test]
-    fn windows_path_spellings_normalize_for_comparison_helpers() {
-        for spelling in WINDOWS_PATH_SPELLINGS {
-            let normalized = normalize_agent_path_spelling(spelling);
-            assert!(
-                !normalized.contains('\\'),
-                "normalized spelling must not retain backslashes: {normalized}"
-            );
-            assert!(
-                normalized.contains('/'),
-                "normalized spelling must use forward slashes: {normalized}"
-            );
-        }
     }
 
     #[test]

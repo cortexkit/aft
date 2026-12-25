@@ -158,40 +158,6 @@ impl Drop for BlockedUnboundRoots {
     }
 }
 
-/// Per-sweep wall time of the reaper at the daemon's observed scale (about
-/// 170 roots). Ignored by default because it measures time; run it with
-/// `cargo test -p agent-file-tools --lib -- --ignored --nocapture
-/// idle_reap_sweep_cost_at_170_roots`.
-#[test]
-#[ignore = "benchmark: prints per-sweep timings"]
-fn idle_reap_sweep_cost_at_170_roots() {
-    const ROOTS: usize = 170;
-    const SWEEPS: usize = 21;
-    let mut fixture = BlockedUnboundRoots::new(ROOTS);
-    let metrics = DispatchPathMetrics::new();
-    for per_set in [0, 50, 500, 2_000] {
-        fixture.fill_pending(per_set);
-        let mut samples = Vec::with_capacity(SWEEPS);
-        for _ in 0..SWEEPS {
-            let started = Instant::now();
-            let outcome = fixture.sweep(&metrics);
-            samples.push(started.elapsed());
-            assert_eq!(
-                outcome.evicted, 0,
-                "the standing blocker must hold every root"
-            );
-        }
-        samples.sort();
-        println!(
-            "idle reap sweep: roots={ROOTS} pending_paths_per_root={} median={:?} min={:?} max={:?}",
-            per_set * 2,
-            samples[SWEEPS / 2],
-            samples[0],
-            samples[SWEEPS - 1],
-        );
-    }
-}
-
 /// Every sweep takes and restores each blocked root's pending sets. Moving a
 /// taken set back must not depend on how many roots are blocked or how many
 /// paths each holds: the path-by-path re-insertion it replaced compared whole

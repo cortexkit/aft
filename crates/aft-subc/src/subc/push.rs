@@ -2984,7 +2984,7 @@ mod tests {
         );
         ctx.bash_background().shutdown();
     }
-    use crate::protocol::{ConfigureWarningsFrame, StatusChangedFrame};
+    use crate::protocol::StatusChangedFrame;
 
     const TEST_PROGRESS_BODY_LIMIT: usize = 16 * 1024;
 
@@ -3174,44 +3174,6 @@ mod tests {
             })
             .collect();
         assert_eq!(chunks, ["b", "new a"]);
-    }
-
-    #[test]
-    #[ignore = "manual serialized-size audit allocates two 64 MiB payloads"]
-    fn root_broadcast_body_size_audit() {
-        let ctx = test_ctx();
-        let status = StatusChangedFrame::new(None, ctx.build_status_snapshot());
-        let warnings = ConfigureWarningsFrame::new(
-            "/repo",
-            vec![json!({
-                "kind": "formatter_not_installed", "tool": "biome", "hint": "Install biome."
-            })],
-        );
-        println!(
-            "fresh_context_status_bytes={} single_warning_bytes={}",
-            serde_json::to_vec(&status).unwrap().len(),
-            serde_json::to_vec(&warnings).unwrap().len()
-        );
-        let mut large_status = StatusChangedFrame::new(None, json!({"detail": ""}));
-        let mut large_warnings = ConfigureWarningsFrame::new("/repo", vec![json!({"hint": ""})]);
-        let status_overhead = serde_json::to_vec(&large_status).unwrap().len();
-        let warning_overhead = serde_json::to_vec(&large_warnings).unwrap().len();
-        large_status.snapshot["detail"] = json!("x".repeat(64 * 1024 * 1024 - status_overhead));
-        large_warnings.warnings[0]["hint"] = json!("x".repeat(64 * 1024 * 1024 - warning_overhead));
-        for (kind, body) in [
-            ("status_changed", serde_json::to_vec(&large_status).unwrap()),
-            (
-                "configure_warnings",
-                serde_json::to_vec(&large_warnings).unwrap(),
-            ),
-        ] {
-            assert_eq!(body.len(), 64 * 1024 * 1024);
-            println!(
-                "{kind}_constructed_body_bytes={} fifty_route_body_bytes={}",
-                body.len(),
-                body.len() * 50
-            );
-        }
     }
 
     #[tokio::test]

@@ -5231,50 +5231,6 @@ mod tests {
             "the newest valid manifest is now unreadable"
         );
     }
-
-    /// What a refresh with nothing new published costs, before and after it
-    /// stopped reading the newest manifest: the old check
-    /// (`newest_generation`: a listing plus a read, checksum and decode of
-    /// the manifest) against the new one (`has_manifest_above`: a listing).
-    /// Run with `--ignored --nocapture`.
-    #[test]
-    #[ignore = "timing measurement"]
-    fn refresh_with_nothing_published_timing() {
-        let store = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root.path()).unwrap();
-        project(&root);
-        let checkout = bind(store.path(), &root);
-        let plane = VectorPlane::new(Arc::clone(&checkout), producer(), 20_000);
-        // One file per round: one segment per file, a longer manifest.
-        fill(&plane, &mut Recorder::default(), 1);
-        plane.refresh().unwrap();
-        let generation = plane.loaded.lock().unwrap().generation;
-        let parts = checkout.vector_parts();
-        let rounds = 2_000;
-        let started = Instant::now();
-        for _ in 0..rounds {
-            assert_eq!(parts.family.newest_generation().unwrap(), generation);
-        }
-        let old = started.elapsed();
-        let started = Instant::now();
-        for _ in 0..rounds {
-            assert!(!parts.family.has_manifest_above(generation).unwrap());
-        }
-        let new = started.elapsed();
-        let started = Instant::now();
-        for _ in 0..rounds {
-            plane.refresh().unwrap();
-        }
-        let refresh = started.elapsed();
-        let per = |total: Duration| total.as_secs_f64() * 1e6 / f64::from(rounds);
-        println!(
-            "no-change refresh check: newest_generation {:.1} us, has_manifest_above {:.1} us, refresh {:.1} us",
-            per(old),
-            per(new),
-            per(refresh)
-        );
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

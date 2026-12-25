@@ -2202,12 +2202,6 @@ mod tests {
         check_external_grep(0);
     }
 
-    #[test]
-    #[ignore = "manual external grep timing comparison"]
-    fn external_grep_fenced_vs_unfenced_timing() {
-        check_external_grep(5);
-    }
-
     fn check_external_grep(timing_runs: usize) {
         use std::time::Instant;
 
