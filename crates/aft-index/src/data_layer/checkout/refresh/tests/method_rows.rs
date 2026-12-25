@@ -313,7 +313,8 @@ fn a_base_type_that_appears_or_becomes_ambiguous_in_the_folder_reaches_callers()
         let base_exact = format!("{base_path} Base::run exact");
         let base_name = format!("{base_path} Base::run name_match");
         let second_name = format!("{second} Base::run name_match");
-        // C# facts record no base of a class, so nothing leads to its leaf.
+        // Extraction records no base classes for C#, so a call on the
+        // base does not reach the leaf.
         let one: &[&str] = &[&base_exact, &base_name, &leaf_dispatch, &leaf_name];
         let one = if extension == "cs" { &one[..2] } else { one };
         Case {

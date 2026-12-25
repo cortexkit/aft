@@ -20,7 +20,7 @@
 //!
 //! Every lookup keeps the dependency keys it recorded. A calling file still
 //! records the keys of each candidate a rule considers, so an index also
-//! holds the keys of all its rows together, as one shared [`KeyUnion`].
+//! holds the keys of all its rows together, as one shared [`KeyLists`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -29,35 +29,50 @@ use super::{
     rust_receiver_shape, view::MethodGroup, MethodHint, Resolution, Resolver, Target, TypeHint,
 };
 
-type Key = Arc<str>;
+/// The keys one lookup recorded.
+type Keys = Arc<[String]>;
 
 /// A name looked up as a type from a file declaring methods or bases.
 pub(super) struct TypeLookup {
     pub(super) found: Option<FoundType>,
-    keys: Box<[Key]>,
+    keys: Keys,
 }
 
 pub(super) struct FoundType {
     pub(super) file: String,
     pub(super) name: String,
+    hash: u64,
     interface: bool,
     /// The type's position among its file's types.
     index: usize,
 }
 
-impl TypeLookup {
-    /// The found type as (file, name), or empty names when there is none.
-    fn at(&self) -> (&str, &str) {
-        self.found
-            .as_ref()
-            .map_or(("", ""), |found| (found.file.as_str(), found.name.as_str()))
+/// Something a method leads to, indexed by [`Indexed`].
+trait LeadsTo {
+    /// The (file, name) of the type and its [`type_hash`].
+    fn leads_to(&self) -> Option<(&str, &str, u64)>;
+}
+
+/// Tells types apart faster than their paths and names, which mostly begin
+/// alike.
+fn type_hash(file: &str, name: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (file, name).hash(&mut hasher);
+    hasher.finish()
+}
+
+impl LeadsTo for Arc<TypeLookup> {
+    fn leads_to(&self) -> Option<(&str, &str, u64)> {
+        let found = self.found.as_ref()?;
+        Some((&found.file, &found.name, found.hash))
     }
 }
 
 /// The types above one a file declares.
 struct Above {
     /// The key of looking the type up in its own file, declared or not.
-    declared: Box<[Key]>,
+    declared: Keys,
     /// Each base looked up, in the order a depth-first search asks for them,
     /// a type's bases once. A search for one type stops at the first step
     /// that finds it and reads none of the later ones.
@@ -71,40 +86,82 @@ pub(super) struct ScopeLookup {
     pub(super) found: Option<(String, String, bool)>,
     /// Whether the scope bound the name.
     pub(super) scoped: bool,
-    keys: Box<[Key]>,
+    hash: u64,
+    keys: Keys,
 }
 
-/// The keys several rows recorded, each with how often it was recorded, in
-/// key order.
-pub(super) struct KeyUnion(Box<[(Key, u32)]>);
+impl LeadsTo for Arc<ScopeLookup> {
+    fn leads_to(&self) -> Option<(&str, &str, u64)> {
+        let (file, name, _) = self.found.as_ref()?;
+        Some((file, name, self.hash))
+    }
+}
 
-impl KeyUnion {
-    fn of<'k>(keys: impl Iterator<Item = &'k Key>) -> Arc<Self> {
-        let mut keys = keys.cloned().collect::<Vec<_>>();
-        keys.sort_unstable();
-        let mut counted = Vec::<(Key, u32)>::new();
-        for key in keys {
-            match counted.last_mut() {
-                Some((last, count)) if *last == key => *count += 1,
-                _ => counted.push((key, 1)),
+/// Values by the type they lead to, each type's in the order given.
+struct Indexed<T>(Vec<(u64, T)>);
+
+impl<T: LeadsTo> Indexed<T> {
+    fn of(values: impl Iterator<Item = T>) -> Self {
+        let mut values = values
+            .filter_map(|value| Some((value.leads_to()?.2, value)))
+            .collect::<Vec<_>>();
+        values.sort_by_key(|(hash, _)| *hash);
+        Self(values)
+    }
+
+    fn at<'s>(&'s self, file: &'s str, name: &'s str) -> impl Iterator<Item = &'s T> + 's {
+        let hash = type_hash(file, name);
+        let start = self.0.partition_point(|(each, _)| *each < hash);
+        self.0[start..]
+            .iter()
+            .take_while(move |(each, _)| *each == hash)
+            .map(|(_, value)| value)
+            // Different types may share a hash.
+            .filter(move |value| {
+                let found = value.leads_to();
+                found.is_some_and(|(at, called, _)| at == file && called == name)
+            })
+    }
+}
+
+/// The key lists several rows recorded, each once with how often it was
+/// recorded. One key may be in several lists.
+struct KeyLists(Vec<(Keys, u32)>);
+
+impl KeyLists {
+    fn of<'k>(lists: impl Iterator<Item = &'k Keys>) -> Arc<Self> {
+        let mut lists = lists
+            .filter(|keys| !keys.is_empty())
+            .map(|keys| (Arc::clone(keys), 1))
+            .collect::<Vec<_>>();
+        // Lookups are shared, so equal lists are mostly one allocation.
+        lists.sort_unstable_by_key(|(keys, _)| keys.as_ptr());
+        lists.dedup_by(|(each, count), (kept, total)| {
+            let same = Arc::ptr_eq(each, kept);
+            if same {
+                *total += *count;
             }
-        }
-        Arc::new(Self(counted.into()))
+            same
+        });
+        Arc::new(Self(lists))
     }
 
-    fn count(&self, key: &Key) -> u32 {
-        self.0
-            .binary_search_by(|(each, _)| each.cmp(key))
-            .map_or(0, |at| self.0[at].1)
+    /// The position of `keys` and how often it was recorded.
+    fn position(&self, keys: &Keys) -> Option<(usize, u32)> {
+        let at = self
+            .0
+            .binary_search_by_key(&keys.as_ptr(), |(each, _)| each.as_ptr())
+            .ok()?;
+        Some((at, self.0[at].1))
     }
 }
 
-/// The dependency keys recorded so far: single ones, and whole unions with
-/// the keys of each that were not read.
+/// The dependency keys recorded so far: single ones, and the key lists of
+/// whole indexes without those, given by position, that were not read.
 #[derive(Default)]
 pub(super) struct Recorded {
     single: BTreeSet<String>,
-    unions: Vec<(Arc<KeyUnion>, BTreeSet<Key>)>,
+    lists: Vec<(Arc<KeyLists>, BTreeSet<usize>)>,
 }
 
 impl Recorded {
@@ -116,37 +173,29 @@ impl Recorded {
         self.single.extend(keys);
     }
 
-    fn insert_union(&mut self, keys: &Arc<KeyUnion>, mut omitted: BTreeSet<Key>) {
+    fn insert_lists(&mut self, lists: &Arc<KeyLists>, unread: BTreeSet<usize>) {
         // One call visits several types and reads the same rows for each.
         match self
-            .unions
+            .lists
             .iter_mut()
-            .find(|(known, _)| Arc::ptr_eq(known, keys))
+            .find(|(known, _)| Arc::ptr_eq(known, lists))
         {
-            Some((_, known)) => known.retain(|key| omitted.contains(key)),
-            None => {
-                omitted.retain(|key| keys.count(key) > 0);
-                self.unions.push((Arc::clone(keys), omitted));
-            }
+            Some((_, known)) => known.retain(|list| unread.contains(list)),
+            None => self.lists.push((Arc::clone(lists), unread)),
         }
     }
 
     pub(super) fn into_keys(self) -> BTreeSet<String> {
-        if self.unions.is_empty() {
+        if self.lists.is_empty() {
             return self.single;
         }
-        let mut keys = Vec::new();
-        for (union, omitted) in &self.unions {
-            keys.extend(
-                union
-                    .0
-                    .iter()
-                    .filter(|(key, _)| omitted.is_empty() || !omitted.contains(key))
-                    .map(|(key, _)| key.to_string()),
-            );
-        }
-        keys.extend(self.single);
-        keys.into_iter().collect()
+        let read = self.lists.iter().flat_map(|(lists, unread)| {
+            let lists = lists.0.iter().enumerate();
+            lists.filter(move |(at, _)| !unread.contains(at))
+        });
+        read.flat_map(|(_, (keys, _))| keys.iter().cloned())
+            .chain(self.single)
+            .collect()
     }
 }
 
@@ -178,19 +227,38 @@ impl Shapes {
     }
 }
 
-/// Rows by the type they belong to, sorted by it and then in row order.
-pub(super) struct Owned<L> {
-    keys: Arc<KeyUnion>,
-    by_type: Vec<(Arc<L>, usize)>,
+/// Rows by the type they belong to.
+struct Owned<L> {
+    keys: Arc<KeyLists>,
+    by_type: Indexed<OwnedRow<L>>,
+}
+
+struct OwnedRow<L> {
+    owner: L,
+    row: usize,
+}
+
+impl<L: LeadsTo> LeadsTo for OwnedRow<L> {
+    fn leads_to(&self) -> Option<(&str, &str, u64)> {
+        self.owner.leads_to()
+    }
+}
+
+impl<L: LeadsTo> Owned<L> {
+    fn of(rows: Vec<OwnedRow<L>>, keys: impl Fn(&L) -> &Keys) -> Self {
+        Self {
+            keys: KeyLists::of(rows.iter().map(|row| keys(&row.owner))),
+            by_type: Indexed::of(rows.into_iter()),
+        }
+    }
 }
 
 /// Rows that a call through an interface or open type may dispatch to.
-pub(super) struct Dispatched {
+struct Dispatched {
     rows: Vec<DispatchedRow>,
-    keys: Arc<KeyUnion>,
-    /// The first stage at which each row leads to a type, sorted by the type
-    /// and then in row order.
-    reached: Vec<Reached>,
+    keys: Arc<KeyLists>,
+    /// The first stage at which each row leads to a type.
+    reached: Indexed<Reached>,
 }
 
 struct DispatchedRow {
@@ -206,21 +274,20 @@ struct Reached {
     stage: usize,
 }
 
-impl DispatchedRow {
-    /// The keys of each lookup a search for a type makes, in order: the
-    /// trait, the owner in its own file, then every step above it.
-    fn stages(&self) -> impl Iterator<Item = &[Key]> {
-        let trait_type = self.trait_type.as_ref();
-        std::iter::once(trait_type.map_or(&[][..], |found| &found.keys[..]))
-            .chain([&self.above.declared[..]])
-            .chain(self.above.steps.iter().map(|step| &step.keys[..]))
+impl LeadsTo for Reached {
+    fn leads_to(&self) -> Option<(&str, &str, u64)> {
+        self.at.leads_to()
     }
 }
 
-/// An unknown receiver's answer, with the keys of the rows it read.
-struct Unknown {
-    answer: Resolution,
-    keys: Arc<KeyUnion>,
+impl DispatchedRow {
+    /// The keys of each lookup a search for a type makes, in order: the
+    /// trait, the owner in its own file, then every step above it.
+    fn stages(&self) -> impl Iterator<Item = Option<&Keys>> {
+        std::iter::once(self.trait_type.as_ref().map(|found| &found.keys))
+            .chain([Some(&self.above.declared)])
+            .chain(self.above.steps.iter().map(|step| Some(&step.keys)))
+    }
 }
 
 /// Values made on first use, by one thread while the others wait.
@@ -257,11 +324,10 @@ test_support_visibility! {
 #[derive(Default)]
 pub(super) struct NamedRows<'a> {
     methods: Methods<'a>,
-    owners: OnceMap<(String, Shapes), Owned<TypeLookup>>,
+    owners: OnceMap<(String, Shapes), Owned<Arc<TypeLookup>>>,
     /// Rust methods with a body, by whether they are associated functions.
-    scoped: OnceMap<bool, Owned<ScopeLookup>>,
+    scoped: OnceMap<bool, Owned<Arc<ScopeLookup>>>,
     dispatched: OnceMap<(String, Shapes), Dispatched>,
-    unknown: OnceMap<String, Unknown>,
 }
 }
 
@@ -377,38 +443,51 @@ impl<'a> Resolver<'a> {
         (value, keys)
     }
 
-    fn recording_keys<T>(&self, work: impl FnOnce() -> T) -> (T, Box<[Key]>) {
+    fn recording_keys<T>(&self, work: impl FnOnce() -> T) -> (T, Keys) {
         let (value, keys) = self.recording(work);
-        (value, keys.into_iter().map(Key::from).collect())
+        (value, keys.into_iter().collect())
     }
 
-    fn record(&self, keys: &[Key]) {
-        self.recorded
-            .borrow_mut()
-            .extend(keys.iter().map(|key| key.to_string()));
+    fn record(&self, keys: &[String]) {
+        self.recorded.borrow_mut().extend(keys.iter().cloned());
+    }
+
+    /// A lookup of `name` in `file`, kept for the next one. Recorded
+    /// projections are such lookups already, so nothing is kept over them.
+    fn kept_lookup<V>(
+        &self,
+        file: &str,
+        name: &str,
+        of: impl Fn(&mut FileRows) -> &mut HashMap<String, Arc<V>>,
+        make: impl FnOnce() -> V,
+    ) -> Arc<V> {
+        if self.projections().is_some() {
+            return Arc::new(make());
+        }
+        self.rows.lookup(file, name, of, make)
     }
 
     /// [`Resolver::project_type`] for a name in a file declaring methods or
     /// bases, without recording its keys.
     fn type_lookup(&self, file: &str, name: &str) -> Arc<TypeLookup> {
-        self.rows.lookup(
+        self.kept_lookup(
             file,
             name,
             |rows| &mut rows.types,
             || {
-                let (found, keys) = self.recording_keys(|| {
-                    self.project_type(file, name).map(|(type_file, ty)| {
-                        let index = self.lookup(&type_file).and_then(|parse| {
-                            let types = parse.dispatch.types.iter();
-                            types.into_iter().position(|each| std::ptr::eq(each, ty))
-                        });
-                        FoundType {
-                            name: ty.name.clone(),
-                            interface: ty.interface,
-                            index: index.expect("a projected type is one of its file's"),
-                            file: type_file,
-                        }
-                    })
+                let (found, keys) = self.project_type_apart(file, name);
+                let found = found.map(|(type_file, ty)| {
+                    let index = self.lookup(&type_file).and_then(|parse| {
+                        let mut types = parse.dispatch.types.iter();
+                        types.position(|each| std::ptr::eq(each, ty))
+                    });
+                    FoundType {
+                        hash: type_hash(&type_file, &ty.name),
+                        name: ty.name.clone(),
+                        interface: ty.interface,
+                        index: index.expect("a projected type is one of its file's"),
+                        file: type_file,
+                    }
                 });
                 TypeLookup { found, keys }
             },
@@ -437,7 +516,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn scope_lookup(&self, file: &str, name: &str) -> Arc<ScopeLookup> {
-        self.rows.lookup(
+        self.kept_lookup(
             file,
             name,
             |rows| &mut rows.scopes,
@@ -449,6 +528,9 @@ impl<'a> Resolver<'a> {
                     (found, is_scoped)
                 });
                 ScopeLookup {
+                    hash: found
+                        .as_ref()
+                        .map_or(0, |(file, symbol, _)| type_hash(file, symbol)),
                     found,
                     scoped,
                     keys,
@@ -458,7 +540,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn above(&self, file: &str, group: MethodGroup<'a>, owner: &str) -> Arc<Above> {
-        self.rows.lookup(
+        self.kept_lookup(
             file,
             owner,
             |rows| &mut rows.above,
@@ -493,11 +575,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Records every key of `keys` but `omitted`.
-    fn record_union(&self, keys: &Arc<KeyUnion>, omitted: BTreeSet<Key>) {
-        self.recorded.borrow_mut().insert_union(keys, omitted);
-    }
-
     /// The rows of `rows` in `language` with one of `shapes` whose owner is
     /// the type `owner` of `file`, recording what every owner lookup read.
     pub(super) fn owned_rows(
@@ -509,21 +586,20 @@ impl<'a> Resolver<'a> {
         owner: &str,
     ) -> Vec<usize> {
         let owned = rows.owners.get((language.to_string(), shapes), || {
-            let mut by_type = rows
+            let rows = rows
                 .in_language(language)
                 .filter(|(_, (.., method))| shapes.admits(method))
-                .map(|(row, (file, _, method))| (self.type_lookup(file, &method.owner), row))
-                .collect::<Vec<_>>();
-            let keys = KeyUnion::of(by_type.iter().flat_map(|(lookup, _)| &lookup.keys));
-            by_type.retain(|(lookup, _)| lookup.found.is_some());
-            by_type.sort_by(|(a, _), (b, _)| a.at().cmp(&b.at()));
-            Owned { keys, by_type }
+                .map(|(row, (file, _, method))| OwnedRow {
+                    owner: self.type_lookup(file, &method.owner),
+                    row,
+                });
+            Owned::of(rows.collect(), |owner| &owner.keys)
         });
-        self.record_union(&owned.keys, BTreeSet::new());
-        same_type(&owned.by_type, (file, owner), |(lookup, _)| lookup.at())
-            .iter()
-            .map(|(_, row)| *row)
-            .collect()
+        self.recorded
+            .borrow_mut()
+            .insert_lists(&owned.keys, BTreeSet::new());
+        let rows = owned.by_type.at(file, owner);
+        rows.map(|each| each.row).collect()
     }
 
     /// The Rust rows with a body, associated functions or not, whose owner is
@@ -536,28 +612,23 @@ impl<'a> Resolver<'a> {
         file: &str,
         owner: &str,
     ) -> Vec<(usize, bool)> {
-        fn at(lookup: &ScopeLookup) -> (&str, &str) {
-            let found = lookup.found.as_ref();
-            found.map_or(("", ""), |(file, name, _)| (file.as_str(), name.as_str()))
-        }
         let owned = rows.scoped.get(associated, || {
-            let mut by_type = rows
+            let rows = rows
                 .in_language("rust")
                 .filter(|(_, (.., method))| {
                     method.has_body && rust_receiver_shape(&method.shape) == Some(!associated)
                 })
-                .map(|(row, (file, _, method))| (self.scope_lookup(file, &method.owner), row))
-                .collect::<Vec<_>>();
-            let keys = KeyUnion::of(by_type.iter().flat_map(|(lookup, _)| &lookup.keys));
-            by_type.retain(|(lookup, _)| lookup.found.is_some());
-            by_type.sort_by(|(a, _), (b, _)| at(a).cmp(&at(b)));
-            Owned { keys, by_type }
+                .map(|(row, (file, _, method))| OwnedRow {
+                    owner: self.scope_lookup(file, &method.owner),
+                    row,
+                });
+            Owned::of(rows.collect(), |owner| &owner.keys)
         });
-        self.record_union(&owned.keys, BTreeSet::new());
-        same_type(&owned.by_type, (file, owner), |(lookup, _)| at(lookup))
-            .iter()
-            .map(|(lookup, row)| (*row, lookup.scoped))
-            .collect()
+        self.recorded
+            .borrow_mut()
+            .insert_lists(&owned.keys, BTreeSet::new());
+        let rows = owned.by_type.at(file, owner);
+        rows.map(|each| (each.row, each.owner.scoped)).collect()
     }
 
     /// The rows of `rows` in `language` with one of `shapes` that implement
@@ -577,21 +648,20 @@ impl<'a> Resolver<'a> {
         let dispatched = rows.dispatched.get((language.to_string(), shapes), || {
             self.dispatched(rows, language, shapes)
         });
-        let reached = same_type(&dispatched.reached, (file, base), |reached| reached.at.at());
-        let mut unread = BTreeMap::<&Key, u32>::new();
-        for hit in reached {
+        let reached = dispatched.reached.at(file, base).collect::<Vec<_>>();
+        let mut unread = BTreeMap::<usize, u32>::new();
+        for hit in &reached {
             let stages = dispatched.rows[hit.dispatched].stages();
-            for key in stages.skip(hit.stage + 1).flatten() {
-                *unread.entry(key).or_default() += 1;
+            let later = stages.skip(hit.stage + 1).flatten();
+            for (list, _) in later.filter_map(|keys| dispatched.keys.position(keys)) {
+                *unread.entry(list).or_default() += 1;
             }
         }
-        // Another row may have read the same key.
-        let omitted = unread
-            .into_iter()
-            .filter(|(key, count)| dispatched.keys.count(key) == *count)
-            .map(|(key, _)| Arc::clone(key))
-            .collect();
-        self.record_union(&dispatched.keys, omitted);
+        // Another row may have read the same list.
+        unread.retain(|list, count| dispatched.keys.0[*list].1 == *count);
+        self.recorded
+            .borrow_mut()
+            .insert_lists(&dispatched.keys, unread.into_keys().collect());
         let mut reached = reached.iter().map(|hit| hit.dispatched).peekable();
         dispatched
             .rows
@@ -622,7 +692,7 @@ impl<'a> Resolver<'a> {
                 above: self.above(file, *group, &method.owner),
             })
             .collect::<Vec<_>>();
-        let keys = KeyUnion::of(members.iter().flat_map(DispatchedRow::stages).flatten());
+        let keys = KeyLists::of(members.iter().flat_map(DispatchedRow::stages).flatten());
         let mut reached = Vec::<Reached>::new();
         for (dispatched, member) in members.iter().enumerate() {
             let first = reached.len();
@@ -630,7 +700,9 @@ impl<'a> Resolver<'a> {
             let above = steps.map(|(step, at)| (step + 2, at));
             for (stage, at) in member.trait_type.iter().map(|at| (0, at)).chain(above) {
                 if at.found.is_some()
-                    && !reached[first..].iter().any(|each| each.at.at() == at.at())
+                    && !reached[first..]
+                        .iter()
+                        .any(|each| each.leads_to() == at.leads_to())
                 {
                     reached.push(Reached {
                         at: Arc::clone(at),
@@ -640,11 +712,10 @@ impl<'a> Resolver<'a> {
                 }
             }
         }
-        reached.sort_by(|a, b| a.at.at().cmp(&b.at.at()));
         Dispatched {
             rows: members,
             keys,
-            reached,
+            reached: Indexed::of(reached.into_iter()),
         }
     }
 
@@ -654,41 +725,24 @@ impl<'a> Resolver<'a> {
     /// may lead to are targets.
     pub(super) fn unknown(&self, language: &str, member: &str) -> Resolution {
             let rows = self.methods_named(member);
-            let unknown = rows
-                .unknown
-                .get(language.to_string(), || self.unknown_answer(&rows, language, member));
-            self.record_union(&unknown.keys, BTreeSet::new());
-            unknown.answer.clone()
-        }
-    }
-
-    fn unknown_answer(&self, rows: &NamedRows<'a>, language: &str, member: &str) -> Unknown {
-        let mut protected = BTreeSet::new();
-        let mut targets = BTreeSet::new();
-        let mut keys = BTreeSet::new();
-        for (row, (file, _, method)) in rows.in_language(language) {
-            // Only the first method of a symbol says whether it is abstract.
-            if !protected.insert((file.clone(), method.symbol.clone()))
-                || ["go", "python"].contains(&language)
-            {
-                continue;
+            let mut protected = BTreeSet::new();
+            let mut targets = BTreeSet::new();
+            for (row, (file, _, method)) in rows.in_language(language) {
+                // Only the first method of a symbol says whether it is abstract.
+                if protected.insert((file.clone(), method.symbol.clone()))
+                    && !["go", "python"].contains(&language)
+                    && self.is_abstract(file, language, member, method)
+                {
+                    targets.insert(rows.target(row, "name_match"));
+                }
             }
-            let (is_abstract, read) =
-                self.recording_keys(|| self.is_abstract(file, language, member, method));
-            keys.extend(read);
-            if is_abstract {
-                targets.insert(rows.target(row, "name_match"));
-            }
-        }
-        Unknown {
-            keys: KeyUnion::of(keys.iter()),
-            answer: Resolution {
+            Resolution {
                 targets,
                 unresolved: usize::from(!protected.is_empty()),
                 external: usize::from(protected.is_empty()),
                 protected,
                 ..Resolution::default()
-            },
+            }
         }
     }
 
@@ -709,18 +763,6 @@ impl<'a> Resolver<'a> {
                 })
             || language == "go" && self.go_interface_requires(member, &method.shape)
     }
-}
-
-/// The part of `sorted`, which is sorted by the types `at` names, about the
-/// type `wanted`: (file, name).
-fn same_type<'s, T>(
-    sorted: &'s [T],
-    wanted: (&str, &str),
-    at: impl Fn(&T) -> (&str, &str),
-) -> &'s [T] {
-    let start = sorted.partition_point(|each| at(each) < wanted);
-    let len = sorted[start..].partition_point(|each| at(each) == wanted);
-    &sorted[start..start + len]
 }
 
 /// The rows worked out so far, for resolvers over the same source on several

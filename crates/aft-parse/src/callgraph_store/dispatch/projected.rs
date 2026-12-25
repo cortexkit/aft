@@ -45,10 +45,10 @@ pub struct ProjectedType {
     pub scope: Option<(String, String, bool)>,
     #[cfg(any(test, feature = "test-support"))]
     /// The keys the lookup recorded.
-    pub dependencies: Box<[String]>,
+    pub dependencies: std::sync::Arc<[String]>,
     #[cfg(not(any(test, feature = "test-support")))]
     /// The keys the lookup recorded.
-    dependencies: Box<[String]>,
+    dependencies: std::sync::Arc<[String]>,
 }
 
 /// The method resolution order a Python `super()` call reads for its owner
@@ -389,7 +389,7 @@ impl ProjectedType {
         Ok(Self {
             found,
             scope,
-            dependencies: input.texts()?.into_boxed_slice(),
+            dependencies: input.texts()?.into(),
         })
     }
 }
@@ -705,7 +705,7 @@ impl<'a> Resolver<'a> {
     ) -> Option<(String, String, bool)> {
         match projections.projected_type(file, key) {
             Recorded::Found(projected) => {
-                for dependency in &projected.dependencies {
+                for dependency in projected.dependencies.iter() {
                     self.depend(dependency.clone());
                 }
                 projected.scope.clone()
@@ -740,16 +740,7 @@ impl<'a> Resolver<'a> {
                 for key in projected.dependencies.iter() {
                     self.depend(key.clone());
                 }
-                let (type_file, index) = projected.found.as_ref()?;
-                let ty = self
-                    .lookup(type_file)
-                    .and_then(|parse| parse.dispatch.types.get(usize::try_from(*index).ok()?));
-                if ty.is_none() {
-                    projections.missing(format!(
-                        "type {index} of {type_file}, which {name} names in {file}"
-                    ));
-                }
-                Some((type_file.clone(), ty?))
+                self.projected_hint(projections, projected, file, name)
             }
             // A Rust file's lookup of a name it neither declares, targets
             // nor imports reads its facts, the name's target and the
@@ -766,6 +757,46 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// The type `projected`, the projection of `name` in `file`, found.
+    fn projected_hint(
+        &self,
+        projections: &'a (dyn Projections + 'a),
+        projected: &ProjectedType,
+        file: &str,
+        name: &str,
+    ) -> Option<(String, &'a TypeHint)> {
+        let (type_file, index) = projected.found.as_ref()?;
+        let ty = self
+            .lookup(type_file)
+            .and_then(|parse| parse.dispatch.types.get(usize::try_from(*index).ok()?));
+        if ty.is_none() {
+            projections.missing(format!(
+                "type {index} of {type_file}, which {name} names in {file}"
+            ));
+        }
+        Some((type_file.clone(), ty?))
+    }
+
+    /// [`Resolver::project_type`] with the keys it records, which this
+    /// resolver does not record. A recorded projection's keys are shared
+    /// with its record.
+    pub(super) fn project_type_apart(
+        &self,
+        file: &str,
+        name: &str,
+    ) -> (Option<(String, &TypeHint)>, std::sync::Arc<[String]>) {
+        if let Some(projections) = self.projections() {
+            if let Recorded::Found(projected) = projections.projected_type(file, name) {
+                return (
+                    self.projected_hint(projections, projected, file, name),
+                    std::sync::Arc::clone(&projected.dependencies),
+                );
+            }
+        }
+        let (found, keys) = self.recording(|| self.project_type(file, name));
+        (found, keys.into_iter().collect())
+    }
+
     pub(super) fn replay_static_import(
         &self,
         projections: &'a (dyn Projections + 'a),
@@ -773,7 +804,7 @@ impl<'a> Resolver<'a> {
         key: &str,
     ) -> Option<(String, u32)> {
         if let Recorded::Found(projected) = projections.projected_type(file, key) {
-            for dependency in &projected.dependencies {
+            for dependency in projected.dependencies.iter() {
                 self.depend(dependency.clone());
             }
             projected.found.clone()
@@ -1044,7 +1075,7 @@ impl FileRecord {
                 ProjectedType {
                     found: (index % 2 == 0).then(|| (format!("src/{index}.ts"), index)),
                     scope: None,
-                    dependencies: vec![format!("t:src/{index}.ts\tBase")].into_boxed_slice(),
+                    dependencies: vec![format!("t:src/{index}.ts\tBase")].into(),
                 },
             )]),
             mro: BTreeMap::new(),

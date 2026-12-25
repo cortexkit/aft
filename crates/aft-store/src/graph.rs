@@ -162,8 +162,8 @@ impl TermKind {
     ];
 
     /// Whether every graph segment has this kind's sections. Segments written
-    /// before static receiver types were filed can still be opened while
-    /// their checkout rebuilds.
+    /// before sections for static receiver types were added can still be
+    /// opened while their checkout rebuilds.
     const fn required(self) -> bool {
         !matches!(self, Self::StaticType)
     }

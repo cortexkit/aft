@@ -21,8 +21,9 @@ use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
 /// and bound again when read again. The pass-4 record cache gets the bound
 /// files' budget, so with one byte no record is kept: each is read through,
 /// held only by the resolver reading it, and read from disk again when
-/// needed again. Every call is also resolved by the old rules. Returns the
-/// file-reading resolution.
+/// needed again. Every call is also resolved by
+/// `dispatch::old_rules`, which must agree. Returns the file-reading
+/// resolution.
 pub(super) fn records_match_files(inputs: &CheckoutInputs) -> BTreeMap<String, FileResolution> {
     let _compared = ComparingOldRules::start();
     let reference = LiveCheckout::cold(inputs.clone())
