@@ -1,6 +1,7 @@
 //! Where a placeholder may stand: nobody is asked about a key that no place in
 //! the request could take, and a key that finds no place isn't sent.
 
+use super::super::unfilled::Cause;
 use super::vault_tests::{condition, live_config, record, Clock, PhoneGuard};
 use super::*;
 use crate::secret::transport::fake::FakeClaustrum;
@@ -9,6 +10,10 @@ use secret_rules::audit::Decision;
 const NO_PLACE: &str = "AFT's secret proxy refused the request: test (localhost). The placeholder is not in a place where this secret may go.";
 const NO_PLACE_LOG: &str =
     r#"secret proxy refused reason=location_mismatch label="test" host="localhost""#;
+const NO_PLACE_LINE: &str = "The saved key `test` wasn't filled in for localhost: it isn't in a place where AFT fills keys in. The request wasn't sent. Put it alone after `Authorization: Bearer` or `token`, or make it the whole value of a header, a query parameter or a JSON string.";
+const MENTION_LINE: &str = "The saved key `test` wasn't filled in for localhost: it stood inside longer text. The request went out with the key's name as plain text.";
+const MENTION_LOG: &str =
+    r#"secret proxy passed on reason=location_mismatch label="test" host="localhost" sent=true"#;
 
 fn start(server: &Server, vault: Arc<Vault>) -> (SecretProxy, Client) {
     let cfg = config(vault, server.address.port(), &[("test", Location::Bearer)]);
@@ -186,8 +191,6 @@ async fn nobody_is_asked_about_a_key_that_has_no_place_in_the_request() {
     let refused = |reply: &Value, case: &str| {
         assert_eq!(reply["status"], 403, "{case}: {reply}");
         assert_eq!(reply["body"], NO_PLACE, "{case}");
-        let logged = std::mem::take(&mut *proxy.state.test_refusals.lock());
-        assert_eq!(logged, [NO_PLACE_LOG], "{case}");
         let audits = std::mem::take(&mut *vault.audits.lock());
         assert_eq!(audits.len(), 1, "{case}");
         assert_eq!(audits[0].decision, Decision::Refused, "{case}");
@@ -217,6 +220,12 @@ async fn nobody_is_asked_about_a_key_that_has_no_place_in_the_request() {
         assert!(wire.contains(NO_PLACE), "{wire}");
         refused(&json!({"status":403,"body":NO_PLACE}), "two headers");
     }
+    assert_eq!(
+        *proxy.state.test_refusals.lock(),
+        [format!("{NO_PLACE_LOG} sent=false")],
+        "one line for this command, key and site"
+    );
+    assert_eq!(proxy.saved_key_lines(), [NO_PLACE_LINE]);
     assert_eq!(vault.calls.load(Ordering::SeqCst), 0);
     assert!(server.seen.lock().is_empty());
 }
@@ -231,12 +240,14 @@ async fn a_body_that_only_talks_about_a_key_goes_out_without_a_question() {
     let json_type = "application/json";
     let large = padded_json(
         2 * 1024 * 1024,
-        &format!(r#"{{"body":"use {MARKER} here","padding":""#),
+        // The text goes on after the part that AFT reads.
+        &format!(r#"{{"body":"use {MARKER} here "#),
         r#""}"#,
     );
     for h2 in [false, true] {
         client.connect(h2);
         for (content_type, body, audited) in [
+            (json_type, format!(r#"{{"{MARKER}":1}}"#), 1),
             (json_type, format!(r#"{{"body":"use {MARKER} here"}}"#), 1),
             (
                 json_type,
@@ -264,7 +275,57 @@ async fn a_body_that_only_talks_about_a_key_goes_out_without_a_question() {
                 .all(|record| record.decision == Decision::Literal));
         }
     }
-    assert!(proxy.state.test_refusals.lock().is_empty());
+    assert_eq!(*proxy.state.test_refusals.lock(), [MENTION_LOG]);
+    assert_eq!(proxy.saved_key_lines(), [MENTION_LINE]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_line_about_longer_text_fits_the_request() {
+    let long = format!(r#"{{"auth":"token {MARKER}"}}"#);
+    let cut = padded_json(
+        2 * 1024 * 1024,
+        &format!(r#"{{"auth":"token {MARKER} "#),
+        r#""}"#,
+    );
+    let name = format!(r#"{{"{MARKER}":1}}"#);
+    let filled = json!({"authorization":format!("Bearer {MARKER}")});
+    let json_body = json!({"content-type":"application/json"});
+    for (requests, expected) in [
+        (vec![(&json_body, long.as_str())], true),
+        (vec![(&json_body, cut.as_str())], true),
+        // A name on its own isn't inside a longer text.
+        (vec![(&json_body, name.as_str())], false),
+        (vec![(&filled, ""), (&json_body, long.as_str())], false),
+        (vec![(&json_body, long.as_str()), (&filled, "")], false),
+    ] {
+        let server = Server::new("binary-request").await;
+        let (proxy, mut client) = start(&server, Vault::new());
+        client.connect(false);
+        for (headers, body) in requests {
+            let reply = client.request("/approved", headers.clone(), body);
+            assert_eq!(reply["status"], 204, "{reply}");
+        }
+        let lines = proxy.saved_key_lines();
+        assert_eq!(lines.is_empty(), !expected, "{lines:?}");
+        assert!(lines.iter().all(|line| line == MENTION_LINE), "{lines:?}");
+    }
+}
+
+#[test]
+fn longer_text_is_named_for_the_first_site_only() {
+    let proxy =
+        SecretProxy::start(config(Vault::new(), 443, &[("test", Location::Bearer)])).unwrap();
+    for host in ["localhost", "b.example", "localhost"] {
+        proxy.state.key_mentioned("test", host);
+    }
+    assert_eq!(proxy.saved_key_lines(), [MENTION_LINE]);
+    // A stopped request to the same site needs the person more.
+    proxy
+        .state
+        .key_unfilled("test", "localhost", Cause::NoPlace, false);
+    assert_eq!(proxy.saved_key_lines(), [NO_PLACE_LINE]);
+    proxy.state.key_filled("test", "localhost");
+    proxy.state.key_mentioned("test", "localhost");
     assert!(proxy.saved_key_lines().is_empty());
 }
 
@@ -331,4 +392,55 @@ async fn released_without_a_place(path: &str, headers: Value, body: &'static str
     );
     assert!(server.seen.lock().is_empty(), "{case} was sent");
     assert!(proxy.state.test_fills.lock().is_empty(), "{case}");
+    assert!(
+        proxy.saved_key_lines().is_empty(),
+        "{case}: the name did stand where some key could go"
+    );
+}
+
+/// Python's `json.dumps` writes an emoji as two `\u` escapes, and some programs
+/// send half of such a pair. AFT doesn't change these bodies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_in_a_header_goes_out_next_to_json_with_escaped_emoji() {
+    let server = Server::new("binary-request").await;
+    let vault = Vault::new();
+    let (_proxy, mut client) = start(&server, vault.clone());
+    let headers =
+        json!({"authorization":format!("Bearer {MARKER}"),"content-type":"application/json"});
+    client.connect(false);
+    for body in [
+        r#"{"text":"\ud83d\ude00"}"#,
+        r#"{"\ud83d\ude00":1,"\ud83d\ude01":2}"#,
+        r#"{"text":"cut \ud83d"}"#,
+        r#"{"text":"\ude00 \ud83d\ud83d\ude00"}"#,
+    ] {
+        let reply = client.request("/approved", headers.clone(), body);
+        assert_eq!(reply["status"], 204, "{body}: {reply}");
+        let seen = server.seen.lock().pop().unwrap();
+        assert_received_body(&seen, body);
+        assert_eq!(
+            seen["headers"]["authorization"],
+            format!("Bearer {}", key())
+        );
+    }
+    // The same name twice, once as the character and once as its escapes.
+    let twice = r#"{"😀":1,"\ud83d\ude00":2}"#;
+    assert_eq!(
+        client.request("/approved", headers, twice)["status"],
+        403,
+        "a repeated name is still found"
+    );
+    assert_eq!(vault.calls.load(Ordering::SeqCst), 4);
+    assert!(server.seen.lock().is_empty());
+
+    // AFT writes no key into a body with half of a pair, so nobody is asked.
+    let headers = json!({"content-type":"application/json"});
+    let whole = format!(r#"{{"text":"\ud83d","key":"{MARKER}"}}"#);
+    let reply = client.request("/approved", headers.clone(), &whole);
+    assert_eq!(reply["body"], "AFT's secret proxy refused the request: test (localhost). The body is not valid JSON or is larger than 1 MiB, so it could not be checked for a placeholder.");
+    assert!(server.seen.lock().is_empty());
+    let inside = format!(r#"{{"text":"\ud83d use {MARKER}"}}"#);
+    assert_eq!(client.request("/approved", headers, &inside)["status"], 204);
+    assert_received_body(&server.seen.lock().pop().unwrap(), &inside);
+    assert_eq!(vault.calls.load(Ordering::SeqCst), 4);
 }
