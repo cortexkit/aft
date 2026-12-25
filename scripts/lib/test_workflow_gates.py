@@ -341,7 +341,7 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
 
     def test_scheduled_gate_samples_utc_once_and_reports_skipped_checks(self) -> None:
         gate = self.jobs["mac-mini-window"]
-        self.assertNotIn("if", gate)
+        self.assertEqual(gate["if"], "github.event_name != 'push' && !inputs.rehearse_publishing")
         self.assertEqual(gate["runs-on"], "ubuntu-latest")
         self.assertNotIn("needs", gate)
         self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
@@ -357,7 +357,6 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
             ("schedule", "05:59", "true"),
             ("schedule", "06:00", "false"),
             ("schedule", "19:34", "false"),
-            ("push", "19:34", "true"),
             ("workflow_dispatch", "19:34", "true"),
         ]
         for event, timestamp, expected in cases:
@@ -429,7 +428,10 @@ class ReleaseWindowsRunnerTests(unittest.TestCase):
             job = self.jobs[name]
             if name.startswith("build-"):
                 self.assertNotIn("needs", job, name)
-            self.assertNotIn("if", job, name)
+                # Only runs that publish, or rehearse that, go without a build.
+                self.assertEqual(job["if"], "github.event_name != 'push' && !inputs.rehearse_publishing", name)
+            else:
+                self.assertNotIn("if", job, name)
         self.assertEqual(self.jobs["e2e-win32-x64"]["needs"], "build-win32-x64")
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
@@ -555,18 +557,36 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 text=True,
             )
 
-        # A tag promises a version. A rehearsal runs from a branch, so its
-        # manifest reports whatever version the program names.
-        result = assemble_for("push", "v99.8.8")
-        self.assertEqual(result.returncode, 1, result)
-        self.assertIn("release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'", result.stderr)
-        for event, ref in (("push", self.TAG), ("workflow_dispatch", "main"), ("schedule", "main")):
+        # The manifest reports whatever version the program names. The tag that
+        # publishes these files promises a version, so its run compares the two.
+        for event, ref in (("workflow_dispatch", "main"), ("schedule", "main")):
             with self.subTest(event=event):
                 for name in ("release-manifest.json", "module-aft.md", "module-aft.md.sha256"):
                     (self.output / name).unlink(missing_ok=True)
                 result = assemble_for(event, ref)
                 self.assertEqual(result.returncode, 0, result)
                 self.check_assembled(binary)
+
+        steps = workflow["jobs"]["github-release"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Check the version of the tested files")
+        self.assertLess(names.index("Download installer assets"), check)
+        self.assertLess(check, names.index("Create GitHub Release"))
+        self.assertNotIn("if", steps[check])
+        def check_for(tag: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["bash", "-e", "-c", steps[check]["run"]], cwd=self.workdir,
+                                  env={**os.environ, "RELEASE_TAG": tag}, capture_output=True, text=True)
+        self.assertEqual(check_for(self.TAG).returncode, 0, check_for(self.TAG))
+        wrong = "release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'"
+        result = check_for("v99.8.8")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(wrong, result.stderr)
+        # The program is asked, too, not only the manifest beside it.
+        manifest = self.output / "release-manifest.json"
+        manifest.write_text(manifest.read_text().replace("99.8.7-rc.1", "99.8.8"))
+        result = check_for("v99.8.8")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(wrong, result.stderr)
 
     def check_assembled(self, binary: Path) -> None:
         self.assertEqual(
@@ -632,7 +652,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
     def test_release_publishes_the_rehearsed_installer_assets_artifact(self) -> None:
         jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
         job = jobs["installer-assets"]
-        # No event condition: a rehearsal must build what a release publishes.
+        # A manual run builds what a release publishes. The builds it needs don't
+        # run for a tag, so neither does this job.
         self.assertEqual(
             job["if"],
             "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
@@ -655,18 +676,21 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
         for name in ("github-release", "publish-crates"):
-            self.assertIn("installer-assets", jobs[name]["needs"])
+            self.assertIn("tested-run", jobs[name]["needs"])
         steps = jobs["github-release"]["steps"]
         names = [step.get("name") for step in steps]
         download = names.index("Download installer assets")
-        self.assertEqual(steps[download]["with"], {"name": "installer-assets", "path": "release-assets"})
+        self.assertEqual(steps[download]["with"], {
+            "run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}",
+            "name": "installer-assets", "path": "release-assets",
+        })
         self.assertLess(download, names.index("Create GitHub Release"))
         for name, other in jobs.items():
             if name == "installer-assets":
                 continue
             with self.subTest(job=name):
                 text = json.dumps(other)
-                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", "module-aft.md"):
+                for maker in ("release-installer-assets.py assemble", "ck-aft-$target.zip", "module-aft.md"):
                     self.assertNotIn(maker, text)
                 # The macOS app is signed together with its notices, so the jobs
                 # that make it generate them. installer-assets checks the result.
@@ -1024,11 +1048,15 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertEqual([name for name, job in self.jobs.items() if "rehearse-macos-app" in job.get("needs", ())], [])
         self.assertEqual(consumers, {
             "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}", f"signed-app-darwin-arm64-{sha}"},
-            **{name: published for name in ("rehearse-publish", "publish-npm", "github-release")},
+            "rehearse-publish": published,
+            **{name: {artifact.replace(sha, "${{ needs.tested-run.outputs.commit }}") for artifact in published}
+               for name in ("publish-npm", "github-release")},
             "installer-assets": published | {f"tested-app-darwin-arm64-{sha}"},
         })
         for name in (*consumers, "publish-crates"):
-            self.assertIn("sign-macos", self.jobs[name]["needs"], name)
+            # The tested run holds signed files only if its signing job succeeded.
+            source = "tested-run" if name.startswith("publish-") or name == "github-release" else "sign-macos"
+            self.assertIn(source, self.jobs[name]["needs"], name)
         # The E2E job is the last macOS machine that can read a signature.
         checks = "\n".join(step.get("run", "") for step in self.jobs["e2e-darwin-arm64"]["steps"])
         self.assertIn("ck_aft_check_release_signature target/release/aft release-e2e", checks)

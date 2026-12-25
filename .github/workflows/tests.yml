@@ -7,7 +7,7 @@ name: Tests
 # catch mistakes early. Main, train, release-branch and CI-experiment pushes and
 # manual runs retain the full suite. Release evidence is an exact-SHA run: a
 # main push or merge-queue run for tags on main, or a release/X.Y push run for a
-# retry tag. Tag pushes go through release.yml, which builds/publishes only after
+# retry tag. Tag pushes go through release.yml, which publishes only after
 # release-ci-gate.sh finds such a successful Tests run for the exact tagged
 # commit and verifies every required job succeeded in that run.
 #
@@ -247,6 +247,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_release_tested_run.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
           python3 -m unittest discover -s scripts/lib -p test_crates_publication.py -v
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v

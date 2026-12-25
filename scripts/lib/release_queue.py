@@ -272,8 +272,20 @@ def publish(version: str, legacy: bool, tag_commit: str | None = None) -> str:
     return oid
 
 
+def require_tested_run(tag: str, oid: str) -> None:
+    """A tag only publishes files that a manual release run already built, so find that run first."""
+    repo = gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    # The release prints the tagged commit on stdout; keep the run's details off it.
+    found = subprocess.run([sys.executable, str(ROOT / "scripts/release-tested-run.py"),
+                            "--repo", repo, "--commit", oid, "--tag", tag], stdout=sys.stderr, check=False)
+    if found.returncode:
+        raise ValueError(f"{tag} is not tagged: no single tested build of {oid} (see above). "
+                         "Run the same release command again once there is one; it continues here")
+
+
 def tag_release(version: str, oid: str) -> None:
     tag = f"v{version}"
+    require_tested_run(tag, oid)
     remote = git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}")
     remote_refs = {line.split()[1]: line.split()[0] for line in remote.splitlines()}
     remote_oid = remote_refs.get(f"refs/tags/{tag}^{{}}") or remote_refs.get(f"refs/tags/{tag}")
