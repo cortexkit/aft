@@ -315,7 +315,7 @@ fn text_digest(text: &str) -> String {
 fn method_digests<'p>(
     graph: &DeadCodeGraph<'_>,
     paths: impl Iterator<Item = &'p String>,
-) -> Result<BTreeMap<String, Vec<(u64, u32)>>, String> {
+) -> Result<BTreeMap<String, Vec<(u64, u64)>>, String> {
     use rayon::prelude::*;
     let digests = paths
         .collect::<Vec<_>>()
@@ -326,7 +326,7 @@ fn method_digests<'p>(
                 .iter()
                 .map(|(key, symbols)| {
                     let symbols = kept::key_hash(&format!("{symbols:?}"));
-                    (kept::read_hash(Lookup::MethodsNamed, key), symbols as u32)
+                    (kept::read_hash(Lookup::MethodsNamed, key), symbols)
                 })
                 .collect::<Vec<_>>();
             Ok((path.clone(), digests))

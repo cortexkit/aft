@@ -239,7 +239,7 @@ pub(super) struct State {
     /// entry with a digest of the symbols. A call on a receiver of unknown
     /// type stores the name alone, so its file's identity stays the same
     /// when another file gains or loses such a method.
-    pub(super) methods: BTreeMap<String, Vec<(u64, u32)>>,
+    pub(super) methods: BTreeMap<String, Vec<(u64, u64)>>,
     /// How many scanned files name each file as a `#[cfg(test)]` module.
     pub(super) test_module_counts: BTreeMap<String, u32>,
     /// How many scanned files use each Rust type name as a receiver.

@@ -16,9 +16,16 @@ pub(crate) struct FileMethods {
     pub(crate) names: BTreeMap<String, Vec<String>>,
 }
 
-/// The files read so far, each once.
+/// The file and symbol of each method of one name and language.
+type Named = Arc<[(String, String)]>;
+
+/// The files read and the lists made so far, each once: thousands of files
+/// may call the same name.
 #[derive(Default)]
-pub(crate) struct MethodLists(Mutex<HashMap<String, Arc<FileMethods>>>);
+pub(crate) struct MethodLists {
+    files: Mutex<HashMap<String, Arc<FileMethods>>>,
+    named: Mutex<HashMap<(String, String), Named>>,
+}
 
 impl MethodLists {
     /// The methods `path` declares.
@@ -31,7 +38,7 @@ impl MethodLists {
         source: &(impl CallGraphFiles + ?Sized),
         path: &str,
     ) -> Result<Arc<FileMethods>, String> {
-        if let Some(known) = self.0.lock().get(path) {
+        if let Some(known) = self.files.lock().get(path) {
             return Ok(Arc::clone(known));
         }
         let declared = source.declared_methods(path)?;
@@ -47,7 +54,7 @@ impl MethodLists {
             names,
         });
         Ok(Arc::clone(
-            self.0.lock().entry(path.to_string()).or_insert(methods),
+            self.files.lock().entry(path.to_string()).or_insert(methods),
         ))
     }
 
@@ -71,16 +78,34 @@ impl MethodLists {
                 }
             }
             Protected::AllNamed { language, name } => {
-                for file in source.files_with_method(name)? {
-                    let methods = self.of_file(source, &file)?;
-                    if methods.language == *language {
-                        for symbol in methods.names.get(name).into_iter().flatten() {
-                            each(&file, symbol);
-                        }
-                    }
+                for (file, symbol) in self.named(source, language, name)?.iter() {
+                    each(file, symbol);
                 }
             }
         }
         Ok(())
+    }
+
+    fn named(
+        &self,
+        source: &(impl CallGraphFiles + ?Sized),
+        language: &str,
+        name: &str,
+    ) -> Result<Named, String> {
+        let key = (language.to_string(), name.to_string());
+        if let Some(known) = self.named.lock().get(&key) {
+            return Ok(Arc::clone(known));
+        }
+        let mut list = Vec::new();
+        for file in source.files_with_method(name)? {
+            let methods = self.of_file(source, &file)?;
+            if methods.language == language {
+                let symbols = methods.names.get(name).into_iter().flatten();
+                list.extend(symbols.map(|symbol| (file.clone(), symbol.clone())));
+            }
+        }
+        Ok(Arc::clone(
+            self.named.lock().entry(key).or_insert(list.into()),
+        ))
     }
 }
