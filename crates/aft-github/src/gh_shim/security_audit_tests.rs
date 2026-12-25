@@ -1198,8 +1198,9 @@ fn audit_worker_read_still_reaches_the_broker() {
     let (_sink, refusals) = capture_refusals_for_test();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let served = seen.clone();
+    // The shim refuses the read when nothing listens yet.
+    let listener = UnixListener::bind(&socket).unwrap();
     let server = std::thread::spawn(move || {
-        let listener = UnixListener::bind(&socket).unwrap();
         loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
