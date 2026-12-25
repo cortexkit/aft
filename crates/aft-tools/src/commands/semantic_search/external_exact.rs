@@ -1486,48 +1486,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    #[ignore = "requires an isolated copied corpus in AFT_EXTERNAL_REPRO_ROOT"]
-    fn copied_external_identifier_reproduction() {
-        use crate::commands::semantic_search::handle_semantic_search;
-
-        let root = PathBuf::from(std::env::var_os("AFT_EXTERNAL_REPRO_ROOT").expect("corpus"));
-        let storage = std::env::var_os("AFT_EXTERNAL_REPRO_STORAGE").map(PathBuf::from);
-        let session = tempfile::tempdir().expect("session");
-        let ctx = crate::test_context(
-            crate::context::default_language_provider_factory(),
-            crate::config::Config {
-                project_root: Some(session.path().to_path_buf()),
-                storage_dir: storage,
-                ..crate::config::Config::default()
-            },
-        );
-        let query =
-            std::env::var("AFT_EXTERNAL_REPRO_QUERY").unwrap_or_else(|_| IDENTIFIER.to_string());
-        let req: crate::protocol::RawRequest = serde_json::from_value(serde_json::json!({
-            "id": "external-repro",
-            "command": "semantic_search",
-            "query": query,
-            "top_k": 25,
-            "path": root,
-        }))
-        .unwrap();
-        let started = Instant::now();
-        let response = serde_json::to_value(handle_semantic_search(&req, &ctx)).unwrap();
-        eprintln!("ELAPSED {:?}", started.elapsed());
-        eprintln!("TEXT\n{}", response["text"].as_str().unwrap_or_default());
-        for key in [
-            "semantic_status",
-            "complete",
-            "exact_sweep",
-            "results_list_envelope",
-        ] {
-            eprintln!("{key}: {}", response[key]);
-        }
-        for subc in [false, true] {
-            let text = rendered_search_text(&ctx, session.path(), &root, &query, subc);
-            eprintln!("RENDERED (subc={subc})\n{text}\nEND");
-        }
-    }
 }

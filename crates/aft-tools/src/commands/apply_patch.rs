@@ -1829,56 +1829,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires rustfmt; run explicitly to measure batch lock retention"]
-    fn measure_formatter_backed_patch_admission_extension() {
-        let temp = tempfile::tempdir().unwrap();
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config {
-                project_root: Some(temp.path().to_path_buf()),
-                storage_dir: Some(temp.path().join("state")),
-                format_on_edit: true,
-                formatter_timeout_secs: 30,
-                formatter: [("rust".to_string(), "rustfmt".to_string())].into(),
-                ..Default::default()
-            },
-        );
-        let mut patch = "*** Begin Patch\n".to_string();
-        for index in 0..64 {
-            fs::write(
-                temp.path().join(format!("file{index}.rs")),
-                "fn value()->i32{1}\n",
-            )
-            .unwrap();
-            patch.push_str(&format!("*** Update File: file{index}.rs\n@@\n-fn value()->i32{{1}}\n+fn value()->i32{{2}}\n"));
-        }
-        patch.push_str("*** End Patch");
-        let req = RawRequest {
-            id: "patch-admission-measurement".into(),
-            command: "apply_patch".into(),
-            params: json!({"patch_text": patch, "validate": "off"}),
-            lsp_hints: None,
-            session_id: None,
-        };
-        let (response, times) =
-            aft_engine::test_bridge::search_misc::edit::measure_batch_syntax_hold_for_test(|| {
-                handle_apply_patch(&req, &ctx)
-            });
-        assert!(response.success, "{response:?}");
-        for index in 0..64 {
-            let content = fs::read_to_string(temp.path().join(format!("file{index}.rs"))).unwrap();
-            assert_eq!(content, "fn value() -> i32 {\n    2\n}\n");
-        }
-        assert_eq!(times.len(), 64);
-        eprintln!(
-            "Patch admission extension: {} rustfmt-backed updates, total {:?}, max {:?}",
-            times.len(),
-            times.iter().sum::<std::time::Duration>(),
-            times.iter().max().unwrap()
-        );
-    }
-
-    #[test]
     fn patch_syntax_rollback_conflict_preserves_later_bytes() {
         for with_move in [false, true] {
             let temp = tempfile::tempdir().unwrap();

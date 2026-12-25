@@ -1025,49 +1025,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "manual single-file parser/query phase benchmark"]
-    fn profile_rust_parser_and_query_phases() {
-        let source = "pub fn tiny() -> bool {\n    true\n}\n";
-
-        let grammar_started = std::time::Instant::now();
-        let grammar = grammar_for(LangId::Rust).unwrap();
-        let grammar_elapsed = grammar_started.elapsed();
-
-        let parser_init_started = std::time::Instant::now();
-        let mut parser = Parser::new();
-        parser.set_language(&grammar).unwrap();
-        let parser_init_elapsed = parser_init_started.elapsed();
-
-        let parse_started = std::time::Instant::now();
-        let tree = parser.parse(source, None).unwrap();
-        let parse_elapsed = parse_started.elapsed();
-
-        let query_compile_started = std::time::Instant::now();
-        let query = Query::new(&grammar, RS_QUERY).unwrap();
-        let query_compile_elapsed = query_compile_started.elapsed();
-
-        let query_execute_started = std::time::Instant::now();
-        let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-        let mut query_matches = 0;
-        while matches.next().is_some() {
-            query_matches += 1;
-        }
-        let query_execute_elapsed = query_execute_started.elapsed();
-
-        let direct_extract_started = std::time::Instant::now();
-        let symbols = extract_rs_symbols(source, &tree.root_node(), Direct).unwrap();
-        let direct_extract_elapsed = direct_extract_started.elapsed();
-
-        eprintln!(
-            "rust parser/query phases: grammar={grammar_elapsed:?} parser_init={parser_init_elapsed:?} parse_execute={parse_elapsed:?} query_compile={query_compile_elapsed:?} query_execute={query_execute_elapsed:?} direct_extract={direct_extract_elapsed:?} symbols={}",
-            symbols.len()
-        );
-        assert!(query_matches > 0);
-        assert_eq!(symbols.len(), 1);
-    }
-
     fn extract_rs_symbols_with_query_oracle(source: &str, root: Node<'_>) -> Vec<Symbol> {
         let grammar = grammar_for(LangId::Rust).unwrap();
         let query = Query::new(&grammar, RS_QUERY).expect("compile Rust parity query");
