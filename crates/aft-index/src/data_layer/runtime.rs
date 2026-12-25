@@ -166,6 +166,16 @@ fn bind_failures() -> &'static std::sync::Mutex<std::collections::HashMap<PathBu
     FAILURES.get_or_init(Default::default)
 }
 
+/// Whether the last bind of `root` failed and is not due to be tried again.
+#[doc(hidden)]
+pub fn bind_failed(root: &Path) -> bool {
+    bind_failures()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(root)
+        .is_some_and(|failure| Instant::now() < failure.retry_at)
+}
+
 /// A committed Git recovery makes a failed family lookup retryable immediately.
 /// Keep the backoff for unrelated failures, in particular a refused store.
 #[doc(hidden)]
@@ -2045,6 +2055,8 @@ impl DataCheckout {
                         error: error.clone(),
                     },
                 );
+                drop(failures);
+                super::bound_checkouts::note_bind_change();
                 return Err(error);
             }
         };

@@ -275,6 +275,20 @@ fn run_configure_deferred_walk_synchronously_for_test() -> bool {
     false
 }
 
+/// How long the missing-tool warnings of a project that is being opened wait
+/// for its index, not counting the time in which the text index is built.
+const WARNING_INDEX_WAIT: Duration = Duration::from_secs(5);
+
+/// The unit tests here run configure without the maintenance that opens the
+/// index, so waiting for it would only delay their warnings.
+fn warning_index_wait() -> Duration {
+    if cfg!(test) {
+        Duration::ZERO
+    } else {
+        WARNING_INDEX_WAIT
+    }
+}
+
 fn delay_configure_deferred_maintenance_for_test(_root: &Path) {
     #[cfg(test)]
     {
@@ -1236,6 +1250,7 @@ fn configure_warnings_canonicalize_biome_directories_not_each_file() {
         generation: 1,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     }
     .run(|boundary| {
         crate::path_identity::CANONICALIZE_CALLS.with(|counter| match boundary {
@@ -1310,6 +1325,7 @@ fn configure_warnings_cpu_measurement() {
         generation: 1,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     };
     crate::path_identity::CANONICALIZE_CALLS.with(|calls| *calls.borrow_mut() = Some(Vec::new()));
     let cpu = cpu_seconds();
@@ -1352,6 +1368,9 @@ struct ConfigureWarningWork {
     generation: u64,
     tx: crossbeam_channel::Sender<(u64, crate::protocol::ConfigureWarningsFrame)>,
     session_id: Option<String>,
+    /// How long to wait for the root's index to list its files before they
+    /// are walked. The time in which the text index is built does not count.
+    index_wait: Duration,
 }
 
 #[path = "configure/installer_warnings.rs"]
@@ -1470,6 +1489,7 @@ fn configure_warnings_use_the_snapshot_between_settlement_and_the_lsp_boundary()
         generation: 1,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     };
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
@@ -1523,6 +1543,7 @@ fn assert_warning_superseded_at(phase: WarningBoundary) {
         generation: 1,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     }
     .run(|at| {
         observed.push(at);
@@ -1588,6 +1609,7 @@ fn audit01_warning_current_generation_publishes() {
         generation: 2,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     }
     .run(|_| {});
     assert_eq!(rx.try_recv().unwrap().0, 2);
@@ -1611,6 +1633,7 @@ fn configure_warning_walk_does_not_buffer_source_paths() {
         generation: 1,
         tx,
         session_id: None,
+        index_wait: Duration::ZERO,
     }
     .run(|at| {
         if let WarningBoundary::BufferedSourcePaths(paths) = at {
@@ -1659,6 +1682,7 @@ fn configure_warnings_list_files_from_the_published_index_store_without_walking(
             generation: 1,
             tx,
             session_id: None,
+            index_wait: Duration::ZERO,
         }
         .run(|_| {});
         let warnings = rx.try_recv().expect("the pass publishes").1.warnings;
@@ -3433,6 +3457,7 @@ fn handle_configure_inner(
             generation: configure_generation,
             tx: warning_tx,
             session_id: session_id_for_bg.clone(),
+            index_wait: warning_index_wait(),
         };
         let discovery = warning_discovery::slot(&work, ctx);
         let run_deferred_walk = move || {
@@ -4646,6 +4671,7 @@ mod tests {
                         generation: 1,
                         tx,
                         session_id: Some("fixture-session".into()),
+                        index_wait: Duration::ZERO,
                     };
                     std::thread::spawn(move || {
                         work.run(|boundary| {
@@ -8548,6 +8574,7 @@ mod tests {
                 generation: 1,
                 tx: tx.clone(),
                 session_id: None,
+                index_wait: Duration::ZERO,
             };
             super::warning_discovery::slot(&work, &ctx)
                 .get(&work, &mut |_| {})
