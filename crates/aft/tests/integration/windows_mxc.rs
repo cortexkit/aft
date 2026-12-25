@@ -268,12 +268,20 @@ fn windows_mxc_closes_an_absent_name_in_a_project_of_the_person_alone() {
         return;
     };
     let user = std::env::var("USERNAME").unwrap();
-    let private = Command::new("icacls.exe")
-        .arg(&fixture.project)
-        .args(["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")])
-        .output()
-        .unwrap();
-    assert!(private.status.success(), "{private:?}");
+    let icacls = |args: &[&str]| {
+        let output = Command::new("icacls.exe")
+            .arg(&fixture.project)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    // Without the reset, entries that the folder didn't inherit would stay.
+    icacls(&["/reset"]);
+    icacls(&["/inheritance:r", "/grant:r", &format!("{user}:(OI)(CI)F")]);
+    let private = icacls(&[]);
+    assert!(!private.contains("SYSTEM"), "{private}");
     let mut aft = fixture.daemon(false, 0);
     expect(&mut aft, r".\guest.exe write other.txt", "WRITE_OK", 0);
     expect(
