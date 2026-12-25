@@ -9,6 +9,7 @@ use super::callgraph::{resolve_checkout_bounded, CheckoutInputs, FileResolution,
 use super::incremental::LiveCheckout;
 use super::incremental_tests::checkout;
 use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
+use crate::callgraph_store::join::dispatch::Protected;
 
 /// Resolves `inputs` reading files, as the live engine does, and from
 /// projected records in key order on 1 and 4 threads, checking every
@@ -380,7 +381,9 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
     for (path, _) in &callers {
         assert_eq!(resolved[path].sites.len(), 2, "{path}");
         assert!(
-            resolved[path].site_dependencies.contains("m:dispose"),
+            resolved[path]
+                .site_dependencies
+                .contains("u:typescript\tdispose"),
             "{path}: {:?}",
             resolved[path].site_dependencies
         );
@@ -388,12 +391,19 @@ fn an_untyped_call_from_many_files_is_resolved_once_per_language() {
     let javascript = &resolved["lib/use.js"];
     assert_eq!(javascript.sites.len(), 1);
     assert_eq!(javascript.sites[0].site.member.as_deref(), Some("dispose"));
-    assert!(javascript.site_dependencies.contains("m:dispose"));
+    assert!(javascript
+        .site_dependencies
+        .contains("u:javascript\tdispose"));
     // An untyped JavaScript receiver protects methods without claiming a callee.
     let answer = &javascript.sites[0].resolution;
     assert!(answer.targets.is_empty());
-    assert!(!answer.protected.is_empty());
-    assert!(answer.protected.iter().all(|(file, _)| file == "lib/b.js"));
+    assert_eq!(
+        answer.protected,
+        Protected::AllNamed {
+            language: "javascript".into(),
+            name: "dispose".into()
+        }
+    );
 }
 
 /// The same comparison on real trees, whose folders `AFT_SITE_RECORDS_ROOT`

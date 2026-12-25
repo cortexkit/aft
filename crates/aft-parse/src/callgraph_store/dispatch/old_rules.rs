@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
-    receiver_projection, rust_receiver_shape, Resolution, ResolutionKey, Resolver, SiteHint,
-    Target, TypeHint, TEMPLATE_SELF_RECEIVER,
+    receiver_projection, rust_receiver_shape, Protected, Resolution, ResolutionKey, Resolver,
+    SiteHint, Target, TypeHint, TEMPLATE_SELF_RECEIVER,
 };
 
 // The shape census classifies calls by the current rules' exits only.
@@ -94,13 +94,26 @@ impl Resolver<'_> {
         self.file_visits.set(visits);
         #[cfg(feature = "callgraph-shape-census")]
         self.census_exit.set(exit);
-        assert_eq!(*answer, old_answer, "{file}: the answer for {site:?}");
-        assert!(
-            *keys == old_keys,
-            "{file}: the keys recorded for {site:?}: only now {:?}, only before {:?}",
-            keys.difference(&old_keys).collect::<Vec<_>>(),
-            old_keys.difference(keys).collect::<Vec<_>>()
+        let (mut answer, mut old_answer) = (answer.clone(), old_answer);
+        assert_eq!(
+            self.protected_methods(&answer.protected),
+            self.protected_methods(&old_answer.protected),
+            "{file}: what {site:?} protects"
         );
+        answer.protected = Protected::None;
+        old_answer.protected = Protected::None;
+        assert_eq!(answer, old_answer, "{file}: the answer for {site:?}");
+        // The keys naming methods replace those of the methods' own lookups.
+        let new = keys
+            .iter()
+            .filter(|key| {
+                !["m:", "u:", "mo:", "ms:"]
+                    .iter()
+                    .any(|kind| key.starts_with(kind))
+            })
+            .filter(|key| !old_keys.contains(*key))
+            .collect::<Vec<_>>();
+        assert!(new.is_empty(), "{file}: {site:?} recorded {new:?}");
         COMPARED.fetch_add(1, Ordering::Relaxed);
         if self.projections().is_some() {
             COMPARED_PROJECTED.fetch_add(1, Ordering::Relaxed);
@@ -278,7 +291,7 @@ impl Resolver<'_> {
             return Resolution {
                 unresolved: usize::from(!protected.is_empty()),
                 external: usize::from(protected.is_empty()),
-                protected,
+                protected: Protected::Inline(protected),
                 ..Resolution::default()
             };
         }
@@ -312,7 +325,7 @@ impl Resolver<'_> {
             targets,
             unresolved: usize::from(!protected.is_empty()),
             external: usize::from(protected.is_empty()),
-            protected,
+            protected: Protected::Inline(protected),
             ..Resolution::default()
         }
     }
@@ -499,12 +512,13 @@ impl Resolver<'_> {
                     "rust_legacy_shape",
                     Resolution {
                         unresolved: 1,
-                        protected: self
-                            .methods_named(member)
-                            .iter()
-                            .filter(|(_, parse, _)| parse.language() == "rust")
-                            .map(|(file, _, method)| (file.clone(), method.symbol.clone()))
-                            .collect(),
+                        protected: Protected::Inline(
+                            self.methods_named(member)
+                                .iter()
+                                .filter(|(_, parse, _)| parse.language() == "rust")
+                                .map(|(file, _, method)| (file.clone(), method.symbol.clone()))
+                                .collect()
+                        ),
                         ..Resolution::default()
                     }
                 );

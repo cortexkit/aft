@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::callgraph_store::join::dispatch::old_rules::ComparingOldRules;
+use crate::callgraph_store::join::dispatch::Protected;
 use crate::data_layer::checkout_gate::compare_engines;
 
 type Files<'f> = &'f [(&'f str, &'f str)];
@@ -421,7 +422,7 @@ fn a_static_call_protects_only_the_method_it_names() {
         .unwrap();
     assert_eq!(
         protected,
-        BTreeSet::from([("p/Foo.java".to_string(), "Foo::create".to_string())])
+        Protected::Inline([("p/Foo.java".to_string(), "Foo::create".to_string())].into())
     );
 }
 
@@ -582,4 +583,137 @@ fn a_method_added_beside_a_go_method_completes_an_interface() {
         ],
     }
     .check();
+}
+
+/// Which methods an untyped call keeps alive is worked out from the files
+/// declaring them, so one more of them is no reason to resolve the call again.
+#[test]
+fn a_method_of_a_name_called_elsewhere_touches_only_its_own_file() {
+    let stats = Case {
+        same: &[
+            ("run.ts", "export function run(x) {\n  x.dispose();\n}\n"),
+            ("b.ts", "export class B {\n  dispose() {}\n}\n"),
+        ],
+        before: &[("a.ts", "export class A {}\n")],
+        after: &[("a.ts", "export class A {\n  dispose() {}\n}\n")],
+        caller: "run.ts",
+        member: "dispose",
+        finds: [&[]; 2],
+    }
+    .check();
+    for stats in stats {
+        assert_eq!(
+            stats.touched,
+            BTreeSet::from(["a.ts".to_string()]),
+            "{stats:?}"
+        );
+    }
+}
+
+/// `kid.ts` declares the method and stays as it is; what `port.ts` declares
+/// decides whether an untyped call may lead to it.
+const KID: [(&str, &str); 2] = [
+    ("run.ts", "export function run(x) {\n  x.dispose();\n}\n"),
+    (
+        "kid.ts",
+        "import { Port } from './port';\nexport class Kid implements Port {\n  dispose() {}\n}\n",
+    ),
+];
+const PORTS: [&str; 2] = ["export class Port {}\n", "export interface Port {}\n"];
+
+#[test]
+fn a_base_type_that_becomes_an_interface_reaches_untyped_callers() {
+    let stats = Case {
+        same: &KID,
+        before: &[("port.ts", PORTS[0])],
+        after: &[("port.ts", PORTS[1])],
+        caller: "run.ts",
+        member: "dispose",
+        finds: [&[], &["kid.ts Kid::dispose name_match"]],
+    }
+    .check();
+    for stats in stats {
+        assert!(stats.touched.contains("run.ts"), "{stats:?}");
+        assert!(stats.touched.contains("kid.ts"), "{stats:?}");
+    }
+}
+
+/// Builds `KID` with `port.ts` as a class.
+fn kid(root: &Path, store: &Path) -> Checkout {
+    for (path, text) in KID.into_iter().chain([("port.ts", PORTS[0])]) {
+        std::fs::write(root.join(path), text).unwrap();
+    }
+    let checkout = bind(root, store);
+    checkout.build().unwrap();
+    checkout
+}
+
+fn assert_like_a_whole_build(checkout: &Checkout, root: &Path) {
+    let store = tempfile::tempdir().unwrap();
+    let whole = bind(root, store.path());
+    whole.build().unwrap();
+    compare_engines(checkout, &whole).unwrap();
+}
+
+/// An older AFT copies fragments with the kinds of terms it knows, under the
+/// keys they have. What finds a file by its method rows must survive that,
+/// also when this build folds the result again.
+#[test]
+fn a_fold_by_an_older_build_keeps_what_finds_a_file_by_its_rows() {
+    use crate::data_layer::checkout::Folded;
+    use aft_store::graph::{TermKind, KINDS_FOLDS_DO_NOT_KNOW};
+    for folds_again in [false, true] {
+        let (root, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let checkout = kid(root.path(), store.path());
+        KINDS_FOLDS_DO_NOT_KNOW.with(|kinds| kinds.borrow_mut().push(TermKind::StaticType));
+        let folded = checkout.fold();
+        KINDS_FOLDS_DO_NOT_KNOW.with(|kinds| kinds.borrow_mut().clear());
+        assert!(matches!(folded.unwrap(), Folded::Done(_)));
+        if folds_again {
+            assert!(matches!(checkout.fold().unwrap(), Folded::Done(_)));
+        }
+        drop(checkout);
+
+        let checkout = bind(root.path(), store.path());
+        assert!(!checkout.needs_build());
+        std::fs::write(root.path().join("port.ts"), PORTS[1]).unwrap();
+        checkout.record_paths(&[b"port.ts".to_vec()]).unwrap();
+        let stats = checkout.refresh_callgraph().unwrap().unwrap();
+        assert!(!stats.cold_build, "{stats:?}");
+        assert_eq!(
+            targets(&checkout, "run.ts", "dispose"),
+            BTreeSet::from(["kid.ts Kid::dispose name_match".to_string()])
+        );
+        assert_like_a_whole_build(&checkout, root.path());
+    }
+}
+
+/// Without a file's earlier rows no refresh can tell whom their change
+/// reaches: it fails as damaged, which makes AFT build everything again.
+#[test]
+fn a_file_whose_earlier_rows_cannot_be_read_leads_to_a_whole_build() {
+    use crate::data_layer::graph_store::DAMAGED_FRAGMENT;
+    let more = format!("{}export class More {{}}\n", KID[1].1);
+    for (path, text) in [
+        ("kid.ts", None),
+        ("kid.ts", Some(more.as_str())),
+        ("port.ts", Some(PORTS[1])),
+    ] {
+        let (root, store) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        DAMAGED_FRAGMENT.with(|damaged| *damaged.borrow_mut() = Some("kid.ts".to_string()));
+        let checkout = kid(root.path(), store.path());
+        DAMAGED_FRAGMENT.with(|damaged| *damaged.borrow_mut() = None);
+        match text {
+            Some(text) => std::fs::write(root.path().join(path), text).unwrap(),
+            None => std::fs::remove_file(root.path().join(path)).unwrap(),
+        }
+        checkout.record_paths(&[path.as_bytes().to_vec()]).unwrap();
+        let refreshed = checkout.refresh_callgraph();
+        assert!(
+            matches!(refreshed, Err(DataError::Damaged(_))),
+            "{path}: {refreshed:?}"
+        );
+        checkout.build().unwrap();
+        assert_like_a_whole_build(&checkout, root.path());
+    }
 }

@@ -31,6 +31,8 @@ pub fn python_reexports(parse: &ParseBlob) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+#[path = "dispatch/declared.rs"]
+pub mod declared;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "dispatch/old_rules.rs"]
 pub mod old_rules;
@@ -2072,10 +2074,32 @@ pub struct Target {
     pub symbol: String,
     pub provenance: &'static str,
 }
+/// The methods a call keeps alive for dead-code analysis without naming one
+/// of them as its target.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub enum Protected {
+    #[default]
+    None,
+    /// These methods: each one's file and symbol.
+    Inline(BTreeSet<(String, String)>),
+    /// Every method called `name` that a file of `language` declares. The
+    /// calling file's resolution stays as it is when their list changes.
+    AllNamed { language: String, name: String },
+}
+
+impl Protected {
+    fn all_named(language: &str, name: &str) -> Self {
+        Self::AllNamed {
+            language: language.to_string(),
+            name: name.to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Resolution {
     pub targets: BTreeSet<Target>,
-    pub protected: BTreeSet<(String, String)>,
+    pub protected: Protected,
     pub unresolved: usize,
     pub external: usize,
     pub dynamic: usize,
@@ -2189,8 +2213,11 @@ pub struct Resolver<'a> {
 /// - [`dependency::type_name`]: a named type, receiver target or import binding;
 ///   the reserved name `@default` denotes the default export;
 /// - [`dependency::field`] and [`dependency::return_hint`]: a named field or return type;
-/// - [`dependency::method`]: methods of that name, and their files' languages
-///   and Go packages; Go also reads complete candidate method sets;
+/// - [`dependency::method`]: methods of that name in files of that language,
+///   and their Go packages; Go also reads complete candidate method sets;
+/// - [`dependency::unknown`]: which methods of that name in files of that
+///   language an interface or a trait may lead to, and whether there is any
+///   method of that name;
 /// - [`dependency::directory`]: directory membership, languages and Go packages;
 /// - [`dependency::directory_type`]: types of one name in that directory;
 /// - [`dependency::GO_INTERFACES`]: the types and methods of every Go file.
@@ -2198,8 +2225,17 @@ pub mod dependency {
     pub fn file(path: &str) -> String {
         format!("r:{path}")
     }
-    pub fn method(name: &str) -> String {
-        format!("m:{name}")
+    pub fn method(language: &str, name: &str) -> String {
+        format!("m:{language}\t{name}")
+    }
+    pub fn unknown(language: &str, name: &str) -> String {
+        format!("u:{language}\t{name}")
+    }
+    /// `key` as one of the lookups behind a file's method rows read it. Filed
+    /// beside the keys the file's own calls read, apart from them by its
+    /// prefix, which no key above has.
+    pub fn read_by_rows(key: &str) -> String {
+        format!("w:{key}")
     }
     pub fn type_name(path: &str, name: &str) -> String {
         format!("t:{path}\t{name}")
@@ -2459,8 +2495,9 @@ impl<'a> Resolver<'a> {
         self
     }
     test_support_visibility! {
+    /// The methods named `member` in files of every language. Records no
+    /// key: each rule records what it reads of them.
     fn methods_named(&self, member: &str) -> NamedMethods<'a> {
-            self.depend(dependency::method(member));
             if let Some(source) = self.source {
                 return self.rows.named(member).unwrap_or_else(|| {
                     self.rows.keep(member, self.load_methods(source, member))
@@ -2662,14 +2699,17 @@ impl<'a> Resolver<'a> {
         }
         self.project_smart_field(file, inner, depth + 1, member)
     }
+    test_support_visibility! {
     fn methods(&self, file: &str, owner: &str, name: &str, associated: bool) -> Vec<Target> {
         let language = self.known_file(file).language();
+        self.depend(dependency::method(language, name));
         let rows = self.methods_named(name);
         let shapes = Shapes::of(language, associated, Shapes::NotStatic);
         self.owned_rows(&rows, language, shapes, file, owner)
             .into_iter()
             .map(|row| rows.target(row, "exact"))
             .collect()
+    }
     }
     fn nearest(
         &self,
@@ -2874,6 +2914,7 @@ impl<'a> Resolver<'a> {
     ) -> Resolution {
         let exact = format!("{receiver}::{member}");
         let nested = format!("::{exact}");
+        self.depend(dependency::method("cpp", member));
         let targets = self
             .methods_named(member)
             .iter()
@@ -3028,6 +3069,7 @@ impl<'a> Resolver<'a> {
         let associated = self.associated_site(file, site.ordinal);
         let mut inherent = BTreeMap::new();
         let mut traits = BTreeMap::new();
+        self.depend(dependency::method("rust", member));
         let rows = self.methods_named(member);
         for (row, scoped_owner) in self.scoped_rows(&rows, associated, &type_file, &ty) {
             let (candidate, _, method) = &rows[row];
@@ -3150,11 +3192,7 @@ impl<'a> Resolver<'a> {
                     "rust_legacy_shape",
                     Resolution {
                         unresolved: 1,
-                        protected: rows
-                            .iter()
-                            .filter(|(_, parse, _)| parse.language() == "rust")
-                            .map(|(file, _, method)| (file.clone(), method.symbol.clone()))
-                            .collect(),
+                        protected: Protected::all_named("rust", member),
                         ..Resolution::default()
                     }
                 );
@@ -3229,6 +3267,7 @@ impl<'a> Resolver<'a> {
             // Go compares whole method sets, which the methods of one name do
             // not hold.
             let mut required = None;
+            self.depend(dependency::method(&parse.language, member));
             let shapes = Shapes::of(&parse.language, associated, Shapes::Instance);
             let implementers = self.dispatched_rows(
                 &rows,
@@ -3538,6 +3577,15 @@ aft_store::heap_bytes_of_fields!(Target {
     symbol,
     provenance,
 });
+impl aft_store::heap::HeapBytes for Protected {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Inline(methods) => methods.heap_bytes(seen),
+            Self::AllNamed { language, name } => language.heap_bytes(seen) + name.heap_bytes(seen),
+        }
+    }
+}
 aft_store::heap_bytes_of_fields!(Resolution {
     targets,
     protected,

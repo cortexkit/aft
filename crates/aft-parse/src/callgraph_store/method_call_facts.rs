@@ -176,7 +176,7 @@ impl FileFacts {
                 facts
                     .methods
                     .iter()
-                    .map(|method| dependency::method(&method.name)),
+                    .map(|method| dependency::method(&facts.language, &method.name)),
             );
             if facts.language == "go" {
                 keys.insert(dependency::GO_INTERFACES.to_string());
@@ -213,7 +213,7 @@ impl FileFacts {
         changed_groups(
             &grouped(&old.methods, |m| m.name.as_str()),
             &grouped(&new.methods, |m| m.name.as_str()),
-            |name| named.push(dependency::method(name)),
+            |name| named.push(dependency::method(&new.language, name)),
         );
         let (old_named, new_named) = (old.named_facts(), new.named_facts());
         changed_groups(&old_named, &new_named, |name| {

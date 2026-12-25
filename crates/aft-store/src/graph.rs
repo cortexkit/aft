@@ -118,6 +118,13 @@ impl FragmentKey {
 }
 
 /// What a term names.
+///
+/// Do not add a kind for terms an update relies on. An older AFT sharing the
+/// store can fold a checkout whose graph this build wrote (see
+/// `write_folded`): it copies each fragment with the kinds it knows, so a
+/// new kind's terms are lost, and a later fold by this build turns "never
+/// filed" into "no fragment has it". File such terms under an existing kind
+/// with a prefix of their own.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum TermKind {
     /// A call target: a file and a symbol in it.
@@ -185,6 +192,14 @@ impl TermKind {
             Self::StaticType => 12,
         })
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The kinds folds on this thread leave out, as a build from before those
+    /// kinds does.
+    pub static KINDS_FOLDS_DO_NOT_KNOW: std::cell::RefCell<Vec<TermKind>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The stored hash of a term.
@@ -543,6 +558,10 @@ pub fn write_folded(
     writer.write_section(slice_spec(SLICE_INDEX), &slices.finish(), count)?;
     writer.write_section(spec(UNITS, UNIT_KEY_SPACE), &table, count)?;
     for kind in TermKind::ALL {
+        #[cfg(any(test, feature = "test-support"))]
+        if KINDS_FOLDS_DO_NOT_KNOW.with(|kinds| kinds.borrow().contains(&kind)) {
+            continue;
+        }
         let postings = sources
             .iter()
             .zip(&renumbered)

@@ -15,6 +15,10 @@
 //!    dependency keys its readers recorded; those readers, and every file
 //!    whose own facts or parse changed, resolve their sites again.
 //!
+//!    What those keys say about methods comes from the rows of the files
+//!    declaring them (`dispatch::declared`), which are worked out again
+//!    first, wherever something they read changed.
+//!
 //! Nothing feeds back: passes 2 and 3 read only pass-1 surfaces, and pass 4
 //! reads the outputs of passes 2 and 3, so one round reaches the result a
 //! cold build gives.
@@ -27,6 +31,8 @@ use std::time::Instant;
 use crate::callgraph::js_workspace_package_map;
 use crate::callgraph_store::fact_answers::{FactAnswer, FactAnswers, FactQuestion};
 use crate::callgraph_store::facts::{FactPaths, ProjectFacts};
+use crate::callgraph_store::join::dispatch::declared::{ChangedRows, DeclaredMethods};
+use crate::callgraph_store::join::dispatch::dependency;
 use crate::callgraph_store::join::{
     rust_crate_key, rust_module_key_for_file, ManifestJoinError, ViewBindingDependencies,
     ViewBindingFacts, VIEW_GO_MODULES_DOMAIN, VIEW_GO_PACKAGE_DOMAIN,
@@ -43,6 +49,7 @@ fn is_config_named(path: &str, name: &str) -> bool {
 
 use aft_store::graph::TermKind;
 
+use super::callgraph::declared::unreadable;
 use super::callgraph::resolver_pool::{engine_pool, Priority};
 use super::callgraph::{
     bind_all, bind_all_checked, dispatch_targets, resolve_files, resolve_files_checked,
@@ -94,6 +101,10 @@ pub struct UpdateStats {
     pub dispatch_recomputed: usize,
     pub facts_changed: usize,
     pub sites_resolved: usize,
+    /// Files whose method rows were worked out again, and how many of them
+    /// got other rows.
+    pub rows_refilled: usize,
+    pub rows_changed: usize,
     pub bind_ms: f64,
     pub resolve_ms: f64,
     pub dispatch_ms: f64,
@@ -324,6 +335,9 @@ struct ReverseInputs {
     dispatch: Readers,
     /// The method-call dependency keys each file's sites recorded (pass 4).
     sites: Readers,
+    /// The keys the lookups behind each file's method rows recorded, each as
+    /// [`dependency::read_by_rows`] spells it.
+    rows: Readers,
     /// The paths and folders each file's recorded checkout reads consulted,
     /// and [`UNATTRIBUTED_TERM`] for files with an unattributed
     /// configuration read.
@@ -340,6 +354,7 @@ impl ReverseInputs {
             resolution: Readers::new(TermKind::ResolutionKey),
             dispatch: Readers::new(TermKind::DispatchKey),
             sites: Readers::new(TermKind::SiteKey),
+            rows: Readers::new(TermKind::SiteKey),
             subjects: Readers::new(TermKind::FactSubject),
             stored,
         }
@@ -352,6 +367,7 @@ impl ReverseInputs {
             &mut self.resolution,
             &mut self.dispatch,
             &mut self.sites,
+            &mut self.rows,
             &mut self.subjects,
         ] {
             readers.names = Some(HashMap::new());
@@ -391,6 +407,24 @@ impl ReverseInputs {
         self.sites.of(keys, self.stored.as_deref(), guard)
     }
 
+    fn set_rows(&mut self, file: &str, methods: &DeclaredMethods) {
+        let keys = methods.dependencies.iter();
+        let keys = keys.map(|key| dependency::read_by_rows(key)).collect();
+        self.rows.set(file, &keys);
+    }
+
+    fn rows_of<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k String>,
+        guard: Option<&RefreshMemory>,
+    ) -> Result<BTreeSet<String>, RefreshStop> {
+        let keys = keys
+            .into_iter()
+            .map(|key| dependency::read_by_rows(key))
+            .collect::<Vec<_>>();
+        self.rows.of(&keys, self.stored.as_deref(), guard)
+    }
+
     fn subjects_of<'k>(
         &self,
         keys: impl IntoIterator<Item = &'k String>,
@@ -419,6 +453,7 @@ impl ReverseInputs {
             None => self.dispatch.remove(file),
         }
         self.sites.set(file, &resolution.site_dependencies);
+        self.set_rows(file, &resolution.methods);
         self.note_subjects(file, resolution, facts);
     }
 
@@ -459,6 +494,7 @@ impl ReverseInputs {
         self.resolution.remove(file);
         self.dispatch.remove(file);
         self.sites.remove(file);
+        self.rows.remove(file);
         self.subjects.remove(file);
     }
 }
@@ -511,6 +547,7 @@ impl LiveCheckout {
             &reverse.resolution,
             &reverse.dispatch,
             &reverse.sites,
+            &reverse.rows,
             &reverse.subjects,
         ]
         .into_iter()
@@ -554,6 +591,7 @@ impl LiveCheckout {
             &built.resolution,
             &built.dispatch,
             &built.sites,
+            &built.rows,
             &built.subjects,
         ];
         for readers in kinds {
@@ -740,6 +778,12 @@ impl LiveCheckout {
                 let file = resolved.get_mut(&path).expect("resolved");
                 file.sites = sites;
                 file.site_dependencies = dependencies;
+            }
+            let declared = calls
+                .declared_methods(&inputs, &resolved, &paths, None)
+                .map_err(UpdateError::unguarded)?;
+            for (path, methods) in declared {
+                resolved.get_mut(&path).expect("resolved").methods = methods;
             }
             Ok::<_, ManifestJoinError>((resolved, calls))
         })?;
@@ -933,9 +977,27 @@ impl LiveCheckout {
     pub(crate) fn method_site_readers(&self, name: &str) -> BTreeSet<String> {
         self.reverse
             .sites_of(
-                &[crate::callgraph_store::join::dispatch::dependency::method(
-                    name,
-                )],
+                [
+                    "rust",
+                    "typescript",
+                    "tsx",
+                    "javascript",
+                    "python",
+                    "java",
+                    "csharp",
+                    "go",
+                    "cpp",
+                ]
+                .iter()
+                .flat_map(|language| {
+                    use crate::callgraph_store::join::dispatch::dependency;
+                    [
+                        dependency::method(language, name),
+                        dependency::unknown(language, name),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .iter(),
                 None,
             )
             .expect("unguarded reader lookup cannot stop")
@@ -1266,8 +1328,10 @@ impl LiveCheckout {
         }
         drop(old_bound);
         let removed = removed_parses;
+        let mut removed_rows = Vec::with_capacity(removed.len());
         for path in &removed {
             guard.file()?;
+            removed_rows.push(self.resolved.declared(path)?);
             surfaces_changed.insert(path.clone());
             surface_keys.insert(path.clone());
             self.bound.remove(path);
@@ -1442,10 +1506,17 @@ impl LiveCheckout {
                 old.parses.get(&path).map(|(_, parse)| &**parse),
                 self.resolved.get(&path),
             );
-            // Pass 4 decides below whether its sites change.
-            if let Some(old) = self.resolved.remove(&path) {
-                file.sites = old.sites;
-                file.site_dependencies = old.site_dependencies;
+            // Pass 4 decides below whether its sites and its method rows
+            // change.
+            let known = self.resolved.contains_key(&path);
+            match self.resolved.remove(&path) {
+                Some(old) => {
+                    file.sites = old.sites;
+                    file.site_dependencies = old.site_dependencies;
+                    file.methods = old.methods;
+                }
+                None if known => return Err(unreadable(&path).into()),
+                None => {}
             }
             self.reverse
                 .note_resolution(&path, &file, &CheckoutFacts { inputs });
@@ -1529,7 +1600,46 @@ impl LiveCheckout {
                 sites.insert(path.clone());
             }
         }
-        sites.extend(self.reverse.sites_of(&site_keys, guard)?);
+        // The rows of the methods declared in the files touched, and in those
+        // whose lookups read something that changed: the only place where
+        // every input of theirs is final, and before the calls that read
+        // them. No row reads another row or a call, so one round is enough.
+        let mut row_files = self.reverse.rows_of(&site_keys, guard)?;
+        row_files.extend(touched.iter().cloned());
+        row_files.retain(|path| inputs.parses.contains_key(path));
+        admit(&mut budget, Stage::Rows, &row_files)?;
+        let paths = row_files.iter().collect::<Vec<_>>();
+        let declared = self
+            .calls
+            .declared_methods(inputs, &self.resolved, &paths, guard)?;
+        stats.rows_refilled = declared.len();
+        let mut changed_rows = ChangedRows::default();
+        for (path, old) in removed.iter().zip(&removed_rows) {
+            changed_rows.add(path, old.as_ref(), None);
+        }
+        drop(removed_rows);
+        let mut rows_changed = Vec::new();
+        for (path, new) in declared {
+            guard.file()?;
+            // As the latest update left them, published or not.
+            let old = self.resolved.declared(&path)?;
+            if old.as_ref() == Some(&new) {
+                continue;
+            }
+            changed_rows.add(&path, old.as_ref(), Some(&new));
+            self.reverse.set_rows(&path, &new);
+            self.resolved
+                .get_mut(&path)
+                .ok_or_else(|| unreadable(&path))?
+                .methods = new;
+            rows_changed.push(path);
+        }
+        stats.rows_changed = rows_changed.len();
+        self.calls.add_first_and_last(inputs, &mut changed_rows);
+        site_keys.extend(changed_rows.keys);
+        let readers = self.reverse.sites_of(&site_keys, guard)?;
+        admit(&mut budget, Stage::MethodReaders, &readers)?;
+        sites.extend(readers);
         sites.retain(|path| inputs.parses.contains_key(path));
         admit(&mut budget, Stage::Sites, &sites)?;
         let paths = sites.iter().collect::<Vec<_>>();
@@ -1566,6 +1676,7 @@ impl LiveCheckout {
             .chain(resolve)
             .chain(recompute)
             .chain(sites)
+            .chain(rows_changed)
             .chain(removed)
             .collect();
         Ok(())
@@ -1618,6 +1729,7 @@ aft_store::heap_bytes_of_fields!(ReverseInputs {
     resolution,
     dispatch,
     sites,
+    rows,
     subjects,
     stored,
 });

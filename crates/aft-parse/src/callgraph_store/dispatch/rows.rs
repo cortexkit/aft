@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{
-    rust_receiver_shape, view::MethodGroup, MethodHint, Resolution, Resolver, Target, TypeHint,
+    rust_receiver_shape, view::MethodGroup, MethodHint, Protected, Resolution, Resolver, Target,
+    TypeHint,
 };
 
 /// The keys one lookup recorded.
@@ -45,6 +46,18 @@ pub(super) struct FoundType {
     interface: bool,
     /// The type's position among its file's types.
     index: usize,
+}
+
+impl TypeLookup {
+    /// The type's file and name.
+    pub(super) fn at(&self) -> Option<(String, String)> {
+        let found = self.found.as_ref()?;
+        Some((found.file.clone(), found.name.clone()))
+    }
+
+    pub(super) fn is_interface(&self) -> bool {
+        self.found.as_ref().is_some_and(|found| found.interface)
+    }
 }
 
 /// Something a method leads to, indexed by [`Indexed`].
@@ -556,6 +569,22 @@ impl<'a> Resolver<'a> {
         )
     }
 
+    /// The types above the one `file` declares as `owner`, recording what
+    /// finding them all read.
+    pub(super) fn row_above(
+        &self,
+        file: &str,
+        group: MethodGroup<'a>,
+        owner: &str,
+    ) -> BTreeSet<(String, String)> {
+        let above = self.above(file, group, owner);
+        self.record(&above.declared);
+        for step in &above.steps {
+            self.record(&step.keys);
+        }
+        above.steps.iter().filter_map(|step| step.at()).collect()
+    }
+
     fn walk_bases(
         &self,
         file: &str,
@@ -721,32 +750,59 @@ impl<'a> Resolver<'a> {
 
     test_support_visibility! {
     /// The answer for a call of `member` on a receiver of unknown type: every
-    /// method of that name is protected, and those an interface or a trait
-    /// may lead to are targets.
+    /// method of that name in `language` is protected, and those an interface
+    /// or a trait may lead to are targets.
     pub(super) fn unknown(&self, language: &str, member: &str) -> Resolution {
+            self.depend(super::dependency::unknown(language, member));
             let rows = self.methods_named(member);
-            let mut protected = BTreeSet::new();
+            let any = rows.in_language(language).next().is_some();
             let mut targets = BTreeSet::new();
-            for (row, (file, _, method)) in rows.in_language(language) {
-                // Only the first method of a symbol says whether it is abstract.
-                if protected.insert((file.clone(), method.symbol.clone()))
-                    && !["go", "python"].contains(&language)
-                    && self.is_abstract(file, language, member, method)
-                {
-                    targets.insert(rows.target(row, "name_match"));
-                }
+            if !["go", "python"].contains(&language) {
+                // The key above covers which methods are abstract; what that
+                // follows from is for the files declaring them to record.
+                self.recording(|| {
+                    let mut symbols = HashSet::new();
+                    for (row, (file, _, method)) in rows.in_language(language) {
+                        // Only the first method of a symbol says whether it is abstract.
+                        if symbols.insert((file, &method.symbol))
+                            && self.is_abstract(file, language, member, method)
+                        {
+                            targets.insert(rows.target(row, "name_match"));
+                        }
+                    }
+                });
             }
             Resolution {
                 targets,
-                unresolved: usize::from(!protected.is_empty()),
-                external: usize::from(protected.is_empty()),
-                protected,
+                protected: Protected::all_named(language, member),
+                unresolved: usize::from(any),
+                external: usize::from(!any),
                 ..Resolution::default()
             }
         }
     }
 
-    fn is_abstract(&self, file: &str, language: &str, member: &str, method: &MethodHint) -> bool {
+    /// The file and symbol of every method `protected` stands for.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn protected_methods(&self, protected: &Protected) -> BTreeSet<(String, String)> {
+        match protected {
+            Protected::None => BTreeSet::new(),
+            Protected::Inline(methods) => methods.clone(),
+            Protected::AllNamed { language, name } => self
+                .methods_named(name)
+                .in_language(language)
+                .map(|(_, (file, _, method))| (file.clone(), method.symbol.clone()))
+                .collect(),
+        }
+    }
+
+    pub(super) fn is_abstract(
+        &self,
+        file: &str,
+        language: &str,
+        member: &str,
+        method: &MethodHint,
+    ) -> bool {
         self.depend(super::dependency::file(file));
         method.trait_name.is_some()
             || self

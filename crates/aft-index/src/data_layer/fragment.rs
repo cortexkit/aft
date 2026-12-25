@@ -14,7 +14,10 @@ use aft_store::content::codec::{Decoder, Encoder};
 use aft_store::content::DecodeError;
 
 use super::callgraph::{FileResolution, SiteResolution};
-use crate::callgraph_store::join::dispatch::{Resolution, SiteHint, Target};
+use crate::callgraph_store::join::dispatch::declared::{
+    DeclaredMethods, MethodRow, OwnerRow, TraitRow,
+};
+use crate::callgraph_store::join::dispatch::{Protected, Resolution, SiteHint, Target};
 use crate::callgraph_store::join::record::{
     decode_binding, decode_dispatch, encode_binding, encode_dispatch,
 };
@@ -23,7 +26,7 @@ use crate::callgraph_store::join::{BlobRefKind, DerivedRow, ResolutionStatus};
 #[path = "fragment_strings.rs"]
 mod strings;
 
-const FORMAT: u8 = 3;
+const FORMAT: u8 = 4;
 /// The fragment format, for a build that names what its saved work
 /// depends on.
 pub(crate) const FORMAT_VERSION: u8 = FORMAT;
@@ -101,6 +104,8 @@ fn encode_expanded(
 
     let mut out = Encoder::default();
     out.byte(FORMAT);
+    // First, so that reading them alone decodes nothing else.
+    encode_declared(&mut out, &file.methods);
     out.usize(file.rows.len());
     for row in &file.rows {
         out.u32(row.ref_ordinal);
@@ -154,10 +159,21 @@ fn encode_expanded(
                     .expect("every target provenance is listed"),
             );
         }
-        out.usize(resolution.protected.len());
-        for (file, symbol) in &resolution.protected {
-            out.str(file);
-            out.str(symbol);
+        match &resolution.protected {
+            Protected::None => out.byte(0),
+            Protected::Inline(methods) => {
+                out.byte(1);
+                out.usize(methods.len());
+                for (file, symbol) in methods {
+                    out.str(file);
+                    out.str(symbol);
+                }
+            }
+            Protected::AllNamed { language, name } => {
+                out.byte(2);
+                out.str(language);
+                out.str(name);
+            }
         }
         out.usize(resolution.unresolved);
         out.usize(resolution.external);
@@ -205,6 +221,7 @@ fn decode_expanded(
     if input.byte()? != FORMAT {
         return Err(DecodeError("unknown fragment format"));
     }
+    let methods = decode_declared(&mut input)?;
     // Each row takes at least five bytes (ordinal, kind, status and two
     // optional strings), so a count the bytes cannot hold fails before
     // anything is reserved.
@@ -252,9 +269,19 @@ fn decode_expanded(
                 })
             })
             .collect::<Result<_, DecodeError>>()?;
-        let protected = (0..input.count_of(2)?)
-            .map(|_| Ok((input.string()?, input.string()?)))
-            .collect::<Result<_, DecodeError>>()?;
+        let protected = match input.byte()? {
+            0 => Protected::None,
+            1 => Protected::Inline(
+                (0..input.count_of(2)?)
+                    .map(|_| Ok((input.string()?, input.string()?)))
+                    .collect::<Result<_, DecodeError>>()?,
+            ),
+            2 => Protected::AllNamed {
+                language: input.string()?,
+                name: input.string()?,
+            },
+            _ => return Err(DecodeError("unknown form of protected methods")),
+        };
         answers.push(Arc::new(Resolution {
             targets,
             protected,
@@ -293,7 +320,136 @@ fn decode_expanded(
         dispatch,
         sites,
         site_dependencies,
+        methods,
     })
+}
+
+fn encode_declared(out: &mut Encoder, declared: &DeclaredMethods) {
+    fn found(out: &mut Encoder, found: Option<(&String, &String)>) {
+        out.bool(found.is_some());
+        if let Some((file, name)) = found {
+            out.str(file);
+            out.str(name);
+        }
+    }
+    let DeclaredMethods {
+        language,
+        rows,
+        owners,
+        traits,
+        dependencies,
+    } = declared;
+    out.str(language);
+    out.usize(owners.len());
+    for owner in owners {
+        out.str(&owner.name);
+        for at in [&owner.found, &owner.scoped] {
+            found(out, at.as_ref().map(|(file, name)| (file, name)));
+        }
+        out.usize(owner.above.len());
+        for (file, name) in &owner.above {
+            out.str(file);
+            out.str(name);
+        }
+    }
+    out.usize(traits.len());
+    for each in traits {
+        out.str(&each.name);
+        for at in [&each.found, &each.scoped] {
+            found(out, at.as_ref().map(|(file, name, _)| (file, name)));
+            out.bool(at.as_ref().is_some_and(|(_, _, interface)| *interface));
+        }
+    }
+    out.usize(rows.len());
+    for row in rows {
+        out.str(&row.name);
+        out.str(&row.symbol);
+        out.str(&row.shape);
+        out.bool(row.has_body);
+        out.usize(row.owner);
+        out.usize(row.trait_name.map_or(0, |at| at + 1));
+        out.bool(row.is_abstract);
+    }
+    out.usize(dependencies.len());
+    for key in dependencies {
+        out.str(key);
+    }
+}
+
+fn decode_declared(input: &mut Decoder<'_>) -> Result<DeclaredMethods, DecodeError> {
+    fn found(input: &mut Decoder<'_>) -> Result<Option<(String, String)>, DecodeError> {
+        input
+            .bool()?
+            .then(|| Ok((input.string()?, input.string()?)))
+            .transpose()
+    }
+    fn found_trait(input: &mut Decoder<'_>) -> Result<Option<(String, String, bool)>, DecodeError> {
+        let (at, interface) = (found(input)?, input.bool()?);
+        Ok(at.map(|(file, name)| (file, name, interface)))
+    }
+    let language = input.string()?;
+    let owners = (0..input.count_of(4)?)
+        .map(|_| {
+            Ok(OwnerRow {
+                name: input.string()?,
+                found: found(input)?,
+                scoped: found(input)?,
+                above: (0..input.count_of(2)?)
+                    .map(|_| Ok((input.string()?, input.string()?)))
+                    .collect::<Result<_, DecodeError>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>, DecodeError>>()?;
+    let traits = (0..input.count_of(5)?)
+        .map(|_| {
+            Ok(TraitRow {
+                name: input.string()?,
+                found: found_trait(input)?,
+                scoped: found_trait(input)?,
+            })
+        })
+        .collect::<Result<Vec<_>, DecodeError>>()?;
+    let rows = (0..input.count_of(7)?)
+        .map(|_| {
+            let row = MethodRow {
+                name: input.string()?,
+                symbol: input.string()?,
+                shape: input.string()?,
+                has_body: input.bool()?,
+                owner: input.usize()?,
+                trait_name: input.usize()?.checked_sub(1),
+                is_abstract: input.bool()?,
+            };
+            if row.owner >= owners.len() || row.trait_name.is_some_and(|at| at >= traits.len()) {
+                return Err(DecodeError("a method row names an unknown owner or trait"));
+            }
+            Ok(row)
+        })
+        .collect::<Result<Vec<_>, DecodeError>>()?;
+    let dependencies = (0..input.count()?)
+        .map(|_| input.string())
+        .collect::<Result<_, DecodeError>>()?;
+    Ok(DeclaredMethods {
+        language,
+        rows,
+        owners,
+        traits,
+        dependencies,
+    })
+}
+
+/// The method rows of a fragment, decoding nothing else of it.
+///
+/// # Errors
+///
+/// When the bytes are not a fragment this build wrote.
+pub(crate) fn decode_declared_methods(bytes: &[u8]) -> Result<DeclaredMethods, DecodeError> {
+    let expanded = strings::decode(bytes)?;
+    let mut input = Decoder::new(&expanded)?;
+    if input.byte()? != FORMAT {
+        return Err(DecodeError("unknown fragment format"));
+    }
+    decode_declared(&mut input)
 }
 
 #[cfg(test)]
@@ -309,7 +465,7 @@ mod tests {
                 provenance: "name_match",
             }]
             .into(),
-            protected: [("target.rs".into(), "run".into())].into(),
+            protected: Protected::Inline([("target.rs".into(), "run".into())].into()),
             unresolved: 1,
             external: 2,
             dynamic: 3,
@@ -363,7 +519,7 @@ mod tests {
                 "ret:src/long/path/é.rs\tmake",
                 "f:src/long/path/é.rs\tÉclair\tname",
                 "d:src/long/path\tMissing",
-                "m:run",
+                "m:rust\trun",
                 "g:",
             ]
             .into_iter()

@@ -498,3 +498,55 @@ fn a_worktree_whose_files_still_wait_counts_as_the_state_it_published() {
     assert!(stats.cold_build, "{stats:?}");
     main.assert_equals_a_whole_build(&main.checkout);
 }
+
+/// Whom a new method reaches is found by the rows and keys the other checkout
+/// published, in the engine that took them over and in a restarted one.
+#[test]
+fn methods_added_after_starting_from_a_sibling_reach_what_a_whole_build_says() {
+    let repository = Repository::new();
+    let with_methods = |variant: &str| {
+        let mut files = tree(variant);
+        for (path, text) in [
+            ("port.ts", "export class Port {}\n"),
+            (
+                "kid.ts",
+                "import { Port } from './port';\nexport class Kid implements Port { get() {} }\n",
+            ),
+            ("read.ts", "export function read(x) { x.get(); x.put(); }\n"),
+        ] {
+            files.insert(path.to_string(), text.to_string());
+        }
+        files
+    };
+    let main = repository.built(&with_methods("alpha"));
+    let _other = repository.built(&with_methods("beta"));
+    main.switch(&with_methods("beta"));
+    let stats = main.refresh_giving_up();
+    assert!(!stats.cold_build && stats.published, "{stats:?}");
+    main.assert_equals_a_whole_build(&main.checkout);
+
+    let edit = |checkout: &Checkout, path: &str, text: &str, reaches: bool| {
+        write(main.dir.path(), path, text);
+        checkout.rescan().unwrap();
+        let stats = checkout.refresh_callgraph().unwrap().unwrap();
+        assert!(!stats.cold_build, "{path}: {stats:?}");
+        assert_eq!(
+            stats.touched.contains("read.ts"),
+            reaches,
+            "{path}: {stats:?}"
+        );
+        checkout.publish_changes().unwrap().unwrap();
+        main.assert_equals_a_whole_build(checkout);
+    };
+    let edits = |checkout: &Checkout, base: &str, put: &str| {
+        let get = format!("export class More {{ get() {{}} {put} }}\n");
+        edit(checkout, "more.ts", &get, !put.is_empty());
+        edit(checkout, "port.ts", base, true);
+    };
+    edits(&main.checkout, "export interface Port {}\n", "");
+    edits(
+        &repository.bind(main.dir.path()),
+        "export class Port {}\n",
+        "put() {}",
+    );
+}

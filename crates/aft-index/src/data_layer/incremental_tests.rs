@@ -229,6 +229,7 @@ fn assert_same_as_cold(
             ours.site_dependencies, theirs.site_dependencies,
             "{path}: site dependencies"
         );
+        assert_eq!(ours.methods, theirs.methods, "{path}: method rows");
         if compare_bytes {
             assert_eq!(
                 super::fragment::encode(&ours),

@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::declared::{DeclaredMethods, MethodRow, OwnerRow, TraitRow};
 use super::{dependency, DispatchFacts, MethodHint, ParseBlob, Resolver, SiteHint, TypeHint};
 
 /// The answer for one type lookup in a file. Static import keys carry the
@@ -133,6 +134,8 @@ pub struct FileRecord {
     #[cfg(not(any(test, feature = "test-support")))]
     /// Sorted ordinals of the sites whose `associated` is set.
     associated: Vec<u32>,
+    /// The rows of the methods the file declares, which its fragment stores.
+    pub declared: DeclaredMethods,
 }
 
 /// A record looked up by name.
@@ -449,6 +452,7 @@ impl FileRecord {
             resolvable_name_projections,
             sites,
             associated,
+            declared,
         } = self;
         debug_assert!(
             *facts == declarations(facts),
@@ -530,6 +534,7 @@ impl FileRecord {
         for ordinal in associated {
             out.number(*ordinal);
         }
+        encode_declared(declared, &mut out)?;
         if let Some(static_facts) = &facts.dispatch.static_facts {
             out.0.extend(static_facts.encode());
         }
@@ -604,6 +609,7 @@ impl FileRecord {
         let associated = (0..count)
             .map(|_| input.number())
             .collect::<Result<Vec<_>, _>>()?;
+        let declared = decode_declared(&mut input)?;
         let mut facts = declarations_of(language, go_package, types, methods);
         if input.at != bytes.len() {
             facts.dispatch.static_facts = Some(Box::new(
@@ -619,8 +625,119 @@ impl FileRecord {
             resolvable_name_projections,
             sites,
             associated,
+            declared,
         })
     }
+}
+
+fn encode_declared(declared: &DeclaredMethods, out: &mut ScratchWriter<'_>) -> Result<(), String> {
+    fn found(
+        found: Option<(&String, &String, bool)>,
+        out: &mut ScratchWriter<'_>,
+    ) -> Result<(), String> {
+        out.flag(found.is_some());
+        if let Some((file, name, interface)) = found {
+            out.text(file)?;
+            out.text(name)?;
+            out.flag(interface);
+        }
+        Ok(())
+    }
+    let DeclaredMethods {
+        language,
+        rows,
+        owners,
+        traits,
+        dependencies,
+    } = declared;
+    out.text(language)?;
+    out.count(owners.len())?;
+    for owner in owners {
+        out.text(&owner.name)?;
+        for at in [&owner.found, &owner.scoped] {
+            found(at.as_ref().map(|(file, name)| (file, name, false)), out)?;
+        }
+        out.count(owner.above.len())?;
+        for (file, name) in &owner.above {
+            out.text(file)?;
+            out.text(name)?;
+        }
+    }
+    out.count(traits.len())?;
+    for each in traits {
+        out.text(&each.name)?;
+        for at in [&each.found, &each.scoped] {
+            found(
+                at.as_ref().map(|(file, name, kind)| (file, name, *kind)),
+                out,
+            )?;
+        }
+    }
+    out.count(rows.len())?;
+    for row in rows {
+        out.text(&row.name)?;
+        out.text(&row.symbol)?;
+        out.text(&row.shape)?;
+        out.flag(row.has_body);
+        out.count(row.owner)?;
+        out.count(row.trait_name.map_or(0, |at| at + 1))?;
+        out.flag(row.is_abstract);
+    }
+    out.count(dependencies.len())?;
+    for key in dependencies {
+        out.text(key)?;
+    }
+    Ok(())
+}
+
+fn decode_declared(input: &mut ScratchReader<'_>) -> Result<DeclaredMethods, String> {
+    fn found(input: &mut ScratchReader<'_>) -> Result<Option<(String, String, bool)>, String> {
+        input
+            .flag()?
+            .then(|| Ok((input.text()?, input.text()?, input.flag()?)))
+            .transpose()
+    }
+    let at = |found: Option<(String, String, bool)>| found.map(|(file, name, _)| (file, name));
+    Ok(DeclaredMethods {
+        language: input.text()?,
+        owners: (0..input.count()?)
+            .map(|_| {
+                Ok(OwnerRow {
+                    name: input.text()?,
+                    found: at(found(input)?),
+                    scoped: at(found(input)?),
+                    above: (0..input.count()?)
+                        .map(|_| Ok((input.text()?, input.text()?)))
+                        .collect::<Result<_, String>>()?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+        traits: (0..input.count()?)
+            .map(|_| {
+                Ok(TraitRow {
+                    name: input.text()?,
+                    found: found(input)?,
+                    scoped: found(input)?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+        rows: (0..input.count()?)
+            .map(|_| {
+                Ok(MethodRow {
+                    name: input.text()?,
+                    symbol: input.text()?,
+                    shape: input.text()?,
+                    has_body: input.flag()?,
+                    owner: input.number()? as usize,
+                    trait_name: (input.number()? as usize).checked_sub(1),
+                    is_abstract: input.flag()?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+        dependencies: (0..input.count()?)
+            .map(|_| input.text())
+            .collect::<Result<_, String>>()?,
+    })
 }
 
 /// `parse` reduced to what the resolver reads once projections are
@@ -1016,6 +1133,7 @@ impl<'a> Resolver<'a> {
             resolvable_name_projections,
             sites: records,
             associated: associated_ordinals,
+            declared: self.declared_methods(path)?,
         })
     }
 }
@@ -1039,6 +1157,7 @@ aft_store::heap_bytes_of_fields!(FileRecord {
     resolvable_name_projections,
     sites,
     associated,
+    declared,
 });
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1096,6 +1215,7 @@ impl FileRecord {
                 })
                 .collect(),
             associated: Vec::new(),
+            declared: DeclaredMethods::default(),
         }
     }
 }
