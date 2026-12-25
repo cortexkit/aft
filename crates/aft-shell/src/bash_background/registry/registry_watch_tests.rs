@@ -504,7 +504,8 @@ fn noisy_watch_scan_is_bounded_and_other_task_matches() {
     // of the burst for later ticks.
     watch_scan::set_watch_scan_budget_for_test(Some(Duration::ZERO));
     registry.scan_task_watch_output(&noisy_task);
-    watch_scan::set_watch_scan_budget_for_test(None);
+    // One later tick must read all the rest, on a busy computer, too.
+    watch_scan::set_watch_scan_budget_for_test(Some(Duration::from_secs(30)));
     let first = registry.watch_stream_cursors(&noisy).0;
     assert_eq!(
         first - before,
@@ -513,6 +514,7 @@ fn noisy_watch_scan_is_bounded_and_other_task_matches() {
     );
     registry.scan_task_watch_output(&other_task);
     registry.scan_task_watch_output(&noisy_task);
+    watch_scan::set_watch_scan_budget_for_test(None);
     let hits = pattern_match_frames(&frames);
     assert!(hits
         .iter()

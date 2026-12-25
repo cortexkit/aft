@@ -155,6 +155,9 @@ pub struct Budget {
         Arc<Mutex<std::collections::BTreeMap<PathBuf, std::collections::BTreeSet<PathBuf>>>>,
     walk_names: Arc<Mutex<HashMap<PathBuf, PathBuf>>>,
     walk_root: Option<PathBuf>,
+    /// The request's own agent workspace. Parallel readers enter the budget on
+    /// threads that know nothing else about the request.
+    own_workspace: Option<crate::cortexkit_data::AgentWorkspace>,
     /// Set once the end of the budget has been kept back for the reply.
     reply_margin_kept: bool,
     #[cfg(any(test, feature = "test-support"))]
@@ -214,6 +217,7 @@ impl Budget {
             walk_permissions: Arc::default(),
             walk_names: Arc::default(),
             walk_root: None,
+            own_workspace: crate::project_content::own_agent_workspace(),
             reply_margin_kept: false,
             #[cfg(any(test, feature = "test-support"))]
             measurements: Arc::new(Measurements::default()),
@@ -511,6 +515,19 @@ fn missing_probe_target(error: &io::Error, path: &Path, windows: bool) -> bool {
             }))
 }
 
+fn permission_refusal(req_id: &str, folder: &Path) -> Response {
+    let program = crate::pinned_executable::listed_name();
+    Response::error_with_data(
+        req_id,
+        "macos_permission_denied",
+        format!(
+            "macOS denied access to {}; grant {program} access in System Settings → Privacy & Security, then retry",
+            folder.display()
+        ),
+        serde_json::json!({"folder": folder, "program": program}),
+    )
+}
+
 #[doc(hidden)]
 pub fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
     let code = if cfg!(target_os = "macos") && error.raw_os_error() == Some(1) {
@@ -524,7 +541,7 @@ pub fn access_error(req_id: &str, path: &Path, error: io::Error) -> Response {
             })
             .unwrap_or_else(|| permission_folder(path.parent().unwrap_or(path)));
         observe_permission(&folder, &Err(io::Error::from_raw_os_error(1)), true);
-        return Response::error_with_data(req_id, "macos_permission_denied", format!("macOS denied access to {}; grant ck-aft access in System Settings → Privacy & Security, then retry", folder.display()), serde_json::json!({"folder":folder,"program":"ck-aft"}));
+        return permission_refusal(req_id, &folder);
     } else if error.kind() == io::ErrorKind::TimedOut {
         timeout_code(&error)
     } else {
@@ -567,7 +584,7 @@ fn finish_response_without_skips(mut response: Response) -> Response {
             .find(|p| !p.readable)
             .map(|p| p.folder)
     }) {
-        return Response::error_with_data(&response.id, "macos_permission_denied", format!("macOS denied access to {}; grant ck-aft access in System Settings → Privacy & Security, then retry", folder.display()), serde_json::json!({"folder":folder,"program":"ck-aft"}));
+        return permission_refusal(&response.id, &folder);
     }
     let error = current().and_then(|budget| {
         budget
@@ -955,10 +972,17 @@ fn enter_carry(path: &Path, carry: Option<Carry>) -> io::Result<Option<Box<dyn A
         })
         .transpose()
 }
-pub struct Scope(Option<Budget>);
+pub struct Scope {
+    budget: Option<Budget>,
+    /// The thread's earlier workspace, when the budget brought one along.
+    workspace: Option<Option<crate::cortexkit_data::AgentWorkspace>>,
+}
 impl Drop for Scope {
     fn drop(&mut self) {
-        CURRENT.with(|current| *current.borrow_mut() = self.0.take());
+        CURRENT.with(|current| *current.borrow_mut() = self.budget.take());
+        if let Some(earlier) = self.workspace.take() {
+            crate::project_content::replace_own_agent_workspace(earlier);
+        }
     }
 }
 pub fn current() -> Option<Budget> {
@@ -967,7 +991,9 @@ pub fn current() -> Option<Budget> {
 
 /// Carry the request's skip collector even when native search has no I/O budget.
 pub fn capture() -> Option<Budget> {
-    CURRENT.with(|current| current.borrow().clone())
+    let mut budget = CURRENT.with(|current| current.borrow().clone())?;
+    budget.own_workspace = crate::project_content::own_agent_workspace();
+    Some(budget)
 }
 
 test_support_visibility! {
@@ -992,7 +1018,7 @@ pub fn enter_if_absent(duration: Duration) -> Scope {
         budget.excludes_grammar_preparation = true;
         budget
     });
-    Scope(CURRENT.with(|current| current.replace(Some(budget))))
+    enter(Some(budget))
 }
 
 /// A source read should spend its default filesystem budget on the source, not
@@ -1119,7 +1145,14 @@ pub fn with_private_read_diagnostics<T>(work: impl FnOnce() -> T) -> T {
     with_budget(budget, work)
 }
 pub fn enter(budget: Option<Budget>) -> Scope {
-    Scope(CURRENT.with(|current| current.replace(budget)))
+    let workspace = budget
+        .as_ref()
+        .and_then(|budget| budget.own_workspace.clone())
+        .map(|own| crate::project_content::replace_own_agent_workspace(Some(own)));
+    Scope {
+        budget: CURRENT.with(|current| current.replace(budget)),
+        workspace,
+    }
 }
 /// Keep the last `margin` of the current request's budget for its reply:
 /// move the filesystem deadline `margin` earlier for the rest of the
@@ -1298,7 +1331,7 @@ pub fn run_walk<T: Clone + Send + 'static>(
     initial: T,
     work: impl FnOnce(PathBuf, WalkProgress<T>) -> io::Result<T> + Send + 'static,
 ) -> (T, WalkCompletion) {
-    if prior_failure().is_some() {
+    if prior_failure().is_some() || crate::network_share::withheld(path) {
         return (
             initial,
             WalkCompletion {
@@ -1905,6 +1938,10 @@ fn run_with_limiter<T: Send + 'static>(
     limiter: Arc<Limiter>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    // Every bounded look at a path comes through here.
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     run_with_timeout(path, at, limiter, access_budget(path), None, work)
 }
 fn access_budget(path: &Path) -> Duration {
@@ -1986,8 +2023,8 @@ fn run_with_timeout<T: Send + 'static>(
     };
     let owned = path.to_path_buf();
     let budget = current();
-    // A guarded temp read's open checks must follow the read onto the helper.
-    let general_temp = crate::task_temp_reads::current_general_temp();
+    // A guarded read's open checks must follow the read onto the helper.
+    let checked_folder = crate::task_temp_reads::checked_folder();
     let alloc_label = crate::alloc_trace::carry();
     let carry = capture_carry(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -2002,7 +2039,7 @@ fn run_with_timeout<T: Send + 'static>(
     }
     permit.send(Box::new(move || {
             let _alloc_label = alloc_label.enter();
-            let _general_temp = crate::task_temp_reads::admit_general_temp(general_temp);
+            let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {
@@ -2652,6 +2689,9 @@ fn open_content_file_opened(
     _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3255,6 +3295,28 @@ pub mod tests {
 mod modes_macos_tests {
     use super::*;
 
+    /// Set for a run of this test program from an app folder.
+    const LISTED_NAME: &str = "AFT_TEST_LISTED_NAME";
+
+    /// System Settings lists an app under its own name, which the refusal must say.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_permission_refusal_names_the_app_that_aft_runs_from() {
+        use crate::pinned_executable::app_fixture::{build_app_fixture, APP_FIXTURE_PROGRAM};
+        let deploy = tempfile::tempdir().unwrap();
+        let app = build_app_fixture(&std::env::current_exe().unwrap(), deploy.path(), "1");
+        // An installed app is started through a link outside it.
+        let link = deploy.path().join("ck-aft");
+        std::os::unix::fs::symlink(app.join(APP_FIXTURE_PROGRAM), &link).unwrap();
+        let output = std::process::Command::new(link)
+            .args(["--exact", "bounded_io::modes_macos_tests::macos_permission_observation_preserves_eperm_and_named_folder"])
+            .env(LISTED_NAME, "Code Tools")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn macos_permission_observation_preserves_eperm_and_named_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -3266,8 +3328,21 @@ mod modes_macos_tests {
         let response = finish_response(Response::success("probe", serde_json::json!({})));
         assert_eq!(response.data["code"], "macos_permission_denied");
         assert_eq!(response.data["folder"], serde_json::json!(dir.path()));
-        assert_eq!(response.data["program"], "ck-aft");
+        let program = std::env::var(LISTED_NAME).unwrap_or_else(|_| "ck-aft".into());
+        assert_eq!(response.data["program"], program);
+        let grant =
+            format!("; grant {program} access in System Settings → Privacy & Security, then retry");
+        let message = response.data["message"].as_str().unwrap();
+        assert!(message.ends_with(&grant), "{message}");
         assert_eq!(budget.permissions().len(), 1);
+        #[cfg(target_os = "macos")]
+        {
+            // This records its own observation, so it comes after the count.
+            let refused = access_error("probe", dir.path(), error.error());
+            assert_eq!(refused.data["program"], program);
+            let message = refused.data["message"].as_str().unwrap();
+            assert!(message.ends_with(&grant), "{message}");
+        }
         let non_macos = Budget::after(IO_BUDGET);
         let _scope = enter(Some(non_macos.clone()));
         observe_permission(dir.path(), &Err(error.error()), false);

@@ -48,9 +48,9 @@ use crate::lsp::registry::{
 };
 use crate::lsp::roots::ServerKey;
 use crate::lsp::typescript_project::{
-    find_project_typescript_package, native_server_misidentified_reason,
+    find_project_typescript_package, is_native_server_name, native_server_misidentified_reason,
     native_server_unavailable_reason, resolve_native_binary, typescript_dependency_declared,
-    ProjectTypeScript, NATIVE_SERVER_INFO_NAME,
+    ProjectTypeScript,
 };
 use crate::lsp::LspError;
 use crate::slog_info;
@@ -7418,7 +7418,7 @@ impl PreparedSpawn {
         // diagnostics for the project.
         if let (ServerKind::TypeScriptNative(_), Ok(result)) = (&self.kind, &initialize) {
             let reported = result.server_info.as_ref().map(|info| info.name.as_str());
-            if reported != Some(NATIVE_SERVER_INFO_NAME) {
+            if !is_native_server_name(reported) {
                 let reason = native_server_misidentified_reason(
                     self.project_typescript.as_ref(),
                     self.project_typescript
@@ -8380,10 +8380,7 @@ fn walk_applicable_area_uncached(
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .filter_entry(move |entry| {
-        let name = entry.file_name().to_string_lossy();
-        !crate::lsp::roots::skip_in_server_walk_with_tests(&name, entry.depth(), include_tests)
-    })
+    .filter_entry(move |entry| !crate::lsp::roots::server_walk_skips(entry, include_tests))
     .build();
 
     let mut resolver = crate::lsp::registry::WalkServerResolver::new(config, mode)

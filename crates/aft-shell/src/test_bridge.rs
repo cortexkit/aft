@@ -18,7 +18,6 @@ pub fn watch_pty_write_start_for_test(task_id: &str) -> crossbeam_channel::Recei
     background::pty_process::watch_pty_write_start_for_test(task_id)
 }
 
-#[cfg(unix)]
 pub fn take_stderr_scans(path: &Path) -> (usize, u64) {
     background::buffer::take_stderr_scans(path)
 }
@@ -28,7 +27,6 @@ pub fn scoped_listing_failure(pgid: i32) -> impl Drop {
     background::process::group_listing_test::scoped_listing_failure(pgid)
 }
 
-#[cfg(unix)]
 pub use registry::runon_capture::{control_test_capture_wait, CaptureWaitGate};
 
 pub fn canonical_root_path(path: &Path) -> std::io::Result<PathBuf> {
@@ -39,17 +37,8 @@ pub fn is_system_temp_path(path: &Path) -> bool {
     crate::bash_permissions::is_system_temp_path(path)
 }
 
-#[cfg(unix)]
 pub fn resolve_posix_shell() -> PathBuf {
     registry::resolve_posix_shell()
-}
-
-/// The program the Bash tool is asked to start on Windows. The launch then picks
-/// the shell that is installed.
-#[cfg(windows)]
-pub fn resolve_posix_shell() -> PathBuf {
-    background::resolve_shell_path(false, background::BashShell::Bash)
-        .expect("the Bash tool has a shell on Windows")
 }
 
 pub fn successful_spawn_response(
@@ -142,7 +131,6 @@ pub const OWNER_PAUSED_REASON: &str = registry::OWNER_PAUSED_REASON;
 #[cfg(unix)]
 pub const CHILD_FAILURE_FD: std::os::fd::RawFd = sandbox_engine::CHILD_FAILURE_FD;
 
-#[cfg(unix)]
 pub fn remote_report(metadata: &persistence::PersistedTask) -> Option<String> {
     registry::remote::remote_report(metadata)
 }

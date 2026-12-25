@@ -410,73 +410,49 @@ describe("bash tool adapter", () => {
     }
   });
 
-  test.skipIf(process.platform === "win32")(
-    "bash runon schema and guidance are present with available remote execution",
-    () => {
-      const bash = remoteConfiguredBash({
-        subc: { connection_file: "/run/subc-connection.json" },
-        remote_exec: { enabled: true },
-      });
-      expect(
-        (bash.parameters as { properties: Record<string, unknown> }).properties.runon,
-      ).toMatchObject({ type: "string" });
-      expect(bash.description.split("\n\n")[2]).toBe(
-        "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.",
+  test("bash runon schema and guidance are present with available remote execution", () => {
+    const bash = remoteConfiguredBash({
+      subc: { connection_file: "/run/subc-connection.json" },
+      remote_exec: { enabled: true },
+    });
+    expect(
+      (bash.parameters as { properties: Record<string, unknown> }).properties.runon,
+    ).toMatchObject({ type: "string" });
+    expect(bash.description.split("\n\n")[2]).toBe(
+      "When remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.",
+    );
+  });
+
+  test("runon is offered to bash only in subc mode with remote runs enabled in the user config", () => {
+    const properties = (config: Record<string, unknown>, shell: "bash" | "powershell" = "bash") => {
+      const tools = new Map<string, MockToolDef>();
+      registerBashTool(
+        makeMockApi(tools),
+        makeMockContext(makeMockBridge(), config as PluginContext["config"]),
+        false,
+        shell,
+        false,
+        shell,
       );
-    },
-  );
-
-  // Remote task dispatch is Unix-only; a user switch cannot make it usable on Windows.
-  test.skipIf(process.platform !== "win32")(
-    "Windows bash omits runon even with daemon mode and enabled user config",
-    () => {
-      const bash = remoteConfiguredBash({
-        subc: { connection_file: "/run/subc-connection.json" },
-        remote_exec: { enabled: true },
-      });
-      expect(
-        (bash.parameters as { properties: Record<string, unknown> }).properties.runon,
-      ).toBeUndefined();
-      expect(bash.description).not.toContain("runon");
-    },
-  );
-
-  test.skipIf(process.platform === "win32")(
-    "runon is offered to bash only in subc mode with remote runs enabled in the user config",
-    () => {
-      const properties = (
-        config: Record<string, unknown>,
-        shell: "bash" | "powershell" = "bash",
-      ) => {
-        const tools = new Map<string, MockToolDef>();
-        registerBashTool(
-          makeMockApi(tools),
-          makeMockContext(makeMockBridge(), config as PluginContext["config"]),
-          false,
-          shell,
-          false,
-          shell,
-        );
-        return (tools.get(shell)!.parameters as { properties: Record<string, unknown> }).properties;
-      };
-      const subc = {
-        subc: { connection_file: "/run/subc-connection.json" },
-      };
-      expect(properties({ ...subc, remote_exec: { enabled: true } }).runon).toMatchObject({
-        type: "string",
-        description: BASH_RUNON_DESCRIPTION,
-      });
-      expect(properties({ ...subc }).runon).toBeUndefined();
-      expect(properties({ remote_exec: { enabled: true } }).runon).toBeUndefined();
-      expect(
-        properties({ ...subc, remote_exec: { enabled: false, project_off: true } }).runon,
-      ).toBeUndefined();
-      // The remote runner runs bash, so PowerShell never offers it.
-      expect(
-        properties({ ...subc, remote_exec: { enabled: true } }, "powershell").runon,
-      ).toBeUndefined();
-    },
-  );
+      return (tools.get(shell)!.parameters as { properties: Record<string, unknown> }).properties;
+    };
+    const subc = {
+      subc: { connection_file: "/run/subc-connection.json" },
+    };
+    expect(properties({ ...subc, remote_exec: { enabled: true } }).runon).toMatchObject({
+      type: "string",
+      description: BASH_RUNON_DESCRIPTION,
+    });
+    expect(properties({ ...subc }).runon).toBeUndefined();
+    expect(properties({ remote_exec: { enabled: true } }).runon).toBeUndefined();
+    expect(
+      properties({ ...subc, remote_exec: { enabled: false, project_off: true } }).runon,
+    ).toBeUndefined();
+    // The remote runner runs bash, so PowerShell never offers it.
+    expect(
+      properties({ ...subc, remote_exec: { enabled: true } }, "powershell").runon,
+    ).toBeUndefined();
+  });
 
   test("runon is forwarded to the engine as the call wrote it", async () => {
     const tools = new Map<string, MockToolDef>();

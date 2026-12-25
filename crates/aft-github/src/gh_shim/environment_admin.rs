@@ -27,8 +27,8 @@ pub(super) fn dispatch(
         ));
     }
     if secret::targets_environment_delete(args) {
-        let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-            return Some(manifest_required());
+        let Some(manifest) = list_in_force(paths) else {
+            return Some(list_required());
         };
         if !matches!(
             super::classify(args, &manifest, current_platform()),
@@ -36,37 +36,34 @@ pub(super) fn dispatch(
         ) {
             return Some(refuse(
                 RefusalCode::Unclassified,
-                &command_list::texts::undeclared_operation(
-                    "environment secret deletion",
-                    &manifest,
-                ),
+                &command_list::texts::undeclared_operation("environment secret deletion"),
             ));
         }
     }
     api::dispatch(args, paths, now, delegate)
 }
 
-fn declared(args: &[OsString], paths: &StatePaths, now: u64) -> Result<(Manifest, String), i32> {
-    let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-        return Err(manifest_required());
+fn declared(args: &[OsString], paths: &StatePaths) -> Result<(Manifest, String), i32> {
+    let Some(manifest) = list_in_force(paths) else {
+        return Err(list_required());
     };
     match super::classify(args, &manifest, current_platform()) {
         Classification::Admin { tuple } => Ok((manifest, tuple)),
-        _ => Err(undeclared(args, &manifest)),
+        _ => Err(undeclared(args)),
     }
 }
 
-fn manifest_required() -> i32 {
+fn list_required() -> i32 {
     refuse(
         RefusalCode::ManifestUnavailable,
-        "deployment environment writes require a valid signed routing manifest",
+        command_list::texts::NO_LIST_FOR_ENVIRONMENTS,
     )
 }
 
-fn undeclared(args: &[OsString], manifest: &Manifest) -> i32 {
+fn undeclared(args: &[OsString]) -> i32 {
     refuse(
         RefusalCode::Unclassified,
-        &command_list::texts::undeclared(args, manifest),
+        &command_list::texts::undeclared(args),
     )
 }
 

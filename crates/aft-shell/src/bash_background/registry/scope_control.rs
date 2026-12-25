@@ -2,7 +2,6 @@
 
 use super::*;
 
-#[cfg(unix)]
 fn remote_worker_needed(task: &BgTask) -> bool {
     task.lock_state().is_ok_and(|state| {
         // A refusal can replace the remote run with a local fallback. Its
@@ -60,7 +59,6 @@ impl BgTaskRegistry {
             if !in_scope || task.is_terminal() {
                 continue;
             }
-            #[cfg(unix)]
             self.record_owner_pause_intent(&task)?;
             members.insert(task.task_id.clone());
         }
@@ -103,7 +101,6 @@ impl BgTaskRegistry {
     /// Keep a restored remote task without a worker while this registry
     /// holds them (see `recover_saved_scope_tasks`). Returns false when the
     /// worker should start now.
-    #[cfg(unix)]
     pub(super) fn hold_remote_worker(&self, task_id: &str) -> bool {
         match self
             .inner
@@ -139,7 +136,6 @@ impl BgTaskRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .unwrap_or_default();
-        #[cfg(unix)]
         for task_id in held {
             let cancel_recorded = self.task(&task_id).is_some_and(|task| {
                 task.lock_state().is_ok_and(|state| {
@@ -195,13 +191,10 @@ impl BgTaskRegistry {
                 log::warn!("saved remote task {task_id}: worker could not start: {error}");
             }
         }
-        #[cfg(not(unix))]
-        let _ = held;
     }
 
     /// Whether this registry is holding restored remote tasks without
     /// workers for an owner's pause (see `recover_saved_scope_tasks`).
-    #[cfg(unix)]
     fn holds_remote_workers(&self) -> bool {
         self.inner
             .held_remote_workers
@@ -214,7 +207,6 @@ impl BgTaskRegistry {
     /// worker. Release that worker and look for such a replay under the same
     /// lock, so a replay racing this check either takes over or sees the worker
     /// is free. If no registry has adopted the task, its record is replayable.
-    #[cfg(unix)]
     pub(super) fn release_detached_remote_worker(&self, task: &Arc<BgTask>) {
         let claims = saved_remote_task_claims()
             .lock()
@@ -269,7 +261,6 @@ impl BgTaskRegistry {
     /// the task or a worker runs.
     /// A kill records its cancellation in that shared task before permitting
     /// a recovery worker to start, so recovery cannot launch a local fallback.
-    #[cfg(unix)]
     pub(super) fn restore_claimed_remote_task(
         &self,
         metadata: PersistedTask,
@@ -350,7 +341,6 @@ impl BgTaskRegistry {
     /// this registry has just become the task's notice publisher, in which
     /// case the caller must publish its pending notices with
     /// `publish_registered_task_notices` once the claim lock is released.
-    #[cfg(unix)]
     fn register_claimed_task(&self, task: &Arc<BgTask>) -> Result<bool, String> {
         self.record_live_delivery_session(&task.session_id);
         self.remember_session_harness(task);
@@ -380,12 +370,11 @@ impl BgTaskRegistry {
 
     /// Register a task another registry restored, as a project's replay
     /// adopts a saved remote task (see `restore_claimed_remote_task`).
-    #[cfg(all(unix, test))]
+    #[cfg(all(test, unix))]
     pub(crate) fn adopt_claimed_task_for_test(&self, task: &Arc<BgTask>) -> Result<bool, String> {
         self.register_claimed_task(task)
     }
 
-    #[cfg(unix)]
     fn claim_task_notices(&self, task: &BgTask) -> bool {
         if self.inner.saved_task_recovery.load(Ordering::Acquire) {
             return false;
@@ -414,7 +403,6 @@ impl BgTaskRegistry {
     /// is published by this call, by the stop, or by both; the task's routed
     /// flag keeps the completion from being queued twice, and the
     /// cancelled-call index is a set.
-    #[cfg(unix)]
     fn publish_registered_task_notices(&self, task: &Arc<BgTask>) -> Result<(), String> {
         let metadata = task
             .lock_state()
@@ -506,13 +494,10 @@ impl BgTaskRegistry {
                         && stamp.scope_epoch == scope.scope_epoch
                 });
             if let Some(stamp) = stamp {
-                #[cfg(unix)]
                 let cancel_unknown = !paused
                     && task.lock_state().is_ok_and(|state| {
                         remote::unknown_remote_cancel_job(&state.metadata).is_some()
                     });
-                #[cfg(not(unix))]
-                let cancel_unknown = false;
                 if task.is_terminal() && !cancel_unknown && !task.has_live_windows_job() {
                     // A member the pause's own recorded intent already ended
                     // (its worker settled the pause first) was stopped by this

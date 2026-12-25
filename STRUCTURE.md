@@ -70,8 +70,7 @@ registration, remote calls, scopes, code mode, consent, push notifications,
 graceful shutdown, and health checks. It embeds the
 [tool schemas](crates/aft-subc/src/subc_tool_schemas.json) and
 [tool presets](crates/aft-subc/src/subc_tool_presets.json).
-`aft-subc` depends on `aft-tools`, not the reverse. Daemon tests that need
-handler fixtures use `aft-tools/test-support`. See the
+`aft-subc` depends on `aft-tools`, not the reverse. See the
 [boundary inventory](crates/aft-tools/BOUNDARY.md) for shared interfaces and test
 fixtures.
 
@@ -82,8 +81,8 @@ The engine keeps these runtime modules and re-exports the area implementations
 at their existing `aft_engine::` paths:
 
 - Lifecycle and state: `config_live/`, `database_open/`, `db/`,
-  `runtime_drain/`, `status_snapshot.rs`, `runtime_registry.rs` and
-  `engram_catalog.rs` (the ENGRAM backup catalog).
+  `runtime_drain/`, `status_snapshot.rs`, `runtime_registry.rs`,
+  `stale_storage.rs` and `engram_catalog.rs` (the ENGRAM backup catalog).
 - Per-project wiring: `context_index_host.rs` and `context_shell_host.rs` adapt
   the runtime for the index and shell crates; `bash_rewrite/` dispatches
   rewrites, `bash_changed_files.rs` connects shell changes to file watchers, and
@@ -92,10 +91,7 @@ at their existing `aft_engine::` paths:
   `page_collect/` builds page snapshots, and `lsp_install/` runs the language server install
   coordinator.
 
-The engine tests composed area behavior. Dependency-direction and source-input
-checks live in `crates/aft-engine/checks/`. Upper-crate tests reach engine
-fixtures through `aft_engine::test_bridge` with the `test-support` feature. The
-engine does not depend on the facade, tools, or daemon crates.
+Dependency-direction and source-input checks live in `crates/aft-engine/checks/`.
 
 ## Area crates
 

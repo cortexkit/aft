@@ -3,8 +3,8 @@ use crate::bash_background::registry::remote::fixture::*;
 use crate::bash_background::{HardKill, TaskSlot};
 use crate::exec_remote::types::{NAMED_IGNORED_FILES_CAPABILITY, SUBMISSION_KEY_CAPABILITY};
 use crate::exec_remote::wire_fixture::{daemon_with_capabilities, Daemon, Script};
+use aft_base::test_links::{link_dir, link_file, RealPath};
 use serde_json::json;
-use std::os::unix::fs::symlink;
 
 async fn runner(script: Script, supports_ignored: bool) -> Daemon {
     let mut claims = vec!["exec-remote/v1", SUBMISSION_KEY_CAPABILITY];
@@ -67,13 +67,13 @@ async fn worktree_include_reports_credentials_symlinks_and_both_caps() {
         fs::write(root.join("ignored").join(path), "test data").unwrap();
     }
     fs::write(dir.path().join("outside.txt"), "outside checkout").unwrap();
-    symlink(
+    link_file(
         dir.path().join("outside.txt"),
         root.join("ignored/outside-link"),
     )
     .unwrap();
-    symlink(dir.path(), root.join("ignored/outside-dir")).unwrap();
-    symlink(
+    link_dir(dir.path(), root.join("ignored/outside-dir")).unwrap();
+    link_file(
         root.join("ignored/input.txt"),
         root.join("ignored/local-link"),
     )
@@ -110,6 +110,8 @@ async fn worktree_include_reports_credentials_symlinks_and_both_caps() {
     }
 }
 
+// Windows allows no colon in a file name.
+#[cfg(unix)]
 #[test]
 fn worktree_include_skips_paths_starting_with_a_colon() {
     let dir = tempfile::tempdir().unwrap();
@@ -156,7 +158,7 @@ fn worktree_include_resolves_checkout_reached_through_symlinked_parent() {
     git_fixture(&root);
     install_list(&root, "ignored/\n");
     let alias = dir.path().join("alias");
-    symlink(&parent, &alias).unwrap();
+    link_dir(&parent, &alias).unwrap();
     let checkout = alias.join("repo");
 
     let inputs = select(&checkout);
@@ -168,7 +170,7 @@ fn worktree_include_resolves_checkout_reached_through_symlinked_parent() {
 
     let list_target = dir.path().join("other-list");
     fs::rename(root.join(LIST), &list_target).unwrap();
-    symlink(list_target, root.join(LIST)).unwrap();
+    link_file(list_target, root.join(LIST)).unwrap();
     let inputs = select(&checkout);
     assert!(inputs.paths.is_empty());
     assert_eq!(
@@ -251,7 +253,7 @@ async fn worktree_include_uses_linked_checkout_root_not_repository_or_cwd() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0]["workspace_key"],
-        json!(linked.canonicalize().unwrap())
+        json!(linked.real_path().unwrap())
     );
     // The request preserves the supplied cwd spelling after checking containment.
     assert_eq!(requests[0]["cwd"], json!(cwd));

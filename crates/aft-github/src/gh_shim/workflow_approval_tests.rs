@@ -163,7 +163,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(version: u64, declares_approval: bool) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_text = home.path().to_str().unwrap();
@@ -188,19 +188,7 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let mut manifest = v23_tests::manifest();
-        manifest.bindings.clear();
-        manifest.manifest_version = version;
-        if declares_approval {
-            let additions: Value = serde_json::from_str(include_str!(
-                "../../../aft/tests/fixtures/gh_shim/v30-additions.json"
-            ))
-            .unwrap();
-            manifest.api_rules.extend(
-                serde_json::from_value::<Vec<ApiRule>>(additions["api_rules"].clone()).unwrap(),
-            );
-        }
-        tests::write_signed_manifest(&paths, manifest, unix_seconds());
+        tests::connect_no_bot(&paths);
         Self {
             paths,
             _env: env,
@@ -259,7 +247,7 @@ impl Fixture {
 
 #[test]
 fn endpoint_placeholders_are_refused_only_on_api_writes() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for placeholder in [
         "{owner}", "{repo}", "{branch}", ":owner", ":repo", ":branch",
     ] {
@@ -287,7 +275,7 @@ fn endpoint_placeholders_are_refused_only_on_api_writes() {
 
 #[test]
 fn writes_refuse_url_components_in_gh_host_and_hostname() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for host in [
         "api.github.com/repos/test-org/unbound/actions/runs/42/approve#",
         "api.github.com/graphql#",
@@ -340,7 +328,7 @@ fn writes_refuse_url_components_in_gh_host_and_hostname() {
 
 #[test]
 fn native_reads_require_a_bare_gh_host_without_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", None);
     let _host = Env::set("GH_HOST", Some("example.com/path"));
     for args in [&["repo", "view", "example/project"][..], &["api", "user"]] {
@@ -356,7 +344,7 @@ fn native_reads_require_a_bare_gh_host_without_bypass() {
 #[test]
 fn preflight_reads_require_a_bare_gh_host() {
     use std::time::{Duration, Instant};
-    let _fixture = Fixture::new(30, true);
+    let _fixture = Fixture::new();
     let _host = Env::set("GH_HOST", Some("example.com/path"));
     let (result, reads) = rename_guard::with_test_preflight_runner(
         |_| Ok("{}".into()),
@@ -377,7 +365,7 @@ fn preflight_reads_require_a_bare_gh_host() {
 
 #[test]
 fn noncanonical_graphql_endpoints_are_refused() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for endpoint in [
         "graphql.json",
         "api/GraphQL.json",
@@ -394,7 +382,7 @@ fn noncanonical_graphql_endpoints_are_refused() {
 
 #[test]
 fn actions_runner_group_writes_on_numeric_organizations_are_refused_under_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let endpoint = "organizations/123/actions/runner-groups/4";
     fixture.refuses(
         &["api", "-XPATCH", endpoint, "-f", "name=fixture"],
@@ -414,7 +402,7 @@ fn actions_runner_group_writes_on_numeric_organizations_are_refused_under_bypass
 
 #[test]
 fn actions_runner_and_policy_writes_are_refused_under_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for endpoint in [
         "orgs/example/actions/runner-groups",
         "repos/example/project/actions/permissions",
@@ -440,7 +428,7 @@ fn actions_runner_and_policy_writes_are_refused_under_bypass() {
 #[cfg(not(windows))]
 #[test]
 fn approval_ignores_schedule_only_self_hosted_workflows() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let caller = "on: pull_request\njobs: {unit: {uses: ./.github/workflows/unit.yml}}";
     let mut upstream = replies("pull_request", "action_required", Ok(caller));
     upstream.bind(
@@ -465,7 +453,7 @@ fn approval_ignores_schedule_only_self_hosted_workflows() {
 #[cfg(not(windows))]
 #[test]
 fn approval_checks_workflows_not_named_by_held_runs_at_each_revision() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (repository, sha) in [(FORK_REPO, HEAD), (BASE_REPO, MERGE)] {
         let mut upstream = replies("pull_request", "action_required", Ok(LOCAL_CALL));
         upstream.bind(LOCAL_CALL, &[("unit.yml", HOSTED)]);
@@ -485,7 +473,7 @@ fn approval_checks_workflows_not_named_by_held_runs_at_each_revision() {
 #[cfg(not(windows))]
 #[test]
 fn approval_checks_extra_roots_with_mixed_or_uninspectable_triggers() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for source in [
         "on: [workflow_dispatch, issue_comment]\njobs: {unit: {runs-on: self-hosted}}",
         "on: {workflow_dispatch: {}, future_event: {}}\njobs: {unit: {runs-on: self-hosted}}",
@@ -509,7 +497,7 @@ fn approval_checks_extra_roots_with_mixed_or_uninspectable_triggers() {
 #[cfg(not(windows))]
 #[test]
 fn approval_refuses_an_unverifiable_workflow_directory() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let complete_entry =
         json!({"name": "ci.yml", "path": ".github/workflows/ci.yml", "type": "file"});
     for (listing, reason) in [
@@ -540,7 +528,7 @@ fn approval_refuses_an_unverifiable_workflow_directory() {
 
 #[test]
 fn undecodable_api_write_endpoints_refuse_before_native_dispatch() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for value in [
         "repos/test-org/unbound/actions/runs/42/%FF/../approve",
         "user/repos?value=%FF",
@@ -558,7 +546,7 @@ fn undecodable_api_write_endpoints_refuse_before_native_dispatch() {
 
 #[test]
 fn api_write_payload_percent_signs_are_literal() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let endpoint = "repos/o/r/issues/comments/123";
     for args in [
         ["api", "-XPATCH", endpoint, "-f", "body=100% complete"],
@@ -588,7 +576,7 @@ fn api_write_payload_percent_signs_are_literal() {
 #[test]
 fn non_utf8_api_write_arguments_refuse_before_native_dispatch() {
     use std::os::unix::ffi::OsStringExt;
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let bad = OsString::from_vec(vec![0xff]);
     for args in [
         vec!["api".into(), "-XPOST".into(), bad.clone()],
@@ -616,7 +604,7 @@ fn non_utf8_api_write_arguments_refuse_before_native_dispatch() {
 
 #[test]
 fn action_operation_suffixes_are_not_forwarded_unchecked() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     fixture.refuses(
         &[
             "api",
@@ -661,7 +649,7 @@ fn native_guard_rejects_even_canonical_approval_without_a_seal() {
 
 #[test]
 fn operator_bypass_never_executes_aliases_or_extensions() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let config = fixture._home.path().join("gh");
     std::fs::create_dir(&config).unwrap();
     let file = config.join("config.yml");
@@ -718,7 +706,7 @@ fn operator_bypass_never_executes_aliases_or_extensions() {
 
 #[test]
 fn operator_bypass_refuses_changes_to_the_disposable_gh_config() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for args in [
         &["alias", "set", "hello", "status"][..],
         &["config", "set", "pager", "less"],
@@ -759,7 +747,7 @@ const LEADING_API_FLAGS: &[&[&str]] = &[
 
 #[test]
 fn leading_options_cannot_hide_approval_or_rerun() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for leading in LEADING_API_FLAGS {
         let approve = with_api_endpoint(leading, ENDPOINT);
         fixture.refuses(
@@ -798,7 +786,7 @@ fn assert_rerun_refused(fixture: &Fixture, raw: &[&str], reason: &str) {
 
 #[test]
 fn repository_id_aliases_cannot_hide_approval_or_rerun() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let reason = "numeric /repositories/ID aliases are not accepted";
     for endpoint in [
         "/repositories/123/actions/runs/42/approve",
@@ -828,7 +816,7 @@ fn repository_id_aliases_cannot_hide_approval_or_rerun() {
 
 #[test]
 fn check_rerequest_endpoints_are_refused_before_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for endpoint in [
         "repos/test-org/unbound/check-suites/21/rerequest",
         "/repos/test-org/unbound/check-runs/12/rerequest",
@@ -853,7 +841,7 @@ fn check_rerequest_endpoints_are_refused_before_bypass() {
 
 #[test]
 fn graphql_check_mutations_are_refused_before_native_dispatch() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         vec!["api", "graphql", "-f", "query=mutation { rerequestCheckSuite(input:{checkSuiteId:\"X\"}) { clientMutationId } }"],
         vec!["api", "/graphql", "--field=query=mutation { alias: rerequestCheckRun(input:{checkRunId:\"X\"}) { clientMutationId } }"],
@@ -871,7 +859,7 @@ fn graphql_check_mutations_are_refused_before_native_dispatch() {
 
 #[test]
 fn uninspectable_graphql_is_refused_before_native_dispatch() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         vec!["api", "graphql", "--input", "body.json"],
         vec!["api", "graphql", "--input=-"],
@@ -931,7 +919,7 @@ fn uninspectable_graphql_is_refused_before_native_dispatch() {
 
 #[test]
 fn checks_reads_and_unrelated_inline_graphql_keep_existing_policy() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         vec!["api", "repos/test-org/unbound/check-runs/12", "--jq", "graphql"],
         vec!["api", "graphql", "-f", "query={ viewer { login } }"],
@@ -949,11 +937,10 @@ fn checks_reads_and_unrelated_inline_graphql_keep_existing_policy() {
     }
 }
 
-// Manifest version 30 declares fork-run approval for macOS and Linux only.
 #[cfg(not(windows))]
 #[test]
 fn hosted_workflow_is_checked_at_the_fork_head_and_audited_before_post() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let events = [
         "pull_request",
         "pull_request_review",
@@ -993,7 +980,7 @@ fn hosted_workflow_is_checked_at_the_fork_head_and_audited_before_post() {
 #[cfg(not(windows))]
 #[test]
 fn unsafe_workflow_refuses_even_for_an_unbound_operator_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (workflow, reason) in [
         (
             "jobs: {smoke: {runs-on: [ubuntu-latest, self-hosted]}}",
@@ -1044,7 +1031,7 @@ fn unsafe_workflow_refuses_even_for_an_unbound_operator_bypass() {
 #[cfg(not(windows))]
 #[test]
 fn missing_workflow_wrong_event_and_wrong_status_refuse_before_post() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (upstream, reads, reason) in [
         (
             replies("pull_request", "action_required", Err("404")),
@@ -1077,20 +1064,20 @@ fn missing_workflow_wrong_event_and_wrong_status_refuse_before_post() {
 }
 
 #[test]
-fn older_or_undeclared_manifest_refuses_before_reads() {
-    for (version, declares_approval) in [(29, false), (29, true), (30, false)] {
-        Fixture::new(version, declares_approval).refuses(
-            &["api", "--method", "POST", ENDPOINT],
-            replies("pull_request", "action_required", Ok(HOSTED)),
-            0,
-            &format!("is not declared in manifest {version}"),
-        );
-    }
+fn a_list_without_the_approval_refuses_before_reads() {
+    let fixture = Fixture::new();
+    let _other = command_list::OtherVersionForTest::with(workflow_approval::PATH_GLOB, None);
+    fixture.refuses(
+        &["api", "--method", "POST", ENDPOINT],
+        replies("pull_request", "action_required", Ok(HOSTED)),
+        0,
+        "is not in AFT's list of GitHub commands for bots",
+    );
 }
 
 #[test]
 fn approval_cannot_override_the_checked_endpoint_or_host() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for raw in [
         vec![
             "api",
@@ -1125,10 +1112,9 @@ fn approval_cannot_override_the_checked_endpoint_or_host() {
     );
 }
 
-#[cfg(not(windows))]
 #[test]
 fn approval_requires_the_operator_bypass_and_no_bot_credentials() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let raw = ["api", "-XPOST", ENDPOINT];
     {
         let _bypass = Env::set("GH_SHIM_BYPASS", None);
@@ -1148,24 +1134,12 @@ fn approval_requires_the_operator_bypass_and_no_bot_credentials() {
     );
 }
 
-#[cfg(windows)]
-#[test]
-fn windows_refuses_fork_run_approval_as_unclassified_before_preflight() {
-    let fixture = Fixture::new(30, true);
-    fixture.refuses(
-        &["api", "-XPOST", ENDPOINT],
-        replies("pull_request", "action_required", Ok(HOSTED)),
-        0,
-        "gh_shim_unclassified: api POST /repos/test-org/unbound/actions/runs/42/approve is not declared in manifest 30",
-    );
-}
-
 // GitHub lists a held fork run as status "completed", conclusion
 // "action_required" (seen on PR #1370's runs on 30 Nov 2026).
 #[cfg(not(windows))]
 #[test]
 fn a_completed_run_held_for_approval_is_approved() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let mut upstream = completed_replies("action_required", Ok(LOCAL_CALL));
     upstream.bind(LOCAL_CALL, &[("unit.yml", HOSTED)]);
     let (status, reads, lines) =
@@ -1176,7 +1150,7 @@ fn a_completed_run_held_for_approval_is_approved() {
 #[cfg(not(windows))]
 #[test]
 fn nested_local_workflows_prove_matrix_and_literal_runner_labels() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let mut upstream = completed_replies("action_required", Ok(LOCAL_CALL));
     upstream.bind(
         LOCAL_CALL,
@@ -1208,7 +1182,7 @@ fn nested_local_workflows_prove_matrix_and_literal_runner_labels() {
 #[cfg(not(windows))]
 #[test]
 fn local_workflow_runner_is_checked_in_both_the_fork_and_executed_revision() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (repo, sha, reads, revision) in [
         (FORK_REPO, HEAD, 3, "head commit"),
         (BASE_REPO, MERGE, 8, "executed merge commit"),
@@ -1231,7 +1205,7 @@ fn local_workflow_runner_is_checked_in_both_the_fork_and_executed_revision() {
 #[cfg(not(windows))]
 #[test]
 fn matrix_and_conditional_expressions_refuse_if_any_value_cannot_be_proven_hosted() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (source, reason) in [
         ("jobs:\n  smoke:\n    runs-on: ${{ inputs.runner }}", "uses an expression in runs-on"),
         ("jobs:\n  smoke:\n    runs-on: ${{ fromJSON(needs.setup.outputs.runners) }}", "uses an expression in runs-on"),
@@ -1251,7 +1225,7 @@ fn matrix_and_conditional_expressions_refuse_if_any_value_cannot_be_proven_hoste
 #[cfg(not(windows))]
 #[test]
 fn local_workflow_cycle_is_refused_before_reading_the_caller_again() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let mut upstream = replies("pull_request", "action_required", Ok(LOCAL_CALL));
     upstream.workflow(
         FORK_REPO,
@@ -1270,7 +1244,7 @@ fn local_workflow_cycle_is_refused_before_reading_the_caller_again() {
 #[cfg(not(windows))]
 #[test]
 fn reusable_workflow_depth_is_bounded() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let mut upstream = replies("pull_request", "action_required", Ok(LOCAL_CALL));
     for (name, source) in [
         (
@@ -1303,7 +1277,7 @@ fn reusable_workflow_depth_is_bounded() {
 #[cfg(not(windows))]
 #[test]
 fn unbound_executed_revision_never_falls_back_to_the_fork_head() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (edit, reads, reason) in [
         (0, 3, "do not identify an immutable executed pull request merge commit"),
         (1, 3, "unbound reusable workflow"),
@@ -1341,7 +1315,7 @@ mod audit_regressions {
 
     #[test]
     fn inconsistent_recorded_workflow_revisions_refuse() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let caller = "jobs: {unit: {uses: ./.github/workflows/unit.yml}, other: {uses: ./.github/workflows/other.yml}}";
         for (case, reason) in [
             ("sha", "reusable workflows disagree on the revision"),
@@ -1379,7 +1353,7 @@ mod audit_regressions {
 
     #[test]
     fn run_merge_and_pull_metadata_must_all_agree() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for (case, reads, reason) in [
             ("run id", 1, "returned run ID does not match run 42"),
             ("merge sha", 4, "different merge SHA"),
@@ -1434,7 +1408,7 @@ mod audit_regressions {
 
     #[test]
     fn empty_run_pr_associations_still_allow_approval_when_pr_read_binds_head() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let mut upstream = bound();
         upstream.run["pull_requests"] = json!([]);
         let (status, reads, lines) = fixture.run(APPROVE, upstream, |args| {
@@ -1456,7 +1430,7 @@ mod audit_regressions {
 
     #[test]
     fn merge_first_parent_at_pr_base_tip_needs_no_history_comparison() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let mut upstream = bound();
         upstream.commit["parents"][0]["sha"] = json!(BASE_TIP);
         let (status, reads, lines) = fixture.run(APPROVE, upstream, |args| {
@@ -1478,7 +1452,7 @@ mod audit_regressions {
 
     #[test]
     fn uninspectable_yaml_refuses_on_the_executed_merge_commit() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for (workflow, reason) in [
             ("jobs: {smoke: {runs-on: &label ubuntu-latest}}", "job \"smoke\" does not specify an inspectable runs-on"),
             ("name: &label ubuntu-latest\njobs: {smoke: {runs-on: *label}}", "job \"smoke\" does not specify an inspectable runs-on"),
@@ -1503,7 +1477,7 @@ mod audit_regressions {
 
     #[test]
     fn another_held_run_cannot_escape_the_workflow_check() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let upstream = |source| {
             let mut reply = bound();
             let mut sibling = reply.run.clone();
@@ -1542,7 +1516,7 @@ mod audit_regressions {
 
     #[test]
     fn incomplete_held_listing_refuses_before_inventory() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for (count, ids, reason) in [
             (
                 2,
@@ -1576,7 +1550,7 @@ mod audit_regressions {
 
     #[test]
     fn repo_inventory_checks_later_pages_and_every_requested_label() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let upstream = |last_labels: &[&str]| {
             let mut reply = bound();
             let requested = "jobs: {smoke: {runs-on: [ubuntu-latest, macos-26]}}";
@@ -1602,7 +1576,7 @@ mod audit_regressions {
 
     #[test]
     fn eligible_group_runner_is_checked_even_if_not_in_the_org_list() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let mut reply = bound();
         reply.api.insert(
             ORG_GROUPS.into(),
@@ -1622,7 +1596,7 @@ mod audit_regressions {
 
     #[test]
     fn unreadable_or_incomplete_inventory_refuses() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for (endpoint, reads, response) in [
             (REPO_RUNNERS, 12, Err("permission denied")),
             (
@@ -1650,7 +1624,7 @@ mod audit_regressions {
 
     #[test]
     fn fork_reruns_never_reach_the_native_delegate() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for (raw, expected_reads) in [
             (vec!["run", "rerun", "42", "--repo", BASE_REPO], 2),
             (vec!["run", "rerun", "--job", "11"], 3),
@@ -1702,7 +1676,7 @@ mod audit_regressions {
 
     #[test]
     fn same_repo_rerun_uses_the_checked_repository_and_preserves_flags() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         let mut reply = bound();
         reply.run["head_repository"]["full_name"] = json!(BASE_REPO);
         let (status, reads, lines) = fixture.run(
@@ -1729,7 +1703,7 @@ mod audit_regressions {
 
     #[test]
     fn rerun_cannot_change_a_configured_enterprise_host_to_github_dot_com() {
-        let fixture = Fixture::new(30, true);
+        let fixture = Fixture::new();
         for raw in [
             vec!["run", "rerun", "42", "--repo", BASE_REPO],
             vec![

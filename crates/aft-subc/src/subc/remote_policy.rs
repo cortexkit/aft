@@ -348,6 +348,7 @@ fn catalog_inner(
     let render = |request, runon, confined| {
         let mut head = tool_provider::HeadSettings::from_config(&ctx.config());
         head.local_secrets = local_secrets_for_catalog(ctx, identity, &preset)?;
+        head.saved_outputs = identity.saved_output_route().is_some();
         head.escape_sandbox = catalog_preset == default_catalog_preset(identity)
             && super::consent::sandbox_escape::offered(ctx, identity);
         // A runner head's hashline catalog needs a record to decode later edits.
@@ -650,9 +651,6 @@ fn catalog_runon_policy(
     project_off: bool,
     preview: Option<&crate::exec_remote::FrozenParams>,
 ) -> Result<(), &'static str> {
-    if !cfg!(unix) {
-        return Err("platform");
-    }
     if project_off {
         return Err("project_off");
     }
@@ -936,6 +934,8 @@ pub(super) fn with_call_policy<R>(
     args: Value,
     run: impl FnOnce(Value) -> R,
 ) -> Result<R, Response> {
+    // The checks before the tool look paths up as well.
+    let _shares = ctx.network_share_guard(id);
     if name == "bash" && args.get("sudo").is_some() {
         let enabled = local_secrets_for_catalog(ctx, identity, "worker")
             .map_err(|error| Response::error(id, &error.code, error.message))?;
@@ -949,12 +949,33 @@ pub(super) fn with_call_policy<R>(
         .map_err(|error| Response::error(id, &error.code, error.message))?;
     if confined {
         crate::context::confinement::with_root(ctx, id, || {
+            let _saved_output = confined_saved_output(ctx, id, name, &args)?;
             crate::context::confinement::preflight(ctx, id, &identity.session, &args)?;
             Ok(run(args))
         })
     } else {
         Ok(run(args))
     }
+}
+
+/// Let the path checks of a confined `read` or `grep` pass the one file it
+/// names, if a runner saved the whole text of this session's own tool result
+/// there. That file isn't part of the project, but it holds nothing that the
+/// session wasn't already given.
+fn confined_saved_output(
+    ctx: &AppContext,
+    id: &str,
+    name: &str,
+    args: &Value,
+) -> Result<Option<crate::context::OpenSavedOutput>, Response> {
+    if !matches!(confined_tool(name), Some("read" | "grep")) {
+        return Ok(None);
+    }
+    // A location in any other form is judged by the usual checks.
+    crate::context::confinement::locations(args)
+        .find_map(Value::as_str)
+        .and_then(|path| ctx.open_saved_output(id, Path::new(path)))
+        .transpose()
 }
 
 /// Where a bash call's remote-run policy comes from.
@@ -1018,7 +1039,6 @@ pub(super) fn lookup(
             let config = ctx.config();
             config.remote_exec.enabled.then(|| {
                 let connection_file = connection_file(ctx);
-                #[cfg(unix)]
                 let refresh_workdir_folders = (|| {
                     Some(super::project_folders::runon::for_project(
                         connection_file.clone()?,
@@ -1050,7 +1070,6 @@ pub(super) fn lookup(
                     } else {
                         Vec::new()
                     },
-                    #[cfg(unix)]
                     refresh_workdir_folders,
                 }
             })
@@ -1071,7 +1090,6 @@ pub(super) fn lookup(
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
-                #[cfg(unix)]
                 refresh_workdir_folders: None,
             })
         }

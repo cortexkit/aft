@@ -73,18 +73,50 @@ pub(super) mod opener;
 /// every byte outside a token is a blank or a safe line continuation.
 pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     let mut copy = command.to_owned();
+    let mut lookups = Vec::new();
     loop {
-        let tree = parse_uncut(command, &copy)?;
-        let cuts: Vec<_> = preorder(tree.root_node())
-            .into_iter()
-            .filter(|node| cuts_word(*node))
+        let tree = parse_uncut(&copy)?;
+        if super::scan_limit::expired() {
+            return None;
+        }
+        let nodes = preorder(tree.root_node());
+        let cuts: Vec<_> = nodes
+            .iter()
+            .filter(|node| cuts_word(**node))
             .map(|node| node.start_byte())
             .collect();
-        if cuts.is_empty() {
-            return Some(tree);
+        let joins: Vec<_> = if copy.contains('\n') {
+            let heredocs = heredoc_ranges(&nodes);
+            nodes
+                .iter()
+                .flat_map(|node| joined_lines(*node, &copy))
+                .filter(|&at| !belongs_to_heredoc(&copy, &heredocs, at))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if cuts.is_empty() && joins.is_empty() {
+            return lookups
+                .iter()
+                .all(|lookup| is_lookup(&tree, lookup))
+                .then_some(tree);
+        }
+        // Each repair takes a newline, a `\`, a digit or `?` as a name, or a
+        // byte behind a name out of the copy and puts none back, so the loop
+        // ends.
+        for at in joins {
+            copy.replace_range(at..at + 1, ";");
         }
         for at in cuts {
-            // Each repair takes a `\` out of the copy, so the loop ends.
+            if copy[..at].ends_with('$') {
+                let (lookup, repair) = cut_lookup(&copy, at)?;
+                match repair {
+                    LookupRepair::Name => copy.replace_range(at..at + 1, "n"),
+                    LookupRepair::TextBehind => copy.replace_range(lookup.end..lookup.end + 1, "%"),
+                }
+                lookups.push(lookup);
+                continue;
+            }
             let escaped = copy[at..].strip_prefix('\\')?.chars().next()?;
             let length = 1 + escaped.len_utf8();
             if escaped == '\n' {
@@ -95,15 +127,113 @@ pub(super) fn parse_checked(command: &str) -> Option<Tree> {
     }
 }
 
-/// [`parse_checked`] for a `copy` of `command` with some bytes replaced, which
-/// may still have words cut in two.
-fn parse_uncut(command: &str, copy: &str) -> Option<Tree> {
-    use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
-    if copy != command {
-        let tree = parse_heredocs_checked(copy, &[])?;
-        return (every_byte_parsed(copy, &tree) && token_boundaries_match(copy, &tree))
-            .then_some(tree);
+/// The newlines that `node`, a simple command, holds between its words. The
+/// shell ends the command at the first of them. After a pipeline of three or
+/// more stages the grammar reads on, and takes the next line's command for
+/// arguments. With `;` in place of the newline it reads two commands.
+fn joined_lines(node: Node<'_>, source: &str) -> Vec<usize> {
+    if node.kind() != "command" {
+        return Vec::new();
     }
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    children
+        .windows(2)
+        .filter(|pair| pair[0].kind() != "comment")
+        .filter_map(|pair| {
+            let gap = source.get(pair[0].end_byte()..pair[1].start_byte())?;
+            // Anything but blanks before the newline may be a `\` that
+            // joins the lines.
+            let blanks = gap.len() - gap.trim_start_matches([' ', '\t']).len();
+            gap[blanks..]
+                .starts_with('\n')
+                .then_some(pair[0].end_byte() + blanks)
+        })
+        .collect()
+}
+
+/// From the operator to the terminator of each heredoc in the tree, in order.
+fn heredoc_ranges(nodes: &[Node<'_>]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<_> = nodes
+        .iter()
+        .filter(|node| node.kind() == "heredoc_redirect")
+        .map(|node| node.byte_range())
+        .collect();
+    ranges.sort_by_key(|range| range.start);
+    ranges
+}
+
+/// Whether the newline at `at` ends a line that opens a heredoc, so that the
+/// body starts behind it, or stands in a heredoc or right behind its
+/// terminator.
+fn belongs_to_heredoc(source: &str, heredocs: &[std::ops::Range<usize>], at: usize) -> bool {
+    let line = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let opened_before = heredocs.partition_point(|heredoc| heredoc.start <= at);
+    // Heredocs don't overlap in part: they stand apart or one in the other.
+    heredocs[..opened_before]
+        .iter()
+        .any(|heredoc| heredoc.start >= line || at <= heredoc.end)
+}
+
+/// What makes the grammar read a lookup that it cut from its word as part of
+/// that word.
+enum LookupRepair {
+    /// A letter in place of a digit or `?`.
+    Name,
+    /// `%` in place of the byte behind the name.
+    TextBehind,
+}
+
+/// The `$name` whose name starts at `at`, and its repair. After another
+/// expansion in the same word the grammar ends the word at this `$` when the
+/// name is a digit or `?`, or when plain text follows the name: it reads
+/// `name.log` as the next word.
+fn cut_lookup(source: &str, at: usize) -> Option<(std::ops::Range<usize>, LookupRepair)> {
+    let bytes = source.as_bytes();
+    // `$$` is a lookup of its own, and `\$` is text.
+    if at < 2 || matches!(bytes[at - 2], b'$' | b'\\') {
+        return None;
+    }
+    // The shell takes one digit only: `$12` is `$1` and the text `2`. With a
+    // letter for the digit the grammar reads one name there, and `is_lookup`
+    // refuses that tree.
+    if bytes[at].is_ascii_digit() || bytes[at] == b'?' {
+        return Some((at - 1..at + 1, LookupRepair::Name));
+    }
+    let name = bytes[at..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+        .count();
+    let end = at + name;
+    let is_text = matches!(
+        bytes.get(end),
+        Some(
+            b'.' | b'/'
+                | b'-'
+                | b':'
+                | b','
+                | b'@'
+                | b'+'
+                | b'='
+                | b'*'
+                | b'?'
+                | b'~'
+                | b'!'
+                | b'^'
+        )
+    );
+    (name > 0 && is_text).then_some((at - 1..end, LookupRepair::TextBehind))
+}
+
+fn is_lookup(tree: &Tree, range: &std::ops::Range<usize>) -> bool {
+    tree.root_node()
+        .descendant_for_byte_range(range.start, range.end)
+        .is_some_and(|node| node.kind() == "simple_expansion" && node.byte_range() == *range)
+}
+
+/// [`parse_checked`] for a tree that may still have words cut in two.
+fn parse_uncut(command: &str) -> Option<Tree> {
+    use super::parse_coverage::{dashes_before_redirects, every_byte_parsed};
     let mut tree = parse_heredocs_checked(command, &[])?;
     if !every_byte_parsed(command, &tree) {
         // A lone `-` argument before a redirect is the one dropped word the

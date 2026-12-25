@@ -1,7 +1,7 @@
 use super::*;
 use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+use aft_base::test_links::RealPath as _;
 #[cfg(test)]
-#[cfg(not(windows))]
 use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
 #[cfg(test)]
 use aft_engine::test_bridge::display_data::AppContextTestExt as _;
@@ -1161,7 +1161,7 @@ mod catalog_preset_tests {
                         .is_some();
                     assert_eq!(
                         runon,
-                        cfg!(unix) && head_enabled && worker_enabled == Some(true),
+                        head_enabled && worker_enabled == Some(true),
                         "head={head_enabled}, worker={worker_enabled:?}, kind={kind}"
                     );
                     assert_eq!(
@@ -1445,6 +1445,8 @@ fn catalog_before_runon_diagnostics(
             route.scope.as_ref(),
         );
     let config = ctx.config();
+    let mut head = tool_provider::HeadSettings::from_config(&crate::config::Config::default());
+    head.saved_outputs = route.saved_output_route().is_some();
     tool_provider::catalog_for_route_with_override(
         request,
         preset,
@@ -1453,14 +1455,13 @@ fn catalog_before_runon_diagnostics(
         (runon, config.revision_reads),
         config.bash.worker_wait_max_ms,
         (confined, custody),
-        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        head,
         None,
     )
     .unwrap()
     .answer
 }
 
-#[cfg(unix)]
 mod catalog_runon_log_tests {
     use super::*;
     use crate::subc::remote_builds_presence::{with_test_presence, Presence, REMOVAL_GRACE};
@@ -1501,8 +1502,7 @@ mod catalog_runon_log_tests {
             let preset = self.request["preset"].as_str().unwrap_or("head");
             // Preserve the pre-diagnostic predicate as an independent snapshot
             // oracle: logging must not change tools, descriptions or digests.
-            let offered = cfg!(unix)
-                && self.ctx.config().remote_exec.enabled
+            let offered = self.ctx.config().remote_exec.enabled
                 && !self.ctx.config().remote_exec.project_off
                 && matches!(self.route.trust, BindTrust::FirstParty)
                 && lookup(&self.ctx, &source(&self.route, Some(preset))).is_some_and(|launch| {
@@ -1961,36 +1961,6 @@ mod catalog_runon_log_tests {
     }
 }
 
-#[cfg(not(unix))]
-#[test]
-fn catalog_runon_log_platform_gate() {
-    let root = tempfile::tempdir().unwrap();
-    let storage = tempfile::tempdir().unwrap();
-    let ctx = context(root.path(), storage.path(), None);
-    let route = identity(root.path(), "catalog-diagnostic", 7, true);
-    let before =
-        catalog_before_runon_diagnostics(json!({"preset":"worker"}), &route, &ctx, false, false);
-    let (answer, lines) = crate::logging::capture_log_lines(|| {
-        catalog(
-            json!({"preset":"worker","params":{"remote_exec":{"enabled":true}}}),
-            &route,
-            &ctx,
-        )
-        .unwrap()
-    });
-    assert_eq!(answer, before, "agent-visible catalog changed");
-    let lines: Vec<_> = lines
-        .iter()
-        .filter(|line| line.contains("catalog runon:"))
-        .collect();
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].starts_with("INFO "), "{lines:?}");
-    assert!(
-        lines[0].contains("offered=false first_failed=platform"),
-        "{lines:?}"
-    );
-}
-
 #[test]
 fn worker_reply_deadlines_track_resolved_config_only() {
     let root = tempfile::tempdir().unwrap();
@@ -2101,7 +2071,6 @@ fn oversized_worker_cap_serves_catalog_without_reply_metadata() {
         .all(|t| t.get("reply").is_none()));
 }
 
-#[cfg(unix)]
 fn bash_catalog_entry(reply: &Value) -> &Value {
     reply["tools"]
         .as_array()
@@ -2111,7 +2080,6 @@ fn bash_catalog_entry(reply: &Value) -> &Value {
         .unwrap()
 }
 
-#[cfg(unix)]
 #[test]
 fn sessions_without_remote_execution_omit_runon_and_guidance() {
     let root = tempfile::tempdir().unwrap();
@@ -2140,7 +2108,6 @@ fn sessions_without_remote_execution_omit_runon_and_guidance() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn safety_switch_hides_runon_without_disabling_the_persisted_old_prefix_plan() {
     let root = tempfile::tempdir().unwrap();
@@ -2163,7 +2130,6 @@ fn safety_switch_hides_runon_without_disabling_the_persisted_old_prefix_plan() {
     ));
 }
 
-#[cfg(unix)]
 #[test]
 fn enabled_worker_sessions_offer_runon_and_guidance_from_the_persisted_plan() {
     let root = tempfile::tempdir().unwrap();
@@ -2193,7 +2159,6 @@ fn enabled_worker_sessions_offer_runon_and_guidance_from_the_persisted_plan() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn exec_remote_catalog_params_survive_long_idle_rebind() {
     let root = tempfile::tempdir().unwrap();
@@ -2221,7 +2186,6 @@ fn exec_remote_catalog_params_survive_long_idle_rebind() {
     assert_eq!(routed.requested_vcpus, Some(4));
 }
 
-#[cfg(unix)]
 #[test]
 fn exec_remote_catalog_params_survive_root_reclaim_and_rebind() {
     let root = tempfile::tempdir().unwrap();
@@ -2282,7 +2246,6 @@ fn exec_remote_catalog_params_survive_root_reclaim_and_rebind() {
     std::fs::remove_dir(&root_path).unwrap();
 }
 
-#[cfg(unix)]
 #[test]
 fn enabled_head_sessions_offer_runon_and_guidance_from_user_config() {
     let root = tempfile::tempdir().unwrap();
@@ -2316,7 +2279,6 @@ fn enabled_head_sessions_offer_runon_and_guidance_from_user_config() {
         .is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
     let root = tempfile::tempdir().unwrap();
@@ -2405,7 +2367,6 @@ fn stamped_host_heads_keep_role_tools_and_user_remote_runner() {
     .is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn policy_checks_only_read_and_uses_are_noted_without_the_database_lock() {
     let root = tempfile::tempdir().unwrap();
@@ -2429,9 +2390,6 @@ fn policy_checks_only_read_and_uses_are_noted_without_the_database_lock() {
     assert_eq!(held.total_changes(), changes);
 }
 
-// Remote routing runs only on Unix; the plan fixtures carry Unix sibling paths,
-// which a Windows decode rightly rejects as not absolute.
-#[cfg(unix)]
 #[test]
 fn exec_remote_catalog_freezes_verbatim_plan_and_carries_rebound_epoch_only() {
     let root = tempfile::tempdir().unwrap();
@@ -2624,8 +2582,6 @@ fn exec_remote_catalog_paramless_and_unscoped_parity() {
         .contains("remote_exec"));
 }
 
-// Remote dispatch runs only on Unix.
-#[cfg(unix)]
 #[tokio::test]
 async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
     exercise_catalog_remote_bash(
@@ -2635,7 +2591,6 @@ async fn exec_remote_catalog_route_fetch_then_call_after_restart_routes() {
     .await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     use aft_base::dir_identity::dir_identity;
@@ -2647,7 +2602,7 @@ async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
     let root = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();
-    let external_root = external.path().canonicalize().unwrap();
+    let external_root = external.path().real_path().unwrap();
     let approved = external_root.join("approved");
     let storage = tempfile::tempdir().unwrap();
     init_remote_git_fixture(root.path());
@@ -2751,7 +2706,6 @@ async fn runon_reads_current_head_project_folders_but_worker_is_refused() {
     assert_eq!(runs[0]["repository_root"], json!(approved));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn runon_workdir_admits_fresh_project_folders_without_reconcile() {
     use aft_base::dir_identity::dir_identity;
@@ -2761,7 +2715,7 @@ async fn runon_workdir_admits_fresh_project_folders_without_reconcile() {
 
     let daemon = daemon_with_clients(Script::Plain, "exec-remote/v1", 4).await;
     let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().canonicalize().unwrap();
+    let base = temp.path().real_path().unwrap();
     let origin = base.join("origin");
     let added = base.join("added");
     let never_approved = base.join("never-approved");
@@ -2815,7 +2769,7 @@ async fn runon_workdir_admits_fresh_project_folders_without_reconcile() {
                         "projectId": "project-one", "name": "Project", "implicit": false, "refKind": "local",
                         "roots": [registered], "rootRecords": [{
                             "root": registered, "remotes": [], "identity": "bound", "incarnation": null,
-                            "fileId": format!("unix:{volume}:{index}"), "registrationEpoch": null,
+                            "fileId": format!("{}:{volume}:{index}", if cfg!(windows) { "windows" } else { "unix" }), "registrationEpoch": null,
                             "approval": {"state": state, "journalSeq": null},
                             "rootKey": {"kind": "label", "rootKey": "registered"}
                         }]
@@ -2881,7 +2835,6 @@ async fn runon_workdir_admits_fresh_project_folders_without_reconcile() {
     assert!(ctx.approved_project_folders(&head.session).is_empty());
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn runon_subc_executor_refusal_returns_error_without_local_spawn() {
     use aft_engine::test_bridge::bash_remote::remote_wire::Script;
@@ -2894,7 +2847,6 @@ async fn runon_subc_executor_refusal_returns_error_without_local_spawn() {
     }
 }
 
-#[cfg(unix)]
 async fn exercise_catalog_remote_bash(
     script: aft_engine::test_bridge::bash_remote::remote_wire::Script,
     refusal: Option<&str>,
@@ -3055,7 +3007,7 @@ async fn exercise_catalog_remote_bash(
         .1;
     assert_eq!(
         request["params"]["siblings"],
-        json!([root.path().canonicalize().unwrap()])
+        json!([root.path().real_path().unwrap()])
     );
 }
 
@@ -3119,7 +3071,6 @@ async fn exec_remote_module_loop_captures_its_authenticated_daemon_endpoint() {
     assert_eq!(app.subc_connection_file(), Some(endpoint));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
     for cancelled in [false, true] {
@@ -3139,7 +3090,8 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
         let task = registry
             .spawn_remote(
                 crate::bash_background::RemoteLaunch {
-                    explicit_runon: false,
+                    // Windows sends no command to a build server by itself.
+                    explicit_runon: cfg!(windows),
                     params: Default::default(),
                     connection_file: Some(daemon.connection().clone()),
                     harness: "runner".into(),
@@ -3151,7 +3103,6 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
                     configured_env_names: Vec::new(),
                     return_paths: Vec::new(),
                     approved_workdir_folders: Vec::new(),
-                    #[cfg(unix)]
                     refresh_workdir_folders: None,
                 },
                 crate::sandbox_spawn::SpawnPlan::Unsandboxed,
@@ -3266,7 +3217,6 @@ async fn exec_remote_scope_drain_detaches_but_explicit_cancel_kills() {
 
 /// Returns the reply sent by the module loop when a drain can no longer wait
 /// for a foreground call to finish.
-#[cfg(unix)]
 async fn drained_detached_body(
     registry: &crate::bash_background::BgTaskRegistry,
     root: &Path,
@@ -3315,7 +3265,6 @@ async fn drained_detached_body(
 /// The result on drain names the continuing build-server task: before the
 /// runner accepts the job, its inputs are still being captured; after, the
 /// result names the job ID and phase.
-#[cfg(unix)]
 #[tokio::test]
 async fn drained_remote_call_names_its_task_and_remote_job() {
     let daemon = aft_engine::test_bridge::bash_remote::remote_wire::daemon(
@@ -3342,7 +3291,6 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
                 configured_env_names: Vec::new(),
                 return_paths: Vec::new(),
                 approved_workdir_folders: Vec::new(),
-                #[cfg(unix)]
                 refresh_workdir_folders: None,
             },
             crate::sandbox_spawn::SpawnPlan::Unsandboxed,
@@ -3415,7 +3363,6 @@ async fn drained_remote_call_names_its_task_and_remote_job() {
         .unwrap();
 }
 
-#[cfg(unix)]
 fn init_remote_git_fixture(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
     let git = |args: &[&str]| {
@@ -3452,7 +3399,6 @@ fn bash_properties(answer: &Value, tool: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(unix)]
 #[test]
 fn head_worker_preflight_catalog_matches_worker_catalog() {
     let root = tempfile::tempdir().unwrap();
@@ -3553,7 +3499,6 @@ fn siblings_catalog_refuses_outside_checkout_and_dotdot_escape() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn siblings_catalog_refuses_symlink_to_outside_checkout() {
     let root = tempfile::tempdir().unwrap();
@@ -3561,7 +3506,7 @@ fn siblings_catalog_refuses_symlink_to_outside_checkout() {
     let storage = tempfile::tempdir().unwrap();
     std::fs::create_dir(outside.path().join(".git")).unwrap();
     let link = root.path().join("sibling");
-    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    aft_base::test_links::link_dir(outside.path(), &link).unwrap();
     let ctx = context(root.path(), storage.path(), None);
     let worker = identity(root.path(), "siblings-symlink", 7, true);
     ctx.update_config(|config| {
@@ -3842,10 +3787,9 @@ fn siblings_head_preflight_counts_the_plans_own_allow_paths() {
         &not_readable(&policy_path(&other)),
     );
     // A link inside the granted folder that resolves to a checkout outside it.
-    #[cfg(unix)]
     {
         let link = granted.join("link");
-        std::os::unix::fs::symlink(&other, &link).unwrap();
+        aft_base::test_links::link_dir(&other, &link).unwrap();
         assert_siblings_refused(
             catalog(plan(json!([link]), folder_grant), head, ctx),
             &not_readable(&policy_path(&other)),
@@ -3954,7 +3898,6 @@ fn sibling_plan(siblings: &[&Path], readable: &[&Path]) -> Value {
 /// schema read under the worker's own scope over core's connection. Broca
 /// then fetches under the worker's scope, and the worker submits a runon job
 /// naming the sibling.
-#[cfg(unix)]
 #[tokio::test]
 async fn siblings_pass_cores_launch_fetches_then_brocas_fetch_and_submit() {
     let daemon = aft_engine::test_bridge::bash_remote::remote_wire::daemon(
@@ -3995,7 +3938,7 @@ async fn siblings_pass_cores_launch_fetches_then_brocas_fetch_and_submit() {
         }));
     let run =
         crate::subc::straddling_tests::remote::submit_runon_for_test(ctx, launch, &daemon).await;
-    assert_eq!(run["siblings"], json!([sibling]));
+    assert_eq!(run["siblings"], json!([commons.real_path().unwrap()]));
 }
 
 /// The worker-scope fetches still refuse a sibling the plan's allow_paths
@@ -4025,7 +3968,10 @@ fn siblings_worker_scope_fetches_still_refuse_ungranted_plans() {
         // `other` is a checkout root outside every grant the head holds.
         (
             sibling_plan(&[&other], &[&other]),
-            refused("plan_param_refused", "allow_paths[0]: head_not_held".into()),
+            refused(
+                "plan_param_refused",
+                "allow_paths[0]: head_not_held. You don't have read access to this folder yourself, so you can't give it to a worker. Read something in it first. The person can then allow the folder on the permission card until your session ends. Then launch the worker again.".into(),
+            ),
         ),
     ];
     for (index, (plan, expected)) in cases.into_iter().enumerate() {
@@ -4191,7 +4137,7 @@ fn siblings_owner_waiver_covers_only_the_owner_carried_worker_fetch() {
             .validate_read_path_without_approval(
                 "core-read",
                 &core.session,
-                &commons.canonicalize().unwrap()
+                &commons.real_path().unwrap()
             )
             .is_err());
     }
@@ -4215,7 +4161,6 @@ fn siblings_owner_waiver_covers_only_the_owner_carried_worker_fetch() {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn siblings_submit_refuses_withdrawn_catalog_grant_before_daemon_contact() {
     use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
@@ -4316,7 +4261,6 @@ async fn siblings_submit_refuses_withdrawn_catalog_grant_before_daemon_contact()
         .is_empty());
 }
 
-#[cfg(unix)]
 #[test]
 fn siblings_unavailable_store_preserves_file_error_in_catalog_and_bash() {
     let fixture = SiblingGrantFixture::new("siblings-unavailable-head");
@@ -4389,7 +4333,6 @@ fn siblings_unavailable_store_preserves_file_error_in_catalog_and_bash() {
     assert_eq!(error.detail.as_ref(), expected.data.get("detail"));
 }
 
-#[cfg(unix)]
 #[test]
 fn worker_catalog_offers_runon_only_with_an_enabled_frozen_plan() {
     let root = tempfile::tempdir().unwrap();
@@ -4460,12 +4403,7 @@ fn new_plan_shape_decodes_and_its_default_demand_reaches_the_session() {
         &ctx,
     )
     .unwrap();
-    // A frozen plan is portable, but only Unix hosts can execute remote bash.
-    // Decoding and retaining the policy must not advertise an unusable argument.
-    #[cfg(unix)]
     assert!(bash_properties(&answer, "bash").contains(&"runon".to_string()));
-    #[cfg(not(unix))]
-    assert!(!bash_properties(&answer, "bash").contains(&"runon".to_string()));
     let policy = lookup(&ctx, &RemoteSource::Worker(key(&bind, Some("worker"))))
         .unwrap()
         .params
@@ -4502,7 +4440,6 @@ fn head_sessions_take_remote_runs_from_the_user_config_only() {
     assert!(lookup(&enabled, &RemoteSource::None).is_none());
 }
 
-#[cfg(unix)]
 #[test]
 fn remote_enabled_catalog_is_rendered_once_after_validation() {
     let root = tempfile::tempdir().unwrap();

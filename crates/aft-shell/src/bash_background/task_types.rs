@@ -83,7 +83,6 @@ pub struct BgTask {
     /// A remote worker thread is running for this task. At most one may run
     /// per task: `start_remote_worker` claims this flag before spawning one,
     /// and the worker clears it as its last step.
-    #[cfg(unix)]
     pub(crate) remote_worker_running: AtomicBool,
     pub(super) drain_reply: BashDrainReplyCache,
     /// Cache construction is serialized independently of task state: renderers
@@ -97,18 +96,13 @@ pub struct BgTask {
     pub(super) kill_settled: std::sync::Condvar,
     /// Notified when the first process-group check saves its result.
     pub(super) descendant_sample_saved: std::sync::Condvar,
-    #[cfg(unix)]
     pub(super) remote_cancel_notify: tokio::sync::Notify,
     /// Wakes the remote output loop when the task's cancel or stop state changes.
-    #[cfg(unix)]
     pub(super) remote_control: remote::stream_wait::ControlChanges,
-    #[cfg(unix)]
     pub(super) local_capture_command: std::sync::OnceLock<runon_capture::LocalCommand>,
-    #[cfg(unix)]
     pub(super) runon_copy_overlaps: Mutex<runon_capture::Overlaps>,
     /// Earlier calls of this build-server job's model step that it did not
     /// wait out, so its copy of the checkout may miss their changes.
-    #[cfg(unix)]
     pub(super) earlier_step_calls:
         std::sync::OnceLock<Vec<Arc<crate::bash_background::EarlierStepCall>>>,
     /// Harness namespace the task's aft.db row is keyed under: the harness of
@@ -126,7 +120,6 @@ pub struct BgTask {
 }
 
 impl BgTask {
-    #[cfg(unix)]
     pub(super) fn set_completion_secrets(
         &self,
         metadata: &mut PersistedTask,
@@ -141,7 +134,6 @@ impl BgTask {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(secrets.values);
     }
 
-    #[cfg(unix)]
     pub(super) fn set_remote_completion_environment(
         &self,
         metadata: &mut PersistedTask,
@@ -183,13 +175,11 @@ impl BgTask {
             job.revoke();
         }
         self.poll_artifacts.clear_preview();
-        #[cfg(unix)]
         self.finish_local_capture_command();
         if let Ok(mut terminal_at) = self.terminal_at.lock() {
             terminal_at.get_or_insert_with(Instant::now);
         }
         self.terminal_published.store(true, Ordering::Release);
-        #[cfg(unix)]
         self.remote_control.signal();
     }
 }

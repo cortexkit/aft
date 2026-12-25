@@ -122,7 +122,8 @@ pub async fn remote_workers_exited(task: &str, count: usize) {
 
 pub fn launch(connection: PathBuf) -> crate::bash_background::RemoteLaunch {
     crate::bash_background::RemoteLaunch {
-        explicit_runon: false,
+        // Windows sends no command to a build server by itself.
+        explicit_runon: cfg!(windows),
         connection_file: Some(connection),
         harness: "broca".into(),
         session: "session".into(),
@@ -133,7 +134,6 @@ pub fn launch(connection: PathBuf) -> crate::bash_background::RemoteLaunch {
         configured_env_names: Vec::new(),
         return_paths: Vec::new(),
         approved_workdir_folders: Vec::new(),
-        #[cfg(unix)]
         refresh_workdir_folders: None,
         params: exec::FrozenParams {
             remote_exec: Some(exec::policy::RemoteExecPolicy {
@@ -528,7 +528,6 @@ pub async fn windows_daemon(
     .await
 }
 
-#[cfg(unix)]
 pub(super) fn hermetic_git(cwd: &Path, args: &[&str]) {
     let mut command = std::process::Command::new("git");
     let output = crate::test_env::apply_hermetic_git_env(command.current_dir(cwd))
@@ -542,7 +541,6 @@ pub(super) fn hermetic_git(cwd: &Path, args: &[&str]) {
     );
 }
 
-#[cfg(unix)]
 pub fn git_fixture(root: &Path) {
     std::fs::create_dir_all(root).unwrap();
     hermetic_git(root, &["init", "--quiet"]);
@@ -561,14 +559,12 @@ pub fn git_fixture(root: &Path) {
     hermetic_git(root, &["commit", "--quiet", "-m", "fixture"]);
 }
 
-#[cfg(unix)]
 pub fn ensure_git_fixture(root: &Path) {
     if !root.join(".git").exists() {
         git_fixture(root);
     }
 }
 
-#[cfg(unix)]
 pub fn add_git_worktree(repository: &Path, path: &Path, branch: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let path = path.to_str().unwrap();
@@ -852,11 +848,18 @@ pub async fn start_saved_term_ignoring_task(
 ) -> (String, u32) {
     let previous = registry();
     let pid_file = storage.join("term-ignoring-pid");
+    // Git Bash counts its processes itself; `$$` can be the number of an
+    // unrelated Windows process.
+    let own_pid = if cfg!(windows) {
+        "$(cat /proc/$$/winpid)"
+    } else {
+        "$$"
+    };
     let task = super::super::with_scope_spawn(Some(scope.clone()), || {
         previous.spawn_with_shell_in_slot(
             SpawnPlan::Unsandboxed,
             &format!(
-                "trap '' TERM; echo $$ > '{}'; while :; do /bin/sleep 0.05; done",
+                "trap '' TERM; echo {own_pid} > '{}'; while :; do /bin/sleep 0.05; done",
                 pid_file.display()
             ),
             crate::bash_background::BashShell::Bash,
@@ -1229,17 +1232,17 @@ pub fn cancel_requests(
         .collect()
 }
 
-pub(super) fn persist_accepted_with_snapshot_scope(
+/// Save what running the command on this computer takes, as a launch that may
+/// fall back does. Returns the digest kept in the task record.
+#[cfg(unix)]
+fn save_fallback(
+    layout: &ResolvedTask,
     dir: &Path,
-    connection: PathBuf,
     command: &str,
     memory_limit_mib: Option<u64>,
     linux_scope: bool,
     max_runtime_secs: u64,
-) -> (BgTaskRegistry, String, TaskPaths) {
-    let registry = registry();
-    let layout = allocate_task_layout(dir, "session").unwrap();
-    let task_id = layout.paths.task_id.clone();
+) -> String {
     let shell = resolve_posix_shell();
     let mut environment = BTreeMap::from([(
         std::ffi::OsString::from("ORIGINAL_PLAN"),
@@ -1253,7 +1256,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         }
     }
     let prepared = crate::sandbox_spawn::prepare_task_payload(
-        &layout,
+        layout,
         command.as_bytes(),
         dir,
         dir,
@@ -1267,7 +1270,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         environment,
     }
     .with_prepared_task(prepared);
-    let digest = crate::sandbox_spawn::save_local_launch(
+    crate::sandbox_spawn::save_local_launch(
         &plan,
         dir,
         dir,
@@ -1278,7 +1281,31 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         max_runtime_secs,
         true,
     )
-    .unwrap();
+    .unwrap()
+}
+
+pub(super) fn persist_accepted_with_snapshot_scope(
+    dir: &Path,
+    connection: PathBuf,
+    command: &str,
+    memory_limit_mib: Option<u64>,
+    linux_scope: bool,
+    max_runtime_secs: u64,
+) -> (BgTaskRegistry, String, TaskPaths) {
+    let registry = registry();
+    let layout = allocate_task_layout(dir, "session").unwrap();
+    let task_id = layout.paths.task_id.clone();
+    #[cfg(windows)]
+    let (digest, _) = (None, (memory_limit_mib, linux_scope, max_runtime_secs));
+    #[cfg(unix)]
+    let digest = Some(save_fallback(
+        &layout,
+        dir,
+        command,
+        memory_limit_mib,
+        linux_scope,
+        max_runtime_secs,
+    ));
     let mut metadata = PersistedTask::starting(
         task_id.clone(),
         "session".into(),
@@ -1295,7 +1322,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         capture_notes: Default::default(),
         submission: None,
         accepted_platform: None,
-        explicit_runon: false,
+        explicit_runon: cfg!(windows),
         connection_file: Some(connection),
         harness: "runner".into(),
         session: "session".into(),
@@ -1323,7 +1350,7 @@ pub(super) fn persist_accepted_with_snapshot_scope(
         owner_pause_cancel: None,
         terminal: None,
         pre_start_refusal: None,
-        fallback_digest: Some(digest),
+        fallback_digest: digest,
         env_not_forwarded: None,
         queue_position: None,
         queue_wait_ms: None,

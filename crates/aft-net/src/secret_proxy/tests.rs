@@ -3,6 +3,7 @@ use rustls::pki_types::pem::PemObject as _;
 use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
 
 use std::process::Child;
 use std::process::ChildStdin;
@@ -36,6 +37,8 @@ struct Vault {
     rotate: AtomicBool,
     refused_label: Mutex<Option<String>>,
     not_found: Mutex<Option<crate::secret::NotFoundReason>>,
+    port_targets: Mutex<Result<crate::secret::PortTargets, crate::secret::VaultFault>>,
+    port_asks: Mutex<Vec<Vec<String>>>,
     special: AtomicBool,
     audits: Mutex<Vec<secret_rules::audit::AuditRecordV1>>,
     block_material: AtomicBool,
@@ -53,6 +56,8 @@ impl Vault {
             rotate: AtomicBool::new(false),
             refused_label: Mutex::new(None),
             not_found: Mutex::new(None),
+            port_targets: Mutex::new(Ok(Default::default())),
+            port_asks: Mutex::default(),
             special: AtomicBool::new(false),
             audits: Mutex::new(Vec::new()),
             block_material: AtomicBool::new(false),
@@ -71,6 +76,7 @@ impl SecretVault for Vault {
             return UseAnswer::NotFound(*self.not_found.lock());
         };
         if rule.host != target.host
+            || Some(rule.port) != target.port
             || !(target.path == rule.path_prefix
                 || target.path.starts_with(&format!("{}/", rule.path_prefix)))
         {
@@ -105,6 +111,17 @@ impl SecretVault for Vault {
                 .to_vec(),
             ),
         ))
+    }
+    fn port_targets(
+        &self,
+        scope: &SecretScope,
+        names: &[String],
+    ) -> Result<crate::secret::PortTargets, crate::secret::VaultFault> {
+        assert_eq!(scope.reference(), "head");
+        self.port_asks.lock().push(names.to_vec());
+        // Long enough for tunnels that open at the same time to overlap.
+        std::thread::sleep(Duration::from_millis(50));
+        self.port_targets.lock().clone()
     }
     fn audit(&self, record: &secret_rules::audit::AuditRecordV1) -> Result<(), AuditError> {
         self.audits.lock().push(record.clone());
@@ -144,6 +161,7 @@ fn config(vault: Arc<Vault>, port: u16, locations: &[(&str, Location)]) -> Proxy
         lifetime_scope: scope("run"),
         scanned_labels: locations.iter().map(|(l, _)| (*l).to_owned()).collect(),
         consent_context: None,
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: Some(port),
         approval_clock: None,
         origin: "test-task".into(),
@@ -195,6 +213,9 @@ impl Server {
                 "::1".into(),
                 "other.test".into(),
                 "api.hetzner.cloud".into(),
+                "nas.home.example".into(),
+                "192.0.2.10".into(),
+                "2001:db8::1".into(),
             ]
         };
         let mut params = CertificateParams::new(names).unwrap();
@@ -913,6 +934,14 @@ fn client_child() {
 #[path = "audit_tests.rs"]
 mod audit_tests;
 
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod guard_tests;
+
+#[cfg(test)]
+#[path = "ports_tests.rs"]
+mod ports_tests;
+
 #[path = "vault_tests.rs"]
 #[cfg_attr(not(test), allow(dead_code, unused_imports))]
 pub mod vault_tests;
@@ -923,6 +952,10 @@ mod vault_card_tests;
 
 #[path = "diagnostic_tests.rs"]
 mod diagnostic_tests;
+
+#[cfg(test)]
+#[path = "upstream_tests.rs"]
+mod upstream_tests;
 
 #[cfg(test)]
 #[path = "unfilled_tests.rs"]

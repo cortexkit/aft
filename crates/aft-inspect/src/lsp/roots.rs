@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ pub(crate) fn find_workspace_root_with_mode<S: AsRef<str>>(
         markers.iter().any(|marker| {
             let path = dir.join(marker.as_ref());
             observe_path(&path);
-            path.exists()
+            look::exists(&path)
         })
     })
 }
@@ -133,8 +134,8 @@ impl XcodeProjectMarkers {
 }
 
 fn has_xcode_project_marker(dir: &Path) -> bool {
-    dir.join("project.yml").is_file()
-        || std::fs::read_dir(dir).is_ok_and(|mut entries| {
+    look::is_file(&dir.join("project.yml"))
+        || look::read_dir(dir).is_ok_and(|mut entries| {
             entries.any(|entry| {
                 entry.is_ok_and(|entry| {
                     matches!(
@@ -169,7 +170,7 @@ pub(super) fn find_workspace_root_matching(
     // fallback to the raw `file_path` for paths without `.`/`..` components.
     let resolved_path = mode.resolve(file_path);
 
-    let start_dir = if resolved_path.is_dir() {
+    let start_dir = if look::is_dir(&resolved_path) {
         resolved_path
     } else {
         resolved_path.parent()?.to_path_buf()
@@ -232,7 +233,7 @@ pub(crate) fn find_rust_workspace_root_with_mode(
     mode: RootPathMode,
 ) -> Option<PathBuf> {
     let resolved_path = mode.resolve(file_path);
-    let start_dir = if resolved_path.is_dir() {
+    let start_dir = if look::is_dir(&resolved_path) {
         resolved_path
     } else {
         resolved_path.parent()?.to_path_buf()
@@ -293,7 +294,7 @@ fn nearest_cargo_manifest_dir(start_dir: &Path, project_root: Option<&Path>) -> 
         }
         let manifest = dir.join("Cargo.toml");
         observe_path(&manifest);
-        if manifest.is_file() {
+        if look::is_file(&manifest) {
             return Some(dir.to_path_buf());
         }
         if project_root == Some(dir) {
@@ -307,7 +308,7 @@ fn nearest_cargo_manifest_dir(start_dir: &Path, project_root: Option<&Path>) -> 
 fn cargo_workspace_contains_crate(workspace_root: &Path, crate_root: &Path) -> bool {
     let path = workspace_root.join("Cargo.toml");
     observe_path(&path);
-    let Ok(contents) = std::fs::read_to_string(path) else {
+    let Ok(contents) = look::read_to_string(path) else {
         return false;
     };
     let Ok(manifest) = contents.parse::<toml::Value>() else {
@@ -435,6 +436,14 @@ pub(crate) fn outermost_marker_root_with_mode(
 /// applied by the walker itself.
 pub fn skip_in_server_walk(name: &str, depth: usize) -> bool {
     skip_in_server_walk_with_tests(name, depth, false)
+}
+
+/// Whether the walk for language servers stays out of `entry`: by its name, or
+/// because its ignore files lead to a network share.
+pub(crate) fn server_walk_skips(entry: &ignore::DirEntry, include_tests: bool) -> bool {
+    let name = entry.file_name().to_string_lossy();
+    skip_in_server_walk_with_tests(&name, entry.depth(), include_tests)
+        || crate::project_walk::has_linked_ignore_file(entry)
 }
 
 pub(crate) fn skip_in_server_walk_with_tests(

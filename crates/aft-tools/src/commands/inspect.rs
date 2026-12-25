@@ -509,6 +509,7 @@ pub use test_support::handle_inspect_with_hang_budget_for_test;
 
 pub fn handle_inspect_tool_call(req: &RawRequest, ctx: &AppContext) -> Response {
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let mut response = handle_inspect_tool_call_with_deadline(req, ctx, || {
         InspectRequestDeadline::for_request(req, &ctx.config())
     });
@@ -1305,6 +1306,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     now: impl Fn() -> Instant + Send + 'static,
 ) -> DispatchOutcome {
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let read_deny = crate::context::confinement::read_deny::current();
     let watcher_pending = crate::response_finalize::watcher_query_pending(&ctx, "inspect");
     let request_id = req.id.clone();
@@ -1319,6 +1321,15 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     }
     let snapshot = match inspect_preflight(req, &ctx, force_restrict) {
         Ok(snapshot) => snapshot,
+        // Only an answer given here can still be put to the person as a
+        // permission question: a deferred one is sent as it is, and a main
+        // agent would read about a permission that nobody was asked for.
+        Err(response)
+            if crate::access_policy::linked_worktree::head_session().is_some()
+                && crate::access_policy::is_access_request(&response) =>
+        {
+            return DispatchOutcome::Immediate(response);
+        }
         Err(response) if is_inspect_request_error(&response) => {
             return deferred_response(request_id, response);
         }
@@ -1363,7 +1374,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
     // The request's admitted config, installed on the worker below.
     let admitted_config = ctx.config();
     let grant_scope = crate::access_policy::current_scope();
-    let ask_route = crate::access_policy::current_ask_route();
+    let ask_route = crate::access_policy::capture_ask_route();
     let io_budget = Some(
         crate::bounded_io::current()
             .unwrap_or_else(|| crate::bounded_io::Budget::after(deadline.budget))
@@ -1379,7 +1390,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
                 deferred_terminal_tests::checkpoint_worker_budget(&request.id, deadline, io_budget);
             let _io = crate::bounded_io::enter(io_budget);
             let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
-            let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
+            let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             let _config_pin = ctx.pin_config_to(admitted_config);
             let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
@@ -3163,10 +3174,11 @@ fn parse_scope(
 
     roots.sort();
     roots.dedup();
-    Ok(ParsedScope {
-        job: JobScope::from_roots(project_root.to_path_buf(), roots.clone()).without_denied(),
-        roots,
-    })
+    let mut job = JobScope::from_roots(project_root.to_path_buf(), roots.clone()).without_denied();
+    if roots.iter().any(|root| !root.starts_with(project_root)) {
+        job = job.with_outside_check(ctx.found_file_check(&req.id, req.session())?);
+    }
+    Ok(ParsedScope { job, roots })
 }
 
 fn scope_root_display(project_root: &Path, root: &Path) -> String {

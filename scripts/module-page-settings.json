@@ -33,9 +33,6 @@
     "set_in": "user or project settings; a project can only add tools, and can't turn off undo or a tool that replaces one of the coding app's own",
     "applies": "when the coding app next starts"
   },
-  "/file_access/outside_project": {
-    "note": "In a shell command, AFT sees only the paths that are written in the command. The sandbox level is the real limit for commands."
-  },
   "/indexes": {
     "note": "A project's setting can turn an index off, but can't turn on one that you turned off."
   },
@@ -120,7 +117,7 @@
     "note": "No approval opens them. Without CortexKit, a project's settings can add paths, but can't remove yours."
   },
   "/sandbox/close_cortexkit_data": {
-    "note": "This doesn't change what shell commands can reach."
+    "note": "A Fonso whose project has no folder can also still use its own working folder, `prefrontal/agents/<agent id>/workspace`. This doesn't change what shell commands can reach."
   },
   "/sandbox/escape": {
     "note": "Even with `ask`, a Fonso's command also runs without a card when you allowed all of its programs for the project."

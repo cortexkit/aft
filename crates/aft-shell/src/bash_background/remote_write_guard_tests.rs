@@ -43,7 +43,7 @@ fn runon_write_refuses_literal_and_resolved_destinations() {
         ("echo > a.rs", "a.rs"),
     ] {
         let expected =
-            RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &root.join(path).display().to_string());
+            RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &native(&root.join(path)));
         assert_eq!(
             runon_write_refusal(command, &request),
             Some(expected),
@@ -137,7 +137,7 @@ fn runon_write_guard_checks_exact_files_when_copy_directory_exists() {
 
     assert_eq!(runon_write_refusal("mv tools.json return-v2", &request), None);
     let unexpected = root.join("return-v2/other.json");
-    let expected = RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &unexpected.display().to_string());
+    let expected = RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &native(&unexpected));
     assert_eq!(
         runon_write_refusal("cp tools.json other.json return-v2/", &request),
         Some(expected)
@@ -157,7 +157,7 @@ fn runon_write_cd_fixture() -> (tempfile::TempDir, RunRequest, PathBuf) {
 }
 
 fn runon_write_refusal_for(root: &Path, path: &str) -> Option<String> {
-    Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &root.join(path).display().to_string()))
+    Some(RUNON_EDITS_CHECKOUT_MESSAGE.replace("<path>", &native(&root.join(path))))
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn runon_write_interpreter_scripts_use_the_current_directory() {
         (format!("cd \"$X\"; {python}"), None),
         (format!("cd $(compute_dir) && {heredoc}"), None),
         (format!("S=$TMPDIR/src; S=$(compute_dir); cd \"$S\"; {python}"), None),
-        (format!("cd \"$X\"; python3 -c 'open(\"{}\", \"w\")'", checkout_file.display()), Some("y.rs")),
+        (format!("cd \"$X\"; python3 -c 'open(\"{}\", \"w\")'", bash_word(&checkout_file)), Some("y.rs")),
         ("cd workers/account && python3 - <<'PY'\nopen('src/usage.ts', 'w')\nPY".into(), Some("workers/account/src/usage.ts")),
         (format!("cd $TMPDIR/src; cd -; {python}"), Some("y.rs")),
         (format!("cd $TMPDIR/src; cd \"$OLDPWD\"; {heredoc}"), Some("y.rs")),
@@ -244,8 +244,8 @@ fn runon_write_resolves_parent_and_absolute_paths_after_cd() {
         "cd workers; sed -i 's/a/b/' ../y.rs".to_owned(),
         "make > $TMPDIR/build.log; cd workers/account; sed -i 's/a/b/' ../../y.rs".to_owned(),
         "cd workers/account/..; cd ..; sed -i 's/a/b/' y.rs".to_owned(),
-        format!("cd {}; sed -i 's/a/b/' ../../y.rs", account.display()),
-        format!("make > $TMPDIR/log; cd workers; sed -i 's/a/b/' {}", root.join("y.rs").display()),
+        format!("cd {}; sed -i 's/a/b/' ../../y.rs", bash_word(&account)),
+        format!("make > $TMPDIR/log; cd workers; sed -i 's/a/b/' {}", bash_word(&root.join("y.rs"))),
     ] {
         assert_eq!(
             runon_write_refusal(&command, &request),

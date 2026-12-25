@@ -46,8 +46,6 @@ fn lines_joined_into_any_node_kind_are_unreadable() {
         "bash -c 'a 2>&1 | b | unset\ngit push origin main 2>&1 | e'",
         "x=$(a 2>&1 | b | unset\ngit push origin main 2>&1 | e)",
         "a 2>&1 | b | unset\ngit push origin main 2>&1 && e",
-        // The grammar also joins the next lines into a plain command.
-        "a 2>&1 | b | c\nd\nrm -rf y 2>&1 | e",
         // On a heredoc opener's line, bash starts the body at the first
         // newline, so `rm` would be body text, not a command after `|`.
         "cat <<E |\nrm -rf y\nE",
@@ -56,6 +54,13 @@ fn lines_joined_into_any_node_kind_are_unreadable() {
         assert!(unreadable(&asks), "{line:?}: {asks:?}");
         assert_ne!(verdict(line, HIDDEN), "allow", "{line:?}");
     }
+    // The grammar also joins the next lines into a plain command. That one the
+    // scanner reads as separate commands, so the rule for `rm` applies.
+    let line = "a 2>&1 | b | c\nd\nrm -rf y 2>&1 | e";
+    let asks = scan(line);
+    assert!(!unreadable(&asks), "{asks:?}");
+    assert!(bash_patterns(&asks).contains(&"rm -rf y".to_owned()));
+    assert_eq!(verdict(line, HIDDEN), "deny");
     // The scanner reads `[` as a command, which ends at the newline (also
     // after an escaped backslash), so `rm` gets its own patterns.
     for line in ["[ -n x\nrm -rf y ]", "[ -n x \\\\\nrm -rf y ]"] {

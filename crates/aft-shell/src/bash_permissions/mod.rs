@@ -13,7 +13,6 @@ pub mod scan_report;
 pub mod synthetic_load;
 #[doc(hidden)]
 pub mod unsafe_kill;
-#[cfg(unix)]
 pub(crate) mod writes;
 
 #[cfg(test)]
@@ -53,6 +52,10 @@ mod line_order;
 mod link_regions;
 pub(crate) mod locale;
 mod msys_path;
+mod negated_compound;
+#[cfg(test)]
+mod negated_compound_tests;
+mod network_words;
 mod option_paths;
 #[cfg(all(test, unix))]
 mod outside_access_tests;
@@ -131,6 +134,7 @@ mod unreadable_paths_tests;
 mod working_directory;
 use aft_base::path_resolution;
 pub use host::PermissionScanHost;
+pub use network_words::network_share_asks;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 

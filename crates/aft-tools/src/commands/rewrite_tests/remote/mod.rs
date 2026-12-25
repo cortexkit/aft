@@ -1,13 +1,8 @@
-#[cfg(unix)]
 pub(crate) mod tests;
 
-#[cfg(unix)]
 use aft_engine::test_bridge::bash_remote::remote_support::*;
-#[cfg(unix)]
 use reg::*;
-#[cfg(unix)]
 use remote::*;
-#[cfg(unix)]
 use {
     crate::bash_background::persistence::{
         read_task, read_task_at, resolve_task_layout, session_tasks_dir, write_task, PersistedTask,

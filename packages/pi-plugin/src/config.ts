@@ -2029,7 +2029,6 @@ function mergeInspectConfig(
  */
 export function remoteRunsOffered(config: AftConfig): boolean {
   return (
-    process.platform !== "win32" &&
     Boolean(config.subc?.connection_file?.trim()) &&
     config.remote_exec?.enabled === true &&
     config.remote_exec.project_off !== true

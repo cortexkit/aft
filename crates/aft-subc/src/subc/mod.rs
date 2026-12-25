@@ -101,7 +101,7 @@ pub(crate) use consent::{ConsentCall, ConsentError, ConsentFuture, ConsentTransp
 #[cfg(any(test, feature = "test-hooks"))]
 mod consent_fixtures;
 mod deferred_reply;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod return_undo_tests;
 #[cfg(test)]
 use deferred_reply::deliver_resolved_subc_response;

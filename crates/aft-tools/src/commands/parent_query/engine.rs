@@ -40,6 +40,7 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
     // job cannot steal a child search that blocks on the same engine mutex.
     let close_data = crate::project_content::closes_cortexkit_data();
     let read_deny = &crate::context::confinement::read_deny::current();
+    let own_workspace = &crate::project_content::own_agent_workspace();
     // A confined call's fence covers its children's searches too.
     let fence = &crate::context::confinement::active().then(crate::context::confinement::capture);
     let reply_names = aft_base::host_tool_names::ReplyToolNames::current();
@@ -52,6 +53,8 @@ fn fan_out_children<T: Sync, U: Sync, R: Send>(
                 scope.spawn(move || {
                     let _names = reply_names.enter();
                     let search = || {
+                        let _own_workspace =
+                            crate::context::confinement::own_workspace_guard(own_workspace.clone());
                         let _denied =
                             crate::context::confinement::carry_read_deny(read_deny.clone());
                         crate::context::confinement::with_closed_cortexkit_data(close_data, || {

@@ -9,11 +9,15 @@ use std::time::{Duration, SystemTime};
 
 /// Clock difference allowed between filesystem change times and the system clock.
 const CLOCK_SLACK: Duration = Duration::from_secs(2);
-// Cap the entries inspected and leave room in the I/O budget for two walks:
-// a recent file may need a second one if the first was already in progress.
-const WALK_ENTRY_LIMIT: usize = 20_000;
-/// The time limit of the first walk. It is also the longest an open waits for
-/// a running walk once another walk of the same roots was incomplete.
+/// Bounds the memory of the index, about 100 bytes for each entry. The time
+/// limit below bounds the walk itself. Programs keep more than their logins in
+/// a protected folder: the logs of `gcloud` alone can be tens of thousands of
+/// files.
+const WALK_ENTRY_LIMIT: usize = 400_000;
+/// The time limit of the first walk. It leaves room in the I/O budget for two
+/// walks: a recent file may need a second one if the first was already in
+/// progress. It is also the longest an open waits for a running walk once
+/// another walk of the same roots was incomplete.
 const WALK_TIME_LIMIT: Duration = Duration::from_secs(2);
 /// A walk that runs out of time doubles the limit for the next one, up to this.
 /// Opens keep their own deadline, so only the background thread runs this long.
@@ -24,6 +28,9 @@ const MAX_WALK_TIME_LIMIT: Duration = Duration::from_secs(60);
 const MERGED_ENTRY_LIMIT: usize = 2 * WALK_ENTRY_LIMIT;
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// The same after walks that met the entry limit. Only fewer files can help
+/// then, so there is no point in counting that many every few seconds.
+const MAX_CAPPED_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
 
 static WORKER: OnceLock<Arc<IndexWorker>> = OnceLock::new();
 
@@ -90,10 +97,13 @@ struct State {
 impl State {
     /// Pause at least as long as the incomplete walk took, so that walks that
     /// keep failing occupy the thread at most half the time.
-    fn schedule_retry(&mut self, now: Instant, walked: Duration) {
+    fn schedule_retry(&mut self, now: Instant, walked: Duration, stopped: WalkStop) {
         let delay = self.retry_delay.unwrap_or(FIRST_RETRY_DELAY);
         self.next_build = Some(now + delay.max(walked));
-        self.retry_delay = Some((delay * 2).min(MAX_RETRY_DELAY));
+        self.retry_delay = Some((delay * 2).min(match stopped {
+            WalkStop::EntryCap => MAX_CAPPED_RETRY_DELAY,
+            _ => MAX_RETRY_DELAY,
+        }));
     }
 
     /// Store a walk's result and return the index it replaced.
@@ -226,8 +236,8 @@ impl IndexWorker {
             state.time_limit = Some((time_limit * 2).min(MAX_WALK_TIME_LIMIT));
         }
         if state.generation == generation && stopped != Some(WalkStop::Interrupted) {
-            if stopped.is_some() {
-                state.schedule_retry(Instant::now(), elapsed);
+            if let Some(reason) = stopped {
+                state.schedule_retry(Instant::now(), elapsed, reason);
             } else {
                 state.retry_delay = None;
             }
@@ -334,7 +344,7 @@ impl IndexWorker {
         };
         let roots = Arc::clone(&state.roots);
         drop(state);
-        if is_protected_location(path, &roots) {
+        if was_judged_by_name(path, &roots) {
             Ok(())
         } else {
             Err(refusal(path, protected))
@@ -372,8 +382,8 @@ impl IndexWorker {
         // A protected file opened by its own name was judged by that name.
         // The opened spelling may differ from the walked one (a symlinked
         // folder, for example), so the resolved spelling counts too.
-        if is_protected_location(path, &roots)
-            || std::fs::canonicalize(path).is_ok_and(|real| is_protected_location(&real, &roots))
+        if was_judged_by_name(path, &roots)
+            || std::fs::canonicalize(path).is_ok_and(|real| was_judged_by_name(&real, &roots))
         {
             return Ok(());
         }

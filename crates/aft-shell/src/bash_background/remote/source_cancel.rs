@@ -222,7 +222,7 @@ impl BgTaskRegistry {
         task: &Arc<BgTask>,
         client: &ExecRemoteClient,
         platform_cancel: &mut Option<tokio::task::JoinHandle<Option<Uuid>>>,
-        stream: Option<&mut exec::RemoteStream>,
+        mut stream: Option<&mut exec::RemoteStream>,
     ) -> Result<(), String> {
         let resume = task.state.lock().ok().and_then(|state| {
             let remote = state.metadata.remote.as_ref()?;
@@ -246,9 +246,7 @@ impl BgTaskRegistry {
                     })
                 });
             #[cfg(test)]
-            let (release_reads, mut original_ready) = tokio::sync::watch::channel(false);
-            #[cfg(test)]
-            let mut attach_ready = original_ready.clone();
+            let original_reads = tokio::sync::Notify::new();
             #[cfg(test)]
             let queue_original_terminal = task.state.lock().is_ok_and(|state| {
                 state.metadata.project_root.as_ref().is_some_and(|root| {
@@ -300,26 +298,35 @@ impl BgTaskRegistry {
                     if observation_barrier {
                         // The fixture sends both streams' records before answering status.
                         client.status().await?;
-                        // Open both gates together, after this select has yielded.
-                        tokio::spawn(async move { release_reads.send_replace(true) });
-                        let _ = attach_ready.wait_for(|ready| *ready).await;
+                        // The select has already polled the original stream in
+                        // this pass, so the attached stream's terminal, which
+                        // is ready, is read before the original's start.
+                        original_reads.notify_one();
                     }
                     read_cancel_terminal(&mut stream, Some(&observed)).await
                 };
                 let original = async {
-                    let stream = stream?;
+                    let stream = stream.as_deref_mut()?;
                     #[cfg(test)]
                     if observation_barrier {
-                        let _ = original_ready.wait_for(|ready| *ready).await;
+                        original_reads.notified().await;
                     }
                     read_cancel_terminal(stream, Some(&observed)).await.ok()
                 };
-                // Consume ready original records before an attach terminal can
-                // claim no start. The cancel reply itself is not terminal proof.
+                // The cancel reply itself is not terminal proof.
                 tokio::select! {
                     biased;
                     Some(record) = original => Some(record),
-                    Ok(record) = cancel_and_attach => Some(record),
+                    Ok(record) = cancel_and_attach => {
+                        // Polling the original stream first is not enough. The
+                        // connection's reader runs on another thread and can
+                        // deliver a start there, and then this terminal, after
+                        // that poll and before the attached stream's.
+                        if let Some(stream) = stream.as_deref_mut() {
+                            read_delivered_start(stream, &observed).await;
+                        }
+                        Some(record)
+                    }
                     else => None,
                 }
             });
@@ -710,6 +717,38 @@ async fn read_cancel_terminal(
             return Ok(terminal);
         }
         progress?;
+    }
+}
+
+/// Read what `stream` has already received, without waiting for more, until it
+/// shows that the command started.
+///
+/// Both streams of a job share one connection, whose reader delivers records in
+/// the order they arrive. After a terminal was read from one stream, every
+/// record that arrived before it can therefore be read here. A start that
+/// arrives later is not waited for: the runner orders records only within one
+/// stream. The attached stream covers that case, because the runner replays the
+/// job's start there before the terminal.
+async fn read_delivered_start(stream: &mut exec::RemoteStream, observed: &Cell<bool>) {
+    let mut probe = CancelProbe {
+        terminal: None,
+        observed: Some(observed),
+    };
+    while !observed.get() {
+        // Tokio makes a task that has read many records in a row yield, which
+        // would look like an empty stream here.
+        let next = tokio::task::unconstrained(stream.next(&mut probe));
+        let progress = tokio::select! {
+            biased;
+            progress = next => progress,
+            () = std::future::ready(()) => return,
+        };
+        if !matches!(
+            progress,
+            Ok(StreamProgress::Record | StreamProgress::AdmissionProgress)
+        ) {
+            return;
+        }
     }
 }
 

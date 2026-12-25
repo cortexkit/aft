@@ -39,6 +39,9 @@ mod nix;
 pub mod outline_facts;
 mod reusable;
 mod swift;
+mod symbol_entries;
+pub use symbol_entries::ContentSymbols;
+use symbol_entries::{CachedSymbols, Entry, Extra, SymbolEntries};
 mod symbol_table;
 #[cfg(any(test, feature = "test-support"))]
 pub use freshness::{fresh_file_stamp, Stamp};
@@ -1019,41 +1022,6 @@ pub struct ParsedFile {
     content_hash: blake3::Hash,
 }
 
-test_support_visibility! {
-/// Cached symbol extraction result: mtime at extraction time + symbols.
-#[derive(Clone)]
-struct CachedSymbols {
-    #[cfg(any(test, feature = "test-support"))]
-    pub mtime: SystemTime,
-    #[cfg(not(any(test, feature = "test-support")))]
-    mtime: SystemTime,
-    stamp: Option<Stamp>,
-    size: u64,
-    content_hash: blake3::Hash,
-    /// Shared so a lookup can snapshot an entry under the read lock with a
-    /// reference-count bump, and copy the symbols only after the lock is
-    /// released and only if the entry turns out to be fresh.
-    symbols: Arc<Vec<Symbol>>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub modules: Option<Arc<Vec<RustModule>>>,
-    #[cfg(not(any(test, feature = "test-support")))]
-    modules: Option<Arc<Vec<RustModule>>>,
-    /// Whether the tree these symbols were extracted from had syntax errors.
-    /// `None` when the symbols arrived without a tree (a disk load or a
-    /// prewarm insert). Outline uses it to skip broken files without parsing.
-    has_error: Option<bool>,
-    /// Structure-map facts (test regions, trait method previews) that the
-    /// multi-file outline derived from the same tree. They share this entry's
-    /// freshness key and are dropped with it when the file's content changes.
-    outline_facts: Option<Arc<outline_facts::OutlineParseFacts>>,
-    /// The symbols are a table shared with other checkouts' caches, whose
-    /// memory the process-wide table cache counts once (see
-    /// [`SymbolCache::insert_shared_table`]); this cache leaves them out of
-    /// its own estimate.
-    shared_table: bool,
-}
-}
-
 /// A fresh cache entry with everything a multi-file outline needs to render
 /// a file without reading or parsing it again.
 pub struct CachedOutline {
@@ -1084,17 +1052,10 @@ thread_local! {
 /// and read by all parser instances.
 #[derive(Clone, Default)]
 pub struct SymbolCache {
-    #[cfg(any(test, feature = "test-support"))]
-    pub entries: HashMap<PathBuf, CachedSymbols>,
-    #[cfg(not(any(test, feature = "test-support")))]
-    entries: HashMap<PathBuf, CachedSymbols>,
-    // Payload totals exclude the root, which is counted only for a nonempty map.
-    entry_bytes: u64,
-    symbol_count: usize,
+    entries: SymbolEntries,
     generation: u64,
     // Revisions distinguish real entry changes from successful parses that reuse cached data.
     mutation_revision: u64,
-    project_root: Option<PathBuf>,
 }
 
 pub type SharedSymbolCache = Arc<RwLock<SymbolCache>>;
@@ -1138,29 +1099,6 @@ fn module_bytes(modules: &[RustModule]) -> u64 {
         .sum()
 }
 
-/// The bytes `cached` holds for this cache alone: a shared symbol table is
-/// counted where it is shared, once for the process.
-fn cached_symbols_estimated_bytes(path: &Path, cached: &CachedSymbols) -> u64 {
-    crate::memory::path_bytes(path)
-        .saturating_add(if cached.shared_table {
-            0
-        } else {
-            symbols_estimated_bytes(&cached.symbols)
-        })
-        .saturating_add(
-            cached
-                .modules
-                .as_deref()
-                .map_or(0, |modules| module_bytes(modules)),
-        )
-        .saturating_add(
-            cached
-                .outline_facts
-                .as_deref()
-                .map_or(0, |facts| facts.estimated_bytes()),
-        )
-}
-
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Parks a disk-cache decode before its next entry, so a test can act on
@@ -1170,20 +1108,13 @@ thread_local! {
 
 impl SymbolCache {
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            entry_bytes: 0,
-            symbol_count: 0,
-            generation: 0,
-            mutation_revision: 0,
-            project_root: None,
-        }
+        Self::default()
     }
 
-    /// Set the project root used for disk persistence.
+    /// Set the project root, below which files are named.
     pub fn set_project_root(&mut self, project_root: PathBuf) {
         debug_assert!(project_root.is_absolute());
-        self.project_root = Some(project_root);
+        self.entries.set_root(project_root);
     }
 
     /// Set the project root only when the caller still belongs to the active
@@ -1209,138 +1140,54 @@ impl SymbolCache {
         content_hash: blake3::Hash,
         symbols: Vec<Symbol>,
     ) -> bool {
-        self.insert_shared(
-            path,
-            mtime,
-            None,
-            size,
-            content_hash,
-            Arc::new(symbols),
-            None,
-            None,
-        )
+        let content = ContentSymbols::private(Arc::new(symbols), size, content_hash);
+        self.insert_entry(&path, mtime, content, None, Extra::default())
     }
 
-    /// Insert pre-warmed symbols for a file as a table other checkouts'
-    /// caches may hold too. The caller keeps the table where the process
-    /// counts its memory once, for as long as any cache holds it, so this
-    /// cache's estimate leaves the table out.
+    /// Insert pre-warmed symbols for a file that other checkouts' caches may
+    /// hold too (see [`ContentSymbols::shared`]).
     pub fn insert_shared_table(
         &mut self,
-        path: PathBuf,
+        path: &Path,
         mtime: SystemTime,
-        size: u64,
-        content_hash: blake3::Hash,
-        symbols: Arc<Vec<Symbol>>,
+        content: Arc<ContentSymbols>,
     ) -> bool {
-        self.insert_entry(
-            path,
-            mtime,
-            None,
-            size,
-            content_hash,
-            symbols,
-            None,
-            None,
-            true,
-        )
+        self.insert_entry(path, mtime, content, None, Extra::default())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn insert_shared(
-        &mut self,
-        path: PathBuf,
-        mtime: SystemTime,
-        stamp: Option<Stamp>,
-        size: u64,
-        content_hash: blake3::Hash,
-        symbols: Arc<Vec<Symbol>>,
-        modules: Option<Arc<Vec<RustModule>>>,
-        has_error: Option<bool>,
-    ) -> bool {
-        self.insert_entry(
-            path,
-            mtime,
-            stamp,
-            size,
-            content_hash,
-            symbols,
-            modules,
-            has_error,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn insert_entry(
         &mut self,
-        path: PathBuf,
+        path: &Path,
         mtime: SystemTime,
-        stamp: Option<Stamp>,
-        size: u64,
-        content_hash: blake3::Hash,
-        symbols: Arc<Vec<Symbol>>,
-        modules: Option<Arc<Vec<RustModule>>>,
+        content: Arc<ContentSymbols>,
         has_error: Option<bool>,
-        shared_table: bool,
+        extra: Extra,
     ) -> bool {
-        if let Some(cached) = self.entries.get_mut(&path) {
-            if cached.mtime == mtime
-                && cached.size == size
-                && cached.content_hash == content_hash
-                && (content_hash != cache_freshness::zero_hash()
-                    || stamp.is_some() && cached.stamp == stamp)
-                && cached.symbols == symbols
-            {
-                // Same content: keep what was already derived from it. A
-                // caller without a tree passes `None` and must not erase the
-                // module layout, syntax verdict or outline facts on record.
-                if modules.is_some() {
-                    self.entry_bytes = self
-                        .entry_bytes
-                        .saturating_sub(
-                            cached
-                                .modules
-                                .as_deref()
-                                .map_or(0, |modules| module_bytes(modules)),
-                        )
-                        .saturating_add(
-                            modules
-                                .as_deref()
-                                .map_or(0, |modules| module_bytes(modules)),
-                        );
-                    cached.modules = modules;
-                }
-                if has_error.is_some() {
-                    cached.has_error = has_error;
-                }
-                cached.stamp = stamp.or(cached.stamp);
-                return false;
+        let same = self.entries.get(path).is_some_and(|cached| {
+            cached.mtime == mtime
+                && cached.content.size == content.size
+                && cached.content.content_hash == content.content_hash
+                && (content.content_hash != cache_freshness::zero_hash()
+                    || extra.stamp.is_some() && cached.stamp() == extra.stamp)
+                && cached.content.symbols == content.symbols
+        });
+        if same {
+            // Same content: keep what was already derived from it. A
+            // caller without a tree passes `None` and must not erase the
+            // module layout, syntax verdict or outline facts on record.
+            if has_error.is_some() || extra.modules.is_some() || extra.stamp.is_some() {
+                self.entries.update(path, |cached| {
+                    cached.has_error = has_error.or(cached.has_error);
+                    cached.change_extra(|known| {
+                        known.modules = extra.modules.or(known.modules.take());
+                        known.stamp = extra.stamp.or(known.stamp);
+                    });
+                });
             }
+            return false;
         }
-        let entry = CachedSymbols {
-            mtime,
-            stamp,
-            size,
-            content_hash,
-            symbols,
-            modules,
-            has_error,
-            outline_facts: None,
-            shared_table,
-        };
-        let next_bytes = if let Some((stored_path, previous)) = self.entries.get_key_value(&path) {
-            self.entry_bytes = self
-                .entry_bytes
-                .saturating_sub(cached_symbols_estimated_bytes(stored_path, previous));
-            self.symbol_count = self.symbol_count.saturating_sub(previous.symbols.len());
-            cached_symbols_estimated_bytes(stored_path, &entry)
-        } else {
-            cached_symbols_estimated_bytes(&path, &entry)
-        };
-        self.entry_bytes = self.entry_bytes.saturating_add(next_bytes);
-        self.symbol_count = self.symbol_count.saturating_add(entry.symbols.len());
-        self.entries.insert(path, entry);
+        self.entries
+            .insert(path, Entry::new(mtime.into(), has_error, content, extra));
         self.mutation_revision = self.mutation_revision.wrapping_add(1);
         true
     }
@@ -1364,10 +1211,11 @@ impl SymbolCache {
     /// Return cached symbols when the source file is still fresh.
     pub fn get(&self, path: &Path, _mtime: SystemTime) -> Option<Vec<Symbol>> {
         self.entries.get(path).and_then(|cached| {
-            fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash).map(|_| {
+            let content = &cached.content;
+            fresh_file_stamp(path, cached.stamp(), content.size, content.content_hash).map(|_| {
                 #[cfg(any(test, feature = "test-support"))]
                 work_counters::OWNED_SYMBOL_COPIES.with(|count| count.set(count.get() + 1));
-                cached.symbols.as_ref().clone()
+                content.symbols.as_ref().clone()
             })
         })
     }
@@ -1384,7 +1232,8 @@ impl SymbolCache {
         size: u64,
     ) -> Option<usize> {
         self.entries.get(path).and_then(|cached| {
-            (cached.mtime == mtime && cached.size == size).then_some(cached.symbols.len())
+            let content = &cached.content;
+            (cached.mtime == mtime && content.size == size).then_some(content.symbols.len())
         })
     }
 
@@ -1397,11 +1246,7 @@ impl SymbolCache {
 
     /// Invalidate cached symbols for a specific file.
     pub fn invalidate(&mut self, path: &Path) {
-        if let Some((stored_path, previous)) = self.entries.remove_entry(path) {
-            self.entry_bytes = self
-                .entry_bytes
-                .saturating_sub(cached_symbols_estimated_bytes(&stored_path, &previous));
-            self.symbol_count = self.symbol_count.saturating_sub(previous.symbols.len());
+        if self.entries.remove(path) {
             self.mutation_revision = self.mutation_revision.wrapping_add(1);
         }
     }
@@ -1413,7 +1258,7 @@ impl SymbolCache {
 
     /// Whether the cache has an entry for a file.
     pub fn contains_key(&self, path: &Path) -> bool {
-        self.entries.contains_key(path)
+        self.entries.get(path).is_some()
     }
 
     /// Number of cached entries.
@@ -1423,64 +1268,18 @@ impl SymbolCache {
 
     /// Cheap counters for reusing a health estimate, including derived outline
     /// payloads that change memory without changing the persistence revision.
-    pub fn memory_shape(&self) -> [u64; 5] {
+    pub fn memory_shape(&self) -> [u64; 4] {
         [
             self.generation,
             self.mutation_revision,
             self.entries.len() as u64,
-            self.entry_bytes,
-            self.project_root
-                .as_deref()
-                .map_or(0, crate::memory::path_bytes),
+            self.entries.totals().1,
         ]
     }
 
-    /// The original full walk, kept independent of the running totals as a
-    /// compatibility oracle and an offline performance baseline.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn recounted_memory_for_test(&self) -> crate::memory::MemoryEstimate {
-        let entry_bytes = self.entries.iter().fold(0u64, |bytes, (path, cached)| {
-            fn module_bytes(modules: &[RustModule]) -> u64 {
-                modules
-                    .iter()
-                    .map(|module| {
-                        std::mem::size_of::<RustModule>() as u64
-                            + module.name.len() as u64
-                            + module_bytes(&module.children)
-                    })
-                    .sum()
-            }
-            bytes
-                .saturating_add(crate::memory::path_bytes(path))
-                .saturating_add(if cached.shared_table {
-                    0
-                } else {
-                    symbols_estimated_bytes(&cached.symbols)
-                })
-                .saturating_add(
-                    cached
-                        .modules
-                        .as_deref()
-                        .map_or(0, |modules| module_bytes(modules)),
-                )
-                .saturating_add(
-                    cached
-                        .outline_facts
-                        .as_deref()
-                        .map_or(0, |facts| facts.estimated_bytes()),
-                )
-        });
-        let project_root_bytes = self
-            .project_root
-            .as_deref()
-            .map(crate::memory::path_bytes)
-            .unwrap_or(0);
-        let symbol_count = self
-            .entries
-            .values()
-            .map(|cached| cached.symbols.len())
-            .fold(0usize, usize::saturating_add);
-        self.memory_of(entry_bytes + project_root_bytes, symbol_count)
+    /// A copy of `path`'s entry, to use after the cache's lock is released.
+    fn cached(&self, path: &Path) -> Option<CachedSymbols> {
+        self.entries.get(path).map(Entry::cached)
     }
 }
 
@@ -1741,9 +1540,7 @@ impl FileParser {
             .map_err(|_| AftError::ParseError {
                 message: "symbol cache lock poisoned".into(),
             })?
-            .entries
-            .get(path)
-            .cloned();
+            .cached(path);
         let symbols = match cached {
             Some(cached)
                 if cached.size == parsed.size
@@ -1770,16 +1567,15 @@ impl FileParser {
             .symbol_cache_generation
             .is_none_or(|generation| cache.generation == generation)
         {
-            cache.insert_shared(
-                path.to_path_buf(),
-                parsed.mtime,
-                parsed.stamp,
-                parsed.size,
-                parsed.content_hash,
-                Arc::clone(&symbols),
+            let content =
+                ContentSymbols::private(Arc::clone(&symbols), parsed.size, parsed.content_hash);
+            let extra = Extra {
+                stamp: parsed.stamp,
                 modules,
-                Some(parsed.tree.root_node().has_error()),
-            );
+                outline_facts: None,
+            };
+            let has_error = Some(parsed.tree.root_node().has_error());
+            cache.insert_entry(path, parsed.mtime, content, has_error, extra);
         }
         Ok(symbols)
     }
@@ -1788,7 +1584,7 @@ impl FileParser {
     /// `Some(true)` when the file had syntax errors. `None` when there is no
     /// entry, the entry has no verdict, or the file changed since.
     pub fn cached_has_error(&self, path: &Path) -> Option<bool> {
-        let cached = self.symbol_cache.read().ok()?.entries.get(path)?.clone();
+        let cached = self.symbol_cache.read().ok()?.cached(path)?;
         let has_error = cached.has_error?;
         fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
         Some(has_error)
@@ -1797,7 +1593,7 @@ impl FileParser {
     /// Everything a multi-file outline stored for `path`, when the entry is
     /// still fresh and carries outline facts. A miss means the caller parses.
     pub fn cached_outline(&self, path: &Path) -> Option<CachedOutline> {
-        let cached = self.symbol_cache.read().ok()?.entries.get(path)?.clone();
+        let cached = self.symbol_cache.read().ok()?.cached(path)?;
         let (Some(has_error), Some(facts)) = (cached.has_error, cached.outline_facts) else {
             return None;
         };
@@ -1829,23 +1625,14 @@ impl FileParser {
         {
             return;
         }
-        if let Some(entry) = cache.entries.get_mut(path) {
+        cache.entries.update(path, |entry| {
             if entry.mtime == parsed.mtime
-                && entry.size == parsed.size
-                && entry.content_hash == parsed.content_hash
+                && entry.content.size == parsed.size
+                && entry.content.content_hash == parsed.content_hash
             {
-                let previous_bytes = entry
-                    .outline_facts
-                    .as_deref()
-                    .map_or(0, |facts| facts.estimated_bytes());
-                let next_bytes = facts.estimated_bytes();
-                entry.outline_facts = Some(facts);
-                cache.entry_bytes = cache
-                    .entry_bytes
-                    .saturating_sub(previous_bytes)
-                    .saturating_add(next_bytes);
+                entry.change_extra(|extra| extra.outline_facts = Some(facts));
             }
-        }
+        });
     }
 
     /// Module layout shares the symbol entry's freshness and invalidation lifetime.
@@ -1864,8 +1651,8 @@ impl FileParser {
             })?
             .entries
             .get(path)
-            .filter(|entry| Arc::ptr_eq(&entry.symbols, &symbols))
-            .and_then(|entry| entry.modules.clone());
+            .filter(|entry| Arc::ptr_eq(&entry.content.symbols, &symbols))
+            .and_then(|entry| entry.extra()?.modules.clone());
         if let Some(modules) = modules {
             return Ok((symbols, modules));
         }
@@ -2012,9 +1799,7 @@ impl FileParser {
                     .map_err(|_| AftError::ParseError {
                         message: "symbol cache lock poisoned".to_string(),
                     })?
-                    .entries
-                    .get(&canon)
-                    .cloned()
+                    .cached(&canon)
             } else {
                 None
             };
@@ -2042,21 +1827,20 @@ impl FileParser {
                                 .map_err(|_| AftError::ParseError {
                                     message: "symbol cache lock poisoned".to_string(),
                                 })?;
-                        if let Some(entry) = cache.entries.get_mut(&canon) {
-                            if entry.mtime == cached.mtime
-                                && entry.stamp == cached.stamp
-                                && entry.size == cached.size
-                                && entry.content_hash == cached.content_hash
-                            {
-                                entry.mtime = current_mtime;
-                                entry.stamp = fresh_stamp;
-                            } else {
-                                // A concurrent writer replaced the snapshot while we hashed.
-                                // Retry rather than returning superseded symbols.
-                                drop(cache);
-                                continue;
+                        let refreshed = cache.entries.update(&canon, |entry| {
+                            let unchanged = entry.mtime == cached.mtime
+                                && entry.stamp() == cached.stamp
+                                && entry.content.size == cached.size
+                                && entry.content.content_hash == cached.content_hash;
+                            if unchanged {
+                                entry.mtime = current_mtime.into();
+                                entry.change_extra(|extra| extra.stamp = fresh_stamp);
                             }
-                        } else {
+                            unchanged
+                        });
+                        if refreshed != Some(true) {
+                            // A concurrent writer replaced the snapshot while we hashed.
+                            // Retry rather than returning superseded symbols.
                             drop(cache);
                             continue;
                         }
@@ -2092,7 +1876,7 @@ impl FileParser {
 
             // The syntax verdict comes from the same read and tree as the
             // symbols, on every attempt including the last one that skips the
-            // cache snapshot. insert_shared keeps cached outline facts only
+            // cache snapshot. insert_entry keeps cached outline facts only
             // when the entry already describes this same content.
             let mut symbol_cache = self
                 .symbol_cache
@@ -2100,19 +1884,16 @@ impl FileParser {
                 .map_err(|_| AftError::ParseError {
                     message: "symbol cache lock poisoned".to_string(),
                 })?;
+            let content = ContentSymbols::private(Arc::clone(&symbols), size, content_hash);
+            let extra = Extra {
+                stamp,
+                modules,
+                outline_facts: None,
+            };
             let cache_changed = self
                 .symbol_cache_generation
                 .is_none_or(|generation| symbol_cache.generation == generation)
-                && symbol_cache.insert_shared(
-                    canon,
-                    current_mtime,
-                    stamp,
-                    size,
-                    content_hash,
-                    Arc::clone(&symbols),
-                    modules,
-                    has_error,
-                );
+                && symbol_cache.insert_entry(&canon, current_mtime, content, has_error, extra);
 
             return Ok((symbols, cache_changed, false));
         }

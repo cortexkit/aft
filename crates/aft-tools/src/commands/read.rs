@@ -33,6 +33,7 @@ mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod raw_text;
+mod saved_output;
 pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
 
@@ -1925,6 +1926,10 @@ fn handle_read_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
+    if let Some(response) = saved_output::read(req, ctx) {
+        return response;
+    }
+
     let binding_root = ctx
         .canonical_cache_root_opt()
         .or_else(|| ctx.config().project_root.clone());
@@ -2330,10 +2335,21 @@ fn handle_read_local(
         }
     };
 
-    let requested = Path::new(file);
-    if ctx
-        .bash_background()
-        .is_session_owned_artifact_path(req.session(), requested)
+    handle_read_file(req, ctx, Path::new(file), capture_source, captured_source)
+}
+
+/// Read `requested`, the file or folder that `req` names, under the read policy.
+fn handle_read_file(
+    req: &RawRequest,
+    ctx: &AppContext,
+    requested: &Path,
+    capture_source: bool,
+    captured_source: &mut Option<CapturedRead>,
+) -> Response {
+    if !aft_base::network_share::outside_allowance(requested)
+        && ctx
+            .bash_background()
+            .is_session_owned_artifact_path(req.session(), requested)
         && !ctx
             .bash_background()
             .is_readable_session_owned_artifact_path(req.session(), requested)
@@ -2386,9 +2402,13 @@ fn handle_read_local(
     // any of those can wait in the kernel on a protected or remote volume.
     let owned_req = req.clone();
     // Hold the general temp allowance's open checks for every open below,
-    // including those the filesystem helpers make.
-    let _general_temp =
-        crate::task_temp_reads::admit_general_temp(opened_checks::general_temp_root(ctx, &path));
+    // including those the filesystem helpers make. A saved output brings its
+    // own checks.
+    let _general_temp = (!crate::task_temp_reads::is_admitted_saved_output(&path)).then(|| {
+        crate::task_temp_reads::admit_general_temp(opened_checks::general_temp_root(
+            ctx, &req.id, &path,
+        ))
+    });
     #[cfg(test)]
     let legacy = LEGACY_HASHLINE_READ.with(|legacy| legacy.get());
     #[cfg(test)]

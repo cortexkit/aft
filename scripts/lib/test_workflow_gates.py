@@ -550,7 +550,7 @@ class InstallerReleaseAssetTests(unittest.TestCase):
             return subprocess.run(
                 ["bash", "-e", "-c", steps[assemble]["run"]],
                 cwd=self.workdir,
-                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF_NAME": ref},
+                env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_REF_NAME": ref, "AFT_MACOS_APP": "false"},
                 capture_output=True,
                 text=True,
             )
@@ -666,8 +666,12 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 continue
             with self.subTest(job=name):
                 text = json.dumps(other)
-                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", "module-aft.md", self.NOTICE_ACTION):
+                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", "module-aft.md"):
                     self.assertNotIn(maker, text)
+                # The macOS app is signed together with its notices, so the jobs
+                # that make it generate them. installer-assets checks the result.
+                if name not in ("sign-macos", "rehearse-macos-app"):
+                    self.assertNotIn(self.NOTICE_ACTION, text)
 
     def write_program(self, path: Path, stores: object) -> None:
         """A stand-in for the shipped program that answers only the two flags the release asks."""
@@ -905,6 +909,14 @@ MAC_SIGNING_SECRETS = (
 )
 
 
+# These run only when the release's switch for the macOS app is on.
+APP_SIGNING_STEPS = (
+    "Install the shipped Rust version for the app's notices", "Generate the app's notices",
+    "Take the signed program for the app", "Make, sign and notarize the app",
+    "Check the app's finished ZIP", "Upload the signed app",
+)
+
+
 class ReleaseMacSigningWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(__file__).resolve().parents[2]
@@ -918,9 +930,13 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertEqual(self.job["permissions"], {"contents": "read"})
         self.assertNotIn("continue-on-error", json.dumps(self.job))
         actions = [step["uses"] for step in self.job["steps"] if "uses" in step]
-        self.assertEqual([action.split("@")[0] for action in actions],
-                         ["actions/checkout", "actions/download-artifact", "actions/upload-artifact"])
-        for action in actions:
+        app = "./.github/actions/macos-app"
+        self.assertEqual([action.split("@")[0] for action in actions], [
+            "actions/checkout", "actions/download-artifact", "cortexkit/commons/.github/actions/third-party-notices",
+            app, "actions/upload-artifact", app, "actions/upload-artifact",
+        ])
+        wrapped = workflow_gates.parse_workflow(str(self.root / app / "action.yml"))["runs"]["steps"]
+        for action in [*(action for action in actions if action != app), *(step["uses"] for step in wrapped)]:
             self.assertRegex(action, r"@[0-9a-f]{40}$")
         self.assertEqual(self.job["steps"][0]["with"], {"persist-credentials": "false"})
         built = {entry["arch"]: (entry["target"], entry["built"]) for entry in self.job["strategy"]["matrix"]["include"]}
@@ -930,7 +946,8 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         })
         for step in self.job["steps"]:
             cleanup = step.get("name") == "Remove signing credentials"
-            self.assertEqual(step["if"], ("always() && " if cleanup else "") + "matrix.built == 'true'")
+            app = " && matrix.arch == 'arm64' && env.AFT_MACOS_APP == 'true'" if step.get("name") in APP_SIGNING_STEPS else ""
+            self.assertEqual(step["if"], ("always() && " if cleanup else "") + "matrix.built == 'true'" + app)
 
     def test_only_the_signing_job_sees_the_apple_secrets_and_it_removes_them_before_the_upload(self) -> None:
         names = list(self.steps)
@@ -942,11 +959,23 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
             **{name: f"${{{{ secrets.{name} }}}}" for name in MAC_SIGNING_SECRETS[3:]},
         })
         self.assertEqual(self.steps["Remove signing credentials"]["run"], "bash scripts/release-macos-credentials.sh remove")
-        self.assertEqual(names[2:], ["Import signing credentials", "Verify, sign and notarize",
-                                     "Remove signing credentials", "Upload the signed bundle"])
+        making = self.steps["Make, sign and notarize the app"]
+        self.assertEqual({key: value for key, value in making["with"].items() if key.startswith("api-")}, {
+            "api-key-path": "${{ runner.temp }}/notary-key.p8",
+            "api-key-id": "${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}",
+            "api-issuer-id": "${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}",
+        })
+        # The notices come from outside AFT, so they are generated before the certificate arrives.
+        self.assertEqual(names[2:], [
+            "Install the shipped Rust version for the app's notices", "Generate the app's notices",
+            "Import signing credentials", "Verify, sign and notarize",
+            "Take the signed program for the app", "Make, sign and notarize the app",
+            "Remove signing credentials", "Upload the signed bundle",
+            "Check the app's finished ZIP", "Upload the signed app",
+        ])
         self.assertNotIn("env", self.job)
         for name, step in self.steps.items():
-            if step not in (importing, signing):
+            if step not in (importing, signing, making):
                 self.assertNotIn("secrets.", json.dumps(step), name)
         github = self.root / ".github"
         for path in sorted([*github.rglob("*.yml"), *github.rglob("*.yaml")]):
@@ -962,7 +991,12 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertIn("--wait --timeout 30m", script)
         step = int(self.steps["Verify, sign and notarize"]["timeout-minutes"])
         self.assertTrue(30 < step <= 35, step)
-        self.assertGreater(int(self.job["timeout-minutes"]), step)
+        app = int(self.steps["Make, sign and notarize the app"]["timeout-minutes"])
+        limit = int(self.job["timeout-minutes"])
+        self.assertGreater(limit, step + app)
+        # The keychain must not lock itself while the job can still sign.
+        keychain = re.search(r"set-keychain-settings -lut (\d+) ", (self.root / "scripts/release-macos-credentials.sh").read_text())
+        self.assertGreater(int(keychain[1]), limit * 60)
 
     def test_every_consumer_gets_the_signed_macos_bytes(self) -> None:
         sha = "${{ github.sha }}"
@@ -983,9 +1017,15 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
                     if "darwin" in artifact:
                         consumers.setdefault(name, set()).add(artifact)
         published = {f"tested-darwin-arm64-{sha}", f"signed-darwin-x64-{sha}"}
+        # The app is the one form that a rehearsal also makes from unsigned bytes.
+        # Nothing takes that app further.
+        self.assertEqual(consumers.pop("rehearse-macos-app"), {f"shipped-darwin-arm64-{sha}"})
+        self.assertNotIn("upload-artifact", json.dumps(self.jobs["rehearse-macos-app"]))
+        self.assertEqual([name for name, job in self.jobs.items() if "rehearse-macos-app" in job.get("needs", ())], [])
         self.assertEqual(consumers, {
-            "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}"},
-            **{name: published for name in ("rehearse-publish", "publish-npm", "github-release", "installer-assets")},
+            "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}", f"signed-app-darwin-arm64-{sha}"},
+            **{name: published for name in ("rehearse-publish", "publish-npm", "github-release")},
+            "installer-assets": published | {f"tested-app-darwin-arm64-{sha}"},
         })
         for name in (*consumers, "publish-crates"):
             self.assertIn("sign-macos", self.jobs[name]["needs"], name)
@@ -2008,7 +2048,9 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
         self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        self.assertLess(int(job["timeout-minutes"]), 20)
+        # The script stops hung tests after 15 minutes (checked below). The rest
+        # of the job's limit is for fetching the code, which can take ten.
+        self.assertLessEqual(int(job["timeout-minutes"]), 30)
         self.assertNotIn("needs", job)
         self.assertNotIn("continue-on-error", job)
         self.assertIn({"uses": "./.github/actions/setup-nextest"}, job["steps"])

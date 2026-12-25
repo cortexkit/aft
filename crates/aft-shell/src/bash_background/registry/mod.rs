@@ -43,7 +43,7 @@ use kill::reclaim_root_paths_match;
 use kill::KILL_IN_FLIGHT_WAIT;
 #[cfg(any(test, windows))]
 use launch::log_bash_spawn;
-#[cfg(unix)]
+#[cfg(any(unix, test, feature = "test-support"))]
 pub(crate) use launch::resolve_posix_shell;
 pub use launch::scope_for_spawn;
 #[cfg(unix)]
@@ -113,7 +113,6 @@ use serde::Serialize;
 
 use crate::bash_permissions::PermissionAsk;
 use crate::compress::caps::DropClass;
-#[cfg(unix)]
 use crate::compress::single_top_level_pipeline;
 use crate::compress::CompressionResult;
 use crate::db::compression_events::CompressionAggregateCache;
@@ -299,7 +298,6 @@ pub mod remote;
 #[path = "../return_files.rs"]
 pub mod return_files;
 
-#[cfg(unix)]
 #[path = "../runon_capture.rs"]
 pub(crate) mod runon_capture;
 pub(crate) const LINUX_SCOPE_ENV: &str = "AFT_INTERNAL_LINUX_SCOPE";
@@ -442,11 +440,11 @@ static KILL_SIGNAL_GATES: std::sync::OnceLock<Mutex<HashMap<String, KillSignalGa
 
 // Park a terminal publisher after it releases the state lock but before it
 // queues the completion. The channel pair is the same as the kill-signal gate.
-#[cfg(any(test, all(unix, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static TERMINAL_PUBLICATION_GATES: std::sync::OnceLock<Mutex<HashMap<String, KillSignalGate>>> =
     std::sync::OnceLock::new();
 
-#[cfg(any(test, all(unix, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 static REHYDRATED_REGISTRATION_GATES: std::sync::OnceLock<Mutex<HashMap<String, KillSignalGate>>> =
     std::sync::OnceLock::new();
 
@@ -491,7 +489,7 @@ fn wait_on_group_sample_gate_for_test(task_id: &str) {
     }
 }
 
-#[cfg(any(test, all(unix, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 fn wait_on_rehydrated_registration_gate_for_test(task_id: &str) {
     let gate = REHYDRATED_REGISTRATION_GATES
         .get()
@@ -1296,7 +1294,7 @@ pub(crate) struct RegistryInner {
             std::sync::mpsc::Receiver<()>,
         )>,
     >,
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(any(test, feature = "test-support"))]
     before_watchdog_registration: Mutex<
         Option<(
             tokio::sync::oneshot::Sender<String>,
@@ -1356,7 +1354,6 @@ pub(crate) struct RegistryInner {
     watchdog_started: AtomicBool,
     pub(crate) shutdown: AtomicBool,
     detached: AtomicBool,
-    #[cfg(unix)]
     remote_detached: tokio_util::sync::CancellationToken,
     pub(crate) long_running_reminder_enabled: AtomicBool,
     pub(crate) long_running_reminder_interval_ms: AtomicU64,
@@ -1407,7 +1404,6 @@ pub(crate) struct RegistryInner {
     runner_completion_delivery_cutover: std::sync::OnceLock<u64>,
     speech_db_path: RwLock<Option<PathBuf>>,
     /// Where a returned file's newer local version is saved before it is replaced.
-    #[cfg(unix)]
     undo_store: RwLock<Option<Arc<parking_lot::Mutex<crate::backup::BackupStore>>>>,
     /// Ids of tasks whose aft.db row write found no handle attached. A
     /// configured root opens aft.db after its bind is acknowledged and
@@ -1984,7 +1980,6 @@ enum NoticeTarget {
 /// send the command to the runner after the owner stopped it. Instead the
 /// first path to restore a task builds it and owns its worker, and the other
 /// path registers the same task (see `restore_claimed_remote_task`).
-#[cfg(unix)]
 struct SavedRemoteTaskClaim {
     task: std::sync::Weak<BgTask>,
     /// The owning registry holds the task without a worker until an owner's
@@ -2014,7 +2009,6 @@ struct SavedRemoteTaskClaim {
 /// holding another lock, it is outermost in every nesting and cannot be
 /// part of a lock cycle. `notice_registry` is a leaf: no other lock is
 /// taken while it is held.
-#[cfg(unix)]
 fn saved_remote_task_claims() -> &'static Mutex<HashMap<String, SavedRemoteTaskClaim>> {
     static CLAIMS: std::sync::OnceLock<Mutex<HashMap<String, SavedRemoteTaskClaim>>> =
         std::sync::OnceLock::new();
@@ -2284,7 +2278,7 @@ impl BgTaskRegistry {
                 background_admission: Mutex::new(()),
                 #[cfg(any(test, feature = "test-support"))]
                 before_bootstrap_release: Mutex::new(None),
-                #[cfg(all(unix, any(test, feature = "test-support")))]
+                #[cfg(any(test, feature = "test-support"))]
                 before_watchdog_registration: Mutex::new(None),
                 #[cfg(test)]
                 before_promotion_commit: Mutex::new(None),
@@ -2319,7 +2313,6 @@ impl BgTaskRegistry {
                 watchdog_started: AtomicBool::new(false),
                 shutdown: AtomicBool::new(false),
                 detached: AtomicBool::new(false),
-                #[cfg(unix)]
                 remote_detached: tokio_util::sync::CancellationToken::new(),
                 long_running_reminder_enabled: AtomicBool::new(true),
                 long_running_reminder_interval_ms: AtomicU64::new(600_000),
@@ -2348,7 +2341,6 @@ impl BgTaskRegistry {
                 db_pool: RwLock::new(None),
                 runner_completion_delivery_cutover: std::sync::OnceLock::new(),
                 speech_db_path: RwLock::new(None),
-                #[cfg(unix)]
                 undo_store: RwLock::new(None),
                 db_writes_awaiting_pool: Mutex::new(HashMap::new()),
                 deferred_watch_acks: Default::default(),
@@ -2452,7 +2444,6 @@ impl BgTaskRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         self.prune_session_harnesses();
-        #[cfg(unix)]
         self.inner.remote_detached.cancel();
     }
 

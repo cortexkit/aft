@@ -1438,6 +1438,30 @@ async fn standalone_route_close_cancels_the_approved_rerun() {
     f.connection_cancel.cancel();
 }
 
+/// Set for a run of this test program from an app folder.
+#[cfg(unix)]
+const LISTED_NAME: &str = "AFT_TEST_LISTED_NAME";
+
+/// System Settings lists an app under its own name, which the card must say.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_permission_card_names_the_app_that_aft_runs_from() {
+    use aft_base::pinned_executable::app_fixture::{build_app_fixture, APP_FIXTURE_PROGRAM};
+    let deploy = tempfile::tempdir().unwrap();
+    let app = build_app_fixture(&std::env::current_exe().unwrap(), deploy.path(), "1");
+    let module = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(app.join(APP_FIXTURE_PROGRAM))
+        .arg("--exact")
+        .arg(format!(
+            "{module}::macos_permission_cards_deduplicate_and_withdraw_on_readable_probe"
+        ))
+        .env(LISTED_NAME, "Code Tools")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
@@ -1459,8 +1483,13 @@ async fn macos_permission_cards_deduplicate_and_withdraw_on_readable_probe() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["kind"], "macos_permission");
     assert_eq!(requests[0]["folder"], json!(folder));
-    assert_eq!(requests[0]["program"], "ck-aft");
+    let program = std::env::var(LISTED_NAME).unwrap_or_else(|_| "ck-aft".into());
+    assert_eq!(requests[0]["program"], program);
     let steps = requests[0]["steps"].as_str().unwrap();
+    assert!(
+        steps.contains(&format!(": allow {program} access to this folder")),
+        "{steps}"
+    );
     assert!(!steps.to_lowercase().contains("agent"), "{steps}");
     assert!(f.fake.calls("consent.await").is_empty());
     assert!(f.fake.calls("consent.withdraw").is_empty());
@@ -2292,7 +2321,8 @@ async fn assert_unrepresentable_paths_send_nothing(paths: Vec<PathBuf>) {
         assert_eq!(
             aft_engine::db::access_grants::mode(
                 &db.lock().unwrap(),
-                &access_grants::scope_key(&f.head)
+                &access_grants::scope_key(&f.head),
+                aft_base::config::OutsideProject::Allow
             )
             .unwrap(),
             aft_engine::access_policy::ApprovalMode::Ask

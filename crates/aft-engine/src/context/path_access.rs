@@ -10,9 +10,32 @@ use crate::policy_path::{
     ReadPathResolution,
 };
 use crate::protocol::Response;
+use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
+use aft_base::task_temp_reads::{admit_saved_output, is_admitted_saved_output, GeneralTempScope};
+use aft_shell::saved_outputs::{self, Saved};
+
+/// A saved tool output that the calling session may read. While this lives,
+/// the read policy lets the call open exactly this file.
+#[must_use]
+pub struct OpenSavedOutput {
+    path: PathBuf,
+    _opens: GeneralTempScope,
+}
+
+impl OpenSavedOutput {
+    /// The file with every link resolved. Open this path, not the caller's.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The answer when the runner removed the file in the meantime.
+    pub fn gone(req_id: &str) -> Response {
+        Response::error(req_id, "not_found", saved_outputs::GONE)
+    }
+}
 
 impl AppContext {
     /// Validate a read path. Saved tool results, registered bash output and a task's
@@ -29,6 +52,55 @@ impl AppContext {
         self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
     }
 
+    /// Open `path`, which a call names, if a runner saved the whole text of a
+    /// cut tool result there for the calling session. `None` for every other
+    /// path: the usual rules decide then, and they close the folder of saved
+    /// outputs to every tool. Only a tool that reads one named file asks this.
+    ///
+    /// The person's `sandbox.read_deny` still counts, because the reading tool
+    /// checks the path with [`Self::validate_read_path`] as well.
+    pub fn open_saved_output(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Option<Result<OpenSavedOutput, Response>> {
+        let route = saved_outputs::current()?;
+        refuse_by_name(self, req_id, path).ok()?;
+        let path = self.resolve_relative_path(path);
+        // Looking up a path on another computer would already sign in there.
+        if aft_base::confined_read::names_other_network_share(
+            &path.to_string_lossy(),
+            &home_folder(),
+        ) {
+            return None;
+        }
+        let found = crate::bounded_io::run(&path, None, move |path| {
+            let found = route.look_up(&path);
+            let gone = matches!(&found, Saved::Own(file) if !file.is_file());
+            Ok((found, gone))
+        });
+        match found.ok()? {
+            (Saved::Own(_), true) => Some(Err(OpenSavedOutput::gone(req_id))),
+            (Saved::Own(path), false) => Some(Ok(OpenSavedOutput {
+                _opens: admit_saved_output(path.clone()),
+                path,
+            })),
+            (Saved::OtherSession, _) => Some(Err(Response::error(
+                req_id,
+                "artifact_refused",
+                saved_outputs::OTHER_SESSION,
+            ))),
+            (Saved::No, _) => None,
+        }
+    }
+
+    /// Whether `identity` is a tool result that AFT or a runner saved for
+    /// `session` and that this call may read.
+    pub(super) fn owns_saved_result(&self, session: &str, identity: &Path) -> bool {
+        self.output_files.owner_for_policy(identity).as_deref() == Some(session)
+            || is_admitted_saved_output(identity)
+    }
+
     /// Keep the paths under `sandbox.read_deny` out of everything the call on
     /// this thread finds by itself, such as the files of a folder walk or of
     /// an index, until the guard is dropped. A path the call names is checked
@@ -41,6 +113,25 @@ impl AppContext {
             return None;
         }
         super::confinement::read_deny_guard(&config.sandbox.read_deny, &home_folder())
+    }
+
+    /// Let the call on this thread treat its project as ordinary project code
+    /// when that is, or lies in, the working folder of an agent without a
+    /// project folder. Only the entry points of a call use this: a call can
+    /// also search another project's context, and that one must not open its
+    /// folder to the caller.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn own_workspace_guard(&self) -> Option<super::confinement::OwnWorkspaceGuard> {
+        let config = self.config();
+        let own = config.project_root.as_deref().and_then(|root| {
+            AgentWorkspace::of_project(
+                root,
+                || self.resolved_path_restriction_root(root),
+                &home_folder(),
+            )
+        });
+        super::confinement::own_workspace_guard(own)
     }
 
     /// `sandbox.read_deny` as published at the time of asking, not as a
@@ -158,7 +249,7 @@ fn refuse_unknown_place(req_id: &str, path: &Path) -> Result<(), Response> {
     Ok(())
 }
 
-fn denied_path(req_id: &str, path: &Path) -> Response {
+pub(super) fn denied_path(req_id: &str, path: &Path) -> Response {
     Response::error(
         req_id,
         "path_access_denied",
@@ -174,6 +265,9 @@ pub(super) fn refuse_by_name(
     path: &Path,
 ) -> Result<(), Response> {
     super::reject_github_address(req_id, path)?;
+    if aft_base::network_share::network_share_of(path).is_some_and(|share| share.is_unclear()) {
+        return Err(denied_path(req_id, path));
+    }
     if unknown_windows_place(ctx, path) {
         return refuse_unknown_place(req_id, path);
     }
@@ -221,6 +315,9 @@ impl super::AppContext {
         if !path.is_absolute()
             || (super::confinement::for_request(req_id) && self.request_force_restrict(req_id))
         {
+            return false;
+        }
+        if self.on_unapproved_share(req_id, path) {
             return false;
         }
         let Ok(resolved) =
@@ -579,9 +676,10 @@ impl super::AppContext {
         let home = home_folder();
         let storage = self.storage_dir();
         let StoredPolicy {
-            grants,
+            mut grants,
+            handed_over,
             mode,
-            worker,
+            role,
             person_could_cover,
         } = self.stored_policy_for_revoke_gate(req_id, requested)?;
         let elicitation = matches!(
@@ -594,32 +692,52 @@ impl super::AppContext {
         // refusals that the admitted route applies.
         let guarded = standalone || self.missing_plugin_route();
         let temp_override = crate::access_policy::temp::roots_override();
-        let worker_control_mode = worker_control_mode(self, worker);
+        let worker_control_mode =
+            worker_control_mode(self, role == crate::db::access_grants::ScopeRole::Worker);
         let scope_grants_denial = crate::access_policy::scope_grants_denial();
-        let linked_worktrees =
-            if outside_exemptions && access_policy::linked_worktree::in_head_scope() {
-                roots
-                    .first()
-                    .map(|root| self.linked_worktree_projects.for_root(root, &home))
-            } else {
-                None
-            };
+        let head_session = access_policy::linked_worktree::head_session();
+        let in_head_scope = head_session.is_some();
+        // Published per session for first-party heads with a project only.
+        let project_folders = head_session
+            .filter(|_| outside_exemptions)
+            .map(|session| self.approved_project_folder_identities(&session))
+            .unwrap_or_default();
+        let linked_worktrees = if outside_exemptions && in_head_scope {
+            roots
+                .first()
+                .map(|root| self.linked_worktree_projects.for_root(root, &home))
+        } else {
+            None
+        };
+        // Full access opens the temporary folder already, without the guards
+        // that come with this allowance.
+        let head_temp = in_head_scope
+            && mode != access_policy::ApprovalMode::FullAccess
+            && OutsideRoots::for_request(&config, force_restrict) == OutsideRoots::Ask;
         let build = move || {
             let _grants = crate::access_policy::scope_grants_guard(scope_grants_denial);
             let mut policy = AccessPolicy::from_config(&config, &storage, roots, &home);
             policy.standalone_main_roots = main_roots;
             policy.set_linked_worktrees(linked_worktrees);
+            policy.set_project_folders(access_policy::project_folders::readable(
+                &project_folders,
+                &home,
+            ));
             if guarded {
                 policy.standalone_temp_guard_roots =
                     crate::access_policy::temp::guard_roots(temp_override.as_deref());
                 policy.standalone_managed_temp_roots = crate::access_policy::temp::managed_roots();
             }
-            policy.install_scope_grants(grants, worker);
+            grants.extend(handed_over.resolve());
+            policy.install_scope_grants(grants, role);
             policy.set_worker_project_control_mode(worker_control_mode);
             policy.mode = mode;
             if standalone && outside_exemptions {
                 policy.standalone_temp_roots =
                     crate::access_policy::temp::allowed_roots(temp_override.as_deref());
+            }
+            if head_temp {
+                policy.allow_head_temp(temp_override.as_deref());
             }
             if force_restrict {
                 if !elicitation {
@@ -653,6 +771,63 @@ pub(super) fn refusal_reason(denial: &AccessDenial) -> &'static str {
         AccessDenial::ReadOnly => "access_read_only",
         AccessDenial::UnsafeTemp(_) => "unsafe_temp_path",
         AccessDenial::ScopeGrants(_) => "scope_grants_denied",
+    }
+}
+
+pub(super) fn route_missing_response(req_id: &str) -> Response {
+    Response::error(
+        req_id,
+        "access_route_missing",
+        "plugin filesystem access requires its admitted permission route",
+    )
+}
+
+/// The refusal of a file tool's path that the access policy denies.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn denial_response(
+    ctx: &super::AppContext,
+    req_id: &str,
+    original: &Path,
+    identity: &Path,
+    operation: AccessOperation,
+    owned_artifact: bool,
+    policy: &AccessPolicy,
+    denial: AccessDenial,
+) -> Response {
+    match denial {
+        AccessDenial::ReadOnly => Response::error(
+            req_id,
+            "access_read_only",
+            format!(
+                "writes outside the route's roots are denied in read-only mode: {}",
+                original.display()
+            ),
+        ),
+        AccessDenial::UnsafeTemp(denial) => Response::error(
+            req_id,
+            "unsafe_temp_path",
+            denial.message(original, identity),
+        ),
+        AccessDenial::Floor => Response::error(
+            req_id,
+            "denied_floor",
+            policy.floor_denial_message(operation, identity, original, owned_artifact),
+        ),
+        AccessDenial::ProjectControl => project_control_refusal(ctx, req_id, original),
+        AccessDenial::ProjectControlUnverified(kind, raw) => crate::bounded_io::access_error(
+            req_id,
+            original,
+            raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
+        ),
+        AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_) => {
+            let root = ctx
+                .config()
+                .project_root
+                .as_ref()
+                .map(|root| ctx.resolved_path_restriction_root(root))
+                .unwrap_or_default();
+            super::path_error_response(req_id, original, &root)
+        }
     }
 }
 

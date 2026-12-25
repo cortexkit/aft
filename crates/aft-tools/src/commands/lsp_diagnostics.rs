@@ -858,7 +858,7 @@ fn compute_unchecked_files(ctx: &AppContext, dir: &Path) -> (Vec<String>, bool) 
         !matches!(
             name.as_ref(),
             ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".turbo"
-        )
+        ) && !crate::project_walk::has_linked_ignore_file(e)
     })
     .build();
 

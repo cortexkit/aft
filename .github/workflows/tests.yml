@@ -156,7 +156,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Resolve Linux x64 release notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
+        uses: cortexkit/commons/.github/actions/third-party-notices@6644155577c423a4d36c768b55d02d1554125cf5
         with:
           manifest-paths: crates/aft/Cargo.toml
           target: x86_64-unknown-linux-gnu
@@ -254,6 +254,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
+          python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
           python3 -m unittest discover -s scripts/lib -p test_crates_publication.py -v
           python3 -m unittest discover -s scripts/lib -p test_merge_queue_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_pr_search_descriptor.py -v

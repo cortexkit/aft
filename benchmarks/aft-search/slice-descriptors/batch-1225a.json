@@ -1,0 +1,19 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "fenced_files": [
+    "crates/aft-base/src/lib.rs",
+    "crates/aft-github/src/lib.rs",
+    "crates/aft-index/src/search_state/rerank/remote.rs",
+    "crates/aft-index/src/semantic_index.rs",
+    "crates/aft-index/src/semantic_index/model.rs",
+    "crates/aft-parse/src/parser.rs",
+    "crates/aft-tools/src/commands/semantic_search/first_text_wait.rs",
+    "crates/aft-tools/src/commands/semantic_search/folder_scope.rs"
+  ],
+  "note": "Eighth batch: embedding and rerank servers are reached through a company's proxy or directly, the parsed symbols of a file take less memory, a main agent's first search asks for a folder outside the project before it is deferred, and changes outside search. No ranking rule changes; ranked rows must stay byte-identical to the committed reference."
+}

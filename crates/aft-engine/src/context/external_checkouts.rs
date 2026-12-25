@@ -76,7 +76,9 @@ impl App {
 
 impl AppContext {
     /// Project folders published for this origin and session, even when no
-    /// separate index is held. This does not grant read access to any path.
+    /// separate index is held. The list alone grants nothing: the access policy
+    /// opens these folders to the file tools of the session's main agent only,
+    /// for reading, after it has checked each directory again.
     #[doc(hidden)]
     pub fn approved_project_folders(&self, session: &str) -> Vec<PathBuf> {
         self.approved_project_folder_identities(session)
@@ -129,6 +131,56 @@ impl AppContext {
             super::ReadPathPurpose::IndexMember(tool),
             allow_approval,
         )
+    }
+
+    /// Whether this call's `read` would open a file that the call found by
+    /// itself in a folder it named. Permission for a folder doesn't cover all
+    /// of it: the temporary folder also holds databases, other sessions'
+    /// scratch and files of other accounts. The answer never asks anyone and
+    /// is for files outside the project. It can be used on any thread, for as
+    /// long as the call runs.
+    #[doc(hidden)]
+    pub fn found_file_check(
+        &self,
+        request: &str,
+        session: &str,
+    ) -> Result<Arc<dyn Fn(&Path) -> bool + Send + Sync>, crate::protocol::Response> {
+        use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation, AskRoute};
+
+        let policy = self.access_policy(request)?;
+        let mut scratch_policy = policy.clone();
+        scratch_policy.standalone_owned_scratch = true;
+        let route = crate::access_policy::current_ask_route();
+        let asks_nobody = matches!(route, AskRoute::Lowered);
+        let once = match route {
+            AskRoute::Plugin { once, .. }
+            | AskRoute::Consent { once, .. }
+            | AskRoute::Elicitation { once } => once,
+            _ => Vec::new(),
+        };
+        let registry = self.bash_background.clone();
+        let session = session.to_owned();
+        Ok(Arc::new(move |path| {
+            let read = AccessOperation::Read;
+            let identity = crate::policy_path::policy_path(path);
+            let owned = registry.is_session_owned_artifact_path(&session, &identity)
+                || registry.is_session_owned_scratch_path(&session, &identity)
+                || registry.is_readable_task_path(&session, &identity);
+            match policy.decide_resolved(read, &identity, owned) {
+                AccessDecision::Allow => true,
+                AccessDecision::Ask => {
+                    asks_nobody || once.iter().any(|grant| grant.covers(read, &identity))
+                }
+                // For a plugin session, the rules of the temporary folder close
+                // every scratch folder. Its own is open to it.
+                AccessDecision::Deny(AccessDenial::UnsafeTemp(_)) => {
+                    owned
+                        && scratch_policy.decide_resolved(read, &identity, owned)
+                            == AccessDecision::Allow
+                }
+                AccessDecision::Deny(_) => false,
+            }
+        }))
     }
 
     /// Find a held checkout for an explicit, already admitted path. Callers
@@ -400,6 +452,7 @@ impl AppContext {
 use crate::data_layer::checkout::DataError;
 use crate::data_layer::runtime::{DataCheckout, SideCopyFamily};
 use aft_store::ids::FamilyId;
+use aft_store::names::PathName;
 use parking_lot::{Mutex, MutexGuard};
 
 type SideCheckoutSlot<T> = Arc<Mutex<Option<(FamilyId, Arc<T>)>>>;
@@ -500,7 +553,7 @@ pub struct ViewAdmission {
     /// Each member's verdict, and what the next view reuses of it.
     pub verdicts: Arc<MemberVerdicts>,
     /// Members to check live on every request.
-    pub dynamic: Vec<Vec<u8>>,
+    pub dynamic: Vec<PathName>,
     /// How many static members the policy refuses.
     pub static_denied: usize,
     /// How many of those are call-graph members.

@@ -120,10 +120,12 @@ pub(crate) fn prepare_with_launcher(
             return Err("remote shell needs the shim from the running AFT build".into());
         }
         // Only the installed shim is an exception to the private data floor.
-        private.read_allow.push(dir.clone());
-        private.read_allow.push(binary.clone());
-        writable_deny.extend([dir.clone(), binary.clone()]);
-        reads.extend([dir.clone(), binary]);
+        // macOS checks a program in an app folder against the folder's other files.
+        let app = crate::pinned_executable::app_folder(&launcher);
+        let shim: Vec<_> = [dir.clone(), binary].into_iter().chain(app).collect();
+        private.read_allow.extend(shim.iter().cloned());
+        writable_deny.extend(shim.iter().cloned());
+        reads.extend(shim);
         path.insert(0, dir);
     }
     let mut profile = SandboxProfile::build(

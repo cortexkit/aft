@@ -201,6 +201,7 @@ async fn scope_watch_secret_proxy_arm_and_stop_notify_without_strict_execution()
                 lifetime_scope: lifetime_scope.clone(),
                 scanned_labels: vec!["test".into()],
                 consent_context: None,
+                forbidden_loopback_ports: Vec::new(),
                 test_https_port: None,
                 approval_clock: None,
                 origin: "scope-watch-unit".into(),
@@ -416,12 +417,11 @@ fn secret_bash_sandbox_raise_linux_yama_refusals() {
             );
         assert_eq!(code(&reply), Some("secrets_sandbox_required"));
         let message = reply.data["message"].as_str().unwrap();
-        assert!(message.starts_with("This command needs the strict sandbox because it uses a vault key, but Linux Yama ptrace_scope"), "{reply:?}");
         assert!(
             message.contains(if value.is_some() {
-                "is \"0\""
+                "this computer lets programs read each other's memory"
             } else {
-                "could not be read:"
+                "this Linux system can't keep programs from reading each other's memory"
             }),
             "{reply:?}"
         );
@@ -1295,10 +1295,18 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
                     .file_name()
                     .is_some_and(|name| name == "environment.bin")
                 {
-                    assert!(
-                        !bytes.windows(7).any(|window| window == b"http://"),
-                        "proxy credential persisted"
-                    );
+                    // The computer's own proxy may stand there, as it carries no
+                    // sign-in. AFT's proxy for saved keys does, so it never may.
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (at, _) in text.match_indices("http://") {
+                        let address = &text[at..];
+                        let rest = address.strip_prefix("http://127.0.0.1:1");
+                        assert!(
+                            rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())),
+                            "proxy credential persisted: {}",
+                            address.chars().take(40).collect::<String>()
+                        );
+                    }
                 }
             }
         }

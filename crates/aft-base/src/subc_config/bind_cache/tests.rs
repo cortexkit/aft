@@ -280,3 +280,23 @@ fn candidate_appearance_disappearance_and_root_release_expire_project_entries() 
     files.bind(&mut cache, None).unwrap();
     assert_eq!(cache.file_parses(), 4);
 }
+
+#[test]
+fn settings_approval_binds_old_names_without_touching_the_user_file() {
+    use crate::settings_approval::with_approval_for_test;
+
+    let files = ConfigFiles::new();
+    let text = "{\n  // Mine.\n  \"search_index\": false\n}\n";
+    write_at(&files.user, text, old_time());
+    for on in [Some(true), None] {
+        let mut cache = BindConfigCache::default();
+        for _ in 0..2 {
+            let bound = with_approval_for_test(on, || files.bind(&mut cache, None)).unwrap();
+            let user = &bound.tiers()[0];
+            assert!(user.doc.contains("\"trigram\": false"), "{}", user.doc);
+            assert!(bound.migration().is_none(), "{on:?}");
+        }
+        assert_eq!(cache.file_parses(), 1, "{on:?}");
+        assert_eq!(std::fs::read_to_string(&files.user).unwrap(), text);
+    }
+}

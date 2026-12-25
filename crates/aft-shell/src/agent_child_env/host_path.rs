@@ -50,9 +50,8 @@ impl HostPathEntries {
         let storage = storage.canonicalize()?;
         let legacy = storage.join(super::SHIMS_DIR_NAME);
         let launcher = pinned_executable::task_executable(task_io);
-        let retained_shims = launcher
-            .parent()
-            .expect("task image has a directory")
+        let retained_shims = task_io
+            .join(pinned_executable::TASK_IMAGE_DIR)
             .join("shims");
         let path = env.get(OsStr::new("PATH")).ok_or_else(unverified)?;
         let mut entries = Vec::new();
@@ -181,8 +180,16 @@ fn verify_task_launcher(launcher: &Path) -> io::Result<()> {
     let meta = launcher.symlink_metadata()?;
     #[cfg(target_os = "linux")]
     let valid = meta.is_symlink() && launcher.read_link()? == pinned_executable::path()?;
+    #[cfg(target_os = "macos")]
+    let own_link = meta.is_symlink()
+        && launcher
+            .parent()
+            .zip(launcher.read_link().ok())
+            .is_some_and(|(image, target)| pinned_executable::is_task_program(image, &target));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let own_link = false;
     #[cfg(not(target_os = "linux"))]
-    let valid = meta.is_file() && meta.mode() & 0o022 == 0;
+    let valid = own_link || (meta.is_file() && meta.mode() & 0o022 == 0);
     if !valid || !owned(&meta) {
         return Err(unverified());
     }

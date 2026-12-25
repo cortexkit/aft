@@ -106,6 +106,20 @@ pub(in crate::subc) struct Hello {
 }
 
 impl Hello {
+    /// Whether the service has settings approval at all, and whether it tells
+    /// if approval is on.
+    pub(in crate::subc) fn settings_approval(&self) -> (bool, bool) {
+        let supports = |name| {
+            self.ack
+                .as_ref()
+                .is_some_and(|ack| ack.subc_capabilities.iter().any(|cap| cap == name))
+        };
+        (
+            supports(CONFIG_GATE_CAPABILITY),
+            supports(super::approval::WATCH_CAPABILITY),
+        )
+    }
+
     pub(in crate::subc) fn settings_modes(&self, manage_settings: bool) -> (bool, bool) {
         let supports = |name| {
             self.ack

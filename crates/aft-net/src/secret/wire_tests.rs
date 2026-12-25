@@ -566,6 +566,35 @@ fn the_secret_use_client_preserves_uniform_not_found_for_literal_forwarding() {
     }
 }
 
+/// Only a release gives a key. A card stays an open card, whatever else the
+/// reply says, and an unknown status is no answer.
+#[test]
+fn a_reply_that_only_looks_like_a_yes_gives_no_key() {
+    const ID: &str = "01HF7YAT000000000000000001";
+    let read = |result: serde_json::Value| {
+        let body = json!({"result": result});
+        crate::secret::wire_owned::parse(body.to_string().as_bytes())
+    };
+    let card = read(
+        json!({"status":"approval_required", "request_id":ID, "expires_at_ms":9,
+        "approval_id":"x", "granted":true, "decision":"allow"}),
+    );
+    assert!(
+        matches!(&card, Ok(SecretUseAnswer::Reply(SecretUseReply::CardFiled(card)))
+            if card.request_id.as_deref() == Some(ID)),
+        "{card:?}"
+    );
+    for result in [
+        json!({"status":"approved", "request_id":ID}),
+        json!({"status":"approved", "kind":"agent_api_key",
+            "location":"authorization_bearer", "key_b64url":"c2stZXhhbXBsZQ"}),
+        json!({"status":"approval_required", "request_id":ID, "expires_at_ms":9,
+            "kind":"agent_api_key", "key_b64url":"c2stZXhhbXBsZQ"}),
+    ] {
+        assert!(read(result.clone()).is_err(), "{result}");
+    }
+}
+
 #[test]
 fn a_deposit_location_token_reads_as_the_rules_location() {
     // The deposit's four location spellings, as §15 lists them.

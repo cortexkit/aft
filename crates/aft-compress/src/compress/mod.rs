@@ -1317,13 +1317,11 @@ enum PipeSplit {
 /// A clean, single top-level pipeline as seen by the shell scanner. The segment
 /// labels are derived while scanning so completion warnings do not need to
 /// perform a second, less-capable parse of the user's command.
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineInfo {
     pub segments: Vec<PipelineSegment>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineSegment {
     pub label: String,
@@ -1347,7 +1345,6 @@ struct PipelineScan {
 /// capture program to a command that ends in a comment is otherwise easy for
 /// the comment to swallow. Heredocs and other multi-statement forms are already
 /// rejected by the scanner's top-level newline/separator handling.
-#[cfg(unix)]
 pub fn single_top_level_pipeline(command: &str) -> Option<PipelineInfo> {
     if strip_top_level_comment(command) != command {
         return None;
@@ -1369,7 +1366,6 @@ pub fn single_top_level_pipeline(command: &str) -> Option<PipelineInfo> {
     })
 }
 
-#[cfg(unix)]
 fn pipeline_segment_label(stage: &str) -> String {
     let stage = strip_leading_assignment_prefix(stage).unwrap_or_else(|| stage.trim().to_string());
     let start = skip_whitespace(&stage, 0);
@@ -1901,7 +1897,6 @@ mod tests {
         assert_eq!(shared.rebuild_count_for_test(), 1);
     }
 
-    #[cfg(unix)]
     #[test]
     fn single_pipeline_scanner_returns_segment_labels() {
         let pipeline = single_top_level_pipeline("git rebase upstream/main | tail -3").unwrap();
@@ -1915,7 +1910,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn single_pipeline_scanner_rejects_unsafe_shapes() {
         for command in [
@@ -1931,7 +1925,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn single_pipeline_scanner_accepts_pipe_without_top_level_newline() {
         let pipeline = single_top_level_pipeline("false | tail -1").unwrap();

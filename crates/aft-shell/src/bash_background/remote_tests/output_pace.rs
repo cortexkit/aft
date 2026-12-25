@@ -4,7 +4,7 @@ use super::*;
 use crate::exec_remote::wire_fixture::{daemon_with_capabilities, Daemon, OUTPUT_BURST};
 
 /// A job whose build server prints faster than AFT saves loses its stream: the
-/// client drops a subscription whose buffer of 128 records is full. AFT must
+/// client drops a subscription whose buffer is full. AFT must
 /// follow the job again from the last record it wrote, with no byte missing or
 /// repeated.
 #[tokio::test]

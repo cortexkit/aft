@@ -3,12 +3,12 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use aft_base::file_identity::{self, FileIdentity};
+use aft_base::network_share::look;
 use oxc_resolver::{FileMetadata, FileSystem, FileSystemOs, ResolveError};
 
 thread_local! {
@@ -88,7 +88,7 @@ impl ReadSet {
 impl Probe {
     fn observe(self, path: &Path) -> Observation {
         match self {
-            Self::Contents | Self::Marker => match file_identity::metadata(path) {
+            Self::Contents | Self::Marker => match guarded(path, file_identity::metadata) {
                 Ok((metadata, identity)) if identity != FileIdentity::Unavailable => metadata
                     .modified()
                     .map(|mtime| {
@@ -100,11 +100,13 @@ impl Probe {
                 }
                 _ => Observation::Unverifiable,
             },
-            Self::IsFile => Observation::IsFile(path.is_file()),
-            Self::Metadata => metadata_observation(&FileSystemOs::metadata(path)),
-            Self::SymlinkMetadata => metadata_observation(&FileSystemOs::symlink_metadata(path)),
-            Self::Canonicalize => path_observation(&fs::canonicalize(path)),
-            Self::ReadLink => link_observation(&FileSystemOs::read_link(path)),
+            Self::IsFile => Observation::IsFile(look::is_file(path)),
+            Self::Metadata => metadata_observation(&guarded(path, FileSystemOs::metadata)),
+            Self::SymlinkMetadata => {
+                metadata_observation(&guarded(path, FileSystemOs::symlink_metadata))
+            }
+            Self::Canonicalize => path_observation(&look::canonicalize(path)),
+            Self::ReadLink => link_observation(&guarded_link(path, FileSystemOs::read_link)),
         }
     }
 
@@ -148,20 +150,38 @@ fn link_observation(result: &Result<PathBuf, ResolveError>) -> Observation {
     }
 }
 
+/// Run `lookup` on `path`, which an import, a setting or a link of the project
+/// can have named. The resolver joins such paths itself, so the check for
+/// network shares has to be in front of every lookup it makes.
+fn guarded<T>(path: &Path, lookup: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+    look::check(path)?;
+    lookup(path)
+}
+
+fn guarded_link(
+    path: &Path,
+    lookup: impl FnOnce(&Path) -> Result<PathBuf, ResolveError>,
+) -> Result<PathBuf, ResolveError> {
+    look::check(path)?;
+    lookup(path)
+}
+
 pub(super) fn is_file(path: &Path) -> bool {
-    let result = path.is_file();
+    let result = look::is_file(path);
     Probe::IsFile.record(path, || Observation::IsFile(result));
     result
 }
 
 pub(super) fn canonicalize(path: &Path) -> io::Result<PathBuf> {
-    let result = fs::canonicalize(path);
+    let result = look::canonicalize(path);
     Probe::Canonicalize.record(path, || path_observation(&result));
     result
 }
 
 pub(super) fn read_config(path: &Path) -> io::Result<String> {
-    read_contents(path, || crate::bounded_io::read_content_to_string(path))
+    read_contents(path, || {
+        guarded(path, |path| crate::bounded_io::read_content_to_string(path))
+    })
 }
 
 pub(super) fn read_contents<T>(path: &Path, read: impl FnOnce() -> T) -> T {
@@ -189,27 +209,27 @@ impl FileSystem for ResolverFs {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        read_contents(path, || self.0.read(path))
+        read_contents(path, || guarded(path, |path| self.0.read(path)))
     }
 
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
-        read_contents(path, || self.0.read_to_string(path))
+        read_contents(path, || guarded(path, |path| self.0.read_to_string(path)))
     }
 
     fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        let result = self.0.metadata(path);
+        let result = guarded(path, |path| self.0.metadata(path));
         Probe::Metadata.record(path, || metadata_observation(&result));
         result
     }
 
     fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-        let result = self.0.symlink_metadata(path);
+        let result = guarded(path, |path| self.0.symlink_metadata(path));
         Probe::SymlinkMetadata.record(path, || metadata_observation(&result));
         result
     }
 
     fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
-        let result = self.0.read_link(path);
+        let result = guarded_link(path, |path| self.0.read_link(path));
         Probe::ReadLink.record(path, || link_observation(&result));
         result
     }

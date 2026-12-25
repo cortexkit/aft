@@ -1129,7 +1129,7 @@ pub(crate) enum MeaningIndex<'a> {
 
 impl MeaningIndex<'_> {
     pub(crate) fn best_file_score(&self, query: &[f32], path: &Path) -> Option<f32> {
-        if crate::project_content::is_in_closed_cortexkit_data(path)
+        if crate::project_content::is_cortexkit_data_read_denied(path)
             || read_deny::holds(path)
             || crate::context::confinement::refuses(path)
         {
@@ -1163,11 +1163,23 @@ impl MeaningIndex<'_> {
         include: &dyn Fn(&Path) -> bool,
     ) -> io::Result<Vec<SemanticResult>> {
         let close_data = crate::project_content::closes_cortexkit_data();
+        let own_workspace = crate::project_content::own_agent_workspace();
         let deny = read_deny::current();
         let fence = ReadCheck::current();
+        // An agent's working folder is embedded whole for that agent. Another
+        // caller, such as a session on a folder above it, may not read the
+        // files there whose names mark them as protected.
+        let checks_names = match self {
+            Self::Snapshot(_) => false,
+            Self::Data(meaning) => {
+                crate::project_content::is_foreign_agent_workspace(meaning.snapshot.root())
+            }
+        };
         let include = &|path: &Path| {
-            !deny.as_ref().is_some_and(|deny| deny.holds(path))
+            !(checks_names && crate::project_content::is_cortexkit_data_read_denied(path))
+                && !deny.as_ref().is_some_and(|deny| deny.holds(path))
                 && (!close_data
+                    || own_workspace.as_ref().is_some_and(|own| own.holds(path))
                     || !crate::project_content::is_cortexkit_data_outside_carveouts(path))
                 && include(path)
                 && !fence.refuses(path)

@@ -14,8 +14,11 @@ use tokio::time::Instant;
 /// sees this name, so every one of those readers must stay in place.
 pub const CAPABILITY: &str = "secret-use-fleet/v1";
 
-/// The pause between two asks. The vault ends a card that nobody has asked
-/// about for 60 seconds, so a wait must never stay silent for long.
+/// The pause between two asks. Silence doesn't end a card: it stays open until
+/// its own expiry, also after the command that asked has stopped. The person's
+/// yes counts for the chat, the key and the key's destinations, so a later
+/// command of the same chat can use it. After 30 seconds without an ask the
+/// vault only has the answer reported to the chat, as nobody waits for it.
 pub const ASK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long an open card survives a vault that gives no good answer, for

@@ -1581,7 +1581,8 @@ mod tests {
         let key = access_grants::policy_scope_key(&head);
         assert!(crate::db::access_grants::is_head(&conn, &key).unwrap());
         assert_eq!(
-            crate::db::access_grants::mode(&conn, &key).unwrap(),
+            crate::db::access_grants::mode(&conn, &key, crate::config::OutsideProject::Allow)
+                .unwrap(),
             crate::access_policy::ApprovalMode::Ask
         );
     }

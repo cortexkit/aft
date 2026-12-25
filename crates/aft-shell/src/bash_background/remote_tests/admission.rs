@@ -70,6 +70,8 @@ fn remote_connection_refusal_log_includes_masked_agent_reason() {
 #[test]
 fn a_remote_run_without_a_file_handle_gets_the_line_and_the_code() {
     for (error, code) in [
+        // The number of this error means something else on Windows.
+        #[cfg(unix)]
         (
             "remote execution connection: Too many open files (os error 24)",
             "spawn_no_file_handles",

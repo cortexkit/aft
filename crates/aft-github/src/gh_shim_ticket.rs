@@ -253,7 +253,6 @@ pub fn seal_spawn(metadata: &SpawnMetadata) {
             .unwrap_or_else(|error| error.into_inner()) = Some(error);
         return;
     }
-    #[cfg(unix)]
     if metadata.remote {
         *speech
             .failure
@@ -1115,7 +1114,6 @@ pub(crate) fn redeem_speech_cold(
     let metadata = service
         .decode_cold_task(&row.metadata)
         .ok_or_else(invalid)?;
-    #[cfg(unix)]
     if metadata.spawn.remote {
         return Err(Refusal::new(
             Code::AuthorityUnavailable,

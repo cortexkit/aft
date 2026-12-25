@@ -1,8 +1,6 @@
 pub(crate) use super::return_vector_fixture::*;
 use super::types::StreamRecord;
 /// The case's requested paths.
-// Only the Unix returned-file receiver tests read them.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn return_vector_paths(name: &str) -> Vec<String> {
     serde_json::from_value(return_vector(name)["return_paths"].clone()).unwrap()
 }

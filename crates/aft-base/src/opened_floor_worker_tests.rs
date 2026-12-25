@@ -441,7 +441,7 @@ fn incomplete_walks_back_off_to_at_most_fifteen_seconds() {
     let mut state = State::default();
     let now = Instant::now();
     for seconds in [2, 4, 8, 15, 15] {
-        state.schedule_retry(now, Duration::ZERO);
+        state.schedule_retry(now, Duration::ZERO, WalkStop::TimeLimit);
         assert_eq!(state.next_build, Some(now + Duration::from_secs(seconds)));
     }
 }
@@ -625,6 +625,41 @@ fn finish_slow_folder(h: &Harness, metadata: &Metadata, needed: Duration) {
         stopped: (time_limit < needed).then_some(WalkStop::TimeLimit),
         ..walk_after(roots, &metadata)
     });
+}
+
+/// `gcloud` keeps its logs beside its logins, tens of thousands of them.
+#[test]
+fn many_files_in_a_protected_folder_keep_no_other_file_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let protected = temp.path().join("protected");
+    std::fs::create_dir(&protected).unwrap();
+    for log in 0..20_100 {
+        File::create(protected.join(log.to_string())).unwrap();
+    }
+    let (path, metadata) = multi_link(temp.path());
+    with_worker(|h| {
+        h.worker.register([protected], []);
+        h.started();
+        let unchanged = metadata.clone();
+        h.finish_with(move |roots, _| Index {
+            // The files are new, so only a later index can clear them.
+            built_at: change_time(&unchanged) + 2 * CLOCK_SLACK,
+            ..Index::build(roots, WALK_ENTRY_LIMIT, WATCHDOG, &AtomicBool::new(false))
+        });
+        h.check_now(&path, &metadata).unwrap();
+    });
+}
+
+#[test]
+fn walks_at_the_entry_limit_repeat_ever_more_rarely() {
+    let mut state = State::default();
+    let now = Instant::now();
+    let mut delays = Vec::new();
+    for _ in 0..10 {
+        state.schedule_retry(now, Duration::ZERO, WalkStop::EntryCap);
+        delays.push(state.next_build.unwrap().duration_since(now).as_secs());
+    }
+    assert_eq!(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
 }
 
 #[test]

@@ -228,7 +228,9 @@ empty.
   common commands such as `cat`, `cp`, `rm`, `tar` and `git`, of options that
   write a file, of redirects, and of `cd`. It doesn't know what every program
   does with its words: `grep key /srv/other/a` names a file outside, and the
-  reply doesn't show it. A script can also open anything. If your rule must hold
+  reply doesn't show it. A script can also open anything. The commands of a
+  script file aren't in `commands` either, also when the same line writes the
+  file and starts it. If your rule must hold
   for every program, allow only the programs you know, by `commands`.
 - **AFT doesn't list folders for you.** For `cat /srv/other/*`, the reply has the
   folder `/srv/other` and no names in it. When a link in there leads to another

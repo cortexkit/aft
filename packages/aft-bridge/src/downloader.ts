@@ -41,7 +41,8 @@ import {
   DOWNLOAD_LOCK_NAME,
   DOWNLOAD_LOCK_STALE_MS,
 } from "./download-lock.js";
-import { formatFetchError } from "./fetch-proxy.js";
+import { formatFetchError } from "./fetch-error.js";
+import { outboundFetch } from "./outbound-fetch.js";
 import { MXC_LAUNCHER_NAME, PLATFORM_ARCH_MAP, PLATFORM_ASSET_MAP } from "./platform.js";
 import { parseAftVersionOutput, probeBinaryVersionWithStamp } from "./version-probe.js";
 
@@ -259,8 +260,8 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       activeChecksumController.abort();
     }, DOWNLOAD_TIMEOUT_MS);
     const [binaryResponse, checksumResponse] = await Promise.all([
-      fetch(downloadUrl, { redirect: "follow", signal: activeBinaryController.signal }),
-      fetch(checksumUrl, { redirect: "follow", signal: activeChecksumController.signal }),
+      outboundFetch(downloadUrl, { signal: activeBinaryController.signal }),
+      outboundFetch(checksumUrl, { signal: activeChecksumController.signal }),
     ]);
 
     checkAssetResponse(binaryResponse, downloadUrl);
@@ -298,7 +299,7 @@ async function downloadBinaryIntoCache(cacheDir: string, version?: string): Prom
       const tmpLauncher = join(stagingDir, MXC_LAUNCHER_NAME);
       await writeVerifiedAsset(binaryResponse.body, assetName, tmpPath, expectedHash, signal);
       const launcherUrl = `${releaseUrl}/${launcherAsset}`;
-      const launcherResponse = await fetch(launcherUrl, { redirect: "follow", signal });
+      const launcherResponse = await outboundFetch(launcherUrl, { signal });
       checkAssetResponse(launcherResponse, launcherUrl);
       await writeVerifiedAsset(
         launcherResponse.body,
@@ -559,7 +560,7 @@ async function fetchLatestTag(): Promise<string | null> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), LATEST_TAG_TIMEOUT_MS);
   try {
-    const response = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    const response = await outboundFetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
       headers: { Accept: "application/vnd.github.v3+json" },
       signal: controller.signal,
     });

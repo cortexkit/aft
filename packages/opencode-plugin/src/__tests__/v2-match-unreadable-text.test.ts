@@ -400,7 +400,7 @@ describe("OpenCode 2 with bash.match_unreadable_text", () => {
     expect(exit._tag).toBe("Failure");
   });
 
-  test.skipIf(process.platform === "win32")("a runon command still gives a prompt", async () => {
+  test("a runon command still gives a prompt", async () => {
     const { prompts, ran } = await runShell(UNREADABLE, unreadable, [ALLOW_ALL], {
       runon: "linux",
     });

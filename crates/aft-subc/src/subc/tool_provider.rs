@@ -17,7 +17,7 @@ use cortexkit_role_tool_provider::{
         system_text_digest, CatalogAnswer, CatalogRequest, CatalogTextOverride, CatalogTool, Reply,
         SystemTextAnswer,
     },
-    errors,
+    errors, OUTPUT_READ_TOOL_TAG,
 };
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
@@ -332,6 +332,12 @@ pub(crate) const READER_TOOLS: &[&str] = &[
     "inspect",
 ];
 
+/// The tools that open the files in which a runner saved the whole text of a
+/// tool result it had to cut. A runner saves one only for a session that is
+/// offered a tool with this tag. Like every tag it describes the tool and is
+/// no part of its pin.
+const OUTPUT_READ_TOOLS: [&str; 3] = ["read", "grep", "bash"];
+
 /// The settings a runner head's catalog follows, so it is offered what an
 /// OpenCode plugin head on the same settings registers. They are read from the
 /// project's resolved configuration when the catalog is fetched, and change
@@ -350,6 +356,11 @@ pub(crate) struct HeadSettings {
     pub(crate) bash_rewrite: bool,
     pub(crate) local_secrets: bool,
     pub(crate) escape_sandbox: bool,
+    /// Whether calls on this route open saved tool outputs (see
+    /// `RouteIdentityData::saved_output_route`). It decides a tag in every
+    /// catalog, so that no runner saves a file for a caller whose `read`,
+    /// `grep` and `bash` would refuse to open it.
+    pub(crate) saved_outputs: bool,
 }
 
 impl HeadSettings {
@@ -360,6 +371,7 @@ impl HeadSettings {
             bash_rewrite: config.experimental_bash_rewrite,
             local_secrets: crate::local_secret::setting::enabled(config),
             escape_sandbox: false,
+            saved_outputs: true,
         }
     }
 }
@@ -659,6 +671,9 @@ fn catalog_entry(
     if !tag.is_empty() {
         entry.capabilities.push((*tag).into());
     }
+    if OUTPUT_READ_TOOLS.contains(&name) {
+        entry.capabilities.push(OUTPUT_READ_TOOL_TAG.into());
+    }
     entry.description = description;
     if super::fork_call::READ_ONLY_TOOLS.contains(&name) {
         entry = entry.with_read_only();
@@ -784,6 +799,7 @@ impl HeadSettings {
         bash_rewrite: true,
         local_secrets: false,
         escape_sandbox: false,
+        saved_outputs: true,
     };
 }
 
@@ -1383,6 +1399,11 @@ fn render_catalog(
         options,
         text_override,
     )?;
+    if !options.head.saved_outputs || options.rich_ui {
+        for tool in &mut answer.tools {
+            tool.capabilities.retain(|tag| tag != OUTPUT_READ_TOOL_TAG);
+        }
+    }
     let bash_in_catalog = answer.tools.iter().any(|tool| tool.name == "bash");
     if let Some(selected) = text_override {
         answer =
@@ -2831,9 +2852,7 @@ impl LedgerEdge {
                     .unwrap()
                     .insert("shell".into(), json!("powershell"));
             }
-            if bash::prepare_bash_elicitation_plan(&plan_args, &identity.project_root, true)
-                .is_err()
-            {
+            if bash::prepare_untrusted_bash_plan(&plan_args, &identity.project_root).is_err() {
                 return Err(decoded);
             };
         }
@@ -5949,6 +5968,7 @@ mod tests {
             bash_rewrite: flag("bash_rewrite", defaults.bash_rewrite),
             local_secrets: flag("local_secrets", defaults.local_secrets),
             escape_sandbox: flag("escape_sandbox", defaults.escape_sandbox),
+            saved_outputs: flag("saved_outputs", defaults.saved_outputs),
         }
     }
 

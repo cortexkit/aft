@@ -195,6 +195,12 @@ fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
         AccessOperation::Read,
     );
     let conn = db.lock().unwrap();
+    // What a head hands over counts while its own policy opens it.
+    let project = Config {
+        project_root: Some(folder.clone()),
+        ..Default::default()
+    };
+    store::register_scope(&conn, &head(), None, &project).unwrap();
     for (name, source) in [
         ("head-grant", Some(GrantSource::HeadGrant)),
         ("head-policy", Some(GrantSource::HeadPolicy)),
@@ -203,7 +209,7 @@ fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
     ] {
         store::insert_with_source(
             &conn,
-            &head(),
+            &worker(),
             &grant(
                 &folder.join(name),
                 GrantKind::Subtree,
@@ -216,7 +222,7 @@ fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
     }
     store::insert_with_source(
         &conn,
-        &head(),
+        &worker(),
         &person,
         Some("el_path"),
         Some(GrantSource::Person),
@@ -227,13 +233,15 @@ fn grant_revoke_pending_snapshot_omits_person_but_keeps_all_other_sources() {
         GrantKind::File,
         AccessOperation::Read,
     );
-    let snapshot = policy_snapshot(&conn, &head(), true, Some(&file))
+    let ctx = super::super::test_support::test_ctx();
+    let snapshot = policy_snapshot(&conn, &worker(), &ctx, true, Some(&file))
         .unwrap()
         .unwrap();
     assert!(snapshot.person_could_cover);
     let snapshot_no_cover = policy_snapshot(
         &conn,
-        &head(),
+        &worker(),
+        &ctx,
         true,
         Some(&grant(
             &folder.join("other"),

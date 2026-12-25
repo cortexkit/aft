@@ -1,11 +1,12 @@
 //! Scope-bound capabilities and durable launch parameters on the owning aft.db handle.
 //! Rollback to schema 15 requires stopping AFT, dropping access_scopes, access_grants, access_launch_params, and access_materialized, then setting schema_version.version to 15; this discards grants and launch state.
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
-use crate::config::Config;
+use crate::config::{Config, OutsideProject};
 use crate::db::remote_exec::PolicyKey;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+pub mod handed_over;
 mod prefrontal_owner;
 mod scope_snapshot;
 pub(super) use prefrontal_owner::prefrontal_owner_keys;
@@ -86,6 +87,32 @@ fn register_agent_kind(
     Ok(())
 }
 
+/// Who makes the calls of a live scope, as the daemon attested when it was
+/// registered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScopeRole {
+    /// A main agent, or a run of its own that names no parent.
+    Head,
+    Worker,
+    /// A session without an attested role, or a run of another scope. It gets
+    /// no built-in capability.
+    #[default]
+    Other,
+}
+
+pub fn scope_role(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<ScopeRole> {
+    let kind: Option<String> = conn.query_row(
+        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
+        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
+    ).optional()?;
+    Ok(match kind.as_deref() {
+        Some("head") => ScopeRole::Head,
+        Some("run") if parent(conn, key)?.is_none() => ScopeRole::Head,
+        Some("worker") => ScopeRole::Worker,
+        _ => ScopeRole::Other,
+    })
+}
+
 /// Only a live daemon-attested worker receives built-in worker capabilities.
 pub fn is_worker(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3 AND a.kind='worker' AND s.ended=0)", params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0))
@@ -116,25 +143,21 @@ pub fn set_mode(
     Ok(())
 }
 
-/// For attested heads, absent stored settings allow outside-root access for now
-/// (the deny floor still wins). Workers and standalone scopes still ask. Only
-/// explicitly stored parent settings are inherited, never the head's fallback.
+/// The approval mode of a live scope. A mode stored for the scope, or for one
+/// it descends from, counts. Without one, an attested head and a run of its
+/// own follow the person's setting `outside` (see [`unstored_head_mode`]);
+/// every other scope asks. A worker therefore never inherits what the setting
+/// gives its head, only a mode that was stored for it.
 /// Bound ancestry traversal also fails closed on corrupt cyclic rows.
 pub fn mode(
     conn: &Connection,
     key: &ScopeKey,
+    outside: OutsideProject,
 ) -> rusqlite::Result<crate::access_policy::ApprovalMode> {
     use crate::access_policy::ApprovalMode;
-    let kind: Option<String> = conn.query_row(
-        "SELECT a.kind FROM access_scope_agents a JOIN access_scopes s ON s.owner=a.owner AND s.scope_ref=a.scope_ref AND s.epoch=a.epoch AND s.ended=0 WHERE a.owner=?1 AND a.scope_ref=?2 AND a.epoch=?3",
-        params![key.owner,key.scope_ref,key.epoch.to_string()], |row| row.get(0),
-    ).optional()?;
-    let fallback = if kind.as_deref() == Some("head")
-        || (kind.as_deref() == Some("run") && parent(conn, key)?.is_none())
-    {
-        ApprovalMode::FullAccess
-    } else {
-        ApprovalMode::Ask
+    let fallback = match scope_role(conn, key)? {
+        ScopeRole::Head => unstored_head_mode(outside),
+        ScopeRole::Worker | ScopeRole::Other => ApprovalMode::Ask,
     };
     let mut scope = key.clone();
     for _ in 0..16 {
@@ -155,6 +178,18 @@ pub fn mode(
         scope = next;
     }
     Err(rusqlite::Error::InvalidQuery)
+}
+
+/// What `file_access.outside_project` gives a main agent without a mode of its
+/// own. `allow` is full access: the head can also hand folders outside its
+/// project to its workers. Under `ask` and `refuse` the policy's outside rule
+/// decides, which asks or refuses.
+fn unstored_head_mode(outside: OutsideProject) -> crate::access_policy::ApprovalMode {
+    use crate::access_policy::ApprovalMode;
+    match outside {
+        OutsideProject::Allow => ApprovalMode::FullAccess,
+        OutsideProject::Ask | OutsideProject::Refuse => ApprovalMode::Ask,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -327,12 +362,17 @@ pub fn authorized(
         }))
 }
 
+/// Every saved grant, whether it counts at the moment or not.
 pub fn list(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Vec<AccessGrant>> {
-    Ok(list_for_policy(conn, key, false, |_| false)?.grants)
+    let rows = saved_grants(conn, key)?;
+    Ok(rows.into_iter().map(|(grant, _)| grant).collect())
 }
 
 pub struct PolicyGrants {
     pub grants: Vec<AccessGrant>,
+    /// Folders that count only while the head's policy opens them: see
+    /// [`handed_over::still_allowed`].
+    pub handed_over: Vec<AccessGrant>,
     pub person_could_cover: bool,
 }
 
@@ -344,7 +384,27 @@ pub fn list_for_policy(
     hold_person: bool,
     mut could_cover: impl FnMut(&AccessGrant) -> bool,
 ) -> rusqlite::Result<PolicyGrants> {
-    let mut stmt = conn.prepare("SELECT path,kind,mode,COALESCE(source='person',0) FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
+    let mut policy = PolicyGrants {
+        grants: Vec::new(),
+        handed_over: Vec::new(),
+        person_could_cover: false,
+    };
+    for (grant, source) in saved_grants(conn, key)? {
+        match source.as_deref() {
+            Some("person") if hold_person => policy.person_could_cover |= could_cover(&grant),
+            Some("head_policy") => policy.handed_over.push(grant),
+            _ => policy.grants.push(grant),
+        }
+    }
+    Ok(policy)
+}
+
+/// The grants of a scope, each with the source it was saved with.
+fn saved_grants(
+    conn: &Connection,
+    key: &ScopeKey,
+) -> rusqlite::Result<Vec<(AccessGrant, Option<String>)>> {
+    let mut stmt = conn.prepare("SELECT path,kind,mode,source FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
     let rows = stmt.query_map(
         params![key.owner, key.scope_ref, key.epoch.to_string()],
         |r| {
@@ -360,23 +420,11 @@ pub fn list_for_policy(
                         _ => AccessOperation::Read,
                     },
                 },
-                r.get::<_, bool>(3)?,
+                r.get(3)?,
             ))
         },
     )?;
-    let mut policy = PolicyGrants {
-        grants: Vec::new(),
-        person_could_cover: false,
-    };
-    for row in rows {
-        let (grant, from_person) = row?;
-        if hold_person && from_person {
-            policy.person_could_cover |= could_cover(&grant);
-        } else {
-            policy.grants.push(grant);
-        }
-    }
-    Ok(policy)
+    rows.collect()
 }
 
 pub fn insert(conn: &Connection, key: &ScopeKey, grant: &AccessGrant) -> rusqlite::Result<()> {
@@ -420,6 +468,10 @@ pub fn person_grant_covers(
 /// row gets a fresh grant id and the current time. A read grant widened to
 /// write keeps its row and id, and takes the new time and card, because its
 /// form changed; an answer that changes nothing leaves the row as it was.
+///
+/// A grant from the head's policy alone lasts only as long as that policy, so
+/// an answer of any other source replaces it, and sets exactly the access that
+/// was approved.
 pub fn insert_from_card(
     conn: &Connection,
     key: &ScopeKey,
@@ -473,11 +525,11 @@ pub fn insert_resolved_with_source(
         conn.execute("INSERT INTO access_grants(owner,scope_ref,epoch,path,kind,mode,grant_id,granted_at_ms,card_ref,source)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS (SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended=0)
         ON CONFLICT(owner,scope_ref,epoch,path,kind) DO UPDATE SET
-         granted_at_ms=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR access_grants.granted_at_ms IS NULL THEN excluded.granted_at_ms ELSE access_grants.granted_at_ms END,
-          card_ref=CASE WHEN excluded.mode='write' AND access_grants.mode<>'write' THEN excluded.card_ref ELSE access_grants.card_ref END,
-          source=CASE WHEN excluded.mode='write' AND access_grants.mode<>'write' THEN excluded.source ELSE access_grants.source END,
+         granted_at_ms=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') OR access_grants.granted_at_ms IS NULL THEN excluded.granted_at_ms ELSE access_grants.granted_at_ms END,
+          card_ref=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.card_ref ELSE access_grants.card_ref END,
+          source=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.source ELSE access_grants.source END,
          grant_id=coalesce(access_grants.grant_id,excluded.grant_id),
-         mode=CASE WHEN excluded.mode='write' THEN 'write' ELSE access_grants.mode END",
+         mode=CASE WHEN excluded.mode='write' OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.mode ELSE access_grants.mode END",
         params![key.owner,key.scope_ref,key.epoch.to_string(),path,match grant.kind {GrantKind::File=>"file",GrantKind::Subtree=>"subtree"},match grant.operation {AccessOperation::Read=>"read",AccessOperation::Write=>"write"},super::grant_ids::local(conn)?,super::access_grant_rows::now_ms(),card_ref,source.map(|source| source.as_str())])
     })?;
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Grants);
@@ -1081,7 +1133,11 @@ mod tests {
         );
         assert!(is_head(&conn, &new("head")).unwrap());
         assert!(is_worker(&conn, &new("worker")).unwrap());
-        assert_eq!(mode(&conn, &new("worker")).unwrap(), ApprovalMode::Ask);
+        // Under `allow`, only the head's stored mode makes the worker ask.
+        assert_eq!(
+            mode(&conn, &new("worker"), OutsideProject::Allow).unwrap(),
+            ApprovalMode::Ask
+        );
         assert!(authorized(&conn, &new("head"), &new("worker")).unwrap());
         assert!(authorized(&conn, &new("head"), &unrelated).unwrap());
         assert!(!authorized(&conn, &old("head"), &new("worker")).unwrap());

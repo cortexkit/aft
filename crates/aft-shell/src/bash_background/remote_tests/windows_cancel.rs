@@ -763,7 +763,7 @@ async fn runon_windows_ready_original_start_vetoes_attach_no_start() {
                 .lock()
                 .unwrap()
                 .contains(dir.path()),
-            "both subscriptions must be ready before either is observed"
+            "the attached terminal must be read while the original start waits unread"
         );
         assert_eq!(done.info.status, BgTaskStatus::FateUnknown, "{done:?}");
         assert!(done.output_preview.contains(UNKNOWN), "{done:?}");

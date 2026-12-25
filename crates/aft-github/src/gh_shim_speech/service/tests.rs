@@ -3,6 +3,14 @@ use crate::gh_shim_relay::daemon_fixture::ManualSocketClock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use subc_protocol::scope::{ScopeAttributes, ScopeKind, ScopeStatus};
 
+/// The list of Service Connections with these owners.
+fn list_of<const N: usize>(owners: [(String, String); N]) -> OwnerList {
+    let rows = owners.map(|(repository, agent)| {
+        serde_json::json!({"repository": repository, "agent_id": agent, "app_handle_id": "app"})
+    });
+    OwnerList::from_reply(&serde_json::json!({"generation": 1, "bindings": rows.to_vec()})).unwrap()
+}
+
 fn head() -> ScopeStamp {
     ScopeStamp::new(
         subc_protocol::Principal::Reserved {
@@ -100,7 +108,7 @@ async fn scope_watch_service_notice_deduplicates_per_callback_and_replays_on_han
 #[test]
 fn binding_reply_diagnostics_distinguish_missing_generation_missing_rows_and_invalid_rows() {
     use serde_json::json;
-    let desired = BTreeMap::from([("cortexkit/subconscious".into(), "agent-subc".into())]);
+    let desired = list_of([("cortexkit/subconscious".into(), "agent-subc".into())]);
     for (reply, expected) in [
         (json!({"bindings":[]}), "missing_repo_binding_generation"),
         (json!({"repo_binding_generation":36}), "invalid_binding"),
@@ -113,7 +121,7 @@ fn binding_reply_diagnostics_distinguish_missing_generation_missing_rows_and_inv
             "invalid_binding",
         ),
     ] {
-        let refusal = parse_bindings(&desired, &reply, "agent-subc", "session").unwrap_err();
+        let refusal = parse_live_bindings(Some(&desired), &reply, "agent-subc").unwrap_err();
         assert_eq!(refusal.code, Code::AuthorityUnavailable);
         assert_eq!(refusal.reason, "binding_unverifiable");
         assert!(
@@ -126,12 +134,11 @@ fn binding_reply_diagnostics_distinguish_missing_generation_missing_rows_and_inv
 
 #[test]
 fn no_binding_row_preserves_main_refusal_wording_and_structured_detail() {
-    let desired = BTreeMap::from([("cortexkit/subconscious".into(), "agent-subc".into())]);
-    let refusal = parse_bindings(
-        &desired,
+    let desired = list_of([("cortexkit/subconscious".into(), "agent-subc".into())]);
+    let refusal = parse_live_bindings(
+        Some(&desired),
         &serde_json::json!({"repo_binding_generation":36,"bindings":[]}),
         "agent-subc",
-        "session",
     )
     .unwrap_err();
     assert_eq!(
@@ -148,17 +155,16 @@ fn no_binding_row_preserves_main_refusal_wording_and_structured_detail() {
 
 #[test]
 fn unconfigured_binding_refusal_is_info_once_per_agent() {
-    let desired = BTreeMap::from([("org/other".into(), "other-agent".into())]);
+    let desired = list_of([("org/other".into(), "other-agent".into())]);
     let reply = serde_json::json!({"repo_binding_generation":36,"bindings":[]});
     let before = unconfigured_binding_refusals_total();
     let (_, lines) = crate::logging::capture_log_lines(|| {
-        for (session, agent) in [
-            ("unconfigured-session-a", "unconfigured-log-test-agent-a"),
-            ("unconfigured-session-a", "unconfigured-log-test-agent-a"),
-            ("unconfigured-session-b", "unconfigured-log-test-agent-a"),
-            ("unconfigured-session-a", "unconfigured-log-test-agent-b"),
+        for agent in [
+            "unconfigured-log-test-agent-a",
+            "unconfigured-log-test-agent-a",
+            "unconfigured-log-test-agent-b",
         ] {
-            let refusal = parse_bindings(&desired, &reply, agent, session).unwrap_err();
+            let refusal = parse_live_bindings(Some(&desired), &reply, agent).unwrap_err();
             assert_eq!(refusal.code, Code::AuthorityUnavailable);
             assert_eq!(refusal.reason, "binding_unverifiable");
             assert_eq!(
@@ -180,7 +186,7 @@ fn unconfigured_binding_refusal_is_info_once_per_agent() {
         "{lines:?}"
     );
     assert!(
-        unconfigured_binding_refusals_total() >= before + 4,
+        unconfigured_binding_refusals_total() >= before + 3,
         "count suppressed attempts too"
     );
 
@@ -210,17 +216,11 @@ fn unconfigured_binding_refusal_is_info_once_per_agent() {
 
 #[test]
 fn configured_binding_absence_and_other_refusals_still_warn_each_time() {
-    let desired = BTreeMap::from([("org/repo".into(), "configured-log-test-agent".into())]);
+    let desired = list_of([("org/repo".into(), "configured-log-test-agent".into())]);
     let reply = serde_json::json!({"repo_binding_generation":36,"bindings":[]});
     let (_, lines) = crate::logging::capture_log_lines(|| {
         for _ in 0..2 {
-            parse_bindings(
-                &desired,
-                &reply,
-                "configured-log-test-agent",
-                "configured-session",
-            )
-            .unwrap_err();
+            parse_live_bindings(Some(&desired), &reply, "configured-log-test-agent").unwrap_err();
             binding_unverifiable("binding_read_timeout");
         }
     });
@@ -240,14 +240,14 @@ fn configured_binding_absence_and_other_refusals_still_warn_each_time() {
 #[test]
 fn real_plexus_binding_replies_preserve_authority_and_refuse_missing_or_wrong_agents() {
     use crate::gh_shim_relay::bindings_contract::{vector, CASES};
-    let desired = BTreeMap::from([
+    let desired = list_of([
         ("o/x".into(), "agent-x".into()),
         ("o/a".into(), "agent-y".into()),
         ("o/z".into(), "agent-y".into()),
     ]);
     for name in CASES {
         let (_, reply) = vector(name);
-        let parsed = parse_bindings(&desired, &reply, "agent-x", "session");
+        let parsed = parse_live_bindings(Some(&desired), &reply, "agent-x");
         match name {
             "agent" | "connection" => {
                 let bindings = parsed.unwrap();
@@ -282,7 +282,7 @@ fn real_plexus_binding_replies_preserve_authority_and_refuse_missing_or_wrong_ag
         }
     }
     let bindings =
-        parse_bindings(&desired, &vector("other-agent").1, "agent-y", "session").unwrap();
+        parse_live_bindings(Some(&desired), &vector("other-agent").1, "agent-y").unwrap();
     assert_eq!(
         bindings.keys().map(String::as_str).collect::<Vec<_>>(),
         ["o/a", "o/z"]
@@ -295,11 +295,11 @@ fn real_plexus_binding_replies_preserve_authority_and_refuse_missing_or_wrong_ag
 #[test]
 fn binding_reply_diagnostics_name_both_agents_without_accepting_mismatches() {
     use serde_json::json;
-    let desired = BTreeMap::from([("cortexkit/subconscious".into(), "agent-subc".into())]);
+    let desired = list_of([("cortexkit/subconscious".into(), "agent-subc".into())]);
     let reply = json!({"repo_binding_generation":36,"bindings":[{
         "repository":"cortexkit/subconscious","agent_id":"agent-aft","app_handle_id":"aft-alfonso"
     }]});
-    let refusal = parse_bindings(&desired, &reply, "agent-subc", "session").unwrap_err();
+    let refusal = parse_live_bindings(Some(&desired), &reply, "agent-subc").unwrap_err();
     assert_eq!(refusal.code, Code::IdentityConflict);
     assert_eq!(refusal.reason, "binding_changed");
     let detail = refusal.detail.unwrap();

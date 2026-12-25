@@ -716,7 +716,7 @@ struct IndexMemoryWalk<S> {
 struct HealthMemoryWalks {
     semantic: Option<IndexMemoryWalk<Option<[u64; 9]>>>,
     trigram: Option<IndexMemoryWalk<Option<[u64; 11]>>>,
-    symbols: Option<IndexMemoryWalk<[u64; 5]>>,
+    symbols: Option<IndexMemoryWalk<[u64; 4]>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1496,8 +1496,11 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod network_share;
+mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
+pub use path_access::OpenSavedOutput;
 #[doc(hidden)]
 pub mod path_approval;
 use path_approval::ReadAsk;
@@ -1551,25 +1554,6 @@ fn path_error_response(
             resolved_root.display()
         ),
     )
-}
-
-/// Whether `location` (absolute, with at least its parent resolved) is an
-/// entry inside scratch that a task of `session` still owns.
-/// A final symlink is never owned: the registry's check resolves the whole
-/// path, which would judge the link's target rather than the link entry a
-/// delete, move or replace acts on. A missing target is judged by its nearest
-/// existing ancestor, which is already resolved because the parent is.
-fn session_owned_scratch_location(
-    registry: &BgTaskRegistry,
-    session: &str,
-    location: &Path,
-) -> bool {
-    let candidate = match std::fs::symlink_metadata(location) {
-        Ok(metadata) if metadata.file_type().is_symlink() => return false,
-        Ok(_) => Some(location),
-        Err(_) => location.ancestors().skip(1).find(|parent| parent.exists()),
-    };
-    candidate.is_some_and(|candidate| registry.is_session_owned_scratch_path(session, candidate))
 }
 
 /// A GitHub address (`issue://…`, `pr://…`) is never a filesystem path. The
@@ -1765,7 +1749,7 @@ pub struct App {
     grant_revokes: Arc<aft_shell::late_result_bus::grant_revokes::Gate>,
     /// The authenticated module connection's endpoint, independent of model
     /// backend configuration. Consumer routes must use this same daemon.
-    subc_connection_file: parking_lot::RwLock<Option<PathBuf>>,
+    subc_connection: runtime_handles::SubcConnection,
     provider_vault: std::sync::OnceLock<aft_base::provider_vault::ProviderVault>,
     pub route_delivery_sessions: Arc<crate::bash_background::registry::RouteDeliverySessions>,
     lifecycle_census: crate::lifecycle_census::LifecycleCensusCache,
@@ -2546,6 +2530,7 @@ impl AppContext {
         let config = app.isolate_test_config(config);
         let mut config = config;
         config.attach_provider_vault(app.provider_vault.get());
+        network_share::use_folders_of(&config);
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -5110,6 +5095,7 @@ impl AppContext {
                     leases.push(Arc::clone(lease));
                 }
             }
+            network_share::use_folders_of(&next);
             let next = Arc::new(next);
             // Compare the configured spelling, not a normalized equivalent:
             // that spelling is the memo key for containment-root resolution.
@@ -7881,6 +7867,7 @@ impl AppContext {
             None,
             true,
         )?;
+        let _share = self.admit_write_on_network_share(req_id, path)?;
         let Some(PathRestrictionContext {
             raw_root,
             resolved_root,
@@ -7989,8 +7976,11 @@ impl AppContext {
         purpose: ReadPathPurpose,
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.output_files
-            .restore_for_policy(self, session_id, &self.resolve_relative_path(path));
+        let rooted = self.resolve_relative_path(path);
+        if !self.on_unapproved_share(req_id, &rooted) {
+            self.output_files
+                .restore_for_policy(self, session_id, &rooted);
+        }
         let result = self.validate_path_with_artifact_session(
             req_id,
             path,
@@ -8072,6 +8062,12 @@ impl AppContext {
             artifact_session_id,
             false,
         )?;
+        let operation = if artifact_session_id.is_some() {
+            crate::access_policy::AccessOperation::Read
+        } else {
+            crate::access_policy::AccessOperation::Write
+        };
+        let _share = self.admit_network_share(req_id, path, operation, purpose, allow_approval)?;
         let Some(PathRestrictionContext {
             raw_root,
             resolved_root,
@@ -8409,7 +8405,6 @@ impl AppContext {
         read_resolution: Option<crate::policy_path::ReadPathResolution>,
     ) -> Result<PathBuf, crate::protocol::Response> {
         use crate::access_policy::{AccessDecision, AccessDenial, AccessOperation};
-        use crate::policy_path::policy_path;
         let search_tool = match purpose {
             ReadPathPurpose::Search(tool) | ReadPathPurpose::IndexMember(tool) => Some(tool),
             _ => None,
@@ -8447,9 +8442,8 @@ impl AppContext {
             operation,
             read_resolution,
         )?;
-        let owned_tool_output = artifact_session.is_some_and(|session| {
-            self.output_files.owner_for_policy(&identity).as_deref() == Some(session)
-        });
+        let owned_tool_output =
+            artifact_session.is_some_and(|session| self.owns_saved_result(session, &identity));
         if crate::context::confinement::for_request(req_id)
             && self.request_force_restrict(req_id)
             && !owned_tool_output
@@ -8528,57 +8522,19 @@ impl AppContext {
         let route_missing = self.missing_plugin_route()
             && !policy.roots.iter().any(|root| identity.starts_with(root));
         let mut decision = decide(&policy);
-        if let crate::access_policy::AskRoute::Plugin { scope, .. } =
-            crate::access_policy::current_ask_route()
-        {
-            if !matches!(
-                decision,
-                AccessDecision::Allow | AccessDecision::Deny(AccessDenial::Floor)
-            ) {
-                let registry = self.bash_background.clone();
-                let session = scope.session().to_owned();
-                // Ownership is judged on the entry the tool names. A read opens
-                // the fully resolved target, so `identity` is that entry. A write
-                // is judged on the requested spelling with its parent resolved
-                // and its final component kept as spelled, the same identity the
-                // write-location check uses. An outside entry that is a symlink
-                // into the session's scratch is therefore a different entry and
-                // never owned: deleting, replacing or writing through it still
-                // asks, because those act on (or through) the outside link.
-                let spelled = (artifact_session.is_none() && !preserve_final)
-                    .then(|| self.resolve_relative_path(original));
-                let location_identity = identity.clone();
-                let owned_scratch = crate::bounded_io::run(&identity, None, move |_| {
-                    let location = match spelled {
-                        Some(spelled) => match (spelled.parent(), spelled.file_name()) {
-                            (Some(parent), Some(name)) => policy_path(parent).join(name),
-                            _ => policy_path(&spelled),
-                        },
-                        None => location_identity,
-                    };
-                    Ok(session_owned_scratch_location(
-                        &registry, &session, &location,
-                    ))
-                })
-                .map_err(|error| {
-                    crate::protocol::Response::error(
-                        req_id,
-                        crate::bounded_io::timeout_code(&error),
-                        error.to_string(),
-                    )
-                })?;
-                if owned_scratch {
-                    Arc::make_mut(&mut policy).standalone_owned_scratch = true;
-                    decision = decide(&policy);
-                }
-            }
+        if self.acts_on_own_scratch(
+            req_id,
+            original,
+            &identity,
+            &decision,
+            artifact_session,
+            preserve_final,
+        )? {
+            Arc::make_mut(&mut policy).standalone_owned_scratch = true;
+            decision = decide(&policy);
         }
         if route_missing && !matches!(decision, AccessDecision::Deny(_)) {
-            return Err(crate::protocol::Response::error(
-                req_id,
-                "access_route_missing",
-                "plugin filesystem access requires its admitted permission route",
-            ));
+            return Err(path_access::route_missing_response(req_id));
         }
         if let AccessDecision::Deny(denial) = &decision {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -8596,6 +8552,14 @@ impl AppContext {
                 return Err(response);
             }
         }
+        if let Some(session) = artifact_session.filter(|_| !preserve_final) {
+            let asks = decision == AccessDecision::Ask && allow_approval;
+            if let Some(response) =
+                self.removed_scratch_response(req_id, original, &identity, session, asks, &decision)
+            {
+                return Err(response);
+            }
+        }
         match decision {
             AccessDecision::Allow => {
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
@@ -8609,26 +8573,6 @@ impl AppContext {
                 } else {
                     operation
                 };
-                // A read of the session's own scratch that no longer exists
-                // (cleanup removes it when the command exits) has nothing to
-                // grant. Answer not-found rather than raising a permission ask.
-                if operation == AccessOperation::Read {
-                    if let Some(session) = artifact_session {
-                        if self
-                            .bash_background
-                            .is_session_missing_scratch_path(session, &identity)
-                        {
-                            return Err(crate::protocol::Response::error(
-                                req_id,
-                                "not_found",
-                                format!(
-                                    "file not found: {}; task scratch is removed when its command exits",
-                                    original.display()
-                                ),
-                            ));
-                        }
-                    }
-                }
                 let read = (operation == AccessOperation::Read
                     && !matches!(purpose, ReadPathPurpose::Revision))
                 .then_some(ReadAsk {
@@ -8638,45 +8582,16 @@ impl AppContext {
                 self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
             }
-            AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(
+            AccessDecision::Deny(denial) => Err(path_access::denial_response(
+                self,
                 req_id,
-                "access_read_only",
-                format!(
-                    "writes outside the route's roots are denied in read-only mode: {}",
-                    original.display()
-                ),
+                original,
+                &identity,
+                operation,
+                owned_artifact,
+                &policy,
+                denial,
             )),
-            AccessDecision::Deny(AccessDenial::UnsafeTemp(denial)) => {
-                Err(crate::protocol::Response::error(
-                    req_id,
-                    "unsafe_temp_path",
-                    denial.message(original, &identity),
-                ))
-            }
-            AccessDecision::Deny(AccessDenial::Floor) => Err(crate::protocol::Response::error(
-                req_id,
-                "denied_floor",
-                policy.floor_denial_message(operation, &identity, original, owned_artifact),
-            )),
-            AccessDecision::Deny(AccessDenial::ProjectControl) => {
-                Err(path_access::project_control_refusal(self, req_id, original))
-            }
-            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
-                Err(crate::bounded_io::access_error(
-                    req_id,
-                    original,
-                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
-                ))
-            }
-            AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
-                let root = self
-                    .config()
-                    .project_root
-                    .as_ref()
-                    .map(|root| self.resolved_path_restriction_root(root))
-                    .unwrap_or_default();
-                Err(path_error_response(req_id, original, &root))
-            }
         }
     }
 
@@ -8735,7 +8650,7 @@ impl AppContext {
     }
 
     /// Shape counters of the symbol cache; `None` means it is locked.
-    fn symbol_memory_shape(&self) -> Option<[u64; 5]> {
+    fn symbol_memory_shape(&self) -> Option<[u64; 4]> {
         Some(self.symbol_cache.try_read().ok()?.memory_shape())
     }
 

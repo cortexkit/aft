@@ -329,6 +329,7 @@ pub fn live_config(daemon: &FakeClaustrum, port: u16, clock: Arc<Clock>) -> Prox
         lifetime_scope: scope("run"),
         scanned_labels: vec!["test".into()],
         consent_context: Some((std::path::PathBuf::from("project"), "session".into())),
+        forbidden_loopback_ports: Vec::new(),
         test_https_port: Some(port),
         approval_clock: Some(clock),
         origin: "live-proxy-task".into(),

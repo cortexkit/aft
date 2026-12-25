@@ -147,21 +147,10 @@ impl AppContext {
     ) -> Result<(), Response> {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         super::confinement::note_ask();
+        if let Some(answer) = self.answer_without_question(req_id, original, identity, operation) {
+            return answer;
+        }
         let route = access_policy::current_ask_route();
-        // Codemode programs and fork calls cannot put a question to anyone.
-        if let Some(refusal) =
-            access_policy::unasked_refusal(&route, req_id, original, identity, operation)
-        {
-            return Err(refusal);
-        }
-        match &route {
-            AskRoute::Lowered => return Ok(()),
-            AskRoute::Deny => {
-                let root = self.config().project_root.clone().unwrap_or_default();
-                return Err(path_error_response(req_id, original, &root));
-            }
-            _ => {}
-        }
         // A directory is asked for as a subtree so one answer covers what the
         // tool reads beneath it. Keep the filesystem probe on the bounded helper.
         let read_path = read.as_ref().map(|read| read.path);
@@ -199,6 +188,14 @@ impl AppContext {
                 return Ok(());
             }
         }
+        // While settings approval is on, the person approves the change of a
+        // settings file itself, so no card asks about writing it.
+        if matches!(route, AskRoute::Consent { .. })
+            && operation == AccessOperation::Write
+            && aft_base::settings_approval::admit(identity)
+        {
+            return Ok(());
+        }
         if matches!(route, AskRoute::Consent { .. }) {
             let requested = self.resolve_relative_path(original);
             if let Some(refusal) = worker_checkout_refusal(req_id, &requested, policy) {
@@ -225,7 +222,50 @@ impl AppContext {
             return Err(missing_read_response(req_id, read.path, read.search_tool));
         }
 
-        if let AskRoute::Plugin { scope, once } = route {
+        self.question_response(req_id, original, grant)
+    }
+
+    /// The answer on a route that puts no question to anyone, or `None` when
+    /// the host has to be asked.
+    pub(super) fn answer_without_question(
+        &self,
+        req_id: &str,
+        original: &Path,
+        identity: &Path,
+        operation: AccessOperation,
+    ) -> Option<Result<(), Response>> {
+        let route = access_policy::current_ask_route();
+        // Codemode programs and fork calls cannot put a question to anyone.
+        if let Some(refusal) =
+            access_policy::unasked_refusal(&route, req_id, original, identity, operation)
+        {
+            return Some(Err(refusal));
+        }
+        match &route {
+            AskRoute::Lowered => Some(Ok(())),
+            AskRoute::Deny => {
+                let root = self.config().project_root.clone().unwrap_or_default();
+                Some(Err(path_error_response(req_id, original, &root)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The response that makes the host ask for `grant`, unless the host has
+    /// already approved it for this call.
+    pub(super) fn question_response(
+        &self,
+        req_id: &str,
+        original: &Path,
+        grant: AccessGrant,
+    ) -> Result<(), Response> {
+        let AccessGrant {
+            path: identity,
+            kind,
+            operation,
+        } = &grant;
+        let (operation, kind) = (*operation, *kind);
+        if let AskRoute::Plugin { scope, once } = access_policy::current_ask_route() {
             // A file approval must not become a tree approval if the target
             // changed into a directory while the host prompt was open.
             if once
@@ -251,7 +291,7 @@ impl AppContext {
                 "kind": "external_directory", "patterns": [pattern],
                 "always": always.into_iter().collect::<Vec<_>>(),
                 "grant_id": id, "path": identity, "operation": operation,
-                "parentDir": if is_dir { identity } else { identity.parent().unwrap_or(identity) },
+                "parentDir": if kind == GrantKind::Subtree { identity } else { identity.parent().unwrap_or(identity) },
             });
             // Expiry and route replacement invalidate the old approval, not
             // the request. The host can ask again for the new route's token.
@@ -271,13 +311,16 @@ impl AppContext {
                 serde_json::json!({"asks": [ask]}),
             ));
         }
+        let path = original.display();
+        let message = if super::path_access::current_call_is_worker(self) {
+            format!("path '{path}' is outside this worker's worktree and needs permission")
+        } else {
+            format!("path '{path}' needs outside-access permission")
+        };
         Err(Response::error_with_data(
             req_id,
             access_policy::ACCESS_ASK_REQUIRED,
-            format!(
-                "path '{}' is outside this worker's worktree and needs permission",
-                original.display()
-            ),
+            message,
             serde_json::json!({"ask": grant}),
         ))
     }
@@ -301,7 +344,7 @@ mod access_policy_tests {
             vec![own],
             &home,
         );
-        policy.install_scope_grants(Vec::new(), true);
+        policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
         let missing_file = sibling.join("src/file.rs");
         let refusal = worker_checkout_refusal("test", &missing_file, &policy).unwrap();
@@ -337,7 +380,7 @@ mod access_policy_tests {
             vec![own],
             &home,
         );
-        policy.install_scope_grants(Vec::new(), true);
+        policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
         let missing_file = sibling.join("src/new.rs");
         assert!(worker_checkout_refusal("test", &missing_file, &policy).is_none());
@@ -370,7 +413,7 @@ mod access_policy_tests {
                 vec![root.clone()],
                 &home,
             );
-            policy.install_scope_grants(Vec::new(), true);
+            policy.install_scope_grants(Vec::new(), crate::db::access_grants::ScopeRole::Worker);
 
             let refusal = worker_checkout_refusal("test", &typo, &policy).unwrap();
             assert_eq!(refusal.data["code"], "path_outside_checkout");

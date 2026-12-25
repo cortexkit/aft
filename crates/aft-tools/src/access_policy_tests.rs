@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 mod audit2_tests;
 mod outside_roots_tests;
+mod settings_approval_tests;
 mod worker_checkout_paths;
 
 #[path = "access_policy_task_tests.rs"]
@@ -903,7 +904,7 @@ fn artifact_read_search_does_not_authorize_containing_git_store() {
     );
 }
 
-fn scratch_read_context() -> (
+type ScratchReadContext = (
     tempfile::TempDir,
     AppContext,
     PathBuf,
@@ -911,7 +912,13 @@ fn scratch_read_context() -> (
         crate::access_policy::ScopeGuard,
         crate::access_policy::AskRouteGuard,
     ),
-) {
+);
+
+fn scratch_read_context() -> ScratchReadContext {
+    scratch_read_context_as("worker")
+}
+
+fn scratch_read_context_as(kind: &str) -> ScratchReadContext {
     let (directory, ctx, _) = artifact_read_context();
     let scratch = directory
         .path()
@@ -933,14 +940,19 @@ fn scratch_read_context() -> (
     ));
     let stamp = serde_json::from_value(json!({
         "owner": {"kind": "reserved", "module_id": "prefrontal-core"},
-        "ref": "scratch-worker", "kind": "worker", "scope_epoch": 1,
+        "ref": "scratch-session", "kind": kind, "scope_epoch": 1,
         "owner_authorized": true
     }))
     .unwrap();
     let scope = crate::db::access_grants::ScopeKey::from_stamp(&stamp);
     crate::db::access_grants::register_scope(&db.lock().unwrap(), &scope, None, &ctx.config())
         .unwrap();
-    crate::db::access_grants::register_worker(&db.lock().unwrap(), &scope).unwrap();
+    if kind == "worker" {
+        crate::db::access_grants::register_worker(&db.lock().unwrap(), &scope).unwrap();
+    } else {
+        crate::db::access_grants::register_agent(&db.lock().unwrap(), &scope, "agent", true)
+            .unwrap();
+    }
     ctx.set_db(db);
     let guard = crate::access_policy::scope_guard(Some(scope));
     let ask =
@@ -953,7 +965,19 @@ fn scratch_read_context() -> (
 
 #[test]
 fn scratch_read_own_file_and_directory_skip_permission_ask() {
-    let (_directory, ctx, scratch, _scope) = scratch_read_context();
+    for kind in ["worker", "head"] {
+        own_scratch_skips_permission_ask(kind);
+    }
+}
+
+fn own_scratch_skips_permission_ask(kind: &str) {
+    let (directory, ctx, scratch, _scope) = scratch_read_context_as(kind);
+    // Another folder asks: the default setting counts for this session.
+    let foreign = directory.path().join("foreign.rs");
+    std::fs::write(&foreign, "foreign\n").unwrap();
+    let asked =
+        crate::commands::read::handle_read(&request("read", json!({"file": foreign})), &ctx);
+    assert_eq!(asked.data["code"], "access_ask_required", "{kind}");
     for (command, params, handler) in [
         (
             "read",
@@ -984,6 +1008,48 @@ fn scratch_read_own_file_and_directory_skip_permission_ask() {
             "{command}: {:?}",
             response.data
         );
+    }
+}
+
+/// The daemon serves many sessions from one process. The temp allowance of a
+/// main agent opens the scratch folders of its own commands only.
+#[test]
+fn head_temp_allowance_keeps_two_sessions_scratch_apart() {
+    use crate::access_policy::{linked_worktree::head_scope_guard, temp};
+
+    let (directory, ctx, scratch, _scope) = scratch_read_context_as("head");
+    let _temp = temp::override_roots_for_test(vec![directory.path().to_path_buf()]);
+    let file = scratch.join("scratch.rs");
+    let free = directory.path().canonicalize().unwrap().join("free.txt");
+    std::fs::write(&free, "shared\n").unwrap();
+    for (session, own) in [("policy-session", true), ("other-session", false)] {
+        let _head = head_scope_guard(Some(session));
+        assert!(ctx.validate_path("temp", &free).is_ok(), "{session}");
+        let mut read = request("read", json!({"file": file}));
+        read.session_id = Some(session.into());
+        let read = crate::commands::read::handle_read(&read, &ctx);
+        let writes = [
+            ctx.validate_path("temp", &file),
+            ctx.validate_write_location("temp", &file),
+            ctx.validate_write_location("temp", &scratch),
+        ];
+        assert_eq!(read.success, own, "{session}: {:?}", read.data);
+        assert_eq!(
+            writes.iter().all(Result::is_ok),
+            own,
+            "{session}: {writes:?}"
+        );
+        if !own {
+            assert_eq!(read.data["code"], "unsafe_temp_path");
+            for write in writes {
+                let refused = write.unwrap_err();
+                assert_eq!(refused.data["code"], "unsafe_temp_path");
+                assert!(refused.data["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("another session's scratch folder"));
+            }
+        }
     }
 }
 

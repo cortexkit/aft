@@ -165,6 +165,7 @@ pub(crate) use aft_engine::root_cache;
 pub(crate) use aft_engine::root_identity;
 pub(crate) use aft_engine::runtime_drain;
 pub(crate) use aft_engine::sandbox_spawn;
+pub(crate) use aft_engine::saved_outputs;
 pub(crate) use aft_engine::scoped_key;
 #[cfg(test)]
 pub(crate) use aft_engine::search_index;

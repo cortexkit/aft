@@ -550,3 +550,117 @@ fn token_boundaries_join_a_word_the_grammar_cuts_in_two() {
     }
     assert_unreadable("cat 'a.m'\\\nd");
 }
+
+/// After an expansion in the same word, the grammar ends the word at the next
+/// `$` when text follows the name. The shell reads one word.
+#[test]
+fn token_boundaries_join_a_word_cut_at_a_later_variable() {
+    for line in [
+        "cat $a/$b/$c",
+        "cat $S/$n.log",
+        "cat $S/$n.log $S/$n-x.$m.txt",
+        "cat x$a/$b,$c:d",
+        "cat $S/$1.log > out.txt",
+        "cat \"$S\"/$n.log",
+        "cat $S/$1",
+        "cat $S/$1 $S/$2 > out.txt",
+        "cat $S/$?.log",
+        "cat $S/$?",
+        "cat $S/$n*",
+        "cat $S/$n?.$1*",
+        "cat $S/$n~",
+        "cat $S/$n! $S/$n^",
+        "for f in $a/$b.x; do cat $f; done",
+    ] {
+        assert_programs(line, BOTH, &["cat"]);
+    }
+    // One word, so the text behind the name is no argument of its own.
+    let folders = |line: &str| {
+        super::scan::scan_with_project_root(
+            line,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+        )
+        .into_iter()
+        .filter(|ask| ask.kind == super::PermissionKind::ExternalDirectory)
+        .map(|ask| ask.patterns)
+        .collect::<Vec<_>>()
+    };
+    for (written, braced) in [
+        ("$n./../../aft-fixture-key", "${n}./../../aft-fixture-key"),
+        (
+            "$1/../../../aft-fixture-key",
+            "${1}/../../../aft-fixture-key",
+        ),
+        (
+            "$?/../../../aft-fixture-key",
+            "${?}/../../../aft-fixture-key",
+        ),
+        (
+            "$n*/../../../aft-fixture-key",
+            "${n}*/../../../aft-fixture-key",
+        ),
+        (
+            "$n?/../../../aft-fixture-key",
+            "${n}?/../../../aft-fixture-key",
+        ),
+    ] {
+        for start in ["$S/", "$HOME/", "/srv/$S/"] {
+            for program in ["touch", "cat", "rm -r"] {
+                let written = format!("{program} {start}{written}");
+                let braced = format!("{program} {start}{braced}");
+                assert_eq!(folders(&written), folders(&braced), "{written}");
+            }
+        }
+    }
+    for line in ["cat $S/$12.log", "cat $S/$1a", "cat $S/$1_b.log"] {
+        assert_unreadable(line);
+    }
+    // `:h` changes the value in zsh, wherever the variable stands.
+    let readable = |line: &str| {
+        !super::scan::scan_with_project_root(
+            line,
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+        )
+        .iter()
+        .any(|ask| ask.unreadable)
+    };
+    assert_eq!(readable("cat $S/$n:h"), readable("cat x$n:h"));
+}
+
+/// The grammar reads the line after a longer pipeline as arguments of its last
+/// command. The shell starts a command there.
+#[test]
+fn token_boundaries_end_a_long_pipeline_at_its_line() {
+    for line in [
+        "ls | grep a | head -3\nrm x 2>&1",
+        "ls | grep a | head -3 \n\nrm x 2>&1",
+        "ls | grep a | head -3\n# next\nrm x 2>&1",
+    ] {
+        assert_programs(line, BOTH, &["ls", "grep", "head", "rm"]);
+    }
+    assert_programs(
+        "ls | grep a | head -3 \\\n -v 2>&1",
+        BOTH,
+        &["ls", "grep", "head"],
+    );
+    // A heredoc in another line changes nothing.
+    for line in [
+        "ls | grep a | head -3\nrm - <<'E'\nprint(1)\nE",
+        "ls | grep a | head -3\nrm - <<E 2>&1\nls | b | c\ngit push\nE\n",
+        "ls <<E\nls | b | c\ngit push\nE\ngrep b | grep a | head -3\nrm x 2>&1",
+    ] {
+        let expected: &[&str] = if line.contains("grep b") {
+            &["ls", "grep", "grep", "head", "rm"]
+        } else {
+            &["ls", "grep", "head", "rm"]
+        };
+        assert_programs(line, BOTH, expected);
+    }
+    assert_programs(
+        "ls | grep a | head -3\nrm x <<< 'a << b'",
+        &[ShellSyntax::Bash],
+        &["ls", "grep", "head", "rm"],
+    );
+}

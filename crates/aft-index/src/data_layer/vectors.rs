@@ -36,6 +36,7 @@ use aft_store::cache::BlockCache;
 use aft_store::checkout::{CheckoutState, PathKind, PathRecord};
 use aft_store::family::{Family, Publication, Snapshot, WriteSession};
 use aft_store::ids::{ContentKey, Digest128, Generation, SegmentId};
+use aft_store::names::PathName;
 use aft_store::segment::{KnownSection, Segment};
 use aft_store::vector::{
     Chunk, ChunkDetail, ChunkMapKey, FileDetails, Member, MemberSet, ModelId, ModelIdentity,
@@ -54,9 +55,12 @@ use crate::symbols::SymbolKind;
 mod compaction_log;
 mod left_out;
 mod merge_memory;
+mod stored;
 
 use aft_base::read_deny::{self, ReadDeny};
 use left_out::LeftOut;
+pub(super) use stored::memory as stored_vectors_memory;
+use stored::StoredVectors;
 
 use compaction_log::{Check as MergeCheck, Outcome as MergeOutcome, Phase as MergePhase};
 
@@ -411,7 +415,7 @@ impl Coverage {
 /// the store holds it.
 struct Surveyed {
     gap: Option<String>,
-    path: Vec<u8>,
+    path: PathName,
     kind: PathKind,
     content: ContentKey,
     /// Within the first `semantic.max_files` such files, in path order.
@@ -492,7 +496,7 @@ fn survey(
             applicable += 1;
         }
         while earlier
-            .next_if(|(_, file)| *file.path < *record.path)
+            .next_if(|(_, file)| file.path < record.path)
             .is_some()
         {}
         let kept = earlier
@@ -513,7 +517,7 @@ fn survey(
         };
         files.push(Surveyed {
             gap: gap.map(Cow::into_owned),
-            path: record.path.to_vec(),
+            path: record.path.clone(),
             kind: record.kind,
             content: record.content,
             admitted,
@@ -527,22 +531,26 @@ fn survey(
 /// The newest generation of the family the plane has read vectors from.
 struct Loaded {
     generation: Generation,
-    /// The generation `shared`, `maps` and `open` were read from. Later ones
-    /// with the same vector segments keep them, and with them the members
-    /// prepared for them.
+    /// The generation `vectors` were read from. Later ones with the same
+    /// vector segments keep them, and with them the members prepared for
+    /// them.
     vectors_from: Generation,
     /// Keeps the generation's files on disk while the plane reads them.
     _snapshot: Option<Snapshot>,
-    /// The model's vectors in the generation's segments.
-    shared: Option<Arc<SharedVectorIndex>>,
-    /// Each chunk map's newest holder: a position in the index's segments.
-    maps: Arc<HashMap<ChunkMapKey, u32>>,
+    /// The model's vectors in the generation's segments, shared with every
+    /// plane that reads the same segments.
+    vectors: Arc<StoredVectors>,
     /// The generation's segments that hold no vectors of this model, so
     /// the next generation opens none of them again.
     other: HashSet<SegmentId>,
-    /// The generation's open segments of this model, by id, for the next
-    /// generation to keep.
-    open: HashMap<SegmentId, Arc<Segment>>,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = StoredVectors;
+
+    fn deref(&self) -> &StoredVectors {
+        &self.vectors
+    }
 }
 
 impl Loaded {
@@ -551,10 +559,8 @@ impl Loaded {
             generation: Generation::EMPTY,
             vectors_from: Generation::EMPTY,
             _snapshot: None,
-            shared: None,
-            maps: Arc::default(),
+            vectors: Arc::default(),
             other: HashSet::new(),
-            open: HashMap::new(),
         }
     }
 
@@ -606,42 +612,23 @@ impl Loaded {
                 generation: snapshot.generation(),
                 vectors_from: previous.vectors_from,
                 _snapshot: Some(snapshot),
-                shared: previous.shared.clone(),
-                maps: Arc::clone(&previous.maps),
+                vectors: Arc::clone(&previous.vectors),
                 other,
-                open: previous.open.clone(),
             });
         }
-        let shared = match &previous.shared {
-            Some(shared) => shared.rebuild(segments.iter().cloned()),
-            None => SharedVectorIndex::build(segments.iter().cloned(), model),
-        }
-        .map_err(store_error)?;
-        let kept: HashSet<SegmentId> = shared.segments().map(|segment| segment.id()).collect();
-        let mut open = HashMap::new();
-        for segment in segments {
-            if kept.contains(&segment.id()) {
-                open.insert(segment.id(), segment);
-            } else {
-                other.insert(segment.id());
-            }
-        }
-        let mut maps = HashMap::new();
-        for (position, segment) in shared.index().segments().iter().enumerate() {
-            let position = u32::try_from(position).map_err(store_error)?;
-            // Later segments are newer: their maps replace older ones.
-            for key in segment.chunk_map_keys().map_err(store_error)? {
-                maps.insert(key, position);
-            }
-        }
+        let vectors = StoredVectors::of(parts.family.dir(), model, &segments, &previous.vectors)?;
+        other.extend(
+            segments
+                .iter()
+                .map(|segment| segment.id())
+                .filter(|id| !vectors.open.contains_key(id)),
+        );
         Ok(Self {
             generation: snapshot.generation(),
             vectors_from: snapshot.generation(),
             _snapshot: Some(snapshot),
-            shared: (shared.vectors() > 0 || !maps.is_empty()).then(|| Arc::new(shared)),
-            maps: Arc::new(maps),
+            vectors,
             other,
-            open,
         })
     }
 
@@ -681,13 +668,17 @@ impl Loaded {
     }
 }
 
-/// One file whose chunks a search may return.
+/// One file whose chunks a search may return. Every open checkout keeps one
+/// for each of its files.
 #[derive(Clone)]
 struct SearchFile {
-    path: Vec<u8>,
+    path: PathName,
     content: ContentKey,
     /// The position of the segment holding its chunk map.
     holder: u32,
+    /// Where its members end among the view's; they start where those of the
+    /// file before it end.
+    members_end: u32,
     /// Every chunk of the file has a vector.
     embedded: bool,
 }
@@ -702,29 +693,23 @@ struct Members {
     parse_gaps: aft_store::ids::Digest128,
     vectors_from: Generation,
     left_out: LeftOut,
+    /// Every file with a member, in path order.
     files: Vec<SearchFile>,
-    /// Every chunk with a vector, in path then chunk order.
-    members: Vec<Member>,
-    /// For each member, its file in `files`.
-    file_of: Vec<u32>,
-    /// For each member, its chunk's position in its file's chunk map.
-    chunk_of: Vec<u32>,
-    /// `members` prepared for the loaded index; `None` when the generation
-    /// holds no vectors of the model.
+    /// For each file in `files` that is not `embedded`, by its position
+    /// there: the chunks its members are, as positions in its chunk map. The
+    /// members of an embedded file are all its chunks, in order.
+    partial: HashMap<u32, Box<[u32]>>,
+    /// Every chunk with a vector, in path then chunk order, prepared for the
+    /// loaded index; `None` when the generation holds no vectors of the
+    /// model.
     set: Option<MemberSet>,
     coverage: Coverage,
     past_cap_outside_closed_data: usize,
-    /// The last subset a search kept, with which files it kept: searches
-    /// mostly ask for the same files (aft_search leaves tests out unless
-    /// asked), and preparing a subset sorts every member.
-    subset: Mutex<Option<(Vec<bool>, Arc<Subset>)>>,
-}
-
-/// The members of some of the files, prepared for searching, and each one's
-/// position among all members.
-struct Subset {
-    set: MemberSet,
-    positions: Vec<usize>,
+    /// The members the last filtered search kept, prepared for searching,
+    /// with which files it kept: searches mostly ask for the same files
+    /// (aft_search leaves tests out unless asked), and preparing a subset
+    /// visits every member.
+    subset: Mutex<Option<(Vec<bool>, Arc<MemberSet>)>>,
 }
 
 impl Members {
@@ -743,41 +728,39 @@ impl Members {
 
     /// Where the members of the file at `position` in `files` are.
     fn member_range(&self, position: usize) -> std::ops::Range<usize> {
-        self.file_of
-            .partition_point(|&file| (file as usize) < position)
-            ..self
-                .file_of
-                .partition_point(|&file| file as usize <= position)
+        let start = position
+            .checked_sub(1)
+            .map_or(0, |before| self.files[before].members_end);
+        start as usize..self.files[position].members_end as usize
     }
 
-    /// The members of the files `included` names, by file, prepared for
-    /// `index`; kept for the next search that names the same files.
-    fn subset(
-        &self,
-        index: &VectorIndex<'_>,
-        included: Vec<bool>,
-    ) -> Result<Arc<Subset>, DataError> {
+    /// The position in its file's chunk map of the chunk that is the
+    /// `member`-th member of the file at `position` in `files`.
+    fn chunk_of(&self, position: usize, member: usize) -> usize {
+        u32::try_from(position)
+            .ok()
+            .and_then(|position| self.partial.get(&position))
+            .map_or(member, |chunks| chunks[member] as usize)
+    }
+
+    /// The members in `all`, the view's prepared members, of the files
+    /// `included` names, by file; kept for the next search that names the
+    /// same files.
+    fn subset(&self, all: &MemberSet, included: Vec<bool>) -> Arc<MemberSet> {
         let mut kept = self.subset.lock().expect("no panics while holding it");
         if let Some((files, subset)) = kept.as_ref().filter(|(files, _)| *files == included) {
             debug_assert_eq!(files.len(), self.files.len());
-            return Ok(Arc::clone(subset));
+            return Arc::clone(subset);
         }
-        let mut members = Vec::new();
-        let mut positions = Vec::new();
-        for (position, (member, file)) in self.members.iter().zip(&self.file_of).enumerate() {
-            if included[*file as usize] {
-                members.push(*member);
-                positions.push(position);
-            }
-        }
-        let subset = Arc::new(Subset {
-            set: index.member_set(members).map_err(store_error)?,
-            positions,
-        });
+        let ranges = (0..self.files.len())
+            .filter(|position| included[*position])
+            .map(|position| self.member_range(position))
+            .collect::<Vec<_>>();
+        let subset = Arc::new(all.subset(&ranges));
         *kept = Some((included, Arc::clone(&subset)));
         self.memory_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(subset)
+        subset
     }
 
     fn empty(view: &CheckoutView, vectors_from: Generation) -> Self {
@@ -788,9 +771,7 @@ impl Members {
             vectors_from,
             left_out: LeftOut::default(),
             files: Vec::new(),
-            members: Vec::new(),
-            file_of: Vec::new(),
-            chunk_of: Vec::new(),
+            partial: HashMap::new(),
             set: None,
             subset: Mutex::new(None),
             coverage: Coverage::default(),
@@ -830,6 +811,12 @@ impl Members {
         let overlaps_data =
             crate::project_content::root_may_contain_closed_cortexkit_data(view.root());
         let mut members = Self::empty(view, loaded.vectors_from);
+        // The members before they are prepared for searching.
+        let mut found: Vec<Member> = Vec::new();
+        let found_before = earlier
+            .and_then(|earlier| earlier.set.as_ref())
+            .map(MemberSet::members)
+            .unwrap_or_default();
         members.left_out = left_out;
         members.coverage.files = surveyed.len();
         // The same snapshot serves requests with CortexKit data open or closed.
@@ -875,15 +862,11 @@ impl Members {
                 coverage.chunks += range.len();
                 coverage.chunks_embedded += range.len();
                 coverage.files_embedded += 1;
-                let file_index = u32::try_from(members.files.len()).map_err(store_error)?;
-                members
-                    .file_of
-                    .extend(std::iter::repeat_n(file_index, range.len()));
-                members
-                    .chunk_of
-                    .extend_from_slice(&earlier.chunk_of[range.clone()]);
-                members.members.extend_from_slice(&earlier.members[range]);
-                members.files.push(earlier.files[kept].clone());
+                found.extend_from_slice(&found_before[range]);
+                members.files.push(SearchFile {
+                    members_end: u32::try_from(found.len()).map_err(store_error)?,
+                    ..earlier.files[kept].clone()
+                });
                 continue;
             }
             let (Some(index), Some((holder, chunks))) = (index.as_ref(), &file.map) else {
@@ -899,21 +882,19 @@ impl Members {
                 }
                 continue;
             }
-            let file_index = u32::try_from(members.files.len()).map_err(store_error)?;
+            let found_until = found.len();
+            let mut positions = Vec::new();
             let mut missing = false;
             let mut refused = false;
             for (position, chunk) in chunks.iter().enumerate() {
                 coverage.chunks += 1;
                 if let Some(unit) = index.locate(chunk.text) {
                     coverage.chunks_embedded += 1;
-                    members.members.push(Member {
+                    found.push(Member {
                         unit,
                         exported: chunk.exported,
                     });
-                    members.file_of.push(file_index);
-                    members
-                        .chunk_of
-                        .push(u32::try_from(position).map_err(store_error)?);
+                    positions.push(u32::try_from(position).map_err(store_error)?);
                 } else if chunk.failed {
                     refused = true;
                 } else {
@@ -937,21 +918,26 @@ impl Members {
             } else {
                 record_unembedded(&mut members, file);
             }
-            if members.file_of.last() == Some(&file_index) {
+            if found.len() > found_until {
+                let embedded = !missing && !refused;
+                if !embedded {
+                    let file_index = u32::try_from(members.files.len()).map_err(store_error)?;
+                    members
+                        .partial
+                        .insert(file_index, positions.into_boxed_slice());
+                }
                 members.files.push(SearchFile {
                     path: file.path.clone(),
                     content: file.content,
                     holder: *holder,
-                    embedded: !missing && !refused,
+                    members_end: u32::try_from(found.len()).map_err(store_error)?,
+                    embedded,
                 });
             }
         }
+        members.files.shrink_to_fit();
         if let Some(index) = &index {
-            members.set = Some(
-                index
-                    .member_set(members.members.clone())
-                    .map_err(store_error)?,
-            );
+            members.set = Some(index.member_set(&found).map_err(store_error)?);
         }
         Ok(members)
     }
@@ -1049,14 +1035,18 @@ impl MeaningSnapshot {
     /// Chunks with a vector that a search can return.
     #[must_use]
     pub fn chunks(&self) -> usize {
-        self.members.members.len()
+        self.members.set.as_ref().map_or(0, MemberSet::len)
     }
 
     /// Score only this file's members without disturbing the filtered-search cache.
     #[doc(hidden)]
     pub fn best_file_score(&self, query: &[f32], path: &Path) -> Result<Option<f32>, DataError> {
-        let (Some(shared), Ok(relative)) = (&self.loaded.shared, path.strip_prefix(&self.root))
-        else {
+        let members = &self.members;
+        let (Some(shared), Some(all), Ok(relative)) = (
+            &self.loaded.shared,
+            &members.set,
+            path.strip_prefix(&self.root),
+        ) else {
             return Ok(None);
         };
         if query.len() != self.dimensions || query.iter().any(|value| !value.is_finite()) {
@@ -1070,16 +1060,18 @@ impl MeaningSnapshot {
             }
             key.extend_from_slice(component.as_os_str().as_encoded_bytes());
         }
-        let members = &self.members;
-        let Ok(file) = members.files.binary_search_by(|file| file.path.cmp(&key)) else {
+        let Ok(position) = members
+            .files
+            .binary_search_by(|file| (*file.path).cmp(&key))
+        else {
             return Ok(None);
         };
-        let range = members.member_range(file);
-        let start = range.start;
         let index = shared.index();
-        let set = index
-            .member_set(members.members[range].to_vec())
-            .map_err(store_error)?;
+        let of_file = members
+            .member_range(position)
+            .map(|member| all.member(member))
+            .collect::<Vec<_>>();
+        let set = index.member_set(&of_file).map_err(store_error)?;
         let found = index
             .search(
                 &set,
@@ -1093,9 +1085,9 @@ impl MeaningSnapshot {
         let Some(hit) = found.hits.first() else {
             return Ok(None);
         };
-        let file = &members.files[file];
+        let file = &members.files[position];
         let details = Loaded::details(&index, file.holder, file.content, &file.path)?;
-        let detail = &details.chunks[members.chunk_of[start + hit.member as usize] as usize];
+        let detail = &details.chunks[members.chunk_of(position, hit.member as usize)];
         if kind_of(detail.kind).is_none() {
             return Err(DataError::Store(
                 "a chunk's kind code is unknown".to_string(),
@@ -1138,14 +1130,21 @@ impl MeaningSnapshot {
             .iter()
             .map(|file| include(&absolute(&file.path)))
             .collect();
+        // Where each searched file's members start among the searched ones.
+        let mut starts = Vec::with_capacity(included.len());
+        let mut start = 0;
+        for position in (0..included.len()).filter(|position| included[*position]) {
+            starts.push((start, position));
+            start += members.member_range(position).len();
+        }
         // Today filters before choosing the top k, so excluded files never
         // take a place. A subset keeps the members' order, and so their ties.
         let subset;
-        let (set, positions) = if included.iter().all(|included| *included) {
-            (all, None)
+        let set = if starts.len() == included.len() {
+            all
         } else {
-            subset = members.subset(&index, included)?;
-            (&subset.set, Some(&subset.positions))
+            subset = members.subset(all, included);
+            &*subset
         };
         let found = index
             .search(
@@ -1157,13 +1156,12 @@ impl MeaningSnapshot {
                 },
             )
             .map_err(store_error)?;
-        let mut details: HashMap<u32, FileDetails> = HashMap::new();
+        let mut details: HashMap<usize, FileDetails> = HashMap::new();
         for hit in found.hits {
-            let position = positions.as_ref().map_or(hit.member as usize, |positions| {
-                positions[hit.member as usize]
-            });
-            let file_index = members.file_of[position];
-            let file = &members.files[file_index as usize];
+            let member = hit.member as usize;
+            let searched = starts.partition_point(|(start, _)| *start <= member) - 1;
+            let (start, file_index) = starts[searched];
+            let file = &members.files[file_index];
             if let std::collections::hash_map::Entry::Vacant(slot) = details.entry(file_index) {
                 slot.insert(Loaded::details(
                     &index,
@@ -1172,7 +1170,7 @@ impl MeaningSnapshot {
                     &file.path,
                 )?);
             }
-            let detail = &details[&file_index].chunks[members.chunk_of[position] as usize];
+            let detail = &details[&file_index].chunks[members.chunk_of(file_index, member - start)];
             let kind = kind_of(detail.kind)
                 .ok_or_else(|| DataError::Store("a chunk's kind code is unknown".to_string()))?;
             results.push(SemanticResult {
@@ -1182,7 +1180,7 @@ impl MeaningSnapshot {
                 kind,
                 start_line: detail.start_line,
                 end_line: detail.end_line,
-                exported: members.members[position].exported,
+                exported: set.member(member).exported,
                 snippet: detail.snippet.clone(),
                 score: hit.score,
                 rank_score: hit.score,
@@ -2225,7 +2223,7 @@ impl VectorPlane {
                     }
                     let started = Instant::now();
                     let bytes = native_path(&path)
-                        .map(|relative| crate::project_content::read(parts.root.join(relative)));
+                        .map(|relative| crate::project_content::read_for(parts.root, relative));
                     report.read_ms += elapsed_ms(started);
                     let bytes = match bytes {
                         Some(Ok(bytes)) if ContentKey::of(&bytes) == content => bytes,
@@ -3292,22 +3290,29 @@ aft_store::heap_bytes_of_fields!(Coverage {
     chunks_embedded,
     chunks_failed,
 });
-aft_store::heap_bytes_of_fields!(Loaded {
-    generation,
-    vectors_from,
-    _snapshot,
-    shared,
-    maps,
-    other,
-    open,
-});
+impl aft_store::heap::HeapBytes for Loaded {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let Self {
+            generation,
+            vectors_from,
+            _snapshot,
+            // Counted once for the process ([`stored_vectors_memory`]).
+            vectors: _,
+            other,
+        } = self;
+        generation.heap_bytes(seen)
+            + vectors_from.heap_bytes(seen)
+            + _snapshot.heap_bytes(seen)
+            + other.heap_bytes(seen)
+    }
+}
 aft_store::heap_bytes_of_fields!(SearchFile {
     path,
     content,
     holder,
+    members_end,
     embedded,
 });
-aft_store::heap_bytes_of_fields!(Subset { set, positions });
 aft_store::heap_bytes_of_fields!(Members {
     memory_epoch,
     view,
@@ -3315,9 +3320,7 @@ aft_store::heap_bytes_of_fields!(Members {
     vectors_from,
     left_out,
     files,
-    members,
-    file_of,
-    chunk_of,
+    partial,
     set,
     coverage,
     past_cap_outside_closed_data,
@@ -3326,11 +3329,11 @@ aft_store::heap_bytes_of_fields!(Members {
 
 impl VectorPlane {
     /// What the plane holds in memory, measured as the [`aft_store::heap`]
-    /// module describes: the generation of vectors it loaded last (its
-    /// snapshot, the index of every vector's text digest, each chunk map's
-    /// holder and the segments it opened) and the members it built for the
-    /// view searched last. The vectors themselves are read through the
-    /// shared block cache, which the process counts once. The checkout the
+    /// module describes: the snapshot of the generation it loaded last and the
+    /// members it built for the view searched last. What it reads the
+    /// generation's vectors through is shared with other checkouts' planes and
+    /// counted once for the process ([`stored_vectors_memory`]), as is the
+    /// block cache that holds the vectors themselves. The checkout the
     /// plane belongs to is counted with the checkout, not here. The old
     /// meaning index, once a fill opened it, adds its index of files and
     /// rows.
@@ -3360,6 +3363,8 @@ impl VectorPlane {
 #[cfg(test)]
 mod tests {
     mod compaction;
+    mod list_size;
+    mod shared_vectors;
     mod survey_reuse;
 
     use std::collections::BTreeSet;
@@ -4001,8 +4006,9 @@ mod tests {
 
     /// The plane's memory is what it loaded and built: an unfilled plane
     /// holds its model's identity alone; a filled and searched one also
-    /// holds the index of every vector's text and the members of the view
-    /// it searched, each at least one entry per vector or member.
+    /// holds the members of the view it searched, at least one entry per file.
+    /// The index of every vector's text is the process's, at least one entry
+    /// per vector.
     #[test]
     fn the_plane_measures_what_it_loaded_and_built() {
         use aft_store::heap::{heap_bytes_of, Seen};
@@ -4018,18 +4024,19 @@ mod tests {
         fill(&plane, &mut Recorder::default(), 100);
         let view = checkout.view().unwrap();
         let snapshot = plane.snapshot(&view).unwrap();
-        let chunks = snapshot.chunks();
-        assert!(chunks > 0);
+        assert!(snapshot.chunks() > 0);
         let loaded = heap_bytes_of(&*plane.loaded.lock().unwrap());
         let members = heap_bytes_of(&*plane.members.lock().unwrap());
         let vectors = snapshot.loaded.shared.as_ref().unwrap().vectors();
+        let stored = snapshot.loaded.vectors.bytes();
         assert!(
-            loaded >= vectors * std::mem::size_of::<(TextDigest, aft_store::vector::UnitRef)>(),
-            "{loaded} bytes for {vectors} vectors"
+            stored >= vectors * std::mem::size_of::<(TextDigest, aft_store::vector::UnitRef)>(),
+            "{stored} bytes for {vectors} vectors"
         );
+        let files = snapshot.members.files.len();
         assert!(
-            members >= chunks * std::mem::size_of::<Member>(),
-            "{members} bytes for {chunks} members"
+            members >= files * std::mem::size_of::<SearchFile>(),
+            "{members} bytes for {files} files"
         );
         assert_eq!(plane.memory(&mut Seen::new()), identity + loaded + members);
     }

@@ -11,6 +11,8 @@ mod standalone_input;
 
 #[cfg(test)]
 mod backup_bookkeeping_dispatch_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod network_share_matrix_tests;
 
 /// Every heap allocation of the binary passes through the tracer, which
 /// names the operation behind a large allocation or a burst of many.
@@ -738,6 +740,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             aft::logging::init();
         }
         aft::effective_path::log_startup_probe_result();
+        aft::pinned_executable::log_startup_notes();
     }
     startup_phase("logging_done");
 
@@ -800,6 +803,9 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
             Arc::clone(&ctx),
             app.lsp_child_registry(),
         );
+        // Nothing is known yet about settings approval, so leave the user's
+        // settings file as it is until the service has said that it is off.
+        aft_base::settings_approval::expect_service();
         // Pass the user file path to Subconscious in the settings declaration.
         // Only a daemon that does not advertise config.gate uses the legacy file read.
         let user_config_path = aft::subc_config::startup_cortexkit_user_config_path();
@@ -1868,6 +1874,8 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
         "grep" | "glob" | "semantic_search" | "outline" | "zoom"
     ) && ctx.config().sandbox.close_cortexkit_data;
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
+    let _own_workspace = ctx.own_workspace_guard();
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {

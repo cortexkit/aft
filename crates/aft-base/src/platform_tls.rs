@@ -37,17 +37,35 @@ pub fn client_config() -> Result<ClientConfig, String> {
         .clone()
 }
 
-static BLOCKING_CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+type SharedClient = OnceLock<Result<reqwest::blocking::Client, String>>;
 
 /// Share reqwest's blocking runtime across roots. Deadlines belong to requests,
 /// not clients, so one root's budget cannot change another root's connection pool.
 pub fn blocking_client() -> Result<reqwest::blocking::Client, String> {
-    BLOCKING_CLIENT
+    static CLIENT: SharedClient = OnceLock::new();
+    shared_client(&CLIENT, |builder| {
+        builder.proxy(crate::outbound_proxy::for_reqwest())
+    })
+}
+
+/// [`blocking_client`] for a server that is known to be on this computer or in
+/// the local network. It never takes a proxy.
+pub fn direct_blocking_client() -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: SharedClient = OnceLock::new();
+    shared_client(&CLIENT, reqwest::blocking::ClientBuilder::no_proxy)
+}
+
+fn shared_client(
+    client: &SharedClient,
+    set_proxy: fn(reqwest::blocking::ClientBuilder) -> reqwest::blocking::ClientBuilder,
+) -> Result<reqwest::blocking::Client, String> {
+    client
         .get_or_init(|| {
-            reqwest::blocking::Client::builder()
+            let builder = reqwest::blocking::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(5))
-                .use_preconfigured_tls(client_config()?)
+                .use_preconfigured_tls(client_config()?);
+            set_proxy(builder)
                 .build()
                 .map_err(|error| format!("failed to configure HTTP client: {error}"))
         })

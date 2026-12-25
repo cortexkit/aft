@@ -43,6 +43,9 @@ fn path_is_under(root: &Path, path: &Path) -> bool {
 }
 
 pub fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
+    if crate::network_share::withheld(path) {
+        return normalize_path(path);
+    }
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return normalize_path(&canonical);
     }
@@ -74,6 +77,22 @@ pub fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
         }
         current = parent.to_path_buf();
     }
+}
+
+/// [`resolve_with_existing_ancestors`] the way a bash on a build server reads
+/// `path`: a link is followed before the `..` after it. Windows folds `..` as
+/// text, so the links are followed name by name there. The result has no
+/// `\\?\` prefix on Windows.
+pub fn resolve_as_bash(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use crate::windows_path::normalize_windows_path;
+        let plain = normalize_windows_path(path);
+        let followed = crate::path_resolution::resolve(&plain, false).unwrap_or(plain);
+        normalize_windows_path(&resolve_with_existing_ancestors(&followed))
+    }
+    #[cfg(not(windows))]
+    resolve_with_existing_ancestors(path)
 }
 
 fn normalize_path(path: &Path) -> PathBuf {

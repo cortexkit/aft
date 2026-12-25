@@ -1,0 +1,77 @@
+{
+  "records": [
+    {
+      "env_not_forwarded": [],
+      "job_id": "0192a64a-1234-7000-8000-000000000001",
+      "queue_position": 0,
+      "type": "accepted"
+    },
+    {
+      "queue_wait_ms": 1300,
+      "seq": 0,
+      "started_at_ms": 1780000000000,
+      "type": "started"
+    },
+    {
+      "bytes": "d2FybmluZzogdW51c2VkIHZhcmlhYmxlOiBgdG90YWxgCiAtLT4gQzovVXNlcnMvQW5hL3Nob3Avc3JjL21haW4ucnM6Mzo5Cg==",
+      "seq": 1,
+      "stream": "stderr",
+      "type": "output"
+    },
+    {
+      "data": "cmVhZHkK",
+      "job_id": "0192a64a-1234-7000-8000-000000000001",
+      "offset": 0,
+      "path_index": 0,
+      "seq": 2,
+      "type": "return_chunk"
+    },
+    {
+      "cap_bytes": 10485760,
+      "files": [
+        {
+          "chunks": 1,
+          "executable": false,
+          "path": "dist/shop.txt",
+          "sha256": "ed1a545bb85e55816bbf9566b028b2a0bc456b88f49f6f266c0401048824194b",
+          "size": 6
+        }
+      ],
+      "job_id": "0192a64a-1234-7000-8000-000000000001",
+      "seq": 3,
+      "total_bytes": 6,
+      "type": "return_manifest"
+    },
+    {
+      "bundle_bytes": 2048,
+      "job_id": "0192a64a-1234-7000-8000-000000000001",
+      "last_seq": 3,
+      "outcome": {
+        "code": 0,
+        "type": "exit"
+      },
+      "queue_wait_ms": 1300,
+      "ran": "remote",
+      "tree_hash": "3333333333333333333333333333333333333333",
+      "type": "terminal",
+      "wall_ms": 4200,
+      "workspace_changes": [
+        "Cargo.lock",
+        "dist/shop.txt"
+      ]
+    }
+  ],
+  "request": {
+    "command": "cargo build --release",
+    "cwd": "C:\\Users\\Ana\\shop",
+    "env": {},
+    "repository_root": "\\\\?\\C:\\Users\\Ana\\shop",
+    "return_chunked": true,
+    "return_paths": [
+      "dist/shop.txt"
+    ],
+    "siblings": [],
+    "timeout": 600,
+    "workspace_key": "\\\\?\\C:\\Users\\Ana\\shop"
+  }
+}

@@ -6,7 +6,6 @@ pub mod registry_support {
     pub use crate::shell_test_fixtures::registry::*;
 }
 
-#[cfg(unix)]
 pub mod remote_support {
     pub use crate::shell_test_fixtures::remote::*;
 }

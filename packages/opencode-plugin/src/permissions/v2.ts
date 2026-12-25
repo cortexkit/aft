@@ -3,6 +3,7 @@ import type { PermissionDomain } from "@opencode/plugin/effect/permission";
 import type { SessionDomain } from "@opencode/plugin/effect/session";
 import { Cause, Effect } from "effect";
 
+import { v2HostAtLeast } from "../shared/v2-context.js";
 import type { V2ExecutionContext, V2PermissionRequest } from "../tools/definitions/v2.js";
 import {
   type HostPermissionRule,
@@ -32,14 +33,6 @@ export interface V2PermissionHostContext {
   readonly app?: { readonly version?: string };
   readonly agent?: Pick<AgentDomain, "get">;
   readonly session?: Pick<SessionDomain, "get">;
-}
-
-function nativeOpaqueShellGuard(version: string | undefined): boolean {
-  // OpenCode v2.4.4, packages/core/src/managed-policy.ts:73-89, is the first
-  // stable release that checks hidden shell commands against managed policy.
-  if (typeof version !== "string") return false;
-  const parsed = /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[\w.-]+)?$/.exec(version);
-  return !!parsed && (Number(parsed[1]) > 4 || (Number(parsed[1]) === 4 && Number(parsed[2]) >= 4));
 }
 
 export async function v2HostPermissionRules(
@@ -122,7 +115,9 @@ export async function requestPermission(
   const agent = context.agent as AssertInput["agent"];
   const unreadable = isUnreadableCommandRequest(request);
   const terminalText = isTerminalTextRequest(request);
-  const canUseNativeGuard = nativeOpaqueShellGuard(host.app?.version);
+  // OpenCode v2.4.4, packages/core/src/managed-policy.ts:73-89, is the first
+  // stable release that checks hidden shell commands against managed policy.
+  const canUseNativeGuard = v2HostAtLeast(host, 4, 4);
   const rules =
     terminalText || (unreadable && !keepsUnreadablePrompt(request) && canUseNativeGuard)
       ? await v2HostPermissionRuleSets(host, context, signal)

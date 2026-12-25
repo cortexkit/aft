@@ -34,7 +34,6 @@ mod host_path;
 pub(crate) mod terminal_history;
 #[cfg(any(windows, test))]
 mod windows_gh_entry;
-#[cfg(unix)]
 pub(crate) mod worker_shell;
 #[cfg(unix)]
 pub use host_path::HostPathEntries;
@@ -898,8 +897,14 @@ pub(crate) fn managed_sandbox_paths(
         paths.push(managed_git_hooks_dir(storage_root));
     }
     if use_shim || config.git.co_author == "auto" {
-        paths.push(shim_binary(config)?);
+        let binary = shim_binary(config)?;
+        // macOS checks a program in an app folder against the folder's other
+        // files, so they need the same protection as the program.
+        paths.extend(crate::pinned_executable::app_folder(&binary));
+        paths.push(binary);
     }
+    #[cfg(target_os = "macos")]
+    paths.extend(crate::pinned_executable::launch_folders());
     Ok(paths)
 }
 
@@ -967,7 +972,6 @@ pub fn scrub_inherited_process_markers() {
     std::env::remove_var(GIT_CO_AUTHOR_ENV);
     std::env::remove_var(GIT_CO_AUTHOR_LINE_ENV);
     std::env::remove_var(GH_SHIM_BINARY_ENV);
-    std::env::remove_var(crate::gh_shim::trust_root::ANCHOR_ENV);
     std::env::remove_var(crate::gh_shim_paths::GH_SHIM_ENABLED_ENV);
     std::env::remove_var(crate::gh_shim::automatic::AUTOMATIC_ENV);
     std::env::remove_var(crate::gh_shim::automatic::CONNECTION_FILE_ENV);
@@ -1099,13 +1103,9 @@ pub(crate) fn scrub_pty_command(command: &mut portable_pty::CommandBuilder) {
     }
 }
 
-fn scrub_shim_launch_environment(environment: &mut HashMap<String, String>, windows: bool) {
+fn scrub_shim_launch_environment(environment: &mut HashMap<String, String>) {
     for key in crate::gh_shim_worker_broker::CHILD_KEYS {
         environment.remove(key);
-    }
-    if windows {
-        environment
-            .retain(|key, _| !key.eq_ignore_ascii_case(crate::gh_shim::trust_root::ANCHOR_ENV));
     }
 }
 
@@ -1152,12 +1152,9 @@ pub fn inject(
     // Without a setting, a main agent's shell gets the shim once a bot is known.
     let automatic = !worker && crate::gh_shim::automatic::in_the_way(&config.github);
     let use_shim = gh_enabled || automatic || worker;
-    scrub_shim_launch_environment(environment, cfg!(windows));
+    scrub_shim_launch_environment(environment);
     if gh_enabled {
-        crate::gh_shim::manifest_sync::activate_for_launch();
-        if let Some(value) = crate::gh_shim::trust_root::shell_anchor() {
-            environment.insert(crate::gh_shim::trust_root::ANCHOR_ENV.into(), value);
-        }
+        crate::gh_shim::switched_on::note_launch();
     }
     environment.remove(crate::gh_shim_paths::GH_SHIM_WORKER_ENV);
     if worker {
@@ -2391,25 +2388,6 @@ pub(crate) use crate::gh_shim_paths::{GH_SHIMS_DIR_ENV, GH_SHIM_BINARY_ENV};
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn gh_shim_windows_scrubs_all_case_variants_of_the_inherited_anchor() {
-        let canonical = crate::gh_shim::trust_root::ANCHOR_ENV;
-        let alias = canonical.to_ascii_lowercase();
-        let mut inherited = std::collections::HashMap::from([
-            (canonical.to_string(), "old anchor".to_string()),
-            (alias.clone(), "another old anchor".to_string()),
-            ("OTHER".to_string(), "unchanged".to_string()),
-        ]);
-        let mut windows = inherited.clone();
-        super::scrub_shim_launch_environment(&mut windows, true);
-        assert!(!windows.contains_key(canonical));
-        assert!(!windows.contains_key(&alias));
-        assert_eq!(windows["OTHER"], "unchanged");
-        super::scrub_shim_launch_environment(&mut inherited, false);
-        assert!(!inherited.contains_key(canonical));
-        assert!(inherited.contains_key(&alias));
-    }
-
     use super::*;
     use crate::config::{Config, GitConfig};
 

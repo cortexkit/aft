@@ -370,7 +370,8 @@ mod other {
 }
 
 /// `path` without the folders of `before` that aren't in `now`, and with the
-/// new ones of `now` at the end. Folders that came from elsewhere, such as the
+/// new ones of `now` beside their neighbours there, because the first folder
+/// that holds a program wins. Folders that came from elsewhere, such as the
 /// program that started AFT, stay where they are.
 #[cfg(any(windows, test))]
 fn replace_folders(
@@ -384,15 +385,38 @@ fn replace_folders(
             .trim_end_matches(['\\', '/'])
             .to_lowercase()
     };
-    let listed = |folders: &[std::path::PathBuf], folder: &std::path::Path| {
-        folders.iter().any(|known| name(known) == name(folder))
+    let position = |folders: &[std::path::PathBuf], folder: &std::path::Path| {
+        folders.iter().position(|known| name(known) == name(folder))
     };
-    let mut folders: Vec<_> = std::env::split_paths(path)
-        .filter(|folder| listed(now, folder) || !listed(before, folder))
+    let kept: Vec<_> = before
+        .iter()
+        .filter_map(|folder| position(now, folder))
         .collect();
-    for folder in now {
-        if !folder.as_os_str().is_empty() && !listed(&folders, folder) {
-            folders.push(folder.clone());
+    // The order in `path` can differ from the registry's from the start, so
+    // only a change in the registry itself moves folders.
+    let moved = !kept.is_sorted();
+    let mut folders: Vec<_> = std::env::split_paths(path).collect();
+    let first = folders
+        .iter()
+        .position(|folder| position(before, folder).is_some());
+    folders.retain(|folder| {
+        position(before, folder).is_none() || (!moved && position(now, folder).is_some())
+    });
+    let mut end = now
+        .iter()
+        .filter(|_| !moved)
+        .find_map(|folder| position(&folders, folder))
+        .or(first)
+        .unwrap_or(folders.len());
+    for folder in now.iter().filter(|folder| !folder.as_os_str().is_empty()) {
+        match position(&folders, folder) {
+            // Never go back: a folder that stands earlier for another reason
+            // would take the new ones with it.
+            Some(place) => end = end.max(place + 1),
+            None => {
+                folders.insert(end, folder.clone());
+                end += 1;
+            }
         }
     }
     std::env::join_paths(folders).ok()

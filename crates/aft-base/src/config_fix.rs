@@ -12,7 +12,9 @@
 //! deletes the removed data-layer keys (`views.enabled`,
 //! `views.callgraph_copies`, `worktree.ram_overlay`);
 //! [`auto_migrate_user_config`] runs it for the user file whenever AFT loads
-//! that file, but leaves the removed data-layer keys in place. A project file
+//! that file, but leaves the removed data-layer keys in place. While the person
+//! has to approve changes of settings files, AFT translates the loaded text
+//! instead ([`loaded_user_text`]) and leaves the file alone. A project file
 //! is shared through its repository and is never rewritten automatically.
 //!
 //! Every block is repaired: the base object and each embedded
@@ -635,6 +637,19 @@ pub fn migrate_user_config_text(text: &str) -> Result<Migration, String> {
     migrate_config_text_with(text, FixTier::User, RemovedKeys::Keep)
 }
 
+/// The user file's text as AFT loads it. While AFT leaves the file alone
+/// ([`crate::settings_approval::keeps_user_file`]), this is the text the
+/// automatic rewrite would have left, so old names work as they do after it.
+pub fn loaded_user_text(text: String) -> String {
+    if !crate::settings_approval::keeps_user_file() || retired_key_translation(&text).is_none() {
+        return text;
+    }
+    match migrate_user_config_text(&text) {
+        Ok(migration) => migration.text,
+        Err(_) => text,
+    }
+}
+
 fn migrate_config_text_with(
     text: &str,
     tier: FixTier,
@@ -1051,6 +1066,11 @@ fn auto_migrate_user_config_with_reader(
     mut read: impl FnMut(&Path) -> io::Result<String>,
     remove_legacy: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Option<UserConfigMigration> {
+    if crate::settings_approval::keeps_user_file() {
+        // A rewrite would be a change that the person has to approve, although
+        // the person changed nothing. `loaded_user_text` translates instead.
+        return None;
+    }
     let relocating = source != destination;
     let text = read(source).ok()?;
     let translation = retired_key_translation(&text);

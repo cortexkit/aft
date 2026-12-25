@@ -4,7 +4,7 @@ use super::*;
 fn runon_cwd_chains_refuse_subc_home_relative_checkout() {
     let (dir, mut request) = runon_cd_snapshot_fixture();
     request.platform = Some(Platform::Linux);
-    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    let home = std::env::home_dir().unwrap().real_path().unwrap();
     let outside = dir
         .path()
         .join("Work/Projects/CortexKit-scratch/subc-stack1126b");
@@ -12,11 +12,11 @@ fn runon_cwd_chains_refuse_subc_home_relative_checkout() {
     let relative = outside.strip_prefix(&home).unwrap();
     let command = format!(
         "cd ~/{} && cargo test --lib; cargo clippy --all-targets",
-        relative.display()
+        bash_word(relative)
     );
     let expected = format!(
         "runon refused: the command changes into {}, which is outside the checkout the build server copies ({}); the command did not run. Set the bash tool's workdir to that folder instead of using cd.",
-        outside.display(), request.workspace_key
+        native(&outside), request.workspace_key
     );
     assert_eq!(
         runon_cd_refusal(&command, &request).unwrap(),
@@ -118,7 +118,7 @@ fn runon_cwd_chains_keep_checkout_subdirectory_for_return_path() {
     request.return_paths = vec!["out/unread-board-strip.png".into()];
     let expected = Path::new(&request.cwd).join("rune/out/unread-board-strip.png");
     let refusal = runon_write_refusal(command, &request).expect("wrong return path must refuse");
-    assert!(refusal.contains(expected.to_str().unwrap()), "{refusal}");
+    assert!(refusal.contains(&native(&expected)), "{refusal}");
 }
 
 #[test]

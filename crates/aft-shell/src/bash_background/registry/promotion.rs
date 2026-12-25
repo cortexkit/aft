@@ -74,7 +74,6 @@ impl BgTaskRegistry {
                 }
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
-                #[cfg(unix)]
                 task.promote_local_capture_command();
                 Ok::<_, String>(Some(before))
             })?
@@ -163,7 +162,6 @@ impl BgTaskRegistry {
                     .map_err(|e| format!("failed to promote background task: {e}"))?;
                 let before = std::mem::replace(&mut state.metadata, updated);
                 task.holds_background_slot.store(true, Ordering::SeqCst);
-                #[cfg(unix)]
                 task.promote_local_capture_command();
                 Ok::<_, String>(before)
             })?

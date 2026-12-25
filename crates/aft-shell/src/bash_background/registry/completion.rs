@@ -138,7 +138,7 @@ impl BgTaskRegistry {
             }
         }
         self.settle_memory_accounting(task)?;
-        #[cfg(any(test, all(unix, feature = "test-support")))]
+        #[cfg(any(test, feature = "test-support"))]
         {
             let gate = TERMINAL_PUBLICATION_GATES
                 .get()
@@ -161,7 +161,6 @@ impl BgTaskRegistry {
             if !state.metadata.status.is_terminal() || state.kill_in_flight {
                 return Ok(());
             }
-            #[cfg(unix)]
             task.publish_runon_launch_state(&state);
             // Piped tasks are always checked. A pseudoterminal task is checked
             // only after AFT killed its group, to report what survived.

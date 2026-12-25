@@ -58,7 +58,7 @@ pub(super) fn dispatch(
     let Some(invocation) = SecretArgs::parse(args) else {
         return refuse(RefusalCode::UnsupportedFlag, SECRET_ARGS);
     };
-    let (manifest, tuple) = match declared(args, paths, now) {
+    let (manifest, tuple) = match declared(args, paths) {
         Ok(declared) => declared,
         Err(status) => return status,
     };
@@ -86,7 +86,7 @@ pub(super) fn dispatch(
             &format!("operator bypass audit could not be appended: {error}"),
         );
     }
-    match declared(args, paths, unix_seconds()) {
+    match declared(args, paths) {
         Ok(_) => delegate(&invocation.argv(&repository)),
         Err(status) => status,
     }

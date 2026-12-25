@@ -234,9 +234,8 @@ mod tests {
         let mut parser = FileParser::new();
         parser.extract_symbols_shared(&path).unwrap();
         assert!(parser.cache[&path].source.is_none());
-        assert!(parser.symbol_cache.read().unwrap().entries[&path]
-            .modules
-            .is_some());
+        let cache = parser.symbol_cache();
+        assert!(cache.read().unwrap().has_modules_for_test(&path));
         parser.evict_parse_tree(&path);
         let captured = parser.parse_snapshot(&path).unwrap();
         assert_eq!(

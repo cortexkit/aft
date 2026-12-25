@@ -90,6 +90,7 @@ fn launch(
         let routes = runtime.exec_environment_with(env);
         let ssh_client = runtime.ssh_client();
         drop(runtime);
+        super::super::proxy_variables::remove(&mut environment, env);
         // Windows names ignore case, so drop any other spelling AFT replaces.
         environment.retain(|key, _| {
             !["GIT_ASKPASS", "SSH_ASKPASS"]

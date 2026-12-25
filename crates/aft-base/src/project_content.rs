@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use crate::cortexkit_data::AgentWorkspace;
 use crate::memory::MemoryEstimate;
 
 fn storage_roots() -> &'static RwLock<BTreeSet<PathBuf>> {
@@ -378,6 +379,63 @@ pub fn is_excluded_file_by_path(path: &Path) -> bool {
 
 thread_local! {
     static CLOSE_CORTEXKIT_DATA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static AGENT_WORKSPACE: std::cell::RefCell<Option<AgentWorkspace>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The agent's working folder that the work on this thread may treat as its
+/// own project. A thread that carries none keeps the folder protected.
+#[doc(hidden)]
+pub fn own_agent_workspace() -> Option<AgentWorkspace> {
+    AGENT_WORKSPACE.with(|slot| slot.borrow().clone())
+}
+
+/// Set [`own_agent_workspace`] for this thread and return the earlier one,
+/// which the caller restores.
+#[doc(hidden)]
+pub fn replace_own_agent_workspace(own: Option<AgentWorkspace>) -> Option<AgentWorkspace> {
+    AGENT_WORKSPACE.with(|slot| slot.replace(own))
+}
+
+/// Restores the thread's earlier [`own_agent_workspace`] when dropped.
+#[doc(hidden)]
+pub struct OwnWorkspaceGuard(Option<AgentWorkspace>, std::marker::PhantomData<*const ()>);
+
+impl Drop for OwnWorkspaceGuard {
+    fn drop(&mut self) {
+        replace_own_agent_workspace(self.0.take());
+    }
+}
+
+/// Let this thread work for the project at `root` alone, such as to fill its
+/// index, until the guard is dropped.
+#[doc(hidden)]
+#[must_use]
+pub fn work_for_project(root: &Path) -> OwnWorkspaceGuard {
+    let own = AgentWorkspace::of_project(root, || crate::policy_path::policy_path(root), &home());
+    OwnWorkspaceGuard(replace_own_agent_workspace(own), std::marker::PhantomData)
+}
+
+/// Whether `path` lies in the working folder of an agent other than the one
+/// that the work on this thread belongs to.
+#[doc(hidden)]
+pub fn is_foreign_agent_workspace(path: &Path) -> bool {
+    !is_own_workspace(path)
+        && cortexkit_roots()
+            .data
+            .iter()
+            .any(|root| crate::cortexkit_data::in_agent_workspace(root, path))
+}
+
+fn is_own_workspace(path: &Path) -> bool {
+    AGENT_WORKSPACE.with(|slot| slot.borrow().as_ref().is_some_and(|own| own.holds(path)))
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default()
 }
 
 /// Set the file-tool walk floor for this thread only. The request's read
@@ -390,27 +448,30 @@ pub fn set_close_cortexkit_data(close: bool) {
 struct CortexkitRoots {
     data: Vec<PathBuf>,
     worktrees: Vec<PathBuf>,
+    saved_outputs: Vec<PathBuf>,
 }
 
 fn cortexkit_roots() -> &'static CortexkitRoots {
-    use crate::cortexkit_data::{HOME_DATA_DIR, WORKTREES};
+    use crate::cortexkit_data::WORKTREES;
     use crate::policy_path::policy_path;
 
     static ROOTS: OnceLock<CortexkitRoots> = OnceLock::new();
     ROOTS.get_or_init(|| {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_default();
-        let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
         let mut roots = CortexkitRoots {
             data: Vec::new(),
             worktrees: Vec::new(),
+            saved_outputs: Vec::new(),
         };
-        for data in std::iter::once(home.join(HOME_DATA_DIR)).chain(
-            xdg.filter(|path| path.is_absolute())
-                .map(|path| path.join("cortexkit")),
-        ) {
+        for folder in crate::cortexkit_data::saved_output_roots(&home()) {
+            // A walk can report either spelling.
+            let lexical = crate::path_identity::normalize_path(&folder);
+            let resolved = policy_path(&folder);
+            if lexical.is_absolute() && lexical != resolved {
+                roots.saved_outputs.push(lexical);
+            }
+            roots.saved_outputs.push(resolved);
+        }
+        for data in crate::cortexkit_data::data_roots(&home()) {
             let resolved = policy_path(&data);
             roots.worktrees.push(policy_path(&data.join(WORKTREES)));
             let lexical = crate::path_identity::normalize_path(&data);
@@ -425,6 +486,25 @@ fn cortexkit_roots() -> &'static CortexkitRoots {
         }
         roots
     })
+}
+
+/// Whether `path` is, or lies in, a folder where the runners save the whole
+/// text of cut tool results. No walk, index or search may enter it: a file in
+/// there belongs to one session. The exception is the one file that a `read`
+/// or `grep` on this thread was allowed to open.
+pub fn in_saved_outputs(path: &Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::cortexkit_data::test_data_folders::current()
+        .iter()
+        .any(|data| path.starts_with(data.join(crate::cortexkit_data::SAVED_OUTPUTS)))
+    {
+        return !crate::task_temp_reads::is_admitted_saved_output(path);
+    }
+    cortexkit_roots()
+        .saved_outputs
+        .iter()
+        .any(|root| crate::policy_path::contains_resolved(path, root))
+        && !crate::task_temp_reads::is_admitted_saved_output(path)
 }
 
 /// Check the data-folder read rules before opening source files. Index builds
@@ -442,7 +522,16 @@ pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
             .worktrees
             .iter()
             .any(|root| contains_resolved(path, root))
+        && !(is_own_workspace(path) && resolves_into_own_workspace(path))
         || is_in_closed_cortexkit_data(path)
+        || in_saved_outputs(path)
+}
+
+/// A walk or an index can name a file through a linked folder, which can lead
+/// out of the agent's working folder. Only a protected name gets this far, so
+/// other files cost no lookup.
+fn resolves_into_own_workspace(path: &Path) -> bool {
+    crate::policy_path::try_policy_path(path).is_ok_and(|resolved| is_own_workspace(&resolved))
 }
 
 pub fn is_in_closed_cortexkit_data(path: &Path) -> bool {
@@ -454,8 +543,10 @@ pub fn closes_cortexkit_data() -> bool {
     CLOSE_CORTEXKIT_DATA.with(std::cell::Cell::get)
 }
 
-/// Test an indexed path without consulting the calling thread. Index readers
-/// may use this check on a helper after capturing the request's setting.
+/// Test an indexed path without consulting the calling thread's setting. Index
+/// readers may use this check on a helper after capturing the request's
+/// setting. A helper that does not carry the request's own agent workspace
+/// keeps that folder closed.
 pub fn is_cortexkit_data_outside_carveouts(path: &Path) -> bool {
     cortexkit_data_floor_root(path).is_some()
 }
@@ -469,10 +560,12 @@ pub fn cortexkit_data_floor_root(path: &Path) -> Option<&'static Path> {
         .data
         .iter()
         .find(|root| crate::cortexkit_data::closed_within(root, path, contains_resolved))?;
-    (!roots
-        .worktrees
-        .iter()
-        .any(|root| contains_resolved(path, root)))
+    (!is_own_workspace(path)
+        && !crate::task_temp_reads::is_admitted_saved_output(path)
+        && !roots
+            .worktrees
+            .iter()
+            .any(|root| contains_resolved(path, root)))
     .then_some(root.as_path())
 }
 
@@ -515,6 +608,18 @@ pub(crate) fn cortexkit_ignore_boundary(path: &Path) -> Option<PathBuf> {
         .find(|root| path.starts_with(root))
     {
         return Some(staging);
+    }
+    if let Some(own) = own_agent_workspace() {
+        // Like a worktree, the folder has its own ignore files, and those of
+        // the closed folders above it do not apply. Keep the walk's spelling.
+        let workspace = path
+            .ancestors()
+            .take_while(|dir| own.holds(dir))
+            .last()
+            .map(Path::to_path_buf);
+        if workspace.is_some() {
+            return workspace;
+        }
     }
     let pool = roots
         .worktrees
@@ -641,6 +746,12 @@ pub fn read(path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// [`read`] a file of the project at `root` for that project's own index.
+pub fn read_for(root: &Path, relative: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+    let _own = work_for_project(root);
+    read(root.join(relative))
+}
+
 pub fn read_to_string(path: impl AsRef<Path>) -> std::io::Result<String> {
     String::from_utf8(read(path)?)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
@@ -677,6 +788,13 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     }
     if file_type.is_some_and(|kind| !kind.is_file() && !kind.is_symlink()) {
         return Ok(false);
+    }
+    // A link in a repository can lead to any server. A walk doesn't go through
+    // links, so an ordinary file from one needs no check.
+    if file_type.is_none_or(std::fs::FileType::is_symlink)
+        && crate::network_share::outside_allowance(path)
+    {
+        return Err(excluded_error());
     }
     let metadata = crate::live_db_files::candidate_metadata(path).ok();
     if file_type.is_none()

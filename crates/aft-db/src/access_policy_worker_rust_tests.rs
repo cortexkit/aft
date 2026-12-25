@@ -9,6 +9,7 @@
 //! were never installed at all.
 
 use super::*;
+use crate::db::access_grants::ScopeRole;
 
 const SOURCE: &str = "pub fn rust_library_marker() {}\n";
 
@@ -56,14 +57,14 @@ fn rust_home() -> RustHome {
 
 impl RustHome {
     /// A fresh policy, as each tool call or consent check builds one.
-    fn policy(&self, worker: bool) -> AccessPolicy {
+    fn policy(&self, role: ScopeRole) -> AccessPolicy {
         let mut policy = AccessPolicy::from_config(
             &Config::default(),
             &self.base.join("store"),
             vec![self.base.join("project")],
             &self.base.join("home"),
         );
-        policy.install_scope_grants_from(Vec::new(), worker, &self.sources);
+        policy.install_scope_grants_from(Vec::new(), role, &self.sources);
         policy
     }
 }
@@ -79,7 +80,7 @@ fn write(policy: &AccessPolicy, path: &Path) -> AccessDecision {
 #[test]
 fn worker_rust_sources_admit_worker_reads_without_ask() {
     let home = rust_home();
-    let worker = home.policy(true);
+    let worker = home.policy(ScopeRole::Worker);
     for path in [
         home.cargo.join(REGISTRY_FILE),
         home.cargo.join(GIT_CHECKOUT_FILE),
@@ -94,7 +95,10 @@ fn worker_rust_sources_admit_worker_reads_without_ask() {
     }
     // A scope that is not a live worker gets no built-in grants.
     assert_eq!(
-        read(&home.policy(false), &home.cargo.join(REGISTRY_FILE)),
+        read(
+            &home.policy(ScopeRole::Other),
+            &home.cargo.join(REGISTRY_FILE)
+        ),
         AccessDecision::Ask
     );
 }
@@ -109,8 +113,8 @@ fn worker_rust_sources_keep_stored_grants() {
         kind: GrantKind::Subtree,
         operation: AccessOperation::Write,
     };
-    let mut policy = home.policy(false);
-    policy.install_scope_grants_from(vec![stored.clone()], true, &home.sources);
+    let mut policy = home.policy(ScopeRole::Other);
+    policy.install_scope_grants_from(vec![stored.clone()], ScopeRole::Worker, &home.sources);
     assert_eq!(policy.grants.first(), Some(&stored));
     assert_eq!(write(&policy, &shared.join("a.rs")), AccessDecision::Allow);
     assert_eq!(
@@ -125,14 +129,14 @@ fn worker_rust_sources_are_ordinary_policy_not_saved_scope_grants() {
     let shared = home.base.join("shared");
     std::fs::create_dir_all(&shared).unwrap();
     let _guard = scope_grants_guard(Some(ScopeGrantsDenial::NotSessionHost));
-    let mut policy = home.policy(true);
+    let mut policy = home.policy(ScopeRole::Worker);
     policy.install_scope_grants_from(
         vec![AccessGrant {
             path: shared.clone(),
             kind: GrantKind::Subtree,
             operation: AccessOperation::Read,
         }],
-        true,
+        ScopeRole::Worker,
         &home.sources,
     );
     assert!(policy.grants.is_empty());
@@ -146,7 +150,7 @@ fn worker_rust_sources_are_ordinary_policy_not_saved_scope_grants() {
 #[test]
 fn worker_rust_sources_refuse_writes() {
     let home = rust_home();
-    let worker = home.policy(true);
+    let worker = home.policy(ScopeRole::Worker);
     let registry = home.cargo.join(REGISTRY_FILE);
     assert_eq!(read(&worker, &registry), AccessDecision::Allow);
     for path in [
@@ -166,7 +170,7 @@ fn worker_rust_sources_refuse_writes() {
 #[test]
 fn worker_rust_sources_leave_git_db_and_credentials_out() {
     let home = rust_home();
-    let worker = home.policy(true);
+    let worker = home.policy(ScopeRole::Worker);
     assert_eq!(
         read(&worker, &home.cargo.join(REGISTRY_FILE)),
         AccessDecision::Allow
@@ -203,7 +207,7 @@ fn worker_rust_sources_refuse_symlinks_pointing_out() {
     let registry = home.cargo.join("registry/src");
     std::fs::rename(&registry, home.cargo.join("registry/src-parked")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &registry).unwrap();
-    let worker = home.policy(true);
+    let worker = home.policy(ScopeRole::Worker);
     assert_eq!(
         read(&worker, &home.cargo.join(GIT_CHECKOUT_FILE)),
         AccessDecision::Allow
@@ -223,7 +227,7 @@ fn worker_rust_sources_refuse_symlinks_pointing_out() {
     let registry = home.cargo.join("registry");
     std::fs::rename(&registry, home.cargo.join("registry-parked")).unwrap();
     std::os::unix::fs::symlink(&outside, &registry).unwrap();
-    let worker = home.policy(true);
+    let worker = home.policy(ScopeRole::Worker);
     assert_eq!(
         read(&worker, &home.rustup.join(TOOLCHAIN_FILE)),
         AccessDecision::Allow
@@ -243,7 +247,7 @@ fn worker_rust_sources_admit_directory_created_after_first_check() {
     let registry = home.cargo.join("registry/src");
     let parked = home.cargo.join("registry/src-parked");
     std::fs::rename(&registry, &parked).unwrap();
-    let before = home.policy(true);
+    let before = home.policy(ScopeRole::Worker);
     assert_eq!(
         read(&before, &home.rustup.join(TOOLCHAIN_FILE)),
         AccessDecision::Allow
@@ -253,9 +257,44 @@ fn worker_rust_sources_admit_directory_created_after_first_check() {
         AccessDecision::Ask
     );
     std::fs::rename(&parked, &registry).unwrap();
-    let after = home.policy(true);
+    let after = home.policy(ScopeRole::Worker);
     assert_eq!(
         read(&after, &home.cargo.join(REGISTRY_FILE)),
         AccessDecision::Allow
+    );
+}
+
+/// A main agent reads the same sources as its workers. `refuse` keeps it in
+/// its project, and a connection without its saved permissions gets nothing.
+#[test]
+fn worker_rust_sources_also_admit_main_agent_reads() {
+    let home = rust_home();
+    let source = home.cargo.join(REGISTRY_FILE);
+    let head = home.policy(ScopeRole::Head);
+    assert_eq!(read(&head, &source), AccessDecision::Allow);
+    assert_eq!(write(&head, &source), AccessDecision::Ask);
+    // Only a worker's sandboxed shell gets them too.
+    let folder = home.cargo.join("registry/src");
+    let worker = home.policy(ScopeRole::Worker);
+    assert!(worker.shell_grants(AccessOperation::Read).contains(&folder));
+    assert!(head.shell_grants(AccessOperation::Read).is_empty());
+    let mut policy = AccessPolicy::from_config(
+        &Config {
+            project_root: Some(home.base.join("project")),
+            file_access: crate::config::FileAccessConfig {
+                outside_project: crate::config::OutsideProject::Refuse,
+            },
+            ..Config::default()
+        },
+        &home.base.join("store"),
+        vec![home.base.join("project")],
+        &home.base.join("home"),
+    );
+    policy.install_scope_grants_from(Vec::new(), ScopeRole::Head, &home.sources);
+    assert!(matches!(read(&policy, &source), AccessDecision::Deny(_)));
+    let _flow = scope_grants_guard(Some(ScopeGrantsDenial::Flow));
+    assert_eq!(
+        read(&home.policy(ScopeRole::Head), &source),
+        AccessDecision::Ask
     );
 }

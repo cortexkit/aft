@@ -10,6 +10,11 @@
 #   - the placed bytes equal the card stage-card.sh last staged, as recorded
 #     (hash and name) in $CK_STAGING_DIR/ck-aft.current, when that file exists.
 #
+# The deploy path can also be an app folder, or a link to the program in one.
+# Then the whole app is checked: the same rule with the app's own identifier.
+# ck-aft.current names the hash of one file, which says nothing about a folder,
+# so for an app that comparison is left out and the output says so.
+#
 # Usage: scripts/verify-placed-card.sh [deploy-path]
 set -euo pipefail
 
@@ -20,9 +25,21 @@ source "$REPO_ROOT/scripts/lib/ck-aft-signature.sh"
 STAGING="${CK_STAGING_DIR:-$HOME/.local/share/cortexkit/staging}"
 DEPLOY="${1:-${CK_DEPLOY_PATH:-$HOME/.local/share/cortexkit/bin/ck-aft}}"
 
-if [ ! -f "$DEPLOY" ]; then
+PLACED="$(ck_aft_whole "$DEPLOY")"
+if [ ! -f "$(ck_aft_program "$PLACED")" ]; then
   echo "verify-placed-card: nothing placed at $DEPLOY" >&2
   exit 2
+fi
+if [ -d "$PLACED" ]; then
+  echo "==> placed app: $PLACED"
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "verify-placed-card: an app can be checked only on a Mac" >&2
+    exit 2
+  fi
+  ck_aft_check_signature "$PLACED" verify-placed-card || exit 2
+  codesign -dvvv "$PLACED" 2>&1 | sed -n 's/^CDHash=/    CDHash: /p'
+  echo "    (an app; not compared with $STAGING/ck-aft.current, which names one file)"
+  exit 0
 fi
 echo "==> placed binary: $DEPLOY"
 if [ "$(uname -s)" = "Darwin" ]; then

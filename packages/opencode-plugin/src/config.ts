@@ -1919,7 +1919,6 @@ function mergeInspectConfig(
 export function remoteRunsOffered(config: AftConfig): boolean {
   const remoteExec = config.remote_exec as MergedRemoteExecConfig | undefined;
   return (
-    process.platform !== "win32" &&
     Boolean(config.subc?.connection_file?.trim()) &&
     remoteExec?.enabled === true &&
     remoteExec.project_off !== true

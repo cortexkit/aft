@@ -179,6 +179,7 @@ impl PlainToolRun {
             let _fetch_deadline = secret_consent::FetchReplyDeadline::enter(reply_deadline);
             let _secret_scope = secret_consent::SecretScopeGuard::install(secret_scopes);
             let _identity = installed_routes::ToolIdentity::enter(&identity_for_run);
+            let _saved_outputs = crate::saved_outputs::enter(identity_for_run.saved_output_route());
             // Translation resolves tool paths before dispatch. Keep the agent's
             // spelling for messages about folders a walk could not read, without
             // changing the translated paths.
@@ -1424,10 +1425,9 @@ pub(super) async fn handle_tool_call_with_capabilities(
             return send_provider_error(tx, metrics, frame, error).await;
         }
         if matches!(bind_trust, BindTrust::Untrusted) && identity.run_owner.is_none() {
-            let plan = match bash::prepare_bash_elicitation_plan(
+            let plan = match bash::prepare_untrusted_bash_plan(
                 &arguments,
                 identity.project_root.as_path(),
-                true,
             ) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -1740,6 +1740,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _grants = crate::access_policy::scope_grants_guard(
                 access_grants::scope_grants_denial(&identity_for_run),
             );
+            let _head = call_policy::head_scope_guard(&identity_for_run, bind_trust);
             let _ask_route = crate::access_policy::ask_route_guard(Some(fork_call::ask_route(
                 fork_tool.as_deref(),
                 access_grants::ask_route_for_call(
@@ -1768,6 +1769,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
             // preflight and the deferred worker share one snapshot.
             let _config_pin = ctx.pin_config();
             let _read_deny = ctx.read_deny_guard();
+            let _shares = ctx.network_share_guard(&request_id_for_force);
+            let _own_workspace = ctx.own_workspace_guard();
             // A search is the only call of a confined session that is deferred.
             // It gets the same path checks as a call that is not.
             let admission = if bare_name_for_run == "search" {

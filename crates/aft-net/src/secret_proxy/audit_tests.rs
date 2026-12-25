@@ -340,7 +340,7 @@ async fn audit_ipv6_literal() {
         server.address.port(),
         &[("test", Location::Bearer)],
     );
-    vault.rules.lock().get_mut("test").unwrap().host = "[::1]".into();
+    vault.rules.lock().get_mut("test").unwrap().host = "::1".into();
     let proxy = SecretProxy::start_with_tls(cfg, server.client_tls.clone()).unwrap();
     let mut client = Client::spawn(&proxy, &server);
     proxy.arm_command(client.process.id()).unwrap();

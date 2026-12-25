@@ -21,8 +21,6 @@ GitHub got, with its answer; a null `response` is an empty body) and `reply`.
   the same way, with `vendor_rejected{status: 404}` or `vendor_rejected{status: 403}`.
 - `github-*`: GitHub's refusals. `reason` is from a closed list; a wording that isn't on
   it, such as the missing permission, gives the status alone.
-- `not-supported-yet`: what a bot gets until Service Connections carries a vault
-  vocabulary with these requests.
 - The others (their `reply` names the field) are malformed requests, refused before anything is sent. One more isn't
   here because of its size: inputs of more than 65,535 bytes, names and values together,
   give `request_field_forbidden{field: inputs}`.

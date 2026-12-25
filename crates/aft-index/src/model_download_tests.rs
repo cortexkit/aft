@@ -108,7 +108,9 @@ fn answer(stream: &mut (impl Read + Write), how: Serve, seen: &Ranges) -> std::i
     } else if path == format!("/fixture/model-onnx/resolve/{COMMIT}/tokenizer.json") {
         b"{}".to_vec()
     } else {
-        return stream.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        return stream.write_all(
+            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
     };
 
     let total = content.len();
@@ -124,8 +126,9 @@ fn answer(stream: &mut (impl Read + Write), how: Serve, seen: &Ranges) -> std::i
             total - 1
         )
     } else {
-        return stream
-            .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\ncontent-length: 0\r\n\r\n");
+        return stream.write_all(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
     };
     let body = &content[start..];
     write!(

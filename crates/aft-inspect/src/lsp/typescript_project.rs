@@ -14,6 +14,7 @@
 //! runs, and starting the server that matches the lockfile would fail against
 //! the installed compiler.
 
+use aft_base::network_share::look;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -35,8 +36,18 @@ pub(crate) fn package_json_reads_on_this_thread() -> u64 {
 }
 
 /// The `serverInfo.name` the native TypeScript language server reports in its
-/// `initialize` response.
+/// `initialize` response. TypeScript 7.0 reports this one.
 pub(crate) const NATIVE_SERVER_INFO_NAME: &str = "typescript-go";
+/// The name that TypeScript 7.1.2 reports.
+const NATIVE_SERVER_INFO_NAME_7_1_2: &str = "typescript";
+
+/// Whether `reported` is a name of the native TypeScript language server.
+pub(crate) fn is_native_server_name(reported: Option<&str>) -> bool {
+    matches!(
+        reported,
+        Some(NATIVE_SERVER_INFO_NAME | NATIVE_SERVER_INFO_NAME_7_1_2)
+    )
+}
 
 /// Arguments that put the native compiler binary into language-server mode.
 /// The mode is not listed in `tsc --help`, but `tsc --lsp --help` documents it.
@@ -93,7 +104,7 @@ impl ProjectTypeScript {
     pub(crate) fn has_tsserver(&self) -> bool {
         let path = self.package_dir.join("lib").join("tsserver.js");
         super::applicability_cache::observe_path(&path);
-        path.is_file()
+        look::is_file(&path)
     }
 
     /// Find the SDK supplied by this package or its runtime TypeScript aliases.
@@ -147,7 +158,7 @@ impl ProjectTypeScript {
         PACKAGE_JSON_READS.with(|reads| reads.set(reads.get() + 1));
         let path = package_dir.join("package.json");
         super::applicability_cache::observe_path(&path);
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = look::read(path).ok()?;
         let manifest = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
         let version = manifest
             .get("version")
@@ -188,7 +199,7 @@ fn resolve_alias_dependency(importer: &Path, name: &str) -> Option<PathBuf> {
         let candidate = ancestor.join("node_modules").join(name);
         let manifest = candidate.join("package.json");
         super::applicability_cache::observe_path(&manifest);
-        if manifest.is_file() {
+        if look::is_file(&manifest) {
             return Some(candidate);
         }
     }
@@ -265,10 +276,14 @@ pub(crate) fn typescript_dependency_declared(
             directory = parent;
         }
     }
-    let walker = ignore::WalkBuilder::new(server_root)
-        .same_file_system(true)
-        .standard_filters(true)
-        .add_custom_ignore_filename(".aftignore")
+    let mut builder = ignore::WalkBuilder::new(server_root);
+    builder.same_file_system(true).standard_filters(true);
+    if crate::project_walk::may_read_ignore_files(server_root) {
+        builder.add_custom_ignore_filename(".aftignore");
+    } else {
+        builder.standard_filters(false).hidden(true);
+    }
+    let walker = builder
         .filter_entry(|entry| {
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
             if !is_dir {
@@ -277,17 +292,13 @@ pub(crate) fn typescript_dependency_declared(
             if crate::lsp::roots::skip_in_server_walk(
                 entry.file_name().to_string_lossy().as_ref(),
                 entry.depth(),
-            ) {
+            ) || crate::project_walk::has_linked_ignore_file(entry)
+            {
                 return false;
             }
             // A package with its own TypeScript is served by its own server.
             entry.depth() == 0
-                || !entry
-                    .path()
-                    .join("node_modules")
-                    .join("typescript")
-                    .join("package.json")
-                    .is_file()
+                || !look::is_file(entry.path().join("node_modules/typescript/package.json"))
         })
         .build();
     walker.flatten().any(|entry| {
@@ -297,7 +308,7 @@ pub(crate) fn typescript_dependency_declared(
 }
 
 fn package_json_declares_typescript(path: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = look::read(path) else {
         return false;
     };
     let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -582,10 +593,10 @@ pub(crate) fn resolve_native_binary(project: &ProjectTypeScript) -> Result<PathB
         let package = modules.join(&platform_package);
         let manifest = package.join("package.json");
         super::applicability_cache::observe_path(&manifest);
-        if manifest.is_file() {
+        if look::is_file(&manifest) {
             let binary = package.join("lib").join(binary_name);
             super::applicability_cache::observe_path(&binary);
-            if binary.is_file() {
+            if look::is_file(&binary) {
                 return Ok(binary);
             }
             return Err(format!(
@@ -613,7 +624,7 @@ pub(crate) fn native_server_unavailable_reason(project: &ProjectTypeScript, caus
 }
 
 /// Named gap for a native server binary whose `initialize` response did not
-/// identify it as `typescript-go`. AFT shuts it down rather than trust
+/// identify it as TypeScript's own. AFT shuts it down rather than trust
 /// diagnostics from a program it cannot vouch for.
 pub(crate) fn native_server_misidentified_reason(
     project: Option<&ProjectTypeScript>,
@@ -665,6 +676,18 @@ mod tests {
             &package.join("package.json"),
             &serde_json::json!({"version": version, "dependencies": aliases}).to_string(),
         );
+    }
+
+    #[test]
+    fn both_names_of_the_native_server_count_and_no_other() {
+        for (reported, native) in [
+            (Some("typescript-go"), true),
+            (Some("typescript"), true),
+            (Some("typescript-language-server"), false),
+            (None, false),
+        ] {
+            assert_eq!(is_native_server_name(reported), native, "{reported:?}");
+        }
     }
 
     #[test]

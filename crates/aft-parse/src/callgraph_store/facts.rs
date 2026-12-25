@@ -199,6 +199,11 @@ impl FactPaths<'_> {
         }
     }
     fn rel(&self, path: &Path) -> Option<Vec<u8>> {
+        // An import can name a network share. On the live checkout every fact
+        // about that path would be a look at the server.
+        if self.facts.uses_live_filesystem() && !aft_base::network_share::project_may_name(path) {
+            return None;
+        }
         Some(path_bytes(path.strip_prefix(self.root).unwrap_or(path)))
     }
     pub fn is_file(&self, path: &Path) -> bool {

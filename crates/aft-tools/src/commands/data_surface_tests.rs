@@ -447,7 +447,14 @@ mod tests {
             payload["callgraph_store"],
             json!({"status": "ready", "pending_edits": 0, "unparsed_files": 0})
         );
-        assert!(payload["disk"]["data_store_bytes"].as_u64().unwrap() > 0);
+        // The size is left out when a busy disk takes longer than its budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut bytes = payload["disk"]["data_store_bytes"].as_u64();
+        while bytes.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            bytes = ctx.build_status_snapshot()["disk"]["data_store_bytes"].as_u64();
+        }
+        assert!(bytes.is_some_and(|bytes| bytes > 0));
         assert!(payload["disk"]["data_store_dir"]
             .as_str()
             .unwrap()

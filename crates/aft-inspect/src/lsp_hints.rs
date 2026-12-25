@@ -36,7 +36,11 @@ fn rooted_path(file: &str, project_root: &Path) -> Option<PathBuf> {
         // Bare paths are literal filesystem names, not percent-encoded URI paths.
         PathBuf::from(file)
     };
-    let path = normalized_path(&project_root.join(path));
+    let path = project_root.join(path);
+    if aft_base::network_share::outside_allowance(&path) {
+        return None;
+    }
+    let path = normalized_path(&path);
     path.starts_with(project_root).then_some(path)
 }
 

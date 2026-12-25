@@ -626,7 +626,7 @@ pub fn policy_for_scope(
     ctx: &AppContext,
 ) -> rusqlite::Result<Option<AccessPolicy>> {
     Ok(
-        policy_snapshot(conn, key, ctx.grant_revoke_gate().hold_person(), None)?
+        policy_snapshot(conn, key, ctx, ctx.grant_revoke_gate().hold_person(), None)?
             .map(|snapshot| snapshot.resolve(&ctx.storage_dir())),
     )
 }
@@ -636,7 +636,8 @@ pub struct PolicySnapshot {
     config: Config,
     mode: crate::access_policy::ApprovalMode,
     grants: Vec<AccessGrant>,
-    worker: bool,
+    handed_over: store::handed_over::HandedOver,
+    role: store::ScopeRole,
     pub(super) person_could_cover: bool,
 }
 
@@ -647,8 +648,9 @@ pub struct PolicySnapshot {
 impl PartialEq for PolicySnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.mode == other.mode
-            && self.worker == other.worker
+            && self.role == other.role
             && self.grants == other.grants
+            && self.handed_over == other.handed_over
             && self.person_could_cover == other.person_could_cover
             && match (
                 serde_json::to_value(&self.config),
@@ -661,26 +663,43 @@ impl PartialEq for PolicySnapshot {
 }
 
 /// Copy database-backed authority without probing any filesystem paths.
+///
+/// The stored configuration dates from the scope's last bind, so the person's
+/// setting for access outside the project is read from `ctx` instead: a change
+/// counts at once, also for a head that stays bound while it launches workers.
 pub fn policy_snapshot(
     conn: &rusqlite::Connection,
     key: &ScopeKey,
+    ctx: &AppContext,
     hold_person: bool,
     requested: Option<&AccessGrant>,
 ) -> rusqlite::Result<Option<PolicySnapshot>> {
-    let Some(config) = store::scope_config(conn, key)? else {
+    let Some(mut config) = store::scope_config(conn, key)? else {
         return Ok(None);
     };
-    let rows = store::list_for_policy(conn, key, hold_person, |grant| {
+    let outside = ctx.current_outside_project(config.harness.as_ref());
+    config.file_access.outside_project = outside;
+    let could_cover = |grant: &AccessGrant| {
         requested.is_some_and(|request| {
             grant.covers_kind(request.operation, &request.path, request.kind)
         })
-    })?;
+    };
+    let rows = store::list_for_policy(conn, key, hold_person, could_cover)?;
+    let handed_over = store::handed_over::still_allowed(
+        conn,
+        key,
+        rows.handed_over,
+        hold_person,
+        could_cover,
+        |head| ctx.current_outside_project(head.harness.as_ref()),
+    )?;
     Ok(Some(PolicySnapshot {
         config,
-        mode: store::mode(conn, key)?,
+        mode: store::mode(conn, key, outside)?,
         grants: rows.grants,
-        worker: store::is_worker(conn, key)?,
-        person_could_cover: rows.person_could_cover,
+        role: store::scope_role(conn, key)?,
+        person_could_cover: rows.person_could_cover || handed_over.person_could_cover,
+        handed_over,
     }))
 }
 
@@ -701,9 +720,11 @@ impl PolicySnapshot {
             .unwrap_or_default();
         let mut policy = AccessPolicy::from_config(&self.config, storage, roots, &home);
         policy.mode = self.mode;
-        // Worker standing reads resolve daemon-owned roots on disk, so they
+        // Built-in library reads resolve daemon-owned roots on disk, so they
         // are installed here rather than while the database lock is held.
-        policy.install_scope_grants(self.grants, self.worker);
+        let mut grants = self.grants;
+        grants.extend(self.handed_over.resolve());
+        policy.install_scope_grants(grants, self.role);
         policy
     }
 }
@@ -780,13 +801,14 @@ impl HeadSnapshot {
 pub(super) fn consent_head_snapshot(
     conn: &rusqlite::Connection,
     identity: &RouteIdentity,
+    ctx: &AppContext,
     hold_person: bool,
     requested: &AccessGrant,
 ) -> rusqlite::Result<HeadSnapshot> {
     let Some(key) = consent_head(conn, identity)? else {
         return Ok(HeadSnapshot::default());
     };
-    let policy = policy_snapshot(conn, &key, hold_person, Some(requested))?;
+    let policy = policy_snapshot(conn, &key, ctx, hold_person, Some(requested))?;
     Ok(HeadSnapshot {
         key: Some(key),
         policy,
@@ -841,6 +863,25 @@ fn param_refused(
     error
 }
 
+/// What a head can do about a folder it can't hand over. The detail of the
+/// refusal keeps its reason for programs; this text is for the agent.
+fn not_held_advice(head: &AccessPolicy, grant: &AccessGrant) -> String {
+    use crate::access_policy::{AccessDecision, AccessDenial};
+    let (access, first_step) = match grant.operation {
+        AccessOperation::Read => ("read", "Read something in it first."),
+        AccessOperation::Write => ("write", "Make a change in it yourself first."),
+    };
+    let mut advice = format!(". You don't have {access} access to this folder yourself, so you can't give it to a worker.");
+    match head.decide_capability(grant.operation, grant.kind, &grant.path) {
+        AccessDecision::Ask => advice.push_str(&format!(" {first_step} The person can then allow the folder on the permission card until your session ends. Then launch the worker again.")),
+        AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => advice
+            .push_str(" The person's settings don't allow access outside the project."),
+        // No card can lift another denial, and it isn't about the setting.
+        _ => {}
+    }
+    advice
+}
+
 /// Launch entries are subtree capabilities. Checking only the entry's root would
 /// silently delegate a denied or not-held descendant to the worker.
 pub fn validate(
@@ -859,6 +900,7 @@ pub fn validate(
             head_key,
         ));
     }
+    let _shares = head.and_then(AccessPolicy::allow_network_shares);
     let mut grants: Vec<AccessGrant> = Vec::new();
     for (index, entry) in list.iter().enumerate() {
         let path_value = entry.get("path").cloned().unwrap_or(Value::Null);
@@ -898,6 +940,11 @@ pub fn validate(
                 head_key,
             ));
         };
+        // Resolving a network folder signs in at its server, so one that the
+        // head has no permission for is refused by its text.
+        if aft_base::network_share::outside_allowance(Path::new(path)) {
+            return Err(param_refused(index, path_value, "head_not_held", head_key));
+        }
         // `/proc/self/cwd` and its kin would become the folder this daemon
         // finds there, which is not the one the worker finds.
         if differs_per_process(Path::new(path)) {
@@ -922,7 +969,9 @@ pub fn validate(
             return Err(error);
         }
         if head.head_policy(&grant) != HeadPolicy::Allow {
-            return Err(param_refused(index, path_value, "head_not_held", head_key));
+            let mut error = param_refused(index, path_value, "head_not_held", head_key);
+            error.message.push_str(&not_held_advice(head, &grant));
+            return Err(error);
         }
         merge_grant(&mut grants, grant);
     }
@@ -953,7 +1002,17 @@ fn missing_target(error: &std::io::Error) -> bool {
     )
 }
 
+/// Let this thread look at the folder of a saved permission, also when it is
+/// on a network share.
+fn look_at_granted(path: &Path) -> Option<aft_db::read_fence::NetworkShareGuard> {
+    use aft_base::network_share::{network_share_of, Allowance};
+    network_share_of(path).map(|_| {
+        aft_db::read_fence::allow_network_shares(Allowance::with_current([path.to_path_buf()]))
+    })
+}
+
 fn save_launch_target(path: &Path) -> std::io::Result<LaunchTarget> {
+    let _share = look_at_granted(path);
     match crate::bounded_io::metadata(path) {
         Ok(_) => Ok(LaunchTarget::Existing {}),
         Err(error) if missing_target(&error) => {
@@ -999,6 +1058,7 @@ fn restorable_launch_target(
         .map(|target| serde_json::from_value::<LaunchTarget>(target.clone()))
         .transpose()
         .map_err(|error| restore_refusal(&grant.path, "invalid_launch_target", error))?;
+    let _share = look_at_granted(&grant.path);
     // Grants name canonical paths, not inodes: an atomic save replaces the
     // object without changing the path authority delegated by the head.
     match (crate::bounded_io::metadata(&grant.path), target) {
@@ -1104,6 +1164,7 @@ pub fn restore_launch_before(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )
@@ -1296,6 +1357,7 @@ pub fn catalog(
                         policy_snapshot(
                             conn,
                             &resolved,
+                            ctx,
                             ctx.grant_revoke_gate().hold_person(),
                             None,
                         )

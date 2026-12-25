@@ -29,7 +29,6 @@ pub struct GapRecovery {
     pending: BTreeMap<u64, Pending>,
 }
 
-#[cfg(unix)]
 impl GapRecovery {
     pub(crate) fn observed_execution(&self) -> bool {
         self.pending.values().any(Pending::indicates_execution)
@@ -162,7 +161,6 @@ pub trait OutputSink {
 
 #[derive(Default)]
 pub struct StreamConsumer {
-    #[cfg(unix)]
     pub(super) capture: Option<crate::bash_background::registry::runon_capture::Copy>,
     submission_job_id: Option<Uuid>,
     /// Read from the frame being consumed, until its record is handled.
@@ -265,7 +263,7 @@ impl StreamConsumer {
     }
     /// Let a stream that a test feeds by hand track which local commands ran
     /// while the job's files were being copied.
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn observe_copy_for_test(
         &mut self,
         copy: crate::bash_background::registry::runon_capture::Copy,
@@ -466,7 +464,6 @@ impl StreamConsumer {
                 }
                 // Mark the window before publishing progress to the caller. It
                 // stays open until the runner says the copy is finished.
-                #[cfg(unix)]
                 if captured_at_ms.is_some() {
                     drop(self.capture.take());
                 } else if let Some(capture) = &self.capture {
@@ -507,7 +504,6 @@ impl StreamConsumer {
                     return Err(Error::Protocol("acceptance is not first".into()));
                 }
                 self.check_job(accepted.job_id)?;
-                #[cfg(unix)]
                 drop(self.capture.take());
                 sink.accepted(&accepted)?;
                 self.point = Some(ResumePoint {
@@ -541,7 +537,6 @@ impl StreamConsumer {
             }
             StreamRecord::Terminal(record) => {
                 self.check_job(record.job_id)?;
-                #[cfg(unix)]
                 drop(self.capture.take());
                 if !self.pending.is_empty() {
                     let from_seq = self.next_seq()?;
@@ -861,7 +856,6 @@ impl StreamConsumer {
         None
     }
 
-    #[cfg(unix)]
     pub(crate) fn finish_lost_output<S: OutputSink>(
         &mut self,
         sink: &mut S,

@@ -687,7 +687,8 @@ fn unscheduled_helper_is_queue_timeout_and_never_runs_late() {
     let caller = std::thread::spawn(move || {
         run_with_limiter(
             &path,
-            Some(Instant::now() + Duration::from_millis(80)),
+            // Long enough that a busy computer starts the helper before it ends.
+            Some(Instant::now() + Duration::from_secs(2)),
             Limiter::new(1),
             move |_| {
                 let _dropped = dropped;

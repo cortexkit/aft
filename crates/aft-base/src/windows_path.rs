@@ -172,6 +172,24 @@ pub fn extended_length_path_text(absolute: &str) -> Option<String> {
         .then(|| format!(r"\\?\{text}"))
 }
 
+/// An absolute Windows path as AFT names it to another program: with one kind
+/// of separator, and without the `\\?\` prefix that `canonicalize` adds. A path
+/// keeps the prefix where only that spelling is sure to lead to it: a long
+/// one, one in a namespace without a plain spelling, and one with a name that
+/// Windows would change, such as `folder.`.
+pub fn wire_path_text(path: &str) -> String {
+    if let Some(plain) = non_verbatim_path_text(path) {
+        let same_place = plain.encode_utf16().count() < PLAIN_WIN32_PATH_LIMIT
+            && !plain.contains('/')
+            && windows_consent_path_text(&plain).is_some();
+        return if same_place { plain } else { path.to_owned() };
+    }
+    if path.starts_with(r"\\?\") {
+        return path.to_owned();
+    }
+    extended_length_path_text(path).unwrap_or_else(|| path.replace('/', "\\"))
+}
+
 /// `path` as the argument of a raw Win32 call (`CreateFileW`,
 /// `GetVolumePathNameW` and the like), in extended-length form when its plain
 /// form is too long for them. Use it only for the call: never store or return
@@ -338,6 +356,25 @@ mod tests {
             format!(r"\\{deep}"),
         ] {
             assert_eq!(extended_length_path_text(&unchanged), None, "{unchanged}");
+        }
+    }
+
+    #[test]
+    fn paths_for_other_programs_lose_the_prefix_only_where_it_is_safe() {
+        let long = format!(r"\\?\C:\{}", "folder\\".repeat(40));
+        for (path, expected) in [
+            (r"\\?\C:\Users\Ana\shop", r"C:\Users\Ana\shop"),
+            (r"C:\Users\Ana\shop", r"C:\Users\Ana\shop"),
+            ("D:/Büro shop/src", r"D:\Büro shop\src"),
+            (r"\\?\UNC\nas\builds\shop", r"\\nas\builds\shop"),
+            (r"\\nas\builds\shop", r"\\nas\builds\shop"),
+            // Win32 would open `C:\shop` for the plain spelling.
+            (r"\\?\C:\shop.", r"\\?\C:\shop."),
+            (r"\\?\Volume{1}\shop", r"\\?\Volume{1}\shop"),
+            (long.as_str(), long.as_str()),
+            (&long[4..], long.as_str()),
+        ] {
+            assert_eq!(super::wire_path_text(path), expected, "{path}");
         }
     }
 

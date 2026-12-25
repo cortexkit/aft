@@ -74,6 +74,7 @@ async fn download_missing(
         .user_agent(concat!("aft/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(SILENCE_TIMEOUT)
+        .proxy(aft_base::outbound_proxy::for_reqwest())
         .use_preconfigured_tls(crate::platform_tls::client_config()?)
         .build()
         .map_err(|error| format!("init model download: {error}"))?;

@@ -40,7 +40,8 @@ pub(super) enum Reason {
     ApprovalNotGranted,
     ApprovalPendingAtDeadline,
     KeyNotFilled(Option<crate::secret::NotFoundReason>),
-    HttpsPortOnly,
+    PortNotAllowed,
+    HttpsOnly,
 }
 
 impl Reason {
@@ -80,7 +81,8 @@ impl Reason {
             Self::ApprovalNotGranted => "approval_not_granted",
             Self::ApprovalPendingAtDeadline => "approval_pending_at_deadline",
             Self::KeyNotFilled(_) => "key_not_filled",
-            Self::HttpsPortOnly => "https_port_only",
+            Self::PortNotAllowed => "port_not_allowed",
+            Self::HttpsOnly => "https_only",
         }
     }
 }
@@ -128,7 +130,11 @@ pub(super) fn refusal_line(reason: Reason, label: &str, host: &str) -> String {
             sentence = sentence_start(super::unfilled::no_key_sentence(reason));
             &sentence
         }
-        Reason::HttpsPortOnly => "AFT fills keys in only on HTTPS port 443.",
+        Reason::PortNotAllowed => {
+            sentence = sentence_start(super::unfilled::PORT_NOT_ALLOWED);
+            &sentence
+        }
+        Reason::HttpsOnly => super::unfilled::HTTPS_ONLY,
     };
     format!("AFT's secret proxy refused the request: {label} ({host}). {explanation}")
 }

@@ -87,6 +87,7 @@ pub(super) fn bind_folders(
     } else {
         None
     };
+    aft_base::network_share::use_own_folders(project_root.as_deref());
     schedule_scope_workdir_comparison(identity, legacy_root.as_deref(), scope);
     Ok((legacy_root, project_root))
 }

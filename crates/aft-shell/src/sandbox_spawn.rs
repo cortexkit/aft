@@ -142,6 +142,7 @@ pub mod remote;
 pub mod remote_shell_guard;
 
 mod local_secrets;
+pub(crate) mod proxy_variables;
 mod requirement;
 use requirement::worker_jail_refusal;
 
@@ -441,7 +442,6 @@ struct PreparedTaskInner {
 }
 
 /// A materialized payload whose bytes have already been validated through held handles.
-
 #[cfg(unix)]
 #[derive(Clone)]
 #[doc(hidden)]
@@ -651,27 +651,31 @@ impl SpawnPlan {
             && matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode == SandboxMode::Strict)
     }
 
-    /// A launcher alone is not a memory boundary. Linux also needs Yama on
-    /// the daemon side; reading it in the launcher would be too late to ask
-    /// for consent safely. Windows has no enforcing backend.
+    /// A launcher alone is not a memory boundary. Linux also has to keep other
+    /// programs out of AFT's memory, which the launcher would check too late
+    /// for a safe consent. Windows has no enforcing backend.
     #[cfg(unix)]
     pub(crate) fn protects_secret_memory(&self) -> bool {
         self.secret_memory_unavailable().is_none()
     }
 
     #[cfg(unix)]
-    fn secret_memory_unavailable(&self) -> Option<String> {
+    fn secret_memory_unavailable(&self) -> Option<requirement::SecretMemoryRefusal> {
         let Self::Launcher { profile, .. } = self.policy() else {
-            return Some("the resolved plan has no strict native launcher".into());
+            return Some(requirement::SecretMemoryRefusal::Cause(
+                "the resolved plan has no strict native launcher".into(),
+            ));
         };
         if profile.mode != SandboxMode::Strict {
-            return Some(format!(
+            return Some(requirement::SecretMemoryRefusal::Cause(format!(
                 "the resolved sandbox profile is {} rather than strict",
                 profile.mode
-            ));
+            )));
         }
         if profile.v != crate::sandbox_profile::SANDBOX_PROFILE_VERSION {
-            return Some("the strict sandbox profile version is unsupported".into());
+            return Some(requirement::SecretMemoryRefusal::Cause(
+                "the strict sandbox profile version is unsupported".into(),
+            ));
         }
         if !profile.temp_dir.is_absolute()
             || std::fs::canonicalize(&profile.temp_dir).ok().as_ref() != Some(&profile.temp_dir)
@@ -680,14 +684,15 @@ impl SpawnPlan {
                 .iter()
                 .any(|deny| profile.temp_dir.starts_with(deny))
         {
-            return Some(
+            return Some(requirement::SecretMemoryRefusal::Cause(
                 "the strict sandbox profile has an invalid or inaccessible private temp directory"
                     .into(),
-            );
+            ));
         }
         #[cfg(target_os = "linux")]
         {
-            secret_ptrace_scope_unavailable(secret_ptrace_scope_value())
+            requirement::open_memory_refusal(program_memory())
+                .map(requirement::SecretMemoryRefusal::Message)
         }
         #[cfg(target_os = "macos")]
         {
@@ -695,7 +700,9 @@ impl SpawnPlan {
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            Some("this platform cannot protect vault memory with a strict native sandbox".into())
+            Some(requirement::SecretMemoryRefusal::Cause(
+                "this platform cannot protect vault memory with a strict native sandbox".into(),
+            ))
         }
     }
 
@@ -747,7 +754,6 @@ impl SpawnPlan {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn host_shell_path(&self) -> Option<&Path> {
         match self.policy() {
             Self::Host { shell_path, .. } => Some(shell_path),
@@ -795,29 +801,14 @@ impl SpawnPlan {
 #[cfg(all(test, unix))]
 mod local_secret_profile_tests;
 
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn secret_ptrace_scope_safe(value: Option<&str>) -> bool {
-    value
-        .and_then(|value| value.trim().parse::<u32>().ok())
-        .is_some_and(|value| value > 0)
-}
-
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn secret_ptrace_scope_unavailable(value: std::io::Result<String>) -> Option<String> {
-    match value {
-        Ok(value) if secret_ptrace_scope_safe(Some(&value)) => None,
-        Ok(value) => Some(format!("Linux Yama ptrace_scope is {:?}; a positive ptrace_scope is required to protect vault memory", value.trim())),
-        Err(error) => Some(format!("Linux Yama ptrace_scope could not be read: {error}")),
-    }
-}
-
 #[cfg(target_os = "linux")]
-fn secret_ptrace_scope_value() -> std::io::Result<String> {
+fn program_memory() -> aft_base::program_memory::ProgramMemory {
+    use aft_base::program_memory::ProgramMemory;
     #[cfg(any(test, feature = "test-support"))]
     if let Some(value) = TEST_SECRET_PTRACE_SCOPE.with(|slot| slot.borrow().clone()) {
-        return value.ok_or_else(|| std::io::ErrorKind::NotFound.into());
+        return ProgramMemory::of(value.as_deref());
     }
-    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+    ProgramMemory::read()
 }
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -945,7 +936,6 @@ pub fn principal_is_first_party(principal: &AuthenticatedPrincipal) -> bool {
     )
 }
 
-#[cfg(unix)]
 pub fn approved_payload_environment(
     overrides: &HashMap<String, String>,
     temp_dir: &Path,
@@ -1689,8 +1679,7 @@ fn build_native_profile(
         policy.private_stores.read_allow.sort_unstable();
         policy.private_stores.read_allow.dedup();
         policy.private_stores.write_allow = project_roots.clone();
-        policy.add_session_store_floor(session_store.clone());
-        policy.private_stores.session_task_read_dir = Some(session_store.clone());
+        linux_mount_policy::grant_session_reads(&mut policy, &session_store);
         let mut write_deny_nested = Vec::new();
         let mut shell_write_deny = Vec::new();
         let mut shell_read_deny = Vec::new();
@@ -1863,7 +1852,7 @@ fn build_native_profile(
             // a writable subtree. Landlock cannot subtract paths that way.
             let denies = configured_shell_read_denies(ctx, &env_home)?;
             profile.read_deny.extend(denies.iter().cloned());
-            linux_mount_policy::deny_macos_strict_writes(&mut profile, &home, denies);
+            linux_mount_policy::finish_macos_strict(&mut profile, &home, denies);
         }
         if jailed {
             profile.read_deny.extend(canary_dirs.iter().cloned());
@@ -4970,10 +4959,12 @@ pub(crate) fn isolated_environment_for_plan(
             }
             Some(environment)
         }
-        SpawnPlan::Unenforced { .. } => Some(sandboxed_child_environment(
-            request_environment,
-            &std::env::temp_dir(),
-        )),
+        SpawnPlan::Unenforced { .. } => {
+            let mut environment =
+                sandboxed_child_environment(request_environment, &std::env::temp_dir());
+            proxy_variables::add(&mut environment, request_environment);
+            Some(environment)
+        }
         SpawnPlan::Unsandboxed | SpawnPlan::Refused { .. } => None,
         #[cfg(unix)]
         SpawnPlan::Prepared { .. } => unreachable!("policy() unwraps prepared plans"),
@@ -5192,7 +5183,6 @@ pub(crate) fn sandbox_base_environment_key(key: &OsStr) -> bool {
     })
 }
 
-#[cfg(unix)]
 pub(crate) fn approved_environment_for_plan(
     plan: &SpawnPlan,
     request_environment: &HashMap<String, String>,
@@ -5245,7 +5235,6 @@ pub(crate) fn disclaim_command_for_plan(
 /// The gh shim ticket is kept out of the isolated environment above because
 /// that environment is written to the task's payload file on disk, and the
 /// ticket must exist only in memory. It is added back here, at exec time.
-
 fn memory_only_ticket(request_environment: &HashMap<String, String>) -> Option<&str> {
     request_environment
         .get(crate::gh_shim_paths::GH_SHIM_TICKET_ENV)
@@ -5253,7 +5242,6 @@ fn memory_only_ticket(request_environment: &HashMap<String, String>) -> Option<&
 }
 
 /// Build a PTY `CommandBuilder` while enforcing the required launch plan.
-
 pub(crate) fn pty_command_for_plan(
     plan: &SpawnPlan,
     program: &OsStr,
@@ -5941,21 +5929,6 @@ pub(crate) mod environment_tests {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn secret_bash_yama_fail_closed() {
-        for value in [None, Some(""), Some("broken"), Some("0"), Some("-1")] {
-            assert!(!secret_ptrace_scope_safe(value));
-        }
-        for value in ["1", " 2\n", "3"] {
-            assert!(secret_ptrace_scope_safe(Some(value)));
-            assert!(secret_ptrace_scope_unavailable(Ok(value.into())).is_none());
-        }
-        assert_eq!(secret_ptrace_scope_unavailable(Ok("0\n".into())).unwrap(), "Linux Yama ptrace_scope is \"0\"; a positive ptrace_scope is required to protect vault memory");
-        assert_eq!(
-            secret_ptrace_scope_unavailable(Err(std::io::Error::other("test denied"))).unwrap(),
-            "Linux Yama ptrace_scope could not be read: test denied"
-        );
-    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

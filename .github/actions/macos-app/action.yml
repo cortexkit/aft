@@ -1,0 +1,64 @@
+name: macOS app
+description: Make AFT's signed macOS app with CortexKit's shared step, or check a finished ZIP of it. Runs on macOS arm64.
+# Every use goes through this file, so the shared step is pinned in one place.
+inputs:
+  mode:
+    description: build or check
+    required: true
+  version:
+    description: AFT's version without the v.
+    required: true
+  notices:
+    description: Path of the program's THIRD-PARTY-NOTICES.md.
+    required: true
+  program:
+    description: Path of the program, named ck-aft, for build mode.
+    default: ''
+  output:
+    description: Folder that receives the app, its ZIP and the ZIP's checksum file.
+    default: macos-app
+  identity:
+    description: Empty for the only Developer ID Application certificate in the keychain, or ad-hoc.
+    default: ''
+  api-key-path:
+    description: Path of an App Store Connect API key. Without the three api inputs, nothing is notarized.
+    default: ''
+  api-key-id:
+    description: Id of that key.
+    default: ''
+  api-issuer-id:
+    description: Issuer id of that key.
+    default: ''
+  archive:
+    description: Path of the finished ZIP, for check mode.
+    default: ''
+  team-id:
+    description: Apple team that must have signed, or ad-hoc, for check mode.
+    default: ''
+outputs:
+  archive:
+    description: Path of the ZIP.
+    value: ${{ steps.app.outputs.archive }}
+  checksum:
+    description: Path of the ZIP's .sha256 file.
+    value: ${{ steps.app.outputs.checksum }}
+runs:
+  using: composite
+  steps:
+    - name: Make or check the app
+      id: app
+      uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0
+      with:
+        mode: ${{ inputs.mode }}
+        module-id: aft
+        version: ${{ inputs.version }}
+        notices: ${{ inputs.notices }}
+        entitlements: scripts/ck-aft.entitlements.plist
+        program: ${{ inputs.program }}
+        output: ${{ inputs.output }}
+        identity: ${{ inputs.identity }}
+        api-key-path: ${{ inputs.api-key-path }}
+        api-key-id: ${{ inputs.api-key-id }}
+        api-issuer-id: ${{ inputs.api-issuer-id }}
+        archive: ${{ inputs.archive }}
+        team-id: ${{ inputs.team-id }}

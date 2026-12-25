@@ -2108,6 +2108,7 @@ fn with_head_policy<T, R>(
                 access_grants::consent_head_snapshot(
                     conn,
                     identity,
+                    ctx,
                     timed_out.get() || gate.hold_person(),
                     requested,
                 )
@@ -2457,6 +2458,37 @@ pub async fn scope_before_db(grant: &AccessGrant, worker: bool) -> AccessGrant {
     // A bounded helper still waits for its deadline. Keep that wait off the
     // async executor and outside the database mutex used for head-policy checks.
     tokio::task::spawn_blocking(move || {
+        if worker {
+            worker_read_scope(&probing)
+        } else {
+            directory_scope(&probing)
+        }
+    })
+    .await
+    .unwrap_or_else(|_| grant.clone())
+}
+
+/// [`scope_before_db`] for the card of a held call. A network folder is looked
+/// at only on a share that the call may touch already.
+async fn offered_scope(call: &HeldCall, grant: &AccessGrant, worker: bool) -> AccessGrant {
+    if aft_base::network_share::network_share_of(&grant.path).is_none() {
+        return scope_before_db(grant, worker).await;
+    }
+    let ctx = call.executor.actor_context(&call.identity.root);
+    let scope = access_grants::policy_scope_key(&call.identity);
+    let denial = access_grants::scope_grants_denial(&call.identity);
+    let route = access_grants::ask_route(&call.identity);
+    let request_id = call.request_id.clone();
+    let probing = grant.clone();
+    tokio::task::spawn_blocking(move || {
+        let _scope = crate::access_policy::scope_guard(Some(scope));
+        let _denial = crate::access_policy::scope_grants_guard(denial);
+        let _route = crate::access_policy::ask_route_guard(Some(route));
+        let _shares = ctx.and_then(|ctx| {
+            ctx.shell_network_share_scope(&request_id, [])
+                .ok()
+                .flatten()
+        });
         if worker {
             worker_read_scope(&probing)
         } else {
@@ -2946,7 +2978,8 @@ pub async fn hold(
     let asked = grant.clone();
     let directory_scope = match grant.file() {
         Some(grant) => Some(
-            scope_before_db(
+            offered_scope(
+                call,
                 grant,
                 identity
                     .scope
@@ -4125,7 +4158,7 @@ pub async fn macos_permissions(
     };
     let _serial = MACOS_CARDS_LOCK.lock().await;
     let stamp = identity.scope.as_ref().expect("consent route is stamped");
-    let program = "ck-aft";
+    let program = crate::pinned_executable::listed_name();
     for observation in observations {
         let folder = observation.folder.to_string_lossy().into_owned();
         let read_db = Arc::clone(&db);
@@ -4160,7 +4193,7 @@ pub async fn macos_permissions(
         let id = match id {
             Some(id) => id,
             None => {
-                let params = macos_request_params(&folder, program, "System Settings → Privacy & Security → Files and Folders: allow ck-aft access to this folder, then retry.");
+                let params = macos_request_params(&folder, program, &format!("System Settings → Privacy & Security → Files and Folders: allow {program} access to this folder, then retry."));
                 let result = tokio::time::timeout(
                     UNARY_TIMEOUT,
                     transport.call(ConsentCall {

@@ -1,9 +1,17 @@
 use super::*;
 use crate::process_spawn::CommandExt as _;
 
+/// The checkout as the working folder of a Git process. Git for Windows can't
+/// work in a folder named with the `\\?\` prefix.
+fn git_folder(checkout: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    return std::borrow::Cow::Owned(crate::windows_path::normalize_windows_path(checkout));
+    #[cfg(not(windows))]
+    std::borrow::Cow::Borrowed(checkout)
+}
+
 /// Match the runner's tracked/non-ignored snapshot, including new output paths.
 /// Git's normal check-ignore behavior preserves tracked files even if ignored.
-#[cfg(unix)]
 pub(super) fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline: Instant) -> bool {
     let Ok(relative) = path.strip_prefix(checkout) else {
         return false;
@@ -17,7 +25,7 @@ pub(super) fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline
     let mut builder = crate::effective_path::new_command("git");
     let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
     command
-        .current_dir(checkout)
+        .current_dir(git_folder(checkout))
         .args(["check-ignore", "-q", "--"])
         .arg(relative)
         .stdin(std::process::Stdio::null())
@@ -31,7 +39,6 @@ pub(super) fn runon_snapshot_write_target(checkout: &Path, path: &Path, deadline
         .is_ok_and(|output| output.status.code() == Some(1))
 }
 
-#[cfg(unix)]
 pub(super) fn runon_snapshot_directory_known(
     checkout: &Path,
     path: &Path,
@@ -59,7 +66,7 @@ pub(super) fn runon_snapshot_directory_known(
     let mut builder = crate::effective_path::new_command(git);
     let mut command = builder.env("GIT_OPTIONAL_LOCKS", "0").build();
     command
-        .current_dir(checkout)
+        .current_dir(git_folder(checkout))
         .arg("--literal-pathspecs")
         .args([
             "ls-files",

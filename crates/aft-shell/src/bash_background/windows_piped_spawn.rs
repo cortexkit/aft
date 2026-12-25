@@ -312,6 +312,21 @@ impl BgTaskRegistry {
         layout_cleanup.disarm();
         self.dual_write_task(&paths, &metadata);
 
+        // The command can edit the checkout as soon as it runs, so a build job
+        // must see it from here. An early return drops this and ends that.
+        let local_capture_command = if slot.holds_slot() {
+            std::sync::OnceLock::new()
+        } else {
+            std::sync::OnceLock::from(runon_capture::LocalCommand::start_before_task(
+                &task_id,
+                metadata.harness.clone(),
+                &session_id,
+                crate::bash_changed_files::current(),
+                &workdir,
+                command,
+                shell,
+            ))
+        };
         let mut child = match spawn_detached_child(
             &spawn_plan,
             command,
@@ -486,8 +501,14 @@ impl BgTaskRegistry {
             timeout_kill_queued: AtomicBool::new(false),
             kill_settled: std::sync::Condvar::new(),
             descendant_sample_saved: std::sync::Condvar::new(),
+            remote_cancel_notify: tokio::sync::Notify::new(),
+            remote_control: Default::default(),
+            local_capture_command,
+            runon_copy_overlaps: Mutex::default(),
+            earlier_step_calls: Default::default(),
             remote_launch_ready: AtomicBool::new(false),
             runon_launch_state: Mutex::new(None),
+            remote_worker_running: AtomicBool::new(false),
             terminal_render: Mutex::new(()),
             state: Mutex::new(BgTaskState {
                 remote_admission_progress: None,
@@ -523,6 +544,8 @@ impl BgTaskRegistry {
             .map_err(|_| "background task registry lock poisoned".to_string())?
             .insert(task_id.clone(), Arc::clone(&task));
         aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Shell);
+        #[cfg(any(test, feature = "test-support"))]
+        self.wait_before_watchdog_registration_for_test(&task_id);
         self.inner
             .cleanup_queue
             .lock()

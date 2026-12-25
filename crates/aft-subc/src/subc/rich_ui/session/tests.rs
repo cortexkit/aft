@@ -71,6 +71,17 @@ impl Fixture {
         Self::with_config(kind, |_| {})
     }
 
+    /// A session that may read outside its project: the worker by the saved
+    /// grant a test gives it, the head by the person's setting, because this
+    /// head's connection gets no saved grants.
+    fn reading_outside(kind: &str) -> Self {
+        Self::with_config(kind, |config| {
+            if kind == "head" {
+                config.file_access.outside_project = aft_base::config::OutsideProject::Allow;
+            }
+        })
+    }
+
     fn with_config(kind: &str, configure: impl FnOnce(&mut crate::config::Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -859,7 +870,7 @@ fn read_under_policy(f: &Fixture, path: &Path, carried: bool) -> Response {
 #[test]
 fn outside_allow_paths_cannot_override_carrier_force_restriction_or_ask_deny() {
     for kind in ["head", "worker"] {
-        let f = Fixture::new(kind);
+        let f = Fixture::reading_outside(kind);
         access_grants::register(&f.policy, &f.ctx).unwrap();
         let outside = tempfile::tempdir().unwrap();
         let path = outside.path().join("outside.txt");
@@ -919,7 +930,7 @@ fn confined_worker_uses_policy_principal_and_keeps_native_fence_code() {
 #[test]
 fn carrier_symlink_inside_root_cannot_use_agent_outside_grant() {
     for kind in ["head", "worker"] {
-        let f = Fixture::new(kind);
+        let f = Fixture::reading_outside(kind);
         access_grants::register(&f.policy, &f.ctx).unwrap();
         let outside = tempfile::tempdir().unwrap();
         let target = outside.path().join("outside.txt");

@@ -357,6 +357,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
             .env("AWS_SHARED_CREDENTIALS_FILE", material.join("aws-alias"))
             .env("DOCKER_CONFIG", material.join("docker"))
             .env("XDG_CONFIG_HOME", material.join("xdg"))
+            .env("XDG_DATA_HOME", material.join("xdg-data"))
+            .env_remove("CK_MASTER_KEY_PATH")
             .env("CARGO_HOME", material.join("cargo-alias"))
             // Do not request a write grant over the build server's shared
             // target directory, which also holds this protected launcher image.
@@ -431,6 +433,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
                 ".npmrc",
                 ".pypirc",
                 ".kube/config",
+                ".local/share/cortexkit/claustrum",
+                ".local/share/cortexkit/claustrum-key",
             ]
             .map(|path| h.join(path)),
         );
@@ -448,6 +452,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
             "xdg/gh",
             "xdg/gcloud",
             "xdg/git/credentials",
+            "xdg-data/cortexkit/claustrum",
+            "xdg-data/cortexkit/claustrum-key",
             "kube-one",
             "kube-two",
             "cargo/Credentials-example",

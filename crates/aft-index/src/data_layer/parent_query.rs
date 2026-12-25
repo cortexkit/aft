@@ -490,9 +490,13 @@ pub fn grep_fan_out(
         // Their path-ordered scans run at once, so they share one row budget.
         let row_budget = crate::search_index::PATH_ORDER_BATCH_ROW_BUDGET / sources.len().max(1);
         use rayon::prelude::*;
+        let own_workspace = crate::project_content::own_agent_workspace();
         let answers = sources
             .par_iter()
             .map(|(child, text)| {
+                // Rayon's threads know nothing about the call they work for.
+                let _own_workspace =
+                    crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
                 let has_files = text.has_files_matching(search_root, filters);
                 let snapshot = match text.candidates(pattern) {
                     Ok(snapshot) => snapshot,
