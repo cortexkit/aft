@@ -13,13 +13,13 @@
 //! listed, so the rest of `~/.docker`, `~/.kube` and `~/.cargo` stays open.
 //! CortexKit's own vault is on the list with its folder and its key file.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 mod vault;
 
-use crate::policy_path::{contains_resolved, policy_path};
+use crate::policy_path::{contains_resolved, PolicyPaths};
 use aft_base::bash_env::{CredentialLocation, CREDENTIAL_LOCATION_ENV_VARS};
 
 /// The logins below the home folder that even a command outside the sandbox
@@ -191,7 +191,7 @@ impl LoginFloor {
     /// Read the list for `home`, the account's own home and the credential
     /// settings in AFT's environment. `roots` are the folders that relative
     /// settings start from.
-    pub fn load(home: &Path, roots: &[PathBuf]) -> Self {
+    pub fn load(home: &Path, roots: &[PathBuf], resolved: &mut PolicyPaths) -> Self {
         #[cfg(any(unix, windows))]
         let account = crate::production_storage::account_home().ok();
         #[cfg(not(any(unix, windows)))]
@@ -200,7 +200,7 @@ impl LoginFloor {
         let agent = operator_ssh_agent();
         #[cfg(not(unix))]
         let agent = None;
-        Self::with_environment(home, account.as_deref(), roots, agent, |key| {
+        Self::with_environment(home, account.as_deref(), roots, agent, resolved, |key| {
             std::env::var_os(key)
         })
     }
@@ -210,6 +210,7 @@ impl LoginFloor {
         account: Option<&Path>,
         roots: &[PathBuf],
         agent: Option<PathBuf>,
+        resolved: &mut PolicyPaths,
         getenv: impl Fn(&str) -> Option<OsString>,
     ) -> Self {
         let mut logins = BTreeSet::new();
@@ -219,7 +220,7 @@ impl LoginFloor {
                 continue;
             }
             logins.extend(home_logins(home, &getenv));
-            // `policy_path` below resolves the links, and falls back to the
+            // `resolved` below resolves the links, and falls back to the
             // written path where the sandbox would refuse to start.
             let (overrides, cargo) =
                 credential_paths_with_resolver(home, roots, &getenv, |_, path| vec![path]);
@@ -238,25 +239,21 @@ impl LoginFloor {
         });
         // A login that is a link is closed under its own name and at the file
         // it leads to.
-        let mut folders = HashMap::new();
         let mut names = |path: PathBuf| {
-            let mut names = vec![policy_path(&path)];
-            if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
-                let folder = folders
-                    .entry(folder.to_path_buf())
-                    .or_insert_with_key(|folder| policy_path(folder));
-                names.push(folder.join(name));
-            }
+            let mut names = vec![resolved.resolve(&path)];
+            names.extend(resolved.entry(&path));
             names
         };
         let sorted = |paths: BTreeSet<PathBuf>| paths.into_iter().collect();
+        let paths = sorted(logins.into_iter().flat_map(&mut names).collect());
+        let agent = sorted(agent.flat_map(&mut names).collect());
         Self {
-            paths: sorted(logins.into_iter().flat_map(&mut names).collect()),
-            agent: sorted(agent.flat_map(&mut names).collect()),
+            paths,
+            agent,
             cargo: sorted(
                 cargo_homes
                     .iter()
-                    .map(|cargo| policy_path(cargo).join("credentials"))
+                    .map(|cargo| resolved.resolve(cargo).join("credentials"))
                     .collect(),
             ),
         }
@@ -549,6 +546,7 @@ mod login_floor_tests {
         GrantKind,
     };
     use crate::config::Config;
+    use crate::policy_path::policy_path;
 
     /// The file tools and the sandbox read the same list, so a login that one
     /// closes can't be missing from the other.
@@ -578,6 +576,7 @@ mod login_floor_tests {
             Some(&account),
             &roots,
             Some(base.join("agent.sock")),
+            &mut PolicyPaths::default(),
             getenv,
         );
         let (denies, cargo_homes) =
