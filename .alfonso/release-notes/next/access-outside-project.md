@@ -1,1 +1,1 @@
-- "Access outside the project" now also counts for main agents under CortexKit: with `ask`, the default, AFT asks you before their file tools or shell commands leave the project.
+- "Access outside the project" now also counts for main agents under CortexKit: with `ask`, the default, AFT asks you before their file tools leave the project. The sandbox level sets what their shell commands can reach.

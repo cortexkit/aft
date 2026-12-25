@@ -320,6 +320,9 @@ pub(super) fn spawn_detached_child(
                 crate::agent_child_env::apply_to_command(&mut cmd, env);
                 crate::sandbox_spawn::apply_sandbox_environment(spawn_plan, &mut cmd, env);
                 if let Some(runtime) = local_proxy {
+                    crate::sandbox_spawn::proxy_variables::remove_from_command(
+                        spawn_plan, &mut cmd, env,
+                    );
                     runtime
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())

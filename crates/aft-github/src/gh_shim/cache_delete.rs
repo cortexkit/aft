@@ -4,7 +4,6 @@ pub(super) const TUPLE: &str = "cache delete";
 const VERSION: u64 = 32;
 const ALLOWED_FLAGS: &str = "use gh cache delete <cache-id|key> or --all/-a, optionally with --ref/-r, --succeed-on-no-caches and -R OWNER/REPO; no other flags are supported";
 const NEEDS_REPO: &str = "cache commands require a github.com repository; use -R OWNER/REPO or run from a checkout with a github.com origin";
-const NEEDS_MANIFEST: &str = "cache delete requires a valid signed routing manifest";
 
 fn declared(manifest: &Manifest, platform: &str) -> bool {
     manifest.manifest_version >= VERSION
@@ -34,16 +33,19 @@ pub(super) fn dispatch(
 fn dispatch_delete(
     args: &[OsString],
     paths: &StatePaths,
-    resolution: &ManifestResolution,
+    list: Option<&Manifest>,
     delegate: impl FnOnce(&[OsString]) -> i32,
 ) -> i32 {
-    let ManifestResolution::Active(manifest) = resolution else {
-        return refuse(RefusalCode::ManifestUnavailable, NEEDS_MANIFEST);
+    let Some(manifest) = list else {
+        return refuse(
+            RefusalCode::ManifestUnavailable,
+            command_list::texts::NO_LIST_FOR_CACHE_DELETE,
+        );
     };
     if !declared(manifest, current_platform()) {
         return refuse(
             RefusalCode::Unclassified,
-            &command_list::texts::undeclared(args, manifest),
+            &command_list::texts::undeclared(args),
         );
     }
     let Some(invocation) = Invocation::parse(args) else {

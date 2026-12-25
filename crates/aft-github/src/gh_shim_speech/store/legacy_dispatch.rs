@@ -52,7 +52,6 @@ impl Store {
         incarnation: &str,
         nonce: &str,
         expected_generation: i64,
-        policy_generation: i64,
         current_policy: &PolicySnapshot,
         forwarding_run: &str,
         enqueue: impl FnOnce() -> Result<T, Refusal>,
@@ -78,7 +77,6 @@ impl Store {
             incarnation,
             nonce,
             expected_generation,
-            policy_generation,
             current_policy,
             false,
         )

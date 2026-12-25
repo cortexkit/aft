@@ -11,7 +11,6 @@
   "crates/aft-shell/fixtures/card_settled_v1/aft.aft.subject.txt": "crates/aft/tests/fixtures/card_settled_v1/aft.aft.subject.txt",
   "crates/aft-shell/fixtures/display-reads.json": "crates/aft/tests/fixtures/display-reads.json",
   "crates/aft-shell/fixtures/exec-remote/published-v0.2.0.json": "crates/aft/tests/fixtures/exec-remote/published-v0.2.0.json",
-  "crates/aft-shell/fixtures/gh_shim/v20-manifest.json": "crates/aft/tests/fixtures/gh_shim/v20-manifest.json",
   "crates/aft-shell/fixtures/log_redaction_cases.json": "crates/aft/tests/fixtures/log_redaction_cases.json",
   "crates/aft-shell/fixtures/opencode/each-line-terminal-frame.json": "packages/opencode-plugin/src/__tests__/fixtures/each-line-terminal-frame.json",
   "crates/aft-shell/fixtures/status-kv/SHA256SUMS": "test-vectors/aft-status-kv-v1/SHA256SUMS",

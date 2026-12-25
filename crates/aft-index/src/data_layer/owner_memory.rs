@@ -161,6 +161,19 @@ pub fn path_names_memory() -> MemoryEstimate {
     memory.count("entries", names.names)
 }
 
+/// What meaning search finds a repository's vectors by, shared by every
+/// checkout that reads the same segments. The checkouts' own rows leave it
+/// out.
+pub fn vector_indexes_memory() -> MemoryEstimate {
+    super::vectors::stored_vectors_memory()
+}
+
+/// What the call-graph engines read of the stored graph's files, shared by
+/// every engine that reads the same. Its checkouts' rows leave it out.
+pub fn callgraph_files_memory() -> MemoryEstimate {
+    super::shared_files::memory()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,7 +13,7 @@ use crate::symbols::Symbol;
 /// it still describes the file on disk. `None` means the caller must parse.
 pub fn fresh_cached_symbols(cache: &SharedSymbolCache, path: &Path) -> Option<Arc<Vec<Symbol>>> {
     // The freshness check may hash the file, so the guard is released first.
-    let cached = cache.read().ok()?.entries.get(path)?.clone();
+    let cached = cache.read().ok()?.cached(path)?;
     fresh_file_stamp(path, cached.stamp, cached.size, cached.content_hash)?;
     Some(cached.symbols)
 }
@@ -24,7 +24,7 @@ pub fn cached_symbol_count_shared(
     _mtime: SystemTime,
     size: u64,
 ) -> Option<usize> {
-    let cached = cache.read().ok()?.entries.get(path)?.clone();
+    let cached = cache.read().ok()?.cached(path)?;
     if cached.size != size {
         return None;
     }
@@ -35,7 +35,7 @@ pub fn cached_symbol_count_shared(
     current
         .entries
         .get(path)
-        .filter(|entry| Arc::ptr_eq(&entry.symbols, &cached.symbols))
+        .filter(|entry| Arc::ptr_eq(&entry.content.symbols, &cached.symbols))
         .map(|_| cached.symbols.len())
 }
 
@@ -43,7 +43,7 @@ pub fn cached_symbol_count_shared(
 mod tests {
     use std::sync::RwLock;
 
-    use super::super::{content_hash_for_source, FileParser, SymbolCache};
+    use super::super::{content_hash_for_source, ContentSymbols, FileParser, SymbolCache};
     use super::*;
 
     #[test]
@@ -61,11 +61,13 @@ mod tests {
         assert_eq!(shape(&cache), empty, "a miss inserts nothing");
 
         cache.write().unwrap().insert_shared_table(
-            path.clone(),
+            &path,
             SystemTime::UNIX_EPOCH,
-            source.len() as u64,
-            content_hash_for_source(source),
-            Arc::clone(&symbols),
+            ContentSymbols::shared(
+                Arc::clone(&symbols),
+                source.len() as u64,
+                content_hash_for_source(source),
+            ),
         );
         let filled = shape(&cache);
         let read = fresh_cached_symbols(&cache, &path).expect("the file is unchanged");

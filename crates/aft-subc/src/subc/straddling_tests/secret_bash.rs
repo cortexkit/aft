@@ -1295,10 +1295,18 @@ assert open(sys.argv[2], 'rb').read() in open(paths[0], 'rb').read().replace(b'\
                     .file_name()
                     .is_some_and(|name| name == "environment.bin")
                 {
-                    assert!(
-                        !bytes.windows(7).any(|window| window == b"http://"),
-                        "proxy credential persisted"
-                    );
+                    // The computer's own proxy may stand there, as it carries no
+                    // sign-in. AFT's proxy for saved keys does, so it never may.
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (at, _) in text.match_indices("http://") {
+                        let address = &text[at..];
+                        let rest = address.strip_prefix("http://127.0.0.1:1");
+                        assert!(
+                            rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit())),
+                            "proxy credential persisted: {}",
+                            address.chars().take(40).collect::<String>()
+                        );
+                    }
                 }
             }
         }

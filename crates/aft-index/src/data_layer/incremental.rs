@@ -1648,8 +1648,12 @@ impl LiveCheckout {
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
             + part!(reverse, "engine / reverse inputs");
-        self.owner
-            .set_bytes((size_of::<Self>() + state + rest) as u64);
+        // The owner's figure is what the engines' budget charges: everything
+        // the engine reaches, shared with others or not.
+        if !seen.leaves_out_process_shared() {
+            self.owner
+                .set_bytes((size_of::<Self>() + state + rest) as u64);
+        }
         (state, rest)
     }
 

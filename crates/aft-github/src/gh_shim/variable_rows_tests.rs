@@ -1,5 +1,5 @@
 use super::*;
-use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{connect_no_bot, ScopedTestEnvVar as Env};
 
 const REPO: &str = "test-org/unbound";
 const BODY: &str = "0.24.8";
@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(version: u64, declare_rows: bool) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_str().unwrap();
@@ -44,23 +44,8 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let mut manifest = v23_tests::manifest();
-        manifest.manifest_version = version;
-        manifest.bindings.clear();
-        if declare_rows {
-            let additions: Value = serde_json::from_str(include_str!(
-                "../../../aft/tests/fixtures/gh_shim/v30-additions.json"
-            ))
-            .unwrap();
-            for (tier, key) in [(Tier::Admin, "admin"), (Tier::Mechanical, "mechanical")] {
-                manifest.tiers.entry(tier).or_default().extend(
-                    serde_json::from_value::<Vec<TupleDecl>>(additions["tiers"][key].clone())
-                        .unwrap(),
-                );
-            }
-        }
-        let manifest = on_this_system(manifest);
-        write_signed_manifest(&paths, manifest.clone(), unix_seconds());
+        connect_no_bot(&paths);
+        let manifest = list_in_force(&paths).unwrap();
         Self {
             paths,
             manifest,
@@ -111,7 +96,7 @@ fn argv(raw: &[&str]) -> Vec<OsString> {
 
 #[test]
 fn variable_set_body_and_stdin_forms_use_operator_identity_and_audit_target_only() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     for (raw, repo, env) in [
         (SET.to_vec(), REPO, None),
@@ -185,7 +170,7 @@ fn variable_set_body_and_stdin_forms_use_operator_identity_and_audit_target_only
 
 #[test]
 fn variable_list_is_a_repo_or_environment_read_without_operator_audit() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for bypass in [None, Some("operator")] {
         let _env = Env::set("GH_SHIM_BYPASS", bypass);
         for (raw, repo, env) in [
@@ -227,7 +212,7 @@ fn variable_list_is_a_repo_or_environment_read_without_operator_audit() {
 
 #[test]
 fn variable_set_refuses_unreviewed_flags_without_recording_the_value() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     for flags in [
         &["--org", "test-org"][..],
@@ -270,7 +255,7 @@ fn variable_set_refuses_unreviewed_flags_without_recording_the_value() {
 
 #[test]
 fn variable_list_refuses_non_repository_scopes_and_native_worker_access() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for (raw, message) in [
         (
             &["variable", "list", "--org", "test-org"][..],
@@ -301,7 +286,7 @@ fn variable_list_refuses_non_repository_scopes_and_native_worker_access() {
 
 #[test]
 fn variable_delete_refuses_even_with_an_unbound_operator_bypass() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     for bypass in [None, Some("operator")] {
         let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
         for verb in ["delete", "remove", "rm"] {
@@ -314,23 +299,25 @@ fn variable_delete_refuses_even_with_an_unbound_operator_bypass() {
 }
 
 #[test]
-fn variable_rows_require_the_signed_manifest_version_and_declarations() {
-    for (version, declares_rows) in [(29, false), (29, true), (30, false)] {
-        let fixture = Fixture::new(version, declares_rows);
-        for (raw, bypass) in [(LIST, None), (SET, Some("operator"))] {
-            let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
-            assert!(matches!(
-                super::super::classify(&argv(raw), &fixture.manifest, "linux"),
-                Classification::Unclassified
-            ));
-            fixture.refuses(raw, &format!("is not declared in manifest {version}"));
-        }
+fn variable_rows_are_refused_where_the_list_lacks_them() {
+    let fixture = Fixture::new();
+    for (tuple, raw, bypass) in [
+        ("variable list", LIST, None),
+        ("variable set", SET, Some("operator")),
+    ] {
+        let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
+        let _other = command_list::OtherVersionForTest::with(tuple, None);
+        assert!(matches!(
+            super::super::classify(&argv(raw), &list_in_force(&fixture.paths).unwrap(), "linux"),
+            Classification::Unclassified
+        ));
+        fixture.refuses(raw, "is not in AFT's list of GitHub commands for bots");
     }
 }
 
 #[test]
 fn variable_set_refuses_without_operator_bypass_or_with_bot_credentials() {
-    let fixture = Fixture::new(30, true);
+    let fixture = Fixture::new();
     fixture.refuses(SET, "gh_shim_admin_tier");
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     let _bot = Env::set("GH_TOKEN", Some("fake-bot-token"));

@@ -397,7 +397,7 @@
       "type": "object",
       "properties": {
         "outside_project": {
-          "description": "Choose whether AFT tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply.",
+          "description": "Choose whether AFT's file tools may use files outside the project, ask you first, or refuse. A saved approval can still allow access, and other safety checks still apply. The sandbox level is the limit for shell commands: with the sandbox off, a Fonso's commands can use every folder without asking.",
           "type": "string",
           "default": "ask",
           "title": "Access outside the project",

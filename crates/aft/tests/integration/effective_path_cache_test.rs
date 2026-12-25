@@ -598,7 +598,7 @@ fn a_changed_start_file_reaches_commands_and_formatters_of_a_running_aft() {
     let source = project.join("main.py");
     let printed = project.join("path.txt");
     let command = format!("printf %s \"$PATH\" > '{}'", printed.display());
-    let mut write = |send: &mut dyn FnMut(Value) -> Value| {
+    let write = |send: &mut dyn FnMut(Value) -> Value| {
         send(json!({"command": "write", "file": source, "content": "x = 1\n"}))
     };
 

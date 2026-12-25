@@ -46,6 +46,11 @@ fn misread(node: Node<'_>, source: &str, outer: Context) -> bool {
     let mut cursor = node.walk();
     let children: Vec<_> = node.children(&mut cursor).collect();
     if children.is_empty() {
+        // The parse reads a newline between two commands as `;` where the
+        // grammar would join the lines (`super::super::heredoc::parse_checked`).
+        if node.kind() == ";" && &source[node.byte_range()] == "\n" {
+            return false;
+        }
         return !LITERAL_LEAVES.contains(&node.kind())
             && unquoted_newline(&source[node.byte_range()]);
     }

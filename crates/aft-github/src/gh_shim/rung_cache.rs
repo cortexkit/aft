@@ -35,7 +35,7 @@ pub(super) struct RungRecord {
     #[serde(default)]
     pub(super) last_reachable_unix_secs: Option<u64>,
     /// The owners in force when the route was checked
-    /// ([`OwnerView::fingerprint`]). Absent while the signed list decides.
+    /// ([`OwnerView::fingerprint`]). Absent while nobody decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) owners: Option<String>,
 }

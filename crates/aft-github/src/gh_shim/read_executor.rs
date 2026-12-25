@@ -42,11 +42,6 @@ pub(super) fn execute_read_with_clock(
     now: &mut impl FnMut() -> Instant,
     sleep: &mut impl FnMut(Duration),
 ) -> Result<ReadReply, ReadError> {
-    if context.manifest.manifest_version < 20 {
-        return Err(ReadError::Refused(
-            "governed reads require manifest v20".into(),
-        ));
-    }
     let wire = wire_request(&context.binding.repo, request).map_err(ReadError::Refused)?;
     let value =
         serde_json::to_value(&wire).map_err(|error| ReadError::Refused(error.to_string()))?;

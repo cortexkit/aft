@@ -882,7 +882,7 @@ mod tests {
                 .env_remove("no_proxy")
                 .env_remove("NO_PROXY")
                 .env_remove("all_proxy")
-                .env("ALL_PROXY", "socks5://127.0.0.1:0")
+                .env("ALL_PROXY", "socks5://127.0.0.1:1")
                 .output()
                 .unwrap();
             assert!(
@@ -896,14 +896,15 @@ mod tests {
         }
 
         let cache = tempfile::tempdir().unwrap();
-        // Both addresses are loopback with an unusable port. The proxy
-        // error distinguishes the chosen route from a direct connect.
+        // Nothing listens on the proxy's port. A name that isn't this computer's is
+        // needed, because connections to this computer never go through a proxy.
+        // The error distinguishes the chosen route from a direct connect.
         let error = super::provision_pinned_files(
             &super::MINILM,
             cache.path(),
-            Some("https://127.0.0.1:0".into()),
+            Some("https://models.test".into()),
         )
-        .expect_err("neither address can serve a model");
+        .expect_err("the proxy can't be reached");
         assert!(
             error.contains("error connecting to socks proxy"),
             "expected a SOCKS proxy connection error, got {error:?}"

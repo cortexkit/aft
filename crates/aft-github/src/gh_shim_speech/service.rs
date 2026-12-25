@@ -11,7 +11,7 @@ use tokio::sync::watch;
 
 use super::model::{Binding, LaunchAuthority, PolicySnapshot};
 use super::scope::{validate_scope_identity, Answer, ValidatedEnd};
-use super::store::{Store, WriteWait};
+use super::store::Store;
 use super::{Code, Refusal, ScopeRole};
 use crate::db::access_grants::ScopeKey;
 use crate::gh_shim::live_owners::{Observed, OwnerList, OwnerView};
@@ -636,7 +636,7 @@ impl LaunchContext {
         if crate::gh_shim::automatic::launching() {
             return automatic::prepare(self);
         }
-        self.prepare_now(crate::gh_shim::manifest_sync::shim_switched_on())
+        self.prepare_now(crate::gh_shim::switched_on::shim_switched_on())
     }
 
     fn unprepared(&self) -> PreparedLaunch {
@@ -656,29 +656,14 @@ impl LaunchContext {
         let _work = self.service.track_finalization();
         let started = Instant::now();
         let mut prepared = self.unprepared();
-        let mut registration = self.service.register_accepted_policy_with(WriteWait::Mint);
-        if learn && matches!(registration, Ok(None)) && self.learn_who_decides(started) {
-            registration = self.service.register_accepted_policy_with(WriteWait::Mint);
+        let mut policy = crate::gh_shim::capture_speech_policy();
+        if learn && policy.is_none() && self.learn_who_decides(started) {
+            policy = crate::gh_shim::capture_speech_policy();
         }
-        let (mut snapshot, desired) = match registration {
-            Ok(Some(value)) => value,
-            Ok(None) => {
-                if let Ok(Some(old)) = self.service.store.latest_policy() {
-                    prepared.provisioned = true;
-                    prepared.classification = Some(old);
-                    prepared.denial = Some(Refusal::new(
-                        Code::AuthorityUnavailable,
-                        "current_manifest_unverifiable",
-                    ));
-                }
-                return prepared;
-            }
-            Err(error) => {
-                prepared.provisioned = true;
-                prepared.classification = self.service.store.latest_policy().ok().flatten();
-                prepared.denial = Some(error);
-                return prepared;
-            }
+        // Without a list the shim refuses every write, so there is nothing to
+        // keep for one.
+        let Some(snapshot) = policy else {
+            return prepared;
         };
         prepared.provisioned = true;
         prepared.classification = Some(snapshot.clone());
@@ -728,34 +713,18 @@ impl LaunchContext {
                             )
                         })
                         .await?;
-                    if let Some(relay) = self.service.relay() {
-                        relay.describe_again(deadline).await;
-                    }
                     self.service.refresh_owners(&reply, agent, deadline).await;
                     let reply = facade_reply(&reply);
-                    let view = crate::gh_shim::live_owners::for_daemon().view();
-                    let mut desired = desired;
-                    if view.is_live() != snapshot.is_built_in() {
-                        // The answers above changed who decides, and with it
-                        // the list this command starts under.
-                        (snapshot, desired) = self
-                            .service
-                            .register_accepted_policy_with(WriteWait::Mint)?
-                            .ok_or_else(|| {
-                                Refusal::new(
-                                    Code::AuthorityUnavailable,
-                                    "current_manifest_unverifiable",
-                                )
-                            })?;
-                    }
-                    match view {
-                        OwnerView::SignedList => {
-                            parse_bindings(&desired, &reply, agent, &self.seed.session)
-                        }
-                        OwnerView::Live(list) => {
-                            parse_live_bindings(list.as_deref(), &reply, agent)
-                        }
-                    }
+                    let OwnerView::Live(list) = crate::gh_shim::live_owners::for_daemon().view()
+                    else {
+                        // The answers above ended the decision of Service
+                        // Connections, and with it the list.
+                        return Err(Refusal::new(
+                            Code::AuthorityUnavailable,
+                            "current_manifest_unverifiable",
+                        ));
+                    };
+                    parse_live_bindings(list.as_deref(), &reply, agent)
                 },
             )
             .await
@@ -771,9 +740,9 @@ impl LaunchContext {
         prepared
     }
 
-    /// Ask Service Connections whether it decides who owns a repository, on a
-    /// computer without a signed list. Nothing else connects to it there, so a
-    /// computer would never learn that the built-in list is in force. Only asked
+    /// Ask Service Connections whether it decides who owns a repository. Nothing
+    /// else connects to it until it does, so a computer would never learn that
+    /// the built-in list is in force. Only asked
     /// where the shim is switched on, and at most once a minute while no answer
     /// comes. Returns whether the built-in list decides now.
     fn learn_who_decides(&self, started: Instant) -> bool {
@@ -799,50 +768,16 @@ impl LaunchContext {
     }
 }
 
-impl Service {
-    /// The policy in force: the built-in list, or a manifest already accepted by
-    /// the shim. The shim owns its JSON records of the latter; the daemon
-    /// independently verifies them before writing aft.db.
-    pub(crate) fn register_accepted_policy(
-        &self,
-    ) -> Result<Option<(PolicySnapshot, BTreeMap<String, String>)>, Refusal> {
-        self.register_accepted_policy_with(WriteWait::Default)
-    }
-
-    fn register_accepted_policy_with(
-        &self,
-        wait: WriteWait,
-    ) -> Result<Option<(PolicySnapshot, BTreeMap<String, String>)>, Refusal> {
-        let Some((snapshot, desired, accepted_version)) = crate::gh_shim::capture_speech_policy()?
-        else {
-            return Ok(None);
-        };
-        self.store
-            .register_policy(&snapshot, accepted_version, wait)?;
-        Ok(Some((snapshot, desired)))
-    }
-}
-
-pub(crate) fn parse_bindings(
-    desired: &BTreeMap<String, String>,
-    reply: &Value,
-    agent: &str,
-    _session: &str,
-) -> Result<BTreeMap<String, Binding>, Refusal> {
-    parse_owned_bindings(desired, true, reply, agent)
-}
-
-/// Read a binding reply while Service Connections decides who owns a
-/// repository. Its rows need no second opinion from the signed list, but they
-/// must all belong to the asking agent. Without a valid list nothing is known
-/// about ownership, so no bot write may start.
+/// Read a binding reply against the list of Service Connections. All rows must
+/// belong to the asking agent. Without a valid list nothing is known about
+/// ownership, so no bot write may start.
 pub(crate) fn parse_live_bindings(
     list: Option<&OwnerList>,
     reply: &Value,
     agent: &str,
 ) -> Result<BTreeMap<String, Binding>, Refusal> {
     let list = list.ok_or_else(|| binding_unverifiable("live_owner_list_unread"))?;
-    parse_owned_bindings(list.owners(), false, reply, agent)
+    parse_owned_bindings(list.owners(), reply, agent)
 }
 
 /// Compare the agent a write names with the owner Service Connections lists.
@@ -864,7 +799,6 @@ pub(crate) fn require_live_owner(
 
 fn parse_owned_bindings(
     desired: &BTreeMap<String, String>,
-    signed_owners: bool,
     reply: &Value,
     agent: &str,
 ) -> Result<BTreeMap<String, Binding>, Refusal> {
@@ -893,17 +827,10 @@ fn parse_owned_bindings(
             .get("agent_id")
             .and_then(Value::as_str)
             .ok_or_else(invalid)?;
-        let signed = desired
-            .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(&repo))
-            .map(|(_, value)| value.as_str());
-        if !seen.insert(repo.clone())
-            || (signed_owners && signed != Some(current))
-            || current != agent
-        {
-            let source = if signed_owners { "signed" } else { "live" };
+        if !seen.insert(repo.clone()) || current != agent {
+            let listed = desired.get(&repo);
             return Err(binding_refusal(Code::IdentityConflict, "binding_changed", format!(
-                "binding_identity_mismatch: repository={repo:?} {source}_agent={signed:?} returned_agent={current:?} launch_agent={agent:?}"
+                "binding_identity_mismatch: repository={repo:?} live_agent={listed:?} returned_agent={current:?} launch_agent={agent:?}"
             )));
         }
         if current == agent {

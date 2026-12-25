@@ -355,10 +355,9 @@ struct LaunchOptions {
     agent: Option<String>,
     handle: Option<String>,
     initial_binding_outages: usize,
-    /// Leave `repository` out of the signed list.
-    unsigned: bool,
-    /// No signed list and no signing key, as on a customer's computer.
-    no_signed_list: bool,
+    /// Service Connections hasn't said yet that it decides about bots. Without
+    /// this and without `owner_file`, it named the bot of `repository`.
+    undecided: bool,
     /// Nobody set `github.shim`.
     automatic: bool,
     /// The agent whose bot the repository has, if it isn't this session's.
@@ -405,24 +404,20 @@ impl Fixture {
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         let env = Env::set("AFT_GH_SHIM_STATE_DIR", state_dir.as_os_str());
-        if let Some(owners) = &options.owner_file {
-            fs::write(state_dir.join("gh-live-owners.json"), owners.to_string()).unwrap();
-        }
         let mut manifest = SpeechManifest::new();
-        if options.unsigned {
-            manifest.sign_and_load(state_dir.clone());
-        }
         if let Some(repo) = &options.repository {
             manifest.insert_binding(repo.clone(), options.agent.clone().unwrap());
-        }
-        if !options.unsigned && !options.no_signed_list {
-            manifest.sign_and_load(state_dir);
         }
         let (repo, agent) = options
             .repository
             .as_ref()
             .map(|repo| manifest.bindings().get_key_value(repo).unwrap())
             .unwrap_or_else(|| manifest.bindings().iter().next().unwrap());
+        let named = json!({"format_version":1,"generation":4,"repositories":{repo.as_str():agent}});
+        let owners = options.owner_file.clone();
+        if let Some(owners) = owners.or_else(|| (!options.undecided).then_some(named)) {
+            fs::write(state_dir.join("gh-live-owners.json"), owners.to_string()).unwrap();
+        }
         let head = ScopeStamp::new(
             subc_protocol::Principal::Reserved {
                 module_id: "prefrontal-core".into(),
@@ -1179,8 +1174,7 @@ async fn historical_legacy_dispatch_cannot_be_resent_by_the_relay() {
 fn seed_historical_dispatch(fixture: &Fixture, nonce: &str) {
     let store = &fixture.service.store;
     let stored = store.get(&fixture.incarnation).unwrap();
-    let (current, _) = fixture.service.register_accepted_policy().unwrap().unwrap();
-    let policy_generation = store.advance_policy(&current).unwrap();
+    let current = fixture.service.policy_in_force().unwrap();
     let payload = blake3::derive_key(
         "aft-gh-bound-request-v1",
         &serde_json::to_vec(&fixture.params["request"]).unwrap(),
@@ -1193,7 +1187,6 @@ fn seed_historical_dispatch(fixture: &Fixture, nonce: &str) {
             &fixture.incarnation,
             nonce,
             stored.generation(),
-            policy_generation,
             &current,
             "historical-forwarder",
             || Ok(()),

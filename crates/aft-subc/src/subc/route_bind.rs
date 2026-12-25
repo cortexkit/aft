@@ -374,7 +374,7 @@ pub(super) async fn handle_route_bind_completion(
         metrics,
     );
     if completion.gh_shim_enabled {
-        a0.activate_manifest_sync();
+        a0.note_gh_shim_use();
     }
     live_roots
         .entry(completion.bind_root_id.clone())
