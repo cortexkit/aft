@@ -293,3 +293,40 @@ fn files_can_be_used_where_windows_gives_no_usual_name() {
     assert!(crate::call_places::read(&path).is_err());
     assert!(HeldEntry::of(&path).is_err());
 }
+
+/// A move to another disk copies the file.
+#[test]
+fn a_copy_takes_only_the_file_that_may_be_read() {
+    let f = Fixture::new();
+    let closed = f.root.with_file_name("closed-copy");
+    fs::create_dir(&closed).unwrap();
+    fs::write(closed.join("secret"), "SECRET").unwrap();
+    crate::opened_floor::register([closed.clone()], []);
+    let (path, copy) = (f.root.join("folder").join("file"), f.root.join("copy"));
+    let _call = judged(&f, &path);
+    let entry = HeldEntry::of(&path).unwrap();
+    let copy = HeldEntry::of(&copy).unwrap();
+
+    fs::write(&path, "text").unwrap();
+    entry.copy_to(&copy).unwrap();
+    assert_eq!(fs::read(copy.location()).unwrap(), b"text");
+    copy.remove_file().unwrap();
+    {
+        let _source = entry.open_unmovable().unwrap();
+        assert!(fs::rename(&path, f.root.join("moved")).is_err());
+        assert!(fs::remove_file(&path).is_err() || path.exists());
+    }
+
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(closed.join("secret"), &path).unwrap();
+    assert!(entry.copy_to(&copy).is_err());
+    fs::remove_file(&path).unwrap();
+    let outside = f.root.with_file_name("outside").join("file");
+    fs::write(&outside, "OUTSIDE").unwrap();
+    if std::os::windows::fs::symlink_file(&outside, &path).is_ok() {
+        assert!(entry.copy_to(&copy).is_err());
+    } else {
+        eprintln!("skipped: this account can't make links to files");
+    }
+    assert_eq!(copy.kind().unwrap(), None);
+}

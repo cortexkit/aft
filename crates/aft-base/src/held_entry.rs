@@ -77,7 +77,12 @@ impl HeldEntry {
     /// permissions and whatever else the system's own copy keeps.
     pub fn copy_to(&self, to: &Self) -> io::Result<()> {
         #[cfg(windows)]
-        return std::fs::copy(self.location(), to.location()).map(|_| ());
+        {
+            // While this handle is open, nobody can put another file at the
+            // name that the system's copy opens.
+            let _source = self.open_unmovable()?;
+            std::fs::copy(self.location(), to.location()).map(|_| ())
+        }
         #[cfg(not(windows))]
         {
             let mut source = self.open(true, false)?;
@@ -477,6 +482,24 @@ impl HeldEntry {
                 .write(write)
                 .open(self.location())?,
         )
+    }
+
+    /// Open the existing file at this name for reading so that nobody can
+    /// rename or remove it meanwhile. A link there is refused.
+    #[cfg(windows)]
+    fn open_unmovable(&self) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.location())?;
+        // The link itself was opened, so nothing can replace it unseen.
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(refused(&self.shown));
+        }
+        self.admitted(file)
     }
 
     /// Open the file at this name for appending, creating it if it is missing.
