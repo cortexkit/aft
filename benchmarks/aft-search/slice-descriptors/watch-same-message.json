@@ -1,0 +1,7 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "note": "bash_watch and bash_status take the task that the same message started when the task ID is unknown. Search routing, candidates, scoring, and rendering do not change."
+}
