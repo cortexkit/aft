@@ -808,26 +808,25 @@ impl<'a> Resolver<'a> {
     /// [`Resolver::project_type`] for `name` in `file` with the keys it
     /// recorded, leaving the keys recorded so far as they were.
     fn record_projection(&self, file: &str, name: &str) -> ProjectedType {
-        let outer = self.take_dependencies();
         let mut scope = None;
-        let found = if let Some(name) = name.strip_prefix(super::RUST_SCOPE_TYPE_PREFIX) {
-            scope = self.compute_rust_scope_type(file, name, 0);
-            None
-        } else if name.starts_with(super::STATIC_IMPORT_PREFIX) {
-            self.static_import_projection(file, name)
-        } else {
-            self.project_type(file, name).and_then(|(type_file, ty)| {
-                let index = self
-                    .lookup(&type_file)?
-                    .dispatch
-                    .types
-                    .iter()
-                    .position(|candidate| std::ptr::eq(candidate, ty))?;
-                Some((type_file, u32::try_from(index).ok()?))
-            })
-        };
-        let dependencies = self.take_dependencies();
-        *self.dependencies.borrow_mut() = outer;
+        let (found, dependencies) = self.recording(|| {
+            if let Some(name) = name.strip_prefix(super::RUST_SCOPE_TYPE_PREFIX) {
+                scope = self.compute_rust_scope_type(file, name, 0);
+                None
+            } else if name.starts_with(super::STATIC_IMPORT_PREFIX) {
+                self.static_import_projection(file, name)
+            } else {
+                self.project_type(file, name).and_then(|(type_file, ty)| {
+                    let index = self
+                        .lookup(&type_file)?
+                        .dispatch
+                        .types
+                        .iter()
+                        .position(|candidate| std::ptr::eq(candidate, ty))?;
+                    Some((type_file, u32::try_from(index).ok()?))
+                })
+            }
+        });
         ProjectedType {
             found,
             scope,
@@ -839,19 +838,17 @@ impl<'a> Resolver<'a> {
     /// with the keys computing it recorded. `None` when `owner` names no
     /// project type, so `python_super` reads no order.
     fn record_mro(&self, file: &str, owner: &str) -> Option<ProjectedMro> {
-        let outer = self.take_dependencies();
-        let projected = self.project_type(file, owner);
         // The owner's projection is recorded on its own.
-        self.take_dependencies();
-        let mro = projected.map(|(owner_file, ty)| {
-            let mro = self.python_mro(&owner_file, ty, &mut BTreeSet::new(), &mut BTreeMap::new());
+        let (projected, _) = self.recording(|| self.project_type(file, owner));
+        projected.map(|(owner_file, ty)| {
+            let (mro, dependencies) = self.recording(|| {
+                self.python_mro(&owner_file, ty, &mut BTreeSet::new(), &mut BTreeMap::new())
+            });
             ProjectedMro {
                 mro,
-                dependencies: self.take_dependencies().into_iter().collect(),
+                dependencies: dependencies.into_iter().collect(),
             }
-        });
-        *self.dependencies.borrow_mut() = outer;
-        mro
+        })
     }
 
     /// The pass-4 record of `path`, a file this resolver reads from files:

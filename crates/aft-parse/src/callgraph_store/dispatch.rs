@@ -31,14 +31,21 @@ pub fn python_reexports(parse: &ParseBlob) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "dispatch/old_rules.rs"]
+pub mod old_rules;
 #[path = "dispatch/projected.rs"]
 pub mod projected;
+#[path = "dispatch/rows.rs"]
+mod rows;
 #[path = "dispatch/smart_pointer.rs"]
 pub(super) mod smart_pointer;
 #[path = "dispatch/static_receiver.rs"]
 mod static_receiver;
 #[path = "dispatch/typescript.rs"]
 mod typescript;
+use rows::Shapes;
+pub use rows::SharedRows;
 pub(super) use static_receiver::STATIC_IMPORT_PREFIX;
 pub use static_receiver::{CSharpProjects, StaticFacts, StaticSiteEvidence};
 test_support_visibility! {
@@ -2085,8 +2092,9 @@ macro_rules! census_exit {
     }};
 }
 
-/// Same-named methods in path order, each file's in file order.
-type NamedMethods<'a> = std::sync::Arc<Vec<(String, view::MethodGroup<'a>, &'a MethodHint)>>;
+/// Same-named methods in path order, each file's in file order, with what
+/// the rules read about them.
+type NamedMethods<'a> = std::sync::Arc<rows::NamedRows<'a>>;
 
 /// The same-named methods of every file a source lists, loaded once and
 /// handed to several resolvers over that source (see
@@ -2160,12 +2168,13 @@ pub struct Resolver<'a> {
     /// built on first use. An open or interface receiver then checks only the
     /// same-named methods instead of rescanning the whole manifest per site.
     methods_by_name: std::cell::OnceCell<HashMap<&'a str, NamedMethods<'a>>>,
-    /// With a `source`, the same groups, each built the first time its name
+    /// What each file's own lookups found about its methods, and with a
+    /// `source`, the same groups as above, each built the first time its name
     /// is asked for.
-    methods_loaded: std::cell::RefCell<HashMap<String, NamedMethods<'a>>>,
+    rows: std::sync::Arc<rows::Rows<'a>>,
     /// Inputs read since the last [`Resolver::take_dependencies`], as
     /// [`dependency`] keys. A resolution can change only when one of them does.
-    dependencies: std::cell::RefCell<BTreeSet<String>>,
+    recorded: std::cell::RefCell<rows::Recorded>,
     #[cfg(feature = "callgraph-shape-census")]
     pub census_exit: std::cell::Cell<&'static str>,
     #[cfg(any(test, feature = "test-support"))]
@@ -2241,8 +2250,8 @@ impl<'a> Resolver<'a> {
             source: None,
             csharp_projects: None,
             methods_by_name: std::cell::OnceCell::new(),
-            methods_loaded: Default::default(),
-            dependencies: Default::default(),
+            rows: Default::default(),
+            recorded: Default::default(),
             #[cfg(feature = "callgraph-shape-census")]
             census_exit: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2269,8 +2278,8 @@ impl<'a> Resolver<'a> {
             source: None,
             csharp_projects: None,
             methods_by_name: std::cell::OnceCell::new(),
-            methods_loaded: Default::default(),
-            dependencies: Default::default(),
+            rows: Default::default(),
+            recorded: Default::default(),
             #[cfg(feature = "callgraph-shape-census")]
             census_exit: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2379,10 +2388,10 @@ impl<'a> Resolver<'a> {
     }
     /// Every key recorded since the previous call.
     pub fn take_dependencies(&self) -> BTreeSet<String> {
-        std::mem::take(&mut *self.dependencies.borrow_mut())
+        self.recorded.take().into_keys()
     }
     fn depend(&self, key: String) {
-        self.dependencies.borrow_mut().insert(key);
+        self.recorded.borrow_mut().insert(key);
     }
     fn file<'r>(&'r self, path: &'r str) -> Option<view::File<'r, 'a>> {
         self.depend(dependency::file(path));
@@ -2422,7 +2431,7 @@ impl<'a> Resolver<'a> {
                 methods.push((file.clone(), group, method));
             }
         }
-        std::sync::Arc::new(methods)
+        std::sync::Arc::new(rows::NamedRows::new(methods))
     }
     /// The methods named `member`, loaded from this resolver's source for
     /// other resolvers over the same source to take with
@@ -2440,23 +2449,22 @@ impl<'a> Resolver<'a> {
     /// that name itself. The answers are the same: both come from the
     /// same source.
     pub fn use_shared_methods(&self, shared: &SharedMethods<'a>) {
-        self.methods_loaded.borrow_mut().insert(
-            shared.member.clone(),
-            std::sync::Arc::clone(&shared.methods),
-        );
+        self.rows
+            .keep(&shared.member, std::sync::Arc::clone(&shared.methods));
+    }
+    /// Makes this resolver share what it works out about the methods of its
+    /// source with every other resolver over that source given `shared`.
+    pub fn with_shared_rows(mut self, shared: &rows::SharedRows<'a>) -> Self {
+        self.rows = std::sync::Arc::clone(&shared.0);
+        self
     }
     test_support_visibility! {
     fn methods_named(&self, member: &str) -> NamedMethods<'a> {
             self.depend(dependency::method(member));
             if let Some(source) = self.source {
-                if let Some(found) = self.methods_loaded.borrow().get(member) {
-                    return std::sync::Arc::clone(found);
-                }
-                let methods = self.load_methods(source, member);
-                self.methods_loaded
-                    .borrow_mut()
-                    .insert(member.to_string(), std::sync::Arc::clone(&methods));
-                return methods;
+                return self.rows.named(member).unwrap_or_else(|| {
+                    self.rows.keep(member, self.load_methods(source, member))
+                });
             }
             let index = self.methods_by_name.get_or_init(|| {
                 let mut index: HashMap<&'a str, Vec<(String, view::MethodGroup<'a>, &'a MethodHint)>> =
@@ -2474,7 +2482,7 @@ impl<'a> Resolver<'a> {
                 }
                 index
                     .into_iter()
-                    .map(|(name, methods)| (name, std::sync::Arc::new(methods)))
+                    .map(|(name, methods)| (name, std::sync::Arc::new(rows::NamedRows::new(methods))))
                     .collect()
             });
             index.get(member).cloned().unwrap_or_default()
@@ -2656,22 +2664,11 @@ impl<'a> Resolver<'a> {
     }
     fn methods(&self, file: &str, owner: &str, name: &str, associated: bool) -> Vec<Target> {
         let language = self.known_file(file).language();
-        self.methods_named(name)
-            .iter()
-            .filter(|(method_file, p, m)| {
-                p.language() == language
-                    && (language != "rust"
-                        || associated
-                        || rust_receiver_shape(&m.shape) != Some(false))
-                    && self
-                        .project_type(method_file, &m.owner)
-                        .is_some_and(|(f, t)| f == file && t.name == owner)
-            })
-            .map(|(method_file, _, m)| Target {
-                file: method_file.clone(),
-                symbol: m.symbol.clone(),
-                provenance: "exact",
-            })
+        let rows = self.methods_named(name);
+        let shapes = Shapes::of(language, associated, Shapes::NotStatic);
+        self.owned_rows(&rows, language, shapes, file, owner)
+            .into_iter()
+            .map(|row| rows.target(row, "exact"))
             .collect()
     }
     fn nearest(
@@ -2714,24 +2711,6 @@ impl<'a> Resolver<'a> {
             frontier = next;
         }
         Vec::new()
-    }
-    fn subtype(
-        &self,
-        file: &str,
-        ty: &TypeHint,
-        base_file: &str,
-        base: &str,
-        seen: &mut BTreeSet<(String, String)>,
-    ) -> bool {
-        if !seen.insert((file.to_string(), ty.name.clone())) {
-            return false;
-        }
-        ty.bases
-            .iter()
-            .filter_map(|b| self.project_type(file, b))
-            .any(|(f, t)| {
-                (f == base_file && t.name == base) || self.subtype(&f, t, base_file, base, seen)
-            })
     }
     test_support_visibility! {
     fn python_base_type(&self, file: &str, name: &str) -> Option<(String, &TypeHint)> {
@@ -2924,59 +2903,6 @@ impl<'a> Resolver<'a> {
             },
         }
     }
-    test_support_visibility! {
-    fn unknown(&self, language: &str, member: &str) -> Resolution {
-            // Through `methods_named`, which reads the source when there is one:
-            // a resolver over a source holds no files of its own.
-            let protected: BTreeSet<_> = self
-                .methods_named(member)
-                .iter()
-                .filter(|(_, parse, _)| parse.language() == language)
-                .map(|(file, _, method)| (file.clone(), method.symbol.clone()))
-                .collect();
-            if ["go", "python"].contains(&language) {
-                return Resolution {
-                    unresolved: usize::from(!protected.is_empty()),
-                    external: usize::from(protected.is_empty()),
-                    protected,
-                    ..Resolution::default()
-                };
-            }
-            let targets = protected
-                .iter()
-                .filter(|(file, symbol)| {
-                    let parse = self.known_file(file);
-                    parse
-                        .methods_named_here(member)
-                        .into_iter()
-                        .find(|m| &m.symbol == symbol)
-                        .is_some_and(|m| {
-                            m.trait_name.is_some()
-                                || self.project_type(file, &m.owner).is_some_and(|(_, t)| {
-                                    t.interface
-                                        || t.bases.iter().any(|base| {
-                                            self.project_type(file, base)
-                                                .is_some_and(|(_, b)| b.interface)
-                                        })
-                                })
-                                || language == "go" && self.go_interface_requires(&m.name, &m.shape)
-                        })
-                })
-                .map(|(file, symbol)| Target {
-                    file: file.clone(),
-                    symbol: symbol.clone(),
-                    provenance: "name_match",
-                })
-                .collect();
-            Resolution {
-                targets,
-                unresolved: usize::from(!protected.is_empty()),
-                external: usize::from(protected.is_empty()),
-                protected,
-                ..Resolution::default()
-            }
-        }
-    }
     /// Resolves one method-call site of `file`. The caller's own facts are
     /// read without recording a dependency: an unknown receiver's answer does
     /// not depend on them beyond the language, and [`MemoizedResolver`] shares
@@ -3013,6 +2939,14 @@ impl<'a> Resolver<'a> {
     /// Resolve with the existing receiver rules, after checking static
     /// evidence separately. Unknown answers can then be shared across files.
     pub fn resolve_nonstatic(&self, file: &str, site: &SiteHint) -> Resolution {
+        #[cfg(any(test, feature = "test-support"))]
+        if old_rules::comparing() {
+            return self.compared_with_old_rules(file, site);
+        }
+        self.resolve_nonstatic_rows(file, site)
+    }
+
+    fn resolve_nonstatic_rows(&self, file: &str, site: &SiteHint) -> Resolution {
         let ordinary = self.resolve_nonstatic_legacy(file, site);
         if !ordinary.targets.is_empty()
             || site.dynamic
@@ -3094,28 +3028,13 @@ impl<'a> Resolver<'a> {
         let associated = self.associated_site(file, site.ordinal);
         let mut inherent = BTreeMap::new();
         let mut traits = BTreeMap::new();
-        let methods = self.methods_named(member);
-        for (candidate, facts, method) in methods.iter() {
-            if facts.language() != "rust"
-                || !method.has_body
-                || rust_receiver_shape(&method.shape) != Some(!associated)
-            {
-                continue;
-            }
-            let scoped_owner = self.rust_scope_type(candidate, &method.owner);
-            let owner = scoped_owner
-                .clone()
-                .or_else(|| self.rust_type_identity(candidate, &method.owner));
-            if !owner.is_some_and(|(owner_file, owner, _)| owner_file == type_file && owner == ty) {
-                continue;
-            }
-            let mut scoped = scoped_receiver.is_some() || scoped_owner.is_some();
+        let rows = self.methods_named(member);
+        for (row, scoped_owner) in self.scoped_rows(&rows, associated, &type_file, &ty) {
+            let (candidate, _, method) = &rows[row];
+            let mut scoped = scoped_receiver.is_some() || scoped_owner;
             let targets = if let Some(trait_name) = &method.trait_name {
-                let scoped_trait = self.rust_scope_type(candidate, trait_name);
-                let Some((trait_file, declaration, interface)) = scoped_trait
-                    .clone()
-                    .or_else(|| self.rust_type_identity(candidate, trait_name))
-                else {
+                let declared = self.row_scope(candidate, trait_name);
+                let Some((trait_file, declaration, interface)) = &declared.found else {
                     continue;
                 };
                 let local_name = trait_name.rsplit("::").next().unwrap_or(trait_name);
@@ -3125,12 +3044,12 @@ impl<'a> Resolver<'a> {
                         .clone()
                         .or_else(|| self.rust_type_identity(file, local_name))
                         .is_some_and(|(scope_file, scope_ty, _)| {
-                            scope_file == trait_file && scope_ty == declaration
+                            scope_file == *trait_file && scope_ty == *declaration
                         })
                 {
                     continue;
                 }
-                scoped |= scoped_trait.is_some() || scoped_at_site.is_some();
+                scoped |= declared.scoped || scoped_at_site.is_some();
                 &mut traits
             } else {
                 &mut inherent
@@ -3215,15 +3134,14 @@ impl<'a> Resolver<'a> {
         };
         let associated = parse.language == "rust" && self.associated_site(file, site.ordinal);
         let mut exact = self.nearest(&type_file, ty, member, &mut BTreeSet::new(), associated);
+        let rows = self.methods_named(member);
         if parse.language == "rust" {
             // An older method shape may not distinguish an instance method from
             // an associated function. Keep it live without an exact edge.
             if !associated
                 && exact.iter().any(|target| {
-                    self.known_file(&target.file)
-                        .methods_named_here(member)
-                        .into_iter()
-                        .find(|method| method.symbol == target.symbol)
+                    self.depend(dependency::file(&target.file));
+                    rows.first(&target.file, &target.symbol)
                         .is_some_and(|method| rust_receiver_shape(&method.shape).is_none())
                 })
             {
@@ -3232,8 +3150,7 @@ impl<'a> Resolver<'a> {
                     "rust_legacy_shape",
                     Resolution {
                         unresolved: 1,
-                        protected: self
-                            .methods_named(member)
+                        protected: rows
                             .iter()
                             .filter(|(_, parse, _)| parse.language() == "rust")
                             .map(|(file, _, method)| (file.clone(), method.symbol.clone()))
@@ -3242,19 +3159,11 @@ impl<'a> Resolver<'a> {
                     }
                 );
             }
-            let methods = self
-                .known_file(&type_file)
-                .methods_named_here(member)
-                .into_iter()
-                .filter(|m| {
-                    m.owner == ty.name
-                        && m.name == *member
-                        && (associated || rust_receiver_shape(&m.shape) != Some(false))
-                })
-                .collect::<Vec<_>>();
-            let inherent = methods
-                .iter()
-                .filter(|m| m.trait_name.is_none())
+            self.depend(dependency::file(&type_file));
+            let shapes = Shapes::of("rust", associated, Shapes::NotStatic);
+            let inherent = rows
+                .of_file(&type_file)
+                .filter(|m| m.owner == ty.name && m.trait_name.is_none() && shapes.admits(m))
                 .collect::<Vec<_>>();
             if !inherent.is_empty() {
                 exact = inherent
@@ -3267,12 +3176,8 @@ impl<'a> Resolver<'a> {
                     .collect();
             } else if !ty.interface {
                 exact.retain(|target| {
-                    let Some(method) = self
-                        .known_file(&target.file)
-                        .methods_named_here(member)
-                        .into_iter()
-                        .find(|m| m.symbol == target.symbol)
-                    else {
+                    self.depend(dependency::file(&target.file));
+                    let Some(method) = rows.first(&target.file, &target.symbol) else {
                         return false;
                     };
                     let trait_name = method.trait_name.as_deref().unwrap_or(&method.owner);
@@ -3285,15 +3190,14 @@ impl<'a> Resolver<'a> {
                     {
                         return true;
                     }
-                    let Some((trait_file, declaration)) =
-                        self.project_type(&target.file, trait_name)
-                    else {
+                    let trait_type = self.row_type(&target.file, trait_name);
+                    let Some(declaration) = &trait_type.found else {
                         return false;
                     };
                     let caller_name = trait_name.rsplit("::").next().unwrap_or(trait_name);
                     self.project_type(file, caller_name).is_some_and(
                         |(caller_file, caller_trait)| {
-                            caller_file == trait_file && caller_trait.name == declaration.name
+                            caller_file == declaration.file && caller_trait.name == declaration.name
                         },
                     )
                 });
@@ -3322,52 +3226,34 @@ impl<'a> Resolver<'a> {
             })
             .collect::<BTreeSet<_>>();
         if ty.interface || (!ty.closed && !["rust", "go"].contains(&parse.language.as_str())) {
-            for (candidate_file, candidate, method) in self.methods_named(member).iter() {
-                let (candidate_file, candidate, method) = (candidate_file, *candidate, *method);
-                if candidate.language() != parse.language {
-                    continue;
-                }
-                if parse.language == "go" && candidate.go_package().is_none() {
-                    continue;
-                }
-                if parse.language == "rust"
-                    && !associated
-                    && rust_receiver_shape(&method.shape) != Some(true)
-                {
-                    continue;
-                }
-                {
-                    let implements = method.trait_name.as_deref().is_some_and(|name| {
-                        self.project_type(candidate_file, name)
-                            .is_some_and(|(f, t)| f == type_file && t.name == ty.name)
-                    }) || candidate
-                        .owner_type(self, candidate_file, &method.owner)
-                        .is_some_and(|sub| {
-                            self.subtype(
-                                candidate_file,
-                                sub,
-                                &type_file,
-                                &ty.name,
-                                &mut BTreeSet::new(),
-                            )
-                        })
-                        || (parse.language == "go" && ty.interface && {
-                            let required = self
-                                .known_file(&type_file)
+            // Go compares whole method sets, which the methods of one name do
+            // not hold.
+            let mut required = None;
+            let shapes = Shapes::of(&parse.language, associated, Shapes::Instance);
+            let implementers = self.dispatched_rows(
+                &rows,
+                &parse.language,
+                shapes,
+                &type_file,
+                &ty.name,
+                |candidate, method| {
+                    parse.language == "go" && ty.interface && {
+                        let required = required.get_or_insert_with(|| {
+                            self.known_file(&type_file)
                                 .go_methods()
                                 .iter()
                                 .filter(|m| m.owner == ty.name)
                                 .map(|m| (m.name.as_str(), m.shape.as_str()))
-                                .collect::<BTreeSet<_>>();
-                            !required.is_empty() && candidate.implements(&method.owner, &required)
+                                .collect::<BTreeSet<_>>()
                         });
-                    if implements && !(candidate_file == &type_file && method.owner == ty.name) {
-                        targets.insert(Target {
-                            file: candidate_file.clone(),
-                            symbol: method.symbol.clone(),
-                            provenance: "dispatch",
-                        });
+                        !required.is_empty() && candidate.implements(&method.owner, required)
                     }
+                },
+            );
+            for row in implementers {
+                let (candidate_file, _, method) = &rows[row];
+                if !(candidate_file == &type_file && method.owner == ty.name) {
+                    targets.insert(rows.target(row, "dispatch"));
                 }
             }
         }
@@ -3495,8 +3381,13 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
         key: ResolutionKey,
     ) -> std::sync::Arc<Resolution> {
         if let Some(answer) = self.resolved.borrow_mut().get(&key) {
+            #[cfg(any(test, feature = "test-support"))]
+            if old_rules::comparing() {
+                self.resolver
+                    .compare_hit(file, site, &key, &answer.resolved, &answer.dependencies);
+            }
             self.resolver
-                .dependencies
+                .recorded
                 .borrow_mut()
                 .extend(answer.dependencies.iter().cloned());
             // Count every site, not just cache misses, under the original exit.
@@ -3508,8 +3399,7 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
         if let Some(probe) = self.probe.borrow_mut().as_mut() {
             probe.recomputed += u64::from(probe.evicted.remove(&memo_fingerprint(&key)));
         }
-        let outer = self.resolver.take_dependencies();
-        let resolved = {
+        let (resolved, dependencies) = self.resolver.recording(|| {
             #[cfg(all(feature = "test-support", target_os = "linux"))]
             let _owner = aft_base::alloc_trace::refresh_probe::owner(
                 aft_base::alloc_trace::refresh_probe::Owner::Answer,
@@ -3531,13 +3421,11 @@ impl<'r, 'a> MemoizedResolver<'r, 'a> {
             } else {
                 std::sync::Arc::new(self.resolver.resolve_nonstatic(file, site))
             }
-        };
-        let dependencies = self.resolver.take_dependencies();
-        {
-            let mut recorded = self.resolver.dependencies.borrow_mut();
-            *recorded = outer;
-            recorded.extend(dependencies.iter().cloned());
-        }
+        });
+        self.resolver
+            .recorded
+            .borrow_mut()
+            .extend(dependencies.iter().cloned());
         {
             #[cfg(all(feature = "test-support", target_os = "linux"))]
             let _owner = aft_base::alloc_trace::refresh_probe::owner(

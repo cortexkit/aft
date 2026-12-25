@@ -35,7 +35,7 @@ use crate::callgraph_store::facts::{
 };
 use crate::callgraph_store::join::dispatch::{
     associated_reference, dependency, DispatchFiles, MemoizedResolver, Resolution, Resolver,
-    SiteHint,
+    SharedRows, SiteHint,
 };
 use crate::callgraph_store::join::{
     bind_file, dispatch_type_targets_for, finish_binding, resolve_file, BlobRef, BlobRefKind,
@@ -3161,9 +3161,14 @@ impl MethodCallInputs {
         }
         let source = SiteSource::new(inputs, resolved, self, guard)?;
         let projects = inputs.csharp_projects();
+        // What the resolvers below work out about the methods they find, once
+        // for all of them.
+        let rows = SharedRows::default();
         let results = if paths.len() <= SMALL_SITE_RUN {
             source.load_declarers(paths, guard)?;
-            let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+            let resolver = Resolver::over(&source)
+                .with_csharp_projects(&projects)
+                .with_shared_rows(&rows);
             resolve_chunk(
                 &source,
                 &resolver,
@@ -3184,12 +3189,15 @@ impl MethodCallInputs {
                     let _label = carry.enter();
                     // The resolver and its memo are single-threaded caches
                     // over the shared source: one per chunk of files.
-                    let resolver = Resolver::over(&source).with_csharp_projects(&projects);
+                    let resolver = Resolver::over(&source)
+                        .with_csharp_projects(&projects)
+                        .with_shared_rows(&rows);
                     resolve_chunk(&source, &resolver, chunk, guard, memo_bytes, hold, finish)
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(|chunks| chunks.into_iter().flatten().collect())
         }?;
+        drop(rows);
         if let Some(error) = source
             .error
             .lock()

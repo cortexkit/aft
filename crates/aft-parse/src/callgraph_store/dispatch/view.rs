@@ -109,6 +109,7 @@ impl<'r, 'a> File<'r, 'a> {
             .collect()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn methods_named_here(&self, name: &str) -> Vec<&'a MethodHint> {
         self.resolver.depend(dependency::method(name));
         self.parse
