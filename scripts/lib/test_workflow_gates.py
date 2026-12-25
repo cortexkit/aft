@@ -1717,7 +1717,7 @@ jobs:
         self.assertEqual({step["if"] for step in gate_steps}, {"inputs.platform == 'windows'", "inputs.platform != 'windows'"})
         for step in gate_steps:
             self.assertEqual(step["shell"], "bash")
-            self.assertEqual(step["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ inputs.shard }}/3")
+            self.assertEqual(step["env"]["AFT_NEXTEST_PARTITION"], "time:${{ inputs.shard }}/3")
             self.assertEqual(step["env"]["AFT_GATE_PHASES"], "nextest")
             self.assertEqual(step["env"]["AFT_GATE_SKIP_RELEASE_STORM"], "1")
         download = next(step for step in steps if step.get("uses") == "./.github/actions/download-artifact-retry")
@@ -2239,7 +2239,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         gate = next(step for step in shard["steps"] if step.get("run") == "./scripts/rust-test-gate.sh")
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "lib-shard")
         self.assertEqual(gate["env"]["AFT_UNIT_TEST_RUNNER"], "nextest")
-        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/3")
+        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "time:${{ matrix.shard }}/3")
         self.assertEqual(gate["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ runner.temp }}/linux-nextest.tar.zst")
         download = next(step for step in shard["steps"] if step.get("uses") == "./.github/actions/download-artifact-retry")
         self.assertEqual(download["with"]["name"], "linux-nextest-archive")
@@ -2524,7 +2524,7 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         gate = next(step for step in shard["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", ""))
         self.assertEqual(gate["env"]["AFT_GATE_PHASES"], "lib-shard")
         self.assertEqual(gate["env"]["AFT_UNIT_TEST_RUNNER"], "nextest")
-        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "hash:${{ matrix.shard }}/9")
+        self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], "time:${{ matrix.shard }}/9")
         self.assertEqual(gate["env"]["AFT_NEXTEST_ARCHIVE_FILE"], "${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst")
         self.assertEqual(shard["needs"], "unit-windows-nextest-archive")
 
@@ -2771,10 +2771,8 @@ class UnitShardPartitionCountTests(unittest.TestCase):
 
     # (libtest shard job, job whose step runs the inventory proof)
     LANES = (
-        ("unit-linux-libtest-shard", "unit-linux-native-inputs"),
         ("unit-linux-libtest-shard", "unit-linux-inventory-proof"),
         ("unit-macos-libtest-shard", "unit-macos-inventory-proof"),
-        ("unit-windows-libtest-shard", "unit-windows-native-inputs"),
         ("unit-windows-libtest-shard", "unit-windows-inventory-proof"),
     )
 
@@ -2795,7 +2793,7 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                     job["name"],
                 )
                 gate = next(step for step in job["steps"] if "./scripts/rust-test-gate.sh" in step.get("run", ""))
-                self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], f"hash:${{{{ matrix.shard }}}}/{count}")
+                self.assertEqual(gate["env"]["AFT_NEXTEST_PARTITION"], f"time:${{{{ matrix.shard }}}}/{count}")
                 proof = next(
                     step for step in self.jobs[proof_job]["steps"]
                     if "scripts/rust-test-inventory-proof.py" in step.get("run", "")
@@ -2861,7 +2859,7 @@ class UnitShardPartitionCountTests(unittest.TestCase):
         import ast
 
         tree = ast.parse(PROOF_TEXT)
-        wanted = {"INTEGRATION_PARTITION_COUNT", "unit_partition_count", "partition_nextest_entries"}
+        wanted = {"INTEGRATION_PARTITION_COUNT", "unit_partition_count", "partition_nextest_entries", "shard_configs"}
         nodes = [
             node for node in tree.body
             if (isinstance(node, ast.FunctionDef) and node.name in wanted)
@@ -2869,9 +2867,11 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                 isinstance(target, ast.Name) and target.id in wanted for target in node.targets
             ))
         ]
-        self.assertEqual(len(nodes), 3)
+        self.assertEqual(len(nodes), 4)
         namespace = {
             "os": os,
+            "Path": Path,
+            "rust_test_shards": unittest.mock.Mock(),
             "sys": __import__("sys"),
             "NextestEntry": object,
             "run_command": lambda command: list_calls.append(command) or "",
@@ -2891,21 +2891,18 @@ class UnitShardPartitionCountTests(unittest.TestCase):
                 with unittest.mock.patch.dict(os.environ, env, clear=True):
                     count = proof["unit_partition_count"]()
                 self.assertEqual(count, expected)
-                partitions = proof["partition_nextest_entries"](["cargo", "nextest", "list", "--", "--skip", "x"], None, count)
+                configs = proof["shard_configs"]("unit", count, ["list.json"], "/configs")
+                self.assertEqual([call.args for call in proof["rust_test_shards"].write_config.call_args_list],
+                                 [("unit", shard, expected, [Path("list.json")], Path(f"/configs/unit-{shard}.toml"))
+                                  for shard in range(1, expected + 1)])
+                partitions = proof["partition_nextest_entries"](["cargo", "nextest", "list", "--", "--skip", "x"], configs)
                 self.assertEqual(len(partitions), expected)
-                self.assertEqual(
-                    [call[call.index("--partition") + 1] for call in calls],
-                    [f"hash:{shard}/{expected}" for shard in range(1, expected + 1)],
-                )
-                # The partition flag must stay ahead of the libtest `--` arguments.
-                self.assertTrue(all(call.index("--partition") < call.index("--") for call in calls))
+                self.assertEqual([call[call.index("--config-file") + 1] for call in calls], [str(path) for path in configs])
+                # The shard's configuration must stay ahead of the libtest `--` arguments.
+                self.assertTrue(all(call.index("--config-file") < call.index("--") for call in calls))
 
     def test_proof_integration_partitions_match_the_integration_shard_action(self) -> None:
-        calls: list[list[str]] = []
-        proof = self._proof_partition_functions(calls)
-        self.assertEqual(proof["INTEGRATION_PARTITION_COUNT"], 3)
-        proof["partition_nextest_entries"](["cargo", "nextest", "list"])
-        self.assertEqual([call[-1] for call in calls], ["hash:1/3", "hash:2/3", "hash:3/3"])
+        self.assertEqual(self._proof_partition_functions([])["INTEGRATION_PARTITION_COUNT"], 3)
 
     def test_proof_cargo_list_captures_stdout_separately_from_diagnostics(self) -> None:
         import ast
@@ -3071,7 +3068,7 @@ fi
             calls.append([*command])
             if bucket == "lib":
                 command += ["--", "--skip", "platform_verifier_tls_client_subprocess"]
-            proof["partition_nextest_entries"](command, None, count)
+            proof["partition_nextest_entries"](command, [Path(f"{shard}.toml") for shard in range(count)])
         self.assertEqual(len(calls), 16)
         for command in calls:
             with self.subTest(command=command):
@@ -3209,7 +3206,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
                     summary = Path(tmp) / "summary.md"
                     result = subprocess.run(
                         ["bash", "-e", "-o", "pipefail", "-c", prelude + f"exit {status}\n"],
-                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "hash:2/8"},
+                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary), "RUNNER_NAME": "test-runner", "AFT_NEXTEST_PARTITION": "time:2/8"},
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode, status, result.stderr)
@@ -3337,7 +3334,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("max-parallel: 8", libtest)
         self.assertIn("AFT_NEXTEST_ARCHIVE_BIN_FILE", libtest)
         self.assertIn("AFT_GATE_PHASES: ${{ matrix.shard == 1 && 'lib,lib-shard' || 'lib-shard' }}", libtest)
-        self.assertIn("AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8", libtest)
+        self.assertIn("AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/8", libtest)
         self.assertIn("AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}", libtest)
 
         integration = workflow_job("unit-macos-nextest")
@@ -3487,8 +3484,8 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         self.assertIn("AFT_NEXTEST_ARCHIVE_BIN_FILE", inventory)
         self.assertIn('"lib": partition_coverage_errors(lib_entries, [lib_archive_entries])', PROOF_TEXT)
         self.assertIn('"bin": partition_coverage_errors(bin_entries, [bin_archive_entries])', PROOF_TEXT)
-        self.assertIn("lib_partitions = partition_nextest_entries(\n        lib_command, {\"lib\"}, unit_partitions_total\n    )", PROOF_TEXT)
-        self.assertIn("bin_partitions = partition_nextest_entries(\n        bin_command, {\"bin\"}, unit_partitions_total\n    )", PROOF_TEXT)
+        self.assertIn('lib_partitions = partition_nextest_entries(lib_command, unit_configs, {"lib"})', PROOF_TEXT)
+        self.assertIn('bin_partitions = partition_nextest_entries(bin_command, unit_configs, {"bin"})', PROOF_TEXT)
         self.assertIn("any(unexpected_archives.values())", PROOF_TEXT)
         self.assertIn("or any(source_archive_errors)", PROOF_TEXT)
         self.assertIn("any(partition_errors)", PROOF_TEXT)

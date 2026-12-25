@@ -112,6 +112,10 @@ jobs:
         env:
           LINUX_NEXTEST_ARCHIVE: ${{ runner.temp }}/linux-nextest.tar.zst
 
+      # Every shard derives the same split from this list.
+      - name: List the archived tests for the shards
+        run: cargo nextest list --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests --profile gate -T json --cargo-quiet > "$RUNNER_TEMP/linux-nextest-inventory.json"
+
       - name: Stage the fake LSP server for archive shards
         run: python3 scripts/ci-fake-lsp-helper.py stage "$RUNNER_TEMP"
 
@@ -137,6 +141,7 @@ jobs:
             ${{ runner.temp }}/linux-nextest.tar.zst
             ${{ runner.temp }}/linux-nextest.tar.zst.size
             ${{ runner.temp }}/linux-nextest.tar.json
+            ${{ runner.temp }}/linux-nextest-inventory.json
             ${{ runner.temp }}/fake-lsp-server
           compression-level: 0
           if-no-files-found: error
@@ -182,7 +187,6 @@ jobs:
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
-          AFT_UNIT_PARTITION_COUNT: "3"
       - uses: ./.github/actions/upload-artifact-retry
         with:
           name: linux-source-inventory
@@ -273,6 +277,7 @@ jobs:
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ runner.temp }}/linux-nextest-inventory.json
           AFT_PROOF_VERIFY_INVENTORY: ${{ runner.temp }}/linux-source-inventory.json
           # Must equal the unit-linux-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "3"
@@ -362,8 +367,9 @@ jobs:
           AFT_TEST_REQUIRE_TS5: "1"
           AFT_GATE_PHASES: lib-shard
           AFT_UNIT_TEST_RUNNER: nextest
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/3
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/3
           AFT_NEXTEST_ARCHIVE_FILE: ${{ runner.temp }}/linux-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ runner.temp }}/linux-nextest-inventory.json
           NEXTEST_TEST_THREADS: num-cpus
 
   unit-linux:
@@ -429,6 +435,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_windows_probes.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
+          python3 -m unittest discover -s scripts/lib -p test_rust_test_shards.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
           python3 -m unittest discover -s scripts/lib -p test_train_result.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
@@ -941,7 +948,7 @@ jobs:
   # Build separate library, binary, and non-watcher integration archives on
   # hosted Apple Silicon runners. Limit Cargo to two concurrent jobs to reduce
   # memory pressure on these 7 GB runners. Share the archives through artifacts:
-  # eight hash partitions for lib/bin tests and three for integration tests.
+  # eight shards for lib/bin tests and three for integration tests.
   # Watcher tests stay serial; conformance and Bun tests use their own lane.
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
@@ -1310,7 +1317,7 @@ jobs:
           name: macos-watcher-inventory
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
 
-      - name: Prove split Rust test inventory and hash partitions are exact
+      - name: Prove split Rust test inventory and shards are exact
         run: python3 scripts/rust-test-inventory-proof.py
         env:
           AFT_NEXTEST_ARCHIVE_LIB_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
@@ -1566,7 +1573,9 @@ jobs:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-nextest.tar.zst
           AFT_NEXTEST_ARCHIVE_BIN_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-nextest.tar.zst
           AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/8
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-libtest-inventory.json
+          AFT_NEXTEST_INVENTORY_BIN_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/macos-bin-inventory.json
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/8
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "num-cpus"
 
@@ -1879,6 +1888,11 @@ jobs:
         env:
           WINDOWS_NEXTEST_ARCHIVE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
 
+      # Every shard derives the same split from this list.
+      - name: List the archived tests for the shards
+        run: cargo nextest list --features "$AFT_CACHE_FEATURES" --workspace --lib --bins --tests --profile gate -T json --cargo-quiet > "$AFT_CI_ARCHIVE_DIR/windows-nextest-inventory.json"
+        shell: bash
+
       - name: Stage the fake LSP server for archive shards
         if: runner.environment == 'github-hosted'
         run: python scripts/ci-fake-lsp-helper.py stage "$env:AFT_CI_ARCHIVE_DIR"
@@ -1923,6 +1937,7 @@ jobs:
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst.size
             ${{ env.AFT_CI_ARCHIVE_DIR }}/fake-lsp-server.exe
             ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.json
+            ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
           compression-level: 0
           if-no-files-found: error
 
@@ -1971,7 +1986,6 @@ jobs:
         run: python scripts/rust-test-inventory-proof.py
         env:
           AFT_PROOF_CAPTURE_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
-          AFT_UNIT_PARTITION_COUNT: "9"
           AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
       - uses: ./.github/actions/upload-artifact-retry
         with:
@@ -2015,11 +2029,12 @@ jobs:
         with:
           name: ${{ runner.arch == 'ARM64' && 'windows-arm64' || 'windows' }}-source-inventory
           path: ${{ env.AFT_CI_ARCHIVE_DIR }}
-      - name: Prove split Rust test inventory and hash partitions are exact
+      - name: Prove split Rust test inventory and shards are exact
         run: python scripts/rust-test-inventory-proof.py
         shell: pwsh
         env:
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
           AFT_PROOF_VERIFY_INVENTORY: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-source-inventory.json
           # Must equal the unit-windows-libtest-shard matrix size.
           AFT_UNIT_PARTITION_COUNT: "9"
@@ -2098,7 +2113,8 @@ jobs:
           AFT_GATE_PHASES: lib-shard
           AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest.tar.zst
           AFT_NEXTEST_SUBC_SPLIT_IN_UNIT_SHARDS: "1"
-          AFT_NEXTEST_PARTITION: hash:${{ matrix.shard }}/9
+          AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR }}/windows-nextest-inventory.json
+          AFT_NEXTEST_PARTITION: time:${{ matrix.shard }}/9
           AFT_GATE_SKIP_RELEASE_STORM: "1"
           NEXTEST_TEST_THREADS: "4"
 

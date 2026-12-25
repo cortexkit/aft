@@ -1,11 +1,11 @@
 name: Rust integration shard
-description: Run one hash partition of the platform's nextest archive
+description: Run one shard of the platform's nextest archive
 inputs:
   platform:
     description: Archive platform (linux, macos, or windows)
     required: true
   shard:
-    description: Hash partition number (1, 2, or 3)
+    description: Shard number (1, 2, or 3)
     required: true
 runs:
   using: composite
@@ -108,7 +108,8 @@ runs:
         AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/${{ inputs.platform }}-nextest.tar.zst
         # Restore helper binaries to the compile-time checkout paths in the archive.
         AFT_NEXTEST_EXTRACT_TO: ${{ github.workspace }}
-        AFT_NEXTEST_PARTITION: hash:${{ inputs.shard }}/3
+        AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/${{ inputs.platform == 'macos' && 'macos-integration' || 'linux-nextest' }}-inventory.json
+        AFT_NEXTEST_PARTITION: time:${{ inputs.shard }}/3
         AFT_GATE_SKIP_RELEASE_STORM: "1"
         AFT_CAPTURE_CRASH_DIAGNOSTICS: ${{ inputs.shard == '2' && '1' || '0' }}
 
@@ -126,7 +127,8 @@ runs:
         NEXTEST_TEST_THREADS: "4"
         AFT_GATE_PHASES: nextest
         AFT_NEXTEST_ARCHIVE_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/windows-nextest.tar.zst
-        AFT_NEXTEST_PARTITION: hash:${{ inputs.shard }}/3
+        AFT_NEXTEST_INVENTORY_FILE: ${{ env.AFT_CI_ARCHIVE_DIR || runner.temp }}/windows-nextest-inventory.json
+        AFT_NEXTEST_PARTITION: time:${{ inputs.shard }}/3
         AFT_GATE_SKIP_RELEASE_STORM: "1"
 
     - name: Save TypeScript test servers on main
