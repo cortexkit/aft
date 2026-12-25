@@ -2213,8 +2213,14 @@ pub struct Resolver<'a> {
 /// - [`dependency::type_name`]: a named type, receiver target or import binding;
 ///   the reserved name `@default` denotes the default export;
 /// - [`dependency::field`] and [`dependency::return_hint`]: a named field or return type;
+/// - [`dependency::owned_method`]: the methods of that name a type owns,
+///   whichever files of that language declare them;
+/// - [`dependency::dispatched_method`]: the methods of that name in files of
+///   that language that implement or extend a type;
 /// - [`dependency::method`]: methods of that name in files of that language,
-///   and their Go packages; Go also reads complete candidate method sets;
+///   and their Go packages. Recorded for C++, whose methods are matched by the
+///   end of their scoped names, and for a call through a Go interface, which
+///   also reads complete candidate method sets;
 /// - [`dependency::unknown`]: which methods of that name in files of that
 ///   language an interface or a trait may lead to, and whether there is any
 ///   method of that name;
@@ -2227,6 +2233,12 @@ pub mod dependency {
     }
     pub fn method(language: &str, name: &str) -> String {
         format!("m:{language}\t{name}")
+    }
+    pub fn owned_method(language: &str, file: &str, ty: &str, name: &str) -> String {
+        format!("mo:{language}\t{file}\t{ty}\t{name}")
+    }
+    pub fn dispatched_method(language: &str, file: &str, ty: &str, name: &str) -> String {
+        format!("ms:{language}\t{file}\t{ty}\t{name}")
     }
     pub fn unknown(language: &str, name: &str) -> String {
         format!("u:{language}\t{name}")
@@ -2702,7 +2714,7 @@ impl<'a> Resolver<'a> {
     test_support_visibility! {
     fn methods(&self, file: &str, owner: &str, name: &str, associated: bool) -> Vec<Target> {
         let language = self.known_file(file).language();
-        self.depend(dependency::method(language, name));
+        self.depend(dependency::owned_method(language, file, owner, name));
         let rows = self.methods_named(name);
         let shapes = Shapes::of(language, associated, Shapes::NotStatic);
         self.owned_rows(&rows, language, shapes, file, owner)
@@ -3069,13 +3081,13 @@ impl<'a> Resolver<'a> {
         let associated = self.associated_site(file, site.ordinal);
         let mut inherent = BTreeMap::new();
         let mut traits = BTreeMap::new();
-        self.depend(dependency::method("rust", member));
+        self.depend(dependency::owned_method("rust", &type_file, &ty, member));
         let rows = self.methods_named(member);
         for (row, scoped_owner) in self.scoped_rows(&rows, associated, &type_file, &ty) {
             let (candidate, _, method) = &rows[row];
             let mut scoped = scoped_receiver.is_some() || scoped_owner;
             let targets = if let Some(trait_name) = &method.trait_name {
-                let declared = self.row_scope(candidate, trait_name);
+                let declared = self.scope_lookup(candidate, trait_name);
                 let Some((trait_file, declaration, interface)) = &declared.found else {
                     continue;
                 };
@@ -3176,13 +3188,14 @@ impl<'a> Resolver<'a> {
         };
         let associated = parse.language == "rust" && self.associated_site(file, site.ordinal);
         let mut exact = self.nearest(&type_file, ty, member, &mut BTreeSet::new(), associated);
+        // Looking for the exact methods recorded each type it visited, which
+        // covers every row read below by its file and symbol.
         let rows = self.methods_named(member);
         if parse.language == "rust" {
             // An older method shape may not distinguish an instance method from
             // an associated function. Keep it live without an exact edge.
             if !associated
                 && exact.iter().any(|target| {
-                    self.depend(dependency::file(&target.file));
                     rows.first(&target.file, &target.symbol)
                         .is_some_and(|method| rust_receiver_shape(&method.shape).is_none())
                 })
@@ -3214,7 +3227,6 @@ impl<'a> Resolver<'a> {
                     .collect();
             } else if !ty.interface {
                 exact.retain(|target| {
-                    self.depend(dependency::file(&target.file));
                     let Some(method) = rows.first(&target.file, &target.symbol) else {
                         return false;
                     };
@@ -3228,7 +3240,7 @@ impl<'a> Resolver<'a> {
                     {
                         return true;
                     }
-                    let trait_type = self.row_type(&target.file, trait_name);
+                    let trait_type = self.type_lookup(&target.file, trait_name);
                     let Some(declaration) = &trait_type.found else {
                         return false;
                     };
@@ -3267,7 +3279,11 @@ impl<'a> Resolver<'a> {
             // Go compares whole method sets, which the methods of one name do
             // not hold.
             let mut required = None;
-            self.depend(dependency::method(&parse.language, member));
+            self.depend(if parse.language == "go" {
+                dependency::method("go", member)
+            } else {
+                dependency::dispatched_method(&parse.language, &type_file, &ty.name, member)
+            });
             let shapes = Shapes::of(&parse.language, associated, Shapes::Instance);
             let implementers = self.dispatched_rows(
                 &rows,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::callgraph_store::join::dispatch::declared::ChangedRows;
 use crate::callgraph_store::method_call_facts::FileFacts;
 
 fn blob(source: &str, language: &str) -> ParseBlob {
@@ -419,13 +420,16 @@ fn name_keys_method_groups_keep_owner_type_dependencies_without_file_fanout() {
     for (name, new) in [("run", &changed), ("absent", &added)] {
         resolver.methods("provider.ts", "A", name, false);
         let reads = resolver.take_dependencies();
-        covered(
+        let key = dependency::owned_method("typescript", "provider.ts", "A", name);
+        assert!(reads.contains(&key), "{reads:?}");
+        let new = Resolver::new(BTreeMap::from([("provider.ts".into(), new)]));
+        let mut rows = ChangedRows::default();
+        rows.add(
             "provider.ts",
-            &old,
-            new,
-            &reads,
-            dependency::method("typescript", name),
+            resolver.declared_methods("provider.ts").as_ref(),
+            new.declared_methods("provider.ts").as_ref(),
         );
+        assert_eq!(rows.keys, BTreeSet::from([key]));
     }
 }
 
@@ -538,6 +542,8 @@ fn name_keys_no_key_a_call_records_looks_like_one_a_row_records() {
     for key in [
         dependency::file(hostile),
         dependency::method(hostile, hostile),
+        dependency::owned_method(hostile, hostile, hostile, hostile),
+        dependency::dispatched_method(hostile, hostile, hostile, hostile),
         dependency::unknown(hostile, hostile),
         dependency::type_name(hostile, hostile),
         dependency::field(hostile, hostile, hostile),

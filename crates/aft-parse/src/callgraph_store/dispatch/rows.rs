@@ -18,16 +18,19 @@
 //! the rows of one method name and indexes them by the types they lead to,
 //! so a rule finds its methods without going through all of that name.
 //!
-//! Every lookup keeps the dependency keys it recorded. A calling file still
-//! records the keys of each candidate a rule considers, so an index also
-//! holds the keys of all its rows together, as one shared [`KeyLists`].
+//! Every lookup keeps the dependency keys it recorded, which the declaring
+//! file stores with its rows ([`super::declared`]). A calling file records the
+//! types it asked for methods of a name, not those keys. Only a call through
+//! a Go interface compares whole method sets, which rows do not hold: it
+//! records the keys of each candidate, kept together as one shared
+//! [`KeyLists`].
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::{
-    rust_receiver_shape, view::MethodGroup, MethodHint, Protected, Resolution, Resolver, Target,
-    TypeHint,
+    dependency, rust_receiver_shape, view::MethodGroup, MethodHint, Protected, Resolution,
+    Resolver, Target, TypeHint,
 };
 
 /// The keys one lookup recorded.
@@ -241,10 +244,7 @@ impl Shapes {
 }
 
 /// Rows by the type they belong to.
-struct Owned<L> {
-    keys: Arc<KeyLists>,
-    by_type: Indexed<OwnedRow<L>>,
-}
+type Owned<L> = Indexed<OwnedRow<L>>;
 
 struct OwnedRow<L> {
     owner: L,
@@ -254,15 +254,6 @@ struct OwnedRow<L> {
 impl<L: LeadsTo> LeadsTo for OwnedRow<L> {
     fn leads_to(&self) -> Option<(&str, &str, u64)> {
         self.owner.leads_to()
-    }
-}
-
-impl<L: LeadsTo> Owned<L> {
-    fn of(rows: Vec<OwnedRow<L>>, keys: impl Fn(&L) -> &Keys) -> Self {
-        Self {
-            keys: KeyLists::of(rows.iter().map(|row| keys(&row.owner))),
-            by_type: Indexed::of(rows.into_iter()),
-        }
     }
 }
 
@@ -482,7 +473,7 @@ impl<'a> Resolver<'a> {
 
     /// [`Resolver::project_type`] for a name in a file declaring methods or
     /// bases, without recording its keys.
-    fn type_lookup(&self, file: &str, name: &str) -> Arc<TypeLookup> {
+    pub(super) fn type_lookup(&self, file: &str, name: &str) -> Arc<TypeLookup> {
         self.kept_lookup(
             file,
             name,
@@ -528,7 +519,7 @@ impl<'a> Resolver<'a> {
         lookup
     }
 
-    fn scope_lookup(&self, file: &str, name: &str) -> Arc<ScopeLookup> {
+    pub(super) fn scope_lookup(&self, file: &str, name: &str) -> Arc<ScopeLookup> {
         self.kept_lookup(
             file,
             name,
@@ -605,7 +596,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The rows of `rows` in `language` with one of `shapes` whose owner is
-    /// the type `owner` of `file`, recording what every owner lookup read.
+    /// the type `owner` of `file`.
     pub(super) fn owned_rows(
         &self,
         rows: &NamedRows<'a>,
@@ -622,18 +613,15 @@ impl<'a> Resolver<'a> {
                     owner: self.type_lookup(file, &method.owner),
                     row,
                 });
-            Owned::of(rows.collect(), |owner| &owner.keys)
+            Indexed::of(rows)
         });
-        self.recorded
-            .borrow_mut()
-            .insert_lists(&owned.keys, BTreeSet::new());
-        let rows = owned.by_type.at(file, owner);
+        let rows = owned.at(file, owner);
         rows.map(|each| each.row).collect()
     }
 
     /// The Rust rows with a body, associated functions or not, whose owner is
     /// `owner` of `file` by scope or else by type, each with whether the
-    /// scope says so. Records what every owner lookup read.
+    /// scope says so.
     pub(super) fn scoped_rows(
         &self,
         rows: &NamedRows<'a>,
@@ -651,20 +639,17 @@ impl<'a> Resolver<'a> {
                     owner: self.scope_lookup(file, &method.owner),
                     row,
                 });
-            Owned::of(rows.collect(), |owner| &owner.keys)
+            Indexed::of(rows)
         });
-        self.recorded
-            .borrow_mut()
-            .insert_lists(&owned.keys, BTreeSet::new());
-        let rows = owned.by_type.at(file, owner);
+        let rows = owned.at(file, owner);
         rows.map(|each| (each.row, each.owner.scoped)).collect()
     }
 
     /// The rows of `rows` in `language` with one of `shapes` that implement
     /// or extend the type `base` of `file`: through their trait, or because
     /// it is above the type their file declares. `also` may add one that
-    /// does neither. Records what looking for the type read, which for a row
-    /// that leads to it ends there.
+    /// does neither. For Go records what looking for the type read, which for
+    /// a row that leads to it ends there.
     pub(super) fn dispatched_rows(
         &self,
         rows: &NamedRows<'a>,
@@ -678,19 +663,9 @@ impl<'a> Resolver<'a> {
             self.dispatched(rows, language, shapes)
         });
         let reached = dispatched.reached.at(file, base).collect::<Vec<_>>();
-        let mut unread = BTreeMap::<usize, u32>::new();
-        for hit in &reached {
-            let stages = dispatched.rows[hit.dispatched].stages();
-            let later = stages.skip(hit.stage + 1).flatten();
-            for (list, _) in later.filter_map(|keys| dispatched.keys.position(keys)) {
-                *unread.entry(list).or_default() += 1;
-            }
+        if language == "go" {
+            self.record_candidates(&dispatched, &reached);
         }
-        // Another row may have read the same list.
-        unread.retain(|list, count| dispatched.keys.0[*list].1 == *count);
-        self.recorded
-            .borrow_mut()
-            .insert_lists(&dispatched.keys, unread.into_keys().collect());
         let mut reached = reached.iter().map(|hit| hit.dispatched).peekable();
         dispatched
             .rows
@@ -704,6 +679,24 @@ impl<'a> Resolver<'a> {
             })
             .map(|(_, each)| each.row)
             .collect()
+    }
+
+    /// Records what each row of `dispatched` read to find out whether it
+    /// leads to a type, given those that do.
+    fn record_candidates(&self, dispatched: &Dispatched, reached: &[&Reached]) {
+        let mut unread = BTreeMap::<usize, u32>::new();
+        for hit in reached {
+            let stages = dispatched.rows[hit.dispatched].stages();
+            let later = stages.skip(hit.stage + 1).flatten();
+            for (list, _) in later.filter_map(|keys| dispatched.keys.position(keys)) {
+                *unread.entry(list).or_default() += 1;
+            }
+        }
+        // Another row may have read the same list.
+        unread.retain(|list, count| dispatched.keys.0[*list].1 == *count);
+        self.recorded
+            .borrow_mut()
+            .insert_lists(&dispatched.keys, unread.into_keys().collect());
     }
 
     fn dispatched(&self, rows: &NamedRows<'a>, language: &str, shapes: Shapes) -> Dispatched {
@@ -753,7 +746,7 @@ impl<'a> Resolver<'a> {
     /// method of that name in `language` is protected, and those an interface
     /// or a trait may lead to are targets.
     pub(super) fn unknown(&self, language: &str, member: &str) -> Resolution {
-            self.depend(super::dependency::unknown(language, member));
+            self.depend(dependency::unknown(language, member));
             let rows = self.methods_named(member);
             let any = rows.in_language(language).next().is_some();
             let mut targets = BTreeSet::new();
@@ -803,7 +796,7 @@ impl<'a> Resolver<'a> {
         member: &str,
         method: &MethodHint,
     ) -> bool {
-        self.depend(super::dependency::file(file));
+        self.depend(dependency::file(file));
         method.trait_name.is_some()
             || self
                 .row_type(file, &method.owner)

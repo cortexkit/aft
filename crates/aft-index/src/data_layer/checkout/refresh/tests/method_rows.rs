@@ -717,3 +717,81 @@ fn a_file_whose_earlier_rows_cannot_be_read_leads_to_a_whole_build() {
         assert_like_a_whole_build(&checkout, root.path());
     }
 }
+
+/// A call on a value of known type is resolved again for the methods of the
+/// types it visits, whatever other types declare under the name.
+#[test]
+fn a_method_of_an_unrelated_type_touches_no_typed_caller() {
+    let stats = Case {
+        same: &[
+            (
+                "a.ts",
+                "export class Base {\n  run() {}\n}\nexport class A extends Base {}\n",
+            ),
+            (
+                "use_a.ts",
+                "import { A } from './a';\nexport function useA(a: A) {\n  a.run();\n}\n",
+            ),
+            (
+                "use_b.ts",
+                "import { B } from './b';\nexport function useB(b: B) {\n  b.run();\n}\n",
+            ),
+        ],
+        before: &[("b.ts", "export class B {}\n")],
+        after: &[("b.ts", "export class B {\n  run() {}\n}\n")],
+        caller: "use_b.ts",
+        member: "run",
+        finds: [&[], &["b.ts B::run exact"]],
+    }
+    .check();
+    for stats in stats {
+        assert_eq!(
+            stats.touched,
+            BTreeSet::from(["b.ts".to_string(), "use_b.ts".to_string()]),
+            "{stats:?}"
+        );
+    }
+}
+
+/// A method of a new subtype reaches calls through any type above it, and no
+/// others.
+#[test]
+fn a_subtype_in_a_new_file_reaches_calls_through_the_types_above_it() {
+    let stats = Case {
+        same: &[
+            ("root.ts", "export interface Root {\n  run(): void;\n}\n"),
+            (
+                "middle.ts",
+                "import { Root } from './root';\nexport class Middle implements Root {}\n",
+            ),
+            ("other.ts", "export interface Other {\n  run(): void;\n}\n"),
+            (
+                "caller.ts",
+                "import { Root } from './root';\nexport function go(r: Root) {\n  r.run();\n}\n",
+            ),
+            (
+                "else.ts",
+                "import { Other } from './other';\nexport function go(o: Other) {\n  o.run();\n}\n",
+            ),
+        ],
+        before: &[],
+        after: &[(
+            "leaf.ts",
+            "import { Middle } from './middle';\nexport class Leaf extends Middle {\n  run() {}\n}\n",
+        )],
+        caller: "caller.ts",
+        member: "run",
+        finds: [
+            &["root.ts Root::run exact"],
+            &["leaf.ts Leaf::run dispatch", "root.ts Root::run exact"],
+        ],
+    }
+    .check();
+    for stats in stats {
+        assert_eq!(
+            stats.touched,
+            BTreeSet::from(["caller.ts".to_string(), "leaf.ts".to_string()]),
+            "{stats:?}"
+        );
+    }
+}

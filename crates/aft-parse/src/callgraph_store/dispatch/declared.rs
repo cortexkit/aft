@@ -52,7 +52,7 @@ pub struct OwnerRow {
     pub above: BTreeSet<At>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct TraitRow {
     /// As the file spells it.
     pub name: String,
@@ -143,8 +143,96 @@ impl ChangedRows {
             if abstract_symbols(old) != abstract_symbols(new) {
                 self.keys.insert(dependency::unknown(language, name));
             }
+            for (file, ty) in changed_types(&by_owner(file, old), &by_owner(file, new)) {
+                self.keys
+                    .insert(dependency::owned_method(language, file, ty, name));
+            }
+            for (file, ty) in changed_types(&by_base(old), &by_base(new)) {
+                self.keys
+                    .insert(dependency::dispatched_method(language, file, ty, name));
+            }
         }
     }
+}
+
+/// What the rules read of a method they found by its owner, or by its file
+/// and symbol.
+type Facts<'r> = (
+    &'r str,
+    &'r str,
+    bool,
+    (&'r str, &'r Option<At>, &'r Option<At>),
+    Option<&'r TraitRow>,
+);
+
+fn facts<'r>(
+    (row, owner, trait_name): &(&'r MethodRow, &'r OwnerRow, Option<&'r TraitRow>),
+) -> Facts<'r> {
+    (
+        &row.symbol,
+        &row.shape,
+        row.has_body,
+        (&owner.name, &owner.found, &owner.scoped),
+        *trait_name,
+    )
+}
+
+/// A type by its file and name.
+type AtRef<'r> = (&'r str, &'r str);
+
+/// `file`'s `rows` by the types that own them: by the owner's name as a type,
+/// in the file's Rust scope, or as written of a type in the same file. Each
+/// with the first row of its symbol, which a rule may read in its place.
+fn by_owner<'r>(
+    file: &'r str,
+    rows: Option<&Named<'r>>,
+) -> BTreeMap<AtRef<'r>, BTreeSet<(Facts<'r>, Facts<'r>)>> {
+    let mut types = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut firsts = BTreeMap::new();
+    for each in rows.into_iter().flatten() {
+        let (row, owner, _) = each;
+        let own = facts(each);
+        let first = *firsts.entry(row.symbol.as_str()).or_insert(own);
+        let named = [&owner.found, &owner.scoped].into_iter().flatten();
+        let named = named.map(|(file, name)| (file.as_str(), name.as_str()));
+        for ty in named.chain([(file, owner.name.as_str())]) {
+            types.entry(ty).or_default().insert((own, first));
+        }
+    }
+    types
+}
+
+/// `rows` by the types they implement or extend, each with what a call
+/// through such a type reads of it: its symbol, shape and written owner.
+fn by_base<'r>(
+    rows: Option<&Named<'r>>,
+) -> BTreeMap<AtRef<'r>, BTreeSet<(&'r str, &'r str, &'r str)>> {
+    let mut types = BTreeMap::<_, BTreeSet<_>>::new();
+    for (row, owner, trait_name) in rows.into_iter().flatten() {
+        let traits = trait_name
+            .iter()
+            .flat_map(|each| [&each.found, &each.scoped]);
+        let traits = traits.flatten().map(|(file, name, _)| (file, name));
+        let above = owner.above.iter().map(|(file, name)| (file, name));
+        for (file, name) in traits.chain(above) {
+            let ty = (file.as_str(), name.as_str());
+            let read = (row.symbol.as_str(), row.shape.as_str(), owner.name.as_str());
+            types.entry(ty).or_default().insert(read);
+        }
+    }
+    types
+}
+
+/// The types whose rows differ.
+fn changed_types<'r, T: PartialEq>(
+    old: &BTreeMap<AtRef<'r>, T>,
+    new: &BTreeMap<AtRef<'r>, T>,
+) -> BTreeSet<AtRef<'r>> {
+    let types = old.keys().chain(new.keys());
+    types
+        .filter(|ty| old.get(*ty) != new.get(*ty))
+        .copied()
+        .collect()
 }
 
 /// Whether two files' rows of one name are the same, whatever their tables'
@@ -259,3 +347,84 @@ aft_store::heap_bytes_of_fields!(TraitRow {
     found,
     scoped,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One row `run` per (symbol, shape, owner found), all written `Own`.
+    fn declared(rows: &[(&str, &str, &str)]) -> DeclaredMethods {
+        DeclaredMethods {
+            language: "rust".into(),
+            rows: rows
+                .iter()
+                .enumerate()
+                .map(|(owner, (symbol, shape, _))| MethodRow {
+                    name: "run".into(),
+                    symbol: (*symbol).into(),
+                    shape: (*shape).into(),
+                    has_body: true,
+                    owner,
+                    trait_name: None,
+                    is_abstract: false,
+                })
+                .collect(),
+            owners: rows
+                .iter()
+                .map(|(.., found)| OwnerRow {
+                    name: "Own".into(),
+                    found: Some(("t.rs".into(), (*found).into())),
+                    scoped: None,
+                    above: BTreeSet::new(),
+                })
+                .collect(),
+            ..DeclaredMethods::default()
+        }
+    }
+
+    fn keys(old: &DeclaredMethods, new: &DeclaredMethods) -> BTreeSet<String> {
+        let mut changed = ChangedRows::default();
+        changed.add("m.rs", Some(old), Some(new));
+        changed.keys
+    }
+
+    fn owned(file: &str, ty: &str) -> String {
+        dependency::owned_method("rust", file, ty, "run")
+    }
+
+    /// A rule that finds a method by its owner may read the shape of the first
+    /// method with the same symbol instead, whoever owns that one.
+    #[test]
+    fn a_changed_first_method_of_a_symbol_reaches_the_owners_of_the_others() {
+        let old = declared(&[("Own::run", "(&self)", "A"), ("Own::run", "(&self)", "B")]);
+        let new = declared(&[("Own::run", "()", "A"), ("Own::run", "(&self)", "B")]);
+        assert_eq!(
+            keys(&old, &new),
+            BTreeSet::from([owned("t.rs", "A"), owned("t.rs", "B"), owned("m.rs", "Own")])
+        );
+        // The second is nobody's first.
+        let new = declared(&[("Own::run", "(&self)", "A"), ("Own::run", "()", "B")]);
+        assert_eq!(
+            keys(&old, &new),
+            BTreeSet::from([owned("t.rs", "B"), owned("m.rs", "Own")])
+        );
+    }
+
+    #[test]
+    fn the_order_of_unrelated_methods_and_of_the_tables_reaches_nobody() {
+        let old = declared(&[("A::run", "(&self)", "A"), ("B::run", "()", "B")]);
+        let new = declared(&[("B::run", "()", "B"), ("A::run", "(&self)", "A")]);
+        assert_eq!(keys(&old, &new), BTreeSet::new());
+    }
+
+    #[test]
+    fn a_new_type_above_reaches_calls_through_that_type_alone() {
+        let old = declared(&[("A::run", "(&self)", "A")]);
+        let mut new = old.clone();
+        new.owners[0].above = [("b.rs".to_string(), "Base".to_string())].into();
+        assert_eq!(
+            keys(&old, &new),
+            BTreeSet::from([dependency::dispatched_method("rust", "b.rs", "Base", "run")])
+        );
+    }
+}

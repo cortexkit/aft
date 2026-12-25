@@ -990,7 +990,6 @@ impl LiveCheckout {
                 ]
                 .iter()
                 .flat_map(|language| {
-                    use crate::callgraph_store::join::dispatch::dependency;
                     [
                         dependency::method(language, name),
                         dependency::unknown(language, name),
