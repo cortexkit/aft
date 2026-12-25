@@ -8,6 +8,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
+
 use super::edit_symbol::{defined_in_another_file, display_from_root};
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -265,7 +268,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             captures.insert(source_path.to_path_buf(), capture);
             source
         }
-        Ok(None) => match std::fs::read_to_string(source_path) {
+        Ok(None) => match call_places::read_to_string(source_path) {
             Ok(source) => source,
             Err(error) => {
                 return Response::error(&req.id, "file_not_found", format!("{}: {}", file, error));
@@ -352,7 +355,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 captures.insert(dest_path.to_path_buf(), capture);
                 content
             }
-            Ok(None) => match std::fs::read_to_string(dest_path) {
+            Ok(None) => match call_places::read_to_string(dest_path) {
                 Ok(content) => content,
                 Err(error) => return Response::error(&req.id, "io_error", error.to_string()),
             },
@@ -430,7 +433,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         let (consumer_content, consumer_capture) =
             match CapturedRegularFile::read_text(consumer_file) {
                 Ok(Some((capture, content))) => (content, Some(capture)),
-                Ok(None) => match std::fs::read_to_string(consumer_file) {
+                Ok(None) => match call_places::read_to_string(consumer_file) {
                     Ok(content) => (content, None),
                     Err(_) => continue,
                 },
@@ -618,7 +621,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             );
         }
         Ok(wr) => {
-            if let Ok(final_content) = std::fs::read_to_string(source_path) {
+            if let Ok(final_content) = call_places::read_to_string(source_path) {
                 ctx.lsp_notify_file_changed(source_path, &final_content);
             }
 
@@ -682,7 +685,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
             );
         }
         Ok(wr) => {
-            if let Ok(final_content) = std::fs::read_to_string(dest_path) {
+            if let Ok(final_content) = call_places::read_to_string(dest_path) {
                 ctx.lsp_notify_file_changed(dest_path, &final_content);
             }
 
@@ -751,7 +754,7 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
                 );
             }
             Ok(wr) => {
-                if let Ok(final_content) = std::fs::read_to_string(&path) {
+                if let Ok(final_content) = call_places::read_to_string(&path) {
                     ctx.lsp_notify_file_changed(path, &final_content);
                 }
 
@@ -2934,7 +2937,7 @@ fn cleanup_new_files(
     outcome: &mut super::rollback_outcome::RollbackOutcome,
 ) {
     for path in new_files {
-        let result = match std::fs::remove_file(path) {
+        let result = match HeldEntry::of(path).and_then(|entry| entry.remove_file()) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             result => result,
         };

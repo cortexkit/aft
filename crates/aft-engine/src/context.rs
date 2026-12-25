@@ -1496,6 +1496,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod judged_paths;
 mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
@@ -7830,21 +7831,6 @@ impl AppContext {
         self.validate_path_with_artifact_session(req_id, path, None, ReadPathPurpose::File, true)
     }
 
-    /// Validate a write location without following its final path component.
-    ///
-    /// Checkpoint creation and restore use this mode because the final component
-    /// is the object being preserved or replaced. Following a symlink there would
-    /// authorize its target and change the stored snapshot key. Every ancestor is
-    /// still resolved so a symlinked parent cannot escape the project root.
-    pub fn validate_write_location(
-        &self,
-        req_id: &str,
-        path: &Path,
-    ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.authorize_write_location(req_id, path)
-            .map(|(location, _)| location)
-    }
-
     /// [`AppContext::validate_write_location`], also returning the identity
     /// the access policy judged: the canonical parent plus the final
     /// component as spelled. A caller that holds the parent directory open
@@ -8552,18 +8538,17 @@ impl AppContext {
             }
         }
         match decision {
-            AccessDecision::Allow => {
-                crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
-            }
+            AccessDecision::Allow => self.admit_checked_path(
+                req_id,
+                (resolved, identity),
+                &policy,
+                (operation, preserve_final),
+                purpose,
+            ),
             AccessDecision::Ask => {
                 if !allow_approval {
                     return self.check_existing_member_grant(req_id, original, identity, purpose);
                 }
-                let operation = if preserve_final {
-                    AccessOperation::Write
-                } else {
-                    operation
-                };
                 let read = (operation == AccessOperation::Read
                     && !matches!(purpose, ReadPathPurpose::Revision))
                 .then_some(ReadAsk {
@@ -8571,7 +8556,13 @@ impl AppContext {
                     search_tool,
                 });
                 self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
-                crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
+                self.admit_checked_path(
+                    req_id,
+                    (resolved, identity),
+                    &policy,
+                    (operation, preserve_final),
+                    purpose,
+                )
             }
             AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(
                 req_id,

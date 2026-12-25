@@ -372,7 +372,7 @@ pub fn handle_extract_function(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    if let Ok(final_content) = std::fs::read_to_string(&path) {
+    if let Ok(final_content) = aft_base::call_places::read_to_string(&path) {
         write_result.lsp_outcome = ctx.lsp_post_write(&path, &final_content, &req.params);
     }
 

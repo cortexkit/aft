@@ -1,0 +1,398 @@
+//! A folder that is replaced by a link after a tool checked its path. The tool
+//! must not change what the link leads to.
+use super::*;
+use aft_base::call_places::test_hook::{before, is_waiting, Step};
+use aft_engine::protocol::{RawRequest, Response};
+use aft_engine::test_bridge::search_misc::BackupStoreTestExt as _;
+
+const SECRET: &str = "def SECRET_NAME():\n    return 'SECRET'\n";
+const HARMLESS: &str = "def harmless():\n    return 'before'\n";
+
+fn call(ctx: &AppContext, route: &RouteIdentity, command: &str, mut params: Value) -> Response {
+    use aft_tools::commands as c;
+    let _io = crate::fixture_io::enter();
+    params["id"] = json!("replaced");
+    params["command"] = json!(command);
+    params["session_id"] = json!(route.session);
+    let req: RawRequest = serde_json::from_value(params).unwrap();
+    call_policy::with_tool_call_policy(
+        ctx,
+        route,
+        "replaced",
+        ask_route(route),
+        route.trust,
+        command,
+        json!({}),
+        |_| match command {
+            "read" => c::read::handle_read(&req, ctx),
+            "grep" => c::grep::handle_grep(&req, ctx),
+            "outline" => c::outline::handle_outline(&req, ctx),
+            "zoom" => c::zoom::handle_zoom(&req, ctx),
+            "ast_search" => c::ast_search::handle_ast_search(&req, ctx),
+            "ast_replace" => c::ast_replace::handle_ast_replace(&req, ctx),
+            "write" => c::write::handle_write(&req, ctx),
+            "edit_match" => c::edit_match::handle_edit_match(&req, ctx),
+            "hashline_edit" => c::hashline::handle_edit(&req, ctx),
+            "apply_patch" => c::apply_patch::handle_apply_patch(&req, ctx),
+            "move_file" => c::move_file::handle_move_file(&req, ctx),
+            "delete_file" => c::delete_file::handle_delete_file(&req, ctx),
+            "undo" => c::undo::handle_undo(&req, ctx),
+            "checkpoint" => c::checkpoint::handle_checkpoint(&req, ctx),
+            "restore_checkpoint" => c::restore_checkpoint::handle_restore_checkpoint(&req, ctx),
+            other => panic!("{other}"),
+        },
+        |outer| outer.unwrap_or_else(|response| response),
+    )
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    ctx: AppContext,
+    worker: RouteIdentity,
+    _temp: Box<dyn std::any::Any>,
+}
+
+impl Fixture {
+    /// A worker that may use its checkout only. Outside it lies a folder with
+    /// a file of the same name as the one in the checkout.
+    fn new() -> Self {
+        let (dir, ctx, _, worker) = default_fixture();
+        let temp = aft_engine::access_policy::temp::override_roots_for_test(Vec::new());
+        ctx.update_config(|config| config.project_root = Some(worker.project_root.clone()));
+        set_outside(&ctx, OutsideProject::Refuse);
+        ctx.backup().lock().permit_temp_path_snapshots_for_test();
+        let f = Self {
+            dir,
+            ctx,
+            worker,
+            _temp: Box::new(temp),
+        };
+        std::fs::create_dir(f.outside()).unwrap();
+        std::fs::write(f.outside().join("file.py"), SECRET).unwrap();
+        std::fs::create_dir(f.folder()).unwrap();
+        std::fs::write(f.file(), HARMLESS).unwrap();
+        f
+    }
+
+    fn outside(&self) -> PathBuf {
+        policy_path(self.dir.path()).join("outside")
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.worker.project_root.join("folder")
+    }
+
+    fn file(&self) -> PathBuf {
+        self.folder().join("file.py")
+    }
+
+    /// Where the checkout's own folder is while a link stands in its place.
+    fn kept(&self) -> PathBuf {
+        self.worker.project_root.join("kept")
+    }
+
+    fn call(&self, command: &str, params: Value) -> Response {
+        call(&self.ctx, &self.worker, command, params)
+    }
+
+    /// Call a tool and replace the folder right before the tool does `step`
+    /// with `path`.
+    fn call_while_replacing(&self, step: Step, path: &Path, tool: &str, params: Value) -> Response {
+        let (folder, kept, outside) = (self.folder(), self.kept(), self.outside());
+        before(step, path, move || {
+            std::fs::rename(&folder, &kept).unwrap();
+            std::os::unix::fs::symlink(&outside, &folder).unwrap();
+        });
+        let reply = self.call(tool, params);
+        assert!(!is_waiting(step, path), "{tool} never got there: {reply:?}");
+        self.assert_outside_unchanged(tool);
+        reply
+    }
+
+    fn assert_outside_unchanged(&self, tool: &str) {
+        let names = std::fs::read_dir(self.outside())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["file.py"], "{tool}");
+        assert_eq!(
+            std::fs::read_to_string(self.outside().join("file.py")).unwrap(),
+            SECRET,
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn a_replaced_folder_never_leads_a_writing_tool_out() {
+    let patch =
+        |body: String| json!({"patch_text": format!("*** Begin Patch\n{body}\n*** End Patch")});
+    type Request = Box<dyn Fn(&Fixture) -> (PathBuf, Value)>;
+    let tools: Vec<(&str, Request)> = vec![
+        (
+            "write",
+            Box::new(|f| (f.file(), json!({"file": f.file(), "content": "PLANTED\n"}))),
+        ),
+        (
+            "write",
+            Box::new(|f| {
+                let file = f.folder().join("planted.txt");
+                (file.clone(), json!({"file": file, "content": "PLANTED\n"}))
+            }),
+        ),
+        (
+            "write",
+            Box::new(|f| {
+                let file = f.folder().join("new/deeper/planted.txt");
+                (file.clone(), json!({"file": file, "content": "PLANTED\n"}))
+            }),
+        ),
+        (
+            "edit_match",
+            Box::new(|f| {
+                (
+                    f.file(),
+                    json!({"file": f.file(), "match": "before", "replacement": "PLANTED"}),
+                )
+            }),
+        ),
+        (
+            "edit_match",
+            Box::new(|f| {
+                (
+                    f.file(),
+                    json!({"file": f.file(), "op": "append", "append_content": "PLANTED\n"}),
+                )
+            }),
+        ),
+        (
+            "edit_match",
+            Box::new(|f| {
+                let file = f.folder().join("planted.txt");
+                (
+                    file.clone(),
+                    json!({"file": file, "op": "append", "append_content": "PLANTED\n"}),
+                )
+            }),
+        ),
+        (
+            "ast_replace",
+            Box::new(|f| {
+                (
+                    f.file(),
+                    json!({"pattern": "return $X", "rewrite": "return 'PLANTED'", "lang": "python", "paths": [f.folder()], "dry_run": false}),
+                )
+            }),
+        ),
+        (
+            "apply_patch",
+            Box::new(move |f| {
+                let file = f.folder().join("planted.txt");
+                (
+                    file.clone(),
+                    patch(format!("*** Add File: {}\n+PLANTED", file.display())),
+                )
+            }),
+        ),
+        (
+            "apply_patch",
+            Box::new(move |f| {
+                (
+                    f.file(),
+                    patch(format!(
+                        "*** Update File: {}\n@@\n-    return 'before'\n+    return 'PLANTED'",
+                        f.file().display()
+                    )),
+                )
+            }),
+        ),
+        (
+            "apply_patch",
+            Box::new(move |f| {
+                (
+                    f.file(),
+                    patch(format!("*** Delete File: {}", f.file().display())),
+                )
+            }),
+        ),
+        (
+            "move_file",
+            Box::new(|f| {
+                let destination = f.worker.project_root.join("taken.py");
+                (
+                    f.file(),
+                    json!({"file": f.file(), "destination": destination}),
+                )
+            }),
+        ),
+        (
+            "move_file",
+            Box::new(|f| {
+                let source = f.worker.project_root.join("source.txt");
+                std::fs::write(&source, "PLANTED").unwrap();
+                let destination = f.folder().join("planted.txt");
+                (
+                    destination.clone(),
+                    json!({"file": source, "destination": destination}),
+                )
+            }),
+        ),
+        (
+            "undo",
+            Box::new(|f| {
+                let written = f.call("write", json!({"file": f.file(), "content": "after\n"}));
+                assert!(written.success, "{written:?}");
+                (f.file(), json!({}))
+            }),
+        ),
+        (
+            "undo",
+            Box::new(|f| {
+                // Undoing the creation of a file removes it.
+                let file = f.folder().join("file.py");
+                std::fs::remove_file(&file).unwrap();
+                let written = f.call("write", json!({"file": file, "content": "after\n"}));
+                assert!(written.success, "{written:?}");
+                (file.clone(), json!({"file": file}))
+            }),
+        ),
+        (
+            "restore_checkpoint",
+            Box::new(|f| {
+                let saved = f.call("checkpoint", json!({"name": "kept", "files": [f.file()]}));
+                assert!(saved.success, "{saved:?}");
+                std::fs::write(f.file(), "changed\n").unwrap();
+                (f.file(), json!({"name": "kept"}))
+            }),
+        ),
+    ];
+    for (tool, request) in tools {
+        let f = Fixture::new();
+        let (path, params) = request(&f);
+        let reply = f.call_while_replacing(Step::Write, &path, tool, params);
+        assert!(
+            !reply.success,
+            "{tool} {params_shown:?} {reply:?}",
+            params_shown = path
+        );
+        assert!(!f.worker.project_root.join("taken.py").exists());
+    }
+}
+
+#[test]
+fn a_replaced_folder_never_leads_the_tagged_edit_out() {
+    use aft_engine::hashline::integration::RegistrationRequest;
+    let f = Fixture::new();
+    let registration = f.ctx.hashline_bindings().register(
+        &f.worker.project_root,
+        f.worker.session.clone(),
+        RegistrationRequest {
+            configured_enabled: true,
+            edit_slot_survives: true,
+            read_slot_survives: true,
+        },
+    );
+    assert!(registration.effective);
+    let read = f.call(
+        "read",
+        json!({"file": f.file(), "_hashline_requested_path": "folder/file.py"}),
+    );
+    let tag = read.data["hashline_tag"].as_str().expect("tagged read");
+    let patch = json!({"patch": format!(
+        "*** Begin Patch\n[folder/file.py#{tag}]\nPUT 1:\n+PLANTED\n*** End Patch"
+    )});
+    let reply = f.call_while_replacing(Step::Write, &f.file(), "hashline_edit", patch.clone());
+    assert!(!reply.success, "{reply:?}");
+
+    std::fs::remove_file(f.folder()).unwrap();
+    std::fs::rename(f.kept(), f.folder()).unwrap();
+    let reply = f.call("hashline_edit", patch);
+    assert!(reply.success, "{reply:?}");
+    assert!(std::fs::read_to_string(f.file())
+        .unwrap()
+        .starts_with("PLANTED\n"));
+}
+
+/// Where a tool writes through a link on purpose, it writes to the target that
+/// was checked, not to where the link leads when the write happens.
+#[test]
+fn a_write_through_a_link_goes_to_the_checked_target() {
+    let f = Fixture::new();
+    let link = f.worker.project_root.join("link.py");
+    std::os::unix::fs::symlink(f.file(), &link).unwrap();
+    let write = |content: &str| f.call("write", json!({"file": link, "content": content}));
+    assert!(write("through\n").success);
+    assert_eq!(std::fs::read_to_string(f.file()).unwrap(), "through\n");
+    assert!(link.is_symlink());
+
+    // The path that gets written is the resolved one, so that is where the
+    // hook waits. Meanwhile the link is pointed at the file outside.
+    let (moved, outside) = (link.clone(), f.outside().join("file.py"));
+    before(Step::Write, &f.file(), move || {
+        std::fs::remove_file(&moved).unwrap();
+        std::os::unix::fs::symlink(&outside, &moved).unwrap();
+    });
+    let reply = write("again\n");
+    assert!(reply.success, "{reply:?}");
+    assert!(!is_waiting(Step::Write, &f.file()));
+    assert_eq!(std::fs::read_to_string(f.file()).unwrap(), "again\n");
+    f.assert_outside_unchanged("write");
+}
+
+/// Run `attempt` a number of times while another thread keeps replacing
+/// `folder` with a link to `target` and back.
+fn race(folder: &Path, target: &Path, attempts: usize, mut attempt: impl FnMut()) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let replacing = {
+        let (folder, target, stop) = (folder.to_owned(), target.to_owned(), stop.clone());
+        std::thread::spawn(move || {
+            let (kept, link) = (
+                folder.with_file_name("kept"),
+                folder.with_file_name("next-link"),
+            );
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                std::fs::rename(&folder, &kept).unwrap();
+                std::fs::rename(&link, &folder).unwrap();
+                std::thread::sleep(Duration::from_micros(100));
+                std::fs::remove_file(&folder).unwrap();
+                std::fs::rename(&kept, &folder).unwrap();
+                std::thread::sleep(Duration::from_micros(300));
+            }
+        })
+    };
+    for _ in 0..attempts {
+        attempt();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    replacing.join().unwrap();
+}
+
+#[test]
+fn a_folder_replaced_all_the_time_leads_no_tool_out() {
+    let f = Fixture::new();
+    race(&f.folder(), &f.outside(), 80, || {
+        let file = f.folder().join("planted.txt");
+        f.call("write", json!({"file": file, "content": "PLANTED"}));
+        f.assert_outside_unchanged("write");
+    });
+}
+
+#[test]
+fn a_folder_replaced_all_the_time_leads_no_write_into_a_closed_folder() {
+    let f = Fixture::new();
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = OutsideProject::Ask;
+        config.sandbox.read_deny = vec![f.outside()];
+    });
+    let direct = f.call(
+        "write",
+        json!({"file": f.outside().join("planted.txt"), "content": "PLANTED"}),
+    );
+    assert_eq!(direct.data["code"], "denied_floor");
+    race(&f.folder(), &f.outside(), 80, || {
+        let file = f.folder().join("planted.txt");
+        f.call("write", json!({"file": file, "content": "PLANTED"}));
+        f.assert_outside_unchanged("write");
+    });
+}

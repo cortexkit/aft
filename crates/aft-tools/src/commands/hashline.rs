@@ -132,12 +132,13 @@ pub fn handle_edit(req: &RawRequest, ctx: &AppContext) -> Response {
         let mut baselines = BTreeMap::<PathBuf, Baseline>::new();
         for section in &resolved {
             if !baselines.contains_key(&section.canonical_path) {
-                let bytes = fs::read(&section.canonical_path).map_err(|error| {
-                    HashlineRejection::untaggable_path(format!(
-                        "failed to load {}: {error}",
-                        section.canonical_path.display()
-                    ))
-                })?;
+                let bytes =
+                    aft_base::call_places::read(&section.canonical_path).map_err(|error| {
+                        HashlineRejection::untaggable_path(format!(
+                            "failed to load {}: {error}",
+                            section.canonical_path.display()
+                        ))
+                    })?;
                 baselines.insert(section.canonical_path.clone(), Baseline::from_bytes(bytes));
             }
         }
