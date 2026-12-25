@@ -1938,8 +1938,17 @@ pub(super) fn compared_path(path: PathBuf) -> PathBuf {
     path
 }
 
+/// How long the checks of one remote command may ask Git which files the build
+/// server copies. A file that Git doesn't tell about in time isn't refused
+/// here; the server keeps its copy of the tracked files read-only anyway.
+#[cfg(not(any(test, feature = "test-support")))]
+const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(2);
+// Tests check the refusal itself, also where starting Git takes seconds.
+#[cfg(any(test, feature = "test-support"))]
+const SNAPSHOT_LOOK_LIMIT: Duration = Duration::from_secs(30);
+
 fn runon_write_refusal(command: &str, request: &RunRequest) -> Option<String> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SNAPSHOT_LOOK_LIMIT;
     let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
     let checkout = checkout.as_path();
     let cwd = compared_path(PathBuf::from(&request.cwd));
@@ -1989,7 +1998,7 @@ fn runon_cd_refusal_with_git(
 ) -> Result<Option<String>, exec::Error> {
     // All directory probes share one budget so a long cd list cannot delay
     // remote dispatch by spending a fresh timeout on every destination.
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + SNAPSHOT_LOOK_LIMIT;
     let checkout = compared_path(canonicalized_path(Path::new(&request.workspace_key)));
     let checkout = checkout.as_path();
     let cwd =
