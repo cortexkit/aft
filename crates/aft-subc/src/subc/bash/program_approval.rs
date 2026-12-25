@@ -118,6 +118,19 @@ pub(super) fn may_ask_about_returned_files(
             })
 }
 
+/// Whether a call of an agent's own session, which can wait for a card, does so
+/// only because of [`may_ask_about_returned_files`]. Such a call gets no shell
+/// questions from that: its command is treated like any other of the session.
+pub(super) fn waits_only_for_returned_files(arguments: &Value) -> bool {
+    #[cfg(unix)]
+    return !consent::sudo::requested(arguments);
+    #[cfg(not(unix))]
+    {
+        let _ = arguments;
+        true
+    }
+}
+
 /// The refusal of a call that needs the person but can't be held for them.
 fn consent_refusal(response: Response) -> Response {
     #[cfg(unix)]

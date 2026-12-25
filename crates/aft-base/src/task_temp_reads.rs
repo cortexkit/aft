@@ -57,18 +57,28 @@ pub(crate) fn check_path(path: &Path) -> io::Result<Option<OpenCheck>> {
     Ok(Some(OpenCheck { root, expected }))
 }
 
+/// A folder outside the task scratch whose files this thread's opens check
+/// after opening.
+#[derive(Clone)]
+pub(crate) struct CheckedFolder {
+    root: PathBuf,
+    /// The one file that an access check opened for this call, when the folder
+    /// is a session's folder of saved tool outputs.
+    saved_output: Option<PathBuf>,
+}
+
 thread_local! {
-    static GENERAL_TEMP_ROOT: std::cell::RefCell<Option<PathBuf>> =
+    static CHECKED_FOLDER: std::cell::RefCell<Option<CheckedFolder>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Restores the previous general temp root when dropped.
-pub struct GeneralTempScope(Option<PathBuf>);
+/// Restores the previously checked folder when dropped.
+pub struct GeneralTempScope(Option<CheckedFolder>);
 
 impl Drop for GeneralTempScope {
     fn drop(&mut self) {
         let previous = self.0.take();
-        GENERAL_TEMP_ROOT.with(|slot| *slot.borrow_mut() = previous);
+        CHECKED_FOLDER.with(|slot| *slot.borrow_mut() = previous);
     }
 }
 
@@ -79,15 +89,46 @@ impl Drop for GeneralTempScope {
 /// so a name replaced after that check cannot redirect the read. `root` and
 /// the paths opened under it are fully resolved policy paths.
 pub fn admit_general_temp(root: Option<PathBuf>) -> GeneralTempScope {
-    GeneralTempScope(GENERAL_TEMP_ROOT.with(|slot| slot.replace(root)))
+    enter_checked_folder(root.map(|root| CheckedFolder {
+        root,
+        saved_output: None,
+    }))
 }
 
-pub(crate) fn current_general_temp() -> Option<PathBuf> {
-    GENERAL_TEMP_ROOT.with(|slot| slot.borrow().clone())
+/// Let this thread, and the filesystem helpers it starts, open `file`: a saved
+/// tool output that belongs to the calling session, as a resolved path. Opens
+/// in its folder get the same opened-handle checks as task scratch, so a file
+/// or folder exchanged after the access check cannot redirect the read.
+pub fn admit_saved_output(file: PathBuf) -> GeneralTempScope {
+    let file = crate::path_identity::normalize_path(&file);
+    enter_checked_folder(file.parent().map(|root| CheckedFolder {
+        root: root.to_path_buf(),
+        saved_output: Some(file.clone()),
+    }))
+}
+
+/// Whether `path` is the file that [`admit_saved_output`] opened for the work
+/// on this thread. The names are compared exactly, because the answer opens a
+/// file that is closed to everything else.
+pub fn is_admitted_saved_output(path: &Path) -> bool {
+    CHECKED_FOLDER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|folder| folder.saved_output.as_deref())
+            .is_some_and(|file| crate::path_identity::normalize_path(path) == file)
+    })
+}
+
+pub(crate) fn enter_checked_folder(folder: Option<CheckedFolder>) -> GeneralTempScope {
+    GeneralTempScope(CHECKED_FOLDER.with(|slot| slot.replace(folder)))
+}
+
+pub(crate) fn checked_folder() -> Option<CheckedFolder> {
+    CHECKED_FOLDER.with(|slot| slot.borrow().clone())
 }
 
 fn general_temp_check(absolute_path: &Path) -> Option<OpenCheck> {
-    let root = crate::path_identity::normalize_path(&current_general_temp()?);
+    let root = crate::path_identity::normalize_path(&checked_folder()?.root);
     let expected = crate::path_identity::normalize_path(absolute_path);
     expected
         .starts_with(&root)
@@ -441,6 +482,58 @@ mod general_temp_tests {
             read(&path).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[test]
+    fn a_saved_output_exchanged_after_the_check_is_not_read() {
+        // The file itself, then its folder, becomes a link to another place.
+        for folder in [false, true] {
+            let f = Fixture::new();
+            let path = f.root.join("folder/data.txt");
+            let _scope = admit_saved_output(path.clone());
+            assert_eq!(read(&path).unwrap(), "stable");
+            assert_eq!(crate::bounded_io::read(&path, None).unwrap(), b"stable");
+            if folder {
+                std::fs::remove_dir_all(f.root.join("folder")).unwrap();
+                std::os::unix::fs::symlink(&f.outside, f.root.join("folder")).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(f.outside.join("secret.txt"), &path).unwrap();
+            }
+            assert!(read(&path).is_err());
+            assert!(crate::bounded_io::read(&path, None).is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_opened_saved_output_leaves_the_closed_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = std::fs::canonicalize(temp.path()).unwrap();
+        crate::cortexkit_data::test_data_folders::add(data.clone());
+        let folder = data.join("tool-outputs");
+        let own = folder.join("runner-a/own/1.txt");
+        let closed = |path: &Path| crate::project_content::is_cortexkit_data_read_denied(path);
+        let everything = [
+            folder.clone(),
+            folder.join("runner-a"),
+            own.parent().unwrap().to_path_buf(),
+            folder.join("runner-a/own/2.txt"),
+            folder.join("runner-a/other/1.txt"),
+        ];
+        assert!(closed(&own));
+        assert!(!closed(&data));
+        {
+            let _scope = admit_saved_output(own.clone());
+            assert!(!closed(&own));
+            assert!(everything.iter().all(|path| closed(path)));
+            // A helper thread knows the opened file too.
+            let helper = crate::bounded_io::run(&data, None, {
+                let own = own.clone();
+                move |_| Ok(is_admitted_saved_output(&own))
+            });
+            assert!(helper.unwrap());
+        }
+        assert!(closed(&own));
     }
 
     #[test]

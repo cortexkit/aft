@@ -2023,8 +2023,8 @@ fn run_with_timeout<T: Send + 'static>(
     };
     let owned = path.to_path_buf();
     let budget = current();
-    // A guarded temp read's open checks must follow the read onto the helper.
-    let general_temp = crate::task_temp_reads::current_general_temp();
+    // A guarded read's open checks must follow the read onto the helper.
+    let checked_folder = crate::task_temp_reads::checked_folder();
     let alloc_label = crate::alloc_trace::carry();
     let carry = capture_carry(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -2039,7 +2039,7 @@ fn run_with_timeout<T: Send + 'static>(
     }
     permit.send(Box::new(move || {
             let _alloc_label = alloc_label.enter();
-            let _general_temp = crate::task_temp_reads::admit_general_temp(general_temp);
+            let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {

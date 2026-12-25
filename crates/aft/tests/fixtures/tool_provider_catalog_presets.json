@@ -10,8 +10,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "f04a27a8f9662c98b0bab26f56d42719b33eb2c37afccbcff3fa5ad59033f796",
-      "catalog_digest": "f04a27a8f9662c98b0bab26f56d42719b33eb2c37afccbcff3fa5ad59033f796",
+      "generation": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
+      "catalog_digest": "7c60c9343b075ae80612965fadf85856aaf4619cfd9120b6c5d7e1c507406c82",
       "tools": [
         {
           "remote": true,
@@ -26,6 +26,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -103,7 +104,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -306,7 +308,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -1219,8 +1222,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "98b3fc09e493486556f33d433f5505668edf59b173d502db5f8ec99bacc38da5",
-      "catalog_digest": "98b3fc09e493486556f33d433f5505668edf59b173d502db5f8ec99bacc38da5",
+      "generation": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
+      "catalog_digest": "463d3c0076a05d9fd99ada8387e2efaaed2a400b6081a3c658fb5a54c1f50c9e",
       "tools": [
         {
           "remote": true,
@@ -1235,6 +1238,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -1382,7 +1386,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -1585,7 +1590,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -2499,8 +2505,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "34400bca64d2b0fd6cd00f881cba252a1659666d4e7b2a919daf1fe71ba11311",
-      "catalog_digest": "34400bca64d2b0fd6cd00f881cba252a1659666d4e7b2a919daf1fe71ba11311",
+      "generation": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27",
+      "catalog_digest": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27",
       "tools": [
         {
           "read_only": true,
@@ -2516,7 +2522,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -2571,7 +2578,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -2972,8 +2980,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "34400bca64d2b0fd6cd00f881cba252a1659666d4e7b2a919daf1fe71ba11311",
-      "catalog_digest": "34400bca64d2b0fd6cd00f881cba252a1659666d4e7b2a919daf1fe71ba11311",
+      "generation": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27",
+      "catalog_digest": "99a566d355bc5c0c2914c092595e1a6098ed7a592b836e480944b3ec96dfac27",
       "tools": [
         {
           "read_only": true,
@@ -2989,7 +2997,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -3044,7 +3053,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -3446,8 +3456,8 @@
     "powershell_available": false,
     "remote_runs": true,
     "reply": {
-      "generation": "7c397753ef19a6be13100d5159cb786542ed326da1b939f2d7486b1f8eadc163",
-      "catalog_digest": "7c397753ef19a6be13100d5159cb786542ed326da1b939f2d7486b1f8eadc163",
+      "generation": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
+      "catalog_digest": "4bffa4a1fdf4c089bad78691dd2eaced954c75eb072ff8588dfd886f56805fe4",
       "tools": [
         {
           "remote": true,
@@ -3462,6 +3472,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -3551,7 +3562,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -3754,7 +3766,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -4668,8 +4681,8 @@
     "powershell_available": true,
     "remote_runs": true,
     "reply": {
-      "generation": "e8c0eafba7a4c5e9b0fbd6738121aa2cadea5913e716b3a0bcd6d7fc87d3be52",
-      "catalog_digest": "e8c0eafba7a4c5e9b0fbd6738121aa2cadea5913e716b3a0bcd6d7fc87d3be52",
+      "generation": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
+      "catalog_digest": "a07813b823707a9420bbc6b55ae0d66cbdfd552b1496d44fa2d052d890a05407",
       "tools": [
         {
           "remote": true,
@@ -4684,6 +4697,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background as a task that never wakes you. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile, then wait on it with bash_watch before you report; never poll bash_status in a loop. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nWhen remote runs are available, put builds and tests on a build server with runon. Only output, the exit code and return_paths files come back, so edit locally first. Keep git, gh, file edits and anything that needs this machine itself (its sandbox, signing, services, prompts or windows) local. Ask for the CPUs and memory the command will actually use.\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -4843,7 +4857,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -5046,7 +5061,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -5960,8 +5976,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "95f1bdc9412c341c262fd2c3255bf0602925681f9900454e1575afbcdb2ad6b7",
-      "catalog_digest": "95f1bdc9412c341c262fd2c3255bf0602925681f9900454e1575afbcdb2ad6b7",
+      "generation": "58f84bee4ce3a4377543214aa298da5aca0ff3db9265d64f30032537a8c8e846",
+      "catalog_digest": "58f84bee4ce3a4377543214aa298da5aca0ff3db9265d64f30032537a8c8e846",
       "tools": [
         {
           "remote": true,
@@ -5976,6 +5992,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -6053,7 +6070,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -6256,7 +6274,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -7102,8 +7121,8 @@
     "disabled_tools": [],
     "powershell_available": true,
     "reply": {
-      "generation": "3c67c6bbf21bfbf079882b24433f2246dd33d58c5910af165443e4427913409e",
-      "catalog_digest": "3c67c6bbf21bfbf079882b24433f2246dd33d58c5910af165443e4427913409e",
+      "generation": "98ac47bab468b0313e2aa65b40ece16e08b1ab3c627208e99e20af33cc71dd10",
+      "catalog_digest": "98ac47bab468b0313e2aa65b40ece16e08b1ab3c627208e99e20af33cc71dd10",
       "tools": [
         {
           "remote": true,
@@ -7118,6 +7137,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -7265,7 +7285,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -7468,7 +7489,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -8321,8 +8343,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "d8ef31145f22d722b87fe20b68bd2a78bb6396997d2d5bc0eef7df7e0ac2b114",
-      "catalog_digest": "d8ef31145f22d722b87fe20b68bd2a78bb6396997d2d5bc0eef7df7e0ac2b114",
+      "generation": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
+      "catalog_digest": "cb104310fbdce1f487616bd86f43f3f665c31f8782d096afbb92a536c571975c",
       "tools": [
         {
           "remote": true,
@@ -8337,6 +8359,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -8414,7 +8437,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -8498,7 +8522,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -9402,8 +9427,8 @@
     "disabled_tools": [],
     "powershell_available": false,
     "reply": {
-      "generation": "625e3e5b5cfff49f93c7ba2d0f21b5827965523bc80dcbd6e0aa4e7944f6417d",
-      "catalog_digest": "625e3e5b5cfff49f93c7ba2d0f21b5827965523bc80dcbd6e0aa4e7944f6417d",
+      "generation": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
+      "catalog_digest": "1ee79c0ebbeb396d5d71d8a3172a138dee4efb6bef0cde2d9c46a4b0aa49d94e",
       "tools": [
         {
           "remote": true,
@@ -9418,6 +9443,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -9495,7 +9521,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -9669,7 +9696,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {
@@ -10577,8 +10605,8 @@
       "hashline": true
     },
     "reply": {
-      "generation": "de2f672ec6318f54a755ef0ca6a24333dfe7232c4270196e181170dd7a54d2be",
-      "catalog_digest": "de2f672ec6318f54a755ef0ca6a24333dfe7232c4270196e181170dd7a54d2be",
+      "generation": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
+      "catalog_digest": "c5d8c949ff5c25d83a98c4fef23e8aa2364859519ebe4c2f4d43b29ba1b76711",
       "tools": [
         {
           "remote": true,
@@ -10593,6 +10621,7 @@
           "execution_mode": "mutating",
           "capabilities": [
             "shell.exec/v1",
+            "output.read/v1",
             "call.yield/v1"
           ],
           "description": "Execute shell commands. Output is compressed; pass compressed: false for raw output. Don't pipe a test or build runner through head, tail or grep, or you lose AFT's summary. In commands with several statements, check exit codes yourself.\n\nCommands run in the foreground and return inline. One that runs long moves to the background, and a completion reminder arrives when it exits. Use wait: true when you need the result before doing anything else. Use background: true only when you have other work to do meanwhile. bash_watch is for a short remaining wait; for anything longer, keep working and let the reminder wake you. Don't change or delete files a background command uses until it finishes. A `nohup … &` launch still holds the call unless you redirect its output. pty: true runs interactive programs; drive them with bash_status and bash_write. A timeout stops the command and the processes it can track (exit 124).\n\nDon't use bash to search or read code: use search (a question, or a pattern ranked by relevance), grep (every matching line), read, outline or zoom. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; if that line is absent, the list is complete.",
@@ -10670,7 +10699,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.read/v1"
+            "code.read/v1",
+            "output.read/v1"
           ],
           "description": "Read file contents or list directory entries.\n\nUse either startLine/endLine OR offset/limit to read a section of a file or sorted directory listing.\n\nBehavior:\n- Returns line-numbered content (e.g., \"1: const x = 1\")\n- Lines longer than 2000 characters are truncated\n- Output capped at 50KB\n- Binary files are auto-detected and return a size-only message\n- Supported images (PNG, JPEG, GIF, WebP) and PDFs are returned as tool attachments; range arguments are ignored for media\n- Directories return sorted entries with trailing / for subdirectories; offset is 1-based, limit defaults to and is capped at 1000 entries. Enumeration stops at 10,000 entries; partial listings carry a shown/total trailer.\n\nExamples:\n  Read full file: { \"path\": \"src/app.ts\" }\n  Read lines 50-100: { \"path\": \"src/app.ts\", \"startLine\": 50, \"endLine\": 100 }\n  Read 30 lines from line 200: { \"path\": \"src/app.ts\", \"offset\": 200, \"limit\": 30 }\n  List directory: { \"path\": \"src/\" }\n",
           "input_schema": {
@@ -10789,7 +10819,8 @@
           "result_format": "tool-result/v1",
           "execution_mode": "pure",
           "capabilities": [
-            "code.search/v1"
+            "code.search/v1",
+            "output.read/v1"
           ],
           "description": "Search file contents using regular expressions. Returns matching lines with file paths and line numbers (no surrounding context lines — use `read` for that). Always case-sensitive. Lockfiles, generated and minified files, logs and command output, and JSON data files are counted, not printed, unless `path` or `include` names them; the reply lists them with the value to pass. Long lines are shown as a window around the match. A large result starts with matching lines per file and a 40-line first page; pass `offset` to page. When a list is cut, the reply ends with `shown N of M <unit> (<reason>) · narrow: <knobs>`; absence of that line means the list is complete.",
           "input_schema": {

@@ -341,6 +341,7 @@ impl Escape<'_> {
                         .ctx
                         .bash_background()
                         .is_session_owned_artifact_path(self.session, path)
+                    || aft_engine::saved_outputs::is_own(path)
             },
         );
         self.ctx

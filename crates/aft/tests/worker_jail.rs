@@ -1111,6 +1111,16 @@ impl Jail {
         serde_json::from_slice(&frame.body).unwrap()
     }
 
+    /// Send `body` as it is and return the reply's JSON.
+    async fn request_on_channel(&mut self, channel: u16, body: Value) -> Value {
+        let corr = self.next_corr;
+        self.next_corr += 1;
+        let body = serde_json::to_vec(&body).unwrap();
+        let frame = Frame::build(FrameType::Request, flags(), channel, 1, corr, body).unwrap();
+        write_frame(&mut self.stream, &frame).await.unwrap();
+        serde_json::from_slice(&self.reply_frame(channel, corr).await.body).unwrap()
+    }
+
     async fn tool_reply_on_channel(&mut self, channel: u16, name: &str, arguments: Value) -> Value {
         for _ in 0..200 {
             let corr = self
@@ -2031,6 +2041,9 @@ async fn cortexkit_settings_file_tools_and_relaxed_shell_are_open_for_head_and_w
         }
     }
 }
+
+#[path = "worker_jail/saved_outputs.rs"]
+mod saved_outputs;
 
 #[cfg(target_os = "linux")]
 #[path = "worker_jail/standard_shims.rs"]

@@ -14,6 +14,28 @@ use aft_base::cortexkit_data::AgentWorkspace;
 
 use super::confinement::read_deny::home_folder;
 use super::{revoke_policy::StoredPolicy, AppContext, ReadPathPurpose};
+use aft_base::task_temp_reads::{admit_saved_output, is_admitted_saved_output, GeneralTempScope};
+use aft_shell::saved_outputs::{self, Saved};
+
+/// A saved tool output that the calling session may read. While this lives,
+/// the read policy lets the call open exactly this file.
+#[must_use]
+pub struct OpenSavedOutput {
+    path: PathBuf,
+    _opens: GeneralTempScope,
+}
+
+impl OpenSavedOutput {
+    /// The file with every link resolved. Open this path, not the caller's.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The answer when the runner removed the file in the meantime.
+    pub fn gone(req_id: &str) -> Response {
+        Response::error(req_id, "not_found", saved_outputs::GONE)
+    }
+}
 
 impl AppContext {
     /// Validate a read path. Saved tool results, registered bash output and a task's
@@ -28,6 +50,55 @@ impl AppContext {
         path: &Path,
     ) -> Result<PathBuf, Response> {
         self.validate_read_path_with_approval(req_id, session_id, path, ReadPathPurpose::File, true)
+    }
+
+    /// Open `path`, which a call names, if a runner saved the whole text of a
+    /// cut tool result there for the calling session. `None` for every other
+    /// path: the usual rules decide then, and they close the folder of saved
+    /// outputs to every tool. Only a tool that reads one named file asks this.
+    ///
+    /// The person's `sandbox.read_deny` still counts, because the reading tool
+    /// checks the path with [`Self::validate_read_path`] as well.
+    pub fn open_saved_output(
+        &self,
+        req_id: &str,
+        path: &Path,
+    ) -> Option<Result<OpenSavedOutput, Response>> {
+        let route = saved_outputs::current()?;
+        refuse_by_name(self, req_id, path).ok()?;
+        let path = self.resolve_relative_path(path);
+        // Looking up a path on another computer would already sign in there.
+        if aft_base::confined_read::names_other_network_share(
+            &path.to_string_lossy(),
+            &home_folder(),
+        ) {
+            return None;
+        }
+        let found = crate::bounded_io::run(&path, None, move |path| {
+            let found = route.look_up(&path);
+            let gone = matches!(&found, Saved::Own(file) if !file.is_file());
+            Ok((found, gone))
+        });
+        match found.ok()? {
+            (Saved::Own(_), true) => Some(Err(OpenSavedOutput::gone(req_id))),
+            (Saved::Own(path), false) => Some(Ok(OpenSavedOutput {
+                _opens: admit_saved_output(path.clone()),
+                path,
+            })),
+            (Saved::OtherSession, _) => Some(Err(Response::error(
+                req_id,
+                "artifact_refused",
+                saved_outputs::OTHER_SESSION,
+            ))),
+            (Saved::No, _) => None,
+        }
+    }
+
+    /// Whether `identity` is a tool result that AFT or a runner saved for
+    /// `session` and that this call may read.
+    pub(super) fn owns_saved_result(&self, session: &str, identity: &Path) -> bool {
+        self.output_files.owner_for_policy(identity).as_deref() == Some(session)
+            || is_admitted_saved_output(identity)
     }
 
     /// Keep the paths under `sandbox.read_deny` out of everything the call on

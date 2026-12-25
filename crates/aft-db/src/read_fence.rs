@@ -103,6 +103,15 @@ impl Fence {
         self
     }
 
+    /// Where a reply collects the closed paths it left out. The runners' saved
+    /// tool outputs are never named: they are no part of any search, and no
+    /// other request would open them.
+    fn omissions_for(&self, path: &Path) -> Option<&parking_lot::Mutex<FloorOmissions>> {
+        self.floor_omissions
+            .as_deref()
+            .filter(|_| !crate::project_content::in_saved_outputs(path))
+    }
+
     #[doc(hidden)]
     pub fn for_floor_filter_root(mut self, root: &Path) -> Self {
         self.floor_filter_root = Some(root.to_path_buf());
@@ -112,14 +121,14 @@ impl Fence {
     /// The caller already matched this candidate with its discovery filters.
     #[doc(hidden)]
     pub fn record_matched_floor(&self, path: &Path) {
-        if let Some(omissions) = &self.floor_omissions {
+        if let Some(omissions) = self.omissions_for(path) {
             omissions.lock().paths.insert(path.to_path_buf());
         }
     }
 
     #[doc(hidden)]
     pub fn record_floor(&self, path: &Path) {
-        if let Some(omissions) = &self.floor_omissions {
+        if let Some(omissions) = self.omissions_for(path) {
             let is_dir = path.is_dir();
             let mut omissions = omissions.lock();
             if is_dir
@@ -174,6 +183,9 @@ impl Fence {
     /// path is remembered so the reply can say how many paths were left out.
     #[doc(hidden)]
     pub fn admits_walk_entry(&self, path: &Path) -> bool {
+        if crate::project_content::in_saved_outputs(path) {
+            return false;
+        }
         if self.close_cortexkit_data
             && crate::project_content::is_cortexkit_data_outside_carveouts(path)
             && !self
@@ -296,6 +308,11 @@ impl ReadGate {
     }
 
     fn admits(&self, path: &Path) -> bool {
+        // A saved output of the calling session lies outside every root. The
+        // call was allowed to open this one file.
+        if aft_base::task_temp_reads::is_admitted_saved_output(path) {
+            return true;
+        }
         if let Some(known) = self.decided.lock().get(path) {
             return *known;
         }
@@ -729,7 +746,8 @@ const LOCATION_KEYS: [&str; 6] = ["path", "filePath", "target", "directory", "fi
 
 /// The value of each location key `value` holds. Tools trim argument keys, so
 /// a padded key names a location too.
-fn locations(value: &Value) -> impl Iterator<Item = &Value> {
+#[doc(hidden)]
+pub fn locations(value: &Value) -> impl Iterator<Item = &Value> {
     value
         .as_object()
         .into_iter()
