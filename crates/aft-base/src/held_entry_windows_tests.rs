@@ -330,3 +330,23 @@ fn a_copy_takes_only_the_file_that_may_be_read() {
     }
     assert_eq!(copy.kind().unwrap(), None);
 }
+
+/// Paths of more than 260 letters that are not written with `\\?\`.
+#[test]
+fn a_long_path_can_be_renamed() {
+    let f = Fixture::new();
+    let mut folder = f.root.clone();
+    for _ in 0..8 {
+        folder.push("a_folder_name_of_forty_letters_or_so_abcd");
+    }
+    let (from, to) = (folder.join("readme.txt"), folder.join("README.txt"));
+    let _call = judged(&f, &from);
+    HeldEntry::create_folders_above(&from).unwrap();
+    fs::write(&from, "text").unwrap();
+    let middle = folder.join("middle.txt");
+    for (from, to) in [(&from, &middle), (&middle, &to)] {
+        crate::cross_volume::publish_no_replace(from, to).unwrap();
+        assert!(!from.exists());
+    }
+    assert_eq!(fs::read(&to).unwrap(), b"text");
+}

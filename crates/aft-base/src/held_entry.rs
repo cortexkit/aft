@@ -716,7 +716,7 @@ fn is_exact(path: &Path) -> bool {
 
 /// The real location `location` for a call by path, in the exact form if the
 /// caller used it. Locations are compared without the prefix.
-fn exact(location: &Path, is_exact: bool) -> PathBuf {
+pub(crate) fn exact(location: &Path, is_exact: bool) -> PathBuf {
     let text = location.as_os_str().as_encoded_bytes();
     if !is_exact || text.starts_with(br"\\?\") {
         return location.to_path_buf();
