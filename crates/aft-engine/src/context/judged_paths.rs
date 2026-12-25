@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::access_policy::{self, AccessDecision, AccessOperation, AccessPolicy, AskRoute};
+use crate::config::Config;
 use crate::protocol::Response;
 use aft_db::judged_call::JudgedUse;
 
@@ -18,6 +19,7 @@ impl super::AppContext {
         &self,
         restricted: bool,
     ) -> crate::context::confinement::JudgedCallGuard {
+        self.register_closed_places();
         let config = Arc::clone(&self.config());
         let storage = self.storage_dir();
         let root = config
@@ -44,6 +46,42 @@ impl super::AppContext {
             }
             policy
         })
+    }
+
+    /// Tell the check of opened files which places the current settings close.
+    /// Every access policy does that too, but a search without a path reads
+    /// files before one is built, and an index is filled without any.
+    pub(super) fn register_closed_places(&self) {
+        /// Settings whose places are registered. A weak reference keeps the
+        /// address from being used again for other settings.
+        static REGISTERED: parking_lot::Mutex<Vec<Weak<Config>>> =
+            parking_lot::Mutex::new(Vec::new());
+        let config = Arc::clone(&self.config());
+        let known = Arc::downgrade(&config);
+        if REGISTERED.lock().iter().any(|entry| entry.ptr_eq(&known)) {
+            return;
+        }
+        let storage = self.storage_dir();
+        let home = aft_base::read_deny::home_folder();
+        let register = move || {
+            // Building a policy registers its places.
+            let roots = config.project_root.iter().cloned().collect();
+            AccessPolicy::from_config(&config, &storage, roots, &home);
+        };
+        let done = if crate::bounded_io::current().is_some() {
+            crate::bounded_io::run(Path::new("."), None, move |_| Ok(register()))
+        } else {
+            Ok(register())
+        };
+        match done {
+            Ok(()) => {
+                let mut registered = REGISTERED.lock();
+                registered.retain(|entry| entry.strong_count() > 0);
+                registered.push(known);
+            }
+            // The next call tries again.
+            Err(error) => crate::slog_warn!("could not look up the closed folders: {error}"),
+        }
     }
 
     /// [`Self::judged_call_guard`] for a request that can be part of a call
