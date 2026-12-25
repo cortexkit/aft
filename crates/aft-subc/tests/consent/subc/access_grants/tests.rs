@@ -383,6 +383,12 @@ fn revoke_stops_only_shells_using_saved_grant(
         dir.path().to_path_buf(),
     )
     .unwrap();
+    // A start records its grants from the policy its profile was built from.
+    profile.saved_grants = vec![AccessGrant {
+        path: granted.clone(),
+        kind,
+        operation: AccessOperation::Read,
+    }];
     let spawn = |profile| {
         let plan = SpawnPlan::launcher_for_test(profile, "/bin/sh".into());
         let _scope = aft_engine::access_policy::scope_guard(Some(key.clone()));
