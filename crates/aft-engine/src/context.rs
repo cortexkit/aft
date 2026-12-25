@@ -1496,6 +1496,7 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 mod checkout_suggestion;
+mod network_share;
 mod own_scratch;
 mod path_access;
 use path_access::resolve_with_existing_ancestors;
@@ -2528,6 +2529,7 @@ impl AppContext {
         let config = app.isolate_test_config(config);
         let mut config = config;
         config.attach_provider_vault(app.provider_vault.get());
+        network_share::use_folders_of(&config);
         if (config.cache_dir.is_some()
             || config.cache_config_unknown.is_some()
             || config.cache_unavailable.is_some())
@@ -5092,6 +5094,7 @@ impl AppContext {
                     leases.push(Arc::clone(lease));
                 }
             }
+            network_share::use_folders_of(&next);
             let next = Arc::new(next);
             // Compare the configured spelling, not a normalized equivalent:
             // that spelling is the memo key for containment-root resolution.
@@ -7863,6 +7866,7 @@ impl AppContext {
             None,
             true,
         )?;
+        let _share = self.admit_write_on_network_share(req_id, path)?;
         let Some(PathRestrictionContext {
             raw_root,
             resolved_root,
@@ -7971,8 +7975,11 @@ impl AppContext {
         purpose: ReadPathPurpose,
         allow_approval: bool,
     ) -> Result<std::path::PathBuf, crate::protocol::Response> {
-        self.output_files
-            .restore_for_policy(self, session_id, &self.resolve_relative_path(path));
+        let rooted = self.resolve_relative_path(path);
+        if !self.on_unapproved_share(req_id, &rooted) {
+            self.output_files
+                .restore_for_policy(self, session_id, &rooted);
+        }
         let result = self.validate_path_with_artifact_session(
             req_id,
             path,
@@ -8054,6 +8061,12 @@ impl AppContext {
             artifact_session_id,
             false,
         )?;
+        let operation = if artifact_session_id.is_some() {
+            crate::access_policy::AccessOperation::Read
+        } else {
+            crate::access_policy::AccessOperation::Write
+        };
+        let _share = self.admit_network_share(req_id, path, operation, purpose, allow_approval)?;
         let Some(PathRestrictionContext {
             raw_root,
             resolved_root,
@@ -8521,11 +8534,7 @@ impl AppContext {
             decision = decide(&policy);
         }
         if route_missing && !matches!(decision, AccessDecision::Deny(_)) {
-            return Err(crate::protocol::Response::error(
-                req_id,
-                "access_route_missing",
-                "plugin filesystem access requires its admitted permission route",
-            ));
+            return Err(path_access::route_missing_response(req_id));
         }
         if let AccessDecision::Deny(denial) = &decision {
             if let crate::access_policy::AskRoute::Plugin { scope, .. } =
@@ -8573,45 +8582,16 @@ impl AppContext {
                 self.answer_ask(req_id, original, &identity, operation, read, &policy)?;
                 crate::bounded_io::probe_access(req_id, &identity).map(|()| identity)
             }
-            AccessDecision::Deny(AccessDenial::ReadOnly) => Err(crate::protocol::Response::error(
+            AccessDecision::Deny(denial) => Err(path_access::denial_response(
+                self,
                 req_id,
-                "access_read_only",
-                format!(
-                    "writes outside the route's roots are denied in read-only mode: {}",
-                    original.display()
-                ),
+                original,
+                &identity,
+                operation,
+                owned_artifact,
+                &policy,
+                denial,
             )),
-            AccessDecision::Deny(AccessDenial::UnsafeTemp(denial)) => {
-                Err(crate::protocol::Response::error(
-                    req_id,
-                    "unsafe_temp_path",
-                    denial.message(original, &identity),
-                ))
-            }
-            AccessDecision::Deny(AccessDenial::Floor) => Err(crate::protocol::Response::error(
-                req_id,
-                "denied_floor",
-                policy.floor_denial_message(operation, &identity, original, owned_artifact),
-            )),
-            AccessDecision::Deny(AccessDenial::ProjectControl) => {
-                Err(path_access::project_control_refusal(self, req_id, original))
-            }
-            AccessDecision::Deny(AccessDenial::ProjectControlUnverified(kind, raw)) => {
-                Err(crate::bounded_io::access_error(
-                    req_id,
-                    original,
-                    raw.map_or_else(|| kind.into(), std::io::Error::from_raw_os_error),
-                ))
-            }
-            AccessDecision::Deny(AccessDenial::OutsideRoots | AccessDenial::ScopeGrants(_)) => {
-                let root = self
-                    .config()
-                    .project_root
-                    .as_ref()
-                    .map(|root| self.resolved_path_restriction_root(root))
-                    .unwrap_or_default();
-                Err(path_error_response(req_id, original, &root))
-            }
         }
     }
 

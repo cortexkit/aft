@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { reachesNetworkShare } from "@cortexkit/aft-bridge";
 import { type ToolDefinition, type ToolResult, tool } from "@opencode-ai/plugin";
 import { z } from "zod";
 import type { PluginContext } from "../types.js";
@@ -31,7 +32,9 @@ function absoluteSearchPath(projectRoot: string, target: string): string {
 }
 
 function searchPathExists(projectRoot: string, target: string): boolean {
-  return fs.existsSync(absoluteSearchPath(projectRoot, target));
+  const absolute = absoluteSearchPath(projectRoot, target);
+  // The engine asks for a network folder before anything looks at it.
+  return reachesNetworkShare(absolute, projectRoot) || fs.existsSync(absolute);
 }
 
 function splitSearchPathArg(projectRoot: string, raw: string): SearchPathArgSplit {
@@ -82,8 +85,10 @@ function searchPathKind(
   target: string,
   defaultKind: SearchPathKind,
 ): SearchPathKind {
+  const absolute = absoluteSearchPath(projectRoot, target);
+  if (reachesNetworkShare(absolute, projectRoot)) return defaultKind;
   try {
-    const stat = fs.lstatSync(absoluteSearchPath(projectRoot, target));
+    const stat = fs.lstatSync(absolute);
     if (defaultKind === "file") {
       return stat.isDirectory() ? "directory" : "file";
     }

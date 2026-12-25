@@ -7,7 +7,7 @@ use aft_base::cortexkit_data::AgentWorkspace;
 use aft_base::project_content::{own_agent_workspace, replace_own_agent_workspace};
 #[doc(hidden)]
 pub use aft_base::read_deny;
-use aft_base::read_deny::ReadDeny;
+use aft_base::{network_share::Allowance, read_deny::ReadDeny};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
@@ -28,6 +28,7 @@ thread_local! {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            network_shares: None,
         })
     };
     #[cfg(any(test, feature = "test-support"))]
@@ -51,6 +52,8 @@ pub struct Fence {
     own_workspace: Option<AgentWorkspace>,
     /// The paths `sandbox.read_deny` keeps out of this call's results.
     read_deny: Option<ReadDeny>,
+    /// The network shares this call may touch.
+    network_shares: Option<Allowance>,
 }
 
 #[derive(Default)]
@@ -66,6 +69,7 @@ impl PartialEq for Fence {
             && self.close_cortexkit_data == other.close_cortexkit_data
             && self.own_workspace == other.own_workspace
             && self.read_deny == other.read_deny
+            && self.network_shares == other.network_shares
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
@@ -216,6 +220,7 @@ mod ignore_probe_tests {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            network_shares: None,
         };
         let detached = original.clone().without_floor_disclosure();
         assert_eq!(detached.requests, original.requests);
@@ -417,6 +422,7 @@ fn replace_fence(fence: Fence) -> Fence {
     };
     crate::project_content::set_close_cortexkit_data(fence.close_cortexkit_data);
     read_deny::set_current(fence.read_deny.clone());
+    aft_base::network_share::set_current(fence.network_shares.clone());
     aft_base::confined_read::set_current(fence.active().then(|| {
         let check = ReadCheck::of(&fence);
         Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
@@ -523,6 +529,24 @@ pub fn carry_read_deny(deny: Option<ReadDeny>) -> Option<ReadDenyGuard> {
     Some(ReadDenyGuard {
         _fence: FenceScope::enter(fence),
     })
+}
+
+/// Restores the thread's earlier allowance for network shares when dropped.
+#[doc(hidden)]
+pub struct NetworkShareGuard {
+    _fence: FenceScope,
+}
+
+/// Let the call on this thread, and the helper threads that work for it,
+/// touch only the network shares in `allowance` until the guard is dropped.
+#[doc(hidden)]
+#[must_use]
+pub fn allow_network_shares(allowance: Allowance) -> NetworkShareGuard {
+    let mut fence = capture();
+    fence.network_shares = Some(allowance);
+    NetworkShareGuard {
+        _fence: FenceScope::enter(fence),
+    }
 }
 
 /// How many paths this thread's call has left out because the read policy

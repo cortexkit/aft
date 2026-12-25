@@ -1,6 +1,7 @@
 //! Ignore rules a formatter applies to a file it is given by name, but not to
 //! text on stdin. AFT applies them itself, so an ignored file stays ignored.
 
+use aft_base::network_share::look;
 use std::path::Path;
 
 /// Whether the project's settings tell `tool` to leave `path` alone.
@@ -20,7 +21,7 @@ pub(super) fn excluded_before_run(tool: &str, path: &Path, working_dir: Option<&
 /// oxfmt before 0.50 formats ignored files from stdin.
 fn oxfmt_ignores(path: &Path, working_dir: Option<&Path>) -> bool {
     let listed = working_dir.is_some_and(|dir| {
-        std::fs::read_to_string(dir.join(".prettierignore"))
+        look::read_to_string(dir.join(".prettierignore"))
             .is_ok_and(|rules| matches(dir, path, rules.lines().map(str::to_string)))
     });
     listed
@@ -73,7 +74,7 @@ pub(super) fn rustfmt_ignores(path: &Path) -> bool {
         .find_map(|dir| {
             let source = [".rustfmt.toml", "rustfmt.toml"]
                 .iter()
-                .find_map(|name| std::fs::read_to_string(dir.join(name)).ok())?;
+                .find_map(|name| look::read_to_string(dir.join(name)).ok())?;
             Some((dir, source))
         })
         .is_some_and(|(dir, source)| {
@@ -111,7 +112,7 @@ fn matches(dir: &Path, path: &Path, patterns: impl Iterator<Item = String>) -> b
 fn read_jsonc(dir: &Path, names: &[&str]) -> Option<serde_json::Value> {
     let source = names
         .iter()
-        .find_map(|name| std::fs::read_to_string(dir.join(name)).ok())?;
+        .find_map(|name| look::read_to_string(dir.join(name)).ok())?;
     // A file that doesn't parse still ends the search for the nearest one.
     Some(serde_json::from_str(&aft_base::jsonc::strip_jsonc(&source)).unwrap_or_default())
 }

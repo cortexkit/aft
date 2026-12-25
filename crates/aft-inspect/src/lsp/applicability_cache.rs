@@ -4,6 +4,7 @@
 //! can have different untracked sources and installed TypeScript versions even
 //! when their HEAD commits match.
 
+use aft_base::network_share::look;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -236,7 +237,7 @@ impl PathState {
     }
 
     fn read_with_contents(path: &Path) -> Self {
-        match std::fs::metadata(path) {
+        match look::metadata(path) {
             Ok(metadata) => Self::Present {
                 identity: file_identity(path, &metadata),
                 modified: metadata.modified().ok(),
@@ -367,7 +368,7 @@ pub(super) fn observe_path(path: &Path) {
                     if std::fs::symlink_metadata(&path)
                         .is_ok_and(|metadata| metadata.file_type().is_symlink())
                     {
-                        if let Ok(target) = std::fs::canonicalize(&path) {
+                        if let Ok(target) = look::canonicalize(&path) {
                             capture
                                 .inputs
                                 .insert(crate::path_identity::normalize_path(&target));

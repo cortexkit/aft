@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use aft_base::path_identity::normalize_path;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, DirEntry, Metadata, ReadDir};
@@ -78,7 +79,7 @@ impl Probe {
 
     fn read_dir(&mut self, path: &Path) -> Option<ReadDir> {
         self.charge_metadata_op()?;
-        fs::read_dir(path).ok()
+        look::read_dir(path).ok()
     }
 
     /// Name-only entries have a separate budget so a large install does not
@@ -134,7 +135,7 @@ impl Probe {
             return Some(resolved.clone());
         }
         self.charge_metadata_op()?;
-        let resolved = normalize_path(&fs::canonicalize(path).ok()?);
+        let resolved = normalize_path(&look::canonicalize(path).ok()?);
         self.canonical_dirs
             .insert(path.to_path_buf(), resolved.clone());
         Some(resolved)

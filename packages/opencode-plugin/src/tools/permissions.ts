@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { execFile, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
+import { execFile, reachesNetworkShare, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
 import type { ToolContext } from "@opencode-ai/plugin";
 
 import { hostRuleEffect, v1HostPermissionRules } from "../permissions/bash-policy.js";
@@ -362,8 +362,12 @@ function windowsPath(p: string): string {
  * Windows drive/path normalization is applied before realpath so drive-form
  * variants still compare consistently. This helper is total: permission checks
  * must degrade to a lexical absolute path instead of throwing.
+ *
+ * A path that reaches a network folder other than the one of `ownFolder` stays
+ * as written: resolving it would sign in there before the engine has asked.
  */
-function normalizePath(p: string): string {
+function normalizePath(p: string, ownFolder?: string): string {
+  if (reachesNetworkShare(p, ownFolder)) return p;
   const resolved = path.resolve(windowsPath(p));
   try {
     return fs.realpathSync.native(resolved);
@@ -436,9 +440,9 @@ async function outsideHostRule(
 }
 
 function outsideDirectoryPattern(root: string): string {
-  return process.platform === "win32"
-    ? normalizePathPattern(path.join(root, "*"))
-    : path.join(root, "*").replaceAll("\\", "/");
+  const pattern = path.join(root, "*");
+  if (process.platform !== "win32") return pattern.replaceAll("\\", "/");
+  return reachesNetworkShare(root) ? pattern : normalizePathPattern(pattern);
 }
 
 /**
@@ -469,12 +473,13 @@ export async function assertExternalDirectoryPermission(
 
   const resolved = resolveAbsolutePath(context, target);
   // Canonicalize the hard restriction as well as the engine's later check.
-  const absoluteTarget = normalizePath(resolved);
-
   const root = projectRootFor(context);
-  const directory = root ? normalizePath(root) : root;
+  const absoluteTarget = normalizePath(resolved, root);
+
+  const directory = root ? normalizePath(root, root) : root;
   const rawWorktree = (context as { worktree?: string }).worktree;
-  const worktree = rawWorktree && rawWorktree !== "/" ? normalizePath(rawWorktree) : rawWorktree;
+  const worktree =
+    rawWorktree && rawWorktree !== "/" ? normalizePath(rawWorktree, rawWorktree) : rawWorktree;
 
   const outsideProject = ctx.config.file_access?.outside_project;
 
@@ -645,7 +650,7 @@ async function probeGitRoot(cwd: string): Promise<{ root?: string } | undefined>
         (error, stdout, stderr) => {
           if (!error) {
             const root = stdout.trim();
-            resolve({ root: root ? normalizePath(root) : undefined });
+            resolve({ root: root ? normalizePath(root, cwd) : undefined });
           } else if (
             error.code === 128 &&
             stderr.startsWith("fatal: not a git repository (or any ")
@@ -724,16 +729,18 @@ export async function assertAftSearchExternalPermission(
   if (!target) return undefined;
 
   const resolved = resolveAbsolutePath(context, target);
-  const absoluteTarget = normalizePath(resolved);
-
   const root = projectRootFor(context);
-  const directory = root ? normalizePath(root) : root;
+  const absoluteTarget = normalizePath(resolved, root);
+
+  const directory = root ? normalizePath(root, root) : root;
   const rawWorktree = (context as { worktree?: string }).worktree;
-  const worktree = rawWorktree && rawWorktree !== "/" ? normalizePath(rawWorktree) : rawWorktree;
+  const worktree =
+    rawWorktree && rawWorktree !== "/" ? normalizePath(rawWorktree, rawWorktree) : rawWorktree;
 
   // The common case (a path inside the project's own repository) needs no
   // git process: decide containment from the `.git` entry first.
-  const canonicalTarget = normalizeNearestExistingParent(resolved);
+  const onNetwork = reachesNetworkShare(resolved, root);
+  const canonicalTarget = onNetwork ? resolved : normalizeNearestExistingParent(resolved);
   if (
     targetStaysInsideGitToplevel(directory, canonicalTarget) ||
     targetStaysInsideGitToplevel(worktree, canonicalTarget)
@@ -742,7 +749,8 @@ export async function assertAftSearchExternalPermission(
   }
 
   // A validated directory-cache hit supplies the decision key without starting Git.
-  const externalRoot = (await gitRootForSearchTarget(canonicalTarget)) ?? canonicalTarget;
+  const externalRoot =
+    (onNetwork ? undefined : await gitRootForSearchTarget(canonicalTarget)) ?? canonicalTarget;
 
   if (directory && containsPath(directory, externalRoot)) return undefined;
   if (

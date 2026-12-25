@@ -10,6 +10,7 @@ pub fn handle_semantic_search(req: &RawRequest, ctx: &AppContext) -> Response {
     // Direct library callers do not have the binary's startup registration.
     crate::commands::register_external_search();
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     // This search can also rerank in another repository, whose context
     // doesn't know this session's setting.
     let (started, setting) = (ctx.config(), ctx.read_deny_source());

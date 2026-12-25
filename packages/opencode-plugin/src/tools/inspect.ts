@@ -1,10 +1,10 @@
 import { stat } from "node:fs/promises";
-import { coerceJsonCollectionParam } from "@cortexkit/aft-bridge";
+import { coerceJsonCollectionParam, reachesNetworkShare } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { resolveInspectDiagnosticsTimeoutMs } from "../config.js";
 import type { PluginContext } from "../types.js";
-import { callToolCall, isEmptyParam, resolvePathArg } from "./_shared.js";
+import { callToolCall, isEmptyParam, projectRootFor, resolvePathArg } from "./_shared.js";
 import {
   assertExternalDirectoryPermission,
   assertV2ReadPermission,
@@ -69,6 +69,8 @@ async function resolveAndGateScope(
     });
     if (denial) return { scope: undefined, denial };
     if (
+      // The engine asks for a network folder before anything looks at it.
+      reachesNetworkShare(target, projectRootFor(context)) ||
       !(await stat(target).then(
         (entry) => entry.isDirectory(),
         () => false,

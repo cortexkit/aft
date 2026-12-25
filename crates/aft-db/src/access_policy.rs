@@ -377,6 +377,22 @@ pub fn current_ask_route() -> AskRoute {
         .unwrap_or_default()
 }
 
+/// Whether the call comes from a trusted plugin over its own connection. Only
+/// such a call may carry fields that the plugin adds and an agent doesn't see.
+pub fn called_by_plugin() -> bool {
+    ASK_ROUTE.with(|slot| matches!(slot.borrow().as_ref(), Some(AskRoute::Plugin { .. })))
+}
+
+/// The route of a trusted plugin's call, for tests of what only a plugin may do.
+#[cfg(any(test, feature = "test-support"))]
+pub fn plugin_call_for_test() -> AskRouteGuard {
+    let connection = std::sync::Arc::new(());
+    ask_route_guard(Some(AskRoute::Plugin {
+        scope: plugin::Scope::new(&connection, "plugin-call"),
+        once: Vec::new(),
+    }))
+}
+
 fn route_requires_ask_refusal() -> bool {
     ASK_ROUTE.with(|slot| {
         matches!(
@@ -618,6 +634,22 @@ enum PathOnly {
 
 thread_local! {
     static PATH_ONLY: std::cell::Cell<PathOnly> = const { std::cell::Cell::new(PathOnly::Off) };
+}
+
+/// Make a decision without reading anything from disk, and tell whether it
+/// would have needed the file.
+fn by_path_alone(decide: impl FnOnce() -> AccessDecision) -> (AccessDecision, bool) {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PATH_ONLY.with(|state| state.set(PathOnly::Off));
+        }
+    }
+    PATH_ONLY.with(|state| state.set(PathOnly::On));
+    let _restore = Restore;
+    let decision = decide();
+    let needs_file = PATH_ONLY.with(std::cell::Cell::get) == PathOnly::NeedsFile;
+    (decision, needs_file)
 }
 
 pub(crate) use crate::error::aft_storage_denial_message;
@@ -1073,23 +1105,53 @@ impl AccessPolicy {
     /// with more than one name itself. `None` when the decision needs the
     /// file itself (a file under a guarded temp folder).
     pub fn decide_read_by_path(&self, path: &Path) -> Option<AccessDecision> {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                PATH_ONLY.with(|state| state.set(PathOnly::Off));
-            }
-        }
-        PATH_ONLY.with(|state| state.set(PathOnly::On));
-        let _restore = Restore;
-        let decision = self.decide_inner(
-            AccessOperation::Read,
-            path,
-            false,
-            PathCheck::StaticMember,
-            self.linked_worktrees.as_ref(),
-            FloorView::FileTools,
-        );
-        (PATH_ONLY.with(std::cell::Cell::get) == PathOnly::On).then_some(decision)
+        let (decision, needs_file) = by_path_alone(|| {
+            self.decide_inner(
+                AccessOperation::Read,
+                path,
+                false,
+                PathCheck::StaticMember,
+                self.linked_worktrees.as_ref(),
+                FloorView::FileTools,
+            )
+        });
+        (!needs_file).then_some(decision)
+    }
+
+    /// Let this thread touch only the network shares that this policy allows
+    /// without a question, for a check that runs outside a tool call. `None`
+    /// on a system without such paths.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allow_network_shares(&self) -> Option<crate::read_fence::NetworkShareGuard> {
+        use aft_base::network_share::{rule_applies, Allowance};
+
+        rule_applies().then(|| {
+            let everywhere = self.mode == ApprovalMode::FullAccess
+                || (self.outside == AccessDecision::Allow && self.scope_grants_denial.is_none());
+            let folders = self.roots.iter().cloned();
+            let folders = folders.chain(self.grants.iter().map(|grant| grant.path.clone()));
+            let home = std::iter::once(aft_base::read_deny::home_folder());
+            crate::read_fence::allow_network_shares(
+                Allowance::with_current(folders.chain(home)).everywhere(everywhere),
+            )
+        })
+    }
+
+    /// The decision for `path`, a network folder that nothing may look at
+    /// yet, judged by its text alone. The usual checks follow once it may.
+    pub fn decide_by_text(&self, operation: AccessOperation, path: &Path) -> AccessDecision {
+        by_path_alone(|| {
+            self.decide_inner(
+                operation,
+                path,
+                false,
+                PathCheck::Resolved,
+                None,
+                FloorView::FileTools,
+            )
+        })
+        .0
     }
 
     fn decide_inner(
@@ -1932,9 +1994,10 @@ fn floor_location(path: &Path) -> Cow<'_, Path> {
     // Resolve short-name aliases and missing descendants through their nearest
     // existing ancestor. Preserve a final symlink's location for unlink checks.
     Cow::Owned(
-        if path
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        if !aft_base::network_share::withheld(path)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
             match (path.parent(), path.file_name()) {
                 (Some(parent), Some(name)) => policy_path(parent).join(name),

@@ -54,6 +54,12 @@ pub struct ScanPolicy {
     /// File names that are never members, chosen by a rule rather than from
     /// a list: files a running AFT creates and removes for itself.
     pub skip_file: Option<fn(&Path) -> bool>,
+    /// Tells a folder in which the walk must not open ignore files, also when
+    /// that holds only for a folder directly in it: the walker opens them as
+    /// soon as it finds a folder. The walk stays out of such a folder. When the
+    /// second argument says that the folder is the root of the walk, the walk
+    /// reads no ignore files at all.
+    pub leaves_ignore_files: Option<fn(&Path, bool) -> bool>,
     /// How many threads walk the checkout; 0 lets the walker choose.
     pub threads: usize,
 }
@@ -83,6 +89,7 @@ impl Default for ScanPolicy {
             .map(String::from)
             .to_vec(),
             skip_file: None,
+            leaves_ignore_files: None,
             threads: 0,
         }
     }
@@ -394,14 +401,16 @@ fn walk_records(
         });
     }
     let common_dir = git_common_dir(root);
+    let leaves_ignore_files = policy.leaves_ignore_files;
+    let reads_ignore_files = !leaves_ignore_files.is_some_and(|leaves| leaves(root, true));
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)
-        .parents(true)
-        .ignore(true)
-        .git_ignore(true)
+        .parents(reads_ignore_files)
+        .ignore(reads_ignore_files)
+        .git_ignore(reads_ignore_files)
         .git_global(true)
-        .git_exclude(true)
+        .git_exclude(reads_ignore_files)
         // Inside a repository, Git's rules stop at its root, as Git's do: an
         // ignore file in a folder above it (a checkout placed inside another,
         // or a home folder under version control) changes nothing. Outside
@@ -411,7 +420,7 @@ fn walk_records(
         .follow_links(false)
         .same_file_system(true)
         .threads(policy.threads);
-    for name in &policy.ignore_files {
+    for name in policy.ignore_files.iter().filter(|_| reads_ignore_files) {
         builder.add_custom_ignore_filename(name);
     }
     let skip_names = policy.skip_names.clone();
@@ -433,6 +442,12 @@ fn walk_records(
             return false;
         }
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {
+            return false;
+        }
+        if is_dir
+            && entry.depth() > 0
+            && leaves_ignore_files.is_some_and(|leaves| leaves(entry.path(), false))
+        {
             return false;
         }
         if is_dir

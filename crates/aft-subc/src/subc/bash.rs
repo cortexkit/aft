@@ -1431,6 +1431,39 @@ pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<Str
     }
 }
 
+/// [`prepare_bash_elicitation_plan`] for a client bound as
+/// [`BindTrust::Untrusted`], which stays inside the project. Such a client gets
+/// no network folder outside the project's share, and the person isn't asked
+/// for one.
+pub(super) fn prepare_untrusted_bash_plan(
+    arguments: &Value,
+    project_root: &Path,
+) -> Result<BashElicitationPlan, crate::subc_translate::TranslateError> {
+    use aft_base::network_share::network_share_of;
+
+    let plan = prepare_bash_elicitation_plan(arguments, project_root, true)?;
+    // The scan of such a line stops at these folders and asks for nothing else.
+    let share = plan
+        .asks
+        .iter()
+        .flat_map(|ask| &ask.targets)
+        .find(|target| {
+            network_share_of(&target.path)
+                .is_some_and(|share| network_share_of(project_root) != Some(share))
+        });
+    match share {
+        Some(target) => Err(crate::subc_translate::TranslateError {
+            code: "path_outside_root",
+            message: format!(
+                "path '{}' is outside the project root '{}'",
+                target.path.display(),
+                project_root.display()
+            ),
+        }),
+        None => Ok(plan),
+    }
+}
+
 pub(super) fn prepare_bash_elicitation_plan(
     arguments: &Value,
     project_root: &Path,

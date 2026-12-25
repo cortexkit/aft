@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -119,7 +120,7 @@ impl IgnoreInputSnapshot {
                 push_input(&mut inputs, kind, folder.join(name), folder.clone(), true);
             }
             // A submodule's checkout holds a `.git` file.
-            if folder.join(".git").exists() {
+            if look::exists(&folder.join(".git")) {
                 let exclude = folder.join(".git/info/exclude");
                 push_input(
                     &mut inputs,
@@ -160,7 +161,7 @@ impl IgnoreInputSnapshot {
                     .iter()
                     .find(|input| same_path(&input.path, changed_path))
                     .is_some_and(|input| {
-                        std::fs::read(changed_path).is_ok_and(|bytes| bytes == input.bytes)
+                        look::read(changed_path).is_ok_and(|bytes| bytes == input.bytes)
                     })
             })
     }
@@ -313,10 +314,10 @@ fn push_input(
     scope: PathBuf,
     nested: bool,
 ) {
-    if !path.is_file() {
+    if !look::is_file(&path) {
         return;
     }
-    match std::fs::read(&path) {
+    match look::read(&path) {
         Ok(bytes) => inputs.push(IgnoreInput {
             kind,
             path,
@@ -351,9 +352,9 @@ fn hash_inputs(root: &Path, inputs: &[IgnoreInput], repositories: &[PathBuf]) ->
 
 fn same_path(left: &Path, right: &Path) -> bool {
     left == right
-        || std::fs::canonicalize(left)
+        || look::canonicalize(left)
             .ok()
-            .zip(std::fs::canonicalize(right).ok())
+            .zip(look::canonicalize(right).ok())
             .is_some_and(|(left, right)| left == right)
 }
 
@@ -542,7 +543,7 @@ fn matcher_ignores(matcher: Option<&IgnoreMatcher>, path: &Path) -> bool {
     matcher.is_some_and(|matcher| {
         path.starts_with(matcher.path())
             && matcher
-                .matched_path_or_any_parents(path, path.is_dir())
+                .matched_path_or_any_parents(path, look::is_dir(&path))
                 .is_ignore()
     })
 }

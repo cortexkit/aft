@@ -323,3 +323,36 @@ fn requests_with_other_members_or_values_are_refused() {
     let longest = "x".repeat(aft_tools::commands::shell_scan::MAX_COMMAND_BYTES);
     assert!(Request::parse(json!({"command": longest})).is_ok());
 }
+
+/// The check for protected paths runs after the scan and can look a path up
+/// as well, so it leaves an unknown network folder alone too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_network_folder_is_reported_and_left_alone() {
+    use aft_base::network_share::Allowance;
+
+    let world = world();
+    let base = Allowance::for_test([world.home.clone()]);
+    let _rule = crate::context::confinement::allow_network_shares(base.clone());
+    let call = Call {
+        request: Request::parse(json!({"command": "cat //server/share/a"})).unwrap(),
+        caller: "sample-module".to_owned(),
+        folder: world.home.join("shop"),
+        harness: None,
+        settings: world.settings(),
+        executor: Arc::new(Executor::new()),
+        storage: world.home.join("aft-storage"),
+        shell: OnceLock::new(),
+    };
+    let reply = call.answer().unwrap();
+    assert_eq!(
+        reply["outside"],
+        json!([{"path": "//server/share/a", "access": "write", "of": "folder"}])
+    );
+    // The check met the folder, and the guard kept it from looking there.
+    let held_back = base.take_touched();
+    assert!(!held_back.is_empty());
+    assert!(held_back
+        .iter()
+        .all(|path| path == Path::new("//server/share/a")));
+}

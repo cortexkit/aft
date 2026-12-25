@@ -36,6 +36,7 @@ use crate::parser::{parse_source_with_cached_parser, LangId};
 
 mod lang_labels;
 use crate::symbols::SymbolKind;
+use aft_base::network_share::look;
 use join::syntax_index::{Direct, Nav};
 pub use lang_labels::lang_label;
 use std::cell::RefCell;
@@ -4831,14 +4832,13 @@ thread_local! {
     pub static CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `std::fs::canonicalize`, counted in tests. Each call is a `realpath`, which
-/// on macOS costs one `getattrlist` per path component.
+/// Counted in tests: a `realpath` costs macOS one `getattrlist` per component.
 fn fs_canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
     CANONICALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
     #[cfg(any(test, feature = "test-support"))]
     work_counts::note_realpath(path);
-    std::fs::canonicalize(path)
+    look::canonicalize(path)
 }
 
 test_support_visibility! {
@@ -4895,7 +4895,7 @@ fn canonicalize_missing_absolute_path(path: &Path) -> Option<PathBuf> {
     // The walk checks the first missing component the same way: a name that
     // exists but cannot be resolved (a dangling symlink, a file used as a
     // directory) leaves the whole path as given.
-    match std::fs::symlink_metadata(canonical.join(names[existing])) {
+    match look::symlink_metadata(canonical.join(names[existing])) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let mut resolved = canonical;
             resolved.extend(&names[existing..]);
@@ -4922,7 +4922,7 @@ fn canonicalize_missing_path(path: &Path) -> PathBuf {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 if missing.pop().is_none() {
-                    if !resolved.as_os_str().is_empty() && !resolved.is_dir() {
+                    if !resolved.as_os_str().is_empty() && !look::is_dir(&resolved) {
                         return path.to_path_buf();
                     }
                     resolved.pop();
@@ -4933,7 +4933,7 @@ fn canonicalize_missing_path(path: &Path) -> PathBuf {
                     let candidate = resolved.join(name);
                     match fs_canonicalize(&candidate) {
                         Ok(canonical) => resolved = canonical,
-                        Err(_) => match std::fs::symlink_metadata(&candidate) {
+                        Err(_) => match look::symlink_metadata(&candidate) {
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 missing.push(name.to_owned());
                             }

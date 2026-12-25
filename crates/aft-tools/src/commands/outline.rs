@@ -589,12 +589,14 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
 }
 
 /// Host adapters can re-render a held outline after applying their own read policy.
-/// This transport-only field is not part of the model-facing tool schema.
+/// This transport-only field is not part of the model-facing tool schema, and it
+/// counts only in a call of the plugin.
 fn excluded_read_paths(req: &RawRequest, ctx: &AppContext) -> HashSet<PathBuf> {
     let mut excluded = HashSet::new();
     for raw_path in req
         .params
         .get("_exclude_read_paths")
+        .filter(|_| crate::access_policy::called_by_plugin())
         .and_then(|value| value.as_array())
         .into_iter()
         .flatten()
@@ -602,9 +604,13 @@ fn excluded_read_paths(req: &RawRequest, ctx: &AppContext) -> HashSet<PathBuf> {
     {
         let path = PathBuf::from(raw_path);
         excluded.insert(path.clone());
+        let resolved = ctx.resolve_relative_path(&path);
+        if aft_base::network_share::outside_allowance(&resolved) {
+            continue;
+        }
         // Restricted reads can use a canonical path internally even when the
         // host denied the file using the project-root path supplied by the caller.
-        if let Ok(canonical) = std::fs::canonicalize(ctx.resolve_relative_path(&path)) {
+        if let Ok(canonical) = std::fs::canonicalize(resolved) {
             excluded.insert(crate::path_identity::normalize_path(&canonical));
         }
     }
@@ -1705,7 +1711,9 @@ fn build_outline_gitignore(
     root: &Path,
     ignore_file: &Path,
 ) -> Option<Arc<ignore::gitignore::Gitignore>> {
-    if crate::project_content::is_in_closed_cortexkit_data(ignore_file) || !ignore_file.is_file() {
+    if crate::project_content::is_in_closed_cortexkit_data(ignore_file)
+        || !aft_base::network_share::look::is_file(ignore_file)
+    {
         return None;
     }
     if crate::project_content::storage_root_for_path(
@@ -3725,7 +3733,8 @@ fn discover_outline_files_unbounded(
 fn outline_target_walk_builder(directory: &Path) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(directory);
     let read_ignores = !crate::context::confinement::active()
-        && !crate::project_content::has_closed_cortexkit_ancestor(directory);
+        && !crate::project_content::has_closed_cortexkit_ancestor(directory)
+        && aft_base::project_walk::may_read_ignore_files(directory);
     // One ignore-aware walker loads the target's nested rules without reopening
     // each ancestor ignore file for every directory.
     builder
@@ -3810,7 +3819,9 @@ where
                     None => !crate::context::confinement::read_deny::leaves_out(entry.path()),
                 };
             }
-            if should_skip_directory(entry.path()) {
+            if should_skip_directory(entry.path())
+                || aft_base::project_walk::has_linked_ignore_file(entry)
+            {
                 return false;
             }
             if confined.is_none()
@@ -5378,6 +5389,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
                 request["id"] = serde_json::json!("read-policy");
                 request["command"] = serde_json::json!("outline");
                 let request: RawRequest = serde_json::from_value(request).unwrap();
+                let _plugin = crate::access_policy::plugin_call_for_test();
                 let response = handle_outline(&request, &ctx);
                 assert!(response.success);
                 let paths = response.data["content_files"].as_array().unwrap();
@@ -5511,6 +5523,7 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
 
             args["_exclude_read_paths"] = serde_json::json!([root.join("src/secret.ts")]);
             let request: RawRequest = serde_json::from_value(args.clone()).unwrap();
+            let _plugin = crate::access_policy::plugin_call_for_test();
             let response = handle_outline(&request, &ctx);
             assert!(response.success, "{args}: {:?}", response.data);
             let text = response.data["text"].as_str().unwrap();

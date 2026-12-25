@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -73,7 +74,7 @@ fn collect_members(
         }
         let manifest_path = dir.join("Cargo.toml");
         observe_path(&manifest_path);
-        let Ok(contents) = std::fs::read_to_string(&manifest_path) else {
+        let Ok(contents) = look::read_to_string(&manifest_path) else {
             continue;
         };
         let Ok(member) = contents.parse::<toml::Value>() else {
@@ -173,13 +174,13 @@ fn expand_member(
         if glob.is_match(relative) && !cargo_workspace_excludes(workspace, relative) {
             let manifest = dir.join("Cargo.toml");
             observe_path(&manifest);
-            if manifest.is_file() {
+            if look::is_file(&manifest) {
                 out.push(dir.clone());
             }
         }
         if relative.components().count() < max_depth {
             observe_listing(&dir);
-            if let Ok(entries) = std::fs::read_dir(&dir) {
+            if let Ok(entries) = look::read_dir(&dir) {
                 dirs.extend(
                     entries
                         .flatten()

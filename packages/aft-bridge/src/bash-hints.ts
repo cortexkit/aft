@@ -4,6 +4,7 @@ import * as path from "node:path";
 
 import { isTerminalStatus } from "./bash-format.js";
 import { BASH_RUNON_GUIDANCE } from "./bash-host-fallback.js";
+import { reachesNetworkShare } from "./network-share.js";
 import { relativePathEscapesRoot } from "./path-display.js";
 
 // Helpers for the bash-output hint nudges appended to bash tool results.
@@ -862,6 +863,7 @@ function isPathInsideProject(
 }
 
 function shouldSuppressResolvedPath(resolved: string): boolean | undefined {
+  if (reachesNetworkShare(resolved)) return undefined;
   try {
     const stats = fs.statSync(resolved);
     if (stats.isFile()) return true;

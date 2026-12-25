@@ -370,10 +370,11 @@ fn walk_root(
                     .push(entry.path().to_path_buf());
                 return false;
             }
-            return !matches!(
-                name.as_ref(),
-                "node_modules" | ".venv" | ".git" | "__pycache__" | ".tox"
-            );
+            return !crate::project_walk::has_linked_ignore_file(entry)
+                && !matches!(
+                    name.as_ref(),
+                    "node_modules" | ".venv" | ".git" | "__pycache__" | ".tox"
+                );
         }
         true
     });

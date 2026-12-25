@@ -669,6 +669,7 @@ impl InspectInventory {
                 // A source-admitted directory already passed the shared worktree
                 // boundary check; manifest-only directories still need that check.
                 let manifest = manifest_parent
+                    && !crate::project_walk::has_linked_ignore_file(entry)
                     && (!entry.file_type().is_some_and(|kind| kind.is_dir())
                         || (!entry_points::should_skip_manifest_dir(entry.path())
                             && (source

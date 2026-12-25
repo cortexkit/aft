@@ -147,21 +147,10 @@ impl AppContext {
     ) -> Result<(), Response> {
         #[cfg(any(test, all(unix, feature = "test-support")))]
         super::confinement::note_ask();
+        if let Some(answer) = self.answer_without_question(req_id, original, identity, operation) {
+            return answer;
+        }
         let route = access_policy::current_ask_route();
-        // Codemode programs and fork calls cannot put a question to anyone.
-        if let Some(refusal) =
-            access_policy::unasked_refusal(&route, req_id, original, identity, operation)
-        {
-            return Err(refusal);
-        }
-        match &route {
-            AskRoute::Lowered => return Ok(()),
-            AskRoute::Deny => {
-                let root = self.config().project_root.clone().unwrap_or_default();
-                return Err(path_error_response(req_id, original, &root));
-            }
-            _ => {}
-        }
         // A directory is asked for as a subtree so one answer covers what the
         // tool reads beneath it. Keep the filesystem probe on the bounded helper.
         let read_path = read.as_ref().map(|read| read.path);
@@ -233,7 +222,50 @@ impl AppContext {
             return Err(missing_read_response(req_id, read.path, read.search_tool));
         }
 
-        if let AskRoute::Plugin { scope, once } = route {
+        self.question_response(req_id, original, grant)
+    }
+
+    /// The answer on a route that puts no question to anyone, or `None` when
+    /// the host has to be asked.
+    pub(super) fn answer_without_question(
+        &self,
+        req_id: &str,
+        original: &Path,
+        identity: &Path,
+        operation: AccessOperation,
+    ) -> Option<Result<(), Response>> {
+        let route = access_policy::current_ask_route();
+        // Codemode programs and fork calls cannot put a question to anyone.
+        if let Some(refusal) =
+            access_policy::unasked_refusal(&route, req_id, original, identity, operation)
+        {
+            return Some(Err(refusal));
+        }
+        match &route {
+            AskRoute::Lowered => Some(Ok(())),
+            AskRoute::Deny => {
+                let root = self.config().project_root.clone().unwrap_or_default();
+                Some(Err(path_error_response(req_id, original, &root)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The response that makes the host ask for `grant`, unless the host has
+    /// already approved it for this call.
+    pub(super) fn question_response(
+        &self,
+        req_id: &str,
+        original: &Path,
+        grant: AccessGrant,
+    ) -> Result<(), Response> {
+        let AccessGrant {
+            path: identity,
+            kind,
+            operation,
+        } = &grant;
+        let (operation, kind) = (*operation, *kind);
+        if let AskRoute::Plugin { scope, once } = access_policy::current_ask_route() {
             // A file approval must not become a tree approval if the target
             // changed into a directory while the host prompt was open.
             if once
@@ -259,7 +291,7 @@ impl AppContext {
                 "kind": "external_directory", "patterns": [pattern],
                 "always": always.into_iter().collect::<Vec<_>>(),
                 "grant_id": id, "path": identity, "operation": operation,
-                "parentDir": if is_dir { identity } else { identity.parent().unwrap_or(identity) },
+                "parentDir": if kind == GrantKind::Subtree { identity } else { identity.parent().unwrap_or(identity) },
             });
             // Expiry and route replacement invalidate the old approval, not
             // the request. The host can ask again for the new route's token.

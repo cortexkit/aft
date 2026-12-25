@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aft_base::network_share::{join_from_file, look};
 use serde::{Deserialize, Serialize};
 
 use super::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
@@ -53,7 +54,7 @@ const RECORD_SCAN_LIMIT: usize = 1024;
 const RECORD_SCHEMA: u32 = 6;
 
 fn canonical(path: &Path) -> Option<PathBuf> {
-    fs::canonicalize(path)
+    look::canonicalize(path)
         .ok()
         .map(|path| crate::path_identity::normalize_path(&path))
 }
@@ -184,6 +185,7 @@ fn expired(deadline: Instant) -> Option<()> {
 
 fn read_bounded(path: &Path, deadline: Instant) -> Option<Vec<u8>> {
     expired(deadline)?;
+    look::check(path).ok()?;
     let mut file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 65536];
@@ -210,7 +212,7 @@ fn paths_stay_inside(
         toml::Value::Table(table) => {
             for (key, value) in table {
                 if key == "path" {
-                    let path = canonical(&base.join(value.as_str()?))?;
+                    let path = canonical(&join_from_file(base, value.as_str()?)?)?;
                     if !path.starts_with(root) {
                         return None;
                     }
@@ -259,8 +261,17 @@ fn workspace_packages(root: &Path, deadline: Instant) -> Option<Vec<PathBuf>> {
         }
         if let Some(members) = value.get("workspace").and_then(|w| w.get("members")) {
             for member in members.as_array()? {
-                let pattern = package.join(member.as_str()?);
-                let mut matches = glob::glob(pattern.to_str()?).ok()?;
+                let pattern = join_from_file(&package, member.as_str()?)?;
+                let pattern = pattern.to_str()?;
+                if aft_base::network_share::rule_applies() && pattern.contains(['*', '?', '[']) {
+                    // `glob` looks behind each link it finds, which can lead to
+                    // a network share. This one leaves links alone.
+                    pending.extend(
+                        aft_base::walk_boundary::expand_glob_same_file_system(pattern).ok()?,
+                    );
+                    continue;
+                }
+                let mut matches = glob::glob(pattern).ok()?;
                 loop {
                     expired(deadline)?;
                     let Some(path) = matches.next() else {
@@ -467,6 +478,7 @@ fn fingerprint_with_reason(
         {
             continue;
         }
+        look::check(&path).ok()?;
         let metadata = fs::symlink_metadata(&path).ok()?;
         if metadata.is_symlink() {
             return None;
@@ -874,15 +886,11 @@ impl Runtime {
             if config.get("build").and_then(toml::Value::as_bool) == Some(false) {
                 continue;
             }
-            if !package
-                .join(
-                    config
-                        .get("build")
-                        .and_then(toml::Value::as_str)
-                        .unwrap_or("build.rs"),
-                )
-                .is_file()
-            {
+            let script = config
+                .get("build")
+                .and_then(toml::Value::as_str)
+                .unwrap_or("build.rs");
+            if !join_from_file(&package, script).is_some_and(|script| script.is_file()) {
                 continue;
             }
             // Without a known Cargo output directory we cannot discover a build

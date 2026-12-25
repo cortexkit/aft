@@ -103,6 +103,7 @@ fn walk(root: &Path, folders: HashSet<PathBuf>, editable: &mut HashSet<PathBuf>)
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
             !is_git_entry(entry.file_name())
                 && (!is_dir || folders.contains(entry.path()))
+                && !crate::project_walk::has_linked_ignore_file(entry)
                 && !confined
                     .as_ref()
                     .is_some_and(|rules| rules.is_ignored(entry.path(), is_dir))

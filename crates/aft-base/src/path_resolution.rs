@@ -237,6 +237,9 @@ fn resolve_walk(
     if !path.is_absolute() {
         return None;
     }
+    if crate::network_share::withheld(path) {
+        return Some(crate::network_share::as_written(path));
+    }
     let mut resolved = PathBuf::new();
     let mut state = Walk {
         links: 40,
@@ -321,6 +324,7 @@ pub fn stream_path_in(path: &Path, project: Option<&Path>, windows: bool, fold_c
 /// nothing in the process folder.
 pub fn differs_per_process(path: &Path) -> bool {
     !cfg!(windows)
+        && !crate::network_share::outside_allowance(path)
         && match resolve(path, false) {
             Some(resolved) => holds_process_folders(&resolved),
             None => reaches_own_process(path),

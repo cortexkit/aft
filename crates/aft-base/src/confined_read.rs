@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::network_share::{place_in_text, Place};
+
 /// Whether a confined call may read a path.
 pub type Admits = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
@@ -38,44 +40,11 @@ pub fn refuses(path: &Path) -> bool {
 /// platform; elsewhere a path that starts with two slashes is merely an odd
 /// spelling.
 pub fn names_other_network_share(input: &str, root: &Path) -> bool {
-    network_share(input)
-        .is_some_and(|share| network_share(&root.to_string_lossy()).as_ref() != Some(&share))
-}
-
-/// The server and share `text` starts with, or the device it names, in lower
-/// case. `None` for a path on a local drive and for a relative path.
-fn network_share(text: &str) -> Option<String> {
-    let is_separator = |c: char| matches!(c, '/' | '\\');
     // Tools trim some paths before they use them.
-    let text = text.trim_start();
-    let after_first = text.strip_prefix(is_separator)?;
-    // `\??\` is the spelling the Windows kernel uses for `\\?\`.
-    let (rest, kernel_spelling) = match after_first.strip_prefix(is_separator) {
-        Some(rest) => (rest, false),
-        None => (after_first.strip_prefix("??")?, true),
-    };
-    let mut parts = rest.split(is_separator).filter(|part| !part.is_empty());
-    let mut first = parts.next();
-    if kernel_spelling || matches!(first, Some("?" | ".")) {
-        if !kernel_spelling {
-            first = parts.next();
-        }
-        match first {
-            Some(drive) if is_drive(drive) => return None,
-            Some(unc) if unc.eq_ignore_ascii_case("unc") => first = parts.next(),
-            // Another device can lead to a server as well.
-            device => return Some(format!("?\\{}", device.unwrap_or_default().to_lowercase())),
-        }
+    match place_in_text(input.trim_start()) {
+        Place::Local => false,
+        elsewhere => elsewhere != place_in_text(&root.to_string_lossy()),
     }
-    Some(format!(
-        "{}\\{}",
-        first.unwrap_or_default().to_lowercase(),
-        parts.next().unwrap_or_default().to_lowercase()
-    ))
-}
-
-fn is_drive(part: &str) -> bool {
-    matches!(part.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
 }
 
 #[cfg(test)]
@@ -98,6 +67,7 @@ mod tests {
             r"\??\UNC\server\share",
             r"\\?\GLOBALROOT\Device\Mup\server\share",
             r"\\.\pipe\name",
+            r"\\.\UNC.\server\share\file",
             r"\\server@SSL\DavWWWRoot\file",
         ] {
             assert!(
@@ -127,6 +97,15 @@ mod tests {
                 "{local}"
             );
         }
+    }
+
+    /// Windows serves these files itself, so nothing signs in for them. The
+    /// check of the resolved path refuses them like any path outside the project.
+    #[test]
+    fn linux_systems_of_windows_are_on_no_other_computer() {
+        let root = Path::new(r"C:\work\project");
+        assert!(!names_other_network_share(r"\\wsl$\Ubuntu\home", root));
+        assert!(names_other_network_share(r"\\wsl$\..\share", root));
     }
 
     #[test]

@@ -43,6 +43,9 @@ fn path_is_under(root: &Path, path: &Path) -> bool {
 }
 
 pub fn resolve_with_existing_ancestors(path: &Path) -> PathBuf {
+    if crate::network_share::withheld(path) {
+        return normalize_path(path);
+    }
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return normalize_path(&canonical);
     }

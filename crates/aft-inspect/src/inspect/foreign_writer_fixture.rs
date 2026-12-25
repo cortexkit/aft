@@ -1,4 +1,5 @@
 use super::*;
+use std::fs;
 
 pub struct ForeignWriter {
     child: std::process::Child,

@@ -8380,10 +8380,7 @@ fn walk_applicable_area_uncached(
             crate::project_walk::IgnoreFileAccess::Allowed
         },
     )
-    .filter_entry(move |entry| {
-        let name = entry.file_name().to_string_lossy();
-        !crate::lsp::roots::skip_in_server_walk_with_tests(&name, entry.depth(), include_tests)
-    })
+    .filter_entry(move |entry| !crate::lsp::roots::server_walk_skips(entry, include_tests))
     .build();
 
     let mut resolver = crate::lsp::registry::WalkServerResolver::new(config, mode)
