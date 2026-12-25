@@ -74,14 +74,22 @@ class RustTestShardsTests(unittest.TestCase):
         text = shards.shard_config({"slow", "slower", "quick"}, {"slow": 12.0, "slower": 240.0}, base)
         chosen = re.search(r"\[profile\.gate\]\ndefault-filter = '(.*)'\n", text)
         self.assertEqual(set(re.findall(r"test\(=(\w+)\)", chosen[1])), {"slow", "slower", "quick"})
-        self.assertEqual(text.count("default-filter"), 1)
+        # The filter for other platforms replaces the profile's there, so it must
+        # choose the same tests and still leave the source guards out.
+        platform = re.findall(r"^default-filter = '\((.*)\) and \((.*)\)'$", text, re.MULTILINE)
+        self.assertEqual(platform, [(chosen[1], "not test(/source_guard/)")])
         for line in base.splitlines():
-            self.assertIn(line, text)
+            if not line.startswith("default-filter"):
+                self.assertIn(line, text)
         # nextest takes the first matching override, so the added ones come last.
         added = text[text.rindex("terminate-after"):]
         self.assertIn("filter = 'test(=slower)'\npriority = 80", added)
         self.assertIn("filter = 'test(=slow)'\npriority = 60", added)
         self.assertNotIn("quick", added)
+
+    def test_a_default_filter_that_would_replace_the_shard_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "only in an override"):
+            shards.shard_config({"one"}, {}, "[profile.gate]\n[profile.other]\ndefault-filter = 'all()'\n")
 
     def test_a_long_list_stays_shallow(self):
         text = shards.any_of({f"test_{number}" for number in range(5000)})

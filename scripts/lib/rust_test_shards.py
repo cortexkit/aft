@@ -38,6 +38,8 @@ WORTH_LISTING = 10.0
 # Tests that .config/nextest.toml gives a priority keep that one.
 PRIORITIES = ((100.0, 80), (30.0, 70), (WORTH_LISTING, 60))
 RESULT = re.compile(r"\bPASS \[\s*([\d.]+)s\] (?:\(\s*\d+/\d+\) )?\S+ ([\w:]+)\s*$")
+PLATFORM_FILTER = re.compile(r"^(\[\[profile\.\w+\.overrides\]\]\nplatform = '[^'\n]*'\ndefault-filter = )'([^'\n]*)'\n",
+                             re.MULTILINE)
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -97,9 +99,14 @@ def any_of(names: set[str]) -> str:
 
 def shard_config(names: set[str], seconds: dict[str, float], base: str) -> str:
     header = "[profile.gate]\n"
-    if base.count(header) != 1 or "default-filter" in base:
-        raise ValueError(".config/nextest.toml needs one [profile.gate] section and no default-filter")
-    text = base.replace(header, f"{header}default-filter = '{any_of(names)}'\n")
+    chosen = any_of(names)
+    # nextest puts the default filter of a matching platform in place of the
+    # profile's, so the shard's tests have to stand in that one, too.
+    text, platforms = PLATFORM_FILTER.subn(lambda found: f"{found[1]}'({chosen}) and ({found[2]})'\n", base)
+    if base.count(header) != 1 or len(re.findall("^default-filter", base, re.MULTILINE)) != platforms:
+        raise ValueError(".config/nextest.toml needs one [profile.gate] section, "
+                         "and a default-filter only in an override right after its platform")
+    text = text.replace(header, f"{header}default-filter = '{chosen}'\n")
     upper = float("inf")
     for at_least, priority in PRIORITIES:
         tests = {name for name in names if at_least <= seconds.get(name, 0.0) < upper}
