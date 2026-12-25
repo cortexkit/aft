@@ -170,9 +170,7 @@ pub(super) fn candidate(args: &[OsString], manifest: &Manifest, platform: &str) 
 fn reviewed_tuple(args: &[OsString]) -> Option<String> {
     if enable_gate::operator_disabled()
         || args.iter().any(|arg| arg.to_str().is_none())
-        || args
-            .iter()
-            .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+        || help_requested(args)
     {
         return None;
     }

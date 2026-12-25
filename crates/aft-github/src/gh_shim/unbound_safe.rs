@@ -58,15 +58,25 @@ pub(super) fn is_unbound_safe(args: &[OsString]) -> bool {
 /// `-h` counts at the end. Where a command uses that letter for a flag with a
 /// value, the value is missing there, and `gh` stops with an error. Aliases and
 /// extensions get either word handed over and do with it what they want.
+///
+/// `gh` takes the last value of a switch, so `--help --help=false` runs the
+/// command. No one needs that form for real help, so its words count wherever
+/// they stand. `-h=false` still prints help: `gh` has no short form of the switch,
+/// and its parser answers every `-h` that no command declares with the help.
 pub(super) fn help_requested(args: &[OsString]) -> bool {
+    let sets_help = |arg: &OsString| arg.as_encoded_bytes().starts_with(b"--help=");
+    if args.iter().any(sets_help) {
+        return false;
+    }
     let Some((verb, _, _)) = command_head(args) else {
         return has_exact_flag(args, "--help");
     };
+    let runs_an_extension = verb == "extension" && args.iter().any(|arg| arg == "exec");
+    if !native_commands::built_in(&verb) || runs_an_extension {
+        return false;
+    }
     if args[0] == "--help" {
         return true;
-    }
-    if !native_commands::built_in(&verb) {
-        return false;
     }
     let read = args
         .iter()
@@ -81,4 +91,53 @@ pub(super) fn help_requested(args: &[OsString]) -> bool {
         });
         help && !may_be_a_value
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_help_that_stays_switched_on_is_help() {
+        for args in [
+            &["--help"][..],
+            &["--help", "issue", "comment"],
+            &["issue", "comment", "--help"],
+            &["issue", "comment", "7", "-b", "x", "-h"],
+            &["extension", "install", "--help"],
+        ] {
+            assert!(help_requested(&os(args)), "{args:?}");
+        }
+        for args in [
+            &["--help", "--help=false"][..],
+            &["--help=false", "--help"],
+            &["--help", "--help=0", "issue", "comment", "7", "-b", "x"],
+            &["--help", "issue", "comment", "7", "-b", "x", "--help=f"],
+            &["issue", "--help=false", "comment", "7", "-b", "x", "--help"],
+            &["issue", "comment", "7", "--help", "--", "--help=false"],
+            &["issue", "comment", "7", "--help", "-b", "--help=true"],
+            &["issue", "comment", "7", "--help=false", "-h"],
+            &["auth", "token", "--help", "--help="],
+            // What `gh` hands to an extension isn't its own help.
+            &["extension", "exec", "some-extension", "--help"],
+            &["--help", "some-extension", "x"],
+        ] {
+            assert!(!help_requested(&os(args)), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn help_is_switched_off_by_words_that_are_no_text_too() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let mut args = os(&["issue", "comment", "7", "-b", "x", "--help"]);
+        assert!(help_requested(&args));
+        args.push(OsString::from_vec(b"--help=\xff".to_vec()));
+        assert!(!help_requested(&args));
+        assert!(!is_unbound_safe(&args));
+    }
 }
