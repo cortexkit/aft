@@ -79,10 +79,7 @@ fn refresh_memory_guard_publishes_the_cold_graph_byte_for_byte() {
     // Let the update start, then exceed the simulated ceiling during its first file.
     let guard = RefreshMemory::simulated(1, |files, _| Some(if files > 0 { 2 } else { 0 }));
     let (stats, log) = crate::logging::capture_log_lines(|| {
-        checkout
-            .refresh_callgraph_with(None, &guard)
-            .unwrap()
-            .unwrap()
+        checkout.refresh_callgraph_with(&guard).unwrap().unwrap()
     });
     assert!(stats.cold_build);
     assert_cold_build_log(&log, root.path(), "refresh_fallback");
@@ -157,7 +154,7 @@ fn a_refresh_under_a_concurrent_unrelated_allocation_does_not_fall_back() {
         let _ = released.recv();
     });
     ready.recv().unwrap();
-    let stats = checkout.refresh_callgraph_with(None, &guard);
+    let stats = checkout.refresh_callgraph_with(&guard);
     drop(release);
     holder.join().unwrap();
     let stats = stats.unwrap().unwrap();
@@ -182,6 +179,7 @@ fn a_refresh_that_allocates_past_its_own_ceiling_still_falls_back() {
     let guard = RefreshMemory::new(1);
     let stats = checkout
         .refresh_inner(None, &guard, StoredRecords::default)
+        .and_then(|end| checkout.finish_refresh(end))
         .unwrap()
         .unwrap();
     assert!(

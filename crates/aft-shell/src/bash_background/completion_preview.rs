@@ -1,5 +1,5 @@
 use super::*;
-use crate::bash_background::app_launch_block;
+use crate::bash_background::sandbox_refusal;
 use crate::log_redact::aft_redactor;
 use aft_base::text_boundary::{ceil_char_boundary, floor_char_boundary};
 use std::borrow::Cow;
@@ -123,9 +123,12 @@ pub(super) fn append_ending_notices(
     if let Some(refusal) = &metadata.sudo_refusal {
         refusal.append_notice(output_preview, trailer.as_deref());
     }
-    if metadata.app_launch_blocked {
-        app_launch_block::append_notice(output_preview, trailer.as_deref());
-    }
+    sandbox_refusal::append_notices(
+        output_preview,
+        metadata.app_launch_blocked,
+        metadata.missed_login,
+        trailer.as_deref(),
+    );
     secret_custody::append_lines(output_preview, &metadata.approval_lines, envelope);
     secret_custody::append_lines(output_preview, &metadata.saved_key_lines, envelope);
 }

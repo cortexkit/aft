@@ -521,15 +521,25 @@ impl InspectInventory {
         root: &Path,
         view: &crate::data_layer::checkout::CheckoutView,
     ) -> Result<Self, StoreListMiss> {
+        if view.rescanning() {
+            return Err(StoreListMiss::Rescanning);
+        }
+        Self::from_new_view(root, view)
+    }
+
+    /// [`from_view`](Self::from_view), for a view whose files were scanned
+    /// only just now: a rescan that is still pending does not matter then,
+    /// because a walk made at the same moment would miss the same changes.
+    pub(crate) fn from_new_view(
+        root: &Path,
+        view: &crate::data_layer::checkout::CheckoutView,
+    ) -> Result<Self, StoreListMiss> {
         let normalized_root = canonicalize_normalized(root);
         if canonicalize_normalized(view.root()) != normalized_root {
             return Err(StoreListMiss::OtherRoot);
         }
         if walks_use_other_ignore_settings(root) {
             return Err(StoreListMiss::OtherIgnoreSettings);
-        }
-        if view.rescanning() {
-            return Err(StoreListMiss::Rescanning);
         }
         let mut sources = Vec::new();
         let mut manifests = Vec::new();

@@ -222,7 +222,8 @@ pub(super) fn classify_code(code: &str) -> CodeClass {
         | "nonce_payload_mismatch"
         | "policy_blocked"
         | "agent_grant_absent"
-        | "agent_grant_excludes_request" => CodeClass::Terminal,
+        | "agent_grant_excludes_request"
+        | "bot_permission_not_given" => CodeClass::Terminal,
         "module_grant_absent"
         | "agent_handle_unknown"
         | "agent_handle_mismatch"
@@ -480,7 +481,7 @@ fn refusal_text(origin: &str, code: &str, facts: &RefusalFacts, budget_ms: Optio
     text.push_str(match (reach, actor) {
         (Some(GithubReach::ReadsOnly), _) => "",
         (Some(GithubReach::Never), Some(RefusalActor::Nobody)) => " Rerunning the command is safe.",
-        (Some(GithubReach::Never), Some(_)) => "",
+        (Some(GithubReach::Never), _) => "",
         (Some(GithubReach::Maybe | GithubReach::Yes), _) => {
             " Check GitHub before rerunning; a rerun may repeat the steps that were sent."
         }

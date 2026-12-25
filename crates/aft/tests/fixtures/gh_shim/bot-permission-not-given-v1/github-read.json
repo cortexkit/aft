@@ -1,0 +1,23 @@
+{
+  "reply": {
+    "error": {
+      "code": "read_dispatch_failed",
+      "outcome": {
+        "code": "bot_permission_not_given",
+        "message": "Your GitHub bot doesn't have the permission for this yet (github.issue.get on org/repo). The person gives it on an approval card.",
+        "retryable": false,
+        "transmission": "not_sent"
+      },
+      "retryable": false,
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "action": "github.repo.get",
+    "args": {
+      "path": "issues/42",
+      "query": {}
+    },
+    "repository": "org/repo"
+  }
+}

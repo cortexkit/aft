@@ -51,15 +51,17 @@ fn header_values_refuse_control_and_non_visible_bytes() {
 fn query_encoding_matches_rfc3986_with_uppercase_hex() {
     let key = b"a b~c%-0123456789";
     assert_eq!(
-        encode_for_location(key, "repo_key", &Location::Query("k".to_string())).unwrap(),
+        encode_for_location(key, "repo_key", &Location::Query("k".to_string()), b"").unwrap(),
         b"a%20b~c%25-0123456789"
     );
-    let encoded = encode_for_location(KEY, "repo_key", &Location::Query("k".to_string())).unwrap();
+    let encoded =
+        encode_for_location(KEY, "repo_key", &Location::Query("k".to_string()), b"").unwrap();
     assert_eq!(encoded, KEY, "unreserved bytes stay literal");
     let binary = encode_for_location(
         b"\x00\x1f\x7f\xff-a0123456789",
         "repo_key",
         &Location::Query("k".into()),
+        b"",
     )
     .unwrap();
     assert_eq!(binary, b"%00%1F%7F%FF-a0123456789");
@@ -68,18 +70,29 @@ fn query_encoding_matches_rfc3986_with_uppercase_hex() {
 #[test]
 fn json_encoding_escapes_rfc8259() {
     let key = b"a\"b\\c\n\td-01234567";
-    let encoded = encode_for_location(key, "repo_key", &Location::Json("/k".to_string())).unwrap();
+    let encoded =
+        encode_for_location(key, "repo_key", &Location::Json("/k".to_string()), b"").unwrap();
     assert_eq!(encoded, b"a\\\"b\\\\c\\n\\td-01234567");
 }
 
 #[test]
 fn bearer_and_header_encoding_carry_the_key_verbatim() {
     assert_eq!(
-        encode_for_location(KEY, "repo_key", &Location::Bearer).unwrap(),
+        encode_for_location(KEY, "repo_key", &Location::Bearer, b"Bearer ").unwrap(),
         b"Bearer sk-live-0123456789abcdef"
     );
     assert_eq!(
-        encode_for_location(KEY, "repo_key", &Location::Header("X".to_string())).unwrap(),
+        encode_for_location(KEY, "repo_key", &Location::Bearer, b"tOkEn ").unwrap(),
+        b"tOkEn sk-live-0123456789abcdef"
+    );
+    assert_eq!(
+        encode_for_location(
+            KEY,
+            "repo_key",
+            &Location::Header("X".to_string()),
+            b"token "
+        )
+        .unwrap(),
         KEY
     );
 }
@@ -90,7 +103,8 @@ fn a_header_location_refuses_a_key_with_a_newline() {
         encode_for_location(
             b"sk-live-0123456789abc\ndef",
             "repo_key",
-            &Location::Header("X-Api-Key".to_string())
+            &Location::Header("X-Api-Key".to_string()),
+            b"",
         ),
         Err(MaterialRefusal::NonVisibleHeaderByte)
     );

@@ -7,6 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::data_layer::ignore_rules::IgnoreMatcher;
+use crate::project_content::NestedWorktreeBoundary;
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 pub mod config_events;
@@ -15,8 +16,13 @@ mod directory_arrival;
 mod heard_tests;
 mod held;
 mod intake;
+mod loss_burst;
+#[cfg(test)]
+mod loss_burst_tests;
 mod permissions;
 pub mod raw_inbox;
+#[doc(hidden)]
+pub mod root_checks;
 pub(crate) mod watch_error;
 
 pub use raw_inbox::{
@@ -84,6 +90,9 @@ const WATCHER_DROPPED_CANDIDATE_LOG_LIMIT: usize = 3;
 // 0.2 per second per root. With a draining dispatch receiver, RootDeleted is
 // dispatched within five seconds plus scheduling latency, even with no events.
 const ROOT_DELETED_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// The same for a thread whose root the daemon checks (see [`root_checks`]):
+/// it only has to be a wait that ends some time.
+const ROOT_CHECKED_BY_DAEMON_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const GITIGNORE_REBUILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DISPATCH_SEND_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// How often the watcher thread retries handing held events to a dispatch
@@ -151,6 +160,9 @@ pub struct WatcherFilterConfig {
     /// its config. Checked before any ignore filtering: the file is config
     /// whether or not the project ignores `.cortexkit`.
     config_reload: Option<Arc<crate::watcher_filter::config_events::ConfigReloadSignal>>,
+    /// The daemon looks whether the root still exists, so the thread needs no
+    /// timer for it.
+    root_checked_by_daemon: bool,
 }
 
 impl WatcherFilterConfig {
@@ -161,7 +173,15 @@ impl WatcherFilterConfig {
             git_common_dir,
             counters,
             config_reload: None,
+            root_checked_by_daemon: false,
         }
+    }
+
+    /// Leaves looking for a deleted root to the daemon, which calls
+    /// [`root_checks::wake_watchers_of_missing_roots`] regularly.
+    pub fn with_root_checked_by_daemon(mut self, by_daemon: bool) -> Self {
+        self.root_checked_by_daemon = by_daemon;
+        self
     }
 
     pub fn with_config_reload_signal(
@@ -437,6 +457,14 @@ fn watcher_path_has_infra_component(path: &Path) -> bool {
 
 #[doc(hidden)]
 pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
+    path_is_infra_skip_within(&NestedWorktreeBoundary::for_root(root), root, path)
+}
+
+/// [`watcher_path_is_infra_skip_under`] with the caller's `boundary` of `root`,
+/// which remembers the folders it has checked for a `.git` entry. A worktree
+/// can be created at any time, so a caller keeps one no longer than for one
+/// batch or one folder listing.
+fn path_is_infra_skip_within(boundary: &NestedWorktreeBoundary, root: &Path, path: &Path) -> bool {
     let absolute = root.join(path);
     // This project's index serves its own sessions, whatever thread reports
     // the change.
@@ -451,8 +479,7 @@ pub fn watcher_path_is_infra_skip_under(root: &Path, path: &Path) -> bool {
         // that checkout's own session, like other excluded paths. The boundary
         // resolves the common dir lazily and only reads a `.git` file for
         // directories that hold one.
-        || crate::project_content::NestedWorktreeBoundary::for_root(root)
-            .is_under_nested_worktree(&absolute)
+        || boundary.is_under_nested_worktree(&absolute)
 }
 
 /// High-churn ignored directories that can be dropped from the raw event stream
@@ -479,12 +506,16 @@ fn watcher_path_is_high_churn_infra(path: &Path) -> bool {
 
 /// Whether `path` is a file that only shares its name with a folder the scan
 /// leaves out, such as a script called `target`. The scan indexes such a file.
-fn watcher_path_is_file_named_like_infra(root: &Path, path: &Path) -> bool {
+fn watcher_path_is_file_named_like_infra(
+    boundary: &NestedWorktreeBoundary,
+    root: &Path,
+    path: &Path,
+) -> bool {
     path.file_name()
         .is_some_and(|name| name == "node_modules" || name == "target")
         && !path
             .parent()
-            .is_some_and(|parent| watcher_path_is_infra_skip_under(root, parent))
+            .is_some_and(|parent| path_is_infra_skip_within(boundary, root, parent))
         && fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
@@ -531,14 +562,20 @@ impl WatcherBatchMetadata {
         }
     }
 
-    fn can_change_corpus_ignore(&self, config: &WatcherFilterConfig, path: &Path) -> bool {
+    fn can_change_corpus_ignore(
+        &self,
+        config: &WatcherFilterConfig,
+        boundary: &NestedWorktreeBoundary,
+        path: &Path,
+    ) -> bool {
         self.external_ignore_paths.contains(path)
             || (path.starts_with(&config.project_root)
                 && watcher_path_is_ignore_file(path)
-                && !watcher_path_is_infra_skip_under(&config.project_root, path))
+                && !path_is_infra_skip_within(boundary, &config.project_root, path))
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn watcher_path_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -547,6 +584,7 @@ pub(crate) fn watcher_path_is_ignored_by_matcher(
     watcher_path_is_ignored_by_matcher_with_kind(matcher, path, root, false)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn watcher_directory_is_ignored_by_matcher(
     matcher: &SharedGitignore,
     path: &Path,
@@ -562,7 +600,25 @@ pub fn watcher_path_is_ignored_by_matcher_with_kind(
     root: &Path,
     is_dir: bool,
 ) -> bool {
-    if watcher_path_is_infra_skip_under(root, path) {
+    path_is_ignored_within(
+        &NestedWorktreeBoundary::for_root(root),
+        matcher,
+        path,
+        root,
+        is_dir,
+    )
+}
+
+/// [`watcher_path_is_ignored_by_matcher_with_kind`] with the caller's
+/// `boundary`; see [`path_is_infra_skip_within`].
+fn path_is_ignored_within(
+    boundary: &NestedWorktreeBoundary,
+    matcher: &SharedGitignore,
+    path: &Path,
+    root: &Path,
+    is_dir: bool,
+) -> bool {
+    if path_is_infra_skip_within(boundary, root, path) {
         return true;
     }
 
@@ -2583,6 +2639,7 @@ fn filter_canonical_paths(
         // ignore configuration changes without a process-lifetime cache.
         let metadata = WatcherBatchMetadata::resolve(config);
         let held = held::HeldPaths::below(&config.project_root);
+        let boundary = NestedWorktreeBoundary::for_root(&config.project_root);
         // A `.gitignore` written inside a directory the current rules already
         // ignore cannot change the corpus: git never descends into an ignored
         // directory to read one, and neither does the matcher. wrangler, for one,
@@ -2594,7 +2651,7 @@ fn filter_canonical_paths(
         let ignore_file_paths = raw_paths
             .iter()
             .filter(|path| {
-                metadata.can_change_corpus_ignore(config, path)
+                metadata.can_change_corpus_ignore(config, &boundary, path)
                     && !ignore_file_is_ignored(matcher, path)
             })
             .cloned()
@@ -2607,9 +2664,13 @@ fn filter_canonical_paths(
                 if metadata.head_paths.contains(path) {
                     return true;
                 }
-                if watcher_path_is_infra_skip_under(&config.project_root, path) {
+                if path_is_infra_skip_within(&boundary, &config.project_root, path) {
                     return held.holds(path)
-                        || watcher_path_is_file_named_like_infra(&config.project_root, path);
+                        || watcher_path_is_file_named_like_infra(
+                            &boundary,
+                            &config.project_root,
+                            path,
+                        );
                 }
 
                 if metadata.external_ignore_paths.contains(path) {
@@ -2734,6 +2795,13 @@ pub fn run_watcher_thread<W, E, F>(
                 dispatch_tx,
                 shutdown,
             );
+            let _root_checks = filter.config.root_checked_by_daemon.then(|| {
+                root_checks::register(
+                    root_path,
+                    Arc::clone(&filter.root_check_requested),
+                    raw_rx.waker(),
+                )
+            });
             filter.run(raw_rx);
         }
         Err(error) => {
@@ -2764,10 +2832,13 @@ struct WatcherFilterThread {
     folder_warnings: watch_error::Warnings,
     flush_deadline: Option<Instant>,
     next_root_check: Instant,
+    /// Set when the daemon found the root missing.
+    root_check_requested: Arc<AtomicBool>,
     /// Events the dispatch channel had no room for, oldest first. Changed
     /// paths are merged into one event while they wait; see `hold_event`.
     backlog: VecDeque<WatcherDispatchEvent>,
     overflow_burst: Option<(RescanReason, u64, Instant, Instant, bool)>,
+    loss_burst: loss_burst::LossBurst,
     #[cfg(test)]
     delay_before_rescan_for_test: Duration,
     /// Waits that ended without an event (timeouts and wakes).
@@ -2809,8 +2880,10 @@ impl WatcherFilterThread {
             folder_warnings: watch_error::Warnings::default(),
             flush_deadline: None,
             next_root_check: Instant::now(),
+            root_check_requested: Arc::new(AtomicBool::new(false)),
             backlog: VecDeque::new(),
             overflow_burst: None,
+            loss_burst: loss_burst::LossBurst::default(),
             #[cfg(test)]
             delay_before_rescan_for_test: Duration::ZERO,
             #[cfg(test)]
@@ -2839,10 +2912,11 @@ impl WatcherFilterThread {
                 self.flush_pending();
                 return;
             }
-            if !self.retry_backlog() {
+            if !self.retry_backlog() || !self.finish_ended_loss_burst() {
                 return;
             }
-            if self.stop_for_deleted_root(false) {
+            let root_missing = self.root_check_requested.swap(false, Ordering::AcqRel);
+            if self.stop_for_deleted_root(root_missing) {
                 return;
             }
             if self.flush_deadline_reached() {
@@ -2893,6 +2967,18 @@ impl WatcherFilterThread {
                     {
                         continue;
                     }
+                    if self.loss_burst.is_open() && !event.need_rescan() {
+                        self.note_event_in_loss_burst(&event);
+                        // Whoever waits for a cookie hears that reporting broke
+                        // off. For the others it proves nothing, as in
+                        // `hold_event`.
+                        for cookie in cookies {
+                            self.config.counters.cookie_arrived(&cookie);
+                        }
+                        continue;
+                    }
+                    self.intake
+                        .note_event(&event.kind, !self.raw_paths.is_empty());
                     let arrival_counters = (event.info() == Some(DIRECTORY_ARRIVAL_INFO))
                         .then(|| Arc::clone(&self.config.counters));
                     // A query must see discovery as pending until its files enter
@@ -2904,7 +2990,7 @@ impl WatcherFilterThread {
                         match directory_arrival::expand(
                             &self.config,
                             &self.matcher,
-                            &event.paths,
+                            &event,
                             &mut self.intake,
                         ) {
                             Ok(paths) => {
@@ -2950,24 +3036,7 @@ impl WatcherFilterThread {
                         // ignore-file edit. Neither set of paths proves that
                         // the ignore-rule scan can be skipped.
                         self.config.counters.note_overflow_ignore_relevance(true);
-                        let during_rescan = self.log_overflow(reason);
-                        self.finish_intake_batch("overflow", None);
-                        self.raw_paths.clear();
-                        self.content_only_paths.clear();
-                        self.removed_paths.clear();
-                        self.flush_deadline = None;
-                        // Dropped events may include a config file edit; the
-                        // reload compares contents, so asking is cheap.
-                        if let Some(signal) = self.config.config_reload.as_ref() {
-                            signal.request();
-                        }
-                        if !during_rescan
-                            && self.send_dispatch(WatcherDispatchEvent::RescanRequired(reason))
-                                == Dispatch::Closed
-                        {
-                            return;
-                        }
-                        self.config.counters.clear_directory_files_queued();
+                        self.note_loss(reason);
                         continue;
                     }
                     // Config file edits are recognised on the raw event, before
@@ -3021,10 +3090,14 @@ impl WatcherFilterThread {
                     let root = root.unwrap_or(&self.config.project_root);
                     if watch_error::is_local(&error, root) {
                         self.folder_warnings.report(root, &error);
+                        self.intake.forget_window();
                         self.config.counters.note_reporting_break();
                         // The index reads the named folders again and drops
-                        // the records of files it can no longer reach.
-                        if !self.push_raw_paths_with_removals(error.paths, false, 0) {
+                        // the records of files it can no longer reach. The
+                        // recovery after a loss does the same.
+                        if !self.loss_burst.is_open()
+                            && !self.push_raw_paths_with_removals(error.paths, false, 0)
+                        {
                             return;
                         }
                         continue;
@@ -3041,6 +3114,9 @@ impl WatcherFilterThread {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if !self.shutdown.load(Ordering::SeqCst) {
                         if self.stop_for_deleted_root(true) {
+                            return;
+                        }
+                        if !self.finish_loss_burst() {
                             return;
                         }
                         let _ = self.send_dispatch_final(WatcherDispatchEvent::Error(
@@ -3094,7 +3170,12 @@ impl WatcherFilterThread {
         if now < self.next_root_check {
             return false;
         }
-        self.next_root_check = now + ROOT_DELETED_CHECK_INTERVAL;
+        self.next_root_check = now
+            + if self.config.root_checked_by_daemon {
+                ROOT_CHECKED_BY_DAEMON_INTERVAL
+            } else {
+                ROOT_DELETED_CHECK_INTERVAL
+            };
         #[cfg(test)]
         WATCHER_TEST_ROOT_PROBES.with(|calls| calls.set(calls.get() + 1));
         !self.config.project_root.exists()
@@ -3241,12 +3322,26 @@ impl WatcherFilterThread {
     }
 
     fn log_overflow(&mut self, reason: RescanReason) -> bool {
-        self.config.counters.note_reporting_break();
-        let prefixes = self.overflow_prefixes();
         self.config
             .counters
             .set_observed_exclusion_prefixes(self.observed_exclusion_prefixes());
-        let during_rescan = self.config.counters.note_overflow(reason, prefixes);
+        self.count_loss(reason, |counters, prefixes| {
+            counters.note_overflow(reason, prefixes)
+        })
+    }
+
+    /// Counts one loss with `note` and adds it to the log line of its burst.
+    /// Returns whether a recovery is running.
+    fn count_loss(
+        &mut self,
+        reason: RescanReason,
+        note: impl FnOnce(
+            &crate::watcher_backend::counters::WatcherCounters,
+            Vec<crate::watcher_backend::counters::WatcherOverflowPrefix>,
+        ) -> bool,
+    ) -> bool {
+        self.config.counters.note_reporting_break();
+        let during_rescan = note(&self.config.counters, self.overflow_prefixes());
         let now = Instant::now();
         let burst = self
             .overflow_burst
@@ -3403,6 +3498,9 @@ impl WatcherFilterThread {
         if !self.backlog.is_empty() {
             timeout = timeout.min(DISPATCH_BACKLOG_RETRY_INTERVAL);
         }
+        if let Some(end) = self.loss_burst.ends_at() {
+            timeout = timeout.min(end.saturating_duration_since(Instant::now()));
+        }
         match self.flush_deadline {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
@@ -3440,6 +3538,7 @@ impl WatcherFilterThread {
             // the thread before it takes in the event the test is waiting for.
             hold_watcher_flush_for_test(&self.shutdown);
         }
+        self.intake.forget_window();
         let batch = std::mem::take(&mut self.intake.batch);
         batch.publish(&self.config.counters);
         let (flushed, paths_after_gitignore) = self.flush_raw_paths_with_wait(deadline, pause);
@@ -3761,6 +3860,7 @@ impl Drop for WatcherFilterThread {
     fn drop(&mut self) {
         // Held events end with the thread; stop reporting them as pending.
         self.config.counters.set_dispatch_backlog(0);
+        self.drop_loss_burst();
     }
 }
 
@@ -8126,7 +8226,7 @@ mod tests {
     /// A full inbox drops further events without blocking the backend, and
     /// the filter turns the drop into one rescan request.
     #[test]
-    fn a_full_inbox_drops_events_and_requests_one_rescan() {
+    fn a_full_inbox_drops_events_and_requests_one_rescan_for_all() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let (dispatch_tx, dispatch_rx) = watcher_dispatch_channel();
@@ -8144,7 +8244,7 @@ mod tests {
         assert_eq!(raw_rx.len(), 4, "the inbox holds at most its capacity");
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut filter = WatcherFilterThread::new(
-            WatcherFilterConfig::new(root, None),
+            WatcherFilterConfig::new(root.clone(), None),
             Arc::new(RwLock::new(None)),
             Arc::new(AtomicU64::new(0)),
             dispatch_tx,
@@ -8158,13 +8258,18 @@ mod tests {
             first,
             WatcherDispatchEvent::RescanRequired(RescanReason::UserDropped)
         );
-        // The queued events still arrive after the rescan request.
-        let queued = dispatch_rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the queued events are dispatched");
-        assert!(
-            matches!(queued, WatcherDispatchEvent::Paths(_)),
-            "{queued:?}"
+        // It covers the queued events too, and later ones are reported again.
+        let later = root.join("later.rs");
+        std::fs::write(&later, "").unwrap();
+        raw_tx
+            .send(Ok(notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Any,
+            ))
+            .add_path(later.clone())))
+            .unwrap();
+        assert_eq!(
+            dispatch_rx.recv_timeout(Duration::from_secs(60)),
+            Ok(WatcherDispatchEvent::Paths(vec![later]))
         );
         shutdown.store(true, Ordering::SeqCst);
         drop(raw_tx);

@@ -1,10 +1,16 @@
 use super::*;
 
 impl SpawnPlan {
-    /// Whether the launcher keeps this command from having the system start a
-    /// program. It confines nothing at the `off` level.
-    pub(crate) fn denies_app_launch(&self) -> bool {
-        matches!(self.policy(), Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off)
+    /// The level at which the launcher confines this command. At every level
+    /// but `off` it closes the person's saved logins and keeps the command
+    /// from having the system start a program.
+    pub(crate) fn enforced_level(&self) -> Option<SandboxMode> {
+        match self.policy() {
+            Self::Launcher { profile, .. } if profile.mode != SandboxMode::Off => {
+                Some(profile.mode)
+            }
+            _ => None,
+        }
     }
 
     #[doc(hidden)]

@@ -237,6 +237,7 @@ mod tests {
                 generation: 1,
                 tx,
                 session_id: None,
+                index_wait: Duration::ZERO,
             };
             let mut candidates = LspWarningCandidates::default();
             let mut server = builtin_servers()

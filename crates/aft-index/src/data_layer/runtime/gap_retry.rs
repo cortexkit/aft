@@ -43,6 +43,8 @@ pub(super) struct GapRetry {
     /// The newest request that only a comparison of every file covers. The
     /// watcher may cover a request made by a bind (see [`rebind`]).
     whole: u64,
+    /// The request made for the newest loss of events.
+    lost: u64,
     /// How the watcher covered the root at the newest bind.
     pub(super) coverage: Option<WatcherCoverage>,
     /// The newest configure of the root that made a request, as
@@ -97,6 +99,26 @@ impl Work {
     /// so a query made right after a bind waits for it.
     pub(super) fn start_rescan(self: &Arc<Self>, requested: bool) {
         self.request_comparison(requested, None, false, true);
+    }
+
+    /// As [`Self::start_rescan`], for a watcher that lost events.
+    pub(super) fn start_rescan_after_loss(self: &Arc<Self>) {
+        {
+            // Under the lock that ends a comparison, so that one which began
+            // before this loss does not take the mark back.
+            let mut gap = self.gap_retry.lock();
+            gap.lost = gap.request + 1;
+            self.lost_changes.store(true, Ordering::Release);
+        }
+        self.start_rescan(false);
+    }
+
+    /// Takes the mark of [`Self::start_rescan_after_loss`] back once the
+    /// changes up to `request` are recorded.
+    fn note_lost_changes_recorded(&self, gap: &GapRetry, request: u64) {
+        if request >= gap.lost {
+            self.lost_changes.store(false, Ordering::Release);
+        }
     }
 
     /// As [`Self::start_rescan`], for the root's `configure`th configure.
@@ -201,6 +223,7 @@ impl Work {
         // A checkout that no longer serves views cannot hold up the root's
         // gap scan. Take the callbacks once, then run them outside the lock.
         let gap = std::mem::take(&mut *self.gap_retry.lock());
+        self.lost_changes.store(false, Ordering::Release);
         for (_, done) in gap.done {
             done(true);
         }
@@ -289,8 +312,14 @@ impl Work {
         }
         gap.running = false;
         gap.waiting_for_build = Some(request);
-        if compared && gap.request == request {
-            self.end_comparing();
+        if compared {
+            // Another comparison follows only because the build may publish
+            // what the files were before this scan. What this one found is
+            // recorded, so answers have it already.
+            self.note_lost_changes_recorded(&gap, request);
+            if gap.request == request {
+                self.end_comparing();
+            }
         }
         true
     }
@@ -317,6 +346,7 @@ impl Work {
             GapOutcome::Compared { covers, by_watcher } => {
                 if covers {
                     gap.covered = request;
+                    self.note_lost_changes_recorded(&gap, request);
                 }
                 let covered = gap.covered;
                 gap.retry = BuildRetry::default();
@@ -437,7 +467,12 @@ impl GapAttempt {
         // it, and before the first publication there is nothing to compare
         // with. Its reservation wakes the comparison when it is released.
         let building = work.checkout.is_building();
-        let hold = !work.gap_retry.lock().done.is_empty() || work.checkout.view().is_none();
+        // Changes the watcher lost are looked for at once all the same: a
+        // build can take minutes, and nothing else finds them. Whoever waits
+        // for its end still gets the comparison made then.
+        let lost = work.lost_changes.load(Ordering::Acquire);
+        let hold =
+            (!lost && !work.gap_retry.lock().done.is_empty()) || work.checkout.view().is_none();
         if hold && work.defer_gap_scan_for_build(self.request, false) {
             self.outcome = GapOutcome::WaitingForBuild;
             return;
