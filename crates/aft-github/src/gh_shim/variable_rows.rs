@@ -92,7 +92,7 @@ fn dispatch_action(
         );
     }
     let now = unix_seconds();
-    let manifest = match declared(action, args, paths, now) {
+    let manifest = match declared(action, args, paths) {
         Ok(manifest) => manifest,
         Err(status) => return status,
     };
@@ -111,7 +111,8 @@ fn dispatch_action(
                 &admin_tier_refusal_text(action.tuple()),
             );
         }
-        if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
+        let detectors = manifest.as_ref().map(|manifest| &manifest.detectors);
+        if let Some(status) = detectors.and_then(refuse_bypass_bot_credentials) {
             return status;
         }
     }
@@ -150,33 +151,37 @@ fn dispatch_action(
             );
         }
     }
-    match declared(action, args, paths, unix_seconds()) {
+    match declared(action, args, paths) {
         Ok(_) => delegate(&invocation.argv(action, &repository)),
         Err(status) => status,
     }
 }
 
+/// The list of commands in force, which must have this command. `variable list`
+/// also goes on without one, because it only reads.
 fn declared(
     action: Action,
     args: &[OsString],
     paths: &StatePaths,
-    now: u64,
-) -> Result<Manifest, i32> {
-    let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
+) -> Result<Option<Manifest>, i32> {
+    let Some(manifest) = list_in_force(paths) else {
+        if action == Action::List {
+            return Ok(None);
+        }
         return Err(refuse(
             RefusalCode::ManifestUnavailable,
-            "variable list and set require a valid signed routing manifest",
+            command_list::texts::NO_LIST_FOR_VARIABLES,
         ));
     };
     if !action.declared(&manifest, current_platform()) {
         let text = if action == Action::List {
-            command_list::texts::undeclared_read(action.tuple(), &manifest)
+            command_list::texts::undeclared_read(action.tuple())
         } else {
-            command_list::texts::undeclared(args, &manifest)
+            command_list::texts::undeclared(args)
         };
         return Err(refuse(RefusalCode::Unclassified, &text));
     }
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 #[derive(Default)]

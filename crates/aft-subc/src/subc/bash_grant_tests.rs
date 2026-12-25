@@ -40,6 +40,31 @@ fn bash_permissions_unknown_cwd_forwards_rm_rule_resource() {
     assert_eq!(plan.grants, ["rm *", command]);
 }
 
+/// Windows would sign in at the server as soon as the scan followed the path,
+/// so an untrusted client, which stays inside the project, is refused without
+/// a question to the person.
+#[test]
+fn an_untrusted_command_that_names_a_network_folder_is_refused_by_its_text() {
+    use aft_base::network_share::Allowance;
+
+    let project = Path::new("//own/share/project");
+    let _rule =
+        crate::context::confinement::allow_network_shares(Allowance::for_test([project.into()]));
+    let plan =
+        |command: &str| bash::prepare_untrusted_bash_plan(&json!({"command": command}), project);
+    for command in ["cat //other/share/a", "bash -c 'cat //other/share/a'"] {
+        let Err(refusal) = plan(command) else {
+            panic!("{command} was not refused");
+        };
+        assert_eq!(refusal.code, "path_outside_root");
+        assert_eq!(
+            refusal.message,
+            "path '//other/share/a' is outside the project root '//own/share/project'"
+        );
+    }
+    assert!(plan("cat //own/share/project/a").is_ok());
+}
+
 #[cfg(unix)]
 #[test]
 fn elicitation_leaves_out_the_folders_of_an_unreadable_ask() {

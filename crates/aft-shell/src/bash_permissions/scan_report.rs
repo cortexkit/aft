@@ -29,9 +29,11 @@ use commands::Commands;
 use super::executable_case::{basename, program_name, ExecutableNames};
 use super::indirect::{self, Script};
 use super::scan::{self, LaunchSyntax};
-use super::PermissionAsk;
+use super::{network_words, PermissionAsk};
 use crate::access_policy::{AccessGrant, AccessOperation, GrantKind};
 use crate::bash_parse::decode_literal_word;
+use aft_base::network_share::outside_allowance;
+use aft_db::read_fence::NetworkShareGuard;
 
 /// The most commands, places and unreadable parts one report holds, each.
 pub const MAX_ENTRIES: usize = 256;
@@ -131,6 +133,8 @@ struct Collector {
     unreadable: Vec<Unreadable>,
     /// Whether the readability check that runs now has given its reason.
     explained: bool,
+    /// Whether reasons are left out for now (see [`quietly`]).
+    quiet: bool,
     limited: bool,
 }
 
@@ -161,6 +165,7 @@ pub fn scan(
 ) -> Option<Report> {
     let deadline = Instant::now() + time;
     let syntax = launch_syntax(Some(shell))?;
+    let _shares = network_share_scope(project);
     let project = scan::resolve_on_disk(project);
     let cwd = scan::resolve_on_disk(cwd);
     let active = Active::start(project.clone(), deadline);
@@ -191,6 +196,15 @@ pub fn scan(
     }
     let collector = active.finish()?;
     Some(collector.report(Shell::of(syntax), project, cwd))
+}
+
+/// Until this is dropped, this thread touches only the network shares on which
+/// `project` and the home folder lie. Nobody is asked about a report, so a
+/// folder on another share is reported without a look at it. Hold this also
+/// while the places of a report are checked.
+#[must_use]
+pub fn network_share_scope(project: &Path) -> Option<NetworkShareGuard> {
+    network_words::scan_scope(project)
 }
 
 /// The shell tool's own shell when it matches `wanted`, else another one that
@@ -238,6 +252,7 @@ impl Active {
             unknown_uses: Vec::new(),
             unreadable: Vec::new(),
             explained: false,
+            quiet: false,
             limited: false,
         }));
         DEADLINE.set(Some(deadline));
@@ -299,6 +314,38 @@ fn stop() -> ! {
 /// Note why the scan can't read `text`, or some part of the line.
 pub(super) fn note(reason: Reason, text: Option<&str>) {
     with(|report| report.note(reason, text));
+}
+
+/// Run `read` without taking its reasons for the report: it reads the line for
+/// another purpose than the scan, which notes its own.
+pub(super) fn quietly<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            with(|report| report.quiet = false);
+        }
+    }
+    with(|report| report.quiet = true);
+    let _restore = Restore;
+    read()
+}
+
+/// The line names the network folders in `asks`, which nobody may look at yet.
+/// The scan ends here, because every further step could look at them, so the
+/// report can miss other places. `read_commands` reads the commands alone.
+pub(super) fn shares(asks: &[PermissionAsk], read_commands: impl FnOnce()) {
+    // Without a folder the line was only too long to read, which is noted.
+    if !active() || asks.iter().all(|ask| ask.targets.is_empty()) {
+        return;
+    }
+    with(|report| {
+        for target in asks.iter().flat_map(|ask| &ask.targets) {
+            // What the line does there isn't known, which counts as a write.
+            report.place(&target.path, AccessOperation::Write, true);
+        }
+    });
+    read_commands();
+    note(Reason::Other, None);
 }
 
 /// Pass on `parsed`, and note that the scanner doesn't read the line when it
@@ -544,7 +591,7 @@ pub(super) fn pattern(folder: &Path, paths: &[PathBuf]) {
 /// `links`: the places that links in that tree lead to.
 pub(super) fn links_below(root: &Path, links: &[PathBuf]) {
     // The line names `root` itself, so where it leads is no secret.
-    if links.is_empty() || !active() || root.is_symlink() {
+    if links.is_empty() || !active() || outside_allowance(root) || root.is_symlink() {
         return;
     }
     with(|report| links.iter().for_each(|link| report.found_in(root, link)));
@@ -557,8 +604,14 @@ pub(super) fn place(path: &Path, operation: AccessOperation, kind: GrantKind) {
     if !active() {
         return;
     }
-    let folder = kind == GrantKind::Subtree || path.is_dir();
+    let folder = kind == GrantKind::Subtree || is_folder(path);
     with(|report| report.place(path, operation, folder));
+}
+
+/// Whether `path` is a folder. A network folder that this thread may not touch
+/// counts as one without a look.
+fn is_folder(path: &Path) -> bool {
+    outside_allowance(path) || path.is_dir()
 }
 
 /// The scan knows that an unreadable line names `path`, but not what for.
@@ -575,7 +628,7 @@ fn take_asks(asks: Vec<PermissionAsk>) {
     let targets: Vec<(AccessGrant, bool)> = asks
         .iter()
         .flat_map(|ask| &ask.targets)
-        .map(|target| (target.clone(), target.path.is_dir()))
+        .map(|target| (target.clone(), is_folder(&target.path)))
         .collect();
     with(|report| {
         for (target, is_dir) in targets {
@@ -587,7 +640,7 @@ fn take_asks(asks: Vec<PermissionAsk>) {
         for path in std::mem::take(&mut report.unknown_uses) {
             // The scanner takes a use it doesn't know for a write.
             if !report.has(&path) {
-                let folder = path.is_dir();
+                let folder = is_folder(&path);
                 report.place(&path, AccessOperation::Write, folder);
             }
         }
@@ -609,6 +662,9 @@ fn take_asks(asks: Vec<PermissionAsk>) {
 
 impl Collector {
     fn note(&mut self, reason: Reason, text: Option<&str>) {
+        if self.quiet {
+            return;
+        }
         self.explained = true;
         // The word that stands for a launcher's input isn't in the line.
         let text = text

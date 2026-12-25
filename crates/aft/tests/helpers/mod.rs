@@ -29,36 +29,34 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
-pub fn write_gh_fixture_pin(state: &Path, key: &ring::signature::Ed25519KeyPair, _now: u64) {
-    use ring::signature::KeyPair;
-    let public_key_hex: String = key
-        .public_key()
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+/// Save the bots that Service Connections named, as the daemon leaves them for
+/// the `gh` of its shells.
+pub fn connect_gh_bots(state: &Path, bots: &[(&str, &str)]) {
+    let owners: std::collections::BTreeMap<_, _> = bots.iter().copied().collect();
+    let list = serde_json::json!({
+        "format_version": 1,
+        "generation": 1,
+        "repositories": owners,
+    });
     std::fs::create_dir_all(state).unwrap();
-    std::fs::write(
-        state.join("trust-root-generation.json"),
-        br#"{"generation":1,"current_key_id":"21fe31dfa154a261","previous_key_ids":[]}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        state.join("trust-root.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "key_id": "21fe31dfa154a261",
-            "public_key_hex": public_key_hex,
-            "retired_key_ids": [],
-            "generation": 1,
-            "read_at_unix_secs": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    std::fs::write(state.join("gh-live-owners.json"), list.to_string()).unwrap();
 }
 
-pub fn gh_fixture_anchor() -> &'static str {
-    r#"{"key_id":"21fe31dfa154a261","public_key_hex":"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a","generation":1}"#
+/// The part of a fake `gh` that answers which name a repository has today: the
+/// same. The shim asks this before it writes to a repository without a bot.
+pub const GH_SAME_NAME: &str = "case \"$*\" in \"api repos/\"*\" --hostname github.com --jq .full_name\") echo \"${2#repos/}\"; exit 0 ;; esac\n";
+
+/// What a checked route notes about the bots it was checked under. Without the
+/// same note the shim doesn't use a saved route.
+pub fn gh_owners_fingerprint(state: &Path) -> String {
+    use sha2::Digest;
+
+    let list = std::fs::read(state.join("gh-live-owners.json")).expect("connect the bots first");
+    let list: serde_json::Value = serde_json::from_slice(&list).unwrap();
+    let owners: std::collections::BTreeMap<String, String> =
+        serde_json::from_value(list["repositories"].clone()).unwrap();
+    let digest = sha2::Sha256::digest(serde_json::to_vec(&owners).unwrap());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Canonicalize a fixture root for Git path arguments. Git's Windows worktree

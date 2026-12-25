@@ -76,9 +76,6 @@ fn database_error_warning_does_not_include_raw_error_values() {
 #[test]
 fn authority_refresh_accepts_only_exact_foreground_seal_and_activation_steps() {
     let (_dir, store, record) = fixture();
-    store
-        .initialize_policy(record.policy.as_ref().unwrap(), 20)
-        .unwrap();
     store.capture(&record).unwrap();
     let initial = store.get(&record.incarnation).unwrap();
     store
@@ -172,12 +169,12 @@ fn stamp() -> ScopeStamp {
     .with_owner_authorized(true)
 }
 
-fn policy(version: u64, bytes: &[u8]) -> PolicySnapshot {
+/// The list of commands of another AFT version.
+fn other_list(bytes: &[u8]) -> PolicySnapshot {
     PolicySnapshot {
-        artifact_id: "test-routing".into(),
-        version,
         digest: sha2::Sha256::digest(bytes).to_vec(),
         signed_envelope: bytes.to_vec(),
+        ..crate::gh_shim::command_list::snapshot()
     }
 }
 
@@ -190,7 +187,7 @@ fn record() -> AuthorityRecord {
         task_id: "bash-original".into(),
         project_root: "/project".into(),
         launch: LaunchAuthority::classic(stamp(), None).unwrap(),
-        policy: Some(policy(20, b"signature-verified-by-caller fixture")),
+        policy: Some(crate::gh_shim::command_list::snapshot()),
         bindings: BTreeMap::from([(
             "owner/repo".into(),
             Binding {
@@ -303,9 +300,6 @@ fn roots_sharing_a_database_add_one_anchor_to_the_resident_connection() {
 }
 
 fn activate(store: &Store, record: &AuthorityRecord) -> StoredAuthority {
-    store
-        .initialize_policy(record.policy.as_ref().unwrap(), 20)
-        .unwrap();
     store.capture(record).unwrap();
     store
         .seal(
@@ -551,7 +545,6 @@ fn invalid_final_gate_warns_with_both_generations_and_never_sends() {
                 &record.incarnation,
                 "secret-nonce",
                 stored.generation - 1,
-                0,
                 record.policy.as_ref().unwrap(),
                 || -> Result<(), Refusal> { panic!("invalid authority must not enqueue a write") },
             )
@@ -608,33 +601,6 @@ fn execution_seal_is_write_once_and_outer_identity_drift_is_refused() {
 }
 
 #[test]
-fn policy_rollback_missing_watermark_and_same_version_digest_conflict_fail_closed() {
-    let (_dir, store, record) = fixture();
-    let p20 = record.policy.as_ref().unwrap();
-    store.initialize_policy(p20, 20).unwrap();
-    let p21 = policy(21, b"new signed policy");
-    assert_eq!(store.advance_policy(&p21).unwrap(), 1);
-    assert_eq!(
-        store.advance_policy(p20).unwrap_err().reason,
-        "manifest_rollback"
-    );
-    assert_eq!(
-        store
-            .advance_policy(&policy(21, b"same-version-substitution"))
-            .unwrap_err()
-            .reason,
-        "manifest_rollback"
-    );
-    let conn = store.connect().unwrap();
-    conn.execute("DELETE FROM gh_speech_policy_watermarks", [])
-        .unwrap();
-    assert_eq!(
-        store.initialize_policy(&p21, 21).unwrap_err().reason,
-        "manifest_rollback"
-    );
-}
-
-#[test]
 fn idempotency_key_is_committed_before_final_begin_and_cannot_change_payload() {
     let (_dir, store, record) = fixture();
     let stored = activate(&store, &record);
@@ -645,7 +611,7 @@ fn idempotency_key_is_committed_before_final_begin_and_cannot_change_payload() {
         .prepare_request("nonce-a", &record.incarnation, &[4; 32], "expect-b")
         .is_err());
     let called = AtomicBool::new(false);
-    store.final_gate(&record.incarnation,"nonce-a",stored.generation,0,record.policy.as_ref().unwrap(),|| {
+    store.final_gate(&record.incarnation,"nonce-a",stored.generation,record.policy.as_ref().unwrap(),|| {
         let other=store.connect().unwrap();
         let present:bool=other.query_row("SELECT EXISTS(SELECT 1 FROM gh_speech_requests WHERE request_nonce='nonce-a')",[],|row|row.get(0)).unwrap();
         assert!(present,"a different connection must see the nonce before final-gate commit");
@@ -655,9 +621,51 @@ fn idempotency_key_is_committed_before_final_begin_and_cannot_change_payload() {
     assert!(called.load(Ordering::SeqCst));
 }
 
+/// A write needs a start under a list that came with AFT, and the list of the
+/// running AFT.
 #[test]
-fn final_gate_rereads_task_tuple_and_policy_state_before_local_admission() {
-    for change in ["task", "scope", "policy"] {
+fn final_gate_admits_a_write_only_under_lists_that_came_with_aft() {
+    let own = crate::gh_shim::command_list::snapshot;
+    let mut downloaded = other_list(b"a signed list of an older AFT");
+    downloaded.artifact_id = "gh-routing-manifest".into();
+    let mut damaged = other_list(b"the list of an older AFT");
+    damaged.signed_envelope.push(b' ');
+    let older = other_list(b"the list of an older AFT");
+    for (start, current, admitted) in [
+        (own(), own(), true),
+        (older.clone(), own(), true),
+        (downloaded.clone(), own(), false),
+        (damaged, own(), false),
+        (own(), older, false),
+        (own(), downloaded, false),
+    ] {
+        let (_dir, store, mut record) = fixture();
+        record.policy = Some(start);
+        let stored = activate(&store, &record);
+        store
+            .prepare_request("nonce-a", &record.incarnation, &[3; 32], "expect-a")
+            .unwrap();
+        let result = store.final_gate(
+            &record.incarnation,
+            "nonce-a",
+            stored.generation,
+            &current,
+            || Ok(()),
+        );
+        match result {
+            Ok(()) => assert!(admitted, "{current:?}"),
+            Err(GateError::BeforeSend(error)) => {
+                assert!(!admitted, "{current:?}");
+                assert_eq!(error.reason, "manifest_rollback");
+            }
+            Err(GateError::AfterSend) => panic!("nothing was sent"),
+        }
+    }
+}
+
+#[test]
+fn final_gate_rereads_task_and_scope_state_before_local_admission() {
+    for change in ["task", "scope"] {
         let (_dir, store, record) = fixture();
         let stored = activate(&store, &record);
         store
@@ -666,9 +674,6 @@ fn final_gate_rereads_task_tuple_and_policy_state_before_local_admission() {
         match change {
             "task" => store.revoke(&record.incarnation, "cancelled").unwrap(),
             "scope" => store.record_end(&end(&record.launch.authority)).unwrap(),
-            "policy" => {
-                store.advance_policy(&policy(21, b"newer-policy")).unwrap();
-            }
             _ => unreachable!(),
         }
         let called = AtomicBool::new(false);
@@ -676,7 +681,6 @@ fn final_gate_rereads_task_tuple_and_policy_state_before_local_admission() {
             &record.incarnation,
             "nonce-a",
             stored.generation,
-            0,
             record.policy.as_ref().unwrap(),
             || {
                 called.store(true, Ordering::SeqCst);
@@ -686,7 +690,6 @@ fn final_gate_rereads_task_tuple_and_policy_state_before_local_admission() {
         let expected = match change {
             "task" => "revoked",
             "scope" => "ended_previously",
-            "policy" => "manifest_rollback",
             _ => unreachable!(),
         };
         match result {
@@ -755,7 +758,6 @@ fn two_process_revocation_committed_first_prevents_gate_admission() {
         &record.incarnation,
         "nonce-a",
         preflight.generation,
-        0,
         record.policy.as_ref().unwrap(),
         || {
             admitted.store(true, Ordering::SeqCst);
@@ -786,7 +788,6 @@ fn two_process_nonholder_cannot_commit_between_gate_read_and_enqueue() {
             &record.incarnation,
             "nonce-a",
             preflight.generation,
-            0,
             record.policy.as_ref().unwrap(),
             || {
                 // Only this test waits inside the transaction to force a competing writer.
@@ -823,7 +824,6 @@ fn legacy_bound_cancel_committed_before_enqueue_is_revoked_without_queueing() {
         &record.incarnation,
         "legacy-before",
         preflight.generation,
-        0,
         record.policy.as_ref().unwrap(),
         "forward-a",
         || {
@@ -858,7 +858,6 @@ fn legacy_queue_full_rolls_back_dispatch_without_erasing_prepared_nonce() {
         &record.incarnation,
         "legacy-full",
         stored.generation,
-        0,
         record.policy.as_ref().unwrap(),
         "forward-a",
         || {
@@ -906,7 +905,6 @@ fn legacy_enqueue_survives_consumer_loss_as_unknown_and_does_not_enqueue_twice()
             &record.incarnation,
             "legacy-crash",
             stored.generation,
-            0,
             record.policy.as_ref().unwrap(),
             "forward-a",
             || Ok(()),
@@ -923,7 +921,6 @@ fn legacy_enqueue_survives_consumer_loss_as_unknown_and_does_not_enqueue_twice()
         &record.incarnation,
         "legacy-crash",
         stored.generation,
-        0,
         record.policy.as_ref().unwrap(),
         "forward-b",
         || panic!("an unknown old dispatch cannot be blindly resent"),
@@ -959,7 +956,6 @@ async fn starting_speech_preserves_queued_write_outcome_warning() {
             &record.incarnation,
             "during-startup",
             stored.generation,
-            0,
             record.policy.as_ref().unwrap(),
             "forward-a",
             || Ok(()),
@@ -997,7 +993,6 @@ fn legacy_cancel_after_enqueue_keeps_the_unsettled_dispatch_visible() {
             &record.incarnation,
             "legacy-after",
             stored.generation,
-            0,
             record.policy.as_ref().unwrap(),
             "forward-a",
             || Ok(()),
@@ -1042,7 +1037,7 @@ fn revocation_drops_the_start_policy_copy_and_keeps_what_refusals_read() {
     let (_dir, store, mut record) = fixture();
     // A manifest-sized envelope. The record stores each byte as a JSON number,
     // so 20 KiB of envelope becomes most of the record.
-    record.policy = Some(policy(20, &vec![0xA5; 20 * 1024]));
+    record.policy = Some(other_list(&vec![0xA5; 20 * 1024]));
     let active = activate(&store, &record);
     assert!(record_bytes(&store, &record.incarnation) > 60 * 1024);
 
@@ -1067,8 +1062,6 @@ fn revocation_drops_the_start_policy_copy_and_keeps_what_refusals_read() {
         store.find_digest(&[7; 32], "run-b").unwrap_err().reason,
         "revoked"
     );
-    // The manifest itself is still held once, in the policy ledger.
-    assert_eq!(store.latest_policy().unwrap(), active.record.policy.clone());
     store.revoke(&record.incarnation, "terminal").unwrap();
     assert_eq!(
         load(&conn, &record.incarnation).unwrap().generation,

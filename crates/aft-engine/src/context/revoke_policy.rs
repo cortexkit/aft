@@ -19,6 +19,7 @@ impl App {
 #[derive(Default)]
 pub(super) struct StoredPolicy {
     pub(super) grants: Vec<AccessGrant>,
+    pub(super) handed_over: store::handed_over::HandedOver,
     pub(super) mode: ApprovalMode,
     pub(super) role: store::ScopeRole,
     pub(super) person_could_cover: bool,
@@ -50,22 +51,28 @@ impl AppContext {
             .lock()
             .map_err(|_| unavailable("grant database lock poisoned".to_owned()))?;
         let result = (|| {
-            let rows = store::list_for_policy(
+            let hold_person = self.grant_revoke_gate().hold_person();
+            let could_cover = |grant: &AccessGrant| {
+                requested.is_some_and(|request| {
+                    grant.covers_kind(request.operation, &request.path, request.kind)
+                })
+            };
+            let rows = store::list_for_policy(&conn, &scope, hold_person, could_cover)?;
+            let handed_over = store::handed_over::still_allowed(
                 &conn,
                 &scope,
-                self.grant_revoke_gate().hold_person(),
-                |grant| {
-                    requested.is_some_and(|request| {
-                        grant.covers_kind(request.operation, &request.path, request.kind)
-                    })
-                },
+                rows.handed_over,
+                hold_person,
+                could_cover,
+                |head| self.current_outside_project(head.harness.as_ref()),
             )?;
             Ok(StoredPolicy {
                 grants: rows.grants,
                 mode: store::mode(&conn, &scope, outside)?,
                 role: store::scope_role(&conn, &scope)?,
-                person_could_cover: rows.person_could_cover
+                person_could_cover: (rows.person_could_cover || handed_over.person_could_cover)
                     && access_policy::scope_grants_denial().is_none(),
+                handed_over,
             })
         })();
         result.map_err(|error: rusqlite::Error| unavailable(error.to_string()))

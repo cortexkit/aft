@@ -4,6 +4,8 @@
 use super::*;
 use aft_store::names::PathName;
 
+mod engine_files;
+
 const FILES: usize = 400;
 
 fn path(index: usize) -> String {
@@ -87,6 +89,19 @@ fn two_checkouts_and_all_their_lists_share_names_and_stay_small() {
         assert!(todos <= 52 * FILES, "TODO counts: {} a file", todos / FILES);
         let state = view.state().heap_bytes(&mut Seen::new());
         assert!(state <= 148 * FILES, "state: {} a file", state / FILES);
+    }
+
+    // The symbols each checkout's outline and zoom read from memory.
+    for checkout in [&first, &second] {
+        let cache = Arc::new(std::sync::RwLock::new(crate::parser::SymbolCache::new()));
+        let view = checkout.view().unwrap();
+        let generation = cache.read().unwrap().generation();
+        let report = crate::data_layer::outline::prewarm(&view, &cache, generation, &|| false);
+        assert_eq!(report.unwrap().loaded, FILES as u64);
+        let cache = cache.read().unwrap();
+        assert!(same(&cache.names_for_test(), &before[0]));
+        let symbols = cache.estimated_memory().estimated_bytes.unwrap() as usize;
+        assert!(symbols <= 64 * FILES, "symbols: {} a file", symbols / FILES);
     }
 
     // An edit, a deletion and a rename in one checkout, before and after they

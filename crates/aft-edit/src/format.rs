@@ -4,6 +4,7 @@
 //! mapping, and the `auto_format` entry point used by `write_format_validate`.
 
 use crate::process_spawn::CommandExt as _;
+use aft_base::network_share::look;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -503,7 +504,7 @@ pub(crate) fn resolve_tool_uncached(command: &str, project_root: Option<&Path>) 
     if let Some(root) = project_root {
         let local_bin_dir = root.join("node_modules").join(".bin");
         for local_bin in local_node_bin_candidates(&local_bin_dir, command) {
-            if local_bin.exists() {
+            if look::exists(&local_bin) {
                 return Some(local_bin);
             }
         }
@@ -648,7 +649,7 @@ fn well_known_search_paths(command: &str, home: Option<&std::ffi::OsStr>) -> Vec
 /// inject candidates anchored at a tempdir.
 fn try_well_known_path_lookup_in(candidates: &[PathBuf]) -> Option<PathBuf> {
     for candidate in candidates {
-        if let Ok(metadata) = std::fs::metadata(candidate) {
+        if let Ok(metadata) = look::metadata(candidate) {
             if metadata.is_file() && is_executable(&metadata) {
                 return Some(candidate.clone());
             }
@@ -883,7 +884,7 @@ fn has_checker_support(lang: LangId) -> bool {
 fn nearest_package_manifest<'a>(directories: impl Iterator<Item = &'a Path>) -> Option<PathBuf> {
     for directory in directories {
         let manifest = directory.join("Cargo.toml");
-        if let Ok(source) = std::fs::read_to_string(&manifest) {
+        if let Ok(source) = look::read_to_string(&manifest) {
             if let Ok(value) = toml::from_str::<toml::Value>(&source) {
                 if value.get("package").is_some() {
                     return Some(manifest);
@@ -895,7 +896,7 @@ fn nearest_package_manifest<'a>(directories: impl Iterator<Item = &'a Path>) -> 
 }
 
 fn cargo_package_edition(manifest: &Path) -> Option<CargoPackageEdition> {
-    let source = std::fs::read_to_string(manifest).ok()?;
+    let source = look::read_to_string(manifest).ok()?;
     let value: toml::Value = toml::from_str(&source).ok()?;
     let edition = value.get("package")?.get("edition")?;
 
@@ -913,7 +914,7 @@ fn cargo_package_edition(manifest: &Path) -> Option<CargoPackageEdition> {
 fn workspace_package_edition<'a>(directories: impl Iterator<Item = &'a Path>) -> Option<String> {
     for directory in directories {
         let workspace_manifest = directory.join("Cargo.toml");
-        if let Ok(source) = std::fs::read_to_string(&workspace_manifest) {
+        if let Ok(source) = look::read_to_string(&workspace_manifest) {
             if let Ok(value) = toml::from_str::<toml::Value>(&source) {
                 if let Some(workspace) = value.get("workspace") {
                     return workspace
@@ -1694,7 +1695,7 @@ fn has_project_config(project_root: Option<&Path>, filenames: &[&str]) -> bool {
         Some(r) => r,
         None => return false,
     };
-    filenames.iter().any(|f| root.join(f).exists())
+    filenames.iter().any(|f| look::exists(&root.join(f)))
 }
 
 /// Check if pyproject.toml exists and contains a `[tool.<name>]` section.
@@ -1704,10 +1705,10 @@ fn has_pyproject_tool(project_root: Option<&Path>, tool_name: &str) -> bool {
         None => return false,
     };
     let pyproject = root.join("pyproject.toml");
-    if !pyproject.exists() {
+    if !look::exists(&pyproject) {
         return false;
     }
-    match std::fs::read_to_string(&pyproject) {
+    match look::read_to_string(&pyproject) {
         Ok(content) => {
             let pattern = format!("[tool.{}]", tool_name);
             content.contains(&pattern)
@@ -2541,7 +2542,7 @@ fn parse_biome_json_value(
         Vec::new()
     };
 
-    let source = std::fs::read_to_string(file).ok();
+    let source = look::read_to_string(file).ok();
     for diag in diagnostics {
         if let Some(diag_file) = json_location_path(diag) {
             if !diagnostic_path_matches(file, diag_file) {

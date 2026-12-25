@@ -7,7 +7,7 @@ use super::*;
 use crate::gh_shim_speech::start_view::PROVISIONED_ENV;
 use std::cell::Cell;
 
-const SIGNED_REPO: &str = "cortexkit/aft";
+const FIRST_REPO: &str = "cortexkit/aft";
 const LIVE_REPO: &str = "live/only";
 const AGENT: &str = "alfonso-aft";
 
@@ -65,68 +65,43 @@ fn unread_text(command: &str, repository: &str) -> String {
 }
 
 #[test]
-fn the_live_owners_replace_only_the_resolved_list_never_a_stored_one() {
+fn a_shell_and_the_daemon_see_the_owners_that_were_listed_last() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     let paths = &fixture.paths;
-    let now = unix_seconds();
-    let stored = || {
-        [
-            &paths.manifest,
-            &paths.last_valid_manifest,
-            &paths.version_high_water,
-        ]
-        .map(|path| fs::read(path).unwrap())
+    let owners = |paths: &StatePaths| {
+        let list = list_in_force(paths).expect("a list is in force");
+        (list.owner_source, list.bindings)
     };
-    let resolved = |paths: &StatePaths| {
-        let ManifestResolution::Active(manifest) = resolve_manifest(paths, now) else {
-            panic!("a list is active");
-        };
-        (manifest.owner_source, manifest.bindings)
+    let listed = |repository: &str| {
+        (
+            OwnerSource::ServiceConnections,
+            BTreeMap::from([(repository.to_string(), AGENT.to_string())]),
+        )
     };
-    let before = stored();
-    let signed = (
-        OwnerSource::SignedList,
-        BTreeMap::from([(SIGNED_REPO.to_string(), AGENT.to_string())]),
-    );
-    assert_eq!(resolved(paths), signed);
-
+    assert_eq!(owners(paths), listed(FIRST_REPO));
     publish(paths, Ok(list(6, &[(LIVE_REPO, AGENT)])));
-    let live = (
-        OwnerSource::ServiceConnections,
-        BTreeMap::from([(LIVE_REPO.to_string(), AGENT.to_string())]),
-    );
-    assert_eq!(resolved(paths), live);
-    assert_eq!(resolved(&paths.clone().for_daemon()), live);
-    assert_eq!(stored(), before);
-    // The daemon's copy of the signed policy keeps the signed owners.
-    let (_, captured, _) = capture_speech_policy_at(paths).unwrap().unwrap();
-    assert_eq!(captured, signed.1);
-
-    // A damaged signed list means nothing here: the built-in list decides.
-    fs::write(&paths.manifest, "damaged").unwrap();
-    assert_eq!(resolved(paths), live);
+    assert_eq!(owners(paths), listed(LIVE_REPO));
+    assert_eq!(owners(&paths.clone().for_daemon()), listed(LIVE_REPO));
     forget_for_test(&paths.root);
 }
 
 #[cfg(unix)]
 #[test]
-fn a_shell_follows_the_live_owner_and_not_the_signed_one() {
+fn a_shell_follows_the_owner_that_was_listed_last() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
-    let signed_reason =
-        "which is not a bot-bound repository (the signed gh routing manifest binds no bot to it)";
+    let reason =
+        "which is not a bot-bound repository (no bot is connected to it in Service Connections)";
     assert_eq!(
         refusals(&comment_on(LIVE_REPO)),
-        [unbound_text(signed_reason, LIVE_REPO)]
+        [unbound_text(reason, LIVE_REPO)]
     );
 
     publish(&fixture.paths, Ok(list(6, &[(LIVE_REPO, AGENT)])));
-    let live_reason =
-        "which is not a bot-bound repository (no bot is connected to it in Service Connections)";
     assert_eq!(
-        refusals(&comment_on(SIGNED_REPO)),
-        [unbound_text(live_reason, SIGNED_REPO)]
+        refusals(&comment_on(FIRST_REPO)),
+        [unbound_text(reason, FIRST_REPO)]
     );
 
     let plan = |repository: &str| {
@@ -145,9 +120,9 @@ fn a_shell_follows_the_live_owner_and_not_the_signed_one() {
     };
     // The live repository has its bot and only lacks a running daemon.
     assert_eq!(plan(LIVE_REPO), "not_r3");
-    assert_eq!(plan(SIGNED_REPO), "repository_denied");
+    assert_eq!(plan(FIRST_REPO), "repository_denied");
     let _provisioned = Env::set(PROVISIONED_ENV, Some(OsStr::new("1")));
-    assert!(refusals(&comment_on(SIGNED_REPO))[0].contains("(repository_denied)"));
+    assert!(refusals(&comment_on(FIRST_REPO))[0].contains("(repository_denied)"));
 }
 
 #[cfg(unix)]
@@ -169,7 +144,7 @@ fn without_a_usable_list_every_bot_write_is_refused_and_none_runs_as_the_operato
     ];
     for bytes in damaged {
         fs::write(&path, bytes).unwrap();
-        for repository in [SIGNED_REPO, LIVE_REPO] {
+        for repository in [FIRST_REPO, LIVE_REPO] {
             assert_eq!(
                 refusals(&comment_on(repository)),
                 [unread_text("issue comment", repository)]
@@ -184,12 +159,12 @@ fn without_a_usable_list_every_bot_write_is_refused_and_none_runs_as_the_operato
 }
 
 #[test]
-fn a_file_in_an_unknown_format_is_ignored() {
+fn a_file_in_an_unknown_format_decides_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join(FILE_NAME);
-    assert_eq!(OwnerView::read(&path), OwnerView::SignedList);
+    assert_eq!(OwnerView::read(&path), OwnerView::Undecided);
     fs::write(&path, r#"{"format_version":2,"owners":[]}"#).unwrap();
-    assert_eq!(OwnerView::read(&path), OwnerView::SignedList);
+    assert_eq!(OwnerView::read(&path), OwnerView::Undecided);
 }
 
 #[test]
@@ -200,7 +175,7 @@ fn an_owner_that_changes_while_a_command_starts_stops_it() {
     let run = |args: &[OsString], during: Option<OwnerList>| {
         publish(
             &fixture.paths,
-            Ok(list(6, &[(SIGNED_REPO, AGENT), (LIVE_REPO, AGENT)])),
+            Ok(list(6, &[(FIRST_REPO, AGENT), (LIVE_REPO, AGENT)])),
         );
         let during = Cell::new(during);
         let native = Cell::new(false);
@@ -222,12 +197,12 @@ fn an_owner_that_changes_while_a_command_starts_stops_it() {
     // A write that was the bot's a moment ago must not become the operator's.
     let gone = || Some(list(7, &[(LIVE_REPO, AGENT)]));
     assert_eq!(
-        run(&comment_on(SIGNED_REPO), gone()),
+        run(&comment_on(FIRST_REPO), gone()),
         (REFUSAL_EXIT_STATUS, false)
     );
     assert_eq!(run(&read, gone()), (REFUSAL_EXIT_STATUS, false));
     // The generation also moves without a changed owner.
-    let same = list(7, &[(SIGNED_REPO, AGENT), (LIVE_REPO, AGENT)]);
+    let same = list(7, &[(FIRST_REPO, AGENT), (LIVE_REPO, AGENT)]);
     assert_eq!(run(&read, Some(same)), (0, true));
 }
 
@@ -242,7 +217,7 @@ fn auth_status_names_service_connections_as_the_source() {
     let provenance = RungRecordProvenance {
         image_path: "/aft".into(),
         version: "test".into(),
-        repo_key: SIGNED_REPO.into(),
+        repo_key: FIRST_REPO.into(),
     };
     write_rung_record_silently(
         &fixture.paths,
@@ -276,7 +251,7 @@ fn auth_status_names_service_connections_as_the_source() {
         )
     );
     assert_eq!(
-        report(SIGNED_REPO),
+        report(FIRST_REPO),
         (
             vec![
                 "X Governed writes: none (cortexkit/aft is unbound; writes are refused unless the operator bypass applies)".to_string(),
@@ -291,7 +266,7 @@ fn auth_status_names_service_connections_as_the_source() {
     )
     .unwrap();
     assert_eq!(
-        report(SIGNED_REPO),
+        report(FIRST_REPO),
         (
             vec![
                 "X Governed writes: none (AFT has not read the list of bots from Service Connections)".to_string(),
@@ -372,14 +347,16 @@ fn a_workers_shell_gets_the_daemons_owners_or_a_copy_that_refuses() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     let source = &fixture.paths;
-    let anchor = trust_root::shell_anchor().unwrap();
-    let _anchor = Env::set(trust_root::ANCHOR_ENV, Some(OsStr::new(&anchor)));
+    decide_for_test(&source.root, None);
     let seed = |name: &str| {
         let root = source.root.join("..").join(name);
         seed_worker_state(&root).unwrap();
         StatePaths::from_root(root)
     };
-    assert!(!seed("signed").root.join(FILE_NAME).exists());
+    // While nobody decides, the shell learns no owner, so it refuses too.
+    let worker = seed("undecided");
+    assert!(!worker.root.join(FILE_NAME).exists());
+    assert!(list_in_force(&worker).is_none());
 
     let owners = for_root(&source.root);
     owners.list_read(0, Ok(list(6, &[(LIVE_REPO, AGENT)])));
@@ -390,9 +367,7 @@ fn a_workers_shell_gets_the_daemons_owners_or_a_copy_that_refuses() {
     )
     .unwrap();
     let worker = seed("live");
-    let manifest = resolve_manifest(&worker, unix_seconds())
-        .into_manifest()
-        .unwrap();
+    let manifest = list_in_force(&worker).unwrap();
     assert_eq!(
         manifest.bindings,
         BTreeMap::from([(LIVE_REPO.to_string(), AGENT.to_string())])
@@ -405,16 +380,14 @@ fn a_workers_shell_gets_the_daemons_owners_or_a_copy_that_refuses() {
     assert_eq!(mode & 0o777, 0o600);
 
     // Live ownership without a list and without a file: the worker's copy says
-    // so instead of falling back to the signed owners.
+    // so.
     forget_for_test(&source.root);
     fs::remove_file(source.root.join(FILE_NAME)).unwrap();
     let owners = for_root(&source.root);
     owners.list_read(0, Err("no answer".into()));
     fs::remove_file(source.root.join(FILE_NAME)).unwrap();
     let worker = seed("unread");
-    let manifest = resolve_manifest(&worker, unix_seconds())
-        .into_manifest()
-        .unwrap();
+    let manifest = list_in_force(&worker).unwrap();
     assert_eq!(manifest.owner_source, OwnerSource::Unreadable);
     assert!(manifest.bindings.is_empty());
     forget_for_test(&source.root);
@@ -423,13 +396,11 @@ fn a_workers_shell_gets_the_daemons_owners_or_a_copy_that_refuses() {
 #[test]
 fn a_workers_read_follows_the_daemons_owners_and_names_the_source() {
     let _lock = crate::test_env::process_env_lock();
-    let manifest: Manifest =
-        serde_json::from_str(include_str!("../../fixtures/gh_shim/v20-manifest.json")).unwrap();
-    let fixture = RunWithFixture::new(&manifest);
+    let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
     let visible = |repository: &str| verified_worker_read_repository(Some(repository));
     assert_eq!(
         visible(LIVE_REPO).unwrap_err(),
-        "the ticket's repository snapshot has no signed bot binding"
+        "no bot is connected in Service Connections to the repository this command started in"
     );
     let owners = for_root(&fixture.paths.root);
     owners.list_read(0, Ok(list(6, &[(LIVE_REPO, AGENT)])));
@@ -443,7 +414,7 @@ fn a_workers_read_follows_the_daemons_owners_and_names_the_source() {
     assert!(visible("forged/repo").is_err());
     assert_eq!(visible(LIVE_REPO).unwrap(), LIVE_REPO);
     assert_eq!(
-        visible(SIGNED_REPO).unwrap_err(),
+        visible(FIRST_REPO).unwrap_err(),
         "no bot is connected in Service Connections to the repository this command started in"
     );
     forget_for_test(&fixture.paths.root);
@@ -460,8 +431,8 @@ fn a_bot_connected_after_a_refused_probe_counts_at_once() {
     let provenance = RungRecordProvenance::for_target(&target, &paths.root);
     let unbound =
         RungDetermination::r2(now, R2Reason::AgentBindingUnavailable, Some(1), &provenance).record;
-    let holds = |record: &RungRecord| cached_rung_holds(paths, record, &target, &paths.root, now);
-    assert!(holds(&unbound), "the signed list keeps its cache");
+    let holds = |record: &RungRecord| cached_rung_holds(paths, record, &target, &paths.root);
+    assert!(holds(&unbound), "the target has no bot");
     publish(paths, Ok(list(6, &[("o/other", AGENT)])));
     assert!(holds(&unbound), "the target still has no bot");
     publish(paths, Ok(list(7, &[(LIVE_REPO, AGENT)])));
@@ -520,7 +491,7 @@ fn a_recorded_route_ends_with_the_owners_it_was_checked_under() {
     let paths = &fixture.paths;
     configure_connection(paths);
     let _late = rung_cache::ExpiredDiscovery::new();
-    let delete = ["release", "delete", "v1", "--yes", "--repo", SIGNED_REPO];
+    let delete = ["release", "delete", "v1", "--yes", "--repo", FIRST_REPO];
     let rung = || {
         let args = delete.map(OsString::from);
         let target = TargetRepository::from_invocation(&args);
@@ -528,23 +499,23 @@ fn a_recorded_route_ends_with_the_owners_it_was_checked_under() {
             .record
             .rung
     };
-    // The signed list keeps its record, as before.
-    record_route(paths, SIGNED_REPO);
+    // The record holds under the owners of the fixture.
+    record_route(paths, FIRST_REPO);
     assert_eq!(rung(), Rung::R3);
     assert_eq!(reaches_gh(&delete), REFUSED);
 
-    let bound = || list(6, &[(SIGNED_REPO, AGENT), (LIVE_REPO, AGENT)]);
+    let bound = || list(6, &[(FIRST_REPO, AGENT), (LIVE_REPO, AGENT)]);
     publish(paths, Ok(bound()));
-    assert_ne!(rung(), Rung::R3, "recorded while the signed list decided");
+    assert_ne!(rung(), Rung::R3, "recorded under other owners");
     for after in [
         Some(list(7, &[(LIVE_REPO, AGENT)])),
-        Some(list(7, &[(SIGNED_REPO, "agent-new"), (LIVE_REPO, AGENT)])),
+        Some(list(7, &[(FIRST_REPO, "agent-new"), (LIVE_REPO, AGENT)])),
         // Taking a permission away does not move the generation.
         Some(list(6, &[(LIVE_REPO, AGENT)])),
         None,
     ] {
         publish(paths, Ok(bound()));
-        record_route(paths, SIGNED_REPO);
+        record_route(paths, FIRST_REPO);
         assert_eq!(rung(), Rung::R3);
         match after {
             Some(list) => publish(paths, Ok(list)),
@@ -553,7 +524,7 @@ fn a_recorded_route_ends_with_the_owners_it_was_checked_under() {
         assert_ne!(rung(), Rung::R3);
         assert_eq!(reaches_gh(&delete), REFUSED);
     }
-    record_route(paths, SIGNED_REPO);
+    record_route(paths, FIRST_REPO);
     assert_ne!(rung(), Rung::R3, "an unread list vouches for no record");
 }
 
@@ -715,7 +686,7 @@ fn a_list_in_flight_when_the_capability_goes_away_does_not_turn_live_mode_on() {
     let started = owners.read_started();
     assert!(!owners.described(owners.describe_started(), false));
     owners.list_read(started, Ok(list(6, &[(LIVE_REPO, AGENT)])));
-    assert_eq!(owners.view(), OwnerView::SignedList);
+    assert_eq!(owners.view(), OwnerView::Undecided);
     assert!(!temp.path().join(FILE_NAME).exists());
 }
 
@@ -781,26 +752,6 @@ fn an_older_list_is_read_again_after_a_minute() {
     assert!(after(60));
 }
 
-#[test]
-fn a_shell_start_asks_again_only_after_a_failure_and_once_a_minute() {
-    let temp = tempfile::tempdir().unwrap();
-    let owners = for_root(temp.path());
-    let now = Instant::now();
-    let after = |seconds| owners.describe_again(now + Duration::from_secs(seconds));
-    assert!(!after(0), "nothing failed");
-    let failed = owners.describe_started();
-    let newer = owners.describe_started();
-    owners.describe_failed(failed);
-    assert!(after(0));
-    assert!(!after(59));
-    assert!(after(60));
-    owners.described(newer, false);
-    assert!(!after(200), "a newer answer settled the mode");
-    owners.describe_failed(owners.describe_started());
-    owners.list_read(owners.read_started(), Ok(list(6, &[(LIVE_REPO, AGENT)])));
-    assert!(!after(300), "live ownership is known");
-}
-
 /// An earlier process recorded that the list never came, or an old list. In a
 /// session without an agent, nothing but this question finds out more.
 #[test]
@@ -813,7 +764,7 @@ fn a_restart_asks_for_what_an_earlier_process_recorded() {
         fs::write(temp.path().join(FILE_NAME), file).unwrap();
         let owners = for_root(temp.path());
         let now = Instant::now();
-        let asks = |seconds| owners.describe_first(now + Duration::from_secs(seconds));
+        let asks = |seconds| owners.describe_due(now + Duration::from_secs(seconds));
         assert!(asks(0), "{file}");
         assert!(!asks(59));
         owners.describe_failed(owners.describe_started());
@@ -828,20 +779,23 @@ fn a_restart_asks_for_what_an_earlier_process_recorded() {
     }
 }
 
-/// Between the first description that offers the list and the list itself, a
-/// shell must not take the signed list's word that a repository has no bot.
+/// Between the first description that offers the list and the list itself, any
+/// repository may have a bot.
 #[cfg(unix)]
 #[test]
-fn an_offered_list_ends_the_signed_ownership_before_it_is_read() {
+fn an_offered_list_refuses_every_bot_write_until_it_is_read() {
     let _lock = crate::test_env::process_env_lock();
     let fixture = RunWithFixture::new(&super::super::tests::fixture_manifest());
+    decide_for_test(&fixture.paths.root, None);
+    forget_for_test(&fixture.paths.root);
+    fs::remove_file(fixture.paths.root.join(known::KNOWN_FILE_NAME)).unwrap();
     let owners = for_root(&fixture.paths.root);
     assert!(owners.described(owners.describe_started(), true));
     assert_eq!(owners.view(), OwnerView::Live(None));
 
     for bypass in [None, Some(OsStr::new("operator"))] {
         let _bypass = Env::set("GH_SHIM_BYPASS", bypass);
-        for repository in [SIGNED_REPO, LIVE_REPO] {
+        for repository in [FIRST_REPO, LIVE_REPO] {
             assert_eq!(
                 refusals(&comment_on(repository)),
                 [unread_text("issue comment", repository)]

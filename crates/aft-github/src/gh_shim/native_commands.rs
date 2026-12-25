@@ -59,7 +59,11 @@ pub(super) fn built_in(verb: &str) -> bool {
 pub(super) fn refuse_direct(args: &[OsString]) -> Option<i32> {
     let first = args.first()?;
     if first.as_encoded_bytes().first() == Some(&b'-') {
-        return None;
+        // Behind `--help` the word can still be an alias or an extension, which
+        // gets the flag handed over.
+        let handed_over =
+            first == "--help" && command_head(args).is_some_and(|(verb, _, _)| !built_in(&verb));
+        return handed_over.then(external_refusal);
     }
     refuse_head(args, first)
 }
@@ -70,6 +74,9 @@ pub(super) fn refuse_native(args: &[OsString]) -> Option<i32> {
     refuse_direct(args)
         .or_else(|| refuse_leading_options(args))
         .or_else(|| command_is_hidden(args).then(external_refusal))
+        // An alias can add a command that this version of `gh` lacks, also below
+        // a built-in one: `discussion list` can stand for a comment.
+        .or_else(|| super::automatic::may_be_an_alias(args).then(external_refusal))
 }
 
 fn refuse_leading_options(args: &[OsString]) -> Option<i32> {
@@ -112,7 +119,8 @@ fn refuse_head(args: &[OsString], head: &OsString) -> Option<i32> {
     None
 }
 
-fn changes_config(args: &[OsString]) -> bool {
+/// Whether a command changes the settings or the login of `gh` itself.
+pub(super) fn changes_config(args: &[OsString]) -> bool {
     if operator_credential_use(args)
         .is_some_and(|(_, usage)| usage == CredentialUse::ChangesCredentials)
     {

@@ -1445,6 +1445,8 @@ fn catalog_before_runon_diagnostics(
             route.scope.as_ref(),
         );
     let config = ctx.config();
+    let mut head = tool_provider::HeadSettings::from_config(&crate::config::Config::default());
+    head.saved_outputs = route.saved_output_route().is_some();
     tool_provider::catalog_for_route_with_override(
         request,
         preset,
@@ -1453,7 +1455,7 @@ fn catalog_before_runon_diagnostics(
         (runon, config.revision_reads),
         config.bash.worker_wait_max_ms,
         (confined, custody),
-        tool_provider::HeadSettings::from_config(&crate::config::Config::default()),
+        head,
         None,
     )
     .unwrap()

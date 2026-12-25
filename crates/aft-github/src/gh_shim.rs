@@ -22,8 +22,6 @@ use std::process::Command;
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::Engine;
-use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -54,25 +52,22 @@ mod enable_gate;
 mod environment_admin;
 pub(crate) mod former_names;
 mod governed_api;
-pub(crate) mod governed_state;
 mod graphql_files;
-mod manifest_acceptance;
 mod native_commands;
 use graphql_files::graphql_query_is_read_only;
-use manifest_acceptance::{load_verified_manifest, manifest_acceptance_lock, resolve_manifest};
 mod manifest_guard;
 #[cfg(test)]
 use manifest_guard::api_refusal_subject;
-use manifest_guard::unclassified_refusal_text;
 mod state_paths;
+#[doc(hidden)]
+pub mod switched_on;
 #[cfg(test)]
 use state_paths::gh_shim_state_dir_from;
-use state_paths::StatePaths;
+pub(crate) use state_paths::read_plain;
+use state_paths::{open_plain, write_plain, StatePaths};
 #[doc(hidden)]
 pub mod live_owners;
 mod local_text;
-pub mod manifest_sync;
-mod manifest_wire;
 mod native_guard;
 mod origin_remote;
 mod prefrontal_route;
@@ -86,8 +81,6 @@ mod secret_list;
 mod speech_policy;
 mod thread_target;
 mod ticket_repository;
-#[doc(hidden)]
-pub mod trust_root;
 mod v22_rows;
 mod v23_queue;
 mod variable_rows;
@@ -109,6 +102,7 @@ use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
 use captured_dispatch::{captured_plan, captured_rung_refusal};
+use command_list::list_in_force;
 use governed_api::{governed_api_canonicalization, is_reviewed_governed_api_rule};
 use prefrontal_route::select_route_holder;
 use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
@@ -116,15 +110,12 @@ use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
 };
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
-#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
-use speech_policy::validate_speech_policy;
 pub(crate) use speech_policy::{
-    capture_speech_policy, speech_start_classification, validate_speech_policy_for,
+    capture_speech_policy, speech_start_classification, validate_speech_policy,
 };
-#[cfg(test)]
-use speech_policy::{capture_speech_policy_at, verified_speech_manifest_at};
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
-use unbound_safe::{help_requested, is_unbound_safe};
+pub(crate) use unbound_safe::speech_protected_without_view;
+use unbound_safe::{help_requested, is_unbound_safe, shows_token};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
@@ -143,11 +134,6 @@ mod plexus_contract_judge;
 #[cfg(test)]
 #[path = "gh_shim/v19_compat_tests.rs"]
 mod v19_compat_tests;
-pub const SCHEMA_FLOOR: u64 = 1;
-/// Envelope version that carries the manifest as exact signed bytes. Envelope
-/// v1 re-serialized the parsed manifest at verify time; envelope v2 verifies
-/// the distributed bytes themselves (see the verifier-site contract).
-pub const ENVELOPE_VERSION: u64 = 2;
 pub const REFUSAL_EXIT_STATUS: i32 = 86;
 pub const OUTCOME_UNKNOWN_EXIT_STATUS: i32 = 87;
 const UPSTREAM_FAILURE_EXIT_STATUS: i32 = 1;
@@ -159,25 +145,20 @@ const DISCOVERY_BUDGET: Duration = Duration::from_secs(2);
 const DISCOVERY_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15);
 const RECENTLY_REACHABLE_WINDOW: Duration = Duration::from_secs(300);
-/// Clock skew tolerated before a manifest's signed issue time counts as being
-/// in the future and therefore invalid.
-const ISSUED_AT_FUTURE_SKEW: Duration = Duration::from_secs(300);
 const ROUTING_OPERATION: &str = "gh.route";
 #[cfg(test)]
 const ROUTING_HOLDER_MODULE_ID: &str = crate::access_policy::prefrontal::MODULE_ID;
-const MANIFEST_ARTIFACT_ID: &str = "gh-routing-manifest";
 const V1_GOVERNED_TUPLES: &[&str] = &["issue comment", "pr comment", "pr review", "issue reaction"];
 const V1_ADMIN_TUPLES: &[&str] = &["issue close", "pr close", "pr merge", "release create"];
 const V9_ADMIN_TUPLES: &[&str] = &["repo edit", "run delete"];
-// v11 keeps the four thread-state verbs on the admin allowlist so a still-live
-// v11 manifest (no canonicalization) continues to refuse them as admin until a
-// signed v12 artifact moves them to governed.
+// A list of version 11 has the thread-state verbs in the admin class, without
+// their accepted arguments. From version 12 on they belong to the bot.
 const V11_ADMIN_TUPLES: &[&str] = &["issue reopen", "pr reopen"];
 const V12_GOVERNED_TUPLES: &[&str] = &["issue close", "issue reopen", "pr close", "pr reopen"];
 const TARGET_AND_STATE_FORM: &str = "target-and-state";
 const ISSUE_CLOSE_REASONS: &[&str] = &["completed", "not_planned"];
 // These v10 tuples are explicitly reviewed for the operator-only bypass and
-// still require a matching signed manifest declaration. A rerun is
+// still require a matching declaration in the list. A rerun is
 // administration rather than governed bot speech: it has no public attribution
 // surface, while granting speech Apps actions:write would widen the compromise
 // surface. v15 admits cancellation under the same audited operator authority:
@@ -299,7 +280,7 @@ const PR_EDIT_LABEL_REFUSAL_TEXT: &str = r#"`pr edit` as the bot changes only th
 /// replaced with the refused flag as the caller spelled it.
 const PR_EDIT_FLAG_REFUSAL_TEXT: &str = r#"`{flag}`: `pr edit` as the bot accepts only --title/-t, --body/-b, --body-file/-F and --repo."#;
 /// The body fields the `pr create` reader produces, in the order the manifest
-/// declares them. The reader is purpose-built for this list, so a signed
+/// declares them. The reader is purpose-built for this list, so a
 /// declaration naming any other list is refused rather than half-honoured.
 const PR_CREATE_BODY_FIELDS: &[&str] = &["title", "body", "base", "head", "draft"];
 /// `gh pr create` flags the governed request cannot carry. Reviewers,
@@ -434,10 +415,9 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
 /// Aliases and extensions run code the shim cannot inspect (`native_commands`).
 /// `operator_credential_use` handles `gh auth` before this list is consulted.
 const UNBOUND_SAFE_COMMANDS: &[&str] = &[
-    // Reads beyond `READ_ONLY_ACTION_TUPLES`. They only fetch from GitHub.
-    // (That table also feeds classification on bound repositories, so these
-    // stay here instead of widening it.) `status` takes no subcommand; a
-    // value flag such as `status -o org` reads as a subcommand and is refused.
+    // Reads beyond `READ_ONLY_ACTION_TUPLES`, which also feeds classification on
+    // bound repositories. `status` takes no subcommand; a value flag such as
+    // `status -o org` reads as a subcommand and is refused.
     "search issues",
     "search prs",
     "search repos",
@@ -448,6 +428,7 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "gist list",
     "gist view",
     "variable get",
+    "variable list",
     "ruleset list",
     "ruleset view",
     "ruleset check",
@@ -589,9 +570,6 @@ fn governance_probe_timeout_text(elapsed_ms: u64, stage: ProbeStage) -> String {
         "governance probe timed out after {elapsed_ms} ms at {stage} (daemon may be busy; host load?) - this repository's actions are identity-governed, so the command was not run; retry"
     )
 }
-const UNTRUSTED_MANIFEST_KEY_STEERING: &str =
-    "ask the operator to install a manifest signed by the daemon's pinned policy root";
-const NO_TRUST_ROOT_REFUSAL: &str = "GitHub writes are refused because this shell has no usable pinned policy root. Start a new shell. If the problem persists, ask the operator to check the daemon and run `ck policy-root set` if no root is pinned. Known safe commands still work.";
 const PRE_PROVENANCE_RECORD: &str = "unrecorded (pre-provenance record)";
 const GH_SHIM_STATE_DIR_ENV: &str = "AFT_GH_SHIM_STATE_DIR";
 
@@ -603,8 +581,6 @@ pub enum RefusalCode {
     WorkerWriteRefused,
     Unclassified,
     AdminTier,
-    ManifestBelowFloor,
-    ManifestRegressed,
     ManifestUnavailable,
     SeamSchemaMismatch,
     UnboundIdentity,
@@ -626,13 +602,11 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 22] = [
         Self::WorkerNativeGh,
         Self::WorkerWriteRefused,
         Self::Unclassified,
         Self::AdminTier,
-        Self::ManifestBelowFloor,
-        Self::ManifestRegressed,
         Self::ManifestUnavailable,
         Self::SeamSchemaMismatch,
         Self::UnboundIdentity,
@@ -659,8 +633,6 @@ impl RefusalCode {
             Self::WorkerWriteRefused => crate::gh_shim_speech::WORKER_WRITE_CODE,
             Self::Unclassified => "gh_shim_unclassified",
             Self::AdminTier => "gh_shim_admin_tier",
-            Self::ManifestBelowFloor => "gh_shim_manifest_below_floor",
-            Self::ManifestRegressed => "gh_shim_manifest_regressed",
             Self::ManifestUnavailable => "gh_shim_manifest_unavailable",
             Self::SeamSchemaMismatch => "gh_shim_seam_schema_mismatch",
             Self::UnboundIdentity => "gh_shim_unbound_identity",
@@ -683,57 +655,12 @@ impl RefusalCode {
     }
 }
 
-/// Offline self-report uses diagnostic identifiers distinct from invocation
-/// refusals. A report can therefore describe historical local-state trouble
-/// without pretending that an upstream `gh` invocation was refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SelfReportDiagnostic {
-    ManifestUnavailable,
-    ManifestInvalid,
-    ManifestBelowFloor,
-    ManifestRegressed,
-    ManifestRollback,
-    RungUnavailable,
-}
-
-impl SelfReportDiagnostic {
-    pub const ALL: [Self; 6] = [
-        Self::ManifestUnavailable,
-        Self::ManifestInvalid,
-        Self::ManifestBelowFloor,
-        Self::ManifestRegressed,
-        Self::ManifestRollback,
-        Self::RungUnavailable,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ManifestUnavailable => "gh_shim_status_manifest_unavailable",
-            Self::ManifestInvalid => "gh_shim_status_manifest_invalid",
-            Self::ManifestBelowFloor => "gh_shim_status_manifest_below_floor",
-            Self::ManifestRegressed => "gh_shim_status_manifest_regressed",
-            Self::ManifestRollback => "gh_shim_status_manifest_rollback",
-            Self::RungUnavailable => "gh_shim_status_rung_unavailable",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Mechanical,
     Governed,
     Admin,
-}
-
-impl Tier {
-    fn rank(self) -> u8 {
-        match self {
-            Self::Mechanical => 0,
-            Self::Governed => 1,
-            Self::Admin => 2,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -861,6 +788,9 @@ fn run_with_native(
         native_commands::refuse_native(checked)
             .unwrap_or_else(|| native_dispatch(Some(&manifest_guard), checked, &relay))
     };
+    if unbound_safe::is_the_persons_help(args, &relay.relay) {
+        return native(args);
+    }
     let mut delegate = |args: &[OsString]| workflow_approval::guard_native(args, &mut native);
     if local_text::for_captured_head(args) {
         return delegate(args);
@@ -948,142 +878,84 @@ fn run_with_native(
         return run_captured_protected(
             args,
             &paths,
-            &manifest_guard,
             &TargetRepository::from_invocation(args),
             &cwd,
             now,
         );
     }
 
-    // Presence-based regressed-manifest arm. Decide from the installed artifact
-    // BEFORE any rung probe so a governed refusal never depends on daemon
-    // reachability. Only the built-in safe commands can pass a broken list.
-    let initial_manifest = manifest_guard.initial();
-    let invalid_manifest_problem = initial_manifest.invalid_problem().cloned();
-    if let ManifestResolution::Regressed { manifest, problem } = initial_manifest {
-        match read_identity(args, manifest, &paths, &relay) {
-            Ok(Some(true)) => {
-                return refuse(
-                    RefusalCode::ManifestRegressed,
-                    "worker reads require a valid signed manifest; repair the installed manifest",
-                )
-            }
-            Err(_) if worker_reads::refuse_unavailable_identity(&paths, &relay.relay) => {
-                return refuse(
-                    RefusalCode::GovernanceUnavailable,
-                    GOVERNANCE_UNAVAILABLE_TEXT,
-                );
-            }
-            Err(_) | Ok(Some(false) | None) => {}
-        }
-        return match regressed_disposition(args, manifest, current_platform(), problem) {
-            RegressedDisposition::Passthrough => {
-                delegate_after_invalid_manifest_notice(args, problem, delegate)
-            }
-            RegressedDisposition::Refuse { code, text } => refuse(code, &text),
-        };
-    }
+    let Some(manifest) = manifest_guard.initial() else {
+        return manifest_guard.dispatch_without_a_list(args, delegate);
+    };
 
     let target = TargetRepository::from_invocation(args);
     // Probing can publish captured context after the initial check. Recheck at
     // every later passthrough boundary without changing unprovisioned fallback.
     let captured_now = || {
         (!operator_bypass_requested() && crate::gh_shim_speech::start_view::protected(args))
-            .then(|| run_captured_protected(args, &paths, &manifest_guard, &target, &cwd, now))
+            .then(|| run_captured_protected(args, &paths, &target, &cwd, now))
     };
-    // A write aimed at a repository no signed binding covers cannot be spoken
-    // by any bot, and upstream `gh` would run it under the operator's own
-    // login. Decide that before the rung probe: the answer does not depend on
-    // the governance daemon, and a bound target falls through to the governed
-    // path below unchanged. Without a signed manifest there are no bindings to
-    // compare against; the fallback checks manifest history before allowing
-    // upstream execution.
-    if let ManifestResolution::Active(manifest) = initial_manifest {
-        if let Some(status) = worker_reads::dispatch(args, manifest, &paths, &relay, read_identity)
-        {
+    // A write aimed at a repository without a bot cannot be spoken by any bot,
+    // and upstream `gh` would run it under the operator's own login. Decide that
+    // before the rung probe: the answer does not depend on the governance
+    // daemon, and a bound target falls through to the governed path below
+    // unchanged.
+    if let Some(status) = worker_reads::dispatch(args, manifest, &paths, &relay, read_identity) {
+        return status;
+    }
+    // Check operator bypasses before discovery can report governed routing as
+    // unavailable and hide the credential-specific refusal.
+    if operator_bypass_requested()
+        && match classify(args, manifest, current_platform()) {
+            Classification::Admin { .. } => true,
+            Classification::Governed { tuple, .. } => {
+                actions_runs::operator_twin(&tuple).is_some()
+                    || is_review_thread_tuple(&tuple)
+                    || is_reviewed_operator_label_tuple(manifest.manifest_version, &tuple)
+            }
+            _ => false,
+        }
+    {
+        if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
             return status;
         }
-        // Check operator bypasses before discovery can report governed routing as
-        // unavailable and hide the credential-specific refusal.
-        if operator_bypass_requested()
-            && match classify(args, manifest, current_platform()) {
-                Classification::Admin { .. } => true,
-                Classification::Governed { tuple, .. } => {
-                    actions_runs::operator_twin(&tuple).is_some()
-                        || is_review_thread_tuple(&tuple)
-                        || is_reviewed_operator_label_tuple(manifest.manifest_version, &tuple)
-                }
-                _ => false,
-            }
-        {
-            if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
-                return status;
-            }
-        }
-        if let Some(status) = native_commands::refuse_direct(args) {
-            return status;
-        }
-        // The operator's token works on every repository, bound or not, and
-        // an agent holding it could reach GitHub around the shim, so this
-        // check comes before any target is resolved.
-        if let Some((command, credential_use)) = operator_credential_use(args) {
-            return dispatch_operator_credentials(
-                args,
-                &command,
-                credential_use,
-                &manifest.detectors,
-                &paths,
-                now,
-                delegate,
-            );
-        }
-        if let Some(write) = unbound_write(args, manifest, current_platform(), &target, &cwd) {
-            return dispatch_unbound_write(
-                args,
-                &write,
-                &manifest.detectors,
-                &paths,
-                now,
-                delegate,
-            );
-        }
+    }
+    if let Some(status) = native_commands::refuse_direct(args) {
+        return status;
+    }
+    // The operator's token works on every repository, bound or not, and
+    // an agent holding it could reach GitHub around the shim, so this
+    // check comes before any target is resolved.
+    if let Some((command, credential_use)) = operator_credential_use(args) {
+        return dispatch_operator_credentials(
+            args,
+            &command,
+            credential_use,
+            &manifest.detectors,
+            &paths,
+            now,
+            delegate,
+        );
+    }
+    if let Some(write) = unbound_write(args, manifest, current_platform(), &target, &cwd) {
+        return dispatch_unbound_write(args, &write, &manifest.detectors, &paths, now, delegate);
+    }
+    if unbound_safe::is_an_unlisted_read(args, manifest, &relay.relay) {
+        return delegate(args);
     }
     let determination = determine_rung(&paths, &target, &cwd, now);
     if determination.record.rung != Rung::R3 {
-        let (disposition, built_in) = match manifest_guard.observe(now) {
-            ManifestResolution::Active(manifest) => (
-                non_r3_governance_disposition(
-                    &cwd,
-                    &target,
-                    &determination,
-                    args,
-                    &manifest,
-                    current_platform(),
-                ),
-                manifest.is_built_in(),
-            ),
-            ManifestResolution::Regressed { manifest, problem } => {
-                if let Some(status) = captured_now() {
-                    return status;
-                }
-                return match regressed_disposition(args, &manifest, current_platform(), &problem) {
-                    RegressedDisposition::Passthrough => {
-                        delegate_after_invalid_manifest_notice(args, &problem, delegate)
-                    }
-                    RegressedDisposition::Refuse { code, text } => refuse(code, &text),
-                };
-            }
-            ManifestResolution::Invalid(_) | ManifestResolution::Dormant => {
-                if let Some(status) = captured_now() {
-                    return status;
-                }
-                return manifest_guard.dispatch_without_valid_manifest(
-                    args,
-                    invalid_manifest_problem.as_ref(),
-                    delegate,
-                );
-            }
+        let Some(manifest) = manifest_guard.observe() else {
+            return manifest_guard.dispatch_without_a_list(args, delegate);
         };
+        let disposition = non_r3_governance_disposition(
+            &cwd,
+            &target,
+            &determination,
+            args,
+            &manifest,
+            current_platform(),
+        );
         return match disposition {
             GovernanceDisposition::Unavailable(agent_binding) => {
                 let refusal_text = determination
@@ -1092,53 +964,24 @@ fn run_with_native(
                     .unwrap_or(GOVERNANCE_UNAVAILABLE_TEXT);
                 refuse_governance_unavailable(&paths, &agent_binding, now, refusal_text)
             }
-            GovernanceDisposition::Unclassified { manifest_version } => refuse(
+            GovernanceDisposition::Unclassified => refuse(
                 RefusalCode::Unclassified,
-                &command_list::texts::undeclared_in(args, built_in, manifest_version),
+                &command_list::texts::undeclared(args),
             ),
             GovernanceDisposition::Destructive => refuse_destructive(),
             GovernanceDisposition::Delegate | GovernanceDisposition::Ready => {
                 if let Some(status) = captured_now() {
                     return status;
                 }
-                match invalid_manifest_problem.as_ref() {
-                    Some(problem) => {
-                        delegate_after_invalid_manifest_notice(args, problem, delegate)
-                    }
-                    None => delegate(args),
-                }
+                delegate(args)
             }
         };
     }
 
-    // A valid manifest gates R3 both during fresh discovery and when a cached
-    // R3 determination is reused. If it disappears or fails validation between
-    // those two moments, use the same unavailable-manifest gate as below R3.
-    let manifest = match manifest_guard.observe(now) {
-        ManifestResolution::Active(manifest) => manifest,
-        ManifestResolution::Regressed { manifest, problem } => {
-            if let Some(status) = captured_now() {
-                return status;
-            }
-            return match regressed_disposition(args, &manifest, current_platform(), &problem) {
-                RegressedDisposition::Passthrough => {
-                    delegate_after_invalid_manifest_notice(args, &problem, delegate)
-                }
-                RegressedDisposition::Refuse { code, text } => refuse(code, &text),
-            };
-        }
-        ManifestResolution::Invalid(problem) => {
-            if let Some(status) = captured_now() {
-                return status;
-            }
-            return manifest_guard.dispatch_without_valid_manifest(args, Some(&problem), delegate);
-        }
-        ManifestResolution::Dormant => {
-            if let Some(status) = captured_now() {
-                return status;
-            }
-            return manifest_guard.dispatch_without_valid_manifest(args, None, delegate);
-        }
+    // The list can go while the route is checked, and a recorded route can be
+    // older than that.
+    let Some(manifest) = manifest_guard.observe() else {
+        return manifest_guard.dispatch_without_a_list(args, delegate);
     };
     let classification = classify(args, &manifest, current_platform());
     let Some(agent_binding) = governing_binding(&classification, &manifest, &target, &cwd) else {
@@ -1290,7 +1133,7 @@ where
             // their operator form the same way, but not the raw endpoints:
             // the bypass never ran those on a repository with a bot.
             if operator_bypass_requested() && actions_runs::is_api(&tuple) {
-                let text = command_list::texts::undeclared(args, manifest);
+                let text = command_list::texts::undeclared(args);
                 return refuse(RefusalCode::Unclassified, &text);
             }
             if let Some(command) =
@@ -1381,7 +1224,7 @@ where
         }
         Classification::Unclassified => refuse(
             RefusalCode::Unclassified,
-            &command_list::texts::undeclared(args, manifest),
+            &command_list::texts::undeclared(args),
         ),
         Classification::Destructive => refuse_destructive(),
     }
@@ -1420,7 +1263,7 @@ where
     if !operator_bypass_requested() {
         return refuse(
             RefusalCode::Unclassified,
-            &command_list::texts::no_bot_route(tuple, row_text, manifest),
+            &command_list::texts::no_bot_route(tuple, row_text),
         );
     }
     match tuple {
@@ -1541,7 +1384,7 @@ fn admin_refusal_text(tuple: &str) -> String {
     )
 }
 
-/// A write whose target is not a repository bound in the signed manifest.
+/// A write whose target is not a repository with a bot.
 #[derive(Debug, Eq, PartialEq)]
 struct UnboundWrite {
     /// The command as the refusal and the audit line name it: the verb tuple
@@ -1582,7 +1425,7 @@ impl WriteTarget {
     }
 }
 
-/// The write in `args` when no signed binding covers what it targets.
+/// The write in `args` when no bot belongs to what it targets.
 ///
 /// Returns `None`, leaving the invocation to the governed path, for a read, a
 /// local-only command, a destructive form (which that path refuses whatever
@@ -1713,7 +1556,7 @@ fn unbound_target_refusal_text(write: &UnboundWrite) -> String {
         ),
         WriteTarget::NotARepository { description, .. } => format!(
             "`{command}` {description}, which is not a bot-bound repository ({})",
-            live_owners::no_possible_bot(write.owner_source)
+            live_owners::NO_POSSIBLE_BOT
         ),
         WriteTarget::Undetermined(reason) => format!(
             "`{command}` has no determinable target repository ({reason}), so it cannot be shown to be a bot-bound repository"
@@ -1754,25 +1597,6 @@ fn operator_credential_use(args: &[OsString]) -> Option<(String, CredentialUse)>
         "status" | "token" => Some((tuple, CredentialUse::RevealsToken)),
         _ => Some((tuple, CredentialUse::ChangesCredentials)),
     }
-}
-
-/// True when `gh auth status` is asked to print the token: `--show-token`
-/// (unless set to false), or `-t` alone or in a cluster of short flags (`-at`).
-fn shows_token(args: &[OsString]) -> bool {
-    args.iter().filter_map(|arg| arg.to_str()).any(|value| {
-        if value == "--show-token" {
-            return true;
-        }
-        if let Some(setting) = value.strip_prefix("--show-token=") {
-            return !setting.eq_ignore_ascii_case("false");
-        }
-        value
-            .strip_prefix('-')
-            .filter(|cluster| !cluster.starts_with('-'))
-            .is_some_and(|cluster| {
-                cluster.chars().all(|flag| flag.is_ascii_alphabetic()) && cluster.contains('t')
-            })
-    })
 }
 
 /// Refuse a `gh auth` command that reveals or changes the operator's
@@ -1823,8 +1647,8 @@ fn operator_credentials_refusal_text(command: &str, credential_use: CredentialUs
 #[derive(Debug, Eq, PartialEq)]
 enum AuthStatusAnswer {
     /// Governance is not in force here: the operator turned the shim off, or
-    /// no signed manifest is installed (a public installation). The real `gh`
-    /// then reports the operator's own login, exactly as without the shim.
+    /// Service Connections doesn't say which repositories have a bot. The real
+    /// `gh` then reports the operator's own login, exactly as without the shim.
     PassThrough,
     /// A flag or argument the shim does not answer. It is refused by name
     /// rather than handed to the real `gh`, whose output would describe the
@@ -1929,8 +1753,8 @@ where
     }
 }
 
-/// Answer `gh auth status` from local state only: the user config, the
-/// installed manifest, and the last recorded rung. It never runs the real
+/// Answer `gh auth status` from local state only: the user config, the saved
+/// owners, and the last recorded rung. It never runs the real
 /// `gh` and never contacts the governance daemon or GitHub, so the routing
 /// line reports the last determination, as `gh --status` does, rather than
 /// probing. `resolve_repository` yields the canonical `owner/name` a write
@@ -1945,15 +1769,15 @@ fn answer_auth_status<R>(
 where
     R: FnOnce() -> Option<String>,
 {
-    // With the shim turned off, or no manifest installed, writes already run
-    // as the operator through the real `gh`, so its own answer is the true one.
+    // With the shim turned off, writes already run as the operator through the
+    // real `gh`, so its own answer is the true one.
     if enable_gate::shim_switched_off(config_doc) {
         return AuthStatusAnswer::PassThrough;
     }
-    let manifest = resolve_manifest(paths, now);
-    if matches!(manifest, ManifestResolution::Dormant) {
+    // Without a list the shim knows no bot to name.
+    let Some(manifest) = list_in_force(paths) else {
         return AuthStatusAnswer::PassThrough;
-    }
+    };
     if let Some(text) = auth_status_argument_refusal(args) {
         return AuthStatusAnswer::UnsupportedFlag(text);
     }
@@ -1961,59 +1785,22 @@ where
     let repository = resolve_repository();
     let mut unavailable = Vec::new();
 
-    let manifest_line = match &manifest {
-        ManifestResolution::Active(manifest) if manifest.is_built_in() => {
-            command_list::texts::AUTH_STATUS_LINE.to_string()
-        }
-        ManifestResolution::Active(manifest) => {
-            format!(
-                "Routing manifest: version {}, signature verified",
-                manifest.manifest_version
-            )
-        }
-        ManifestResolution::Regressed { manifest, problem } => {
-            unavailable.push(format!(
-                "Governed writes unavailable: the installed routing manifest failed verification ({}), so governed writes are refused until a valid manifest is installed",
-                problem.status_label()
-            ));
-            format!(
-                "Routing manifest: failed verification: {} (last valid version {} is cached)",
-                problem.status_label(),
-                manifest.manifest_version
-            )
-        }
-        ManifestResolution::Invalid(problem) => {
-            unavailable.push(format!(
-                "Governed writes unavailable: the installed routing manifest failed verification ({})",
-                problem.status_label()
-            ));
-            format!(
-                "Routing manifest: failed verification: {}",
-                problem.status_label()
-            )
-        }
-        ManifestResolution::Dormant => unreachable!("a dormant shim passes auth status through"),
-    };
-
-    let identity_line = match (&manifest, repository.as_deref()) {
-        (_, None) => {
+    let identity_line = match repository.as_deref() {
+        None => {
             unavailable.push(
                 "Governed writes unavailable: no repository: this directory has no github.com origin remote and GH_REPO is unset, so no bot binding applies here (a write that names a bound repository with --repo uses that repository's bot)"
                     .to_string(),
             );
             "X Governed writes: none (no repository)".to_string()
         }
-        (ManifestResolution::Active(manifest), Some(repository)) => {
-            match manifest.bindings.get(repository) {
-                Some(agent_id) => live_owners::auth_status_bound(manifest, agent_id, repository),
-                None => {
-                    let (line, reason) = live_owners::auth_status_unbound(manifest, repository);
-                    unavailable.push(reason);
-                    line
-                }
+        Some(repository) => match manifest.bindings.get(repository) {
+            Some(agent_id) => live_owners::auth_status_bound(agent_id, repository),
+            None => {
+                let (line, reason) = live_owners::auth_status_unbound(&manifest, repository);
+                unavailable.push(reason);
+                line
             }
-        }
-        (_, Some(_)) => "X Governed writes: none (the routing manifest did not verify)".to_string(),
+        },
     };
 
     let routing_line = match auth_status_routing_problem(paths, config_doc, now) {
@@ -2033,7 +1820,7 @@ where
         repository.as_deref().unwrap_or("none")
     ));
     text.push_str(&format!("  {identity_line}\n"));
-    text.push_str(&format!("  - {manifest_line}\n"));
+    text.push_str(&format!("  - {}\n", command_list::texts::AUTH_STATUS_LINE));
     text.push_str(&format!("  - Governed routing: {routing_line}\n"));
     // Reads are classified mechanical and handed to the real `gh` unchanged
     // (see `classify` and `is_unbound_safe`), so they use whatever login the
@@ -2361,13 +2148,7 @@ struct LastProbeReport {
 #[doc(hidden)]
 pub fn process_state_files_for_test() -> Vec<PathBuf> {
     let paths = StatePaths::from_process();
-    vec![
-        paths.rung,
-        paths.seam_state,
-        paths.last_probe,
-        paths.last_valid_manifest,
-        paths.root,
-    ]
+    vec![paths.rung, paths.seam_state, paths.last_probe, paths.root]
 }
 
 fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
@@ -2376,13 +2157,13 @@ fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.last_probe.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.last_probe);
     }
 }
 
 fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
-    serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.last_probe).ok()?).ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2551,7 +2332,7 @@ enum GovernanceDisposition {
     Delegate,
     Ready,
     Unavailable(AgentBinding),
-    Unclassified { manifest_version: u64 },
+    Unclassified,
     Destructive,
 }
 
@@ -2559,7 +2340,6 @@ fn structural_governance_disposition(
     determination: &RungDetermination,
     classification: &Classification,
     agent_binding: Option<AgentBinding>,
-    manifest_version: u64,
 ) -> GovernanceDisposition {
     if determination.operator_disabled || matches!(classification, Classification::Mechanical) {
         return GovernanceDisposition::Delegate;
@@ -2575,7 +2355,7 @@ fn structural_governance_disposition(
         Classification::Governed { .. } | Classification::Admin { .. } => {
             GovernanceDisposition::Unavailable(agent_binding)
         }
-        Classification::Unclassified => GovernanceDisposition::Unclassified { manifest_version },
+        Classification::Unclassified => GovernanceDisposition::Unclassified,
         Classification::Destructive => GovernanceDisposition::Destructive,
         Classification::Mechanical => GovernanceDisposition::Delegate,
     }
@@ -2623,12 +2403,7 @@ fn non_r3_governance_disposition(
     // unmanifested public repositories keep the R1 fast path for mechanical
     // reads; only a verb that could refuse pays the subprocess latency.
     let agent_binding = governing_binding(&classification, manifest, target, cwd);
-    structural_governance_disposition(
-        determination,
-        &classification,
-        agent_binding,
-        manifest.manifest_version,
-    )
+    structural_governance_disposition(determination, &classification, agent_binding)
 }
 
 fn determine_rung(
@@ -2725,16 +2500,14 @@ fn determine_rung_for_target(
         return determination;
     }
     if let Some(record) = cached.as_ref().filter(|record| record.fresh_at(now)) {
-        if live_owners::cached_rung_holds(paths, record, target, cwd, now) {
+        if live_owners::cached_rung_holds(paths, record, target, cwd) {
             return RungDetermination::cached(record.clone());
         }
     }
 
-    // The signed manifest supplies the binding before the probe opens a route, so
+    // The saved owners supply the binding before the probe opens a route, so
     // rate accounting and audit records use the same agent session on every run.
-    // A failed validation does not supply a manifest here because the regressed
-    // arm itself is decided in `run` before any probe.
-    let Some(manifest) = resolve_manifest(paths, now).into_manifest() else {
+    let Some(manifest) = list_in_force(paths) else {
         let determination =
             RungDetermination::r2(now, R2Reason::ManifestUnavailable, None, &provenance)
                 .under(&owners);
@@ -3109,7 +2882,7 @@ fn target_or_checkout_binding(
 
 fn repository_key_from_origin(project_root: &Path) -> Option<String> {
     // The binding key comes from parsing the local origin remote, not a network
-    // lookup, so a signed manifest selects the same agent when offline.
+    // lookup, so the saved owners select the same agent when offline.
     let remote = origin_remote(project_root)?;
     canonical_repository_key(&remote)
 }
@@ -3240,12 +3013,6 @@ enum TupleDecl {
         platform: Vec<String>,
         #[serde(default)]
         api_match: Option<String>,
-        // Signed manifests key this prose as `reasoning` (v10 rows). Without the
-        // alias the parse silently DROPPED all signed justification text - the
-        // signature verifies the raw bytes first, then serde discarded the
-        // unknown field, so every cache-derived view showed rationale: null
-        // while the signed artifact carried the prose (found by CKCRED's
-        // structural diff during the v11 ceremony).
         #[serde(default, alias = "reasoning")]
         rationale: Option<String>,
     },
@@ -3301,48 +3068,36 @@ struct Canonicalization {
     body_fields: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct RepositorySection {
-    #[serde(default)]
-    tiers: BTreeMap<Tier, Vec<TupleDecl>>,
-    #[serde(default, alias = "remove")]
-    removed_tuples: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// A list of commands with the owner of each repository.
+#[derive(Clone, Debug)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Deserialize, Serialize))]
 struct Manifest {
-    artifact_id: String,
+    /// Which commands the classifier admits, and a number in each request to
+    /// Service Connections.
     manifest_version: u64,
-    schema_floor: u64,
-    /// When the signer issued this manifest. This signed provenance metadata is
-    /// displayed in status but does not expire a human-approved sign-once
-    /// artifact; only an implausibly future issue time is malformed.
-    issued_at_unix_secs: u64,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     detectors: Detectors,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     tiers: BTreeMap<Tier, Vec<TupleDecl>>,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     api_rules: Vec<ApiRule>,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     canonicalization: BTreeMap<String, Canonicalization>,
-    #[serde(default)]
-    repository_sections: BTreeMap<String, RepositorySection>,
-    #[serde(default)]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     bindings: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(any(test, feature = "test-support"), serde(default))]
     worker_reads: Vec<TupleDecl>,
-    /// Who decided `bindings`, and with it which list this is. Never stored.
-    #[serde(skip)]
+    /// Whether the owners in `bindings` were read. Never stored.
+    #[cfg_attr(
+        any(test, feature = "test-support"),
+        serde(skip, default = "live_owners::OwnerSource::named_by_a_fixture")
+    )]
     owner_source: live_owners::OwnerSource,
 }
 
 impl Manifest {
     fn validate(&self) -> Result<(), String> {
         worker_reads::validate_class(self)?;
-        if self.artifact_id != MANIFEST_ARTIFACT_ID {
-            return Err(format!("unexpected artifact id {}", self.artifact_id));
-        }
         if self.manifest_version == 0 {
             return Err("manifest_version must be positive".to_string());
         }
@@ -3445,31 +3200,6 @@ impl Manifest {
                 ));
             }
         }
-
-        for (repository, section) in &self.repository_sections {
-            for removed in &section.removed_tuples {
-                if !declared.contains_key(&normalized_tuple(removed)?) {
-                    return Err(format!(
-                        "repository section {repository} removes undeclared tuple {removed}"
-                    ));
-                }
-            }
-            for (tier, entries) in &section.tiers {
-                for entry in entries {
-                    let tuple = normalized_tuple(entry.tuple())?;
-                    let Some(base) = declared.get(&tuple) else {
-                        return Err(format!(
-                            "repository section {repository} adds tuple {tuple}"
-                        ));
-                    };
-                    if tier.rank() < base.rank() {
-                        return Err(format!(
-                            "repository section {repository} lowers tuple {tuple}"
-                        ));
-                    }
-                }
-            }
-        }
         Ok(())
     }
 
@@ -3500,573 +3230,6 @@ fn platform_matches(platforms: &[String], current: &str) -> bool {
     platforms
         .iter()
         .any(|platform| platform.eq_ignore_ascii_case(current))
-}
-
-/// Envelope v2: the manifest body travels as the EXACT bytes the signer
-/// published. `manifest_bytes` is an opaque string holding that file's
-/// contents verbatim; the verifier checks the signature over those bytes
-/// BEFORE parsing them, so the signature contract is "the signer signed the
-/// file it publishes" and no canonicalization rule exists on this side.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct SignedManifest {
-    artifact_id: String,
-    envelope_version: u64,
-    key_id: String,
-    /// Advisory local metadata only: when this machine stored the artifact.
-    /// It is not a validity input and re-stamping it cannot alter the signed
-    /// manifest provenance.
-    fetched_at_unix_secs: u64,
-    signature: String,
-    manifest_bytes: String,
-}
-
-#[derive(Clone, Debug)]
-struct VerifiedManifest {
-    manifest: Manifest,
-    verified_by_key_id: String,
-}
-
-struct VerifiedEnvelope {
-    envelope: SignedManifest,
-    pin: trust_root::Pin,
-    verified: VerifiedManifest,
-}
-
-thread_local! {
-    // Only cryptographic verification and parsing are memoized, by exact
-    // envelope bytes and trust keys. Disk presence, rollback state, issue time,
-    // and local state repair are checked on every resolution as before.
-    static VERIFIED_ENVELOPE: std::cell::RefCell<Option<VerifiedEnvelope>> = const { std::cell::RefCell::new(None) };
-}
-
-fn verify_manifest_envelope(
-    envelope: &SignedManifest,
-    pin: &trust_root::Pin,
-) -> Result<VerifiedManifest, ManifestProblem> {
-    if let Some(verified) = VERIFIED_ENVELOPE.with(|cached| {
-        cached
-            .borrow()
-            .as_ref()
-            .filter(|cached| cached.envelope == *envelope && cached.pin == *pin)
-            .map(|cached| cached.verified.clone())
-    }) {
-        return Ok(verified);
-    }
-    let verified = verify_manifest_signature_with_provenance(envelope, pin)?;
-    VERIFIED_ENVELOPE.with(|cached| {
-        *cached.borrow_mut() = Some(VerifiedEnvelope {
-            envelope: envelope.clone(),
-            pin: pin.clone(),
-            verified: verified.clone(),
-        });
-    });
-    Ok(verified)
-}
-
-#[derive(Clone, Debug)]
-enum ManifestProblem {
-    Missing,
-    NoTrustRoot,
-    Invalid(String),
-    BelowFloor {
-        manifest_floor: u64,
-    },
-    /// The manifest is validly signed but its version is below the newest
-    /// version ever accepted on this machine: a rollback incident, never an
-    /// ordinary out-of-order arrival.
-    RolledBack {
-        manifest_version: u64,
-        newest_accepted: u64,
-    },
-}
-
-impl ManifestProblem {
-    fn diagnostic(&self) -> SelfReportDiagnostic {
-        match self {
-            Self::Missing | Self::NoTrustRoot => SelfReportDiagnostic::ManifestUnavailable,
-            Self::Invalid(_) => SelfReportDiagnostic::ManifestInvalid,
-            Self::BelowFloor { .. } => SelfReportDiagnostic::ManifestBelowFloor,
-            Self::RolledBack { .. } => SelfReportDiagnostic::ManifestRollback,
-        }
-    }
-
-    fn status_label(&self) -> String {
-        match self {
-            Self::Missing => "unavailable".to_string(),
-            Self::NoTrustRoot => "no pinned policy root".to_string(),
-            Self::Invalid(error) => format!("invalid ({error})"),
-            Self::BelowFloor { manifest_floor } => format!(
-                "{} (manifest floor {manifest_floor}, shim floor {SCHEMA_FLOOR})",
-                RefusalCode::ManifestBelowFloor.as_str()
-            ),
-            Self::RolledBack {
-                manifest_version,
-                newest_accepted,
-            } => format!(
-                "{} (manifest version {manifest_version}, newest accepted version {newest_accepted})",
-                SelfReportDiagnostic::ManifestRollback.as_str()
-            ),
-        }
-    }
-
-    fn fallback_notice_reason(&self) -> String {
-        match self {
-            Self::Missing | Self::NoTrustRoot => "manifest unavailable".to_string(),
-            Self::Invalid(reason) => reason.clone(),
-            Self::BelowFloor { manifest_floor } => {
-                format!("manifest floor {manifest_floor}, shim floor {SCHEMA_FLOOR}")
-            }
-            Self::RolledBack {
-                manifest_version,
-                newest_accepted,
-            } => {
-                format!("manifest version {manifest_version}, newest accepted version {newest_accepted}")
-            }
-        }
-    }
-
-    fn untrusted_manifest_key_steering(&self) -> Option<&'static str> {
-        match self {
-            Self::NoTrustRoot => Some(NO_TRUST_ROOT_REFUSAL),
-            Self::Invalid(reason)
-                if reason.starts_with("untrusted manifest key id ")
-                    || reason.starts_with("retired manifest key id ") =>
-            {
-                Some(UNTRUSTED_MANIFEST_KEY_STEERING)
-            }
-            Self::Missing
-            | Self::Invalid(_)
-            | Self::BelowFloor { .. }
-            | Self::RolledBack { .. } => None,
-        }
-    }
-}
-
-/// Verifier-site contract for the signed routing manifest.
-///
-/// RAW DISTRIBUTED BYTES. The manifest body travels inside the envelope as the
-/// exact bytes the signer published (`manifest_bytes`). This function verifies
-/// the received bytes FIRST and parses them into a `Manifest` SECOND. The
-/// signer signs the file it publishes; no canonicalization rule exists on this
-/// side, so no field reorder, re-indent, or re-encode can break (or silently
-/// reshape) the signature contract across languages. Verifying a parsed and
-/// re-serialized struct instead would make every serializer a party to the
-/// signature.
-///
-/// VERSION-MONOTONIC VALIDITY. Manifest approval is a human ceremony performed
-/// once per signature, not a periodic lease. Expiring a sign-once artifact
-/// converts approval cadence into a scheduled outage. A verified manifest stays
-/// valid regardless of age; the local version high-water mark refuses a
-/// validly-signed version below the newest accepted version, which is the honest
-/// replay defense. `issued_at_unix_secs` remains signed provenance metadata and
-/// rejects only an implausibly future timestamp.
-///
-/// TWO-SIDED BOUND (the custody bar stays at config integrity). The governed
-/// EXECUTION vocabulary is compiled into the route holder (vendored
-/// classification); no manifest can widen what the holder executes. The
-/// manifest governs shim-side routing selection only. Manifest tampering is
-/// therefore bounded above by the holder's vendored set and below by the
-/// shim's refusal arms. If classification ever moves INTO the manifest, the
-/// trust root flips from integrity to authority and the custody design must be
-/// revisited first.
-///
-/// Delta property, phrased for the manifest approver: NARROWING a manifest
-/// WIDENS the key-compromise surface. The delta is the compiled vocabulary
-/// minus what this manifest routes; every operation a manifest stops routing
-/// joins the set a compromised signing key could re-enable. The approval
-/// question for a narrowing change is "am I content that a key compromise
-/// re-enables exactly the operations this manifest stops routing", not "does
-/// this look tighter". The holder-side vendored vocabulary guards the widening
-/// direction; this line guards the narrowing one.
-///
-/// With no verified manifest, the native guard checks local provisioning
-/// evidence and relay discovery. The unsigned last-valid cache never grants
-/// native passthrough.
-///
-/// TOKEN LANGUAGE. The holder executes governed calls under full-installation
-/// GitHub App tokens held in custody; operation gating is holder-side
-/// classification over the routed request. The shim never holds any token in
-/// either direction.
-fn load_manifest(paths: &StatePaths, now: u64) -> Result<Manifest, ManifestProblem> {
-    load_verified_manifest(paths, now).map(|verified| verified.manifest)
-}
-
-// Sync preflights a candidate without changing any accepted state. The shim's
-// status and execution paths use this same verifier before recording acceptance.
-fn validate_manifest_candidate(
-    paths: &StatePaths,
-    envelope: &SignedManifest,
-    now: u64,
-    pin: &trust_root::Pin,
-) -> Result<VerifiedManifest, ManifestProblem> {
-    if envelope.artifact_id != MANIFEST_ARTIFACT_ID {
-        return Err(ManifestProblem::Invalid("artifact id mismatch".to_string()));
-    }
-    if envelope.envelope_version != ENVELOPE_VERSION {
-        return Err(ManifestProblem::Invalid(format!(
-            "unsupported envelope version {} (this shim verifies envelope version {ENVELOPE_VERSION})",
-            envelope.envelope_version
-        )));
-    }
-    // Verify the received bytes FIRST, parse SECOND (contract above).
-    let VerifiedManifest {
-        manifest,
-        verified_by_key_id,
-    } = verify_manifest_envelope(envelope, pin)?;
-    manifest.validate().map_err(ManifestProblem::Invalid)?;
-    if manifest.schema_floor < SCHEMA_FLOOR {
-        return Err(ManifestProblem::BelowFloor {
-            manifest_floor: manifest.schema_floor,
-        });
-    }
-    // Monotonic version high-water mark: a manifest older than the newest ever
-    // accepted here is refused as a rollback incident. Version, not artifact age,
-    // prevents replay of a past manifest that may carry a wider vocabulary.
-    let newest_accepted = version_high_water(paths);
-    if manifest.manifest_version < newest_accepted {
-        return Err(ManifestProblem::RolledBack {
-            manifest_version: manifest.manifest_version,
-            newest_accepted,
-        });
-    }
-    if manifest.issued_at_unix_secs > now + ISSUED_AT_FUTURE_SKEW.as_secs() {
-        return Err(ManifestProblem::Invalid(format!(
-            "issued_at_unix_secs {} is more than {} seconds in the future",
-            manifest.issued_at_unix_secs,
-            ISSUED_AT_FUTURE_SKEW.as_secs()
-        )));
-    }
-    Ok(VerifiedManifest {
-        manifest,
-        verified_by_key_id,
-    })
-}
-
-/// Verify the received bytes, not a reserialization of the manifest.
-#[cfg(test)]
-fn verify_manifest_signature(envelope: &SignedManifest) -> Result<Manifest, ManifestProblem> {
-    verify_manifest_signature_with_provenance(envelope, &tests::fixture_pin())
-        .map(|verified| verified.manifest)
-}
-
-fn verify_manifest_signature_with_provenance(
-    envelope: &SignedManifest,
-    pin: &trust_root::Pin,
-) -> Result<VerifiedManifest, ManifestProblem> {
-    #[cfg(test)]
-    MANIFEST_WORK.with(|count| {
-        let (verifications, writes) = count.get();
-        count.set((verifications + 1, writes));
-    });
-    let key_id = &envelope.key_id;
-    if pin.retired_key_ids.contains(key_id) {
-        return Err(ManifestProblem::Invalid(format!(
-            "retired manifest key id {key_id}"
-        )));
-    }
-    if pin.key_id != *key_id {
-        return Err(ManifestProblem::Invalid(format!(
-            "untrusted manifest key id {key_id}"
-        )));
-    }
-    let key = pin
-        .public_key()
-        .ok_or_else(|| ManifestProblem::Invalid("invalid daemon signing root".into()))?;
-    let signature = base64::engine::general_purpose::STANDARD
-        .decode(&envelope.signature)
-        .map_err(|_| ManifestProblem::Invalid("invalid detached signature encoding".to_string()))?;
-    UnparsedPublicKey::new(&ED25519, key)
-        .verify(envelope.manifest_bytes.as_bytes(), &signature)
-        .map_err(|_| {
-            ManifestProblem::Invalid("detached signature verification failed".to_string())
-        })?;
-    let manifest = serde_json::from_str(&envelope.manifest_bytes).map_err(|error| {
-        ManifestProblem::Invalid(format!("signed manifest bytes failed to parse: {error}"))
-    })?;
-    Ok(VerifiedManifest {
-        manifest,
-        verified_by_key_id: pin.key_id.clone(),
-    })
-}
-
-/// Outcome of resolving the installed manifest artifact for an invocation.
-///
-/// The state is keyed on what is INSTALLED on disk, never on memory of past
-/// validation: every call re-reads the artifact and re-derives its
-/// disposition from the artifact plus the local last-valid cache.
-#[derive(Debug)]
-enum ManifestResolution {
-    /// The installed artifact verified: normal classification.
-    Active(Manifest),
-    /// The installed artifact failed validation after a prior valid manifest:
-    /// the cache may explain a refusal but does not authorize passthrough.
-    Regressed {
-        manifest: Manifest,
-        problem: ManifestProblem,
-    },
-    /// An installed artifact failed validation without a last-valid cache.
-    Invalid(ManifestProblem),
-    /// No manifest artifact is present.
-    Dormant,
-}
-
-impl ManifestResolution {
-    fn manifest(&self) -> Option<&Manifest> {
-        match self {
-            Self::Active(manifest) | Self::Regressed { manifest, .. } => Some(manifest),
-            Self::Invalid(_) | Self::Dormant => None,
-        }
-    }
-
-    fn into_manifest(self) -> Option<Manifest> {
-        match self {
-            Self::Active(manifest) | Self::Regressed { manifest, .. } => Some(manifest),
-            Self::Invalid(_) | Self::Dormant => None,
-        }
-    }
-
-    fn invalid_problem(&self) -> Option<&ManifestProblem> {
-        match self {
-            Self::Regressed { problem, .. } | Self::Invalid(problem) => Some(problem),
-            Self::Active(_) | Self::Dormant => None,
-        }
-    }
-}
-
-fn delegate_after_invalid_manifest_notice(
-    args: &[OsString],
-    problem: &ManifestProblem,
-    delegate: impl FnOnce(&[OsString]) -> i32,
-) -> i32 {
-    // An invalid artifact gets a notice on permitted fallback, explaining which
-    // ambient identity upstream gh will use. Missing-manifest passthrough stays
-    // silent only when the unavailable-manifest gate permits it.
-    eprintln!(
-        "gh-shim: manifest invalid ({}); executing with ambient gh credentials",
-        problem.fallback_notice_reason().replace(['\n', '\r'], " ")
-    );
-    delegate(args)
-}
-
-/// Disposition of one invocation under the regressed-manifest arm.
-///
-/// Only commands that need no manifest to prove they are safe pass through.
-/// The last-valid cache can explain a refusal but cannot authorize a command.
-fn regressed_disposition(
-    args: &[OsString],
-    manifest: &Manifest,
-    platform: &str,
-    problem: &ManifestProblem,
-) -> RegressedDisposition {
-    if is_unbound_safe(args) {
-        return RegressedDisposition::Passthrough;
-    }
-    match classify(args, manifest, platform) {
-        Classification::Mechanical => RegressedDisposition::Refuse {
-            code: RefusalCode::ManifestRegressed,
-            text: "the signed routing manifest is invalid; only known safe commands can run until the operator repairs it".into(),
-        },
-        Classification::Governed { tuple, .. } | Classification::Admin { tuple } => {
-            let text = match problem.untrusted_manifest_key_steering() {
-                Some(steering) => {
-                    format!("the manifest artifact fails validation; {tuple} is refused; {steering}")
-                }
-                None => format!(
-                    "the manifest artifact fails validation; {tuple} is refused until the manifest is repaired"
-                ),
-            };
-            RegressedDisposition::Refuse {
-                code: RefusalCode::ManifestRegressed,
-                text,
-            }
-        }
-        Classification::Destructive => RegressedDisposition::Refuse {
-            code: RefusalCode::DestructiveFlag,
-            text: "destructive GitHub operations are not available through the shim".to_string(),
-        },
-        Classification::Unclassified => RegressedDisposition::Refuse {
-            code: RefusalCode::Unclassified,
-            text:
-                "no manifest declaration for this invocation (manifest artifact fails validation)"
-                    .to_string(),
-        },
-    }
-}
-
-#[derive(Debug)]
-enum RegressedDisposition {
-    Passthrough,
-    Refuse { code: RefusalCode, text: String },
-}
-
-/// Last manifest that fully verified on this machine. Local state under the
-/// dormancy-valve argument at the verifier site: it lets the regressed-manifest
-/// arm keep classifying while a broken artifact is repaired, and it is not a
-/// security boundary.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct LastValidManifest {
-    manifest: Manifest,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    signed_envelope: Vec<u8>,
-}
-
-fn read_last_valid_manifest(paths: &StatePaths) -> Option<LastValidManifest> {
-    serde_json::from_slice(&fs::read(&paths.last_valid_manifest).ok()?).ok()
-}
-
-fn write_last_valid_manifest(paths: &StatePaths, manifest: &Manifest, signed_envelope: &[u8]) {
-    let record = LastValidManifest {
-        manifest: manifest.clone(),
-        signed_envelope: signed_envelope.to_vec(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&record) else {
-        return;
-    };
-    // Re-check the actual file, rather than remembering that a previous write
-    // succeeded. Deletion, corruption, or another process's replacement still
-    // repairs the last-valid record on the next accepted resolution.
-    if fs::read(&paths.last_valid_manifest).is_ok_and(|existing| existing == bytes) {
-        return;
-    }
-    #[cfg(test)]
-    MANIFEST_WORK.with(|count| {
-        let (verifications, writes) = count.get();
-        count.set((verifications, writes + 1));
-    });
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.last_valid_manifest.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.last_valid_manifest);
-    }
-}
-
-/// Monotonic high-water mark: the newest `manifest_version` ever accepted on
-/// this machine. A manifest below it is refused as a rollback incident. Local
-/// state under the same dormancy-valve argument as the last-valid cache: an
-/// adversary who can lower it can patch this verifier.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct VersionHighWater {
-    newest_accepted_version: u64,
-}
-
-fn version_high_water(paths: &StatePaths) -> u64 {
-    fs::read(&paths.version_high_water)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<VersionHighWater>(&bytes).ok())
-        .map(|record| record.newest_accepted_version)
-        .unwrap_or(0)
-}
-
-fn write_version_high_water(paths: &StatePaths, newest_accepted_version: u64) {
-    let Ok(bytes) = serde_json::to_vec(&VersionHighWater {
-        newest_accepted_version,
-    }) else {
-        return;
-    };
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.version_high_water.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.version_high_water);
-    }
-}
-
-/// One retained signed manifest: the exact verified payload bytes, the
-/// signature, and the key id. This is byte-for-byte what was verified, never a
-/// re-serialization, so a later reproducibility check (e.g. the signer needing
-/// the v7 bytes) can read it back and re-verify it without trusting this
-/// machine's memory of the manifest.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct RetainedManifest {
-    manifest_bytes: String,
-    signature: String,
-    key_id: String,
-}
-
-/// Retain one accepted signed manifest on the consumer side.
-///
-/// On every successful activation the shim files the exact verified bytes so a
-/// later reproducibility check can read them back. The file is named from the
-/// version read INSIDE the verified payload bytes, never from a caller-supplied
-/// label: a signature authenticates bytes, not a label, so a validly signed
-/// superseded v9 must never be filed as v12.
-///
-/// ADMISSION FILTER (both must hold):
-///   1. the envelope signature already verified against the pinned trust root
-///      (the caller reuses that result — this function does not re-verify), and
-///   2. the `manifest_version` parsed from inside the verified payload bytes
-///      equals the version used in the filing name.
-///
-/// On mismatch the file is refused (logged once) and activation is unaffected.
-/// Existing files are never overwritten: identical bytes are a no-op; different
-/// bytes at the same name is a collision that must not silently replace
-/// evidence, so it is refused with a loud log line.
-fn retain_manifest(paths: &StatePaths, envelope: &SignedManifest, filing_version: u64) {
-    // The version that names the file must come from inside the verified bytes,
-    // not from any caller-supplied label. The envelope is already verified, so
-    // this parse is over authenticated bytes.
-    let inside_version = match serde_json::from_str::<Manifest>(&envelope.manifest_bytes) {
-        Ok(manifest) => manifest.manifest_version,
-        Err(_) => {
-            eprintln!(
-                "gh-shim: refusing to retain manifest: verified payload bytes failed to parse"
-            );
-            return;
-        }
-    };
-    if inside_version != filing_version {
-        eprintln!(
-            "gh-shim: refusing to retain manifest: payload version {inside_version} does not match filing version {filing_version}"
-        );
-        return;
-    }
-
-    let digest = Sha256::digest(envelope.manifest_bytes.as_bytes());
-    let digest_hex = format!("{digest:x}");
-    let file_name = format!("v{inside_version}-{}.json", &digest_hex[..16]);
-    let destination = paths.manifests_dir.join(&file_name);
-
-    if destination.exists() {
-        // Identical bytes are a no-op; different bytes at the same name is a
-        // collision that must never silently replace evidence. The existing
-        // file holds a RetainedManifest record, so compare its payload bytes.
-        let existing_bytes = fs::read(&destination)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<RetainedManifest>(&bytes).ok())
-            .map(|record| record.manifest_bytes);
-        if existing_bytes.as_deref() == Some(envelope.manifest_bytes.as_str()) {
-            return;
-        }
-        eprintln!(
-            "gh-shim: refusing to retain manifest: collision at {} (different bytes at the same name)",
-            destination.display()
-        );
-        return;
-    }
-
-    if crate::private_storage::open_dir(&paths.root, &paths.manifests_dir).is_err() {
-        eprintln!("gh-shim: refusing to retain manifest: could not create manifests dir");
-        return;
-    }
-
-    let record = RetainedManifest {
-        manifest_bytes: envelope.manifest_bytes.clone(),
-        signature: envelope.signature.clone(),
-        key_id: envelope.key_id.clone(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&record) else {
-        eprintln!("gh-shim: refusing to retain manifest: serialization failed");
-        return;
-    };
-
-    let temporary = paths.manifests_dir.join(format!(".{file_name}.tmp"));
-    if crate::private_storage::write(&temporary, &bytes).is_err() {
-        eprintln!("gh-shim: refusing to retain manifest: could not write temporary file");
-        return;
-    }
-    if fs::rename(&temporary, &destination).is_err() {
-        eprintln!("gh-shim: refusing to retain manifest: could not move into place");
-        let _ = fs::remove_file(&temporary);
-    }
 }
 
 #[derive(Debug)]
@@ -4177,7 +3340,7 @@ fn classify(args: &[OsString], manifest: &Manifest, platform: &str) -> Classific
     if tuple == cache_delete::TUPLE {
         return cache_delete::classify(args, manifest, platform);
     }
-    // Only a signed queue declaration may reinterpret the queue-shaped merge
+    // Only a declared queue row may reinterpret the queue-shaped merge
     // invocation. Direct merges and disabling auto-merge retain their admin row.
     if tuple == "pr merge"
         && manifest.manifest_version >= 23
@@ -6216,11 +5379,8 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
     crate::private_storage::open_root(&paths.root)?;
     let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
     let temporary = paths.seam_state.with_extension("tmp");
-    let mut file = crate::private_storage::options()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut options = crate::private_storage::options();
+    let mut file = open_plain(&temporary, options.create(true).truncate(true).write(true))?;
     file.write_all(&bytes)?;
     // A governed result is visible only after its self-report transition is
     // durable enough to survive a process exit. Failure stays on the seam path
@@ -6230,7 +5390,7 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
 }
 
 fn seam_state(paths: &StatePaths) -> SeamState {
-    fs::read(&paths.seam_state)
+    read_plain(&paths.seam_state)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -6524,6 +5684,9 @@ fn render_scalar(value: &Value) -> Result<String, RouteOutcome> {
 #[derive(Serialize)]
 struct SelfReport {
     shim_version: &'static str,
+    /// Before each shell, AFT runs `--shim-version` and accepts a program as the
+    /// shim only when this is there and not zero. The daemon that asks can be an
+    /// older AFT than this program, so the number stays.
     gh_routing_schema_floor: u64,
     unexpected_gh_route_advertiser: Option<Vec<String>>,
     bound_holder: Option<String>,
@@ -6541,8 +5704,6 @@ struct SelfReport {
     executing_image_error: Option<String>,
     real_gh_resolution: Option<RealGhResolution>,
     real_gh_resolution_error: Option<String>,
-    manifests_retained: usize,
-    manifests_dir: String,
 }
 
 #[derive(Serialize)]
@@ -6557,21 +5718,11 @@ enum BypassAuditReport {
     },
 }
 
+/// Which list of commands decides. Readers of `gh --status` know the slot by
+/// its name from the time of downloaded lists.
 #[derive(Serialize)]
 struct CachedManifestReport {
-    version: Option<u64>,
-    /// Signed provenance metadata for the manifest used by this report; it does
-    /// not control artifact validity after signature verification.
-    issued_at_unix_secs: Option<u64>,
-    /// The pinned policy root that verified the installed envelope.
-    verified_by_key_id: Option<String>,
-    /// Key identifiers compiled into this executing image's manifest trust set.
-    pinned_trust_root_key_id: Option<String>,
-    version_error: Option<String>,
-    state: Option<&'static str>,
-    state_error: Option<String>,
-    diagnostics: Vec<&'static str>,
-    diagnostic_guidance: Option<&'static str>,
+    state: &'static str,
 }
 
 #[derive(Serialize)]
@@ -6656,36 +5807,30 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
     // and never probes the daemon or catalog, so the status report reflects that
     // disabled determination instead of whatever stale rung/manifest cache exists.
     let disabled = enable_gate::operator_disabled();
-    let built_in = !disabled && live_owners::view(paths).is_live();
-    let (cached_manifest, last_rung) = if disabled {
-        (
-            manifest_report_without_a_signed_list("disabled"),
-            disabled_last_rung_report(),
-        )
+    let decides = !disabled && live_owners::view(paths).is_live();
+    let cached_manifest = CachedManifestReport {
+        state: if disabled {
+            "disabled"
+        } else if decides {
+            command_list::texts::STATUS_STATE
+        } else {
+            command_list::texts::STATUS_NO_LIST
+        },
+    };
+    let last_rung = if disabled {
+        disabled_last_rung_report()
     } else {
-        (
-            if built_in {
-                manifest_report_without_a_signed_list(command_list::texts::STATUS_STATE)
-            } else {
-                cached_manifest_report_at(paths, unix_seconds())
-            },
-            last_rung_report(paths),
-        )
+        last_rung_report(paths)
     };
     let last_probe = if disabled {
         None
     } else {
         read_last_probe(paths)
     };
-    let last_read_lookup =
-        if built_in || cached_manifest.version.is_some_and(|version| version >= 20) {
-            worker_reads::last_lookup(paths)
-        } else {
-            None
-        };
+    let last_read_lookup = decides.then(|| worker_reads::last_lookup(paths)).flatten();
     SelfReport {
         shim_version: env!("CARGO_PKG_VERSION"),
-        gh_routing_schema_floor: SCHEMA_FLOOR,
+        gh_routing_schema_floor: 1,
         unexpected_gh_route_advertiser: unexpected_gh_route_advertisers(paths),
         bound_holder: seam_state.bound_holder,
         agent_binding: seam_state.agent_binding,
@@ -6703,38 +5848,6 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
         executing_image_error: image.err(),
         real_gh_resolution,
         real_gh_resolution_error,
-        manifests_retained: retained_manifest_count(paths),
-        manifests_dir: paths.manifests_dir.to_string_lossy().into_owned(),
-    }
-}
-
-/// Number of retained signed manifests on disk. A directory read failure or a
-/// non-regular entry is not a security boundary, so this degrades to zero
-/// rather than failing the whole self-report.
-fn retained_manifest_count(paths: &StatePaths) -> usize {
-    fs::read_dir(&paths.manifests_dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
-                .count()
-        })
-        .unwrap_or(0)
-}
-
-/// Self-report while no signed list matters: the shim is switched off, or the
-/// built-in list decides. The slot names that state instead of a stale file.
-fn manifest_report_without_a_signed_list(state: &'static str) -> CachedManifestReport {
-    CachedManifestReport {
-        version: None,
-        issued_at_unix_secs: None,
-        verified_by_key_id: None,
-        pinned_trust_root_key_id: None,
-        version_error: None,
-        state: Some(state),
-        state_error: None,
-        diagnostics: Vec::new(),
-        diagnostic_guidance: None,
     }
 }
 
@@ -6757,75 +5870,8 @@ fn disabled_last_rung_report() -> LastRungReport {
     }
 }
 
-fn cached_manifest_report_at(paths: &StatePaths, now: u64) -> CachedManifestReport {
-    let pinned_trust_root_key_id = trust_root::read(paths).ok().map(|pin| pin.key_id);
-    match load_verified_manifest(paths, now) {
-        Ok(verified) => CachedManifestReport {
-            version: Some(verified.manifest.manifest_version),
-            issued_at_unix_secs: Some(verified.manifest.issued_at_unix_secs),
-            pinned_trust_root_key_id: Some(verified.verified_by_key_id.clone()),
-            verified_by_key_id: Some(verified.verified_by_key_id),
-            version_error: None,
-            state: Some("valid"),
-            state_error: None,
-            diagnostics: Vec::new(),
-            diagnostic_guidance: None,
-        },
-        Err(ManifestProblem::Missing) => {
-            let error = ManifestProblem::Missing.status_label();
-            CachedManifestReport {
-                version: None,
-                issued_at_unix_secs: None,
-                verified_by_key_id: None,
-                pinned_trust_root_key_id,
-                version_error: Some(error.clone()),
-                state: None,
-                state_error: Some(error),
-                diagnostics: vec![SelfReportDiagnostic::ManifestUnavailable.as_str()],
-                diagnostic_guidance: None,
-            }
-        }
-        Err(problem) => {
-            // Artifact present but failing. The regressed-manifest arm is loud
-            // in self-report: name the arm state first, then the artifact
-            // fault that triggered it.
-            let diagnostic_guidance = problem.untrusted_manifest_key_steering();
-            match read_last_valid_manifest(paths) {
-                Some(cache) => CachedManifestReport {
-                    version: Some(cache.manifest.manifest_version),
-                    issued_at_unix_secs: Some(cache.manifest.issued_at_unix_secs),
-                    verified_by_key_id: None,
-                    pinned_trust_root_key_id,
-                    version_error: None,
-                    state: Some("regressed"),
-                    state_error: None,
-                    diagnostics: vec![
-                        SelfReportDiagnostic::ManifestRegressed.as_str(),
-                        problem.diagnostic().as_str(),
-                    ],
-                    diagnostic_guidance,
-                },
-                None => {
-                    let error = problem.status_label();
-                    CachedManifestReport {
-                        version: None,
-                        issued_at_unix_secs: None,
-                        verified_by_key_id: None,
-                        pinned_trust_root_key_id,
-                        version_error: Some(error.clone()),
-                        state: None,
-                        state_error: Some(error),
-                        diagnostics: vec![problem.diagnostic().as_str()],
-                        diagnostic_guidance,
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn last_rung_report(paths: &StatePaths) -> LastRungReport {
-    match fs::read(&paths.rung) {
+    match read_plain(&paths.rung) {
         Ok(bytes) => match serde_json::from_slice::<RungRecord>(&bytes) {
             Ok(record) => LastRungReport {
                 rung: Some(record.rung.label()),
@@ -6899,7 +5945,7 @@ fn summarize_bypass_audit(paths: &StatePaths) -> Result<(usize, VecDeque<Value>)
 
 fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<(), String> {
     let unavailable = |error| format!("bypass audit is unavailable: {error}");
-    let file = match fs::File::open(&paths.bypass_audit) {
+    let file = match open_plain(&paths.bypass_audit, fs::OpenOptions::new().read(true)) {
         Ok(file) => file,
         // The audit file is created on the first bypass, so absence means no entries yet.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -6919,7 +5965,7 @@ fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Resul
 }
 
 fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&fs::read(&paths.unexpected_gh_route_advertisers).ok()?)
+    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
         .ok()
         .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
 }
@@ -6938,7 +5984,7 @@ fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[Str
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
     }
 }
@@ -7041,8 +6087,6 @@ mod number_target_tests;
 #[path = "gh_shim/workflow_approval_tests.rs"]
 mod workflow_approval_tests;
 
-// The review-thread rows are declared for Linux and macOS only, and the
-// signed fixtures verify only under the debug test key.
 #[cfg(test)]
 #[path = "gh_shim/bypass_bot_credentials_tests.rs"]
 mod bypass_bot_credentials_tests;
@@ -7058,21 +6102,12 @@ mod review_thread_tests;
 #[path = "gh_shim_speech/dispatch_test_support.rs"]
 pub(crate) mod speech_dispatch_support;
 #[cfg(feature = "test-support")]
-#[allow(dead_code)]
-mod composed_manifest_fixture {
-    use super::*;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    include!("gh_shim_speech/manifest_fixture.rs");
-}
-
-#[cfg(feature = "test-support")]
 #[path = "gh_shim/composed_test_driver.rs"]
 #[doc(hidden)]
 pub mod composed_test_driver;
 #[cfg(test)]
-// Release-profile test builds carry no dev key in the trust set, so the tests
-// that verify under it are `cfg(debug_assertions)` and the helpers only they
-// use read as dead there; the module compiles in both profiles.
+// Some tests are `cfg(debug_assertions)`, and the helpers that only they use read
+// as dead in a release build of the tests.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 pub(crate) mod tests {
 
@@ -7084,20 +6119,11 @@ pub(crate) mod tests {
     const TEST_DISCOVERY_DEADLINE: Duration = Duration::from_secs(60);
 
     use super::*;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
     use sha2::{Digest, Sha256};
 
     include!("gh_shim_speech/manifest_fixture.rs");
-    /// Seed for the standby-slot fixture key. Test-only material: the compiled
-    /// dev trust set keeps exactly one key, and this second keypair exists so
-    /// the two-slot trust-set mechanics (standby accepted, unknown refused)
-    /// can be exercised against an injected set.
-    const STANDBY_TEST_SEED: [u8; 32] = *b"gh-shim-standby-fixture-seed-001";
-    const DEV_STANDBY_MANIFEST_KEY_ID: &str = "gh-routing-dev-standby-key-v1";
-    /// Issue time baked into the canonical manifest fixture; test clocks and
-    /// signed provenance variants are expressed relative to this metadata.
-    const FIXTURE_ISSUED_AT: u64 = 1_787_184_000;
-    const TEST_NOW: u64 = FIXTURE_ISSUED_AT + 60;
+    /// The time of the tests that need no real clock.
+    const TEST_NOW: u64 = 1_787_184_060;
     const FIXTURE_ACCEPTED_SEAM_REFUSAL_CODES: &[&str] = &[
         "identity_mismatch",
         "unmapped_operation",
@@ -7131,53 +6157,6 @@ pub(crate) mod tests {
                 None => unsafe { std::env::remove_var(self.key) },
             }
         }
-    }
-
-    #[test]
-    fn repeated_manifest_resolution_verifies_and_writes_once() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(root.path().to_path_buf());
-        write_signed_manifest(&paths, fixture_manifest(), TEST_NOW);
-        VERIFIED_ENVELOPE.with(|cached| *cached.borrow_mut() = None);
-        MANIFEST_WORK.with(|count| count.set((0, 0)));
-        for _ in 0..3 {
-            load_manifest(&paths, TEST_NOW).unwrap();
-        }
-        assert_eq!(
-            MANIFEST_WORK.with(std::cell::Cell::get),
-            (1, 1),
-            "signature verifications, last-valid rewrites"
-        );
-    }
-
-    #[test]
-    fn manifest_memo_rechecks_live_bytes_rollback_and_repairs_local_state() {
-        let root = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(root.path().to_path_buf());
-        write_signed_manifest(&paths, fixture_manifest(), TEST_NOW);
-        let bytes = fs::read(&paths.manifest).unwrap();
-        load_manifest(&paths, TEST_NOW).unwrap();
-        fs::remove_file(&paths.last_valid_manifest).unwrap();
-        load_manifest(&paths, TEST_NOW).unwrap();
-        assert!(paths.last_valid_manifest.is_file());
-        write_version_high_water(&paths, 2);
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::RolledBack { .. })
-        ));
-        write_version_high_water(&paths, 1);
-        let mut changed: SignedManifest = serde_json::from_slice(&bytes).unwrap();
-        changed.manifest_bytes.push(' ');
-        fs::write(&paths.manifest, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::Invalid(_))
-        ));
-        fs::remove_file(&paths.manifest).unwrap();
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::Missing)
-        ));
     }
 
     fn v9_fixture_manifest() -> Manifest {
@@ -7230,11 +6209,6 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         serde_json::from_str(&json).expect("producer edit-last vectors fixture")
-    }
-
-    fn write_envelope_fixture(paths: &StatePaths, envelope_json: &str) {
-        write_fixture_pin(paths);
-        fs::write(&paths.manifest, envelope_json.as_bytes()).expect("manifest cache");
     }
 
     pub(super) fn test_rung_provenance() -> RungRecordProvenance {
@@ -7362,7 +6336,6 @@ pub(crate) mod tests {
         let paths = StatePaths::from_process();
         let _home = ScopedTestEnvVar::set("HOME", paths.root.to_str());
         let _xdg = ScopedTestEnvVar::set("XDG_STATE_HOME", paths.root.to_str());
-        write_version_high_water(&paths, 1);
         let guard = manifest_guard::ManifestGuard::new(&paths);
         let mut calls = 0;
         for bypass in [None, Some("operator")] {
@@ -7375,7 +6348,7 @@ pub(crate) mod tests {
         }
         assert_eq!(calls, 0);
 
-        write_signed_manifest(&paths, fixture_manifest(), unix_seconds());
+        connect_bots(&paths, &fixture_manifest());
         let changed = guard.delegate(&os_args(&["pr", "merge", "1", "--squash"]), |_| {
             panic!("a native action classified before activation must not run")
         });
@@ -7391,8 +6364,7 @@ pub(crate) mod tests {
     }
 
     /// The shim's state ladder is the operator's XDG state home, deliberately
-    /// not the daemon's storage root: every governed seat's placed manifest,
-    /// high-water and rung cache live there. See `gh_shim_state_dir_from`.
+    /// not the daemon's storage root. See `gh_shim_state_dir_from`.
     #[test]
     fn state_dir_uses_dedicated_override_then_xdg_state_home_then_home_and_ignores_empty_values() {
         let xdg_state = tempfile::tempdir().unwrap();
@@ -7421,7 +6393,7 @@ pub(crate) mod tests {
                 Some(home.path().as_os_str())
             ),
             xdg_state.path().join(&tail),
-            "the operator's XDG state home is the rung the ceremony writes to"
+            "without an override, the operator's XDG state home counts"
         );
         assert_eq!(
             gh_shim_state_dir_from(
@@ -7472,8 +6444,6 @@ pub(crate) mod tests {
                 "executing_image_error",
                 "real_gh_resolution",
                 "real_gh_resolution_error",
-                "manifests_retained",
-                "manifests_dir",
             ]
         );
     }
@@ -8629,7 +7599,7 @@ pub(crate) mod tests {
         assert!(wire.get("edit_last").is_none());
 
         // The edit-last allowlist is enforced starting with manifest version 10;
-        // older signed manifests do not gain this mutation merely because they
+        // older lists do not gain this mutation merely because they
         // contain the same tuple.
         let mut v9_manifest = manifest.clone();
         v9_manifest.manifest_version = 9;
@@ -8807,49 +7777,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Signed v10 manifests key in-row prose as `reasoning`. This test pins the
-    /// exact signed row shape through parse AND a full parse->serialize->parse
-    /// round trip, so a field rename can never again silently drop signed
-    /// justification text. Mutation control: removing the `reasoning` alias on
-    /// `TupleDecl::Details::rationale` must turn this test red by name.
-    #[test]
-    fn signed_v10_reasoning_prose_survives_parse_and_cache_round_trip() {
-        // Byte shape lifted from the signed v10 artifact (admin tier row).
-        let signed_row = r#"{
-            "tuple": "workflow run",
-            "platform": ["macos", "linux"],
-            "reasoning": "Administration: dispatching a workflow runs code but carries no public attribution surface; operator identity under explicit bypass."
-        }"#;
-        let parsed: TupleDecl = serde_json::from_str(signed_row).expect("signed row parses");
-        let TupleDecl::Details { rationale, .. } = &parsed else {
-            panic!("signed row must parse as a detailed declaration");
-        };
-        let prose = rationale
-            .as_deref()
-            .expect("signed `reasoning` prose must survive the parse, not default to None");
-        assert!(
-            prose.starts_with("Administration:"),
-            "prose intact: {prose}"
-        );
-
-        // The cache view is a re-serialization of the parsed struct; the prose
-        // must survive that full round trip too (this is the view that showed
-        // rationale: null for every signed row before the alias existed).
-        let cache_bytes = serde_json::to_string(&parsed).expect("cache serialization");
-        let reparsed: TupleDecl = serde_json::from_str(&cache_bytes).expect("cache view reparses");
-        let TupleDecl::Details {
-            rationale: cached, ..
-        } = &reparsed
-        else {
-            panic!("cache view must stay a detailed declaration");
-        };
-        assert_eq!(
-            cached.as_deref(),
-            Some(prose),
-            "prose must survive the parse->serialize->parse cache round trip verbatim"
-        );
-    }
-
     #[test]
     fn manifest_rejects_duplicate_tiers_and_empty_api_rationales() {
         let mut duplicate = fixture_manifest();
@@ -8929,86 +7856,6 @@ pub(crate) mod tests {
         let wire = governed_wire_request(&determination.record, "alfonso-aft", request);
         assert_eq!(wire["metadata"]["agent_id"], "alfonso-aft");
         assert_eq!(wire["metadata"]["pid"], std::process::id());
-    }
-
-    #[test]
-    fn manifest_rejects_repo_sections_that_add_or_lower_a_tuple() {
-        let mut manifest = fixture_manifest();
-        manifest.repository_sections.insert(
-            "owner/repo".to_string(),
-            RepositorySection {
-                tiers: BTreeMap::from([(
-                    Tier::Mechanical,
-                    vec![TupleDecl::Details {
-                        tuple: "issue comment".to_string(),
-                        platform: vec!["macos".to_string()],
-                        api_match: None,
-                        rationale: None,
-                    }],
-                )]),
-                removed_tuples: Vec::new(),
-            },
-        );
-        assert!(manifest.validate().unwrap_err().contains("lowers"));
-
-        manifest.repository_sections.insert(
-            "owner/repo".to_string(),
-            RepositorySection {
-                tiers: BTreeMap::from([(
-                    Tier::Admin,
-                    vec![TupleDecl::Details {
-                        tuple: "workflow dispatch".to_string(),
-                        platform: vec!["macos".to_string()],
-                        api_match: None,
-                        rationale: None,
-                    }],
-                )]),
-                removed_tuples: Vec::new(),
-            },
-        );
-        assert!(manifest.validate().unwrap_err().contains("adds"));
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn signed_cache_rejects_tampering_and_old_schema_floor() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        let now = TEST_NOW;
-        write_signed_manifest(&paths, fixture_manifest(), now);
-        assert_eq!(load_manifest(&paths, now).unwrap().manifest_version, 1);
-
-        // Tamper with the signed manifest bytes inside the envelope: the
-        // signature verifies the distributed bytes, so any edit is fatal.
-        let mut value: Value = serde_json::from_slice(&fs::read(&paths.manifest).unwrap()).unwrap();
-        let tampered =
-            value["manifest_bytes"]
-                .as_str()
-                .unwrap()
-                .replacen("issue view", "issue View", 1);
-        value["manifest_bytes"] = Value::String(tampered);
-        fs::write(&paths.manifest, serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(matches!(
-            load_manifest(&paths, now),
-            Err(ManifestProblem::Invalid(_))
-        ));
-        // A validation failure immediately enters the regressed arm, so status
-        // names that state first and the artifact fault second.
-        assert_eq!(
-            cached_manifest_report_at(&paths, now).diagnostics,
-            vec![
-                SelfReportDiagnostic::ManifestRegressed.as_str(),
-                SelfReportDiagnostic::ManifestInvalid.as_str(),
-            ]
-        );
-
-        let mut below_floor = fixture_manifest();
-        below_floor.schema_floor = 0;
-        write_signed_manifest(&paths, below_floor, now);
-        assert!(matches!(
-            load_manifest(&paths, now),
-            Err(ManifestProblem::BelowFloor { manifest_floor: 0 })
-        ));
     }
 
     #[test]
@@ -9976,7 +8823,7 @@ pub(crate) mod tests {
             None,
             &test_rung_provenance(),
         );
-        write_rung_record_silently(&paths, &determination.record);
+        write_rung_under_owners(&paths, &determination.record);
         assert_eq!(load_rung_record(&paths).unwrap().rung, Rung::R2);
         assert!(!paths.root.join("r1-cache.json").exists());
     }
@@ -10105,12 +8952,8 @@ pub(crate) mod tests {
         };
 
         for determination in &determinations {
-            let bound_governed = structural_governance_disposition(
-                determination,
-                &governed,
-                Some(binding()),
-                manifest.manifest_version,
-            );
+            let bound_governed =
+                structural_governance_disposition(determination, &governed, Some(binding()));
             if determination.operator_disabled {
                 assert!(matches!(bound_governed, GovernanceDisposition::Delegate));
             } else if determination.record.rung == Rung::R3 {
@@ -10123,32 +8966,17 @@ pub(crate) mod tests {
             }
 
             assert!(matches!(
-                structural_governance_disposition(
-                    determination,
-                    &governed,
-                    None,
-                    manifest.manifest_version,
-                ),
+                structural_governance_disposition(determination, &governed, None,),
                 GovernanceDisposition::Delegate
             ));
             assert!(matches!(
-                structural_governance_disposition(
-                    determination,
-                    &mechanical,
-                    Some(binding()),
-                    manifest.manifest_version,
-                ),
+                structural_governance_disposition(determination, &mechanical, Some(binding()),),
                 GovernanceDisposition::Delegate
             ));
 
             if determination.record.rung != Rung::R3 && !determination.operator_disabled {
                 assert!(matches!(
-                    structural_governance_disposition(
-                        determination,
-                        &admin,
-                        Some(binding()),
-                        manifest.manifest_version,
-                    ),
+                    structural_governance_disposition(determination, &admin, Some(binding()),),
                     GovernanceDisposition::Unavailable(_)
                 ));
             }
@@ -10181,12 +9009,7 @@ pub(crate) mod tests {
         };
 
         assert!(matches!(
-            structural_governance_disposition(
-                &determination,
-                &governed,
-                Some(binding),
-                manifest.manifest_version,
-            ),
+            structural_governance_disposition(&determination, &governed, Some(binding),),
             GovernanceDisposition::Unavailable(_)
         ));
     }
@@ -10221,8 +9044,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn refusal_and_self_report_codes_are_separate_closed_sets() {
-        assert_eq!(RefusalCode::ALL.len(), 24);
+    fn refusal_codes_are_a_closed_set() {
+        assert_eq!(RefusalCode::ALL.len(), 22);
         assert_eq!(
             RefusalCode::WorkerWriteRefused.as_str(),
             crate::gh_shim_speech::WORKER_WRITE_CODE
@@ -10274,15 +9097,6 @@ pub(crate) mod tests {
             GOVERNANCE_UNAVAILABLE_TEXT,
             "the governance daemon is unreachable and this repository's actions are identity-governed; retry after the daemon returns"
         );
-        assert_eq!(SelfReportDiagnostic::ALL.len(), 6);
-        assert!(SelfReportDiagnostic::ALL
-            .iter()
-            .all(|code| code.as_str().starts_with("gh_shim_status_")));
-        assert!(SelfReportDiagnostic::ALL
-            .iter()
-            .all(|code| !code.as_str().contains("stale")));
-        assert_eq!(REFUSAL_EXIT_STATUS, 86);
-        assert_eq!(OUTCOME_UNKNOWN_EXIT_STATUS, 87);
     }
 
     #[test]
@@ -10698,7 +9512,7 @@ pub(crate) mod tests {
             classify(&args, &v15_manifest(), "macos"),
             Classification::Unclassified
         ));
-        // A manifest signed below 16 that nevertheless declares the row is
+        // A list below version 16 that nevertheless declares the row is
         // still refused: the version gate, not the row alone, admits it.
         let mut early = v16_manifest();
         early.manifest_version = 15;
@@ -10708,8 +9522,8 @@ pub(crate) mod tests {
             Classification::Unclassified
         ));
         assert_eq!(
-            unclassified_refusal_text(&args, 15),
-            "verb \"pr create\" is not declared in manifest 15 (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
+            command_list::texts::undeclared(&args),
+            "verb \"pr create\" is not in AFT's list of GitHub commands for bots (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"
         );
     }
 
@@ -10724,7 +9538,7 @@ pub(crate) mod tests {
         assert_eq!(
             PR_CREATE_BODY_FIELDS,
             ["title", "body", "base", "head", "draft"],
-            "the field list is part of the signed row, not an implementation detail"
+            "the field list is part of the row, not an implementation detail"
         );
 
         let directory = tempfile::tempdir().unwrap();
@@ -12334,24 +11148,20 @@ INHERITED FLAGS
     fn unclassified_refusal_names_the_verb_the_classifier_decided_on() {
         // Two-word verb: the decision is about `issue create`, not the tail.
         assert_eq!(
-            unclassified_refusal_text(
-                &os_args(&["issue", "create", "--title", "Filing", "--json", "number"]),
-                13
-            ),
-            "verb \"issue create\" is not declared in manifest 13 (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
+            command_list::texts::undeclared(&os_args(&[
+                "issue", "create", "--title", "Filing", "--json", "number"
+            ])),
+            "verb \"issue create\" is not in AFT's list of GitHub commands for bots (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"
         );
         // Raw API calls name the effective method and normalized endpoint.
         assert_eq!(
-            unclassified_refusal_text(
-                &os_args(&[
-                    "api",
-                    "--method",
-                    "DELETE",
-                    "repos/cortexkit/aft/actions/runs/123"
-                ]),
-                9
-            ),
-            "api DELETE /repos/cortexkit/aft/actions/runs/123 is not declared in manifest 9 (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to undeclared invocations - this verb needs a manifest declaration"
+            command_list::texts::undeclared(&os_args(&[
+                "api",
+                "--method",
+                "DELETE",
+                "repos/cortexkit/aft/actions/runs/123"
+            ])),
+            "api DELETE /repos/cortexkit/aft/actions/runs/123 is not in AFT's list of GitHub commands for bots (output flags such as --json/-q are not the reason); GH_SHIM_BYPASS does not apply to commands that are not in the list"
         );
     }
 
@@ -12382,9 +11192,9 @@ INHERITED FLAGS
         ] {
             let mut args = os_args(&["api", "graphql"]);
             args.extend(os_args(tail));
-            let text = unclassified_refusal_text(&args, 17);
+            let text = command_list::texts::undeclared(&args);
             assert!(
-                text.starts_with(&format!("{subject} is not declared in manifest 17")),
+                text.starts_with(&format!("{subject} is not in AFT's list")),
                 "{text}"
             );
         }
@@ -12477,7 +11287,6 @@ INHERITED FLAGS
         ));
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn target_repository_reads_positional_urls_and_endpoints_but_not_flag_values() {
         let named = |raw: &[&str]| positional_target_repository(&os_args(raw));
@@ -12839,11 +11648,10 @@ INHERITED FLAGS
         }
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn auth_status_names_the_bound_bot_and_exits_zero_from_local_state_only() {
         let fixture = AuthStatusFixture::new();
-        write_signed_manifest(&fixture.paths, v12_fixture_manifest(), TEST_NOW);
+        connect_bots(&fixture.paths, &v12_fixture_manifest());
         fixture.record_r3();
         let rung_before = fs::read(&fixture.paths.rung).unwrap();
 
@@ -12856,7 +11664,7 @@ INHERITED FLAGS
             let (text, exit_code) = auth_status_report(fixture.answer(raw, Some("cortexkit/aft")));
             assert_eq!(
                 text,
-                "github.com (answered by the AFT gh shim from local state; the real gh was not run)\n  Repository: cortexkit/aft\n  \u{2713} Governed writes: as alfonso-aft (the signed routing manifest binds cortexkit/aft to it)\n  - Routing manifest: version 12, signature verified\n  - Governed routing: ready (last rung R3, recorded 30s ago; connection file present)\n  - Reads: run by the real gh under the operator's own gh login, not the bot identity\n",
+                format!("github.com (answered by the AFT gh shim from local state; the real gh was not run)\n  Repository: cortexkit/aft\n  \u{2713} Governed writes: as alfonso-aft (Service Connections lists it as the bot of cortexkit/aft)\n  - Command list: built into AFT {}\n  - Governed routing: ready (last rung R3, recorded 30s ago; connection file present)\n  - Reads: run by the real gh under the operator's own gh login, not the bot identity\n", env!("CARGO_PKG_VERSION")),
                 "{raw:?}"
             );
             assert_eq!(exit_code, 0, "{raw:?}");
@@ -12872,11 +11680,10 @@ INHERITED FLAGS
         assert!(!fixture.paths.bypass_audit.exists());
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn auth_status_on_an_unbound_repository_names_the_operator_bypass_and_exits_one() {
         let fixture = AuthStatusFixture::new();
-        write_signed_manifest(&fixture.paths, v12_fixture_manifest(), TEST_NOW);
+        connect_bots(&fixture.paths, &v12_fixture_manifest());
         fixture.record_r3();
 
         let (text, exit_code) =
@@ -12884,7 +11691,7 @@ INHERITED FLAGS
         assert_eq!(exit_code, 1);
         assert_eq!(
             text,
-            "github.com (answered by the AFT gh shim from local state; the real gh was not run)\n  Repository: earendil-works/pi\n  X Governed writes: none (earendil-works/pi is unbound; writes are refused unless the operator bypass applies)\n  - Routing manifest: version 12, signature verified\n  - Governed routing: ready (last rung R3, recorded 30s ago; connection file present)\n  - Reads: run by the real gh under the operator's own gh login, not the bot identity\nGoverned writes unavailable: earendil-works/pi is not bound to a bot in the signed routing manifest, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator\n"
+            format!("github.com (answered by the AFT gh shim from local state; the real gh was not run)\n  Repository: earendil-works/pi\n  X Governed writes: none (earendil-works/pi is unbound; writes are refused unless the operator bypass applies)\n  - Command list: built into AFT {}\n  - Governed routing: ready (last rung R3, recorded 30s ago; connection file present)\n  - Reads: run by the real gh under the operator's own gh login, not the bot identity\nGoverned writes unavailable: no bot is connected to earendil-works/pi in Service Connections, so writes there are refused unless the operator approves them with GH_SHIM_BYPASS=operator\n", env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(
             fixture.dispatch_without_upstream(&["auth", "status"], Some("earendil-works/pi")),
@@ -12892,11 +11699,10 @@ INHERITED FLAGS
         );
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn auth_status_outside_a_repository_or_without_routing_names_the_reason_and_exits_one() {
         let fixture = AuthStatusFixture::new();
-        write_signed_manifest(&fixture.paths, v12_fixture_manifest(), TEST_NOW);
+        connect_bots(&fixture.paths, &v12_fixture_manifest());
 
         // No rung recorded yet: routing is unconfirmed, and nothing probes.
         let (text, exit_code) =
@@ -12945,53 +11751,11 @@ INHERITED FLAGS
     }
 
     #[test]
-    fn auth_status_with_an_invalid_manifest_names_the_failure_and_exits_one() {
-        let fixture = AuthStatusFixture::new();
-        write_envelope_fixture(&fixture.paths, "not a signed manifest");
-        fixture.record_r3();
-
-        let (text, exit_code) =
-            auth_status_report(fixture.answer(&["auth", "status"], Some("cortexkit/aft")));
-        assert_eq!(exit_code, 1);
-        assert!(text.contains("  X Governed writes: none (the routing manifest did not verify)\n  - Routing manifest: failed verification: invalid ("), "{text}");
-        assert!(text.contains("\nGoverned writes unavailable: the installed routing manifest failed verification (invalid ("), "{text}");
-        assert_eq!(
-            fixture.dispatch_without_upstream(&["auth", "status"], Some("cortexkit/aft")),
-            1
-        );
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn auth_status_with_a_regressed_manifest_refuses_the_cached_binding() {
-        let fixture = AuthStatusFixture::new();
-        write_signed_manifest(&fixture.paths, v12_fixture_manifest(), TEST_NOW);
-        fixture.record_r3();
-        // Accept the valid manifest once so a last-valid copy is cached, then
-        // replace it with one that fails verification.
-        assert!(matches!(
-            resolve_manifest(&fixture.paths, TEST_NOW),
-            ManifestResolution::Active(_)
-        ));
-        write_envelope_fixture(&fixture.paths, "not a signed manifest");
-
-        let (text, exit_code) =
-            auth_status_report(fixture.answer(&["auth", "status"], Some("cortexkit/aft")));
-        assert_eq!(exit_code, 1);
-        assert!(!text.contains("as alfonso-aft"), "{text}");
-        assert!(text.contains("(last valid version 12 is cached)"), "{text}");
-        assert!(
-            text.contains("so governed writes are refused until a valid manifest is installed\n"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn auth_status_passes_through_when_no_manifest_is_installed_or_the_shim_is_off() {
+    fn auth_status_passes_through_when_nobody_decides_or_the_shim_is_off() {
         use std::cell::Cell;
 
-        // Dormant: no manifest, a public installation. The real `gh` answers
-        // with the user's own login, and every form passes through unread.
+        // Service Connections doesn't decide. The real `gh` answers with the
+        // user's own login, and every form passes through unread.
         let fixture = AuthStatusFixture::new();
         for raw in [&["auth", "status"][..], &["auth", "status", "--active"]] {
             assert_eq!(
@@ -13014,9 +11778,9 @@ INHERITED FLAGS
         );
         assert_eq!((status, delegated.get()), (73, 1));
 
-        // Operator hard-off: byte-transparent pass-through even though an
-        // installed manifest would otherwise be answered locally.
-        write_envelope_fixture(&fixture.paths, "not a signed manifest");
+        // Operator hard-off: byte-transparent pass-through even though the
+        // connected bot would otherwise be answered locally.
+        connect_bots(&fixture.paths, &fixture_manifest());
         assert!(matches!(
             fixture.answer(&["auth", "status"], Some("cortexkit/aft")),
             AuthStatusAnswer::Report { .. }
@@ -13110,7 +11874,7 @@ INHERITED FLAGS
 
         // With governance in force the refusal happens without running gh.
         let fixture = AuthStatusFixture::new();
-        write_envelope_fixture(&fixture.paths, "not a signed manifest");
+        connect_bots(&fixture.paths, &fixture_manifest());
         assert_eq!(
             fixture.dispatch_without_upstream(&["auth", "status", "--json", "hosts"], None),
             REFUSAL_EXIT_STATUS
@@ -13215,7 +11979,7 @@ INHERITED FLAGS
         assert_eq!(comment.command, "issue comment");
         assert_eq!(
             unbound_target_refusal_text(&comment),
-            "`issue comment` targets earendil-works/pi, which is not a bot-bound repository (the signed gh routing manifest binds no bot to it); bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line."
+            "`issue comment` targets earendil-works/pi, which is not a bot-bound repository (no bot is connected to it in Service Connections); bot speech is not possible there, and upstream gh would run it under the operator's own login. The operator can approve it: re-run with GH_SHIM_BYPASS=operator, and the shim records an operator-attributed audit line."
         );
         let create = unbound(&["repo", "create", "cortexkit/common-auth", "--private"])
             .expect("creating a repository is an unbound write");
@@ -13359,7 +12123,7 @@ INHERITED FLAGS
     }
 
     #[test]
-    fn dev_signed_admin_api_dispatch_requires_bypass_and_audits_delegation() {
+    fn admin_api_dispatch_requires_bypass_and_audits_delegation() {
         use std::cell::Cell;
 
         let _env_lock = crate::test_env::process_env_lock();
@@ -13371,8 +12135,6 @@ INHERITED FLAGS
         // classify nothing and assert the refusal arm twice).
         let manifest = branch_protection_manifest("PUT", Tier::Admin);
         manifest.validate().expect("valid admin API manifest");
-        write_signed_manifest(&paths, manifest, TEST_NOW);
-        let manifest = load_manifest(&paths, TEST_NOW).expect("dev-signed manifest verifies");
         let args = os_args(&[
             "api",
             "-X",
@@ -13610,384 +12372,10 @@ INHERITED FLAGS
         assert!(write_seam_state(&paths, SeamState::default()).is_err());
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
-    fn raw_bytes_round_trip_verifies_then_parses_from_the_fixture_envelope() {
-        let envelope: SignedManifest =
-            serde_json::from_str(include_str!("../fixtures/gh_shim/signed-envelope-v2.json"))
-                .expect("signed envelope fixture");
-        // The embedded bytes are exactly the published manifest file.
-        assert_eq!(
-            envelope.manifest_bytes,
-            include_str!("../fixtures/gh_shim/initial-manifest-v1.json")
-        );
-        // Verify the received bytes first, parse second.
-        let manifest = verify_manifest_signature(&envelope).expect("fixture signature verifies");
-        assert_eq!(manifest.manifest_version, 1);
-        assert_eq!(manifest.issued_at_unix_secs, FIXTURE_ISSUED_AT);
-        manifest.validate().expect("fixture manifest validates");
-    }
-
-    #[test]
-    fn tampered_single_byte_fixture_fails_signature_verification() {
-        let canonical: SignedManifest =
-            serde_json::from_str(include_str!("../fixtures/gh_shim/signed-envelope-v2.json"))
-                .expect("canonical envelope fixture");
-        let tampered: SignedManifest = serde_json::from_str(include_str!(
-            "../fixtures/gh_shim/signed-envelope-v2-tampered.json"
-        ))
-        .expect("tampered envelope fixture");
-        // The tampering is exactly one substituted byte inside the signed
-        // bytes; the signature is untouched.
-        assert_eq!(
-            canonical.manifest_bytes.len(),
-            tampered.manifest_bytes.len()
-        );
-        assert_eq!(
-            canonical
-                .manifest_bytes
-                .bytes()
-                .zip(tampered.manifest_bytes.bytes())
-                .filter(|(left, right)| left != right)
-                .count(),
-            1
-        );
-        assert_eq!(canonical.signature, tampered.signature);
-        assert!(matches!(
-            verify_manifest_signature(&tampered),
-            Err(ManifestProblem::Invalid(_))
-        ));
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn future_issued_at_fixture_is_refused_and_aged_fixture_serves_governed_classification() {
-        // Self-report reads process-wide config. Keep fixtures that disable the
-        // shim from changing it while this test observes an active manifest.
-        let _lock = crate::test_env::process_env_lock();
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().to_str().unwrap();
-        let _home = ScopedTestEnvVar::set("HOME", Some(root));
-        let _profile = ScopedTestEnvVar::set("USERPROFILE", Some(root));
-        let _xdg = ScopedTestEnvVar::set("XDG_CONFIG_HOME", Some(root));
-        let config = crate::subc_config::user_config_path_from(
-            Some(directory.path().as_os_str()),
-            Some(directory.path().as_os_str()),
-        )
-        .unwrap();
-        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        std::fs::write(config, br#"{"github":{"shim":true}}"#).unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-future-issued-at.json"),
-        );
-        match load_manifest(&paths, TEST_NOW) {
-            Err(ManifestProblem::Invalid(error)) => {
-                assert!(error.contains("future"), "unexpected error: {error}")
-            }
-            other => panic!("expected future issued_at refusal, got {other:?}"),
-        }
-
-        // This signature is valid, but its provenance timestamp is 2,000,000
-        // seconds old. A ceremony-once manifest remains active, so it still
-        // classifies governed commands instead of scheduling an outage.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-stale-issued-at.json"),
-        );
-        let ManifestResolution::Active(manifest) = resolve_manifest(&paths, TEST_NOW) else {
-            panic!("expected the aged signed manifest to remain active");
-        };
-        assert_eq!(manifest.issued_at_unix_secs, FIXTURE_ISSUED_AT - 2_000_000);
-        assert!(matches!(
-            classify(
-                &[
-                    OsString::from("issue"),
-                    OsString::from("comment"),
-                    OsString::from("42"),
-                    OsString::from("--body"),
-                    OsString::from("hello"),
-                ],
-                &manifest,
-                "macos"
-            ),
-            Classification::Governed { tuple, .. } if tuple == "issue comment"
-        ));
-
-        let report: Value = serde_json::from_str(
-            &render_self_report(&paths, false).expect("self report serialization"),
-        )
-        .expect("self report JSON");
-        assert_eq!(
-            report["cached_manifest"]["issued_at_unix_secs"],
-            FIXTURE_ISSUED_AT - 2_000_000
-        );
-    }
-
-    #[test]
-    fn pinned_key_verifies_but_other_and_retired_keys_do_not() {
+    fn self_report_exposes_rung_record_provenance() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        let rotated = pin_for(&STANDBY_TEST_SEED);
-        let rotated_id = rotated.key_id.clone();
-        let envelope = signed_with(
-            &fixture_manifest(),
-            TEST_NOW,
-            &STANDBY_TEST_SEED,
-            &rotated_id,
-        );
-        write_fixture_pin(&paths);
-        fs::write(&paths.manifest, serde_json::to_vec(&envelope).unwrap()).unwrap();
-
-        assert!(
-            matches!(load_manifest(&paths, TEST_NOW), Err(ManifestProblem::Invalid(reason)) if reason == format!("untrusted manifest key id {rotated_id}"))
-        );
-        publish_pin(&paths, Some(rotated.clone()));
-        assert_eq!(load_manifest(&paths, TEST_NOW).unwrap().manifest_version, 1);
-
-        // Keep the exact same envelope and public key so accepting cached
-        // verification without looking at retirement would make this go green.
-        let mut retired = rotated;
-        retired.retired_key_ids.push(rotated_id.clone());
-        assert!(
-            matches!(verify_manifest_envelope(&envelope, &retired), Err(ManifestProblem::Invalid(reason)) if reason == format!("retired manifest key id {rotated_id}"))
-        );
-        publish_pin(&paths, Some(retired));
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::NoTrustRoot)
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn worker_receives_an_owner_only_copy_of_the_pinned_key() {
-        use std::os::unix::fs::PermissionsExt;
-        let _lock = crate::test_env::process_env_lock();
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().join("main"));
-        let _state = ScopedTestEnvVar::set(GH_SHIM_STATE_DIR_ENV, paths.root.to_str());
-        write_signed_manifest(&paths, fixture_manifest(), TEST_NOW);
-        let worker = StatePaths::from_root(directory.path().join("worker"));
-
-        let anchor = trust_root::shell_anchor().unwrap();
-        let _anchor = ScopedTestEnvVar::set(trust_root::ANCHOR_ENV, Some(&anchor));
-        seed_worker_state(&worker.root).unwrap();
-        assert_eq!(
-            fs::read(&worker.trust_root).unwrap(),
-            fs::read(&paths.trust_root).unwrap()
-        );
-        assert_eq!(
-            fs::metadata(&worker.trust_root)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            load_manifest(&worker, TEST_NOW).unwrap().manifest_version,
-            1
-        );
-    }
-    #[test]
-    fn envelope_v1_shapes_are_refused_by_the_v2_verifier() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        write_fixture_pin(&paths);
-        let manifest = fixture_manifest();
-        let bytes = serde_json::to_vec(&manifest).unwrap();
-        let key = Ed25519KeyPair::from_seed_unchecked(&TEST_SEED).unwrap();
-        let signature = base64::engine::general_purpose::STANDARD.encode(key.sign(&bytes).as_ref());
-
-        // The pre-v2 shape carried the parsed manifest object in the envelope.
-        let v1_object = json!({
-            "artifact_id": MANIFEST_ARTIFACT_ID,
-            "key_id": DEV_MANIFEST_KEY_ID,
-            "fetched_at_unix_secs": TEST_NOW,
-            "signature": signature,
-            "manifest": serde_json::to_value(&manifest).unwrap(),
-        });
-        fs::write(&paths.manifest, serde_json::to_vec(&v1_object).unwrap()).unwrap();
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::Invalid(_))
-        ));
-
-        // An envelope naming an older version is refused even with raw bytes.
-        let mut old_version = signed(&manifest, TEST_NOW);
-        old_version.envelope_version = 1;
-        fs::write(&paths.manifest, serde_json::to_vec(&old_version).unwrap()).unwrap();
-        match load_manifest(&paths, TEST_NOW) {
-            Err(ManifestProblem::Invalid(error)) => {
-                assert!(
-                    error.contains("envelope version"),
-                    "unexpected error: {error}"
-                )
-            }
-            other => panic!("expected envelope version refusal, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn gh_shim_without_a_pin_cannot_activate_even_a_previously_trusted_signature() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        let bytes = serde_json::to_vec(&signed(&fixture_manifest(), TEST_NOW)).unwrap();
-        fs::write(&paths.manifest, bytes).unwrap();
-
-        assert!(matches!(
-            resolve_manifest(&paths, TEST_NOW),
-            ManifestResolution::Dormant
-        ));
-        assert_eq!(version_high_water(&paths), 0);
-    }
-
-    #[test]
-    fn dormant_resolution_is_presence_based() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        // No artifact on disk: dormant.
-        assert!(matches!(
-            resolve_manifest(&paths, TEST_NOW),
-            ManifestResolution::Dormant
-        ));
-
-        // A failing artifact with no last-valid cache falls back without a
-        // regressed classification, but remains distinguishable from a missing
-        // public-install manifest so the invocation can announce the fallback.
-        write_fixture_pin(&paths);
-        let untrusted = signed_with(
-            &fixture_manifest(),
-            TEST_NOW,
-            &STANDBY_TEST_SEED,
-            "gh-routing-unknown-key",
-        );
-        fs::write(&paths.manifest, serde_json::to_vec(&untrusted).unwrap()).unwrap();
-        assert!(matches!(
-            resolve_manifest(&paths, TEST_NOW),
-            ManifestResolution::Invalid(ManifestProblem::Invalid(_))
-        ));
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn regressed_invalid_artifact_refuses_governed_and_admin_and_passes_mechanical() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        let now = TEST_NOW;
-
-        // Accept the canonical manifest; this writes the last-valid cache.
-        write_signed_manifest(&paths, fixture_manifest(), now);
-        load_manifest(&paths, now).expect("canonical manifest verifies");
-
-        // Break the installed artifact: signed bytes tampered after signing.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-tampered.json"),
-        );
-
-        // A failed validation immediately enters the regressed arm; time passing
-        // does not participate in manifest validity.
-        let ManifestResolution::Regressed {
-            mut manifest,
-            problem,
-        } = resolve_manifest(&paths, now)
-        else {
-            panic!("expected the regressed arm");
-        };
-        let governed = [
-            OsString::from("issue"),
-            OsString::from("comment"),
-            OsString::from("42"),
-            OsString::from("--body"),
-            OsString::from("hello"),
-        ];
-        assert!(matches!(
-            regressed_disposition(&governed, &manifest, "macos", &problem),
-            RegressedDisposition::Refuse {
-                code: RefusalCode::ManifestRegressed,
-                ..
-            }
-        ));
-        let admin = [
-            OsString::from("pr"),
-            OsString::from("merge"),
-            OsString::from("1"),
-        ];
-        assert!(matches!(
-            regressed_disposition(&admin, &manifest, "macos", &problem),
-            RegressedDisposition::Refuse {
-                code: RefusalCode::ManifestRegressed,
-                ..
-            }
-        ));
-        let mechanical = [OsString::from("issue"), OsString::from("view")];
-        assert!(matches!(
-            regressed_disposition(&mechanical, &manifest, "macos", &problem),
-            RegressedDisposition::Passthrough
-        ));
-        let undeclared = [OsString::from("fixture"), OsString::from("write")];
-        assert!(matches!(
-            regressed_disposition(&undeclared, &manifest, "macos", &problem),
-            RegressedDisposition::Refuse {
-                code: RefusalCode::Unclassified,
-                ..
-            }
-        ));
-        manifest
-            .tiers
-            .entry(Tier::Mechanical)
-            .or_default()
-            .push(TupleDecl::Details {
-                tuple: "fixture write".into(),
-                platform: vec!["macos".into()],
-                api_match: None,
-                rationale: None,
-            });
-        assert!(matches!(
-            classify(&undeclared, &manifest, "macos"),
-            Classification::Mechanical
-        ));
-        assert!(matches!(
-            regressed_disposition(&undeclared, &manifest, "macos", &problem),
-            RegressedDisposition::Refuse { .. }
-        ));
-
-        // The self report is loud about the regressed validation failure.
-        let report = cached_manifest_report_at(&paths, now);
-        assert_eq!(report.state, Some("regressed"));
-        assert_eq!(report.version, Some(1));
-        assert_eq!(report.issued_at_unix_secs, Some(FIXTURE_ISSUED_AT));
-        assert_eq!(
-            report.diagnostics,
-            vec![
-                SelfReportDiagnostic::ManifestRegressed.as_str(),
-                SelfReportDiagnostic::ManifestInvalid.as_str(),
-            ]
-        );
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn self_report_exposes_manifest_and_rung_record_provenance() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        write_signed_manifest(&paths, fixture_manifest(), TEST_NOW);
-
-        let manifest_report = cached_manifest_report_at(&paths, TEST_NOW);
-        assert_eq!(manifest_report.state, Some("valid"));
-        assert_eq!(
-            manifest_report.verified_by_key_id.as_deref(),
-            Some(DEV_MANIFEST_KEY_ID)
-        );
-        assert_eq!(
-            manifest_report.pinned_trust_root_key_id.as_deref(),
-            Some(DEV_MANIFEST_KEY_ID)
-        );
-
         let provenance = RungRecordProvenance {
             image_path: "/opt/cortexkit/aft-gh-shim".to_string(),
             version: "0.53.0-test".to_string(),
@@ -13995,7 +12383,7 @@ INHERITED FLAGS
         };
         let determination =
             RungDetermination::r2(TEST_NOW, R2Reason::DaemonUnreachable, Some(1), &provenance);
-        write_rung_record_silently(&paths, &determination.record);
+        write_rung_under_owners(&paths, &determination.record);
         let fresh_rung = last_rung_report(&paths);
         assert_eq!(
             fresh_rung.recorded_by_image_path.as_deref(),
@@ -14036,346 +12424,8 @@ INHERITED FLAGS
         );
     }
 
-    #[test]
-    fn status_identifies_the_pin_that_rejected_a_previously_valid_manifest() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-        write_signed_manifest(&paths, fixture_manifest(), TEST_NOW);
-        assert_eq!(
-            cached_manifest_report_at(&paths, TEST_NOW).state,
-            Some("valid")
-        );
-
-        let rotated = pin_for(&STANDBY_TEST_SEED);
-        publish_pin(&paths, Some(rotated.clone()));
-        let report = cached_manifest_report_at(&paths, TEST_NOW);
-        assert_eq!(report.state, Some("regressed"));
-        assert_eq!(report.verified_by_key_id, None);
-        assert_eq!(
-            report.pinned_trust_root_key_id.as_deref(),
-            Some(rotated.key_id.as_str())
-        );
-        assert_eq!(
-            report.diagnostic_guidance,
-            Some(UNTRUSTED_MANIFEST_KEY_STEERING)
-        );
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn version_high_water_refuses_rollbacks_and_status_reports_them() {
-        let _config = crate::gh_shim::user_config::fixture::OptIn::new();
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        // Accept the newer manifest first.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-version-2.json"),
-        );
-        assert_eq!(load_manifest(&paths, TEST_NOW).unwrap().manifest_version, 2);
-        assert_eq!(version_high_water(&paths), 2);
-
-        // A validly-signed OLDER manifest is then refused as a rollback
-        // incident, never as ordinary out-of-order arrival.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2.json"),
-        );
-        assert!(matches!(
-            load_manifest(&paths, TEST_NOW),
-            Err(ManifestProblem::RolledBack {
-                manifest_version: 1,
-                newest_accepted: 2,
-            })
-        ));
-        let report = cached_manifest_report_at(&paths, TEST_NOW);
-        assert_eq!(
-            report.diagnostics,
-            vec![
-                SelfReportDiagnostic::ManifestRegressed.as_str(),
-                SelfReportDiagnostic::ManifestRollback.as_str(),
-            ]
-        );
-        // That rollback is also visible through the --status document.
-        let document = render_self_report(&paths, false).expect("self report");
-        assert!(document.contains(SelfReportDiagnostic::ManifestRollback.as_str()));
-
-        // Re-presenting the newest accepted version is not a rollback.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-version-2.json"),
-        );
-        assert_eq!(load_manifest(&paths, TEST_NOW).unwrap().manifest_version, 2);
-    }
-
     fn fixture_dir() -> PathBuf {
         PathBuf::from(crate::test_support::manifest_dir()).join("fixtures/gh_shim")
-    }
-
-    fn canonical_manifest_bytes() -> Vec<u8> {
-        fs::read(fixture_dir().join("initial-manifest-v1.json"))
-            .expect("canonical manifest fixture")
-    }
-
-    fn envelope_json(envelope: &SignedManifest) -> Vec<u8> {
-        let mut bytes = serde_json::to_vec_pretty(envelope).expect("envelope serialization");
-        bytes.push(b'\n');
-        bytes
-    }
-
-    /// Deterministic generator for every dev-signed envelope fixture. The
-    /// canonical fixture's signature covers the exact bytes of the checked-in
-    /// manifest file; variant fixtures re-sign their serialized variant bytes.
-    fn generate_envelope_fixtures() -> Vec<(String, Vec<u8>)> {
-        let sign = |bytes: &[u8], seed: &[u8; 32]| {
-            let key = Ed25519KeyPair::from_seed_unchecked(seed).expect("fixture key");
-            base64::engine::general_purpose::STANDARD.encode(key.sign(bytes).as_ref())
-        };
-        let envelope = |key_id: &str, seed: &[u8; 32], manifest_bytes: String| {
-            envelope_json(&SignedManifest {
-                artifact_id: MANIFEST_ARTIFACT_ID.to_string(),
-                envelope_version: ENVELOPE_VERSION,
-                key_id: key_id.to_string(),
-                fetched_at_unix_secs: FIXTURE_ISSUED_AT,
-                signature: sign(manifest_bytes.as_bytes(), seed),
-                manifest_bytes,
-            })
-        };
-
-        let canonical = canonical_manifest_bytes();
-        let canonical_text = String::from_utf8(canonical.clone()).expect("UTF-8 manifest");
-        let canonical_signature = sign(&canonical, &TEST_SEED);
-
-        let mut fixtures = Vec::new();
-        // Raw-bytes round-trip golden: signature over the published file.
-        fixtures.push((
-            "signed-envelope-v2.json".to_string(),
-            envelope_json(&SignedManifest {
-                artifact_id: MANIFEST_ARTIFACT_ID.to_string(),
-                envelope_version: ENVELOPE_VERSION,
-                key_id: DEV_MANIFEST_KEY_ID.to_string(),
-                fetched_at_unix_secs: FIXTURE_ISSUED_AT,
-                signature: canonical_signature.clone(),
-                manifest_bytes: canonical_text.clone(),
-            }),
-        ));
-        // Tampered-single-byte case: one substitution inside the signed bytes,
-        // keeping the ORIGINAL signature so verification must fail.
-        let tampered = canonical_text.replacen("issue view", "issue View", 1);
-        assert_ne!(tampered, canonical_text);
-        fixtures.push((
-            "signed-envelope-v2-tampered.json".to_string(),
-            envelope_json(&SignedManifest {
-                artifact_id: MANIFEST_ARTIFACT_ID.to_string(),
-                envelope_version: ENVELOPE_VERSION,
-                key_id: DEV_MANIFEST_KEY_ID.to_string(),
-                fetched_at_unix_secs: FIXTURE_ISSUED_AT,
-                signature: canonical_signature,
-                manifest_bytes: tampered,
-            }),
-        ));
-
-        let mut variant = |name: &str, mutate: fn(&mut Manifest), seed: &[u8; 32], key_id: &str| {
-            let mut manifest: Manifest =
-                serde_json::from_slice(&canonical).expect("canonical manifest");
-            mutate(&mut manifest);
-            let bytes = serde_json::to_vec(&manifest).expect("variant manifest bytes");
-            fixtures.push((
-                name.to_string(),
-                envelope(
-                    key_id,
-                    seed,
-                    String::from_utf8(bytes).expect("UTF-8 variant bytes"),
-                ),
-            ));
-        };
-        variant(
-            "signed-envelope-v2-future-issued-at.json",
-            |manifest| {
-                manifest.issued_at_unix_secs =
-                    FIXTURE_ISSUED_AT + ISSUED_AT_FUTURE_SKEW.as_secs() + 3300;
-            },
-            &TEST_SEED,
-            DEV_MANIFEST_KEY_ID,
-        );
-        variant(
-            "signed-envelope-v2-stale-issued-at.json",
-            |manifest| {
-                manifest.issued_at_unix_secs = FIXTURE_ISSUED_AT - 2_000_000;
-            },
-            &TEST_SEED,
-            DEV_MANIFEST_KEY_ID,
-        );
-        variant(
-            "signed-envelope-v2-version-2.json",
-            |manifest| {
-                manifest.manifest_version = 2;
-            },
-            &TEST_SEED,
-            DEV_MANIFEST_KEY_ID,
-        );
-        variant(
-            "signed-envelope-v2-standby-key.json",
-            |_manifest| {},
-            &STANDBY_TEST_SEED,
-            DEV_STANDBY_MANIFEST_KEY_ID,
-        );
-        fixtures
-    }
-
-    #[test]
-    fn signed_envelope_fixtures_match_their_generator() {
-        let regen = std::env::var_os("AFT_GH_SHIM_REGEN").is_some();
-        for (name, bytes) in generate_envelope_fixtures() {
-            let path = fixture_dir().join(&name);
-            if regen {
-                fs::write(&path, &bytes).expect("write fixture");
-                continue;
-            }
-            let disk = fs::read(&path)
-                .unwrap_or_else(|error| panic!("fixture {name} is missing: {error}"));
-            assert_eq!(
-                disk, bytes,
-                "fixture {name} drifted from its generator; rerun with AFT_GH_SHIM_REGEN=1"
-            );
-        }
-    }
-
-    fn retained_files(paths: &StatePaths) -> Vec<PathBuf> {
-        fs::read_dir(&paths.manifests_dir)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn activation_retains_every_accepted_manifest_with_exact_bytes() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        // Activate v11 then v12 in the same temp state dir.
-        write_signed_manifest(&paths, v11_fixture_manifest(), TEST_NOW);
-        assert_eq!(
-            load_manifest(&paths, TEST_NOW).unwrap().manifest_version,
-            11
-        );
-        write_signed_manifest(&paths, v12_fixture_manifest(), TEST_NOW);
-        assert_eq!(
-            load_manifest(&paths, TEST_NOW).unwrap().manifest_version,
-            12
-        );
-
-        // Two files, one per accepted version.
-        let files = retained_files(&paths);
-        assert_eq!(files.len(), 2);
-
-        // Reading each back and re-verifying its signature passes, and the
-        // payload bytes are the exact signed bytes (never a re-serialization).
-        let mut versions = BTreeSet::new();
-        for file in &files {
-            let record: RetainedManifest =
-                serde_json::from_slice(&fs::read(file).unwrap()).expect("retained record");
-            let envelope = SignedManifest {
-                artifact_id: MANIFEST_ARTIFACT_ID.to_string(),
-                envelope_version: ENVELOPE_VERSION,
-                key_id: record.key_id.clone(),
-                fetched_at_unix_secs: TEST_NOW,
-                signature: record.signature.clone(),
-                manifest_bytes: record.manifest_bytes.clone(),
-            };
-            let verified =
-                verify_manifest_signature(&envelope).expect("retained signature re-verifies");
-            versions.insert(verified.manifest_version);
-        }
-        assert_eq!(versions, BTreeSet::from([11, 12]));
-
-        // The self-report reflects the retained count and directory.
-        let document = render_self_report(&paths, false).expect("self report");
-        let value: Value = serde_json::from_str(&document).expect("self report JSON");
-        assert_eq!(value["manifests_retained"], json!(2));
-        assert_eq!(
-            value["manifests_dir"],
-            json!(paths.manifests_dir.to_string_lossy())
-        );
-    }
-
-    #[test]
-    fn tampered_payload_is_not_retained() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        // A tampered envelope fails signature verification, so activation is
-        // refused and nothing is filed.
-        write_envelope_fixture(
-            &paths,
-            include_str!("../fixtures/gh_shim/signed-envelope-v2-tampered.json"),
-        );
-        assert!(load_manifest(&paths, TEST_NOW).is_err());
-        assert!(retained_files(&paths).is_empty());
-    }
-
-    #[test]
-    fn version_mismatch_between_payload_and_filing_is_refused() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        // A validly signed v11 payload presented under a v12 filing must be
-        // refused: a signature authenticates bytes, not a label.
-        let envelope = signed(&v11_fixture_manifest(), TEST_NOW);
-        retain_manifest(&paths, &envelope, 12);
-
-        assert!(retained_files(&paths).is_empty());
-    }
-
-    #[test]
-    fn same_name_different_bytes_is_refused_and_existing_file_untouched() {
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        // Pre-place a file at the exact name the v11 payload would use, but with
-        // different bytes. Retention must refuse rather than silently replace
-        // evidence.
-        let envelope = signed(&v11_fixture_manifest(), TEST_NOW);
-        let digest = Sha256::digest(envelope.manifest_bytes.as_bytes());
-        let digest_hex = format!("{digest:x}");
-        let destination = paths
-            .manifests_dir
-            .join(format!("v11-{}.json", &digest_hex[..16]));
-        fs::create_dir_all(&paths.manifests_dir).unwrap();
-        let original = b"{\"different\":\"bytes\"}".to_vec();
-        fs::write(&destination, &original).unwrap();
-
-        retain_manifest(&paths, &envelope, 11);
-
-        assert_eq!(
-            fs::read(&destination).unwrap(),
-            original,
-            "existing file must be untouched on collision"
-        );
-    }
-
-    #[cfg(unix)]
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
-    #[test]
-    fn retained_manifest_is_mode_0600() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = tempfile::tempdir().unwrap();
-        let paths = StatePaths::from_root(directory.path().to_path_buf());
-
-        write_signed_manifest(&paths, v11_fixture_manifest(), TEST_NOW);
-        load_manifest(&paths, TEST_NOW).unwrap();
-
-        let files = retained_files(&paths);
-        assert_eq!(files.len(), 1);
-        let mode = fs::metadata(&files[0]).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
     }
 
     use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
@@ -14681,7 +12731,7 @@ INHERITED FLAGS
         })
         .to_string();
         let project = write_test_project_repo(temp.path(), "cortexkit/motor");
-        write_signed_manifest(&paths, v12_fixture_manifest(), TEST_NOW);
+        connect_bots(&paths, &v12_fixture_manifest());
         let provenance = RungRecordProvenance::for_target(&TargetRepository::default(), &project);
 
         for rung in [Rung::R1, Rung::R2] {
@@ -14700,7 +12750,7 @@ INHERITED FLAGS
                 .record;
                 record.rung = rung;
                 record.recorded_by_repo_key = repo.map(str::to_string);
-                write_rung_record_silently(&paths, &record);
+                write_rung_under_owners(&paths, &record);
                 let determination = determine_rung_from_doc(
                     &paths,
                     &project,
@@ -14745,7 +12795,7 @@ INHERITED FLAGS
                     RungDetermination::r3(TEST_NOW - age, 12, &test_rung_provenance()).record;
                 record.rung = rung;
                 record.recorded_by_repo_key = repo.map(str::to_string);
-                write_rung_record_silently(&paths, &record);
+                write_rung_under_owners(&paths, &record);
                 let determination =
                     determine_rung_from_doc(&paths, &project, TEST_NOW, Instant::now(), Some(&doc));
                 assert_eq!(
@@ -14783,7 +12833,7 @@ INHERITED FLAGS
         let bound = write_test_project_repo(&temp.path().join("bound"), "cortexkit/aft");
         let manifest = v12_fixture_manifest();
         let now = TEST_NOW;
-        write_signed_manifest(&paths, manifest.clone(), now);
+        connect_bots(&paths, &manifest);
 
         let unbound_determination = determine_rung_from_doc(
             &paths,
@@ -14851,7 +12901,6 @@ INHERITED FLAGS
     /// delay must exceed 2 s to force a timeout.
     const STAGE_TEST_DEADLINE: Duration = Duration::from_secs(2);
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_catalog_list_names_stage_and_budget_in_status_and_refusal() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -14869,7 +12918,7 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let doc = json!({
             "github": { "shim": true },
@@ -14904,7 +12953,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_exceeded_at_open_route_names_stage_and_budget_in_status_and_refusal() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -14922,7 +12970,7 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let doc = json!({
             "github": { "shim": true },
@@ -14955,7 +13003,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn discovery_retry_succeeds_when_only_the_first_attempt_times_out() {
         // The daemon delays only the first accepted connection, so the first
@@ -14975,7 +13022,7 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let doc = json!({
             "github": { "shim": true },
@@ -14998,7 +13045,6 @@ INHERITED FLAGS
         assert_eq!(last_probe.outcome, "ready");
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_refused_keeps_unreachable_outcome() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15026,7 +13072,7 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15067,7 +13113,6 @@ INHERITED FLAGS
         assert_eq!(status["last_probe"]["outcome"], "unreachable");
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn probe_connect_stage_budget_exceeded_determines_r2_and_records_last_probe() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15085,7 +13130,7 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15115,7 +13160,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_connect_delay_fallback_active_determines_r3_and_records_last_probe() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15133,11 +13177,11 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let mut cached_record = RungDetermination::r3(now - 30, 12, &test_rung_provenance()).record;
         cached_record.last_reachable_unix_secs = Some(now - 30);
-        write_rung_record_silently(&paths, &cached_record);
+        write_rung_under_owners(&paths, &cached_record);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15167,7 +13211,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_fallback_active_determines_r3_and_records_last_probe() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15185,11 +13228,11 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let mut cached_record = RungDetermination::r3(now - 30, 12, &test_rung_provenance()).record;
         cached_record.last_reachable_unix_secs = Some(now - 30);
-        write_rung_record_silently(&paths, &cached_record);
+        write_rung_under_owners(&paths, &cached_record);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15219,7 +13262,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_catalog_list_delay_expired_fallback_refuses_naming_stage() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15237,12 +13279,12 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let mut cached_record =
             RungDetermination::r3(now - 301, 12, &test_rung_provenance()).record;
         cached_record.last_reachable_unix_secs = Some(now - 301);
-        write_rung_record_silently(&paths, &cached_record);
+        write_rung_under_owners(&paths, &cached_record);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15272,7 +13314,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_fallback_active_determines_r3_and_records_last_probe() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15290,11 +13331,11 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let mut cached_record = RungDetermination::r3(now - 30, 12, &test_rung_provenance()).record;
         cached_record.last_reachable_unix_secs = Some(now - 30);
-        write_rung_record_silently(&paths, &cached_record);
+        write_rung_under_owners(&paths, &cached_record);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15324,7 +13365,6 @@ INHERITED FLAGS
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
 
-    #[cfg(debug_assertions)] // verifies under the dev test key, which release trust sets exclude
     #[test]
     fn slow_daemon_open_route_delay_expired_fallback_refuses_naming_stage() {
         let _config = crate::gh_shim::user_config::fixture::OptIn::new();
@@ -15342,12 +13382,12 @@ INHERITED FLAGS
 
         let manifest = v12_fixture_manifest();
         let now = unix_seconds();
-        write_signed_manifest(&paths, manifest, now);
+        connect_bots(&paths, &manifest);
 
         let mut cached_record =
             RungDetermination::r3(now - 301, 12, &test_rung_provenance()).record;
         cached_record.last_reachable_unix_secs = Some(now - 301);
-        write_rung_record_silently(&paths, &cached_record);
+        write_rung_under_owners(&paths, &cached_record);
 
         let doc = json!({
             "github": { "shim": true },
@@ -15374,11 +13414,6 @@ INHERITED FLAGS
         assert_eq!(status["last_probe"]["outcome"], "timed_out");
         assert!(status["last_probe"]["elapsed_ms"].as_u64().unwrap() >= 2000);
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static MANIFEST_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 #[cfg(test)]
@@ -15561,10 +13596,6 @@ mod github_read_mutation_tests {
             "the successful mutation must still evict its own issue"
         );
     }
-}
-
-pub(crate) fn speech_protected_without_view(args: &[OsString]) -> bool {
-    !is_unbound_safe(args)
 }
 
 #[cfg(test)]

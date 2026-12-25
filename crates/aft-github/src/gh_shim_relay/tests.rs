@@ -2002,60 +2002,6 @@ async fn action_digest_in_scoped_reservation_stays_outside_the_bot_request() {
 }
 
 #[tokio::test]
-async fn bound_bot_observation_survives_relay_restart_and_empty_binding_read() {
-    let response = Arc::new(Mutex::new(
-        json!({"result":{"repo_binding_generation":1,"bindings":[]}}),
-    ));
-    let bindings = response.clone();
-    let daemon = fake_daemon(DaemonScript {
-        reply: Some(Arc::new(move |_, _| bindings.lock().unwrap().clone())),
-        ..Default::default()
-    })
-    .await;
-    let root = daemon._dir.path().join("governance-state");
-    let marker = root.join("ever-governed");
-    let mut transport = daemon.transport().await;
-    transport.governed_state_root = Some(root.clone());
-    transport
-        .plexus(
-            "/p",
-            "binding-session",
-            None,
-            agent_bindings_call("agent-x"),
-        )
-        .await
-        .unwrap();
-    assert!(!marker.exists());
-    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":2,"bindings":[
-        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
-    ]}});
-    transport
-        .plexus(
-            "/p",
-            "binding-session",
-            None,
-            agent_bindings_call("agent-x"),
-        )
-        .await
-        .unwrap();
-    assert!(marker.is_file());
-    drop(transport);
-    *response.lock().unwrap() = json!({"result":{"repo_binding_generation":3,"bindings":[]}});
-    let mut transport = daemon.transport().await;
-    transport.governed_state_root = Some(root);
-    transport
-        .plexus(
-            "/p",
-            "binding-session",
-            None,
-            agent_bindings_call("agent-x"),
-        )
-        .await
-        .unwrap();
-    assert!(marker.is_file());
-}
-
-#[tokio::test]
 async fn write_never_waits_for_role_description() {
     for silence_describe in [true, false] {
         let daemon = fake_daemon(DaemonScript {
@@ -2127,33 +2073,6 @@ async fn assert_legacy_writes(transport: &SubcRelayTransport, daemon: &FakeDaemo
         .filter(|request| request["arguments"]["op"] == "bot_request")
         .collect();
     assert_eq!(writes, vec![body.clone(), body]);
-}
-
-#[tokio::test]
-async fn binding_reply_survives_governance_marker_io_failure() {
-    let response = json!({"result":{"repo_binding_generation":1,"bindings":[
-        {"agent_id":"agent-x","repository":"cortexkit/aft","app_handle_id":"app-x"}
-    ]}});
-    let expected = response.clone();
-    let daemon = fake_daemon(DaemonScript {
-        reply: Some(Arc::new(move |_, _| response.clone())),
-        ..Default::default()
-    })
-    .await;
-    let inaccessible_root = daemon._dir.path().join("not-a-directory");
-    std::fs::write(&inaccessible_root, b"regular file").unwrap();
-    let mut transport = daemon.transport().await;
-    transport.governed_state_root = Some(inaccessible_root);
-    let reply = transport
-        .plexus(
-            "/p",
-            "binding-session",
-            None,
-            agent_bindings_call("agent-x"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(reply, expected);
 }
 
 #[test]

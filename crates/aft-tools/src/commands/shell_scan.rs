@@ -104,6 +104,8 @@ impl Request {
         protected: impl Fn(AccessOperation, &Path) -> bool,
     ) -> Result<Value, Refusal> {
         let cwd = self.cwd(project);
+        // `protected` can look a path up, so this covers more than the scan.
+        let _shares = scan_report::network_share_scope(project);
         let report = scan_report::scan(&self.0.command, project, cwd, shell, time);
         Ok(reply(&report.ok_or(SHELL_UNSUPPORTED)?, &protected))
     }

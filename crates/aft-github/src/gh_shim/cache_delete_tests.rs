@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::gh_shim::tests::{on_this_system, write_signed_manifest, ScopedTestEnvVar as Env};
+use crate::gh_shim::tests::{connect_no_bot, ScopedTestEnvVar as Env};
 
 const DELETE: &[&str] = &["cache", "delete", "123"];
 
@@ -64,7 +64,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(version: u64, tier: Option<Tier>) -> Self {
+    fn new() -> Self {
         let guard = crate::test_env::gh_shim_state_guard();
         let home = tempfile::tempdir().unwrap();
         let home_path = home.path().to_str().unwrap();
@@ -92,9 +92,7 @@ impl Fixture {
             env.push(Env::set(key, None));
         }
         let paths = StatePaths::from_process();
-        let manifest = manifest(version, tier);
-        manifest.validate().unwrap();
-        write_signed_manifest(&paths, on_this_system(manifest), unix_seconds());
+        connect_no_bot(&paths);
         Self {
             paths,
             _env: env,
@@ -124,20 +122,19 @@ impl Fixture {
 
 #[test]
 fn cache_delete_refuses_until_declared_even_with_operator_bypass() {
-    for (version, tier) in [(31, Some(Tier::Admin)), (32, None)] {
-        let fixture = Fixture::new(version, tier);
-        let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
-        fixture.refuses(
-            DELETE,
-            RefusalCode::Unclassified,
-            "needs a manifest declaration",
-        );
-    }
+    let fixture = Fixture::new();
+    let _other = command_list::OtherVersionForTest::with("cache delete", None);
+    let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+    fixture.refuses(
+        DELETE,
+        RefusalCode::Unclassified,
+        "is not in AFT's list of GitHub commands for bots",
+    );
 }
 
 #[test]
 fn cache_delete_requires_operator_and_audits_before_delegating() {
-    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let fixture = Fixture::new();
     fixture.refuses(
         DELETE,
         RefusalCode::AdminTier,
@@ -194,7 +191,7 @@ fn cache_delete_requires_operator_and_audits_before_delegating() {
 
 #[test]
 fn cache_delete_audits_one_repository_and_refuses_two_in_any_position() {
-    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     let repo = "Test-Org/Explicit";
     let accepted = [
@@ -242,7 +239,7 @@ fn cache_delete_audits_one_repository_and_refuses_two_in_any_position() {
 
 #[test]
 fn cache_delete_refuses_unreviewed_flags_and_shapes() {
-    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     for raw in [
         &["cache", "delete", "123", "--hostname=example.com"][..],
@@ -262,7 +259,7 @@ fn cache_delete_refuses_unreviewed_flags_and_shapes() {
 
 #[test]
 fn cache_delete_refuses_an_explicit_repository_on_another_host() {
-    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let fixture = Fixture::new();
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     fixture.refuses(
         &[
@@ -278,7 +275,7 @@ fn cache_delete_refuses_an_explicit_repository_on_another_host() {
 
 #[test]
 fn cache_delete_refuses_worker_native_access_even_with_operator_bypass() {
-    let fixture = Fixture::new(32, Some(Tier::Admin));
+    let fixture = Fixture::new();
     let _worker = Env::set("AFT_GH_SHIM_WORKER", Some("1"));
     let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
     fixture.refuses(

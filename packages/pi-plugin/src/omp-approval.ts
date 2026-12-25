@@ -27,7 +27,7 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { decodeFileUrl, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
+import { decodeFileUrl, reachesNetworkShare, relativePathEscapesRoot } from "@cortexkit/aft-bridge";
 
 /** OMP's capability tiers, least to most privileged. */
 export type OmpToolTier = "read" | "write" | "exec";
@@ -133,6 +133,8 @@ export function namesOutsidePath(root: string, value: string): boolean {
   if (expanded.startsWith("file:")) return false;
   const absolute = isAbsolute(expanded) ? expanded : resolve(root, expanded);
   if (relativePathEscapesRoot(relative(root, absolute))) return true;
+  // Following a link to a network folder would sign in there before the answer.
+  if (reachesNetworkShare(absolute, root)) return true;
   try {
     return relativePathEscapesRoot(relative(realLocation(root), realLocation(absolute)));
   } catch {

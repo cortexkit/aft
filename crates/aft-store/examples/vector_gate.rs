@@ -777,7 +777,7 @@ fn scope(
     });
     Scope {
         name,
-        set: index.member_set(found.members).unwrap(),
+        set: index.member_set(&found.members).unwrap(),
         members,
         coverage,
     }
@@ -958,7 +958,7 @@ fn main() {
         let reports: Vec<SearchReport> = outcomes.iter().map(|o| o.2[position]).collect();
         scope_values.push(json!({
             "name": scope.name,
-            "members": scope.set.members().len(),
+            "members": scope.set.len(),
             "units": scope.set.units(),
             "coverage": scope.coverage,
             "queries": data.queries.len(),
@@ -1011,7 +1011,7 @@ fn main() {
     let cold_cache = Arc::new(BlockCache::new(budget));
     let cold_segments = open_segments(&family, &cold_cache);
     let cold_index = index_of(&cold_segments, &data.model);
-    let cold_set = cold_index.member_set(all.set.members().to_vec()).unwrap();
+    let cold_set = cold_index.member_set(&all.set.members()).unwrap();
     let mut cold_us = Vec::new();
     let mut cold_blocks = Vec::new();
     for query in data.queries.iter().take(50) {

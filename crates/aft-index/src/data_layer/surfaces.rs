@@ -1503,7 +1503,8 @@ fn memory_estimate_with(ctx: &dyn IndexHost, reuse_dirty: bool) -> Option<DataLa
                     aft_store::heap::Seen::counting_map_set_entries()
                 } else {
                     aft_store::heap::Seen::new()
-                };
+                }
+                .leaving_out_process_shared();
                 // aft_inspect's dead-code scan may hold the same snapshot the
                 // checkout's dead-code memo holds; the root's
                 // `callgraph_projection` plane counts it then.

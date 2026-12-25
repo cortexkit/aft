@@ -2444,7 +2444,7 @@ fn rust_target_roots(
                 target
                     .get("path")
                     .and_then(toml::Value::as_str)
-                    .map(|path| crate_root.join(path))
+                    .and_then(|path| aft_base::network_share::join_from_file(crate_root, path))
             }) {
                 if facts.is_file(&path) {
                     roots.push(facts.canonical(&path).unwrap_or(path));
@@ -2588,7 +2588,7 @@ fn read_rust_crate_targets(crate_root: &Path, facts: &FactPaths<'_>) -> Option<R
         .get("lib")
         .and_then(|lib| lib.get("path"))
         .and_then(toml::Value::as_str)
-        .map(|path| crate_root.join(path))
+        .and_then(|path| aft_base::network_share::join_from_file(crate_root, path))
         .unwrap_or_else(|| crate_root.join("src/lib.rs"));
     let lib_root = facts
         .is_file(&lib)
@@ -2625,7 +2625,7 @@ fn resolve_tsconfig_path(
         .get("baseUrl")
         .and_then(Value::as_str)
         .unwrap_or(".");
-    let base_dir = tsconfig_dir.join(base_url);
+    let base_dir = aft_base::network_share::join_from_file(&tsconfig_dir, base_url)?;
 
     for (alias, targets) in paths {
         let Some(capture) = ts_path_capture(alias, module_path) else {
@@ -2640,7 +2640,8 @@ fn resolve_tsconfig_path(
             } else {
                 target.to_string()
             };
-            if let Some(path) = resolve_file_like_path(&base_dir.join(target), facts) {
+            let target = aft_base::network_share::join_from_file(&base_dir, target);
+            if let Some(path) = target.and_then(|path| resolve_file_like_path(&path, facts)) {
                 return Some(path);
             }
         }
@@ -3765,7 +3766,7 @@ pub fn project_walk_entry_is_included(
 ) -> bool {
     let file_type = entry.file_type();
     if crate::project_content::is_excluded_with_file_type(entry.path(), file_type.as_ref())
-        || crate::project_walk::is_nested_worktree_entry(entry, worktrees)
+        || crate::project_walk::walk_leaves_out(entry, worktrees)
     {
         return false;
     }

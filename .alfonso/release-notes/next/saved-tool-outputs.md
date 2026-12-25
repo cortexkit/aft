@@ -1,0 +1,1 @@
+- When a tool's answer is too long and gets cut, the agent can now open the saved full text: `read` and `grep` open the file, and shell commands such as `sed -n` and `jq` work on it. Only the agent or worker that got the answer can open it. Nothing can change the file, and it never shows up in a search.

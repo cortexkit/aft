@@ -166,7 +166,7 @@ fn secret_use_deadline_covers_scoped_open_reply_and_disconnect_without_secret_er
         let mut transport = transport(&daemon);
         // Long enough for a busy computer to connect first: a call that ends
         // before its route is asked for says that there is no route.
-        transport.timeout = Duration::from_secs(1);
+        transport.timeout = Duration::from_secs(4);
         {
             let mut state = daemon.state.lock().unwrap();
             state.hold_open = phase == "open";

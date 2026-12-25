@@ -439,7 +439,7 @@ fn packed_verdicts_answer_like_the_path_maps_they_replaced() {
                 .collect();
             let actual = Answer {
                 statics,
-                dynamic: admission.dynamic.clone(),
+                dynamic: admission.dynamic.iter().map(|path| path.to_vec()).collect(),
                 denied: admission.static_denied,
                 uncheckable: admission.uncheckable,
             };
@@ -490,6 +490,35 @@ fn a_verdict_is_found_only_for_the_record_it_was_settled_for() {
     assert_eq!(second.verdicts.get(&member), Some(true));
     assert_eq!(second.verdicts.get(&moved), Some(false));
     assert_eq!(second.denied, 1);
+}
+
+/// A session whose policy settles no path by name has every member checked
+/// live. The list of them holds the checkout's own path names.
+#[test]
+fn members_checked_live_share_the_checkouts_names() {
+    const FILES: usize = 1_000;
+    let records = (0..FILES)
+        .map(|file| {
+            let path = format!("crates/some-crate/src/file_{file:04}.rs");
+            record(path.as_bytes(), PathKind::Text, file as u64, 1)
+        })
+        .collect::<Vec<_>>();
+    let settled = MemberVerdicts::default().settle(
+        &records,
+        |members| {
+            members
+                .iter()
+                .map(|record| record.path.as_slice())
+                .collect()
+        },
+        Some(|_: &str| None),
+    );
+    assert_eq!(settled.dynamic.len(), FILES);
+    for (path, record) in settled.dynamic.iter().zip(&records) {
+        assert!(std::ptr::eq(path.as_slice(), record.path.as_slice()));
+    }
+    let bytes = heap_bytes_of(&settled.dynamic) + heap_bytes_of(&settled.verdicts);
+    assert!(bytes <= 25 * FILES, "{} bytes a file", bytes / FILES);
 }
 
 /// Four sessions on a large checkout: the packed form holds about eight bytes

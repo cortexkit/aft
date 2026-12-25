@@ -423,6 +423,9 @@ impl BgTaskRegistry {
     /// from the scratch directory's name or its caller-writable contents.
     #[doc(hidden)]
     pub fn is_session_owned_scratch_path(&self, session: &str, path: &Path) -> bool {
+        if aft_base::network_share::withheld(path) {
+            return false;
+        }
         let Ok(requested) = fs::canonicalize(path) else {
             return false;
         };

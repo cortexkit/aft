@@ -273,6 +273,11 @@ fn worker_rust_sources_also_admit_main_agent_reads() {
     let head = home.policy(ScopeRole::Head);
     assert_eq!(read(&head, &source), AccessDecision::Allow);
     assert_eq!(write(&head, &source), AccessDecision::Ask);
+    // Only a worker's sandboxed shell gets them too.
+    let folder = home.cargo.join("registry/src");
+    let worker = home.policy(ScopeRole::Worker);
+    assert!(worker.shell_grants(AccessOperation::Read).contains(&folder));
+    assert!(head.shell_grants(AccessOperation::Read).is_empty());
     let mut policy = AccessPolicy::from_config(
         &Config {
             project_root: Some(home.base.join("project")),

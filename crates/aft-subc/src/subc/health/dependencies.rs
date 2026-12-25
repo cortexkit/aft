@@ -1,12 +1,9 @@
-use std::sync::Weak;
-
 use subc_client_rs::config::CONFIG_GATE_CAPABILITY;
 use subc_protocol::{
     scope::SCOPE_DESCRIBE_OP, session::MODULE_TO_SUBC_OP_CATALOG_UPDATE, ModuleHelloAckBody,
 };
 
 use super::{Duration, HealthReport, HealthRollupCache, HealthStatus};
-use crate::gh_shim::{manifest_sync, trust_root};
 use crate::late_result_bus::ConnectionHealth;
 use crate::subc::{readiness::AGENT_COMMANDS_OP, settings::PROJECT_SETTINGS_CAPABILITY};
 
@@ -39,7 +36,6 @@ pub enum Condition {
 pub struct Dependencies {
     missing: Vec<MissingFeature>,
     pub agent_commands: bool,
-    governance: Option<Weak<manifest_sync::Worker>>,
     bus: Option<ConnectionHealth>,
 }
 
@@ -52,7 +48,6 @@ impl Dependencies {
             SCOPE_DESCRIBE_OP,
             subc_control::ops::SCOPE_WATCH,
             AGENT_COMMANDS_OP,
-            trust_root::GET,
         ] {
             if !ack.subc_ops.iter().any(|op| op == name) {
                 health.missing.push(MissingFeature {
@@ -74,15 +69,9 @@ impl Dependencies {
         health
     }
 
-    pub(in crate::subc) fn attach(
-        mut self,
-        bus: ConnectionHealth,
-        agent_commands: bool,
-        governance: Option<Weak<manifest_sync::Worker>>,
-    ) -> Self {
+    pub(in crate::subc) fn attach(mut self, bus: ConnectionHealth, agent_commands: bool) -> Self {
         self.bus = Some(bus);
         self.agent_commands = agent_commands;
-        self.governance = governance;
         self
     }
 
@@ -105,11 +94,6 @@ impl Dependencies {
             .chain(self.missing.iter().copied().filter_map(|feature| {
                 let enabled = match feature.name {
                     AGENT_COMMANDS_OP => self.agent_commands,
-                    trust_root::GET => self
-                        .governance
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .is_some_and(|worker| worker.is_active()),
                     _ => true,
                 };
                 enabled.then_some(Condition::MissingDaemonFeature(feature))

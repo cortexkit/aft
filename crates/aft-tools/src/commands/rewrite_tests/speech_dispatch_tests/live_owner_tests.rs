@@ -18,7 +18,6 @@ fn live_only(owner_file: Value) -> LaunchOptions {
         sdk_daemon: true,
         repository: Some(REPO.into()),
         agent: Some(AGENT.into()),
-        unsigned: true,
         owner_file: Some(owner_file),
         ..Default::default()
     }
@@ -88,11 +87,9 @@ async fn a_connected_or_newly_permitted_bot_works_at_the_next_shell_start() {
 }
 
 #[tokio::test]
-async fn a_moved_or_signed_only_repository_is_refused_for_its_old_agent() {
+async fn a_moved_repository_is_refused_for_its_old_agent() {
     let _lock = crate::test_env::process_env_lock();
-    // The signed list still names this agent for the repository.
-    let mut options = live_only(owners(4, &[(REPO, AGENT)]));
-    options.unsigned = false;
+    let options = live_only(owners(4, &[(REPO, AGENT)]));
     let fixture = Fixture::new_with_options(false, options).await;
     assert!(fixture.post(false, "before-the-move").await.ok);
     {
@@ -120,7 +117,6 @@ async fn the_list_decides_even_when_the_binding_read_still_names_the_agent() {
     // Service Connections keeps a disabled bot in the binding read and leaves
     // it out of the list.
     let mut options = live_only(owners(4, &[]));
-    options.unsigned = false;
     options.owner_list = Some(json!({"result":{"generation":4,"bindings":[]}}));
     let fixture = Fixture::new_with_options(false, options).await;
     for nonce in ["disabled-1", "disabled-2"] {
@@ -140,7 +136,6 @@ async fn the_list_decides_even_when_the_binding_read_still_names_the_agent() {
 async fn without_any_usable_list_a_write_is_refused_as_unverifiable() {
     let _lock = crate::test_env::process_env_lock();
     let mut options = live_only(json!({"format_version":1}));
-    options.unsigned = false;
     options.foreground = true;
     options.owner_list = Some(json!({"error":{"code":"unavailable"}}));
     let fixture = Fixture::new_with_options(false, options).await;
@@ -181,6 +176,7 @@ async fn the_first_switch_to_live_ownership_survives_a_failed_description() {
     let _lock = crate::test_env::process_env_lock();
     let mut options = live_only(json!({}));
     options.owner_file = None;
+    options.undecided = true;
     options.foreground = true;
     let fixture = Fixture::new_with_options(false, options).await;
     let describes = || {
@@ -190,9 +186,10 @@ async fn the_first_switch_to_live_ownership_survives_a_failed_description() {
             .filter(|body| body["name"] == "role.describe");
         asked.count()
     };
-    assert_eq!(describes(), 0, "a shell start has no reason to ask");
+    assert_eq!(describes(), 0, "nobody uses the shim yet");
     // Service Connections was updated and did not answer while it started.
     aft_engine::gh_shim::live_owners::fail_describe_for_test(&fixture._dir.path().join("shim"));
+    let _shim = aft_engine::gh_shim::switched_on::switch_on_for_test();
     fixture.plex.state.lock().unwrap().description =
         json!({"capabilities":["plexus:github.bindings-authority/v1"]});
     for _ in 0..2 {

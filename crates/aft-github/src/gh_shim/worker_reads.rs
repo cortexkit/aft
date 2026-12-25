@@ -105,7 +105,6 @@ fn job_log_reason<'a>(code: &str, message: &'a str) -> &'a str {
 
 struct ExecutionContext<'a> {
     binding: &'a AgentBinding,
-    manifest: &'a Manifest,
     relay: &'a RelayContext,
 }
 
@@ -171,9 +170,7 @@ pub(super) fn candidate(args: &[OsString], manifest: &Manifest, platform: &str) 
 fn reviewed_tuple(args: &[OsString]) -> Option<String> {
     if enable_gate::operator_disabled()
         || args.iter().any(|arg| arg.to_str().is_none())
-        || args
-            .iter()
-            .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+        || help_requested(args)
     {
         return None;
     }
@@ -185,32 +182,24 @@ fn reviewed_tuple(args: &[OsString]) -> Option<String> {
     TUPLES.contains(&tuple).then_some(command)
 }
 
-pub(super) fn refuse_unavailable_identity(paths: &StatePaths, relay: &RelayContext) -> bool {
-    let signals = native_guard::ShellSignals::from_process();
-    governed_state::governed(&paths.root)
-        && (relay.worker_broker.is_some() || signals.sandboxed || signals.worker_marked)
-}
-
-pub(super) fn refuse_without_manifest(args: &[OsString], paths: &StatePaths) -> Option<i32> {
-    if !matches!(current_platform(), "linux" | "macos")
-        || !governed_state::governed(&paths.root)
-        || reviewed_tuple(args).is_none()
-    {
+/// A shell with the daemon's read broker is a worker's. While no list is in
+/// force the broker serves nothing, and the read must not fall back to the
+/// person's `gh`.
+pub(super) fn refuse_without_a_list(args: &[OsString]) -> Option<i32> {
+    if !matches!(current_platform(), "linux" | "macos") || reviewed_tuple(args).is_none() {
         return None;
     }
-    let relay = RelayContext::from_process();
     let signals = native_guard::ShellSignals::from_process();
     if signals.sandboxed || signals.worker_marked {
         // The native guard already prevents these shells from falling back.
         return None;
     }
-    if relay.worker_broker.is_some() {
-        return Some(refuse(
+    RelayContext::from_process().worker_broker.map(|_| {
+        refuse(
             RefusalCode::GovernanceUnavailable,
             GOVERNANCE_UNAVAILABLE_TEXT,
-        ));
-    }
-    None
+        )
+    })
 }
 
 pub(super) fn identity_for_command(
@@ -286,7 +275,7 @@ fn record_lookup(paths: &StatePaths, result: &Result<Option<bool>, String>) {
 }
 
 pub(super) fn last_lookup(paths: &StatePaths) -> Option<LookupRecord> {
-    serde_json::from_slice(&fs::read(paths.root.join("read-session-lookup.json")).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.root.join("read-session-lookup.json")).ok()?).ok()
 }
 
 pub(super) fn refuse_unavailable_command(args: &[OsString]) -> Option<i32> {
@@ -361,7 +350,6 @@ pub(super) fn dispatch(
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest,
         relay: &relay.relay,
     };
     let result = render::run(
@@ -386,12 +374,7 @@ fn ticket_bound_repository(
     let agent_id = manifest
         .bindings
         .get(repository)
-        .ok_or_else(|| {
-            live_owners::no_bot_for_ticket(
-                manifest,
-                "the ticket's immutable repository snapshot has no signed bot binding",
-            )
-        })?
+        .ok_or_else(|| live_owners::no_bot_for_ticket(manifest))?
         .clone();
     let binding = AgentBinding {
         repo: repository.to_string(),

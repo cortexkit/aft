@@ -448,6 +448,7 @@ pub fn set_close_cortexkit_data(close: bool) {
 struct CortexkitRoots {
     data: Vec<PathBuf>,
     worktrees: Vec<PathBuf>,
+    saved_outputs: Vec<PathBuf>,
 }
 
 fn cortexkit_roots() -> &'static CortexkitRoots {
@@ -459,7 +460,17 @@ fn cortexkit_roots() -> &'static CortexkitRoots {
         let mut roots = CortexkitRoots {
             data: Vec::new(),
             worktrees: Vec::new(),
+            saved_outputs: Vec::new(),
         };
+        for folder in crate::cortexkit_data::saved_output_roots(&home()) {
+            // A walk can report either spelling.
+            let lexical = crate::path_identity::normalize_path(&folder);
+            let resolved = policy_path(&folder);
+            if lexical.is_absolute() && lexical != resolved {
+                roots.saved_outputs.push(lexical);
+            }
+            roots.saved_outputs.push(resolved);
+        }
         for data in crate::cortexkit_data::data_roots(&home()) {
             let resolved = policy_path(&data);
             roots.worktrees.push(policy_path(&data.join(WORKTREES)));
@@ -475,6 +486,25 @@ fn cortexkit_roots() -> &'static CortexkitRoots {
         }
         roots
     })
+}
+
+/// Whether `path` is, or lies in, a folder where the runners save the whole
+/// text of cut tool results. No walk, index or search may enter it: a file in
+/// there belongs to one session. The exception is the one file that a `read`
+/// or `grep` on this thread was allowed to open.
+pub fn in_saved_outputs(path: &Path) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if crate::cortexkit_data::test_data_folders::current()
+        .iter()
+        .any(|data| path.starts_with(data.join(crate::cortexkit_data::SAVED_OUTPUTS)))
+    {
+        return !crate::task_temp_reads::is_admitted_saved_output(path);
+    }
+    cortexkit_roots()
+        .saved_outputs
+        .iter()
+        .any(|root| crate::policy_path::contains_resolved(path, root))
+        && !crate::task_temp_reads::is_admitted_saved_output(path)
 }
 
 /// Check the data-folder read rules before opening source files. Index builds
@@ -494,6 +524,7 @@ pub fn is_cortexkit_data_read_denied(path: &Path) -> bool {
             .any(|root| contains_resolved(path, root))
         && !(is_own_workspace(path) && resolves_into_own_workspace(path))
         || is_in_closed_cortexkit_data(path)
+        || in_saved_outputs(path)
 }
 
 /// A walk or an index can name a file through a linked folder, which can lead
@@ -530,6 +561,7 @@ pub fn cortexkit_data_floor_root(path: &Path) -> Option<&'static Path> {
         .iter()
         .find(|root| crate::cortexkit_data::closed_within(root, path, contains_resolved))?;
     (!is_own_workspace(path)
+        && !crate::task_temp_reads::is_admitted_saved_output(path)
         && !roots
             .worktrees
             .iter()
@@ -756,6 +788,13 @@ fn admit(path: &Path, file_type: Option<&std::fs::FileType>) -> std::io::Result<
     }
     if file_type.is_some_and(|kind| !kind.is_file() && !kind.is_symlink()) {
         return Ok(false);
+    }
+    // A link in a repository can lead to any server. A walk doesn't go through
+    // links, so an ordinary file from one needs no check.
+    if file_type.is_none_or(std::fs::FileType::is_symlink)
+        && crate::network_share::outside_allowance(path)
+    {
+        return Err(excluded_error());
     }
     let metadata = crate::live_db_files::candidate_metadata(path).ok();
     if file_type.is_none()

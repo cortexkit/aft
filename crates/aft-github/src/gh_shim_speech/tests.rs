@@ -39,7 +39,7 @@ fn approved_identity_template_is_exact() {
 
 #[test]
 fn approved_policy_template_is_exact() {
-    assert_eq!(POLICY_TEXT, "this GitHub write is not allowed by the routing policy the command started under, or by the current one ({reason}); use a permitted operation, or ask the operator to update the policy and start the command again.");
+    assert_eq!(POLICY_TEXT, "this GitHub write is not allowed for bots, or wasn't when the shell started ({reason}). Nothing was sent. Start the command again in a new shell.");
 }
 
 #[test]

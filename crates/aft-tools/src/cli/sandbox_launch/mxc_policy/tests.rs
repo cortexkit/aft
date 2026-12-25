@@ -447,3 +447,30 @@ fn mxc_policy_cwd_ancestors_stay_denied_when_the_rewrite_would_expose_them() {
         assert_eq!(policy, original, "{}", cwd.display());
     }
 }
+
+/// A runner's saved tool outputs: the command reads its own session's folder,
+/// and the folder of all sessions around it stays closed at every level.
+#[test]
+fn mxc_policy_opens_only_the_own_folder_of_saved_outputs() {
+    let outputs = path("data/tool-outputs");
+    let own = outputs.join("runner-a/own");
+    for mode in [
+        SandboxMode::Credentials,
+        SandboxMode::Standard,
+        SandboxMode::Strict,
+    ] {
+        let mut profile = profile(mode);
+        profile.data_policy.deny.push(outputs.clone());
+        profile.data_policy.read_allow.push(own.clone());
+        let compiled = compile(&profile, Egress::Allow).unwrap().unwrap();
+        assert_eq!(
+            paths(&compiled, "readonlyPaths"),
+            BTreeSet::from([own.clone()])
+        );
+        assert_eq!(
+            paths(&compiled, "deniedPaths"),
+            BTreeSet::from([outputs.clone()])
+        );
+        assert!(!paths(&compiled, "readwritePaths").contains(&own));
+    }
+}

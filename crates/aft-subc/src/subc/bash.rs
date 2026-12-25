@@ -1431,6 +1431,39 @@ pub(super) fn provider_shell_selector(name: &str, args: &mut serde_json::Map<Str
     }
 }
 
+/// [`prepare_bash_elicitation_plan`] for a client bound as
+/// [`BindTrust::Untrusted`], which stays inside the project. Such a client gets
+/// no network folder outside the project's share, and the person isn't asked
+/// for one.
+pub(super) fn prepare_untrusted_bash_plan(
+    arguments: &Value,
+    project_root: &Path,
+) -> Result<BashElicitationPlan, crate::subc_translate::TranslateError> {
+    use aft_base::network_share::network_share_of;
+
+    let plan = prepare_bash_elicitation_plan(arguments, project_root, true)?;
+    // The scan of such a line stops at these folders and asks for nothing else.
+    let share = plan
+        .asks
+        .iter()
+        .flat_map(|ask| &ask.targets)
+        .find(|target| {
+            network_share_of(&target.path)
+                .is_some_and(|share| network_share_of(project_root) != Some(share))
+        });
+    match share {
+        Some(target) => Err(crate::subc_translate::TranslateError {
+            code: "path_outside_root",
+            message: format!(
+                "path '{}' is outside the project root '{}'",
+                target.path.display(),
+                project_root.display()
+            ),
+        }),
+        None => Ok(plan),
+    }
+}
+
 pub(super) fn prepare_bash_elicitation_plan(
     arguments: &Value,
     project_root: &Path,
@@ -2226,6 +2259,9 @@ fn submit_admitted_bash(
         .as_ref()
         .is_none_or(|identity| identity.allows_inline_bg_completions());
     let program_held = secret_identity.as_ref().is_some_and(running_hold_route);
+    let saved_output_route = secret_identity
+        .as_ref()
+        .and_then(|identity| identity.saved_output_route());
     let task_identity = secret_identity
         .as_ref()
         .and_then(|identity| identity.run_owner.as_ref())
@@ -2617,6 +2653,13 @@ fn submit_admitted_bash(
     let escape_cancel = super::consent::sandbox_escape::argument(&arguments)
         .is_some()
         .then(|| cancel.clone());
+    let permissions_granted = permissions_granted.filter(|granted| {
+        !granted.is_empty()
+            || program_call
+            || escape_cancel.is_some()
+            || matches!(bind_trust, BindTrust::Untrusted)
+            || !program_approval::waits_only_for_returned_files(&arguments)
+    });
     let submit_request_id = request_id.clone();
     let awaited_for_spawn = awaited.clone();
     let identity_for_reply = task_identity.clone();
@@ -2634,6 +2677,7 @@ fn submit_admitted_bash(
                 let _task_identity = crate::bash_background::task_identity_scope(
                     task_identity,
                 );
+                let _saved_outputs = crate::saved_outputs::enter(saved_output_route);
                 let _progress = crate::context::progress_origin_guard(
                     &request_id_for_spawn, route.channel, route.epoch, corr,
                 );

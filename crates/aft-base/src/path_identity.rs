@@ -493,6 +493,9 @@ pub fn canonicalize_normalized(path: &Path) -> PathBuf {
             calls.push(path.to_path_buf());
         }
     });
+    if crate::network_share::withheld(path) {
+        return crate::network_share::as_written(path);
+    }
     match std::fs::canonicalize(path) {
         Ok(canonical) => normalize_path(&canonical),
         Err(_) => normalize_path(path),

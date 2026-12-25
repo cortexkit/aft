@@ -32,6 +32,7 @@ pub mod output_store;
 #[doc(hidden)]
 pub mod pinned_config;
 pub mod sandbox_spawn;
+pub mod saved_outputs;
 pub mod secret_proxy;
 #[doc(hidden)]
 pub mod shell_env_provider;

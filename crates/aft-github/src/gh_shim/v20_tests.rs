@@ -996,7 +996,6 @@ fn actions_log_retry_case(
         repo: "cortexkit/aft".into(),
         agent_id: "bot".into(),
     };
-    let manifest = manifest();
     let relay = RelayContext {
         worker_broker: None,
         connection_file: None,
@@ -1006,7 +1005,6 @@ fn actions_log_retry_case(
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest: &manifest,
         relay: &relay,
     };
     let started = std::time::Instant::now();
@@ -1315,7 +1313,7 @@ fn v20_signed_read_class_cannot_add_unknown_rows_or_change_v19_writes() {
     assert!(invalid.validate().unwrap_err().contains("v20"));
     let mut current = serde_json::to_value(&manifest).unwrap();
     let mut previous = serde_json::to_value(&previous).unwrap();
-    for field in ["worker_reads", "manifest_version", "issued_at_unix_secs"] {
+    for field in ["worker_reads", "manifest_version"] {
         current.as_object_mut().unwrap().remove(field);
         previous.as_object_mut().unwrap().remove(field);
     }
@@ -2154,7 +2152,6 @@ fn v20_missing_ticket_refuses_without_delegation_or_credentials() {
         repo: "cortexkit/aft".into(),
         agent_id: "aft-bot".into(),
     };
-    let manifest = manifest();
     let relay = RelayContext {
         worker_broker: None,
         connection_file: None,
@@ -2164,7 +2161,6 @@ fn v20_missing_ticket_refuses_without_delegation_or_credentials() {
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest: &manifest,
         relay: &relay,
     };
     let error = execute_read(
@@ -2180,60 +2176,12 @@ fn v20_missing_ticket_refuses_without_delegation_or_credentials() {
 }
 
 #[test]
-fn v20_preparer_pins_test_only_fixture_and_preserves_every_v19_row() {
-    let root = Path::new(crate::test_support::manifest_dir()).join("../..");
-    let fixture = crate::test_support::manifest_dir().join("fixtures/gh_shim/v19-manifest.json");
-    let raw = fs::read(&fixture).unwrap();
-    // This fixture digest is pinned for this test, not used as signing material.
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&raw)),
-        "12c14ca1c8779b358998b000ef6210c75147ceec1f8c318fd5e7be42799a3573"
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let destination = dir.path().join("v20.json");
-    let run = |input: &Path, issued: &str| {
-        Command::new("python3")
-            .arg(root.join("scripts/prepare-gh-shim-v20.py"))
-            .arg(input)
-            .arg(&destination)
-            .args(["--issued-at-unix-secs", issued])
-            .output()
-            .unwrap()
-    };
-    let output = run(&fixture, "1792420000");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let payload = fs::read(&destination).unwrap();
-    let digest = format!("{:x}", Sha256::digest(&payload));
-    assert!(String::from_utf8(output.stdout).unwrap().contains(&digest));
-    assert!(fs::read_to_string(destination.with_extension("sha256"))
-        .unwrap()
-        .starts_with(&digest));
-    let mut current: Value = serde_json::from_slice(&payload).unwrap();
-    assert_eq!(current["manifest_version"], 20);
-    assert_eq!(current["issued_at_unix_secs"], 1_792_420_000_u64);
-    let mut previous: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(
-        current["worker_reads"].as_array().unwrap().len(),
-        TUPLES.len()
-    );
-    for field in ["worker_reads", "manifest_version", "issued_at_unix_secs"] {
-        current.as_object_mut().unwrap().remove(field);
-        previous.as_object_mut().unwrap().remove(field);
-    }
-    assert_eq!(current, previous);
-}
-
-#[test]
 fn v20_status_records_the_last_lookup_outcome_and_reason() {
     let _config = crate::gh_shim::user_config::fixture::OptIn::new();
     let _lock = crate::test_env::process_env_lock();
     let dir = tempfile::tempdir().unwrap();
     let paths = StatePaths::from_root(dir.path().to_path_buf());
-    crate::gh_shim::tests::write_signed_manifest(&paths, manifest(), unix_seconds());
+    crate::gh_shim::tests::connect_bots(&paths, &manifest());
     for (result, outcome, reason) in [
         (Ok(Some(true)), "worker", Value::Null),
         (Ok(Some(false)), "head", Value::Null),
@@ -2350,7 +2298,6 @@ fn v20_executor_uses_pinned_plexus_repo_get_request_and_success() {
         repo: "cortexkit/aft".into(),
         agent_id: "not-sent-as-identity".into(),
     };
-    let manifest = manifest();
     let relay = RelayContext {
         worker_broker: None,
         connection_file: None,
@@ -2360,7 +2307,6 @@ fn v20_executor_uses_pinned_plexus_repo_get_request_and_success() {
     };
     let context = ExecutionContext {
         binding: &binding,
-        manifest: &manifest,
         relay: &relay,
     };
     let request = ReadRequest::Get {
@@ -2586,65 +2532,6 @@ fn audit_checkout_binding_cannot_be_retargeted_by_gh_repo() {
     assert!(result.is_err());
 }
 
-fn preparer_probe(mode: &str) -> std::process::Output {
-    let root = Path::new(crate::test_support::manifest_dir()).join("../..");
-    let dir = tempfile::tempdir().unwrap();
-    let code = r#"
-import hashlib, importlib.util, json, pathlib, sys
-sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location('prepare_v20', sys.argv[1])
-m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
-raw = pathlib.Path(sys.argv[2]).read_bytes()
-mode = sys.argv[4]
-if mode == 'sha':
-    value = json.loads(raw); value['issued_at_unix_secs'] += 1
-    bad = m.encode(value).encode('utf-8')
-elif mode == 'format':
-    bad = raw + b' '
-    m.BASELINE_SHA256 = hashlib.sha256(bad).hexdigest()
-else:
-    bad = raw
-path = pathlib.Path(sys.argv[3]) / 'input.json'; path.write_bytes(bad)
-issued = 1792326319 if mode == 'timestamp' else 1792420000
-m.prepare(path, pathlib.Path(sys.argv[3]) / 'output.json', issued)
-"#;
-    Command::new("python3")
-        .args(["-c", code])
-        .arg(root.join("scripts/prepare-gh-shim-v20.py"))
-        .arg(crate::test_support::manifest_dir().join("fixtures/gh_shim/v19-manifest.json"))
-        .arg(dir.path())
-        .arg(mode)
-        .output()
-        .unwrap()
-}
-
-#[test]
-fn audit_preparer_sha_guard_uses_canonically_formatted_changed_bytes() {
-    let output = preparer_probe("sha");
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("expected reviewed v19 baseline sha256")
-    );
-}
-
-#[test]
-fn audit_preparer_format_guard_is_independent_of_the_hash_guard() {
-    // preparer_probe imports scripts/prepare-gh-shim-v20.py in a child Python
-    // interpreter, appends a space to the test-only v19 manifest, and replaces
-    // that module's BASELINE_SHA256 with the new byte hash. Only the formatting
-    // check can then refuse; neither the script nor its pinned digest is edited.
-    let output = preparer_probe("format");
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("baseline formatting differs"));
-}
-
-#[test]
-fn audit_preparer_timestamp_guard_has_a_valid_reviewed_baseline() {
-    let output = preparer_probe("timestamp");
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("must be later"));
-}
-
 #[test]
 fn audit_search_repository_json_is_refused_before_any_result_relabeling() {
     for verb in ["code", "issues"] {
@@ -2737,7 +2624,7 @@ fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
     let _repo = ScopedTestEnvVar::set("GH_REPO", None);
     let _bypass = ScopedTestEnvVar::set("GH_SHIM_BYPASS", None);
     let paths = StatePaths::from_process();
-    crate::gh_shim::tests::write_signed_manifest(&paths, manifest(), unix_seconds());
+    crate::gh_shim::tests::connect_bots(&paths, &manifest());
 
     let context =
         json!({"status":"ok","data":{"worker":true,"head":false,"repository":"cortexkit/aft"}});
@@ -2832,12 +2719,13 @@ fn v20_worker_lookup_failures_keep_cause_and_plain_reads_recover() {
             )]
         );
     }
+    let (_capture, lines) = capture_refusals_for_test();
     assert_eq!(
         run(&run_args),
         0,
-        "a plain run read must recover without --repo"
+        "a plain run read must recover without --repo: {:?}",
+        lines.lock().unwrap()
     );
-    let (_capture, lines) = capture_refusals_for_test();
     assert_eq!(run(&issue_args), REFUSAL_EXIT_STATUS);
     assert_eq!(
         *lines.lock().unwrap(),
@@ -3010,9 +2898,9 @@ fn v20_worker_download_refusal_names_the_supported_alternative() {
     let _state = crate::test_env::gh_shim_state_guard();
     let _worker = ScopedTestEnvVar::set(crate::gh_shim_ticket::GH_SHIM_WORKER_ENV, Some("1"));
     let paths = StatePaths::from_process();
-    for contents in [None, Some("invalid manifest")] {
-        if let Some(contents) = contents {
-            fs::write(&paths.manifest, contents).unwrap();
+    for connected in [false, true] {
+        if connected {
+            crate::gh_shim::tests::connect_bots(&paths, &manifest());
         }
         let (_capture, lines) = capture_refusals_for_test();
         assert_eq!(

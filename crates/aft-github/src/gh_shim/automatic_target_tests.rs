@@ -455,8 +455,7 @@ const HIDDEN: &[&[&str]] = &[
 
 /// The list built into AFT, as a command finds it.
 fn built_in(computer: &Automatic) -> Manifest {
-    let resolution = resolve_manifest(&computer.fixture.paths, unix_seconds());
-    resolution.manifest().unwrap().clone()
+    list_in_force(&computer.fixture.paths).unwrap()
 }
 
 #[test]

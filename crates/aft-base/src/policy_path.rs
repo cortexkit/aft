@@ -35,6 +35,9 @@ use crate::path_identity::normalize_path;
 #[doc(hidden)]
 pub fn canonicalize_lenient(path: &Path) -> Option<PathBuf> {
     use std::path::Component;
+    if crate::network_share::withheld(path) {
+        return None;
+    }
     if let Ok(canonical) = std::fs::canonicalize(path) {
         return Some(canonical);
     }
@@ -105,6 +108,9 @@ pub fn policy_path(path: &Path) -> PathBuf {
         // more filesystem work after its first failure.
         return crate::path_identity::normalize_path(path);
     }
+    if crate::network_share::withheld(path) {
+        return crate::network_share::as_written(path);
+    }
     try_policy_path(path).unwrap_or_else(|_| normalize_path(&absolute_policy_path(path)))
 }
 
@@ -159,9 +165,19 @@ pub fn is_link_loop(error: &io::Error) -> bool {
 /// links than the policy allows for a missing path.
 #[doc(hidden)]
 pub fn canonicalize_with_link_budget(path: &Path) -> io::Result<PathBuf> {
+    refuse_withheld(path)?;
     let canonical = path.canonicalize()?;
     check_canonical_links(path, &canonical, &mut |_| {})?;
     Ok(canonical)
+}
+
+/// Leave a network folder alone that the current call may not touch. The
+/// identity of such a path is its text (see [`policy_path`]).
+fn refuse_withheld(path: &Path) -> io::Result<()> {
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
+    Ok(())
 }
 
 fn check_canonical_links(
@@ -242,6 +258,7 @@ fn resolve_link_components(
 /// Resolve the identity for an access check that must refuse a link loop.
 #[doc(hidden)]
 pub fn try_policy_path(path: &Path) -> io::Result<PathBuf> {
+    refuse_withheld(path)?;
     record_resolution(path);
     resolve_through_links(&absolute_policy_path(path), &mut |_| {})
         .map(|(target, _)| fold(normalize_path(&target)))
@@ -265,6 +282,7 @@ pub struct ReadPathResolution {
 
 #[doc(hidden)]
 pub fn resolve_read_path(path: &Path) -> io::Result<ReadPathResolution> {
+    refuse_withheld(path)?;
     record_resolution(path);
     let mut links = Vec::new();
     let (target, canonical) =

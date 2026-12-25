@@ -311,7 +311,9 @@ impl SubcSecretUseTransport {
             config.identity.clone(),
             test_principal,
             Some(scope.clone()),
-            config.timeout,
+            // The call's own deadline ends an open without an answer. If this limit
+            // ended first, the call would seem to have found no way to the vault.
+            config.timeout * 2,
         )
         .await
         .map_err(|error| Failure::call(Stage::RouteOpen, &error).under_scope(kind, &scope))?;

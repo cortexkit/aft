@@ -84,6 +84,7 @@ crates/aft/tests/fixtures/cingulate_consent_v1_1/** -text
 crates/aft/tests/fixtures/ssh-version/** -text
 crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/** -text
+crates/aft-net/tests/fixtures/secret_rule_port_v1/** -text
 # Store-diet parity compares raw golden bytes and hashes source-derived facts.
 # Preserve fixture/oracle blobs verbatim even with Windows core.autocrlf=true;
 # gzip captures must remain binary, and source byte offsets must not drift.
@@ -133,7 +134,6 @@ crates/aft/doctor-manifest.json text eol=lf
 # Package-local fixture copies must retain the originals' checkout bytes.
 crates/aft-shell/fixtures/bash/synapse-cargo-test/** text eol=lf
 crates/aft-shell/fixtures/bash/rune-cargo-prologue/** text eol=lf
-crates/aft-shell/fixtures/gh_shim/** -text
 crates/aft-shell/fixtures/status-kv/** -text
 crates/aft-github/fixtures/gh_shim/** -text
 crates/aft-github/fixtures/gh_shim/plexus-contract/** text eol=lf

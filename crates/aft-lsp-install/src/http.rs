@@ -13,6 +13,7 @@ pub fn client_builder() -> ClientBuilder {
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .https_only(true)
+        .proxy(aft_base::outbound_proxy::for_reqwest())
 }
 
 pub fn platform_client() -> io::Result<Client> {

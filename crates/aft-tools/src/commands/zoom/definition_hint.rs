@@ -248,6 +248,7 @@ mod tests {
             ])
         );
 
+        let _plugin = crate::access_policy::plugin_call_for_test();
         req.params["_exclude_read_paths"] = json!([root.join("src/aa.test.ts")]);
         sources.clear();
         let filtered = for_miss_ready(&req, &ctx, &target, "quasar", &mut sources);

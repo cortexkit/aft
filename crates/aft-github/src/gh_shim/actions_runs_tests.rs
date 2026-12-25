@@ -662,10 +662,10 @@ fn the_accepted_vectors_can_be_written_as_command_lines() {
     assert_eq!(seen, 8);
 }
 
-/// Earlier signed lists have these commands as administration. That stays, and
+/// Earlier lists have these commands as administration. That stays, and
 /// a row for the bot counts only from the version that reviewed it.
 #[test]
-fn a_signed_list_gives_the_commands_to_the_bot_only_from_its_version_on() {
+fn an_earlier_list_gives_the_commands_to_the_bot_only_from_its_version_on() {
     let cancel = args(&["run", "cancel", "123"]);
     let endpoint = args(&[
         "api",
@@ -681,12 +681,12 @@ fn a_signed_list_gives_the_commands_to_the_bot_only_from_its_version_on() {
             Classification::Unclassified
         ));
     }
-    let signed = v23_tests::manifest();
+    let earlier = v23_tests::manifest();
     for version in [23, VERSION - 1, VERSION] {
-        let mut signed = signed.clone();
-        signed.manifest_version = version;
+        let mut earlier = earlier.clone();
+        earlier.manifest_version = version;
         assert!(matches!(
-            classify(&cancel, &signed, "linux"),
+            classify(&cancel, &earlier, "linux"),
             Classification::Admin { tuple } if tuple == CANCEL
         ));
     }
@@ -742,7 +742,7 @@ fn the_operator_bypass_keeps_running_the_commands_as_the_person() {
         let argv = args(&["api", "-X", "POST", path]);
         let (status, native, lines) = run(&argv, &paths);
         assert_eq!((status, native), (REFUSAL_EXIT_STATUS, false));
-        let text = command_list::texts::undeclared(&argv, &manifest);
+        let text = command_list::texts::undeclared(&argv);
         assert_eq!(lines, [format!("gh-shim: gh_shim_unclassified: {text}")]);
         assert!(!paths.bypass_audit.exists());
     }

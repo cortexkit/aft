@@ -233,6 +233,7 @@ fn defer_lsp_navigation(
         let _worker = DeferredNavigationWorkerGuard::new();
         let _config_pin = ctx.pin_config_to(admitted_config);
         let _read_deny = ctx.read_deny_guard();
+        let _shares = ctx.network_share_guard(&request.id);
         let _cancellation = crate::executor::install_job_cancellation(worker_cancellation);
         let _force_restrict = force_restrict.then(|| ctx.force_restrict_guard(&request.id));
         wait_at_deferred_navigation_gate_for_test();

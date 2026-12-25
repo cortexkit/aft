@@ -27,6 +27,7 @@ pub fn handle_inspect(req: &RawRequest, ctx: &AppContext) -> Response {
         return Response::error(&req.id, crate::root_cache::CACHE_DIR_UNAVAILABLE, reason);
     }
     let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
     let _activity = ctx.lsp_diagnostics_activity();
     ctx.note_rust_analyzer_session(request_rust_analyzer_session(req));
     handle_inspect_payload(

@@ -14,7 +14,13 @@ use std::{
 /// folder, a home ancestor, a root-level or volume-level folder, or a protected
 /// system tree (including nested system folders). macOS per-user temporary
 /// trees remain eligible. Unknown home/volume identity stays file-only.
+///
+/// A network folder that nobody allowed yet gets no look at all, so only the
+/// asked path is offered there.
 pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
+    if aft_base::network_share::outside_allowance(&grant.path) {
+        return grant.clone();
+    }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(answer) = TEST_PROBE_ANSWER.get() {
         return directory_scope_with_probe(grant, |_, _| answer);
@@ -26,7 +32,10 @@ pub fn directory_scope(grant: &AccessGrant) -> AccessGrant {
 /// the directory eligibility checks or reinterpret a previously offered scope.
 pub fn worker_read_scope(grant: &AccessGrant) -> AccessGrant {
     let folder = directory_scope(grant);
-    if grant.operation != AccessOperation::Read || grant.kind != GrantKind::File {
+    if grant.operation != AccessOperation::Read
+        || grant.kind != GrantKind::File
+        || aft_base::network_share::outside_allowance(&grant.path)
+    {
         return folder;
     }
     let Some(parent) = grant.path.parent() else {

@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -48,7 +49,7 @@ pub struct ResolverConfigTracker {
 
 impl ResolverConfigTracker {
     pub fn record_if_file(&mut self, path: &Path) {
-        if !path.is_file() {
+        if !look::is_file(&path) {
             return;
         }
         let normalized = normalize_path(path);
@@ -314,6 +315,9 @@ impl ModuleResolver {
         } else {
             from_dir.join(specifier)
         };
+        if !aft_base::network_share::project_may_name(&base) {
+            return None;
+        }
         candidate_paths(&base)
             .into_iter()
             .map(|candidate| normalize_path(&candidate))
@@ -465,7 +469,7 @@ fn nearest_named_file(start_dir: &Path, boundary: &Path, file_name: &str) -> Opt
     let mut current = normalize_path(start_dir);
     loop {
         let candidate = current.join(file_name);
-        if candidate.is_file() {
+        if look::is_file(&candidate) {
             return Some(candidate);
         }
         if current == boundary || !current.starts_with(&boundary) {

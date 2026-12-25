@@ -34,7 +34,7 @@ use aft_store::content::OutlineSymbol;
 use aft_store::ids::ContentKey;
 
 use super::checkout::{CheckoutView, DataError};
-use crate::parser::SharedSymbolCache;
+use crate::parser::{ContentSymbols, SharedSymbolCache};
 
 /// One file's outline as its stored content record holds it.
 #[doc(hidden)]
@@ -211,16 +211,7 @@ fn load(
             .is_some_and(|now| record.stat.proves_unchanged(&now))
     {
         if let Some(table) = tables::shared().get(key) {
-            return Ok(insert(
-                cache,
-                generation,
-                path,
-                modified,
-                metadata.len(),
-                table.content_hash,
-                table.symbols,
-                true,
-            ));
+            return Ok(insert(cache, generation, path, modified, table));
         }
     }
     // A parse reads the file as UTF-8 text and fails otherwise, so a file
@@ -240,16 +231,7 @@ fn load(
         return Ok(Outcome::Left);
     }
     if let Some(table) = tables::shared().get(key) {
-        return Ok(insert(
-            cache,
-            generation,
-            path,
-            modified,
-            source.len() as u64,
-            table.content_hash,
-            table.symbols,
-            true,
-        ));
+        return Ok(insert(cache, generation, path, modified, table));
     }
     let Some(stored) = view.outline_symbols(relative)? else {
         return Ok(Outcome::Left);
@@ -262,31 +244,17 @@ fn load(
     else {
         return Ok(Outcome::Left);
     };
-    let (symbols, shared) = tables::shared().share(key, symbols, content_hash);
-    Ok(insert(
-        cache,
-        generation,
-        path,
-        modified,
-        source.len() as u64,
-        content_hash,
-        symbols,
-        shared,
-    ))
+    let table = tables::shared().share(key, symbols, source.len() as u64, content_hash);
+    Ok(insert(cache, generation, path, modified, table))
 }
 
-/// Inserts a file's table into `cache` while it is at `generation`; with
-/// `shared`, as a table the process's shared tables count.
-#[allow(clippy::too_many_arguments)]
+/// Inserts a file's table into `cache` while it is at `generation`.
 fn insert(
     cache: &SharedSymbolCache,
     generation: u64,
     path: &Path,
     modified: SystemTime,
-    size: u64,
-    content_hash: blake3::Hash,
-    symbols: Arc<Vec<crate::symbols::Symbol>>,
-    shared: bool,
+    table: Arc<ContentSymbols>,
 ) -> Outcome {
     let Ok(mut cache) = cache.write() else {
         return Outcome::Superseded;
@@ -294,18 +262,7 @@ fn insert(
     if cache.generation() != generation {
         return Outcome::Superseded;
     }
-    let path = path.to_path_buf();
-    if shared {
-        cache.insert_shared_table(path, modified, size, content_hash, symbols);
-    } else {
-        cache.insert(
-            path,
-            modified,
-            size,
-            content_hash,
-            Arc::unwrap_or_clone(symbols),
-        );
-    }
+    cache.insert_shared_table(path, modified, table);
     Outcome::Loaded
 }
 

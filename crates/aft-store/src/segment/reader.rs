@@ -12,7 +12,7 @@ use super::format::{
     Row, SectionId, SectionKind,
 };
 use super::open_files::OpenFiles;
-use crate::cache::{BlockCache, BlockKey, FileToken};
+use crate::cache::{Block, BlockCache, BlockKey, FileToken};
 use crate::ids::{Digest128, FamilyId, SegmentId, WriterIncarnation};
 
 /// A section kind and version the caller can read.
@@ -403,7 +403,7 @@ impl Segment {
         handle: SectionHandle,
         section: &OpenSection,
         block_index: u64,
-    ) -> Result<Arc<[u8]>, SegmentError> {
+    ) -> Result<Arc<Block>, SegmentError> {
         let key = BlockKey {
             file: self.token,
             section: handle.index,
@@ -412,6 +412,7 @@ impl Segment {
         self.cache.get_or_load(key, || {
             let mut buf = vec![0; BLOCK_LEN];
             let bytes = self.read_block_uncached(section, block_index, &mut buf)?;
+            let len = bytes.len();
             let index = usize::try_from(block_index).expect("block index fits in usize");
             if Digest128::of(bytes) != section.block_digests[index] {
                 return Err(self.error(ErrorKind::Corrupt(Region::Block {
@@ -419,7 +420,8 @@ impl Segment {
                     block: block_index,
                 })));
             }
-            Ok(Arc::from(bytes))
+            buf.truncate(len);
+            Ok(Arc::new(Block::from(buf)))
         })
     }
 

@@ -37,8 +37,8 @@ pub const CONNECTION_FILE_ENV: &str = "AFT_GH_SHIM_CONNECTION_FILE";
 /// The state folder of the daemon that marked such a shell.
 pub const STATE_DIR_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_STATE_DIR";
 
-/// The bots that the daemon knows but couldn't write to its state folder before
-/// it started such a shell.
+/// The bots that the daemon knew when it started such a shell, but that weren't
+/// in its state folder.
 pub const UNWRITTEN_ENV: &str = "AFT_GH_SHIM_AUTOMATIC_UNWRITTEN";
 
 static DAEMON_CONNECTION: OnceLock<PathBuf> = OnceLock::new();
@@ -149,6 +149,12 @@ pub(super) fn connection_file() -> Option<PathBuf> {
     }
     let path = crate::environment::non_empty_os_var(CONNECTION_FILE_ENV).map(PathBuf::from)?;
     path.is_absolute().then_some(path)
+}
+
+/// Whether an alias in the person's `gh` configuration may stand behind these
+/// arguments.
+pub(super) fn may_be_an_alias(args: &[OsString]) -> bool {
+    aliases::of(args) != aliases::Alias::None
 }
 
 /// Whether this command's repository is known to have a bot whose owner cannot

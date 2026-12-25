@@ -16,7 +16,7 @@ pub(super) const RERUN: &str = "run rerun";
 pub(super) const DISPATCH: &str = "workflow run";
 /// The commands here, by the name they have in a list and in a request.
 pub(super) const TUPLES: &[&str] = &[CANCEL, RERUN, DISPATCH];
-/// The first version of the signed list that may give these commands to a bot.
+/// The first version of the list that may give these commands to a bot.
 /// Earlier lists have them as administration, and that stays valid.
 pub(super) const VERSION: u64 = 33;
 pub(super) const CANCEL_GLOB: &str = "/repos/*/*/actions/runs/*/cancel";

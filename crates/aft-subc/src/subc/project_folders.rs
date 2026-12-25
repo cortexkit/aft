@@ -12,6 +12,10 @@ pub(super) mod runon;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an approval counts for reads without an answer from the registry.
+/// The person can have withdrawn it there in the meantime.
+const MAX_FAILED_CHECKS: u32 = 3;
+const MAX_ANSWER_AGE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, PartialEq, Eq)]
 struct Version {
@@ -33,6 +37,8 @@ struct Snapshot {
 }
 
 enum Change {
+    /// The registry didn't answer whether anything changed.
+    Unanswered,
     Unchanged,
     Replace(Option<Snapshot>),
     Prune(Vec<(ProjectRootId, DirIdentity)>),
@@ -126,7 +132,7 @@ async fn refresh(
     enumerate: impl Future<Output = Result<EnumerateReply, String>>,
 ) -> Change {
     let Ok(reply) = resolve.await else {
-        return Change::Unchanged;
+        return Change::Unanswered;
     };
     let observed = Version {
         generation: reply.generation,
@@ -176,12 +182,50 @@ struct Project {
     routes: HashSet<RouteChannel>,
     next_check: Option<Instant>,
     checking: bool,
+    failed_checks: u32,
+    last_answer: Option<Instant>,
+}
+
+impl Project {
+    /// Take in the result of a check. `answered` tells whether the registry
+    /// took part in it: a folder on disk is checked without the registry too.
+    fn settle(&mut self, answered: bool, change: Change, now: Instant) {
+        self.checking = false;
+        if answered {
+            self.failed_checks = 0;
+            self.last_answer = Some(now);
+        } else {
+            self.failed_checks = self.failed_checks.saturating_add(1);
+        }
+        match change {
+            Change::Replace(snapshot) => self.snapshot = snapshot,
+            Change::Prune(stale) => {
+                if let Some(snapshot) = &mut self.snapshot {
+                    for (root, expected) in stale {
+                        if snapshot.roots.get(&root) == Some(&expected) {
+                            snapshot.roots.remove(&root);
+                        }
+                    }
+                }
+            }
+            Change::Unchanged | Change::Unanswered => {}
+        }
+    }
+
+    /// Whether the approvals are recent enough for reads. The indexes don't
+    /// depend on it, so a short outage doesn't cost a rebuild.
+    fn opens_reads(&self, now: Instant) -> bool {
+        self.failed_checks < MAX_FAILED_CHECKS
+            && self
+                .last_answer
+                .is_none_or(|at| now.saturating_duration_since(at) < MAX_ANSWER_AGE)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Projects {
     projects: HashMap<String, Project>,
-    reads: JoinSet<(String, Change)>,
+    reads: JoinSet<(String, bool, Change)>,
     binds: JoinSet<(ProjectRootId, u64, Response)>,
     next_bind: u64,
 }
@@ -361,6 +405,7 @@ impl Projects {
         &self,
         routes: &HashMap<RouteChannel, RouteIdentity>,
         readers: &mut aft_engine::context::external_checkouts::ProjectFolderReaders,
+        now: Instant,
     ) {
         for route in routes
             .values()
@@ -371,6 +416,7 @@ impl Projects {
                 .as_ref()
                 .and_then(project_id)
                 .and_then(|id| self.projects.get(id))
+                .filter(|project| project.opens_reads(now))
                 .and_then(|project| project.snapshot.as_ref())
             else {
                 continue;
@@ -485,7 +531,7 @@ impl Projects {
         }
 
         let mut readers = aft_engine::context::external_checkouts::ProjectFolderReaders::default();
-        self.record_approved_folders(routes, &mut readers);
+        self.record_approved_folders(routes, &mut readers, Instant::now());
         for (root, hold) in holds.drain() {
             let meta = live_roots.entry(root.clone()).or_insert_with(|| {
                 let mut meta = RootMeta::new(Instant::now());
@@ -636,22 +682,9 @@ impl Projects {
         self.projects
             .retain(|id, project| current.contains_key(id.as_str()) || project.checking);
         while let Some(join) = self.reads.try_join_next() {
-            if let Ok((id, change)) = join {
+            if let Ok((id, answered, change)) = join {
                 if let Some(project) = self.projects.get_mut(&id) {
-                    project.checking = false;
-                    match change {
-                        Change::Replace(snapshot) => project.snapshot = snapshot,
-                        Change::Prune(stale) => {
-                            if let Some(snapshot) = &mut project.snapshot {
-                                for (root, expected) in stale {
-                                    if snapshot.roots.get(&root) == Some(&expected) {
-                                        snapshot.roots.remove(&root);
-                                    }
-                                }
-                            }
-                        }
-                        Change::Unchanged => {}
-                    }
+                    project.settle(answered, change, Instant::now());
                 }
             }
         }
@@ -693,14 +726,17 @@ impl Projects {
                         .map_err(|error| error.to_string())?
                     };
                     let mut change = refresh(&id, snapshot.as_ref(), resolve, enumerate).await;
-                    if let (Change::Unchanged, Some(snapshot)) = (&change, snapshot) {
+                    let answered = !matches!(change, Change::Unanswered);
+                    if let (Change::Unchanged | Change::Unanswered, Some(snapshot)) =
+                        (&change, snapshot)
+                    {
                         if let Ok(checked) =
                             tokio::task::spawn_blocking(move || snapshot.recheck()).await
                         {
                             change = checked;
                         }
                     }
-                    (id, change)
+                    (id, answered, change)
                 });
             }
             if let Some(snapshot) = &project.snapshot {

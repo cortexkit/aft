@@ -1331,7 +1331,7 @@ pub fn run_walk<T: Clone + Send + 'static>(
     initial: T,
     work: impl FnOnce(PathBuf, WalkProgress<T>) -> io::Result<T> + Send + 'static,
 ) -> (T, WalkCompletion) {
-    if prior_failure().is_some() {
+    if prior_failure().is_some() || crate::network_share::withheld(path) {
         return (
             initial,
             WalkCompletion {
@@ -1938,6 +1938,10 @@ fn run_with_limiter<T: Send + 'static>(
     limiter: Arc<Limiter>,
     work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
+    // Every bounded look at a path comes through here.
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     run_with_timeout(path, at, limiter, access_budget(path), None, work)
 }
 fn access_budget(path: &Path) -> Duration {
@@ -2019,8 +2023,8 @@ fn run_with_timeout<T: Send + 'static>(
     };
     let owned = path.to_path_buf();
     let budget = current();
-    // A guarded temp read's open checks must follow the read onto the helper.
-    let general_temp = crate::task_temp_reads::current_general_temp();
+    // A guarded read's open checks must follow the read onto the helper.
+    let checked_folder = crate::task_temp_reads::checked_folder();
     let alloc_label = crate::alloc_trace::carry();
     let carry = capture_carry(path)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -2035,7 +2039,7 @@ fn run_with_timeout<T: Send + 'static>(
     }
     permit.send(Box::new(move || {
             let _alloc_label = alloc_label.enter();
-            let _general_temp = crate::task_temp_reads::admit_general_temp(general_temp);
+            let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {
@@ -2685,6 +2689,9 @@ fn open_content_file_opened(
     _observed_file: bool,
     at: Option<Instant>,
 ) -> io::Result<(std::fs::File, u64)> {
+    if crate::network_share::withheld(path) {
+        return Err(crate::network_share::withheld_error());
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

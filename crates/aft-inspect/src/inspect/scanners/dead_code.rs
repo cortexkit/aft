@@ -1,3 +1,4 @@
+use aft_base::network_share::look;
 use std::collections::{hash_map::Entry, BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -171,7 +172,7 @@ impl DeadCodeFileAnalyzer {
             return FileAnalysis::default();
         }
 
-        let metadata = fs::metadata(file).ok();
+        let metadata = look::metadata(file).ok();
         let _permit = graph_source_permit(metadata.as_ref().map_or(0, fs::Metadata::len));
         #[cfg(test)]
         AFTER_SOURCE_METADATA.with(|hook| {
@@ -644,7 +645,7 @@ fn caller_comparison_key(
     canonical_root: &Path,
     comparison_path: PathBuf,
 ) -> (String, bool) {
-    let (path, fallback) = match fs::canonicalize(&comparison_path) {
+    let (path, fallback) = match look::canonicalize(&comparison_path) {
         Ok(canonical) => (normalize_path(&canonical), false),
         Err(_) => (comparison_path, true),
     };
@@ -4276,11 +4277,8 @@ fn reexport_edges_for_all_target_symbols(
 
 fn resolve_rust_module_file(base_dir: &Path, module: &str) -> Option<PathBuf> {
     let flat = base_dir.join(format!("{module}.rs"));
-    if flat.is_file() {
-        return Some(flat);
-    }
     let nested = base_dir.join(module).join("mod.rs");
-    nested.is_file().then_some(nested)
+    [flat, nested].into_iter().find(|file| look::is_file(file))
 }
 
 fn file_exports_symbol(
@@ -4322,7 +4320,7 @@ fn resolve_esm_source_module_path(from_dir: &Path, module_path: &str) -> Option<
     candidates
         .iter()
         .map(|extension| base.with_extension(extension))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| look::is_file(candidate))
 }
 
 fn is_relative_module_path(module_path: &str) -> bool {
@@ -4363,7 +4361,7 @@ fn package_name_for_file(file: &Path) -> Option<String> {
     let mut current = file.parent();
     while let Some(dir) = current {
         let manifest = dir.join("package.json");
-        if manifest.is_file() {
+        if look::is_file(&manifest) {
             if let Ok(source) = crate::bounded_io::read_content_to_string(&manifest) {
                 if let Ok(value) = serde_json::from_str::<serde_json::Value>(&source) {
                     if let Some(name) = value.get("name").and_then(serde_json::Value::as_str) {
@@ -4641,7 +4639,9 @@ fn split_file_symbol_target<'a>(
 
 fn looks_like_source_file_target(project_root: &Path, file: &str) -> bool {
     let path = Path::new(file);
-    language_for_file(file) != "unknown" || path.is_file() || project_root.join(path).is_file()
+    language_for_file(file) != "unknown"
+        || look::is_file(path)
+        || look::is_file(project_root.join(path))
 }
 
 fn clean_symbol(symbol: &str) -> Option<String> {

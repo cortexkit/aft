@@ -6,6 +6,7 @@ use crate::db::remote_exec::PolicyKey;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::{Path, PathBuf};
 
+pub mod handed_over;
 mod prefrontal_owner;
 mod scope_snapshot;
 pub(super) use prefrontal_owner::prefrontal_owner_keys;
@@ -361,12 +362,17 @@ pub fn authorized(
         }))
 }
 
+/// Every saved grant, whether it counts at the moment or not.
 pub fn list(conn: &Connection, key: &ScopeKey) -> rusqlite::Result<Vec<AccessGrant>> {
-    Ok(list_for_policy(conn, key, false, |_| false)?.grants)
+    let rows = saved_grants(conn, key)?;
+    Ok(rows.into_iter().map(|(grant, _)| grant).collect())
 }
 
 pub struct PolicyGrants {
     pub grants: Vec<AccessGrant>,
+    /// Folders that count only while the head's policy opens them: see
+    /// [`handed_over::still_allowed`].
+    pub handed_over: Vec<AccessGrant>,
     pub person_could_cover: bool,
 }
 
@@ -378,7 +384,27 @@ pub fn list_for_policy(
     hold_person: bool,
     mut could_cover: impl FnMut(&AccessGrant) -> bool,
 ) -> rusqlite::Result<PolicyGrants> {
-    let mut stmt = conn.prepare("SELECT path,kind,mode,COALESCE(source='person',0) FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
+    let mut policy = PolicyGrants {
+        grants: Vec::new(),
+        handed_over: Vec::new(),
+        person_could_cover: false,
+    };
+    for (grant, source) in saved_grants(conn, key)? {
+        match source.as_deref() {
+            Some("person") if hold_person => policy.person_could_cover |= could_cover(&grant),
+            Some("head_policy") => policy.handed_over.push(grant),
+            _ => policy.grants.push(grant),
+        }
+    }
+    Ok(policy)
+}
+
+/// The grants of a scope, each with the source it was saved with.
+fn saved_grants(
+    conn: &Connection,
+    key: &ScopeKey,
+) -> rusqlite::Result<Vec<(AccessGrant, Option<String>)>> {
+    let mut stmt = conn.prepare("SELECT path,kind,mode,source FROM access_grants WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 ORDER BY path,kind")?;
     let rows = stmt.query_map(
         params![key.owner, key.scope_ref, key.epoch.to_string()],
         |r| {
@@ -394,23 +420,11 @@ pub fn list_for_policy(
                         _ => AccessOperation::Read,
                     },
                 },
-                r.get::<_, bool>(3)?,
+                r.get(3)?,
             ))
         },
     )?;
-    let mut policy = PolicyGrants {
-        grants: Vec::new(),
-        person_could_cover: false,
-    };
-    for row in rows {
-        let (grant, from_person) = row?;
-        if hold_person && from_person {
-            policy.person_could_cover |= could_cover(&grant);
-        } else {
-            policy.grants.push(grant);
-        }
-    }
-    Ok(policy)
+    rows.collect()
 }
 
 pub fn insert(conn: &Connection, key: &ScopeKey, grant: &AccessGrant) -> rusqlite::Result<()> {
@@ -454,6 +468,10 @@ pub fn person_grant_covers(
 /// row gets a fresh grant id and the current time. A read grant widened to
 /// write keeps its row and id, and takes the new time and card, because its
 /// form changed; an answer that changes nothing leaves the row as it was.
+///
+/// A grant from the head's policy alone lasts only as long as that policy, so
+/// an answer of any other source replaces it, and sets exactly the access that
+/// was approved.
 pub fn insert_from_card(
     conn: &Connection,
     key: &ScopeKey,
@@ -507,11 +525,11 @@ pub fn insert_resolved_with_source(
         conn.execute("INSERT INTO access_grants(owner,scope_ref,epoch,path,kind,mode,grant_id,granted_at_ms,card_ref,source)
         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE EXISTS (SELECT 1 FROM access_scopes WHERE owner=?1 AND scope_ref=?2 AND epoch=?3 AND ended=0)
         ON CONFLICT(owner,scope_ref,epoch,path,kind) DO UPDATE SET
-         granted_at_ms=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR access_grants.granted_at_ms IS NULL THEN excluded.granted_at_ms ELSE access_grants.granted_at_ms END,
-          card_ref=CASE WHEN excluded.mode='write' AND access_grants.mode<>'write' THEN excluded.card_ref ELSE access_grants.card_ref END,
-          source=CASE WHEN excluded.mode='write' AND access_grants.mode<>'write' THEN excluded.source ELSE access_grants.source END,
+         granted_at_ms=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') OR access_grants.granted_at_ms IS NULL THEN excluded.granted_at_ms ELSE access_grants.granted_at_ms END,
+          card_ref=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.card_ref ELSE access_grants.card_ref END,
+          source=CASE WHEN (excluded.mode='write' AND access_grants.mode<>'write') OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.source ELSE access_grants.source END,
          grant_id=coalesce(access_grants.grant_id,excluded.grant_id),
-         mode=CASE WHEN excluded.mode='write' THEN 'write' ELSE access_grants.mode END",
+         mode=CASE WHEN excluded.mode='write' OR (access_grants.source IS 'head_policy' AND excluded.source IS NOT 'head_policy') THEN excluded.mode ELSE access_grants.mode END",
         params![key.owner,key.scope_ref,key.epoch.to_string(),path,match grant.kind {GrantKind::File=>"file",GrantKind::Subtree=>"subtree"},match grant.operation {AccessOperation::Read=>"read",AccessOperation::Write=>"write"},super::grant_ids::local(conn)?,super::access_grant_rows::now_ms(),card_ref,source.map(|source| source.as_str())])
     })?;
     aft_base::scope_watch_events::changed(aft_base::scope_watch_events::Source::Grants);

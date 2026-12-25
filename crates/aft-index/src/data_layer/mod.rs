@@ -61,6 +61,7 @@ pub mod runtime;
 mod rust_bin_targets_tests;
 #[cfg(feature = "callgraph-shape-census")]
 pub(crate) mod shape_census;
+mod shared_files;
 #[cfg(test)]
 mod site_records_tests;
 pub(crate) mod slice;

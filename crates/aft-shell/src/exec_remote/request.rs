@@ -76,6 +76,12 @@ impl FrozenParams {
         session_id: &str,
         preflight_grants: &[crate::access_policy::AccessGrant],
     ) -> Result<(), SiblingValidationError> {
+        let _shares = aft_base::network_share::rule_applies().then(|| {
+            let folders = preflight_grants.iter().map(|grant| grant.path.clone());
+            aft_db::read_fence::allow_network_shares(
+                aft_base::network_share::Allowance::with_current(folders),
+            )
+        });
         let siblings = self
             .siblings
             .iter()
@@ -84,6 +90,10 @@ impl FrozenParams {
                 let not_checkout_root = || sibling_refusal(SiblingRefusal::NotCheckoutRoot, given);
                 if !given.is_absolute() {
                     return Err(not_checkout_root().into());
+                }
+                // Resolving a network folder signs in at its server.
+                if aft_base::network_share::outside_allowance(given) {
+                    return Err(sibling_refusal(SiblingRefusal::NotReadable, given).into());
                 }
                 let path =
                     crate::bounded_io::canonicalize(given).map_err(|_| not_checkout_root())?;

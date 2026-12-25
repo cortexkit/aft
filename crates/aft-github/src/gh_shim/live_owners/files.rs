@@ -5,6 +5,7 @@
 //! older list over a newer one, and a write to a repository whose bot is in no
 //! file goes out in the person's name.
 
+use super::super::{open_plain, read_plain};
 use super::*;
 
 /// What this process knows about the content of the files.
@@ -19,8 +20,6 @@ pub(super) struct Disk {
     left: Option<(Vec<u8>, Option<Vec<u8>>)>,
     /// The list in force is an answer that just arrived.
     pub(super) fresh: bool,
-    /// The files don't say yet what the memory says.
-    pub(super) behind: bool,
     /// A thread writes the files once another process gives the lock back.
     waits_for_lock: bool,
 }
@@ -31,7 +30,7 @@ pub(super) enum Content {
     /// The file surely isn't there.
     #[default]
     Absent,
-    /// It is there but can't be read, so any bot may be in it.
+    /// It is there but can't be read or is no plain file, so any bot may be in it.
     Unreadable,
     Bytes(Vec<u8>),
 }
@@ -40,7 +39,7 @@ impl Content {
     pub(super) fn of(path: &Path) -> Self {
         let read = when_free(|| {
             let mut bytes = Vec::new();
-            fs::File::open(path)?
+            open_plain(path, fs::OpenOptions::new().read(true))?
                 .take(MAX_FILE_BYTES + 1)
                 .read_to_end(&mut bytes)?;
             Ok(bytes)
@@ -61,7 +60,7 @@ impl Content {
 
     pub(super) fn view(&self) -> OwnerView {
         match self {
-            Self::Absent => OwnerView::SignedList,
+            Self::Absent => OwnerView::Undecided,
             Self::Unreadable => OwnerView::Live(None),
             Self::Bytes(bytes) => OwnerView::decode(bytes),
         }
@@ -70,7 +69,7 @@ impl Content {
     pub(super) fn list(&self) -> Option<Arc<OwnerList>> {
         match self.view() {
             OwnerView::Live(list) => list,
-            OwnerView::SignedList => None,
+            OwnerView::Undecided => None,
         }
     }
 
@@ -142,7 +141,7 @@ fn lock(root: &Path, wait: Duration) -> Lock {
     let mut options = crate::private_storage::options();
     options.write(true).create(true);
     let file = crate::private_storage::create_dir_all(root)
-        .and_then(|()| when_free(|| options.open(root.join(LOCK_FILE_NAME))));
+        .and_then(|()| when_free(|| open_plain(&root.join(LOCK_FILE_NAME), &mut options)));
     let file = match file {
         Ok(file) => file,
         Err(error) => return impossible(error),
@@ -201,7 +200,7 @@ fn when_free<T>(mut run: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 impl LiveOwners {
     /// Repair a file that was deleted or changed since the daemon wrote it.
-    /// Shells follow any file they find, also while the signed list decides.
+    /// Shells follow any file they find, also while nobody decides.
     pub(crate) fn restore_file(&self) {
         self.publish(&mut self.state());
     }
@@ -217,12 +216,10 @@ impl LiveOwners {
                 && Content::of(&self.path) == Content::Absent
                 && Content::of(&self.path.with_file_name(known::KNOWN_FILE_NAME))
                     == Content::Absent;
-            if nothing {
-                state.disk.behind = false;
-            } else {
+            if !nothing {
                 match lock(&self.root(), LONGEST_LOCK_WAIT) {
                     Lock::Taken => self.publish_later(state),
-                    _lock => state.disk.behind = !self.publish_locked(state),
+                    _lock => self.publish_locked(state),
                 }
             }
         }
@@ -251,7 +248,7 @@ impl LiveOwners {
                         // thread writes, so it doesn't wait for the file lock.
                         let mut state = owners.state();
                         state.disk.waits_for_lock = false;
-                        state.disk.behind = !owners.publish_locked(&mut state);
+                        owners.publish_locked(&mut state);
                         return;
                     }
                     drop(owners);
@@ -260,16 +257,15 @@ impl LiveOwners {
             });
         // Without a thread, the next command's start tries again.
         state.disk.waits_for_lock = started.is_ok();
-        state.disk.behind = true;
     }
 
     #[cfg(test)]
     pub(in crate::gh_shim) fn is_written_for_test(&self) -> bool {
-        !self.state().disk.behind
+        !self.state().disk.waits_for_lock
     }
 
-    /// Whether everything that had to be written is on disk now.
-    fn publish_locked(&self, state: &mut State) -> bool {
+    /// A file that can't be written is tried again at the next start of a command.
+    fn publish_locked(&self, state: &mut State) {
         let known_path = self.path.with_file_name(known::KNOWN_FILE_NAME);
         let known_there = Content::of(&known_path);
         if known_there == Content::Unreadable {
@@ -289,19 +285,19 @@ impl LiveOwners {
         }
         let owners = state.view.encode();
         if self.leaves_theirs(state, owners.as_ref()) {
-            return true;
+            return;
         }
         let known = known::encode(&state.view, &state.known);
         // What is known must be on disk before the list that said it goes, and
         // until the list that says it now is there.
         if known.is_some() {
             if !Self::store(&known_path, known.as_deref()) {
-                return false;
+                return;
             }
             state.disk.known = Content::written(known.as_ref());
         }
         if !Self::store(&self.path, owners.as_deref()) {
-            return false;
+            return;
         }
         state.disk.owners = Content::written(owners.as_ref());
         state.disk.left = None;
@@ -312,7 +308,6 @@ impl LiveOwners {
             Self::store(&known_path, None);
             state.disk.known = Content::Absent;
         }
-        true
     }
 
     /// Whether the first file is another process's and must stay.
@@ -394,7 +389,7 @@ impl LiveOwners {
 
     pub(in crate::gh_shim) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if fs::read(path).is_ok_and(|current| current == bytes) {
+        if read_plain(path).is_ok_and(|current| current == bytes) {
             return Ok(());
         }
         if let Some(root) = path.parent() {

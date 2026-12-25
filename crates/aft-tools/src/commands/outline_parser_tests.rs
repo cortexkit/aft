@@ -26,8 +26,10 @@ mod audit11_regressions {
                 let call = counted.get() + 1;
                 counted.set(call);
                 if call <= 5 {
-                    cache.write().unwrap().entries.get_mut(&key).unwrap().mtime =
-                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(call + 2);
+                    cache.write().unwrap().set_mtime_for_test(
+                        &key,
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(call + 2),
+                    );
                 }
             }))
         });
@@ -83,13 +85,10 @@ mod audit11_regressions {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     let call = counted.get() + 1;
                     counted.set(call);
-                    entries
-                        .write()
-                        .unwrap()
-                        .entries
-                        .get_mut(&key)
-                        .unwrap()
-                        .mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(call + 2);
+                    entries.write().unwrap().set_mtime_for_test(
+                        &key,
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(call + 2),
+                    );
                     if rewrite && call == 3 {
                         std::fs::write(&path, "pub fn changed() {}\n").unwrap();
                     }

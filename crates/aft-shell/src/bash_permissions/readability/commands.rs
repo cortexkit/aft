@@ -154,6 +154,28 @@ impl Checker<'_> {
         } else {
             fixed(head_node, self.source).or_else(|| path_head(raw_head))?
         };
+        // The shell keeps these words for its syntax. The parse shows one as a
+        // program where it misread a compound statement, such as the loop in
+        // `time for i in a; do x; done`. Its other parts are wrong then too.
+        if matches!(
+            raw_head,
+            "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "if"
+                | "then"
+                | "elif"
+                | "else"
+                | "fi"
+                | "case"
+                | "esac"
+                | "select"
+                | "function"
+        ) {
+            return None;
+        }
         // The host may use zsh, whose modifiers and equals expansion can
         // select an executable that the Bash parse does not show. History can
         // also rewrite !-prefixed words, unlike the parsed `!` pipeline operator.

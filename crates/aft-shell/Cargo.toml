@@ -45,9 +45,9 @@ cortexkit-worktree-include = "=0.1.0"
 # Shared native sandbox profile type; AFT translates its own profile at launch.
 cortexkit-sandbox = "=0.3.9"
 cortexkit-role-agent-orchestrator = "=0.2.0"
-cortexkit-role-llm-runner = "=0.10.9"
+cortexkit-role-llm-runner = "=0.10.72"
 cortexkit-role-tool-display = "=0.1.18"
-cortexkit-role-tool-provider = "=0.15.41"
+cortexkit-role-tool-provider = "=0.15.42"
 crossbeam-channel = "0.5"
 filetime = { version = "0.2.29", optional = true }
 getrandom = "0.3"
@@ -111,7 +111,9 @@ aft-net = { path = "../aft-net", version = "0.74.0", features = ["test-support"]
 aft-db = { path = "../aft-db", version = "0.74.0", features = ["test-support"] }
 aft-github = { path = "../aft-github", version = "0.74.0", features = ["test-support"] }
 aft-inspect = { path = "../aft-inspect", version = "0.74.0", features = ["test-support"] }
-cortexkit-role-tool-provider = { version = "=0.15.41", features = ["test-vectors"] }
+cortexkit-role-llm-runner = { version = "=0.10.72", features = ["test-vectors"] }
+cortexkit-role-tool-provider = { version = "=0.15.42", features = ["test-vectors"] }
+cortexkit-sandbox = { version = "=0.3.9", features = ["test-support"] }
 cortexkit-test-support = "=0.1.14"
 filetime = "0.2"
 ignore = "0.4"

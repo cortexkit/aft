@@ -502,6 +502,9 @@ pub fn is_live_sqlite_file(path: &Path) -> bool {
     if is_registered_file_path(path) {
         return true;
     }
+    if crate::network_share::withheld(path) {
+        return false;
+    }
     #[cfg(any(test, feature = "test-support"))]
     stat_probe::record(path);
     let Ok((metadata, identity, links)) = crate::file_identity::metadata_with_link_count(path)

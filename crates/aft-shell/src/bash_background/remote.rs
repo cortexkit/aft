@@ -2352,7 +2352,7 @@ impl BgTaskRegistry {
                     .filter(|(key, _)| key != crate::give_way::CONTROL_ENV)
                     .collect()
             } else {
-                crate::sandbox_spawn::approved_environment_for_plan(&plan, &env)
+                crate::sandbox_spawn::proxy_variables::environment_for_build_server(&plan, &env)
             };
         #[cfg(unix)]
         let shell_environment =
