@@ -1706,9 +1706,9 @@
           "x-ck-level": "expert"
         },
         "priority": {
-          "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+          "description": "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer.",
           "type": "string",
-          "default": "low",
+          "x-ck-required": false,
           "title": "Priority of commands",
           "x-ck-layers": [
             "user"
@@ -3534,7 +3534,7 @@
                   "x-ck-apply": "live"
                 },
                 "priority": {
-                  "description": "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds.",
+                  "description": "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer.",
                   "type": "string",
                   "enum": [
                     "low",

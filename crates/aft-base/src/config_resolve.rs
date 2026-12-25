@@ -709,7 +709,7 @@ pub struct RawBashFeatures {
     )]
     pub worker_wait_max_ms: Option<u64>,
     #[schemars(
-        description = "Builds, tests and other commands of your Fonsos run at a lower priority, so your own apps stay quick. They're as fast as before while the computer is free. Choose Normal on a computer that only builds."
+        description = "Commands of your Fonsos, such as builds and tests, give way to your own apps, so those stay quick. This is the default on Linux and Windows. On a Mac, the default is Normal: lowered commands get only some of its processor cores there, so large builds take much longer."
     )]
     pub priority: Option<crate::config::CommandPriority>,
     #[schemars(
@@ -8251,9 +8251,14 @@ mod tests {
     }
 
     #[test]
-    fn bash_priority_is_user_only_and_defaults_to_low() {
+    fn bash_priority_is_user_only_and_its_default_depends_on_the_system() {
         use crate::config::CommandPriority::{Low, Normal};
-        assert_eq!(resolve_config(&[]).config.bash.priority, Low);
+        let default = if cfg!(target_os = "macos") {
+            Normal
+        } else {
+            Low
+        };
+        assert_eq!(resolve_config(&[]).config.bash.priority, default);
         for (user, own, other) in [(Low, "low", "normal"), (Normal, "normal", "low")] {
             let mine = format!(r#"{{"bash":{{"priority":"{own}"}}}}"#);
             let theirs = format!(r#"{{"bash":{{"priority":"{other}"}}}}"#);
@@ -8265,8 +8270,11 @@ mod tests {
             assert_eq!(drop_keys(&result), ["bash.priority"]);
             assert_eq!(result.dropped[0].reason, USER_ONLY_REASON);
         }
-        let project = tier("project", r#"{"bash":{"priority":"normal"}}"#);
-        assert_eq!(resolve_config(&[project]).config.bash.priority, Low);
+        for value in ["low", "normal"] {
+            let project = format!(r#"{{"bash":{{"priority":"{value}"}}}}"#);
+            let result = resolve_config(&[tier("project", &project)]);
+            assert_eq!(result.config.bash.priority, default);
+        }
     }
 
     #[test]

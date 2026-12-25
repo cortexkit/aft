@@ -30,6 +30,8 @@ pub(super) fn values() -> Value {
             "foreground_wait_window_ms",
             json!(config.foreground_wait_window_ms),
         ),
+        // It depends on the system, and the declaration is the same everywhere.
+        ("priority", Value::Null),
     ] {
         bash[key] = value;
     }
