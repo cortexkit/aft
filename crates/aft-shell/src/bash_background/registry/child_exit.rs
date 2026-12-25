@@ -257,7 +257,7 @@ impl BgTaskRegistry {
         }
         let child_exit_observed = state.child_exit_observed;
         let memory_reason = pending_resource_stop_reason(state);
-        let updated = self.update_task_metadata_locked(task, db, |metadata| {
+        let updated = self.update_task_metadata_locked(task, &state.metadata, db, |metadata| {
             if let Some(reason) = &memory_reason {
                 metadata.mark_terminal(BgTaskStatus::Failed, Some(137), Some(reason.clone()));
                 super::super::persistence::persist_terminal_exit(&task.paths, metadata);
@@ -492,7 +492,12 @@ impl BgTaskRegistry {
             };
             let mut observed = state.metadata.clone();
             transition(&mut observed);
-            state.metadata = match self.update_task_metadata_locked(task, &mut db, transition) {
+            state.metadata = match self.update_task_metadata_locked(
+                task,
+                &state.metadata,
+                &mut db,
+                transition,
+            ) {
                 Ok(updated) => updated,
                 Err(error) => {
                     // The exit marker is authoritative even when storage is

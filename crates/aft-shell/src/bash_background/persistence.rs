@@ -94,6 +94,7 @@ use super::BgTaskStatus;
 mod task_metadata_update;
 pub(crate) use crate::pinned_dir::*;
 pub use task_metadata_update::update_task_at;
+pub(super) use task_metadata_update::update_task_from;
 
 #[cfg(test)]
 type SessionCreateGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);

@@ -1123,6 +1123,7 @@ mod task_row_mirror;
 mod task_row_mirror_tests;
 #[path = "../terminal_persist.rs"]
 mod terminal_persist;
+use terminal_persist::SaveResult;
 mod terminal_watch_ack;
 
 pub use shell_registry::{ShellReader, ShellSnapshot, ShellSnapshotCache, SHELL_MASK_WITHHELD};
@@ -2528,6 +2529,7 @@ mod tests {
 
     // Keep the existing test selectors and share their fixtures across areas.
     include!("registry_completion_tests.rs");
+    include!("registry_terminal_save_tests.rs");
     include!("registry_cleanup_tests.rs");
     include!("registry_launch_tests.rs");
     include!("registry_index_tests.rs");

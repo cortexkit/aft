@@ -1335,17 +1335,27 @@ impl BgTaskRegistry {
         task: &BgTask,
         now_ms: u64,
     ) -> std::io::Result<bool> {
+        self.settle_task_temp(task, now_ms, SaveResult::Now)
+    }
+
+    /// [`Self::cleanup_terminal_task_temp_at`], saving what it decides either
+    /// now or with the other results found after the command's end.
+    pub(super) fn settle_task_temp(
+        &self,
+        task: &BgTask,
+        now_ms: u64,
+        when: SaveResult,
+    ) -> std::io::Result<bool> {
         self.cleanup_terminal_task_image(task).report();
         // Schema probes reuse the launch sandbox after the command exits. Its
         // scratch paths must still exist until the probe has finished, even if
         // another observer or the watchdog sees a quiescent process group.
         #[cfg(unix)]
-        if self
+        let probe_needs_scratch = self
             .db_hint_job(&task.task_id)
-            .is_some_and(|job| !job.is_finished())
-        {
-            return Ok(false);
-        }
+            .is_some_and(|job| !job.is_finished());
+        #[cfg(not(unix))]
+        let probe_needs_scratch = false;
         let mut db = DeferredDbWrites::new(self, task);
         let mut state = task
             .lock_state()
@@ -1353,25 +1363,32 @@ impl BgTaskRegistry {
         let Some(path) = state.metadata.sandbox_temp_dir.clone() else {
             return Ok(true);
         };
-        if state.kill_in_flight || !super::super::persistence::task_temp_quiescent(&state.metadata)
+        // Keep the scratch for a while after the command exits, so the same
+        // session can still read what it wrote there. The delete time goes into
+        // the task record, so a restarted daemon keeps the same deadline. It
+        // counts from the command's end, so a daemon that finds no delete time
+        // there arrives at the same one.
+        //
+        // The checks below mostly fail at the finish, because the command's
+        // process has not been collected yet. So the time is set before them:
+        // set after them, it would need a write of its own a moment later.
+        let keep = state.temp_cleanup.is_none() && !state.scratch_released;
+        if keep
+            && state.metadata.is_terminal()
+            && !state.kill_in_flight
+            && state.metadata.sandbox_temp_delete_at.is_none()
+        {
+            state.metadata.sandbox_temp_delete_at =
+                Some(scratch_retention::delete_at_for(&state.metadata, now_ms));
+            self.save_result_locked(task, &state.metadata, when, &mut db)?;
+        }
+        if probe_needs_scratch
+            || state.kill_in_flight
+            || !super::super::persistence::task_temp_quiescent(&state.metadata)
         {
             return Ok(false);
         }
-        // Keep the scratch for a while after the command exits, so the same
-        // session can still read what it wrote there. The delete time goes into
-        // the task record first, so a restarted daemon keeps the same deadline.
-        if state.temp_cleanup.is_none() && !state.scratch_released {
-            let delete_at = match state.metadata.sandbox_temp_delete_at {
-                Some(delete_at) => delete_at,
-                None => {
-                    let delete_at = scratch_retention::delete_at_for(&state.metadata, now_ms);
-                    state.metadata.sandbox_temp_delete_at = Some(delete_at);
-                    task.terminal_persist_dirty.store(true, Ordering::SeqCst);
-                    self.persist_task_locked(task, &state.metadata, &mut db)?;
-                    task.terminal_persist_dirty.store(false, Ordering::SeqCst);
-                    delete_at
-                }
-            };
+        if let Some(delete_at) = state.metadata.sandbox_temp_delete_at.filter(|_| keep) {
             if now_ms < delete_at {
                 self.retain_scratch(&task.task_id, path.clone(), delete_at);
                 // List the scratch before reading the ended scopes: a scope end
@@ -1418,9 +1435,7 @@ impl BgTaskRegistry {
         self.forget_retained_scratch(&task.task_id);
         // A crash before this write is harmless: deletion is idempotent, and
         // replay can retry from the old record without touching another task.
-        task.terminal_persist_dirty.store(true, Ordering::SeqCst);
-        self.persist_task_locked(task, &state.metadata, &mut db)?;
-        task.terminal_persist_dirty.store(false, Ordering::SeqCst);
+        self.save_result_locked(task, &state.metadata, when, &mut db)?;
         Ok(true)
     }
 }
