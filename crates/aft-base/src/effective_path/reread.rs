@@ -55,6 +55,12 @@ pub(super) fn start_from_registry(path: &std::ffi::OsStr) {
     }
 }
 
+/// The search path as the registry holds it now, without AFT's own additions.
+#[cfg(windows)]
+pub(super) fn registry_path() -> Option<OsString> {
+    std::env::join_paths(windows::RegistryPath::read()?.folders()).ok()
+}
+
 /// Compare in the background if the last comparison is old enough.
 pub(super) fn check() {
     let Ok(mut guard) = WATCH.try_lock() else {
@@ -285,7 +291,7 @@ mod windows {
             })
         }
 
-        fn folders(&self) -> Vec<std::path::PathBuf> {
+        pub(super) fn folders(&self) -> Vec<std::path::PathBuf> {
             [&self.computer, &self.person]
                 .into_iter()
                 .flat_map(|path| std::env::split_paths(path))

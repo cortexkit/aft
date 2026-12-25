@@ -61,9 +61,20 @@ packaging option; neither `--stage` nor `--check-inputs` invokes it. Combining
 
 ## Publication outcomes and crates.io retries
 
+A release tag builds nothing. It publishes the files of a manual run of
+`release.yml` that built, signed and tested the same source. The job
+`Find the tested build` (`scripts/release-tested-run.py`) finds that run: its
+commit is the tagged one or an ancestor with an equal Git tree, all its jobs
+succeeded, its files haven't expired, and no other run qualifies.
+`scripts/release.sh` asks the same script before it creates the tag. Start such a
+run with `gh workflow run release.yml --ref <branch>`. Its files last 14 days.
+
+`gh workflow run release.yml --ref <branch> -f rehearse_publishing=true` rehearses
+the publishing jobs with those files, up to the steps that make something public.
+
 On a release tag, crates.io publication, the GitHub release and npm publication
-all require the exact-commit CI gate, every release build and every shipped E2E
-job to succeed. npm also waits for the GitHub release. GitHub and npm do not wait
+all require the exact-commit CI gate, the tested build and the JS package build.
+npm also waits for the GitHub release. GitHub and npm do not wait
 for crates.io: a crates.io refusal or outage leaves the Actions run red, with
 `Publish to crates.io` failed, but does not stop the other publications.
 

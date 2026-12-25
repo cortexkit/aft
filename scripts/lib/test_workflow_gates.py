@@ -74,7 +74,7 @@ CARGO_STEP = re.compile(
     r"(?:build|check|clippy|doc|fetch|fmt|install|list|locate-project|metadata|nextest|"
     r"package|publish|run|rustc|test|tree|update|verify-project|[bcrt]|-[vV]|--config|--version)\b"
     r"|(?:scripts|checks)/(?:check-(?:crate-source-paths\.py|path-deps\.py|secret-test-fake\.sh|"
-    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|workspace-cache\.py)|dependency-direction\.py|"
+    r"shell-registration\.py)|ci-(?:real-daemon-tests\.sh|deps-cache\.py)|dependency-direction\.py|"
     r"publish-crates\.sh|rust-test-gate\.sh|rust-test-inventory-proof\.py)\b"
     r"|\bbun run (?:build:all|build:rust|format(?::check)?|test:rust)(?![\w:-])"
 )
@@ -341,7 +341,7 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
 
     def test_scheduled_gate_samples_utc_once_and_reports_skipped_checks(self) -> None:
         gate = self.jobs["mac-mini-window"]
-        self.assertNotIn("if", gate)
+        self.assertEqual(gate["if"], "github.event_name != 'push' && !inputs.rehearse_publishing")
         self.assertEqual(gate["runs-on"], "ubuntu-latest")
         self.assertNotIn("needs", gate)
         self.assertEqual(gate["outputs"]["allowed"], "${{ steps.window.outputs.allowed }}")
@@ -357,7 +357,6 @@ class ReleaseMacMiniWindowTests(unittest.TestCase):
             ("schedule", "05:59", "true"),
             ("schedule", "06:00", "false"),
             ("schedule", "19:34", "false"),
-            ("push", "19:34", "true"),
             ("workflow_dispatch", "19:34", "true"),
         ]
         for event, timestamp, expected in cases:
@@ -429,7 +428,10 @@ class ReleaseWindowsRunnerTests(unittest.TestCase):
             job = self.jobs[name]
             if name.startswith("build-"):
                 self.assertNotIn("needs", job, name)
-            self.assertNotIn("if", job, name)
+                # Only runs that publish, or rehearse that, go without a build.
+                self.assertEqual(job["if"], "github.event_name != 'push' && !inputs.rehearse_publishing", name)
+            else:
+                self.assertNotIn("if", job, name)
         self.assertEqual(self.jobs["e2e-win32-x64"]["needs"], "build-win32-x64")
         rehearsal = self.jobs["rehearse-publish"]
         self.assertTrue({"build-win32-arm64", "build-win32-x64", "e2e-win32-x64"} <= set(rehearsal["needs"]))
@@ -555,18 +557,36 @@ class InstallerReleaseAssetTests(unittest.TestCase):
                 text=True,
             )
 
-        # A tag promises a version. A rehearsal runs from a branch, so its
-        # manifest reports whatever version the program names.
-        result = assemble_for("push", "v99.8.8")
-        self.assertEqual(result.returncode, 1, result)
-        self.assertIn("release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'", result.stderr)
-        for event, ref in (("push", self.TAG), ("workflow_dispatch", "main"), ("schedule", "main")):
+        # The manifest reports whatever version the program names. The tag that
+        # publishes these files promises a version, so its run compares the two.
+        for event, ref in (("workflow_dispatch", "main"), ("schedule", "main")):
             with self.subTest(event=event):
                 for name in ("release-manifest.json", "module-aft.md", "module-aft.md.sha256"):
                     (self.output / name).unlink(missing_ok=True)
                 result = assemble_for(event, ref)
                 self.assertEqual(result.returncode, 0, result)
                 self.check_assembled(binary)
+
+        steps = workflow["jobs"]["github-release"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Check the version of the tested files")
+        self.assertLess(names.index("Download installer assets"), check)
+        self.assertLess(check, names.index("Create GitHub Release"))
+        self.assertNotIn("if", steps[check])
+        def check_for(tag: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["bash", "-e", "-c", steps[check]["run"]], cwd=self.workdir,
+                                  env={**os.environ, "RELEASE_TAG": tag}, capture_output=True, text=True)
+        self.assertEqual(check_for(self.TAG).returncode, 0, check_for(self.TAG))
+        wrong = "release binary reports 'aft 99.8.7-rc.1', expected 'aft 99.8.8'"
+        result = check_for("v99.8.8")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(wrong, result.stderr)
+        # The program is asked, too, not only the manifest beside it.
+        manifest = self.output / "release-manifest.json"
+        manifest.write_text(manifest.read_text().replace("99.8.7-rc.1", "99.8.8"))
+        result = check_for("v99.8.8")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(wrong, result.stderr)
 
     def check_assembled(self, binary: Path) -> None:
         self.assertEqual(
@@ -632,7 +652,8 @@ class InstallerReleaseAssetTests(unittest.TestCase):
     def test_release_publishes_the_rehearsed_installer_assets_artifact(self) -> None:
         jobs = workflow_gates.parse_workflow(str(self.root / ".github/workflows/release.yml"))["jobs"]
         job = jobs["installer-assets"]
-        # No event condition: a rehearsal must build what a release publishes.
+        # A manual run builds what a release publishes. The builds it needs don't
+        # run for a tag, so neither does this job.
         self.assertEqual(
             job["if"],
             "needs.build-macos.outputs.darwin_arm64_hold_granted == 'true' && "
@@ -655,18 +676,21 @@ class InstallerReleaseAssetTests(unittest.TestCase):
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
 
         for name in ("github-release", "publish-crates"):
-            self.assertIn("installer-assets", jobs[name]["needs"])
+            self.assertIn("tested-run", jobs[name]["needs"])
         steps = jobs["github-release"]["steps"]
         names = [step.get("name") for step in steps]
         download = names.index("Download installer assets")
-        self.assertEqual(steps[download]["with"], {"name": "installer-assets", "path": "release-assets"})
+        self.assertEqual(steps[download]["with"], {
+            "run-id": "${{ needs.tested-run.outputs.run_id }}", "github-token": "${{ github.token }}",
+            "name": "installer-assets", "path": "release-assets",
+        })
         self.assertLess(download, names.index("Create GitHub Release"))
         for name, other in jobs.items():
             if name == "installer-assets":
                 continue
             with self.subTest(job=name):
                 text = json.dumps(other)
-                for maker in ("release-installer-assets.py", "ck-aft-$target.zip", "module-aft.md"):
+                for maker in ("release-installer-assets.py assemble", "ck-aft-$target.zip", "module-aft.md"):
                     self.assertNotIn(maker, text)
                 # The macOS app is signed together with its notices, so the jobs
                 # that make it generate them. installer-assets checks the result.
@@ -1024,11 +1048,15 @@ class ReleaseMacSigningWorkflowTests(unittest.TestCase):
         self.assertEqual([name for name, job in self.jobs.items() if "rehearse-macos-app" in job.get("needs", ())], [])
         self.assertEqual(consumers, {
             "e2e-darwin-arm64": {f"signed-darwin-arm64-{sha}", f"signed-app-darwin-arm64-{sha}"},
-            **{name: published for name in ("rehearse-publish", "publish-npm", "github-release")},
+            "rehearse-publish": published,
+            **{name: {artifact.replace(sha, "${{ needs.tested-run.outputs.commit }}") for artifact in published}
+               for name in ("publish-npm", "github-release")},
             "installer-assets": published | {f"tested-app-darwin-arm64-{sha}"},
         })
         for name in (*consumers, "publish-crates"):
-            self.assertIn("sign-macos", self.jobs[name]["needs"], name)
+            # The tested run holds signed files only if its signing job succeeded.
+            source = "tested-run" if name.startswith("publish-") or name == "github-release" else "sign-macos"
+            self.assertIn(source, self.jobs[name]["needs"], name)
         # The E2E job is the last macOS machine that can read a signature.
         checks = "\n".join(step.get("run", "") for step in self.jobs["e2e-darwin-arm64"]["steps"])
         self.assertIn("ck_aft_check_release_signature target/release/aft release-e2e", checks)
@@ -1337,9 +1365,7 @@ class ReleaseBuildPathTests(unittest.TestCase):
                     self.assertEqual(env[variable], "--remap-path-prefix=/project=/aft --remap-path-prefix=/target=/aft/out")
                 else:
                     configure = next(i for i, run in enumerate(runs) if run.endswith(f"release-build-paths.py configure --target {target}"))
-                    cache = next(i for i, step in enumerate(steps) if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-                    self.assertLess(configure, cache, "the cache key must include the flags")
-                    self.assertLess(cache, builds[0])
+                    self.assertLess(configure, builds[0])
                 check = next(i for i, run in enumerate(runs) if "release-build-paths.py check " in run)
                 self.assertGreater(check, builds[-1])
                 self.assertNotIn("if", steps[check])
@@ -1355,7 +1381,7 @@ class ReleaseBuildPathTests(unittest.TestCase):
                 self.assertLess(check, min(shipped))
 
     def test_only_release_builds_change_the_compiler_flags(self) -> None:
-        # The flags are part of every compiler-cache key.
+        # Other flags would make every stored third-party crate useless.
         for path in [*(self.root / ".github").rglob("*.y*ml"), self.root / ".cargo/config.toml", self.root / "Cargo.toml"]:
             relative = path.relative_to(self.root).as_posix()
             if relative == ".github/workflows/release.yml" or "/release-darwin-" in relative:
@@ -1457,6 +1483,32 @@ class CacheSaveRefGateTests(unittest.TestCase):
             "        with: {path: x, key: y}\n"
         )
         self.assertEqual(len(refs), 1, refs)
+
+
+    def test_main_only_job_that_fills_the_cache_is_not_a_dead_ref_gate(self) -> None:
+        save = "      - uses: actions/cache/save@v4\n        with: {path: x, key: y}\n"
+        check = "      - run: ./check.sh\n"
+        main_push = "  push:\n    branches: [main]\n"
+        for triggers, steps, refused in (
+            (main_push, save, 0),
+            (main_push + "  workflow_dispatch:\n", check + save, 0),
+            (main_push, check, 1),
+            (main_push + "  pull_request:\n", save, 1),
+            (main_push + "  workflow_call:\n", save, 1),
+            ("  push:\n    branches: [main, 'train/**']\n", save, 1),
+            ("  push:\n", save, 1),
+        ):
+            with self.subTest(triggers=triggers, steps=steps):
+                text = (
+                    f"on:\n{triggers}"
+                    "concurrency:\n  group: x-${{ github.ref }}\n"
+                    "jobs:\n  save:\n    if: ${{ github.ref == 'refs/heads/main' }}\n"
+                    f"    runs-on: ubuntu-latest\n    steps:\n{steps}"
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as handle:
+                    handle.write(text)
+                refs, _warns, _group = workflow_gates.scan(handle.name)
+                self.assertEqual(len(refs), refused, refs)
 
 
 class NightlySoakTests(unittest.TestCase):
@@ -1723,20 +1775,13 @@ class CISpeedWorkflowTests(unittest.TestCase):
         self.assertIn('test ! -e "$AFT_NO_CMAKE_MARKER"', command)
         self.assertNotIn("--features wasm-grammars", command)
 
-    def test_release_binary_cache_requires_exact_commit_and_compiler(self) -> None:
+    def test_search_quality_gate_scores_the_binary_its_own_run_built(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/tests.yml"
         workflow = workflow_gates.parse_workflow(str(path))
         producer = workflow["jobs"]["search-quality-binary"]
-        caches = [step for step in producer["steps"] if step.get("id") == "release-binary"]
-        self.assertEqual(len(caches), 1)
-        cache = caches[0]
-        self.assertEqual(cache["uses"], "actions/cache/restore@v4")
-        self.assertEqual(cache["with"]["path"], "target/ci-storm/aft")
-        self.assertIn("${{ github.sha }}", cache["with"]["key"])
-        self.assertIn("${{ steps.rust.outputs.cachekey }}", cache["with"]["key"])
-        self.assertNotIn("restore-keys", cache["with"])
+        self.assertFalse(any(step.get("uses", "").startswith("actions/cache") for step in producer["steps"]))
         build = next(step for step in producer["steps"] if step.get("name") == "Build shared search-quality AFT")
-        self.assertIn("release-binary.outputs.cache-hit", build["if"])
+        self.assertNotIn("if", build)
         self.assertEqual(build["run"], "cargo build --features wasm-grammars --profile ci-storm --locked -p agent-file-tools --bin aft")
         # The gate must read the same profile's binary it downloads, and its
         # fallback build must produce it, or the benchmark would score a
@@ -1945,17 +1990,10 @@ class CISpeedWorkflowTests(unittest.TestCase):
         self.assertNotIn("CARGO_PROFILE_RELEASE_DEBUG", workflow["env"])
         self.assertNotIn("CARGO_PROFILE_STAGE_DEBUG", workflow["env"])
 
-    def test_long_compiles_keep_sccache_server_alive(self) -> None:
-        root = Path(__file__).resolve().parents[2]
-        for name in ("tests.yml", "_unit-suite.yml", "_e2e-suite.yml"):
-            with self.subTest(workflow=name):
-                workflow = workflow_gates.parse_workflow(str(root / ".github/workflows" / name))
-                self.assertEqual(str(workflow.get("env", {}).get("SCCACHE_IDLE_TIMEOUT")), "0")
-
     def test_measurement_pushes_run_the_full_tests_workflow(self) -> None:
         path = Path(__file__).resolve().parents[2] / ".github/workflows/tests.yml"
         workflow = workflow_gates.parse_workflow(str(path))
-        for branch in ("main", "train/nested/fix", "ci-speed/sccache", "ci-speed/workspace"):
+        for branch in ("main", "train/nested/fix", "ci-speed/deps-cache", "ci-speed/workspace"):
             with self.subTest(branch=branch):
                 self.assertTrue(workflow_gates.push_matches(workflow, branch))
         self.assertNotIn("paths", workflow_gates.on_section(workflow)["push"])
@@ -2271,8 +2309,6 @@ def step_uses_hosted_cargo(step: dict) -> bool:
             continue
         if CARGO_STEP.search(nested.get("run") or ""):
             return True
-        if (nested.get("uses") or "").startswith("Swatinem/rust-cache@"):
-            return True
     return False
 
 
@@ -2441,20 +2477,12 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
                 ))
 
         for name in (
-            "unit-windows-nextest-archive", "unit-windows-libtest-shard", "unit-windows-watcher",
-            "unit-windows-native-inputs",
-            "unit-windows-check", "unit-windows-bash", "e2e-windows",
+            "unit-windows-nextest-archive", "unit-windows-watcher",
+            "unit-windows-native-inputs", "unit-windows-bash", "e2e-windows",
         ):
-            with self.subTest(job=name, setting="hosted compiler cache"):
-                job = hosted[name]
-                self.assertEqual(job["env"]["SCCACHE_GHA_ENABLED"], "true")
-                self.assertEqual(job["env"]["RUSTC_WRAPPER"], "sccache")
-                uses = [step.get("uses", "") for step in job["steps"]]
-                self.assertTrue(any("mozilla-actions/sccache-action" in action for action in uses))
-                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
-                    self.assertIn("./.github/actions/workspace-cache-restore", uses)
-                elif name != "unit-windows-libtest-shard":
-                    self.assertTrue(any("Swatinem/rust-cache" in action for action in uses))
+            with self.subTest(job=name, setting="stored dependencies"):
+                uses = [step.get("uses", "") for step in hosted[name]["steps"]]
+                self.assertIn("./.github/actions/deps-cache-restore", uses)
 
         warning_checks = [
             step for step in hosted["unit-windows-check"]["steps"]
@@ -2648,18 +2676,13 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
                     continue
                 if name == "unit-windows-inventory-proof":
                     continue
-                if name in ("unit-windows-nextest-archive", "unit-windows-native-inputs"):
-                    rust_cache = next(step for step in steps if step.get("uses") == "./.github/actions/workspace-cache-restore")
-                    self.assertEqual(rust_cache["with"]["lane"],
-                                     "${{ inputs.windows_arm64_only && 'windows-arm64-archive' || 'windows-x64-archive' }}")
-                elif name != "unit-windows-libtest-shard":
-                    rust_cache = next(step for step in steps if step.get("uses", "").startswith("Swatinem/rust-cache@"))
-                    self.assertEqual(rust_cache["with"]["prefix-key"],
-                                     "${{ inputs.windows_arm64_only && 'aft-aarch64-pc-windows-msvc' || 'v0-rust' }}")
-                sccache = next(step for step in steps if step.get("uses", "").startswith("mozilla-actions/sccache-action@"))
-                self.assertEqual(sccache["with"]["version"], "${{ inputs.windows_arm64_only && 'v0.19.0' || '' }}")
-                self.assertEqual(job["env"]["SCCACHE_GHA_VERSION"],
-                                 "${{ inputs.windows_arm64_only && 'aarch64-pc-windows-msvc' || '' }}")
+                # The shards run archived tests, and the warning check compiles
+                # with other flags: neither could use the stored folder.
+                if name in ("unit-windows-libtest-shard", "unit-windows-check"):
+                    continue
+                stored = next(step for step in steps if step.get("uses") == "./.github/actions/deps-cache-restore")
+                self.assertEqual(stored["with"]["folder"],
+                                 "${{ inputs.windows_arm64_only && 'windows-arm64-dev' || 'windows-x64-dev' }}")
 
 
 class UnitShardPartitionCountTests(unittest.TestCase):
@@ -3208,19 +3231,16 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         integration_archive = workflow_job("unit-macos-nextest-archive")
         self.assertIn("scripts/ci-macos-integration-archive.py archive", integration_archive)
         self.assertIn("scripts/ci-macos-integration-archive.py list", integration_archive)
-        self.assertIn('SCCACHE_IDLE_TIMEOUT: "0"', integration_archive)
         self.assertIn("macos-integration-inventory.json", integration_archive)
         self.assertIn("macos-doctest-inventory.txt", integration_archive)
 
         libtest_archive = workflow_job("unit-macos-libtest-archive")
         self.assertIn("kind(lib)", libtest_archive)
         self.assertNotIn("kind(bin)", libtest_archive)
-        self.assertIn('SCCACHE_IDLE_TIMEOUT: "0"', libtest_archive)
         self.assertIn("macos-libtest-inventory.json", libtest_archive)
 
         bin_archive = workflow_job("unit-macos-bin-archive")
         self.assertIn("kind(bin)", bin_archive)
-        self.assertIn('SCCACHE_IDLE_TIMEOUT: "0"', bin_archive)
         self.assertIn("macos-bin-inventory.json", bin_archive)
 
         inventory = workflow_job("unit-macos-inventory-proof")
@@ -3602,7 +3622,7 @@ class NativeSelfHostedWorkflowTests(unittest.TestCase):
                 if action == "actions/setup-python@v6":
                     self.assertNotIn("cache", step.get("with", {}))
                 self.assertFalse(any(service in action for service in (
-                    "actions/cache", "Swatinem/rust-cache", "sccache-action", "upload-artifact", "download-artifact",
+                    "actions/cache", "deps-cache-restore", "upload-artifact", "download-artifact",
                 )), f"{owner}: ungated remote transfer {action}")
                 if action.startswith("./.github/actions/"):
                     composite = workflow_gates.parse_workflow(str(REPO_ROOT / action / "action.yml"))

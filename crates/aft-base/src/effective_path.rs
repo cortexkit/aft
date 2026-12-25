@@ -41,7 +41,9 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
+mod installed;
 mod reread;
+pub use installed::which_installed;
 
 #[cfg(not(unix))]
 static EFFECTIVE_PATH: std::sync::Mutex<Option<&'static OsStr>> = std::sync::Mutex::new(None);

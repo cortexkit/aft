@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use crate::data_layer::runtime::DataCheckout;
 use crate::memory::MemoryEstimate;
@@ -14,6 +15,43 @@ static BOUND: Mutex<Vec<Weak<DataCheckout>>> = Mutex::new(Vec::new());
 /// Normalized roots the data layer never binds and folders of repositories,
 /// as their last configure left them.
 static ROOTS: Mutex<Vec<(PathBuf, RootKind)>> = Mutex::new(Vec::new());
+
+/// Counts every change that a thread waiting for a root's checkout looks for:
+/// a checkout was bound, a bind failed, or [`ROOTS`] was told how a root is
+/// served.
+static CHANGES: Mutex<u64> = Mutex::new(0);
+static CHANGED: Condvar = Condvar::new();
+
+/// Wakes the threads in [`wait_for_bind_change`].
+pub(crate) fn note_bind_change() {
+    let mut changes = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    *changes = changes.wrapping_add(1);
+    CHANGED.notify_all();
+}
+
+/// Read this before looking for a checkout; [`wait_for_bind_change`] then
+/// misses no change made after the look.
+#[doc(hidden)]
+pub fn bind_changes() -> u64 {
+    *CHANGES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits until a bind changed something since `seen`, `deadline` has passed,
+/// or `wanted`, asked every quarter of a second, says no.
+#[doc(hidden)]
+pub fn wait_for_bind_change(seen: u64, deadline: Instant, wanted: impl Fn() -> bool) {
+    let mut changes = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+    while *changes == seen && wanted() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        changes = CHANGED
+            .wait_timeout(changes, left.min(Duration::from_millis(250)))
+            .unwrap_or_else(PoisonError::into_inner)
+            .0;
+    }
+}
 
 /// Sample root history independently of the weak checkout registry.
 pub fn roots_memory() -> MemoryEstimate {
@@ -47,6 +85,8 @@ pub(crate) fn note_bound(checkout: &Arc<DataCheckout>) {
     let mut bound = BOUND.lock().unwrap_or_else(PoisonError::into_inner);
     bound.retain(|held| held.strong_count() > 0);
     bound.push(Arc::downgrade(checkout));
+    drop(bound);
+    note_bind_change();
 }
 
 /// Records how the data layer serves `root`, so the TODO count of a root
@@ -58,6 +98,8 @@ pub fn note_root(root: &Path, kind: RootKind) {
     let mut roots = ROOTS.lock().unwrap_or_else(PoisonError::into_inner);
     roots.retain(|(held, _)| *held != root);
     roots.push((root, kind));
+    drop(roots);
+    note_bind_change();
 }
 
 #[doc(hidden)]

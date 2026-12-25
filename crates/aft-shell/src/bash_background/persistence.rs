@@ -439,6 +439,13 @@ pub struct PersistedTask {
     /// to start a program. Decided once, when the command ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_launch_blocked: bool,
+    /// Set for a command whose sandbox closes the person's saved logins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_logins: Option<super::closed_login::ClosedLogins>,
+    /// The program that found no login because the sandbox closes them.
+    /// Decided once, when the command ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed_login: Option<super::closed_login::MissedLogin>,
     /// AFT's lines about saved keys that the command's requests named and didn't
     /// get. The proxy that counted them stops with the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -818,6 +825,8 @@ impl PersistedTask {
             sudo_refusal: None,
             app_launch_denied: false,
             app_launch_blocked: false,
+            closed_logins: None,
+            missed_login: None,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -1024,6 +1033,8 @@ impl From<BashTaskRow> for PersistedTask {
             sudo_refusal: None,
             app_launch_denied: false,
             app_launch_blocked: false,
+            closed_logins: None,
+            missed_login: None,
             saved_key_lines: Vec::new(),
             approval_lines: Vec::new(),
             sandbox_temp_dir: None,
@@ -3294,11 +3305,13 @@ impl TaskIoHandles {
 
     /// Whether bubblewrap hid files and sockets from the task's command.
     /// `None` when the launcher hasn't reported or can't.
-    pub(crate) fn mounts_applied(&self) -> Option<bool> {
+    /// How far the launcher could confine the command, as it reported.
+    pub(crate) fn enforced(&self) -> super::sandbox_refusal::Enforced {
         #[cfg(unix)]
-        return self.launch_report.as_ref()?.mounts_applied();
-        #[cfg(not(unix))]
-        None
+        if let Some(report) = &self.launch_report {
+            return report.enforced();
+        }
+        Default::default()
     }
 
     pub fn clone_file(&self, artifact: TaskArtifact) -> io::Result<File> {

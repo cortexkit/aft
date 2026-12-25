@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 pub(crate) const MAX_RECORDS: usize = 16_384;
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 const SWEEP_LIMIT: usize = 64;
+/// New records between two sweeps for expired ones. Each removal rewrites its
+/// own page of the table and of both indexes, so one sweep for many records
+/// writes far fewer pages than one or two removals beside every record.
+const SWEEP_EVERY: i64 = 64;
+/// Pages of expired records that one such sweep may remove. More than arrive
+/// between two sweeps, so that a backlog shrinks.
+const SWEEP_PAGES: usize = 2;
 
 /// Wakes deferred since the cache last admitted a record. Only the first
 /// deferral of a full stretch is logged, and the total when admission resumes.
@@ -205,7 +212,9 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
     // deferred transaction that reads first fails at once with
     // SQLITE_BUSY_SNAPSHOT if another connection commits before the INSERT.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    sweep(&tx, now_ms)?;
+    // An expired record that no sweep has reached yet must not stop a new one
+    // with the same id.
+    remove_if_expired(&tx, id, now_ms)?;
     let existing: Option<Vec<u8>> = tx
         .query_row(
             "SELECT pull_bytes FROM display_records WHERE record_id=?1",
@@ -213,6 +222,7 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
             |row| row.get(0),
         )
         .optional()?;
+    let is_new = existing.is_none();
     if let Some(existing) = existing {
         if existing != bytes {
             log::warn!(
@@ -224,8 +234,8 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
         }
     } else {
         let (mut count, mut used) = totals(&tx)?;
-        // Expired pages may remain after the first bounded sweep. Reclaim only
-        // as many pages as admission needs; protected rows are never victims.
+        // Expired records may still take up room. Reclaim only as many pages
+        // as admission needs; protected rows are never victims.
         while (count >= MAX_RECORDS || used.saturating_add(bytes.len()) > MAX_BYTES)
             && sweep(&tx, now_ms)? > 0
         {
@@ -250,12 +260,78 @@ pub fn persist(conn: &Connection, id: &str, bytes: &[u8], now_ms: i64) -> rusqli
            wake_acked_at_ms=NULL",
         params![id, bytes, now_ms],
     )?;
+    // Row ids count up with each new record, so they tell every 64th one
+    // without a counter that each process or connection would have to keep.
+    if is_new && tx.last_insert_rowid() % SWEEP_EVERY == 0 {
+        for _ in 0..SWEEP_PAGES {
+            if sweep(&tx, now_ms)? < SWEEP_LIMIT {
+                break;
+            }
+        }
+    }
     tx.commit()?;
     let deferred = DEFERRED.swap(0, std::sync::atomic::Ordering::Relaxed);
     if deferred > 0 {
         log::info!("display store admitting again after {deferred} deferred wake(s)");
     }
     Ok(true)
+}
+
+fn remove_if_expired(conn: &Connection, id: &str, now_ms: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!("DELETE FROM display_records WHERE record_id=?1 AND {EXPIRY} < ?2"),
+        params![id, now_ms],
+    )?;
+    Ok(())
+}
+
+/// Record when the bus accepted each wake, in one commit. Records that are
+/// gone are skipped.
+pub fn acknowledged_together<'a>(
+    conn: &Connection,
+    wakes: impl IntoIterator<Item = (&'a str, i64)>,
+) -> rusqlite::Result<()> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    {
+        let mut update =
+            tx.prepare("UPDATE display_records SET wake_acked_at_ms=?2 WHERE record_id=?1")?;
+        for (id, acked_at_ms) in wakes {
+            update.execute(params![id, acked_at_ms])?;
+        }
+    }
+    tx.commit()
+}
+
+/// [`acknowledged_together`] for a stopping process: it waits at most about
+/// `budget` for the connection and for other writers.
+pub fn acknowledged_at_stop(
+    db: &super::DbMutex,
+    wakes: &std::collections::HashMap<String, i64>,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let written = super::maintenance_write(db, remaining, |conn| {
+            acknowledged_together(conn, wakes.iter().map(|(id, at)| (id.as_str(), *at)))
+        });
+        match written {
+            Ok(()) => return Ok(()),
+            Err(super::MaintenanceWriteError::MutexHeld) if !remaining.is_zero() => {
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+            }
+            Err(super::MaintenanceWriteError::MutexHeld) => {
+                return Err("the connection stayed in use".to_string())
+            }
+            Err(super::MaintenanceWriteError::Poisoned) => {
+                return Err("database mutex poisoned".to_string())
+            }
+            Err(
+                super::MaintenanceWriteError::Busy(error)
+                | super::MaintenanceWriteError::Failed(error),
+            ) => return Err(error.to_string()),
+        }
+    }
 }
 
 pub fn acknowledged(conn: &Connection, id: &str, now_ms: i64) -> rusqlite::Result<()> {
@@ -317,6 +393,7 @@ pub fn commit_awaited_notice(conn: &Connection, id: &str, now_ms: i64) -> rusqli
     if read(conn, id, now_ms)?.is_some() {
         return Ok(true);
     }
+    remove_if_expired(conn, id, now_ms)?;
     // A zero announcement timestamp marks a readable card that does not yet
     // have a pointer in an orchestrator request. It is not a pending wake.
     Ok(conn.execute(

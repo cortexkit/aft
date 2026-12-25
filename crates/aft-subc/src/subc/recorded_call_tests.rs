@@ -5,6 +5,9 @@
 use super::*;
 use subc_protocol::call_mode::CallMode;
 
+#[path = "edge_program_job_tests.rs"]
+mod edge_program_job_tests;
+
 const OWNER: &str = "prefrontal";
 /// The routes `codemode_fixture` opens: the owner's own, and its program's.
 const WORKER: u16 = 1;
@@ -207,29 +210,40 @@ async fn reply_describing(
         if (frame.header.channel, frame.header.corr) == (channel, corr) {
             return frame;
         }
-        let Ok(ask) = serde_json::from_slice::<Value>(&frame.body) else {
-            continue;
-        };
-        if frame.header.channel != 0 || ask["op"] != "scope.describe" {
-            continue;
-        }
-        let scope = scopes
-            .iter()
-            .find(|scope| scope["ref"] == ask["ref"])
-            .unwrap_or_else(|| panic!("unexpected scope: {ask}"));
-        let live = scope["ref"] != ended;
-        let mut answer = json!({
-            "op": "scope.describe", "status": if live { "live" } else { "ended" },
-            "scope_epoch": scope["scope_epoch"], "owner_synced": true,
-            "owner_configured": true, "daemon_incarnation": "test-daemon",
-        });
-        if live {
-            answer["scope"] = scope.clone();
-        }
-        daemon
-            .send(FrameType::Response, 0, frame.header.corr, answer)
-            .await;
+        answer_describe(daemon, &frame, scopes, ended).await;
     }
+}
+
+/// Answer the frame if it is AFT's question about a scope.
+async fn answer_describe(
+    daemon: &mut Daemon,
+    frame: &Frame,
+    scopes: &[Value],
+    ended: &str,
+) -> bool {
+    let Ok(ask) = serde_json::from_slice::<Value>(&frame.body) else {
+        return false;
+    };
+    if frame.header.channel != 0 || ask["op"] != "scope.describe" {
+        return false;
+    }
+    let scope = scopes
+        .iter()
+        .find(|scope| scope["ref"] == ask["ref"])
+        .unwrap_or_else(|| panic!("unexpected scope: {ask}"));
+    let live = scope["ref"] != ended;
+    let mut answer = json!({
+        "op": "scope.describe", "status": if live { "live" } else { "ended" },
+        "scope_epoch": scope["scope_epoch"], "owner_synced": true,
+        "owner_configured": true, "daemon_incarnation": "test-daemon",
+    });
+    if live {
+        answer["scope"] = scope.clone();
+    }
+    daemon
+        .send(FrameType::Response, 0, frame.header.corr, answer)
+        .await;
+    true
 }
 
 /// Close route `channel` and wait until the frame loop has handled it.

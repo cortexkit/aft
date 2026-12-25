@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 mod filesystem;
+mod system_access;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

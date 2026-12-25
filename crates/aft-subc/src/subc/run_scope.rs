@@ -157,6 +157,8 @@ pub struct RunScope {
     /// They are withdrawn once the run's scope is confirmed ended.
     parked_asks: StdMutex<Vec<super::consent::ParkedAsk>>,
     pub permission_budget: Arc<super::consent::RunPermissionBudget>,
+    /// The lowest arrival number of the run's tool calls on this connection.
+    first_call: AtomicU64,
     registration: records::Registration,
 }
 
@@ -166,6 +168,12 @@ impl RunScope {
         parent: subc_protocol::scope::ScopeParent,
     ) -> bool {
         self.saved_owner_proofs.confirm(&self.control, parent).await
+    }
+
+    /// The arrival number of the run's first tool call, once one arrived.
+    pub(super) fn first_call(&self) -> Option<u64> {
+        let first = self.first_call.load(Ordering::Relaxed);
+        (first != u64::MAX).then_some(first)
     }
 
     pub(super) fn saved_owner_ended(&self, parent: &subc_protocol::scope::ScopeParent) -> bool {
@@ -398,6 +406,20 @@ impl RunScopes {
     }
 }
 
+impl RunScopes {
+    /// Record when a program's tool call arrived, before anything can defer it.
+    pub(super) fn note_call(&self, run: &RouteIdentity, decoded: &DecodedFrame) {
+        if !decoded.body().is_ok_and(super::codemode::is_tool_call) {
+            return;
+        }
+        if let Some(scope) = self.bind(run) {
+            scope
+                .first_call
+                .fetch_min(decoded.phase_trace.arrival_order(), Ordering::Relaxed);
+        }
+    }
+}
+
 fn deadline_from_describe(stamp: &subc_protocol::scope::ScopeStamp) -> Option<u64> {
     stamp.expires_at_ms
 }
@@ -579,6 +601,7 @@ impl RunScope {
             authorization: StdMutex::new(()),
             parked_asks: StdMutex::new(Vec::new()),
             permission_budget: Arc::default(),
+            first_call: AtomicU64::new(u64::MAX),
             registration: Default::default(),
         })
     }

@@ -57,7 +57,7 @@ async fn a_declined_fetch_uses_the_exact_approved_line() {
     exact_line(
         "fetch-declined",
         ConsentOutcome::Declined,
-        "secret repo: approval was declined for x.test; the request was not sent",
+        "The saved key `repo` wasn't filled in for x.test: the person declined. The request wasn't sent.",
     )
     .await;
 }
@@ -66,7 +66,7 @@ async fn an_expired_fetch_uses_the_exact_approved_line() {
     exact_line(
         "fetch-expired",
         ConsentOutcome::Expired,
-        "secret repo: approval expired for x.test; the request was not sent",
+        "The saved key `repo` wasn't filled in for x.test: nobody answered the card in time. The request wasn't sent.",
     )
     .await;
 }
@@ -94,11 +94,17 @@ fn each_approved_fetch_line_scrubs_both_name_and_host_against_an_earlier_release
     const KEY: &str = "already-released-key-0123456789";
     let mut held = aft_net::url_fetch::HeldKeys::default();
     held.hold("first", KEY.as_bytes()).unwrap();
-    for reason in [
-        aft_net::secret::requests::UseError::Declined,
-        aft_net::secret::requests::UseError::Expired,
-        aft_net::secret::requests::UseError::Cancelled,
-        aft_net::secret::requests::UseError::Unavailable,
+    use aft_net::secret::requests::UseError;
+    let of_the_card = (
+        "The saved key `{{ck-secret:first}}` wasn't filled in for",
+        " The request wasn't sent.",
+    );
+    let other = ("secret {{ck-secret:first}}:", "; the request was not sent");
+    for (reason, (start, end)) in [
+        (UseError::Declined, of_the_card),
+        (UseError::Expired, of_the_card),
+        (UseError::Cancelled, other),
+        (UseError::Unavailable, other),
     ] {
         let LabelOutcome::Refuse { message, .. } =
             fetch_consent_refusal(KEY, &format!("{KEY}.test"), reason, &held)
@@ -106,8 +112,8 @@ fn each_approved_fetch_line_scrubs_both_name_and_host_against_an_earlier_release
             panic!("a refused fetch")
         };
         assert!(!message.contains(KEY));
-        assert!(message.starts_with("secret {{ck-secret:first}}:"));
+        assert!(message.starts_with(start), "{message}");
         assert!(message.contains("{{ck-secret:first}}.test"));
-        assert!(message.ends_with("; the request was not sent"));
+        assert!(message.ends_with(end), "{message}");
     }
 }

@@ -28,6 +28,8 @@ use crate::search_index::{
 use crate::search_state::waits::{self, SearchWait};
 use crate::symbols::SymbolKind;
 
+mod fallback_files;
+
 pub(super) fn lexical_candidate_exactness(
     file: &Path,
     query: &str,
@@ -348,45 +350,15 @@ impl ExactLane {
 
         // Discovery and verification share one deadline. The shared walkers
         // reject directory symlinks and foreign mounts.
-        let filters = super::folder_scope::filters();
-        let walk = if file_limit == usize::MAX {
-            crate::grep_executor::source_first_fallback_walk_files(
-                project_root,
-                deadline.expect("fallback has a deadline"),
-                &filters,
-            )
-        } else {
-            // Callers and tests can still request explicit file-count bounds.
-            crate::grep_executor::bounded_fallback_walk_files_with_limits(
-                project_root,
-                project_root,
-                &filters,
-                file_limit.saturating_add(1).max(1024),
-                budget,
-            )
-        };
-        let visible = super::folder_scope::candidates(project_root, include_tests);
-        let mut files = walk.files;
-        files.retain(|path| visible(path));
-
-        // Prefer source over documentation/data; retain byte-wise path order
-        // within each group so bounded pages do not depend on directory order.
-        if options.force_directory_order {
-            // Mutation red test: do not sort, keep directory order
-        } else {
-            files.sort_by(|a, b| {
-                let rel_a = a.strip_prefix(project_root).unwrap_or(a);
-                let rel_b = b.strip_prefix(project_root).unwrap_or(b);
-                crate::grep_executor::is_fallback_source_path(b)
-                    .cmp(&crate::grep_executor::is_fallback_source_path(a))
-                    .then_with(|| {
-                        rel_a
-                            .as_os_str()
-                            .as_encoded_bytes()
-                            .cmp(rel_b.as_os_str().as_encoded_bytes())
-                    })
-            });
-        }
+        let walk = fallback_files::collect_fallback_files(
+            project_root,
+            include_tests,
+            file_limit,
+            budget,
+            deadline.expect("fallback has a deadline"),
+            options.force_directory_order,
+        );
+        let files = &walk.files;
 
         let discovered_files = files.len();
         let phrase = exact_phrase(query);
@@ -428,23 +400,23 @@ impl ExactLane {
 
             // Only files eligible for the trigram corpus can contribute exact evidence.
             let SearchCorpusEligibility::Eligible(file) =
-                read_search_corpus_file(&file_path, DEFAULT_MAX_FILE_SIZE)
+                read_search_corpus_file(file_path, DEFAULT_MAX_FILE_SIZE)
             else {
                 continue;
             };
             files_visited += 1;
             if let Some(delay_fn) = &options.delay_hook {
-                delay_fn(&file_path);
+                delay_fn(file_path);
             }
             let digest = compute_content_digest(&file.bytes);
             file_digests.insert(file_path.clone(), digest);
 
             let text = String::from_utf8_lossy(&file.bytes);
             let candidates = if let Some(declaration) = &declaration {
-                declaration.verify(&file_path, &text)
+                declaration.verify(file_path, &text)
             } else {
                 verify_exact_matches_in_text_with_member(
-                    &file_path,
+                    file_path,
                     &text,
                     &norm_phrase,
                     &content_tokens,
@@ -874,6 +846,33 @@ pub(crate) mod tests {
         assert_eq!(result.files_visited, 1_245);
         assert_eq!(result.verified_set.results.len(), 47);
         assert!(result.verified_set.bound_disclosure.is_none());
+    }
+
+    /// The spellings of one query go through the files that the request's first
+    /// pass found; the next request walks again.
+    #[test]
+    fn passes_of_one_request_share_its_walk() {
+        let project = large_identifier_project();
+        let lane = ExactLane::new();
+        let pass = |query: &str| {
+            let options = FallbackExactOptions::default();
+            lane.execute_fallback_mode(project.path(), query, true, &options)
+        };
+        let alone = pass("isPrefixBoundThinkingModel");
+        let added = project.path().join("added.ts");
+        let request = request_files::install();
+        let first = pass("isPrefixBoundThinkingModel");
+        assert_eq!(first.verified_set.results, alone.verified_set.results);
+        assert_eq!(first.entries_examined, alone.entries_examined);
+        std::fs::write(&added, "isPrefixBoundThinkingModel(model);\n").unwrap();
+        let second = pass("isprefixboundthinkingmodel");
+        assert_eq!(second.files_visited, first.files_visited);
+        assert_eq!(second.entries_examined, first.entries_examined);
+        drop(request);
+        assert_eq!(
+            pass("isPrefixBoundThinkingModel").files_visited,
+            first.files_visited + 1
+        );
     }
 
     #[test]

@@ -1,4 +1,6 @@
 {
+  "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/bot-request.json",
+  "crates/aft-github/fixtures/gh_shim/bot-permission-not-given-v1/github-read.json": "crates/aft/tests/fixtures/gh_shim/bot-permission-not-given-v1/github-read.json",
   "crates/aft-github/fixtures/gh_shim/edit-last-vectors-v1.json": "crates/aft/tests/fixtures/gh_shim/edit-last-vectors-v1.json",
   "crates/aft-github/fixtures/gh_shim/github-read-selection-v1.3.json": "crates/aft/tests/fixtures/gh_shim/github-read-selection-v1.3.json",
   "crates/aft-github/fixtures/gh_shim/github-vocabulary-v1.1.json": "crates/aft/tests/fixtures/gh_shim/github-vocabulary-v1.1.json",

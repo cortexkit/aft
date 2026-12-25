@@ -156,45 +156,36 @@ impl Drop for RequestAudit<'_> {
 
 pub(super) fn mentions(bytes: &[u8], label: &str) -> bool {
     let needle = secret_rules::placeholder::placeholder_text(label);
-    for start in 0..bytes.len() {
-        if bytes[start] != b'{' && bytes[start] != b'%' {
-            continue;
+    (0..bytes.len()).any(|start| mention_end(bytes, start, &needle).is_some())
+}
+
+/// Whether `text` holds the placeholder and something else.
+pub(super) fn mentions_inside(text: &[u8], label: &str) -> bool {
+    let needle = secret_rules::placeholder::placeholder_text(label);
+    (0..text.len()).any(|start| {
+        mention_end(text, start, &needle).is_some_and(|end| (start, end) != (0, text.len()))
+    })
+}
+
+/// Where the placeholder that starts at `start` ends, percent-encoded or not.
+fn mention_end(bytes: &[u8], start: usize, needle: &str) -> Option<usize> {
+    if !matches!(bytes[start], b'{' | b'%') {
+        return None;
+    }
+    let mut cursor = start;
+    for expected in needle.bytes() {
+        let mut byte = *bytes.get(cursor)?;
+        cursor += 1;
+        if byte == b'%' {
+            let high = hex(*bytes.get(cursor)?)?;
+            byte = (high << 4) | hex(*bytes.get(cursor + 1)?)?;
+            cursor += 2;
         }
-        let mut cursor = start;
-        let mut matched = true;
-        for expected in needle.bytes() {
-            let byte = if bytes.get(cursor) == Some(&b'%') {
-                match (
-                    bytes.get(cursor + 1).and_then(|b| hex(*b)),
-                    bytes.get(cursor + 2).and_then(|b| hex(*b)),
-                ) {
-                    (Some(a), Some(b)) => {
-                        cursor += 3;
-                        (a << 4) | b
-                    }
-                    _ => {
-                        matched = false;
-                        break;
-                    }
-                }
-            } else {
-                let Some(byte) = bytes.get(cursor) else {
-                    matched = false;
-                    break;
-                };
-                cursor += 1;
-                *byte
-            };
-            if byte != expected {
-                matched = false;
-                break;
-            }
-        }
-        if matched {
-            return true;
+        if byte != expected {
+            return None;
         }
     }
-    false
+    Some(cursor)
 }
 
 fn hex(byte: u8) -> Option<u8> {

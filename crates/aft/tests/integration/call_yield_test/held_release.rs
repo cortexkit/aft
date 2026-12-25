@@ -1,7 +1,11 @@
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "held_release/ordering.rs"]
 mod ordering;
+#[cfg(unix)]
+#[path = "held_release/rebound.rs"]
+mod rebound;
 #[cfg(unix)]
 #[path = "held_release/restart.rs"]
 mod restart;
@@ -425,8 +429,35 @@ async fn serve_runner_notices(
             let Ok(Some(open)) = crate::subc_fake::read_frame(&mut stream).await else {
                 return;
             };
-            serve_runner_stream(stream, open, notices).await;
+            serve_runner_stream(stream, open, notices, Default::default()).await;
         });
+    }
+}
+
+/// The epoch under which the fake daemon admits scoped routes to the runner.
+#[derive(Default)]
+struct RunnerScope {
+    /// As the real daemon does, refuse any other epoch with `scope_ended`.
+    /// Zero admits every epoch.
+    live_epoch: AtomicU64,
+    /// When set, the next notice reaches the runner but its reply is lost, and
+    /// the scope moves to this epoch before AFT can send again.
+    lose_reply_and_move_to: AtomicU64,
+    /// The epoch each admitted scoped route named.
+    admitted: std::sync::Mutex<Vec<u64>>,
+}
+
+impl RunnerScope {
+    fn admits(&self, open: &Value) -> bool {
+        let Some(epoch) = open["scope"]["scope_epoch"].as_u64() else {
+            return true;
+        };
+        let live = self.live_epoch.load(Ordering::SeqCst);
+        if live != 0 && live != epoch {
+            return false;
+        }
+        self.admitted.lock().unwrap().push(epoch);
+        true
     }
 }
 
@@ -435,10 +466,36 @@ async fn serve_runner_notices(
 /// [`NOTICE_SESSION`]; anything else gets the fake daemon's refusals.
 async fn serve_runner_stream(
     mut stream: tokio::net::TcpStream,
-    open: Frame,
+    mut open: Frame,
     notices: mpsc::UnboundedSender<(String, Value)>,
+    scope: std::sync::Arc<RunnerScope>,
 ) {
-    let open_body = body(&open);
+    let mut open_body = body(&open);
+    while open_body["op"] == "route.open"
+        && open_body["target"]["module_id"] == "broca"
+        && !scope.admits(&open_body)
+    {
+        let refusal = Frame::build_with_version(
+            open.header.ver,
+            FrameType::Error,
+            open.header.flags,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(&json!({
+                "code": "scope_ended",
+                "message": "the scope is live under another epoch",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        send_frame(&mut stream, refusal).await;
+        match crate::subc_fake::read_frame(&mut stream).await {
+            Ok(Some(next)) if next.header.ty == FrameType::Request => open = next,
+            _ => return,
+        }
+        open_body = body(&open);
+    }
     if open_body["op"] != "route.open" || open_body["target"]["module_id"] != "broca" {
         crate::subc_fake::serve_without_modules(stream, open).await;
         return;
@@ -476,7 +533,14 @@ async fn serve_runner_stream(
                         cortexkit_role_llm_runner::send::Delivered::new("step").with_ref(send_id),
                     );
                 if session == NOTICE_SESSION {
+                    let moved = scope.lose_reply_and_move_to.swap(0, Ordering::SeqCst);
+                    if moved != 0 {
+                        scope.live_epoch.store(moved, Ordering::SeqCst);
+                    }
                     let _ = notices.send((session.clone(), message));
+                    if moved != 0 {
+                        return;
+                    }
                 }
                 cortexkit_role_llm_runner::wire::reply_body(&result).unwrap()
             }

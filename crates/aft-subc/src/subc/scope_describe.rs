@@ -53,7 +53,7 @@ pub(super) fn describe_answer_ends_scope(reply: &ModuleControlResponseToModule) 
     )
 }
 
-fn describe_owner_unconfigured(reply: &ModuleControlResponseToModule) -> bool {
+pub(super) fn describe_owner_unconfigured(reply: &ModuleControlResponseToModule) -> bool {
     matches!(
         reply,
         ModuleControlResponseToModule::ScopeDescribe {

@@ -1,6 +1,7 @@
 //! The messages here are recorded from the named programs, run with and
 //! without the sandbox rule.
 
+use super::super::sandbox_refusal::lines;
 use super::*;
 
 fn bus(session: &[&str], system: bool) -> SessionBus {
@@ -11,7 +12,7 @@ fn bus(session: &[&str], system: bool) -> SessionBus {
 }
 
 fn linux(message: &str, bus: SessionBus) -> bool {
-    shown_on_linux(&format!("{message}\n"), || bus)
+    shown_on_linux(&lines(&format!("{message}\n")), || bus)
 }
 
 #[test]
@@ -69,6 +70,10 @@ fn linux_failures_with_another_cause_are_not_taken_for_a_refusal() {
     ));
 }
 
+fn macos(output: &str) -> bool {
+    shown_on_macos(&lines(output))
+}
+
 #[test]
 fn macos_refusals_are_recognized() {
     for message in [
@@ -80,9 +85,9 @@ fn macos_refusals_are_recognized() {
         "33:37: execution error: Finder got an error: Application isn\u{2019}t running. (-600)",
         "execution error: Error: Error: Application isn't running. (-600)",
     ] {
-        assert!(shown_on_macos(&format!("working\n{message}\r\n")), "{message}");
+        assert!(macos(&format!("working\n{message}\r\n")), "{message}");
         if !message.contains(": execution error") {
-            assert!(!shown_on_macos(&format!("note: {message}")), "{message}");
+            assert!(!macos(&format!("note: {message}")), "{message}");
         }
     }
 }
@@ -107,6 +112,6 @@ fn macos_failures_with_another_cause_are_not_taken_for_a_refusal() {
         "sh: /usr/bin/at: Operation not permitted",
         "my-tool: execution error: no permission (-54)",
     ] {
-        assert!(!shown_on_macos(message), "{message}");
+        assert!(!macos(message), "{message}");
     }
 }

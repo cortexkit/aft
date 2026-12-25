@@ -119,6 +119,7 @@ pub(super) async fn run_module_loop_with_task_scopes(
         control_replies.clone(),
         HELLO_CORR + 1,
     ));
+    runner_notices::live_epoch::install(&control);
     let claim_lifetime =
         task_scope_runtime::start_claim_services(using_registration, &control, storage_dir)?;
     // A dedicated reader keeps frame reads intact across a settings timeout.
@@ -1152,6 +1153,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
                         // every step below sees the owner-derived identity.
                         let codemode_routes;
                         ledger_edge.note_received(&decoded, &routes);
+                        if let Some(run) = routes.get(&route) {
+                            run_scopes.note_call(run, &decoded);
+                        }
                         let (mut decoded, routes_for_call, codemode_call) = if let Some(identity) = custody_handoff {
                             // Admission and authority already came from the live route.
                             codemode_routes = codemode::overlay(&routes, route, identity);

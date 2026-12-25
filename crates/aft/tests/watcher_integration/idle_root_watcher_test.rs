@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,6 +7,7 @@ use aft::cache_freshness::{search_warm_verify_plan_for_test, seed_search_verify_
 use aft::commands::configure::ensure_project_watcher;
 use aft::config::Config;
 use aft::context::{App, AppContext};
+use aft::watcher_filter::WatcherDispatchEvent;
 
 struct EnvGuard {
     key: &'static str,
@@ -149,6 +150,97 @@ fn idle_reap_stops_real_watcher_releases_fd_and_rebind_forces_strict_verify() {
         search_warm_verify_plan_for_test(&canonical_root, &cache_file),
         "strict"
     );
+
+    ctx.stop_watcher_runtime_in_background();
+    wait_for_watcher_count(&ctx, 0);
+}
+
+/// The paths of every event after `write` up to the one that names `last`.
+fn reported_until(ctx: &AppContext, last: &Path, write: impl Fn()) -> Vec<PathBuf> {
+    let deadline = Instant::now() + SETTLE_BUDGET;
+    let mut reported = Vec::new();
+    let mut others = Vec::new();
+    write();
+    while !reported.iter().any(|path| path == last) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let events = ctx.watcher_rx().lock().clone().expect("watcher installed");
+        let Ok(event) = events.recv_timeout(left) else {
+            panic!("no event names {last:?}: {reported:?}, {others:?}");
+        };
+        match event {
+            WatcherDispatchEvent::Paths(paths)
+            | WatcherDispatchEvent::ContentOnlyPaths(paths)
+            | WatcherDispatchEvent::PathsWithRemovals { paths, .. } => reported.extend(paths),
+            WatcherDispatchEvent::Error(error) => panic!("{error}"),
+            // macOS can report the edit made before the watcher started. The
+            // watcher holds its events until the rules are loaded again.
+            event @ WatcherDispatchEvent::IgnoreRulesChanged { .. } => {
+                others.push(event);
+                ctx.rebuild_gitignore();
+            }
+            // Events were lost, perhaps these.
+            event @ WatcherDispatchEvent::RescanRequired(_) => {
+                others.push(event);
+                write();
+            }
+            event => others.push(event),
+        }
+    }
+    reported
+}
+
+#[test]
+fn a_reopened_root_knows_its_ignore_rules_before_the_first_event() {
+    let _serial = crate::helpers::watcher_serial_lock();
+    let _watcher_enabled = EnvGuard::set("AFT_TEST_DISABLE_FILE_WATCHER", "0");
+    let _sync_start = EnvGuard::set("AFT_TEST_SYNC_FILE_WATCHER_START", "1");
+    let _force_reap = EnvGuard::set("AFT_TEST_ALLOW_FORCE_IDLE_REAP", "1");
+
+    let project = tempfile::tempdir().expect("project root");
+    let storage = tempfile::tempdir().expect("storage root");
+    let root = std::fs::canonicalize(project.path()).expect("canonical project root");
+    std::fs::create_dir(root.join("notes")).unwrap();
+    std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+    let ctx = Arc::new(
+        AppContext::from_app(
+            App::default_shared(),
+            crate::context_storage::isolate(Config {
+                project_root: Some(root.clone()),
+                storage_dir: Some(storage.path().to_path_buf()),
+                ..Config::default()
+            }),
+        )
+        .with_test_checkpoint_store(),
+    );
+    ctx.set_canonical_cache_root(root.clone());
+    ctx.mark_subc_bound();
+    ctx.rebuild_gitignore();
+    ensure_project_watcher(&ctx);
+    wait_for_watcher_count(&ctx, 1);
+
+    ctx.mark_subc_unbound();
+    assert!(ctx.force_idle_teardown_for_test());
+    ctx.release_idle_reopenable_resources_in_background()
+        .join()
+        .unwrap();
+    assert!(!ctx.gitignore_published(), "the rules were kept");
+    wait_for_watcher_count(&ctx, 0);
+    // Nobody watches while the rules change.
+    std::fs::write(root.join(".gitignore"), "*.tmp\n").unwrap();
+
+    ctx.mark_subc_bound();
+    ensure_project_watcher(&ctx);
+    assert!(
+        ctx.gitignore_published(),
+        "the watcher started before the rules were loaded"
+    );
+    wait_for_watcher_count(&ctx, 1);
+    let (ignored, last) = (root.join("notes/a.tmp"), root.join("notes/b.log"));
+    let reported = reported_until(&ctx, &last, || {
+        std::fs::write(&ignored, "ignored\n").unwrap();
+        std::fs::write(&last, "not ignored any more\n").unwrap();
+    });
+    assert!(!reported.contains(&ignored), "{reported:?}");
 
     ctx.stop_watcher_runtime_in_background();
     wait_for_watcher_count(&ctx, 0);

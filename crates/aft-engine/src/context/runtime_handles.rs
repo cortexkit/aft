@@ -266,7 +266,7 @@ impl AppContext {
     /// be told here, or it keeps the state its first comparison found.
     pub(crate) fn record_checkout_pending_watcher_gap(&self) {
         if self.watcher_counters().take_checkout_watcher_gap() {
-            self.data_rescan();
+            self.data_rescan_after_loss();
         }
     }
 
@@ -434,9 +434,42 @@ impl AppContext {
         }
     }
 
-    /// Tells the data layer the watcher lost events: each bound checkout,
-    /// this root's and its child repositories', compares its files with its
-    /// state again, and a parent folder looks for new repositories.
+    /// Tells the data layer the watcher lost events: as [`Self::data_rescan`],
+    /// and queries count as incomplete until that comparison has recorded
+    /// what the watcher did not report.
+    pub fn data_rescan_after_loss(&self) {
+        let checkout = self.data_checkout.lock().clone();
+        if let Some(checkout) = checkout {
+            checkout.rescan_after_loss();
+        }
+        self.data_children.rescan_after_loss();
+        self.note_lost_parent_events();
+    }
+
+    /// Whether an answer from the index may lack changes: some have not reached
+    /// the index store yet, or the watcher lost events and the comparison that
+    /// finds their changes has not ended. The drain asks for that comparison
+    /// before it ends, so the index is looked at last.
+    pub fn watcher_query_has_pending_changes(&self) -> bool {
+        self.watcher_has_undelivered_changes() || self.index_may_lack_lost_changes()
+    }
+
+    /// Whether the index of this root or of a child repository may lack
+    /// changes that the watcher lost.
+    fn index_may_lack_lost_changes(&self) -> bool {
+        // Not one condition: that would hold the first lock for the second.
+        let checkout = self.data_checkout.lock().clone();
+        checkout.is_some_and(|checkout| checkout.may_lack_lost_changes())
+            || self
+                .data_children
+                .bound()
+                .iter()
+                .any(|checkout| checkout.may_lack_lost_changes())
+    }
+
+    /// Has each bound checkout, this root's and its child repositories',
+    /// compare its files with its state again, and a parent folder look for
+    /// new repositories, for changes the watcher may not have reported.
     pub fn data_rescan(&self) {
         let checkout = self.data_checkout.lock().clone();
         if let Some(checkout) = checkout {

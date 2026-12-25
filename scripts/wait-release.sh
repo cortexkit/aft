@@ -9,8 +9,7 @@
 #     blocking job reaches a failure-class conclusion
 #     (failure, cancelled, timed_out, action_required) the script cancels
 #     the remaining run, waits for terminal state, and exits 1 with the
-#     failing job name. This saves the 15-20 minute tail when one job fails
-#     at minute 3 but the other parallel jobs would have kept running.
+#     failing job name, instead of waiting for the other parallel jobs.
 #   - A crates.io failure never cancels GitHub or npm publication. Wait for
 #     their outcomes and still exit 1 if crates.io failed; the run stays red.
 #   - Allowlist of failure-tolerant jobs is fixed in JOB_FAILURE_ALLOWLIST
@@ -23,17 +22,15 @@
 #     directly.
 #   - Output uses plain newlines so line-buffered pipes flush every status
 #     update. Per-job transitions are printed once so callers see progress.
-#   - Default max-wait is 35 minutes (2100s). Healthy releases finish in
-#     ~13-26 min; 35 min gives headroom for v0.30+ workflows where Windows
-#     builds plus npm publish push the total past 25 min. Override with
-#     --max-wait or MAX_WAIT_SECONDS env var.
+#   - Default max-wait is 90 minutes (5400s). A tag's run builds nothing, so
+#     its length is that of the publishing jobs. Override with --max-wait or
+#     the MAX_WAIT_SECONDS env var.
 
 set -euo pipefail
 
 TAG=""
-# Full release span = CI gate + 6 platform builds + npm/crates/GitHub
-# publishes. A 2100s (35m) limit once expired before a release finished
-# building; 5400s (90m) leaves room for cold builds.
+# Full release span = CI gate + finding the tested build + crates.io, GitHub and
+# npm. The GitHub upload may take 60 minutes and npm, which waits for it, 30.
 MAX_WAIT="${MAX_WAIT_SECONDS:-5400}"
 REPO="cortexkit/aft"
 INTERVAL=5
