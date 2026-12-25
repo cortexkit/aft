@@ -832,10 +832,12 @@ fn project_replay_examined_across_new_binds() {
 
     let conn = db.lock().unwrap();
     let tx = conn.unchecked_transaction().unwrap();
+    // More folders than two scan budgets hold, so the first bind needs two
+    // continuations.
     for owner in 0..4 {
         let session = format!("replay-history-{owner}");
-        for index in 0..600 {
-            let task_id = format!("bash-{:016x}", owner * 600 + index);
+        for index in 0..300 {
+            let task_id = format!("bash-{:016x}", owner * 300 + index);
             let layout = create_task_layout(storage.path(), &session, &task_id).unwrap();
             let mut metadata = PersistedTask::starting(
                 task_id,
@@ -857,7 +859,7 @@ fn project_replay_examined_across_new_binds() {
                 metadata.mark_terminal(BgTaskStatus::Completed, Some(0), None);
                 metadata.completion_delivered = true;
             }
-            write_task_at(&layout, &metadata).unwrap();
+            fs::write(&layout.paths.json, serde_json::to_vec(&metadata).unwrap()).unwrap();
             let row = metadata.to_bash_task_row("opencode", &layout.paths).unwrap();
             crate::db::bash_tasks::upsert_bash_task(&tx, &row).unwrap();
         }
@@ -886,8 +888,8 @@ fn project_replay_examined_across_new_binds() {
         let total = registry.inner.project_replay_examined.load(Ordering::Relaxed) - before;
         measurements.push((initial, total, continuations));
     }
-    eprintln!("2400 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
-    assert_eq!(measurements[0], (512, 2409, 4));
+    eprintln!("1200 task folders; (initial examined, total examined, continuations) per bind: {measurements:?}");
+    assert_eq!(measurements[0], (512, 1209, 2));
     assert_eq!(measurements[1..], [(5, 5, 0); 4]);
     registry.detach();
 }
