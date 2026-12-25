@@ -112,6 +112,20 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Remote Builds has no record of the job, or it belongs to somebody else. Every
+/// job is recorded before it is sent, so asking again can't change the answer.
+const JOB_NOT_FOUND: &str = "motor_job_not_found";
+
+impl Error {
+    /// Whether the runner said for good that this caller has no such job.
+    pub(crate) fn is_unknown_job(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(subc_client_rs::CallError::Module(body)) if body.code == JOB_NOT_FOUND
+        )
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         Self::Sink(error)

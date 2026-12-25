@@ -1,0 +1,1 @@
+- After a restart, AFT no longer keeps asking the build servers to cancel a job that they no longer know.
