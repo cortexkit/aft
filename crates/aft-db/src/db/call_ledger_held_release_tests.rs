@@ -154,6 +154,47 @@ fn held_release_accepts_the_calls_epoch_or_a_newer_one_of_the_same_scope() {
 }
 
 #[test]
+fn withdraw_accepts_the_calls_epoch_or_a_newer_one_of_the_same_scope() {
+    let recorded = ScopeIdentity {
+        scope_epoch: 7,
+        ..scope("reserved:core")
+    };
+    let call = key("reserved:broca");
+    let ask = |conn: &Connection, call: &Key, route: Option<&ScopeIdentity>| {
+        withdraw(conn, call, route, now_ms(), usize::MAX).unwrap()
+    };
+    for (case, route, permitted) in scope_cases() {
+        let conn = database();
+        held_bash(&conn, &call, &recorded);
+        assert_eq!(
+            ask(&conn, &key("reserved:thalamus"), Some(&route)),
+            Withdrawal::UnknownCall,
+            "{case}: another carrier"
+        );
+        let answer = ask(&conn, &call, Some(&route));
+        if permitted {
+            assert!(
+                matches!(&answer, Withdrawal::Answer { kill_task: Some(task), .. } if task == TASK),
+                "{case}: {answer:?}"
+            );
+        } else {
+            assert_eq!(answer, Withdrawal::NotPermitted, "{case}");
+        }
+        let row = get(&conn, &call).unwrap().unwrap();
+        assert_eq!(row.scope.as_ref(), Some(&recorded), "{case}");
+    }
+
+    // A scoped call needs a scoped route, and a call without a scope one without.
+    let conn = database();
+    held_bash(&conn, &call, &recorded);
+    assert_eq!(ask(&conn, &call, None), Withdrawal::NotPermitted);
+    let conn = database();
+    admit(&conn, &call, "digest", None, State::Prepared).unwrap();
+    assert_eq!(ask(&conn, &call, Some(&recorded)), Withdrawal::NotPermitted);
+    assert!(matches!(ask(&conn, &call, None), Withdrawal::Answer { .. }));
+}
+
+#[test]
 fn held_release_target_classifies_watch_and_unsupported_holds() {
     let conn = database();
     let call = key("reserved:broca");

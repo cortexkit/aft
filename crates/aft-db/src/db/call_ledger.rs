@@ -1696,7 +1696,8 @@ pub fn withdraw(
 
 /// A pending step has not entered durable admission. Claim its key and settle
 /// the same way as a prepared call, in one transaction. If a durable row
-/// already owns the key, its scope and outcome still govern withdrawal.
+/// already owns the key, its scope and outcome still govern withdrawal:
+/// `stamp` must continue the row's scope, see [`ScopeIdentity::continues`].
 pub fn withdraw_with_waiter(
     conn: &Connection,
     key: &Key,
@@ -1719,7 +1720,12 @@ pub fn withdraw_with_waiter(
         tx.commit()?;
         return Ok((Withdrawal::UnknownCall, false));
     };
-    if row.scope.as_ref() != stamp {
+    let permitted = match (stamp, row.scope.as_ref()) {
+        (Some(route), Some(recorded)) => route.continues(recorded),
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    };
+    if !permitted {
         tx.commit()?;
         return Ok((Withdrawal::NotPermitted, false));
     }

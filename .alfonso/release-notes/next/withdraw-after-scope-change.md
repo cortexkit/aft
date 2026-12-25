@@ -1,0 +1,1 @@
+- A tool call kept waiting while the chat's project folders changed can again be cancelled, and its command really stops.
