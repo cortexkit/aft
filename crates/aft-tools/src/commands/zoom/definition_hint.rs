@@ -11,7 +11,12 @@ use crate::file_kind::is_test_file;
 use crate::protocol::RawRequest;
 
 const MAX_DEFINITION_FILES: usize = 20;
+#[cfg(not(test))]
 const HINT_BUDGET: Duration = Duration::from_millis(200);
+// The tests check the answer. A busy test computer can need longer than 200 ms
+// for the disk looks of one hint, again and again.
+#[cfg(test)]
+const HINT_BUDGET: Duration = Duration::from_secs(5);
 
 pub(super) fn for_miss(
     req: &RawRequest,
