@@ -1457,6 +1457,32 @@ class CacheSaveRefGateTests(unittest.TestCase):
         self.assertEqual(len(refs), 1, refs)
 
 
+    def test_main_only_job_that_fills_the_cache_is_not_a_dead_ref_gate(self) -> None:
+        save = "      - uses: actions/cache/save@v4\n        with: {path: x, key: y}\n"
+        check = "      - run: ./check.sh\n"
+        main_push = "  push:\n    branches: [main]\n"
+        for triggers, steps, refused in (
+            (main_push, save, 0),
+            (main_push + "  workflow_dispatch:\n", check + save, 0),
+            (main_push, check, 1),
+            (main_push + "  pull_request:\n", save, 1),
+            (main_push + "  workflow_call:\n", save, 1),
+            ("  push:\n    branches: [main, 'train/**']\n", save, 1),
+            ("  push:\n", save, 1),
+        ):
+            with self.subTest(triggers=triggers, steps=steps):
+                text = (
+                    f"on:\n{triggers}"
+                    "concurrency:\n  group: x-${{ github.ref }}\n"
+                    "jobs:\n  save:\n    if: ${{ github.ref == 'refs/heads/main' }}\n"
+                    f"    runs-on: ubuntu-latest\n    steps:\n{steps}"
+                )
+                with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as handle:
+                    handle.write(text)
+                refs, _warns, _group = workflow_gates.scan(handle.name)
+                self.assertEqual(len(refs), refused, refs)
+
+
 class NightlySoakTests(unittest.TestCase):
     def test_runs_three_parallel_calls_on_the_default_branch_at_0200_utc(self) -> None:
         root = Path(__file__).resolve().parents[2] / ".github/workflows"
