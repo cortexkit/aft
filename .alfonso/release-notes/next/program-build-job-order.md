@@ -1,0 +1,1 @@
+- A build-server job that an agent starts from a Code Mode program now waits, for up to a minute, for commands and edits that the same agent started before the program and that are still running. Before, such a job could test old code.

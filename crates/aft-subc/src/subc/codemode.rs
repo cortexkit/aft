@@ -150,6 +150,10 @@ fn tool_call_name(body: &Value) -> Option<&str> {
     (!tool_provider::recognized_operation(name)).then_some(name)
 }
 
+pub(super) fn is_tool_call(body: &Value) -> bool {
+    tool_call_name(body).is_some()
+}
+
 /// Shell calls can create tasks even without an explicit background request.
 pub(super) fn launches_shell_task(body: Option<&Value>) -> bool {
     body.and_then(tool_call_name)
@@ -781,7 +785,8 @@ fn effective_identity(
         consumer_elicitation_capable: owner.consumer_elicitation_capable,
         held_reply: run.held_reply,
         held_update: run.held_update,
-        call_keepalive: false,
+        // Only a build-server job that is held for earlier calls sends them.
+        call_keepalive: run.call_keepalive,
         call_yield: false,
         held_release: false,
         // Format negotiation belongs to the consumer receiving this reply.

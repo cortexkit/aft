@@ -1396,7 +1396,7 @@ pub(super) async fn answer_yielded_bash_call(
         target.request_id,
         target.task_id,
     );
-    metrics.step_order.handoff(route, corr);
+    metrics.step_order.moved_to_background(route, corr);
     detach_held_bash_in_background(target, false);
     send_reliable_writer_frame(tx, metrics, frame, "yielded bash answer").await
 }
@@ -3643,7 +3643,7 @@ fn submit_admitted_bash(
                         wait_for_bash_reply_deadline(reply_deadline, reply_budget).await;
                     } => {
                         if claim.claim_for_deadline_handoff() {
-                            task_metrics.step_order.handoff(route, corr);
+                            task_metrics.step_order.moved_to_background(route, corr);
                             if program_held {
                                 let held_frame = match running_hold_frame(&deadline_target, route, corr, !matches!(bind_trust, BindTrust::Untrusted)).await {
                                     Ok(frame) => frame,
@@ -4565,7 +4565,7 @@ async fn run_deferred_bash_wait(
                 match poll_control_rx.await.unwrap_or(BashPollControl::Done) {
                     control @ (BashPollControl::Done | BashPollControl::HandedOff | BashPollControl::TimedHandback) => {
                         if !matches!(control, BashPollControl::Done) {
-                            metrics.step_order.handoff(route, corr);
+                            metrics.step_order.moved_to_background(route, corr);
                         }
                         let text = poll_text_rx.await.unwrap_or_else(|_| {
                             crate::subc_format::format_response_with_context(
@@ -4620,7 +4620,7 @@ async fn run_deferred_bash_wait(
                         break;
                     }
                     BashPollControl::Promote => {
-                        metrics.step_order.handoff(route, corr);
+                        metrics.step_order.moved_to_background(route, corr);
                         let result = submit_bash_promote(
                             &executor,
                             root.clone(),

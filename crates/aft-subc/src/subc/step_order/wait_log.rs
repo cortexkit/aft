@@ -341,6 +341,22 @@ impl WaitLog {
                 }
             }
         }
+        if step.is_program() {
+            for (request, writer) in &registry.writers {
+                if let Some(blocker) = self.blocker_mut(writer.order) {
+                    blocker.add_tool(
+                        &ToolAtPosition {
+                            request: *request,
+                            tool: &writer.tool,
+                            writes: Some(true),
+                            gate: registry.waiters.contains_key(request).then_some("queued"),
+                        },
+                        None,
+                        true,
+                    );
+                }
+            }
+        }
     }
 
     fn blocker_mut(&mut self, index: u32) -> Option<&mut Blocker> {
@@ -494,7 +510,8 @@ impl Registry {
             .get(&request)
             .map(|call| &call.tool)
             .or_else(|| self.unrecorded.get(&request).map(|entry| &entry.tool));
-        if let Some(tool) = tool {
+        let writer = self.writers.get(&request).map(|writer| &writer.tool);
+        for tool in tool.into_iter().chain(writer) {
             if let Some(task_id) = task_id {
                 tool.set_task_id(task_id);
             }
