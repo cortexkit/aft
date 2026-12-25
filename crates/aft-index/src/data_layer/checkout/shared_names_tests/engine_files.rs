@@ -93,7 +93,7 @@ fn equal_content_with_another_resolution_is_not_shared() {
 }
 
 /// A checkout's row leaves out the shared files its engine holds, which the
-/// process counts once. The budget that lets engines go counts them for each.
+/// process counts once, and so does what the budget charges to the engine.
 #[test]
 fn a_checkouts_row_leaves_out_the_shared_files_of_its_engine() {
     let temp = tempfile::tempdir().unwrap();
@@ -125,10 +125,114 @@ fn a_checkouts_row_leaves_out_the_shared_files_of_its_engine() {
         EngineMemory::Running { bytes, .. } => bytes,
         other => panic!("{other:?}"),
     };
-    let charged = bytes(Seen::new());
+    let reached = bytes(Seen::new());
     let row = bytes(Seen::new().leaving_out_process_shared());
     let shared = crate::data_layer::owner_memory::callgraph_files_memory();
-    assert!(row < charged, "{row} of {charged} bytes");
+    assert!(row < reached, "{row} of {reached} bytes");
     assert!(shared.counts["method_call_inputs"] >= 39, "{shared:?}");
-    assert!(shared.estimated_bytes.unwrap() >= charged - row);
+    assert!(shared.estimated_bytes.unwrap() >= reached - row);
+    assert!(shared.counts["surfaces"] > 0, "{shared:?}");
+    let charged = checkout.engine_census_bytes().unwrap();
+    assert!(charged < reached, "{charged} of {reached} bytes");
+}
+
+/// Two worktrees whose `src/util.rs` was edited, each with a running engine.
+/// `second_util` is where the second one keeps that module. `test` names the
+/// caller in the edited text: engines of tests that run at the same time would
+/// share the surfaces of equal files.
+fn edited_siblings(temp: &Path, test: &str, second_util: &str) -> [Checkout; 2] {
+    let layer = Arc::new(DataLayer::new(16 << 20, 2));
+    layer.engines.stop();
+    let family = FamilyId::from_digest(Digest128::of(b"shared-surfaces"));
+    [("first", "src/util.rs"), ("second", second_util)].map(|(name, util)| {
+        let root = temp.join(name);
+        write(&root, "Cargo.toml", "[package]\nname = \"demo\"\n");
+        write(
+            &root,
+            "src/lib.rs",
+            "mod util;\nmod other;\npub fn caller() { util::callee(); other::run(); }\n",
+        );
+        write(&root, "src/other.rs", "pub fn run() {}\n");
+        write(&root, util, "pub fn callee() {}\n");
+        let checkout =
+            Checkout::bind(Arc::clone(&layer), &temp.join("store"), family, &root).unwrap();
+        checkout.build().unwrap();
+        write(
+            &root,
+            util,
+            &format!("pub fn callee() {{}}\npub fn {test}_{name}() {{}}\n"),
+        );
+        checkout.record_paths(&[util.as_bytes().to_vec()]).unwrap();
+        checkout.refresh_callgraph().unwrap().expect("applied");
+        checkout
+    })
+}
+
+fn surface(checkout: &Checkout, path: &str) -> Arc<crate::callgraph_store::DbFileIndex> {
+    let found = checkout.inspect_engine(|engine| engine.surface_for_test(path));
+    found.unwrap().unwrap().expect("a bound file")
+}
+
+#[test]
+fn engines_share_equal_surfaces_and_keep_the_ones_that_differ() {
+    let temp = tempfile::tempdir().unwrap();
+    let [first, second] = edited_siblings(temp.path(), "equal", "src/util.rs");
+    let lib = [&first, &second].map(|checkout| surface(checkout, "src/lib.rs"));
+    assert!(Arc::ptr_eq(&lib[0], &lib[1]));
+    let util = [&first, &second].map(|checkout| surface(checkout, "src/util.rs"));
+    assert_ne!(util[0], util[1], "each worktree edited this file");
+
+    // One engine goes; the other keeps answering from the same surface.
+    drop(first);
+    assert!(Arc::ptr_eq(&lib[1], &surface(&second, "src/lib.rs")));
+    let gone = Arc::downgrade(&util[0]);
+    drop(util);
+    assert!(gone.upgrade().is_none());
+}
+
+#[test]
+fn the_same_text_that_leads_elsewhere_has_its_own_surface() {
+    let temp = tempfile::tempdir().unwrap();
+    let [first, second] = edited_siblings(temp.path(), "elsewhere", "src/util/mod.rs");
+    let lib = [&first, &second].map(|checkout| surface(checkout, "src/lib.rs"));
+    assert_ne!(lib[0], lib[1], "their modules are different files");
+    let targets = lib
+        .each_ref()
+        .map(|surface| surface.declared_module_targets()["util"].clone());
+    assert_eq!(
+        targets,
+        [
+            Some("src/util.rs".to_string()),
+            Some("src/util/mod.rs".to_string())
+        ]
+    );
+}
+
+/// The budget counts what each engine holds alone, and once what they share.
+#[test]
+fn the_budget_counts_what_engines_share_once() {
+    const SHARED: u64 = 1 << 20;
+    let temp = tempfile::tempdir().unwrap();
+    let [first, second] = edited_siblings(temp.path(), "budget", "src/util.rs");
+    let layer = &first.layer;
+    layer.engines.set_shared_for_test(|| SHARED);
+    let held = || [&first, &second].map(|checkout| checkout.engine.lock().unwrap().is_some());
+    let keep = |checkout: &Checkout| {
+        let bytes = checkout.engine_census_bytes();
+        layer.engines.touch(&checkout.engine);
+        layer.engines.kept(&checkout.engine, bytes);
+    };
+    let own = [&first, &second].map(|checkout| checkout.engine_census_bytes().unwrap());
+    layer.set_engine_budget(own[0] + own[1] + SHARED);
+    keep(&first);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    keep(&second);
+    assert_eq!(
+        held(),
+        [true, true],
+        "each engine was charged the shared part"
+    );
+    layer.set_engine_budget(own[0] + own[1] + SHARED - 1);
+    keep(&second);
+    assert_eq!(held(), [false, true]);
 }

@@ -20,6 +20,9 @@ use super::{module_bytes, outline_facts::OutlineParseFacts, symbols_estimated_by
 use crate::memory::{path_bytes, usize_to_u64};
 use crate::symbols::Symbol;
 
+pub mod settled;
+use settled::SettledSymbols;
+
 /// The symbols of one file content, with what tells whether a file on disk
 /// still has that content.
 pub struct ContentSymbols {
@@ -67,6 +70,14 @@ impl ContentSymbols {
 pub(super) struct Mtime {
     seconds: [u8; 8],
     nanoseconds: u32,
+}
+
+impl Mtime {
+    /// No file's time: its nanoseconds are more than a second has.
+    pub(super) const NONE: Self = Self {
+        seconds: [0; 8],
+        nanoseconds: u32::MAX,
+    };
 }
 
 impl From<SystemTime> for Mtime {
@@ -157,6 +168,16 @@ impl Entry {
         entry
     }
 
+    /// An entry as a fill makes it.
+    fn settled(mtime: Mtime, content: Arc<ContentSymbols>) -> Self {
+        Self {
+            mtime,
+            has_error: None,
+            content,
+            extra: None,
+        }
+    }
+
     pub(super) fn extra(&self) -> Option<&Extra> {
         self.extra.as_deref()
     }
@@ -218,6 +239,9 @@ enum Key<'p> {
 #[derive(Clone, Default)]
 pub struct SymbolEntries {
     root: Option<PathBuf>,
+    /// The files below the root as the last fill left them. A file is in this
+    /// list or in `below`.
+    settled: SettledSymbols,
     below: HashMap<PathName, Entry>,
     /// Files not below the root, and every file while no root is set.
     outside: HashMap<PathBuf, Entry>,
@@ -255,10 +279,49 @@ impl SymbolEntries {
         }
     }
 
-    pub(super) fn get(&self, path: &Path) -> Option<&Entry> {
+    pub(super) fn get(&self, path: &Path) -> Option<Cow<'_, Entry>> {
         match self.key(path) {
-            Key::Below(name) => self.below.get(&*name),
-            Key::Outside(path) => self.outside.get(path),
+            Key::Below(name) => match self.below.get(&*name) {
+                Some(entry) => Some(Cow::Borrowed(entry)),
+                None => {
+                    let (mtime, content) = self.settled.get(&name)?;
+                    Some(Cow::Owned(Entry::settled(mtime, Arc::clone(content))))
+                }
+            },
+            Key::Outside(path) => self.outside.get(path).map(Cow::Borrowed),
+        }
+    }
+
+    /// Moves the entries that hold only what other checkouts share, and a
+    /// time, to the list for them. Called after a fill, which leaves nearly
+    /// every entry like that.
+    pub(super) fn settle(&mut self) {
+        let mut files = self
+            .settled
+            .iter()
+            .map(|(name, mtime, content)| (name.clone(), mtime, Arc::clone(content)))
+            .collect::<Vec<_>>();
+        let before = files.len();
+        self.below.retain(|name, entry| {
+            let settles =
+                entry.content.shared && entry.has_error.is_none() && entry.extra.is_none();
+            if settles {
+                files.push((name.clone(), entry.mtime, Arc::clone(&entry.content)));
+            }
+            !settles
+        });
+        if files.len() == before {
+            return;
+        }
+        self.below.shrink_to_fit();
+        files.sort_unstable_by(|(a, ..), (b, ..)| a.cmp(b));
+        self.settled = SettledSymbols::of(files);
+    }
+
+    /// Makes `path`'s entry one that can change, if it is settled.
+    fn unsettle(&mut self, name: &[u8]) {
+        if let Some((name, mtime, content)) = self.settled.remove(name) {
+            self.below.insert(name, Entry::settled(mtime, content));
         }
     }
 
@@ -269,7 +332,10 @@ impl SymbolEntries {
         change: impl FnOnce(&mut Entry) -> T,
     ) -> Option<T> {
         let entry = match self.key(path) {
-            Key::Below(name) => self.below.get_mut(&*name),
+            Key::Below(name) => {
+                self.unsettle(&name);
+                self.below.get_mut(&*name)
+            }
             Key::Outside(path) => self.outside.get_mut(path),
         }?;
         let before = entry.extra_bytes();
@@ -286,11 +352,15 @@ impl SymbolEntries {
         self.symbols = self.symbols.saturating_add(entry.content.symbols.len());
         self.bytes = self.bytes.saturating_add(entry.bytes());
         let previous = match self.key(path) {
-            Key::Below(name) => match self.below.get_mut(&*name) {
-                // Making a name takes a lock of the process's table of names.
-                Some(place) => Some(std::mem::replace(place, entry)),
-                None => self.below.insert(PathName::new(&name), entry),
-            },
+            Key::Below(name) => {
+                self.unsettle(&name);
+                match self.below.get_mut(&*name) {
+                    // Making a name takes a lock of the process's table of
+                    // names.
+                    Some(place) => Some(std::mem::replace(place, entry)),
+                    None => self.below.insert(PathName::new(&name), entry),
+                }
+            }
             Key::Outside(path) => match self.outside.get_mut(path) {
                 Some(place) => Some(std::mem::replace(place, entry)),
                 None => {
@@ -307,7 +377,10 @@ impl SymbolEntries {
     /// Whether `path` had an entry.
     pub(super) fn remove(&mut self, path: &Path) -> bool {
         let removed = match self.key(path) {
-            Key::Below(name) => self.below.remove(&*name),
+            Key::Below(name) => {
+                self.unsettle(&name);
+                self.below.remove(&*name)
+            }
             Key::Outside(path) => self.outside.remove_entry(path).map(|(path, entry)| {
                 self.bytes = self.bytes.saturating_sub(path_bytes(&path));
                 entry
@@ -323,7 +396,7 @@ impl SymbolEntries {
     }
 
     pub(super) fn len(&self) -> usize {
-        self.below.len() + self.outside.len()
+        self.settled.len() + self.below.len() + self.outside.len()
     }
 
     /// The symbols of all entries, and the bytes beyond the maps' tables.
@@ -332,9 +405,11 @@ impl SymbolEntries {
         (self.symbols, self.bytes.saturating_add(root))
     }
 
-    /// The bytes of the maps' own tables, occupied slots and free ones.
+    /// The bytes of the maps' own tables, occupied slots and free ones, and
+    /// of what is this cache's own of the settled entries.
     pub(super) fn table_bytes(&self) -> usize {
-        hash_table_bytes(self.below.capacity(), size_of::<(PathName, Entry)>())
+        self.settled.own_bytes()
+            + hash_table_bytes(self.below.capacity(), size_of::<(PathName, Entry)>())
             + hash_table_bytes(self.outside.capacity(), size_of::<(PathBuf, Entry)>())
     }
 
@@ -344,7 +419,11 @@ impl SymbolEntries {
     pub(super) fn recounted_totals(&self) -> (usize, u64) {
         let entries = || self.below.values().chain(self.outside.values());
         (
-            entries().map(|entry| entry.content.symbols.len()).sum(),
+            entries()
+                .map(|entry| &entry.content)
+                .chain(self.settled.iter().map(|(_, _, content)| content))
+                .map(|content| content.symbols.len())
+                .sum(),
             entries().map(Entry::bytes).sum::<u64>()
                 + self
                     .outside
@@ -358,7 +437,11 @@ impl SymbolEntries {
     /// The names of the files below the root, in path order.
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn names(&self) -> Vec<PathName> {
-        let mut names = self.below.keys().cloned().collect::<Vec<_>>();
+        let settled = self.settled.iter().map(|(name, ..)| name);
+        let mut names = settled
+            .chain(self.below.keys())
+            .cloned()
+            .collect::<Vec<_>>();
         names.sort_unstable();
         names
     }
@@ -387,6 +470,9 @@ fn joined(relative: &Path) -> Cow<'_, [u8]> {
     }
     Cow::Owned(joined)
 }
+
+#[cfg(test)]
+mod settled_tests;
 
 #[cfg(test)]
 mod tests {

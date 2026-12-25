@@ -63,6 +63,10 @@ pub(super) fn process_owners(blocks_in_use: Option<u64>) -> (Value, u64) {
             aft_index::data_layer::owner_memory::path_names_memory(),
         ),
         (
+            "file_lists",
+            aft_index::data_layer::owner_memory::file_lists_memory(),
+        ),
+        (
             "vector_indexes",
             aft_index::data_layer::owner_memory::vector_indexes_memory(),
         ),

@@ -1,5 +1,6 @@
-//! What call-graph engines read of a file from the stored graph, held once
-//! for every engine of the process that reads the same.
+//! What call-graph engines read of a file from the stored graph or work out
+//! from it, held once for every engine of the process that needs the same
+//! value.
 //!
 //! Most worktrees of a repository store the same facts about most files, and
 //! an engine keeps what it computed from them for as long as it lives. The
@@ -8,8 +9,8 @@
 //! same key takes that one instead of reading and computing it again. The
 //! list holds nothing: a value goes with the last engine that keeps it.
 //!
-//! Two kinds of values are shared, each under a key that names everything it
-//! depends on:
+//! Three kinds of values are shared. Two are listed under a key that names
+//! everything they depend on, so an engine finds one before it computes it:
 //!
 //! - a file's parse, under its record's key: the content, the language with
 //!   its grammar's version, and the extractor's version;
@@ -17,6 +18,12 @@
 //!   path, and the bytes of the file's resolution in this checkout. Checkouts
 //!   that hold the same content but resolved it differently have different
 //!   fragments, and don't share.
+//!
+//! The third is a file's bound surface: its symbols, exports and modules, with
+//! the files those lead to in its checkout. An engine binds each file itself,
+//! then lists the surface under a hash of its content and compares it with the
+//! one already listed there. Only an equal one replaces it, so nothing has to
+//! prove which other files a surface depends on.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -28,10 +35,13 @@ use aft_store::heap::{hash_table_bytes, HeapBytes, Seen};
 
 use super::callgraph::SiteFile;
 use crate::callgraph_store::join::ParseBlob;
+use crate::callgraph_store::DbFileIndex;
 use crate::memory::MemoryEstimate;
 
 static PARSES: LazyLock<Shared<RecordKey, ParseBlob>> = LazyLock::new(Shared::new);
 static SITE_FILES: LazyLock<Shared<FragmentKey, SiteFile>> = LazyLock::new(Shared::new);
+
+static SURFACES: LazyLock<Shared<u64, DbFileIndex>> = LazyLock::new(Shared::new);
 
 /// Parses read from stored records.
 pub(super) fn parses() -> &'static Shared<RecordKey, ParseBlob> {
@@ -41,6 +51,28 @@ pub(super) fn parses() -> &'static Shared<RecordKey, ParseBlob> {
 /// Method-call inputs computed from a stored parse and its stored resolution.
 pub(super) fn site_files() -> &'static Shared<FragmentKey, SiteFile> {
     &SITE_FILES
+}
+
+/// The surface to keep for `surface`: an equal one that some engine holds, or
+/// `surface` itself. Also whether the kept one is listed, and so counted once
+/// for all its holders. `bytes` are its bytes, its own allocation included.
+pub(super) fn keep_surface(surface: Arc<DbFileIndex>, bytes: usize) -> (Arc<DbFileIndex>, bool) {
+    SURFACES.keep_equal(surface.fingerprint(), surface, bytes)
+}
+
+/// The bytes of every value some engine holds, each counted once. Waits for
+/// the lists, each held for as long as a walk over it takes.
+pub(super) fn held_bytes() -> u64 {
+    let bytes = PARSES.bytes() + SITE_FILES.bytes() + SURFACES.bytes();
+    u64::try_from(bytes).unwrap_or(u64::MAX)
+}
+
+/// Frees what is left of the values nobody holds any more. A listed value's
+/// own allocation stays until then, only what it pointed to goes at once.
+pub(super) fn sweep() {
+    PARSES.lock().sweep();
+    SITE_FILES.lock().sweep();
+    SURFACES.lock().sweep();
 }
 
 /// A list with fewer entries than this is not swept.
@@ -56,6 +88,26 @@ struct State<K, V> {
     slots: HashMap<K, Slot<V>>,
     /// How many slots the last sweep left.
     swept: usize,
+}
+
+impl<K: Eq + Hash, V> State<K, V> {
+    fn sweep(&mut self) {
+        self.slots.retain(|_, slot| slot.value.strong_count() > 0);
+        self.swept = self.slots.len();
+        self.slots.shrink_to(2 * self.swept.max(SWEEP_FLOOR));
+    }
+
+    /// How many values are held, and their bytes with the list's.
+    fn held(&self) -> (usize, usize) {
+        let table = hash_table_bytes(self.slots.capacity(), size_of::<(K, Slot<V>)>());
+        let live = self
+            .slots
+            .values()
+            .filter(|slot| slot.value.strong_count() > 0);
+        live.fold((0, table), |(values, bytes), slot| {
+            (values + 1, bytes + slot.bytes)
+        })
+    }
 }
 
 /// Values some engine holds now, by the key of what they were computed from.
@@ -82,6 +134,11 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
     /// to keep: the one another engine listed meanwhile, if there is one.
     pub(super) fn keep(&self, key: K, value: Arc<V>) -> Arc<V> {
         let bytes = value.heap_bytes(&mut Seen::new());
+        self.list(key, value, bytes)
+    }
+
+    /// [`Self::keep`] for a value of `bytes`.
+    fn list(&self, key: K, value: Arc<V>, bytes: usize) -> Arc<V> {
         let mut state = self.lock();
         if let Some(listed) = state.slots.get(&key).and_then(|slot| slot.value.upgrade()) {
             return listed;
@@ -89,10 +146,7 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
         // A slot whose value is gone still holds the value's allocation, so
         // they are cleared before there are more of them than of the others.
         if state.slots.len() >= 2 * state.swept.max(SWEEP_FLOOR) {
-            state.slots.retain(|_, slot| slot.value.strong_count() > 0);
-            state.swept = state.slots.len();
-            let room = 2 * state.swept.max(SWEEP_FLOOR);
-            state.slots.shrink_to(room);
+            state.sweep();
         }
         let slot = Slot {
             value: Arc::downgrade(&value),
@@ -100,6 +154,25 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
         };
         state.slots.insert(key, slot);
         value
+    }
+
+    /// [`Self::keep`] for a `key` that different values can have: the listed
+    /// value is taken only if it equals `value`. Also returns whether the
+    /// value to keep is the listed one.
+    fn keep_equal(&self, key: K, value: Arc<V>, bytes: usize) -> (Arc<V>, bool)
+    where
+        V: PartialEq,
+    {
+        let listed = self.list(key, Arc::clone(&value), bytes);
+        if Arc::ptr_eq(&listed, &value) || *listed == *value {
+            (listed, true)
+        } else {
+            (value, false)
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.lock().held().1
     }
 
     /// How many values are held, their bytes and the list's. `None` while
@@ -110,27 +183,21 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let table = hash_table_bytes(state.slots.capacity(), size_of::<(K, Slot<V>)>());
-        let live = state
-            .slots
-            .values()
-            .filter(|slot| slot.value.strong_count() > 0);
-        Some(live.fold((0, table), |(files, bytes), slot| {
-            (files + 1, bytes + slot.bytes)
-        }))
+        Some(state.held())
     }
 }
 
 /// What the shared values take, for the memory census. Never waits.
 pub(super) fn memory() -> MemoryEstimate {
-    let (parses, sites) = (PARSES.memory(), SITE_FILES.memory());
-    if parses.is_none() && sites.is_none() {
+    let (parses, sites, surfaces) = (PARSES.memory(), SITE_FILES.memory(), SURFACES.memory());
+    if parses.is_none() && sites.is_none() && surfaces.is_none() {
         return MemoryEstimate::busy();
     }
-    let busy = parses.is_none() || sites.is_none();
+    let busy = parses.is_none() || sites.is_none() || surfaces.is_none();
     let (parses, parse_bytes) = parses.unwrap_or_default();
     let (sites, site_bytes) = sites.unwrap_or_default();
-    let bytes = u64::try_from(parse_bytes + site_bytes).unwrap_or(u64::MAX);
+    let (surfaces, surface_bytes) = surfaces.unwrap_or_default();
+    let bytes = u64::try_from(parse_bytes + site_bytes + surface_bytes).unwrap_or(u64::MAX);
     let memory = if busy {
         MemoryEstimate::partial(bytes).gap("files_busy")
     } else {
@@ -141,6 +208,8 @@ pub(super) fn memory() -> MemoryEstimate {
         .count("parse_bytes", parse_bytes)
         .count("method_call_inputs", sites)
         .count("method_call_input_bytes", site_bytes)
+        .count("surfaces", surfaces)
+        .count("surface_bytes", surface_bytes)
 }
 
 #[cfg(test)]
@@ -172,5 +241,25 @@ mod tests {
         let busy = shared.lock();
         assert!(shared.memory().is_none(), "the census never waits");
         drop(busy);
+        shared.lock().sweep();
+        assert_eq!(shared.lock().slots.len(), held.len());
+    }
+
+    #[test]
+    fn a_value_is_taken_for_another_only_if_it_is_equal() {
+        let shared = Shared::<u32, String>::new();
+        let keep = |text: &str| shared.keep_equal(1, Arc::new(text.to_string()), 100);
+        let (first, listed) = keep("one");
+        assert!(listed);
+        let (equal, listed) = keep("one");
+        assert!(listed && Arc::ptr_eq(&first, &equal));
+        // Another value with the same key stays its engine's own.
+        let (other, listed) = keep("two");
+        assert_eq!((other.as_str(), listed), ("two", false));
+        let table = shared.memory().unwrap().1 - 100;
+        assert_eq!(shared.bytes(), table + 100, "held twice, counted once");
+        drop((first, equal));
+        assert_eq!(shared.bytes(), table);
+        assert!(keep("two").1, "the key is free again");
     }
 }

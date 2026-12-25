@@ -921,6 +921,14 @@ impl LiveCheckout {
         self.bound = BindCache::surfaces();
     }
 
+    #[cfg(test)]
+    pub(crate) fn surface_for_test(
+        &self,
+        path: &str,
+    ) -> Option<Arc<crate::callgraph_store::DbFileIndex>> {
+        Some(Arc::clone(&self.bound.get(path)?.surface))
+    }
+
     /// The files held bound, and those held with their binding.
     #[cfg(test)]
     pub(crate) fn bound_files_for_test(&self) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -1662,9 +1670,9 @@ impl LiveCheckout {
             + part!(resolved, "engine / resolutions")
             + part!(calls, "engine / method calls")
             + part!(reverse, "engine / reverse inputs");
-        // The owner's figure is what the engines' budget charges: everything
-        // the engine reaches, shared with others or not.
-        if !seen.leaves_out_process_shared() {
+        // The owner's figure is what the engines' budget charges to this
+        // engine: what the process counts once for all of them is left out.
+        if seen.leaves_out_process_shared() {
             self.owner
                 .set_bytes((size_of::<Self>() + state + rest) as u64);
         }

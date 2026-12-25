@@ -1293,9 +1293,13 @@ struct BoundSet {
     /// second-chance sweep visits them; empty when unbounded.
     limit: Option<usize>,
     order: std::collections::VecDeque<String>,
-    /// Bound files and their map keys. The bounded cache uses the same count
-    /// for its limit, without charging for the table or sweep queue.
+    /// Bound files and their map keys, without what `shared` counts. The
+    /// bounded cache uses the same count for its limit, without charging for
+    /// the table or sweep queue.
     held: usize,
+    /// The surfaces the process counts once for all the engines that hold them
+    /// (see [`super::shared_files`]).
+    shared: usize,
     /// Heap bytes of the sweep queue's path strings, including stale paths
     /// that still wait for the sweep after an explicit removal.
     order_path_bytes: usize,
@@ -1307,21 +1311,32 @@ struct BoundSet {
 #[derive(Debug)]
 struct BoundEntry {
     bound: Arc<BoundFile>,
-    /// Heap bytes of the binding and its map key (a right-sized path clone).
+    /// Heap bytes of the binding and its map key (a right-sized path clone),
+    /// without a surface that `shared` counts.
     bytes: usize,
+    /// Heap bytes of the surface, when the process counts it once.
+    shared: usize,
     /// Read since the sweep last passed it.
     used: std::sync::atomic::AtomicBool,
 }
 
 impl BoundEntry {
-    fn new(path: &str, bound: BoundFile) -> Self {
-        let bound = Arc::new(bound);
+    /// An entry whose surface is shared with the engines that have an equal
+    /// one, if `share` says so.
+    fn new(path: &str, mut bound: BoundFile, share: bool) -> Self {
         // The binding and its surface are created for this cache entry. No
         // other field of the checkout retains either allocation.
-        let bytes = aft_store::heap::heap_bytes_of(&bound) + path.len();
+        let surface = aft_store::heap::heap_bytes_of(&bound.surface);
+        let mut listed = false;
+        if share {
+            (bound.surface, listed) = super::shared_files::keep_surface(bound.surface, surface);
+        }
+        let shared = if listed { surface } else { 0 };
+        let bound = Arc::new(bound);
         Self {
+            bytes: aft_store::heap::heap_bytes_of(&bound).saturating_sub(shared) + path.len(),
             bound,
-            bytes,
+            shared,
             used: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1330,8 +1345,10 @@ impl BoundEntry {
 impl BoundSet {
     fn insert(&mut self, path: String, entry: BoundEntry) {
         let bytes = entry.bytes;
+        self.shared += entry.shared;
         if let Some(old) = self.map.insert(path.clone(), entry) {
             self.held -= old.bytes;
+            self.shared -= old.shared;
         } else if self.limit.is_some() {
             self.order_path_bytes += path.capacity();
             self.order.push_back(path);
@@ -1362,6 +1379,7 @@ impl BoundSet {
             self.order_path_bytes -= path.capacity();
             let entry = self.map.remove(&path).expect("found above");
             self.held -= entry.bytes;
+            self.shared -= entry.shared;
             self.evicted += 1;
         }
     }
@@ -1369,13 +1387,20 @@ impl BoundSet {
     fn remove(&mut self, path: &str) {
         if let Some(entry) = self.map.remove(path) {
             self.held -= entry.bytes;
+            self.shared -= entry.shared;
         }
     }
 }
 
 impl aft_store::heap::HeapBytes for BoundSet {
-    fn heap_bytes(&self, _seen: &mut aft_store::heap::Seen) -> usize {
+    fn heap_bytes(&self, seen: &mut aft_store::heap::Seen) -> usize {
+        let shared = if seen.leaves_out_process_shared() {
+            0
+        } else {
+            self.shared
+        };
         self.held
+            + shared
             + self.map.len() * std::mem::size_of::<(String, BoundEntry)>()
             + self.order.capacity() * std::mem::size_of::<String>()
             + self.order_path_bytes
@@ -1512,7 +1537,8 @@ impl BindCache {
     /// read only when the file itself is resolved or bound again, and took
     /// about two thirds of the cache. So they are kept only for files given
     /// to [`Self::set`], and an update binds a file again for its binding
-    /// when it needs one that was not kept.
+    /// when it needs one that was not kept. A surface equal to one another
+    /// engine holds is that one (see [`super::shared_files::keep_surface`]).
     pub(crate) fn surfaces() -> Self {
         Self {
             surfaces: true,
@@ -1548,7 +1574,7 @@ impl BindCache {
 
     /// Records `bound` as `path`'s binding, replacing any earlier one.
     pub(crate) fn set(&self, path: String, bound: BoundFile) -> Arc<BoundFile> {
-        let entry = BoundEntry::new(&path, bound);
+        let entry = BoundEntry::new(&path, bound, self.surfaces);
         let bound = Arc::clone(&entry.bound);
         self.files
             .lock()
@@ -1563,7 +1589,7 @@ impl BindCache {
         if self.surfaces {
             bound.binding = None;
         }
-        let new = BoundEntry::new(path, bound);
+        let new = BoundEntry::new(path, bound, self.surfaces);
         let mut files = self.files.lock().expect("no panics while holding it");
         if let Some(entry) = files.map.get(path) {
             return Arc::clone(&entry.bound);
