@@ -309,6 +309,7 @@ pub(crate) fn collect_facts_with_cache(
     let mut facts = Vec::with_capacity(files.len());
     let mut stamps = BTreeMap::new();
     let progress = crate::tool_progress::FileProgress::current();
+    let _work = aft_base::call_places::project_work(&project_root).enter();
 
     for (idx, path) in files.iter().enumerate() {
         if crate::inspect::scanners::source_text::graph_source_excluded(&project_root, path) {

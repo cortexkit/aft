@@ -5599,7 +5599,9 @@ impl SemanticIndex {
         }
         let collect_started = Instant::now();
         let progress = crate::cold_build_limiter::progress::counter();
+        let work = aft_base::call_places::project_work(project_root);
         let collect_one = |file: &Path, sched: Duration| {
+            let _work = work.enter();
             let mut phases = SemanticCollectPhaseTimings {
                 sched,
                 ..SemanticCollectPhaseTimings::default()
@@ -5649,10 +5651,8 @@ impl SemanticIndex {
             }
         }
 
-        let collect_ms = collect_started
-            .elapsed()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let elapsed = collect_started.elapsed();
+        let collect_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         crate::logging::note_semantic_collect(chunks.len(), file_metadata.len(), collect_ms);
         slog_info!(
             "semantic collect: {} chunks from {} files in {} ms",

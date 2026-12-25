@@ -128,7 +128,9 @@ fn run_on_pool(
     tx: Sender<InspectResult>,
     worker: DeadlineWorker,
 ) {
+    let work = aft_base::call_places::project_work(&job.project_root);
     pool.spawn_fifo(move || {
+        let _work = work.enter();
         let started = Instant::now();
         let panic_job = job.clone();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

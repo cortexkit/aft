@@ -1771,6 +1771,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
             let _read_deny = ctx.read_deny_guard();
             let _shares = ctx.network_share_guard(&request_id_for_force);
             let _own_workspace = ctx.own_workspace_guard();
+            let _judged = ctx.judged_call_guard(matches!(bind_trust, BindTrust::Untrusted));
             // A search is the only call of a confined session that is deferred.
             // It gets the same path checks as a call that is not.
             let admission = if bare_name_for_run == "search" {

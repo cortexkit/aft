@@ -337,6 +337,13 @@ impl PinnedDir {
         Self::open_with_access(path, false)
     }
 
+    /// Open a folder that may be used but not listed. On Linux the handle works
+    /// for the calls that take a folder's descriptor, and for nothing else.
+    #[cfg(unix)]
+    pub(crate) fn open_for_names(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, true)
+    }
+
     fn open_with_access(path: &Path, _traversal_only: bool) -> io::Result<Self> {
         #[cfg(any(test, feature = "test-support"))]
         work_counts::record_open();

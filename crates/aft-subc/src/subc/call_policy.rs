@@ -42,6 +42,7 @@ pub fn with_tool_call_policy<T, R>(
     let _own_workspace = ctx.own_workspace_guard();
     let _grants =
         crate::access_policy::scope_grants_guard(access_grants::scope_grants_denial(identity));
+    let _judged = ctx.judged_call_guard(matches!(trust, BindTrust::Untrusted));
     let _head = head_scope_guard(identity, trust);
     crate::access_policy::with_scope(Some(access_grants::policy_scope_key(identity)), || {
         let run = || {

@@ -28,6 +28,7 @@ thread_local! {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            judged: None,
             network_shares: None,
         })
     };
@@ -52,6 +53,8 @@ pub struct Fence {
     own_workspace: Option<AgentWorkspace>,
     /// The paths `sandbox.read_deny` keeps out of this call's results.
     read_deny: Option<ReadDeny>,
+    /// What this call's path checks decided, for the files it opens.
+    judged: Option<Arc<crate::judged_call::JudgedCall>>,
     /// The network shares this call may touch.
     network_shares: Option<Allowance>,
 }
@@ -72,6 +75,11 @@ impl PartialEq for Fence {
             && self.network_shares == other.network_shares
             && self.floor_filter_root == other.floor_filter_root
             && match (&self.floor_omissions, &other.floor_omissions) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.judged, &other.judged) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
@@ -232,6 +240,7 @@ mod ignore_probe_tests {
             close_cortexkit_data: false,
             own_workspace: None,
             read_deny: None,
+            judged: None,
             network_shares: None,
         };
         let detached = original.clone().without_floor_disclosure();
@@ -444,6 +453,15 @@ fn replace_fence(fence: Fence) -> Fence {
         let check = ReadCheck::of(&fence);
         Arc::new(move |path: &Path| !check.refuses(path)) as aft_base::confined_read::Admits
     }));
+    // Work for a project without a call has a judge that no fence knows.
+    if fence.judged.is_some() || FENCE.with(|current| current.borrow().judged.is_some()) {
+        aft_base::call_places::replace_current(
+            fence
+                .judged
+                .clone()
+                .map(|judged| judged as Arc<dyn aft_base::call_places::CallPlaces>),
+        );
+    }
     let own_workspace = replace_own_agent_workspace(fence.own_workspace.clone());
     let mut previous = FENCE.with(|current| current.replace(fence));
     previous.own_workspace = own_workspace;
@@ -511,6 +529,68 @@ pub fn own_workspace_guard(own: Option<AgentWorkspace>) -> Option<OwnWorkspaceGu
     Some(OwnWorkspaceGuard {
         _fence: FenceScope::enter(fence),
     })
+}
+
+/// Ends the record of a call's path checks when dropped.
+#[doc(hidden)]
+pub struct JudgedCallGuard {
+    _fence: FenceScope,
+}
+
+/// Remember what the path checks of the call on this thread decide, until the
+/// guard is dropped. The files that the call opens afterwards, here and on the
+/// threads that work for it, are compared with that. `project` builds the
+/// policy for names that no check saw. Only the entry points of a call use this.
+#[doc(hidden)]
+#[must_use]
+pub fn judged_call_guard(
+    project: impl FnOnce() -> crate::access_policy::AccessPolicy + Send + 'static,
+) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::new(project))
+}
+
+/// The same for a call that is confined to the roots of `policy`, which judges
+/// its paths. What an earlier record of the call allowed ends here.
+#[doc(hidden)]
+#[must_use]
+pub fn confined_judged_call_guard(policy: crate::access_policy::AccessPolicy) -> JudgedCallGuard {
+    enter_judged_call(crate::judged_call::JudgedCall::confined(policy))
+}
+
+fn enter_judged_call(judged: crate::judged_call::JudgedCall) -> JudgedCallGuard {
+    let mut fence = capture();
+    fence.judged = Some(Arc::new(judged));
+    JudgedCallGuard {
+        _fence: FenceScope::enter(fence),
+    }
+}
+
+/// Keep the record of a call, which [`judged_call`] gave on the call's own
+/// thread, on a thread that works for it.
+#[doc(hidden)]
+#[must_use]
+pub fn carry_judged_call(
+    judged: Option<Arc<crate::judged_call::JudgedCall>>,
+) -> Option<JudgedCallGuard> {
+    let judged = judged?;
+    let mut fence = capture();
+    if fence
+        .judged
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &judged))
+    {
+        return None;
+    }
+    fence.judged = Some(judged);
+    Some(JudgedCallGuard {
+        _fence: FenceScope::enter(fence),
+    })
+}
+
+/// The record that [`judged_call_guard`] started for the call on this thread.
+#[doc(hidden)]
+pub fn judged_call() -> Option<Arc<crate::judged_call::JudgedCall>> {
+    FENCE.with(|fence| fence.borrow().judged.clone())
 }
 
 /// Restores the thread's earlier denied paths when dropped.

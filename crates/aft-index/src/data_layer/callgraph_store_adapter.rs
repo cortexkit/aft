@@ -2064,7 +2064,7 @@ impl TraceFileFacts {
         if let Some(cached) = self.files.borrow().get(file) {
             return Ok(cached.clone());
         }
-        let source = std::fs::read_to_string(file)?;
+        let source = aft_base::call_places::read_to_string(file)?;
         let parsed = match detect_language_from_source(file, &source).or_else(|| {
             crate::parser::dynamic_language_for_extension(file, cfg!(feature = "wasm-grammars"))
         }) {
@@ -4040,7 +4040,7 @@ fn file_matches_store(
 fn read_source_lines_at(path: &Path, wanted: &BTreeSet<usize>) -> Option<HashMap<usize, String>> {
     use std::io::BufRead;
     let last = *wanted.last()?;
-    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let reader = std::io::BufReader::new(aft_base::call_places::open(path).ok()?);
     let mut lines = HashMap::with_capacity(wanted.len());
     for (index, line) in reader.lines().enumerate() {
         if index > last {

@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use aft_base::held_entry::{EntryKind, HeldEntry};
 use serde::{Deserialize, Serialize};
 
+use crate::backup::restore_files::rollback_created_dirs;
 use crate::backup::{hash_session, BackupStore, CapturedRegularFile, DiskFileVersion};
 use crate::error::AftError;
 use crate::fs_lock;
@@ -2362,7 +2364,10 @@ fn remove_checkpoint_blob(path: &Path) -> io::Result<()> {
             "injected checkpoint blob deletion failure",
         ));
     }
-    remove_file_if_exists(path)
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn save_checkpoint_meta(dir: &Path, meta: &DiskCheckpointMeta) -> io::Result<()> {
@@ -2767,12 +2772,15 @@ fn write_restored_file(
     snapshot: &CheckpointFile,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<(), AftError> {
-    create_parent_dirs(path, created_dirs)?;
+    let entry = HeldEntry::with_folders(path, created_dirs).map_err(|error| AftError::IoError {
+        path: path.parent().unwrap_or(path).display().to_string(),
+        message: format!("failed to create checkpoint restore parent directories: {error}"),
+    })?;
 
     match &snapshot.kind {
         CheckpointFileKind::Regular { bytes } => {
-            if path_is_symlink(path) {
-                remove_file_if_exists(path).map_err(|error| AftError::IoError {
+            if matches!(entry.kind(), Ok(Some(EntryKind::Link))) {
+                remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                     path: path.display().to_string(),
                     message: format!("failed to replace symlink with regular file: {error}"),
                 })?;
@@ -2794,7 +2802,7 @@ fn write_restored_file(
             }
             #[cfg(not(unix))]
             if let Some(metadata) = &snapshot.metadata {
-                fs::set_permissions(path, metadata.permissions()).map_err(|error| {
+                fs::set_permissions(entry.location(), metadata.permissions()).map_err(|error| {
                     AftError::IoError {
                         path: path.display().to_string(),
                         message: format!("failed to restore checkpoint file permissions: {error}"),
@@ -2807,96 +2815,33 @@ fn write_restored_file(
             target,
             target_is_dir,
         } => {
-            remove_file_if_exists(path).map_err(|error| AftError::IoError {
+            remove_entry_if_exists(&entry).map_err(|error| AftError::IoError {
                 path: path.display().to_string(),
                 message: format!("failed to replace file with checkpoint symlink: {error}"),
             })?;
-            create_symlink(target, path, *target_is_dir).map_err(|error| AftError::IoError {
-                path: path.display().to_string(),
-                message: format!("failed to restore checkpoint symlink: {error}"),
-            })
+            entry
+                .create_link(target, *target_is_dir)
+                .map_err(|error| AftError::IoError {
+                    path: path.display().to_string(),
+                    message: format!("failed to restore checkpoint symlink: {error}"),
+                })
         }
     }
 }
 
-fn create_parent_dirs(path: &Path, created_dirs: &mut Vec<PathBuf>) -> Result<(), AftError> {
-    if let Some(parent) = path.parent() {
-        let missing_dirs = missing_parent_dirs(parent);
-        fs::create_dir_all(parent).map_err(|error| AftError::IoError {
-            path: parent.display().to_string(),
-            message: format!("failed to create checkpoint restore parent directories: {error}"),
-        })?;
-        created_dirs.extend(missing_dirs);
-    }
-    Ok(())
-}
-
-fn path_is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 fn remove_file_if_exists(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
+    match HeldEntry::of(path) {
+        Ok(entry) => remove_entry_if_exists(&entry),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-#[cfg(unix)]
-fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> io::Result<()> {
-    let _ = target_is_dir;
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn create_symlink(target: &Path, link: &Path, target_is_dir: bool) -> io::Result<()> {
-    if target_is_dir {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
+fn remove_entry_if_exists(entry: &HeldEntry) -> io::Result<()> {
+    match entry.remove_file() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn create_symlink(_target: &Path, _link: &Path, _target_is_dir: bool) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "checkpoint symlink restore is unsupported on this platform",
-    ))
-}
-
-fn missing_parent_dirs(parent: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let mut current = Some(parent);
-
-    while let Some(dir) = current {
-        if dir.as_os_str().is_empty() || dir.exists() {
-            break;
-        }
-        dirs.push(dir.to_path_buf());
-        current = dir.parent();
-    }
-
-    dirs
-}
-
-fn rollback_created_dirs(dirs: &[PathBuf]) -> bool {
-    let mut dirs = dirs.to_vec();
-    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    dirs.dedup();
-
-    let mut ok = true;
-    for dir in dirs {
-        match std::fs::remove_dir(&dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => ok = false,
-        }
-    }
-    ok
 }
 
 /// Remove one project scope directory without ever deleting its contents.

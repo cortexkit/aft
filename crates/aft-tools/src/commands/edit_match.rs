@@ -7,6 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use aft_base::call_places;
+use aft_base::held_entry::HeldEntry;
+
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -211,7 +214,7 @@ fn handle_append_with_open(
         }
 
         let before_content = if existed {
-            std::fs::read_to_string(path.as_path()).unwrap_or_default()
+            call_places::read_to_string(path.as_path()).unwrap_or_default()
         } else {
             String::new()
         };
@@ -252,7 +255,7 @@ fn handle_append_with_open(
     if create_dirs {
         if let Some(parent) = path.parent() {
             if !parent.exists() {
-                if let Err(error) = std::fs::create_dir_all(parent) {
+                if let Err(error) = HeldEntry::create_folders_above(path.as_path()) {
                     return Response::error(
                         &req.id,
                         "invalid_request",
@@ -287,7 +290,7 @@ fn handle_append_with_open(
 
     // Capture the original text for the host's unified diff.
     let before_content = if existed {
-        std::fs::read_to_string(path.as_path()).unwrap_or_default()
+        call_places::read_to_string(path.as_path()).unwrap_or_default()
     } else {
         String::new()
     };
@@ -398,12 +401,9 @@ fn handle_append_with_open(
     #[cfg(unix)]
     if !existed {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = if crate::context::confinement::remote_mutation() {
-            edit::remote_links::check_open(&file_handle, path.as_path())
-                .and_then(|()| file_handle.set_permissions(std::fs::Permissions::from_mode(0o644)))
-        } else {
-            std::fs::set_permissions(path.as_path(), std::fs::Permissions::from_mode(0o644))
-        } {
+        if let Err(error) = edit::remote_links::check_open(&file_handle, path.as_path())
+            .and_then(|()| file_handle.set_permissions(std::fs::Permissions::from_mode(0o644)))
+        {
             warnings.push(format!(
                 "Append wrote {} bytes to {}, but setting permissions failed: {}. Do not retry the append.",
                 bytes_written, file, error,
@@ -413,7 +413,7 @@ fn handle_append_with_open(
 
     drop(file_handle);
     // Read under the lock, so the formatter gets exactly what this append left.
-    let written_bytes = std::fs::read(path.as_path()).unwrap_or_default();
+    let written_bytes = call_places::read(path.as_path()).unwrap_or_default();
     drop(file_locks);
 
     // Appended text is formatted like any other edit. The call skips formatting
@@ -439,7 +439,7 @@ fn handle_append_with_open(
     // on disk. Reading once and reusing for LSP + diff also avoids a TOCTOU
     // window where the formatter could rewrite the file between reads.
     let deleted = format_skipped_reason.as_deref() == Some("file_deleted");
-    let final_content = match std::fs::read_to_string(path.as_path()) {
+    let final_content = match call_places::read_to_string(path.as_path()) {
         Ok(content) => Some(content),
         // The reply says that the file was deleted, so it needs no warning.
         Err(_) if deleted => None,
@@ -565,21 +565,13 @@ fn handle_append_with_open(
 }
 
 fn open_append_file(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .append(true)
-        .open(path)
-    {
+    let entry = HeldEntry::for_content(path)?;
+    match entry.open_append(true) {
         Ok(file) => Ok((file, true)),
         // Read access enables verified rollback, but is not a prerequisite for
         // appending when the caller has chosen to proceed without a backup.
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map(|file| (file, false))
+            entry.open_append(false).map(|file| (file, false))
         }
         Err(error) => Err(error),
     }
@@ -994,14 +986,13 @@ fn handle_glob_edit_match_inner(
     let mut pending: Vec<PendingEdit> = Vec::new();
     let needles = line_ending_variants(match_str);
 
+    let judged = crate::context::confinement::judged_call();
     for path in &paths {
         // Floors protect content reads too. Root and write authorization belong
         // after matching, so unrelated glob candidates do not require permission.
+        let location = crate::policy_path::policy_path(path);
         if policy
-            .file_floor(
-                AccessOperation::Write,
-                &crate::policy_path::policy_path(path),
-            )
+            .file_floor(AccessOperation::Write, &location)
             .is_some()
         {
             skipped_files.push(SkippedGlobEditFile {
@@ -1010,10 +1001,13 @@ fn handle_glob_edit_match_inner(
             });
             continue;
         }
+        if let Some(judged) = &judged {
+            judged.record_candidate(path, location);
+        }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
         let read = match CapturedRegularFile::read(path) {
             Ok(Some(capture)) => Ok((capture.bytes().to_vec(), Some(capture))),
-            Ok(None) => std::fs::read(path).map(|bytes| (bytes, None)),
+            Ok(None) => call_places::read(path).map(|bytes| (bytes, None)),
             Err(error) => Err(error),
         };
         let (bytes, capture) = match read {
@@ -1330,7 +1324,7 @@ fn handle_glob_edit_match_inner(
             syntax_failures.push(file_str.clone());
         }
 
-        let markdown_advisory = if let Ok(final_content) = std::fs::read_to_string(&edit.path) {
+        let markdown_advisory = if let Ok(final_content) = call_places::read_to_string(&edit.path) {
             ctx.lsp_notify_file_changed(&edit.path, &final_content);
             edit::markdown_table_advisory(&edit.path, &final_content)
         } else {
@@ -1369,7 +1363,7 @@ fn handle_glob_edit_match_inner(
         // Re-notify LSP so any cached diagnostics for the rolled-back
         // files reflect the restored content, not the broken edits.
         for edit in &pending {
-            if let Ok(restored) = std::fs::read_to_string(&edit.path) {
+            if let Ok(restored) = call_places::read_to_string(&edit.path) {
                 ctx.lsp_notify_file_changed(&edit.path, &restored);
             }
         }
@@ -1425,7 +1419,8 @@ fn handle_glob_edit_match_inner(
     let mut budget = edit::DiffBudget::new(1);
     let mut diff = String::new();
     for edit in &pending {
-        let after = std::fs::read_to_string(&edit.path).unwrap_or_else(|_| edit.new_source.clone());
+        let after =
+            call_places::read_to_string(&edit.path).unwrap_or_else(|_| edit.new_source.clone());
         if let Some(patch) = budget.render(&edit.file_str, &edit.original_source, &after) {
             diff.push_str(&patch);
         }

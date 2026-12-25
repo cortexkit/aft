@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use aft_base::held_entry::HeldEntry;
 use rayon::prelude::*;
 
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
@@ -370,7 +371,15 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     let outcomes: Vec<_> = if lang.is_hdl() {
         scope.files.iter().map(compute).collect()
     } else {
-        scope.files.par_iter().map(compute).collect()
+        let judged = crate::context::confinement::judged_call();
+        scope
+            .files
+            .par_iter()
+            .map_init(
+                || crate::context::confinement::carry_judged_call(judged.clone()),
+                |_judged, path| compute(path),
+            )
+            .collect()
     };
 
     let mut computed = Vec::new();
@@ -583,9 +592,8 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             changes_to_apply.iter().map(|(_, path, _)| path.as_path()),
         );
         for (change, validated_path, _) in &changes_to_apply {
-            if let Err(e) = std::fs::OpenOptions::new()
-                .write(true)
-                .open(validated_path.as_path())
+            if let Err(e) = HeldEntry::for_content(validated_path.as_path())
+                .and_then(|entry| entry.open(false, true))
             {
                 ctx.backup()
                     .lock()

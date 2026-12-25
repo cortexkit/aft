@@ -85,15 +85,20 @@ fn regular_file_stat(path: &Path) -> Option<NativeStat> {
     Some(stat)
 }
 
+/// The digest of the file's content now. If it is `expected`, the content is
+/// kept for the later steps of the request. Other content is not: it could be
+/// that of another file, which now has this name.
 fn read_digest(
     path: &Path,
+    expected: &str,
     request_files: Option<&super::request_files::RequestFiles>,
 ) -> Result<String, PathBuf> {
-    read_digest_after_open(path, request_files, || {})
+    read_digest_after_open(path, expected, request_files, || {})
 }
 
 fn read_digest_after_open(
     path: &Path,
+    expected: &str,
     request_files: Option<&super::request_files::RequestFiles>,
     after_open: impl FnOnce(),
 ) -> Result<String, PathBuf> {
@@ -103,11 +108,11 @@ fn read_digest_after_open(
         return Ok(compute_content_digest(file.bytes()));
     }
     super::waits::timed(super::waits::SearchWait::FileRead, || {
-        let mut file = fs::File::open(path)?;
+        let mut file = aft_base::call_places::open(path)?;
         let (digest, bytes, stat) = digest_open_file_after_stat(&mut file, after_open)?;
         #[cfg(any(test, feature = "test-support"))]
         super::request_files::record_disk_read(path);
-        if let (Some(files), Some(bytes)) = (request_files, bytes) {
+        if let (Some(files), Some(bytes)) = (request_files, bytes.filter(|_| digest == expected)) {
             files.keep_read(path, bytes, Some(stat));
         }
         Ok(digest)
@@ -227,7 +232,7 @@ pub fn compute_content_digest(bytes: &[u8]) -> String {
 
 /// Compute content digest for a file on disk.
 pub fn compute_file_content_digest(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
+    let mut file = aft_base::call_places::open(path).ok()?;
     digest_open_file(&mut file)
         .ok()
         .map(|(digest, _, _)| digest)
@@ -315,6 +320,56 @@ fn stage2_streamed_digest_matches_whole_bytes_without_retaining_large_input() {
 
 #[cfg(test)]
 #[test]
+fn only_the_content_that_was_remembered_is_kept_for_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("file.py");
+    fs::write(&path, "changed").unwrap();
+    for (expected, is_kept) in [("before", false), ("changed", true)] {
+        let expected = compute_content_digest(expected.as_bytes());
+        let guard = super::request_files::install();
+        let checked = ExactMemoStore::new().check_file_digest(&path, &expected);
+        assert_eq!(checked.is_ok(), is_kept);
+        assert_eq!(guard.files().kept(&path).is_some(), is_kept);
+
+        let files = super::request_files::RequestFiles::default();
+        read_digest(&path, &expected, Some(&files)).unwrap();
+        assert_eq!(files.kept(&path).is_some(), is_kept);
+    }
+}
+
+/// The replaced file even has the content that the search remembers, so only
+/// where it is can tell.
+#[cfg(all(test, unix))]
+#[test]
+fn a_replaced_folder_leaves_no_outside_file_in_the_request() {
+    for text in ["inside", "SECRET"] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        for (folder, text) in [(root.join("folder"), "inside"), (outside.clone(), text)] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("file.py"), text).unwrap();
+        }
+        let path = root.join("folder/file.py");
+        let expected = compute_content_digest(b"inside");
+        let guard = super::request_files::install();
+        let _work = aft_base::call_places::project_work(&root).enter();
+        let replace = || {
+            fs::rename(root.join("folder"), base.join("kept")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("folder")).unwrap();
+        };
+        let memo = ExactMemoStore::new();
+        let checked = memo.check_file_digest_with_read_hooks(&path, &expected, replace, || {});
+        assert!(checked.is_err());
+        assert!(guard.files().kept(&path).is_none());
+        assert!(read_digest(&path, &expected, Some(&guard.files())).is_err());
+        assert!(guard.files().kept(&path).is_none());
+        assert_eq!(compute_file_content_digest(&path), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn audit1432_digest_growth_hashes_opened_size_and_next_lookup_refreshes() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("growing.bin");
@@ -327,8 +382,10 @@ fn audit1432_digest_growth_hashes_opened_size_and_next_lookup_refreshes() {
     let memo = ExactMemoStore::new();
     memo.check_file_digest(&path, &expected_opened).unwrap();
     let first = super::request_files::RequestFiles::default();
-    let digest =
-        read_digest_after_open(&path, Some(&first), || fs::write(&path, &grown).unwrap()).unwrap();
+    let digest = read_digest_after_open(&path, &expected_opened, Some(&first), || {
+        fs::write(&path, &grown).unwrap()
+    })
+    .unwrap();
     assert_eq!(
         digest, expected_opened,
         "growth must not change the opened-size digest policy"
@@ -338,7 +395,10 @@ fn audit1432_digest_growth_hashes_opened_size_and_next_lookup_refreshes() {
         opened.len() as u64
     );
     let next = super::request_files::RequestFiles::default();
-    assert_eq!(read_digest(&path, Some(&next)).unwrap(), expected_grown);
+    assert_eq!(
+        read_digest(&path, &expected_grown, Some(&next)).unwrap(),
+        expected_grown
+    );
     assert!(memo.check_file_digest(&path, &expected_opened).is_err());
     memo.check_file_digest(&path, &expected_grown).unwrap();
 }
@@ -828,7 +888,7 @@ impl ExactMemoStore {
     ) -> Result<(), PathBuf> {
         Self::check_page_digests(page, file_digests, |path, expected| {
             let request_files = super::request_files::current();
-            if read_digest(path, request_files.as_deref())? != expected {
+            if read_digest(path, expected, request_files.as_deref())? != expected {
                 return Err(path.to_path_buf());
             }
             Ok(())
@@ -879,7 +939,7 @@ impl ExactMemoStore {
         // cannot certify unchanged content there, so always hash the bytes.
         if cfg!(windows) {
             before_read();
-            let digest = read_digest(path, request_files.as_deref())?;
+            let digest = read_digest(path, expected, request_files.as_deref())?;
             after_read();
             return if digest == expected {
                 Ok(())
@@ -908,7 +968,7 @@ impl ExactMemoStore {
         crate::search_test_counts::record_memo_file_read(path);
         before_read();
         let read_wait = super::waits::time(super::waits::SearchWait::FileRead);
-        let mut file = fs::File::open(path).map_err(|_| path.to_path_buf())?;
+        let mut file = aft_base::call_places::open(path).map_err(|_| path.to_path_buf())?;
         let opened = NativeStat::read_open_file(&file, path).ok();
         let (digest, bytes, read_stat) =
             digest_open_file(&mut file).map_err(|_| path.to_path_buf())?;
@@ -916,13 +976,13 @@ impl ExactMemoStore {
         #[cfg(any(test, feature = "test-support"))]
         super::request_files::record_disk_read(path);
         after_read();
+        if digest != expected {
+            return Err(path.to_path_buf());
+        }
         // Later phases of this request (snippets, matching lines) read the
         // same file; keep the bytes for them.
         if let (Some(files), Some(bytes)) = (&request_files, bytes) {
             files.keep_read(path, bytes, Some(read_stat));
-        }
-        if digest != expected {
-            return Err(path.to_path_buf());
         }
         if let (Some(before), Some(after)) = (before, regular_file_stat(path)) {
             // The content hash and both stamps belong to this read, not a later

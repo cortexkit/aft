@@ -846,6 +846,10 @@ pub fn handle_delete_deferred_with_restriction(
     let (tx, rx) = crate::response_finalize::pending_response_channel();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     let history = crate::backup::namespace::RequestNamespace::capture();
+    // The worker thread keeps what this call may use. Only the list of
+    // protected paths that a search left out stays behind: the code that puts
+    // it into a reply has already run by then.
+    let fence = crate::context::confinement::capture().without_floor_disclosure();
     std::thread::spawn(move || {
         let _names = reply_names.enter();
         let writer = crate::concurrent_change::WriteScope::enter(writer);
@@ -858,7 +862,9 @@ pub fn handle_delete_deferred_with_restriction(
         // Preserve the admitted no-backup decision even if a concurrent bind
         // changes the policy; this continuation must never acquire snapshots.
         let response = crate::backup::namespace::RequestNamespace::run(history, || {
-            handle_delete_file_with_skip(&request, &ctx, Some(reason))
+            crate::context::confinement::inherit(fence, || {
+                handle_delete_file_with_skip(&request, &ctx, Some(reason))
+            })
         });
         let response = crate::bounded_io::finish_response(response);
         drop(writer);

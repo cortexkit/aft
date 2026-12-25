@@ -55,6 +55,7 @@ pub mod cache_location;
 pub mod db;
 #[doc(hidden)]
 pub mod fs_lock;
+pub mod judged_call;
 pub mod local_secret;
 pub mod login_files;
 #[doc(hidden)]

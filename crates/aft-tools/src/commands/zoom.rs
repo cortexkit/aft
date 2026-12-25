@@ -1915,7 +1915,7 @@ fn zoom_one_symbol_inner(
     let resolved_file_path = std::path::Path::new(&matches[0].file);
     capture::followed_path(path, resolved_file_path);
     let resolved_source = if resolved_file_path != path {
-        std::fs::read_to_string(resolved_file_path).ok()
+        aft_base::call_places::read_to_string(resolved_file_path).ok()
     } else {
         None
     };

@@ -2,6 +2,8 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use aft_base::held_entry::HeldEntry;
+
 /// Distinguish a case alias from a separate file, including hard links and symlinks.
 pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
     source.file_name() != destination.file_name()
@@ -21,26 +23,40 @@ pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
 /// case-only rename would be a no-op on this filesystem.
 pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     aft_base::settings_approval::before_write(destination)?;
-    let temporary =
-        source.with_file_name(format!(".aft-case-rename-{}", crate::backup::new_op_id()));
-    fs::create_dir(&temporary)?;
-    let intermediate = temporary.join("file");
-    if let Err(error) = rename_noreplace(source, &intermediate) {
-        let _ = fs::remove_dir(&temporary);
-        return Err(error);
-    }
-    if let Err(error) = rename_noreplace(&intermediate, destination) {
-        if let Err(restore_error) = rename_noreplace(&intermediate, source) {
-            return Err(io::Error::other(format!(
-                "{error}; restore failed: {restore_error}; source retained at {}",
-                intermediate.display()
-            )));
+    let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
+    super::remote_links::check_entry(&source)?;
+    let temporary = source.sibling(format!(".aft-case-rename-{}", crate::backup::new_op_id()));
+    temporary.create_folder(None)?;
+    // The folder is open only inside this step: Windows does not remove an
+    // open folder.
+    let renamed = temporary.child("file").and_then(|intermediate| {
+        // On a file system without a rename that refuses to replace, this
+        // gives the file its new name first. If the old one then can't be
+        // removed, the source is still where it was.
+        if let Some(error) = source.publish_new(&intermediate)? {
+            let _ = intermediate.remove_file();
+            return Err(error);
         }
-        let _ = fs::remove_dir(&temporary);
-        return Err(error);
-    }
-    let _ = fs::remove_dir(&temporary);
-    Ok(())
+        let error = match intermediate.publish_new(&destination) {
+            Ok(None) => return Ok(()),
+            // The file has its new name, and the old one can only stay behind.
+            Ok(Some(_)) => {
+                let _ = intermediate.remove_file();
+                return Ok(());
+            }
+            Err(error) => error,
+        };
+        Err(match intermediate.publish_new(&source) {
+            Ok(_) => error,
+            Err(restore_error) => io::Error::other(format!(
+                "{error}; restore failed: {restore_error}; source retained at {}",
+                intermediate.shown().display()
+            )),
+        })
+    });
+    // This leaves a folder that still holds the source.
+    let _ = temporary.remove_folder();
+    renamed
 }
 
 pub(crate) fn restore_source(
@@ -66,94 +82,29 @@ pub(crate) fn restore_source(
     result
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Rename `source` to `destination`, in the folders that were checked for
+/// them. Fails if something stands at the destination.
 pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = |path: &Path| {
-        std::ffi::CString::new(path.as_os_str().as_bytes())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
-    };
-    let (from_dir, source, to_dir, destination) = if aft_db::read_fence::remote_mutation() {
-        let (from, source_name) = super::remote_links::pin_parent(source)?;
-        let (to, destination_name) = super::remote_links::pin_parent(destination)?;
-        super::remote_links::check_at(from.as_raw_fd(), &source_name, source)?;
-        (Some(from), source_name, Some(to), destination_name)
-    } else {
-        (None, path(source)?, None, path(destination)?)
-    };
-    let fd = |dir: &Option<crate::pinned_dir::PinnedDir>| {
-        dir.as_ref().map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd())
-    };
-    // Both names remain live through the native call. The raw Linux syscall
-    // also works when the release binary links against glibc older than 2.28.
-    #[cfg(target_os = "linux")]
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            fd(&from_dir),
-            source.as_ptr(),
-            fd(&to_dir),
-            destination.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    #[cfg(target_os = "macos")]
-    let result = if from_dir.is_some() {
-        unsafe {
-            libc::renameatx_np(
-                fd(&from_dir),
-                source.as_ptr(),
-                fd(&to_dir),
-                destination.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        }
-    } else {
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) }
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
+    super::remote_links::check_entry(&source)?;
+    source.rename_new(&destination)
 }
 
-#[cfg(windows)]
-pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    super::remote_links::check_path(source)?;
-    let path = |path: &Path| -> io::Result<Vec<u16>> {
-        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
-        if units.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "path contains NUL",
-            ));
-        }
-        units.push(0);
-        Ok(units)
-    };
-    let source = path(source)?;
-    let destination = path(destination)?;
-    // Zero flags forbid replacement and cross-volume copying.
-    let result = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileExW(
-            source.as_ptr(),
-            destination.as_ptr(),
-            0,
-        )
-    };
-    if result != 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_noreplace(_source: &Path, _destination: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "exclusive rename is unavailable",
-    ))
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn a_case_only_rename_works_without_an_exclusive_rename() {
+    use aft_base::cross_volume::NO_EXCLUSIVE_RENAME;
+    let dir = tempfile::tempdir().unwrap();
+    let (source, destination) = (dir.path().join("readme.md"), dir.path().join("README.md"));
+    fs::write(&source, "text").unwrap();
+    NO_EXCLUSIVE_RENAME.set(true);
+    let renamed = rename(&source, &destination);
+    NO_EXCLUSIVE_RENAME.set(false);
+    renamed.unwrap();
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["README.md"]);
+    assert_eq!(fs::read_to_string(&destination).unwrap(), "text");
 }

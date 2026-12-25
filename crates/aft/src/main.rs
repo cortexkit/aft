@@ -11,6 +11,8 @@ mod standalone_input;
 
 #[cfg(test)]
 mod backup_bookkeeping_dispatch_tests;
+#[cfg(all(test, unix))]
+mod judged_request_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod network_share_matrix_tests;
 
@@ -1876,6 +1878,7 @@ fn dispatch_on_route(req: RawRequest, ctx: &AppContext) -> Response {
     let _read_deny = ctx.read_deny_guard();
     let _shares = ctx.network_share_guard(&req.id);
     let _own_workspace = ctx.own_workspace_guard();
+    let _judged = ctx.judged_request_guard();
     let wraps_tool = req.command == "tool_call";
     let mut response =
         aft::context::confinement::with_closed_cortexkit_data(close_data_walks, || {
@@ -2271,6 +2274,12 @@ fn dispatch_outcome_on_route(req: RawRequest, ctx: &Arc<AppContext>) -> Dispatch
     // below, and every worker thread a deferred handler starts, uses this
     // snapshot even if a live config reload publishes while it runs.
     let _config_pin = ctx.pin_config();
+    // Some requests below are answered without `dispatch`, or hand what is
+    // installed here on to their worker thread.
+    let _read_deny = ctx.read_deny_guard();
+    let _shares = ctx.network_share_guard(&req.id);
+    let _own_workspace = ctx.own_workspace_guard();
+    let _judged = ctx.judged_request_guard();
     aft::commands::tool_call::register_dispatch(dispatch);
     if is_semantic_search_request(&req)
         || req.command == "grep"

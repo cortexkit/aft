@@ -386,7 +386,7 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
     // cwd, missing the stack and reporting a false `no_undo_history`.
     let input = ctx.resolve_relative_path(Path::new(file));
     let resolved = match ctx.validate_write_location(&req.id, &input) {
-        Ok(path) => path,
+        Ok(path) => crate::backup::keys::path_on_disk(&path),
         Err(resp) => return resp,
     };
 
