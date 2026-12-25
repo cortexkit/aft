@@ -1,0 +1,1 @@
+- Many open worktrees of one repository now need less memory, because AFT keeps what is the same in all of them only once. Edits in many worktrees make AFT rebuild its call graph less often.
