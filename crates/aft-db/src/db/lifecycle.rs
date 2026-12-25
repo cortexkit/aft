@@ -634,6 +634,13 @@ impl WalHookState {
     fn bytes_for_frames(&self, frames: u64) -> u64 {
         frames.saturating_mul(self.page_size)
     }
+
+    /// Whether this connection's last commit left the WAL at or past the
+    /// threshold, with pages that it hasn't seen copied since.
+    fn checkpoint_due_at_close(&self) -> bool {
+        self.last_log_frames.load(Ordering::Relaxed) >= self.threshold_pages.load(Ordering::Relaxed)
+            && self.outstanding_frames() > 0
+    }
 }
 
 unsafe extern "C" fn tracked_wal_hook(
@@ -1168,6 +1175,10 @@ pub(crate) fn checkpoint_stats(&self) -> Arc<CheckpointStats> {
         mode: WalCheckpointMode,
         domain: WriteDomain,
     ) -> rusqlite::Result<WalCheckpointResult> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(path) = self.path() {
+            super::deferred_checkpoint::test_hooks::note_checkpoint(Path::new(path));
+        }
         if mode == WalCheckpointMode::Truncate {
             let outstanding = self.checkpoint_outstanding_frames();
             let result = self.query_wal_checkpoint(WalCheckpointMode::Truncate)?;
@@ -1225,7 +1236,13 @@ impl Drop for TrackedConnection {
             super::deferred_checkpoint::close(move || {
                 #[cfg(any(test, feature = "test-support"))]
                 let path = closing.path().map(PathBuf::from);
-                closing.checkpoint_in_background();
+                // Below the threshold, the next checkpoint or the last
+                // connection's close copies these pages together with others.
+                // A checkpoint for each short connection would flush the drive
+                // twice for a few pages.
+                if closing.wal_hook.checkpoint_due_at_close() {
+                    closing.checkpoint_in_background();
+                }
                 drop(closing);
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(path) = path {
@@ -1579,6 +1596,62 @@ mod tests {
             drop(pool);
             assert!(test_hooks::wait_closed(&path, Duration::from_secs(30)));
         }
+    }
+
+    /// Wait until every checkpoint and close queued so far has run.
+    fn drain_checkpoint_worker() {
+        let (done, finished) = std::sync::mpsc::channel();
+        super::super::deferred_checkpoint::close(move || done.send(()).unwrap());
+        finished
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+    }
+
+    #[test]
+    fn short_connections_checkpoint_only_past_the_threshold() {
+        use super::super::deferred_checkpoint::test_hooks;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aft.db");
+        let resident = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+        resident
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE payloads(payload BLOB)")
+            .unwrap();
+        let commit = |bytes: i64| {
+            let conn = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+            conn.close_in_background();
+            conn.execute("INSERT INTO payloads VALUES(zeroblob(?1))", [bytes])
+                .unwrap();
+        };
+        for _ in 0..40 {
+            commit(16);
+        }
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 0);
+
+        commit(8 * 1024 * 1024);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+
+        // Whatever is still in the log reaches the database when the last
+        // connection closes, although no threshold was reached.
+        commit(16);
+        drain_checkpoint_worker();
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+        assert!(std::fs::metadata(wal_path(&path)).unwrap().len() > 0);
+        resident.close_in_background();
+        drop(resident);
+        assert!(test_hooks::wait_closed(
+            &path,
+            std::time::Duration::from_secs(30)
+        ));
+        assert_eq!(test_hooks::checkpoints(&path), 1);
+        assert!(std::fs::metadata(wal_path(&path)).map_or(true, |wal| wal.len() == 0));
+        let reopened = TrackedConnection::open(&path, SqliteStore::AftDb).unwrap();
+        let rows: i64 = reopened
+            .query_row("SELECT count(*) FROM payloads", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 42);
     }
 
     #[test]

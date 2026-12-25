@@ -15,8 +15,8 @@ use crate::gh_shim_speech::{Code, Refusal};
 use crate::db::access_grants::ScopeKey;
 use crate::db::file_identity::{self, FileIdentity};
 use crate::db::gh_speech::{self as rows, AuthorityRow, ScopeEndRow};
-use crate::db::DbMutex;
 use crate::db::TrackedConnection;
+use crate::db::{DbGuard, DbMutex};
 use crate::gh_shim_speech::scope::ValidatedEnd;
 
 mod legacy_dispatch;
@@ -30,7 +30,40 @@ pub struct Store {
     anchor: Arc<OnceLock<Arc<Anchor>>>,
 }
 
-type Anchor = DbMutex;
+/// The idle connection that all stores of one database file share.
+#[derive(Debug)]
+struct Anchor {
+    /// The file the connection has open, if the system could name it.
+    identity: Option<FileIdentity>,
+    connection: DbMutex,
+}
+
+/// The connection of one short step: the shared idle one, or one of its own.
+#[derive(Debug)]
+enum StepConnection<'a> {
+    Shared(DbGuard<'a>),
+    Own(TrackedConnection),
+}
+
+impl std::ops::Deref for StepConnection<'_> {
+    type Target = TrackedConnection;
+
+    fn deref(&self) -> &TrackedConnection {
+        match self {
+            Self::Shared(conn) => conn,
+            Self::Own(conn) => conn,
+        }
+    }
+}
+
+impl std::ops::DerefMut for StepConnection<'_> {
+    fn deref_mut(&mut self) -> &mut TrackedConnection {
+        match self {
+            Self::Shared(conn) => conn,
+            Self::Own(conn) => conn,
+        }
+    }
+}
 
 #[derive(Eq, Hash, PartialEq)]
 enum AnchorKey {
@@ -268,7 +301,7 @@ impl Store {
         &self,
         mut write: impl FnMut(&Transaction<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let mut attempt = |mut conn: TrackedConnection, deadline: Instant| {
+        let mut attempt = |mut conn: StepConnection<'_>, deadline: Instant| {
             conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(db_error)?;
             let tx = conn
@@ -281,12 +314,7 @@ impl Store {
         let deadline = Instant::now() + crate::db::TOOL_RETRY_BUSY_WAIT;
         loop {
             let result = self
-                .connect_with(|| {
-                    rows::connect_with_busy_timeout(
-                        &self.path,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
-                })
+                .step(deadline.saturating_duration_since(Instant::now()))
                 .and_then(|conn| attempt(conn, deadline));
             let Err(error) = result else { return result };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -319,8 +347,48 @@ impl Store {
         open()
     }
 
+    /// A connection for one short step that reads, or commits one transaction,
+    /// without calling back into other code. See [`Self::try_step`].
+    fn step(&self, busy_timeout: Duration) -> Result<StepConnection<'_>, Refusal> {
+        self.try_step(busy_timeout)
+            .map_err(StorageError::logged_refusal)
+    }
+
+    /// Reuses the shared idle connection if nothing else uses it right now,
+    /// which saves opening the database and reading its schema. A step never
+    /// waits for another one here: it opens its own connection instead.
+    fn try_step(&self, busy_timeout: Duration) -> Result<StepConnection<'_>, StorageError> {
+        let open =
+            || Self::checked_connection(rows::connect_with_busy_timeout(&self.path, busy_timeout)?);
+        self.keep_anchor(open)?;
+        let Some(conn) = self.idle_anchor() else {
+            return open().map(StepConnection::Own);
+        };
+        conn.busy_timeout(busy_timeout)?;
+        Self::check_connection(&conn)?;
+        Ok(StepConnection::Shared(conn))
+    }
+
+    fn idle_anchor(&self) -> Option<DbGuard<'_>> {
+        let anchor = self.anchor.get()?;
+        // After the database file was replaced, the anchor still has the old
+        // one open. Only a new connection sees the current file.
+        if anchor.identity.is_none() || file_identity::identity_of(&self.path) != anchor.identity {
+            return None;
+        }
+        let conn = anchor.connection.try_lock().ok()?;
+        // Never continue a transaction that an earlier step couldn't end.
+        conn.is_autocommit().then_some(conn)
+    }
+
     pub(crate) fn keep_schema_connection(&self, conn: TrackedConnection) {
         conn.close_in_background();
+        // Steps commit on this connection. Without durable commits it isn't
+        // kept, and the first step opens one that has them.
+        if let Err(error) = rows::make_durable(&conn) {
+            crate::slog_warn!("speech store could not keep its schema connection: {error}");
+            return;
+        }
         let Ok(()) = self.keep_anchor(|| Ok::<_, std::convert::Infallible>(conn));
     }
 
@@ -354,7 +422,13 @@ impl Store {
         let anchor = if let Some(anchor) = anchors.get(&key).and_then(Weak::upgrade) {
             anchor
         } else {
-            let anchor = Arc::new(crate::db::DbMutex::new(open()?));
+            let anchor = Arc::new(Anchor {
+                identity: match &key {
+                    AnchorKey::File(identity) => Some(*identity),
+                    AnchorKey::Path(_) => None,
+                },
+                connection: DbMutex::new(open()?),
+            });
             anchors.insert(key, Arc::downgrade(&anchor));
             anchor
         };
@@ -363,15 +437,20 @@ impl Store {
     }
 
     fn checked_connection(conn: TrackedConnection) -> Result<TrackedConnection, StorageError> {
+        Self::check_connection(&conn)?;
+        Ok(conn)
+    }
+
+    fn check_connection(conn: &TrackedConnection) -> Result<(), StorageError> {
         let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         if mode != "wal" {
             return Err(StorageError::JournalNotWal);
         }
-        let schema = rows::schema_version(&conn)?;
+        let schema = rows::schema_version(conn)?;
         if schema < 22 {
             return Err(StorageError::SchemaTooOld(schema));
         }
-        Ok(conn)
+        Ok(())
     }
 
     pub(crate) fn capture(&self, record: &AuthorityRecord) -> Result<(), Refusal> {
@@ -424,9 +503,7 @@ impl Store {
                 "task_unverifiable",
             ));
         }
-        let mut conn = self.connect_with(|| {
-            rows::connect_with_busy_timeout(&self.path, crate::db::TOOL_RETRY_BUSY_WAIT)
-        })?;
+        let mut conn = self.step(crate::db::TOOL_RETRY_BUSY_WAIT)?;
         // Reading the committed revocation does not need the write lock. Recheck
         // inside the transaction in case a revocation committed while we waited.
         check_not_revoked(&conn, incarnation)?;
@@ -461,7 +538,7 @@ impl Store {
         digest: &[u8; 32],
         minting_run: &str,
     ) -> Result<(), Refusal> {
-        let mut conn = self.connect()?;
+        let mut conn = self.step(rows::BUSY_TIMEOUT)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -503,7 +580,7 @@ impl Store {
     /// A digest hit identifies issued state only. Authorizing it still requires
     /// loading the saved authority and checking revocation, scopes and execution.
     pub(crate) fn recognizes_ticket_digest(&self, digest: &[u8]) -> Result<bool, Refusal> {
-        self.connect()?
+        self.step(rows::BUSY_TIMEOUT)?
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM gh_speech_authorities WHERE ticket_digest=?1)",
                 [digest],
@@ -513,7 +590,7 @@ impl Store {
     }
 
     pub(crate) fn get(&self, incarnation: &str) -> Result<StoredAuthority, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let value = load(&conn, incarnation)?;
         check_scopes(&conn, &value.record.launch)?;
         check_not_revoked(&conn, incarnation)?;
@@ -581,7 +658,7 @@ impl Store {
         digest: &[u8; 32],
         current_run: &str,
     ) -> Result<StoredAuthority, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let incarnation: Option<String> = conn
             .query_row(
                 "SELECT incarnation FROM gh_speech_authorities WHERE ticket_digest=?1",
@@ -632,7 +709,7 @@ impl Store {
         session: &str,
         task: &str,
     ) -> Result<Vec<String>, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let mut stmt = conn
             .prepare(
                 "SELECT incarnation FROM gh_speech_authorities WHERE session_id=?1 AND task_id=?2",
@@ -654,7 +731,7 @@ impl Store {
         incarnation: &str,
         reason: &str,
     ) -> Result<(), StorageError> {
-        let mut conn = self.try_connect_with(|| rows::connect(&self.path))?;
+        let mut conn = self.try_step(rows::BUSY_TIMEOUT)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("INSERT OR IGNORE INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,?2,?3)",
             params![incarnation,reason,crate::db::call_ledger::now_ms()])?;
@@ -668,7 +745,7 @@ impl Store {
     }
 
     pub(crate) fn record_end(&self, proof: &ValidatedEnd) -> Result<(), Refusal> {
-        Self::record_end_on(&mut *self.connect()?, proof)
+        Self::record_end_on(&mut *self.step(rows::BUSY_TIMEOUT)?, proof)
     }
 
     pub(super) fn record_end_with_budget(
@@ -676,8 +753,7 @@ impl Store {
         proof: &ValidatedEnd,
         remaining: std::time::Duration,
     ) -> Result<(), Refusal> {
-        let mut connection =
-            self.connect_with(|| rows::connect_with_busy_timeout(&self.path, remaining))?;
+        let mut connection = self.step(remaining)?;
         Self::record_end_on(&mut connection, proof)
     }
 
@@ -702,7 +778,7 @@ impl Store {
 
     pub(crate) fn check_launch(&self, launch: &LaunchAuthority) -> Result<(), Refusal> {
         launch.validate()?;
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         check_scopes(&conn, launch)
     }
 
@@ -727,7 +803,7 @@ impl Store {
                 serde_json::json!({"incarnation": incarnation, "nonce_bytes": nonce.len()}),
             ));
         }
-        let mut conn = self.connect()?;
+        let mut conn = self.step(rows::BUSY_TIMEOUT)?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
@@ -894,7 +970,7 @@ mod tests;
 impl Store {
     #[doc(hidden)]
     pub fn scope_ended(&self, scope: &subc_protocol::scope::ScopeStamp) -> Result<bool, Refusal> {
-        let conn = self.connect()?;
+        let conn = self.step(rows::BUSY_TIMEOUT)?;
         let key = ScopeKey::from_stamp(scope);
         conn.query_row("SELECT EXISTS(SELECT 1 FROM gh_speech_scope_ends WHERE owner=?1 AND scope_ref=?2 AND epoch=?3)",params![key.owner,key.scope_ref,key.epoch.to_string()],|row|row.get(0)).map_err(db_error)
     }

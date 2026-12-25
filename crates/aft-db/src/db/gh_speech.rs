@@ -9,7 +9,7 @@ use super::{SqliteStore, TrackedConnection};
 
 pub(crate) mod retention;
 
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+pub const BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(crate) const LEGACY_DISPATCH_MIGRATION: &str = r#"
 CREATE TABLE IF NOT EXISTS gh_speech_legacy_dispatch (
@@ -92,12 +92,18 @@ pub fn connect_with_busy_timeout(
     )?;
     conn.close_in_background();
     conn.busy_timeout(timeout)?;
+    make_durable(&conn)?;
+    Ok(conn)
+}
+
+/// Make every commit on `conn` reach the drive before it returns.
+pub fn make_durable(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     // macOS fsync can leave data in the drive cache. Use F_FULLFSYNC so
     // commits granting or revoking permission to speak survive power loss.
     #[cfg(target_os = "macos")]
     conn.pragma_update(None, "fullfsync", true)?;
-    Ok(conn)
+    Ok(())
 }
 
 pub fn schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {

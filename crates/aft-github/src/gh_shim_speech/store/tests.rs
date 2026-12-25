@@ -207,27 +207,25 @@ fn fixture() -> (tempfile::TempDir, Store, AuthorityRecord) {
     (dir, Store::new(path), record())
 }
 
+/// The steps of a launch share the store's idle connection: they open none of
+/// their own and leave a log below the threshold alone. The last close still
+/// empties it.
 #[test]
-fn request_closes_keep_wal_reusable_until_the_store_drops() {
+fn short_steps_reuse_one_connection_until_the_store_drops() {
     use crate::db::deferred_checkpoint::test_hooks;
+    use crate::db::lifecycle::thread_counts::total_opens_on_this_thread;
+    use crate::db::SqliteStore::AftDb;
 
     let (_dir, store, record) = fixture();
     let path = store.path().to_path_buf();
     let wal = path.with_extension("db-wal");
     let timeout = Duration::from_secs(10);
+    assert!(test_hooks::wait_closed(&path, timeout));
+    let checkpoints = test_hooks::checkpoints(&path);
 
-    let seen = test_hooks::finished(&path);
-    store.capture(&record).unwrap();
-    assert!(test_hooks::wait_finished_after(&path, seen, timeout));
-    assert_eq!(file_identity::open_connections(&path), 1, "idle anchor");
-    assert!(
-        wal.is_file(),
-        "request close must not run last-close cleanup"
-    );
-
-    let mut max_wal_bytes = 0;
+    let opened = total_opens_on_this_thread(AftDb);
+    let active = activate(&store, &record);
     for i in 0..64 {
-        let seen = test_hooks::finished(&path);
         store
             .prepare_request(
                 &format!("nonce-{i}"),
@@ -236,22 +234,104 @@ fn request_closes_keep_wal_reusable_until_the_store_drops() {
                 "expect",
             )
             .unwrap();
-        assert!(test_hooks::wait_finished_after(&path, seen, timeout));
-        max_wal_bytes = max_wal_bytes.max(std::fs::metadata(&wal).unwrap().len());
     }
-    assert!(
-        max_wal_bytes < 256 * 1024,
-        "WAL grew to {max_wal_bytes} bytes"
+    assert_eq!(
+        store.find_digest(&[7; 32], "run-b").unwrap().generation,
+        active.generation
     );
-    eprintln!("maximum WAL size over 64 prepared requests: {max_wal_bytes} bytes");
-
+    assert_eq!(
+        store
+            .incarnation_for_task(&record.session_id, &record.task_id)
+            .unwrap(),
+        [record.incarnation.clone()]
+    );
     store.revoke(&record.incarnation, "cancelled").unwrap();
+    assert_eq!(total_opens_on_this_thread(AftDb) - opened, 1);
+    assert_eq!(file_identity::open_connections(&path), 1);
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+
     drop(store);
     assert!(test_hooks::wait_closed(&path, timeout));
+    assert_eq!(test_hooks::checkpoints(&path), checkpoints);
     match std::fs::metadata(&wal) {
         Ok(metadata) => assert_eq!(metadata.len(), 0, "last close must truncate the WAL"),
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::NotFound),
     }
+}
+
+/// A step never joins the transaction of a step that is still running, and
+/// never waits for it: it gets a connection of its own.
+#[test]
+fn a_step_beside_a_running_step_gets_its_own_connection() {
+    let (_dir, store, record) = fixture();
+    let mut running = store.step(rows::BUSY_TIMEOUT).unwrap();
+    assert!(matches!(running, StepConnection::Shared(_)));
+    let tx = running
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    tx.execute(
+        "INSERT INTO gh_speech_task_revocations(incarnation,reason,recorded_at_ms) VALUES(?1,'cancelled',1)",
+        [&record.incarnation],
+    )
+    .unwrap();
+
+    let beside = store.step(rows::BUSY_TIMEOUT).unwrap();
+    assert!(matches!(beside, StepConnection::Own(_)));
+    check_not_revoked(&beside, &record.incarnation).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        check_not_revoked(&beside, &record.incarnation)
+            .unwrap_err()
+            .reason,
+        "revoked"
+    );
+    drop(running);
+
+    // A transaction left open is not continued by the next step either.
+    let left = store.step(rows::BUSY_TIMEOUT).unwrap();
+    left.execute_batch("BEGIN").unwrap();
+    drop(left);
+    assert!(matches!(
+        store.step(rows::BUSY_TIMEOUT).unwrap(),
+        StepConnection::Own(_)
+    ));
+}
+
+/// Commits that grant or withdraw a permission reach the drive before they
+/// return, whichever connection the store kept.
+#[test]
+fn a_kept_schema_connection_commits_durably() {
+    let (_dir, store, _) = fixture();
+    store.keep_schema_connection(crate::db::open(store.path()).unwrap());
+    let conn = store.step(rows::BUSY_TIMEOUT).unwrap();
+    assert!(matches!(conn, StepConnection::Shared(_)));
+    let macos = i64::from(cfg!(target_os = "macos"));
+    for (pragma, expected) in [
+        ("fullfsync", macos),
+        ("synchronous", 2), // FULL
+        ("busy_timeout", 50),
+    ] {
+        let actual: i64 = conn
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, expected, "{pragma}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_database_is_not_reached_through_the_kept_connection() {
+    let (dir, store, _) = fixture();
+    drop(store.step(rows::BUSY_TIMEOUT).unwrap());
+    assert!(store.idle_anchor().is_some());
+    let aside = dir.path().join("aside.db");
+    std::fs::rename(store.path(), &aside).unwrap();
+    std::fs::write(store.path(), b"another file").unwrap();
+    assert!(store.idle_anchor().is_none());
+    std::fs::remove_file(store.path()).unwrap();
+    assert!(store.idle_anchor().is_none());
+    std::fs::rename(&aside, store.path()).unwrap();
+    assert!(store.idle_anchor().is_some());
 }
 
 #[cfg(unix)]
@@ -272,16 +352,10 @@ fn roots_sharing_a_database_add_one_anchor_to_the_resident_connection() {
         let alias = dir.path().join(format!("root-{i}"));
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         let store = Store::new(alias.join("aft.db"));
-        let seen = test_hooks::finished(&path);
         if i == 0 {
             store.keep_schema_connection(crate::db::open(store.path()).unwrap());
         }
         store.revoke("inc-a", "cancelled").unwrap();
-        assert!(test_hooks::wait_finished_after(
-            &path,
-            seen,
-            Duration::from_secs(10)
-        ));
         stores.push(store);
     }
     let after = file_identity::open_connections(&path);
