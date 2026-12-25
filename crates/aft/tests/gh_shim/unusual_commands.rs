@@ -405,3 +405,125 @@ fn every_spelling_of_a_bots_repository_counts() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// The marks of a shell that saved the list of commands at its start, as a
+/// session's shell does. The view is in the shell's own folder.
+fn saved_list(shell: &Shell) -> Vec<(&'static str, Option<&'static str>)> {
+    write_speech_start_view(shell.root.path());
+    vec![
+        ("AFT_GH_SPEECH_PROVISIONED", Some("1")),
+        ("AFT_GH_SPEECH_START_VIEW", Some("@ROOT/speech-start.json")),
+        ("AFT_GH_SHIM_TICKET", Some(TEST_GH_SHIM_TICKET)),
+    ]
+}
+
+const RECORDS: [Record; 5] = [
+    Record::Listed,
+    Record::KnownOnly,
+    Record::Damaged,
+    Record::NewerFormat,
+    Record::Gone,
+];
+
+#[test]
+fn reads_and_help_run_in_every_state_and_every_shell_of_the_person() {
+    let mut wrong = Vec::new();
+    for record in RECORDS {
+        let shell = Shell::with(record);
+        shell.checkout("bots", &[("origin", b"git@github.com:example/project.git")]);
+        let saved = saved_list(&shell);
+        for (cwd, more) in [
+            ("home", &[][..]),
+            ("home", &saved[..]),
+            ("bots", &[]),
+            ("bots", &saved),
+        ] {
+            for bypass in [&[][..], &[BYPASS]] {
+                let marks = [BY_SETTING, more, bypass].concat();
+                for args in [
+                    &["status"][..],
+                    &["gist", "list"],
+                    &["variable", "get", "X", "-R", "example/project"],
+                    &["api", "-X", "GET", "search/issues", "-f", "q=x"],
+                    &["api", "-X", "HEAD", "repos/example/project"],
+                    &["api", "graphql", "-f", "query={viewer{login}}"],
+                    &["issue", "list", "-R", "example/project"],
+                    &["issue", "comment", "--help"],
+                    &["issue", "comment", "7", "-R", "example/project", "-h"],
+                    &["pr", "merge", "--help"],
+                    &["release", "delete", "--help"],
+                    &["run", "rerun", "--help"],
+                    &["cache", "delete", "--help"],
+                    &["secret", "list", "--help"],
+                    &["variable", "set", "--help"],
+                    &["auth", "token", "--help"],
+                ] {
+                    let code = shell.gh(cwd, &marks, args);
+                    if code != PERSON || shell.audited() {
+                        wrong.push(format!(
+                            "{record:?}, in {cwd}, {marks:?}: {code} gh {}",
+                            args.join(" ")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_write_from_a_shell_with_a_saved_list_reaches_the_persons_gh() {
+    let mut wrong = Vec::new();
+    for record in RECORDS {
+        let shell = Shell::with(record);
+        shell.checkout("bots", &[("origin", b"git@github.com:example/project.git")]);
+        let marks = [BY_SETTING, &saved_list(&shell)].concat();
+        let switched_off: &[&[&str]] = &[
+            &["issue", "comment", "7", "-b", "x", "--help", "--help=false"],
+            &["--help", "--help=0", "issue", "comment", "7", "-b", "x"],
+            &[
+                "api",
+                "-X",
+                "DELETE",
+                "repos/example/project",
+                "--help",
+                "--help=f",
+            ],
+            &["auth", "token", "--help", "--help=false"],
+        ];
+        let commands = FROM_ELSEWHERE.iter().chain(IN_ITS_CHECKOUT);
+        for args in commands.chain(switched_off) {
+            let code = shell.gh("bots", &marks, args);
+            if code != REFUSED {
+                wrong.push(format!("{record:?}: {code} gh {}", args.join(" ")));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `gh` takes an alias only where it has no command of that name. An older `gh`
+/// lacks some reads that the shim knows.
+#[test]
+fn an_alias_with_the_name_of_a_read_or_behind_help_does_not_run() {
+    for record in RECORDS {
+        let shell = Shell::with(record);
+        fs::write(
+            shell.root.path().join("config/gh/config.yml"),
+            "aliases:\n    org list: issue comment -R example/project -b\n    discussion list: issue comment 7 -R example/project -b\n",
+        )
+        .unwrap();
+        for more in [Vec::new(), saved_list(&shell)] {
+            for args in [
+                &["org", "list", "x", "7"][..],
+                &["org", "list", "--help", "7"],
+                &["discussion", "list", "x"],
+            ] {
+                let marks = [BY_SETTING, &more].concat();
+                let code = shell.gh("home", &marks, args);
+                assert_eq!(code, REFUSED, "{record:?}, {marks:?}: {args:?}");
+            }
+        }
+    }
+}

@@ -617,10 +617,9 @@ fn captured_policy_undeclared_command_does_not_claim_to_be_a_write() {
         Some(OsStr::new("1")),
     );
     for raw in [
-        &["config", "list"][..],
-        &["alias", "list"][..],
-        &["variable", "get", "REQUIRES_CORE", "-R", "cortexkit/aft"][..],
         &["issue", "transfer", "7", "o/r", "--repo", "cortexkit/aft"][..],
+        &["issue", "pin", "7", "--repo", "cortexkit/aft"],
+        &["label", "delete", "x", "--repo", "cortexkit/aft"],
     ] {
         let args = raw.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(matches!(

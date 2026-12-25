@@ -93,6 +93,55 @@ pub(super) fn help_requested(args: &[OsString]) -> bool {
     })
 }
 
+/// Whether this is a request for help in a shell of the person. `gh` prints help
+/// for a write as well, so no rule for writes applies to it.
+pub(super) fn is_the_persons_help(args: &[OsString], relay: &RelayContext) -> bool {
+    help_requested(args) && !native_guard::of_a_worker(relay)
+}
+
+/// Whether this is a harmless command that the list of commands doesn't name, in
+/// a shell of the person. In a bot's checkout the rules for the bot would refuse
+/// it as an unknown command. They keep doing that for a change of the settings of
+/// `gh`, which is harmless for GitHub but no read.
+pub(super) fn is_an_unlisted_read(
+    args: &[OsString],
+    manifest: &Manifest,
+    relay: &RelayContext,
+) -> bool {
+    is_unbound_safe(args)
+        && !native_commands::changes_config(args)
+        && !matches!(
+            classify(args, manifest, current_platform()),
+            Classification::Mechanical
+        )
+        && !native_guard::of_a_worker(relay)
+}
+
+/// Whether a shell that must not write, or whose saved list can't be read, has to
+/// treat this command as a write.
+pub(crate) fn speech_protected_without_view(args: &[OsString]) -> bool {
+    !is_unbound_safe(args)
+}
+
+/// True when `gh auth status` is asked to print the token: `--show-token`
+/// (unless set to false), or `-t` alone or in a cluster of short flags (`-at`).
+pub(super) fn shows_token(args: &[OsString]) -> bool {
+    args.iter().filter_map(|arg| arg.to_str()).any(|value| {
+        if value == "--show-token" {
+            return true;
+        }
+        if let Some(setting) = value.strip_prefix("--show-token=") {
+            return !setting.eq_ignore_ascii_case("false");
+        }
+        value
+            .strip_prefix('-')
+            .filter(|cluster| !cluster.starts_with('-'))
+            .is_some_and(|cluster| {
+                cluster.chars().all(|flag| flag.is_ascii_alphabetic()) && cluster.contains('t')
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

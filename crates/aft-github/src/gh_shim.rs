@@ -113,7 +113,8 @@ pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
 };
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
-use unbound_safe::{help_requested, is_unbound_safe};
+pub(crate) use unbound_safe::speech_protected_without_view;
+use unbound_safe::{help_requested, is_unbound_safe, shows_token};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
@@ -786,6 +787,9 @@ fn run_with_native(
         native_commands::refuse_native(checked)
             .unwrap_or_else(|| native_dispatch(Some(&manifest_guard), checked, &relay))
     };
+    if unbound_safe::is_the_persons_help(args, &relay.relay) {
+        return native(args);
+    }
     let mut delegate = |args: &[OsString]| workflow_approval::guard_native(args, &mut native);
     if local_text::for_captured_head(args) {
         return delegate(args);
@@ -934,6 +938,9 @@ fn run_with_native(
     }
     if let Some(write) = unbound_write(args, manifest, current_platform(), &target, &cwd) {
         return dispatch_unbound_write(args, &write, &manifest.detectors, &paths, now, delegate);
+    }
+    if unbound_safe::is_an_unlisted_read(args, manifest, &relay.relay) {
+        return delegate(args);
     }
     let determination = determine_rung(&paths, &target, &cwd, now);
     if determination.record.rung != Rung::R3 {
@@ -1589,25 +1596,6 @@ fn operator_credential_use(args: &[OsString]) -> Option<(String, CredentialUse)>
         "status" | "token" => Some((tuple, CredentialUse::RevealsToken)),
         _ => Some((tuple, CredentialUse::ChangesCredentials)),
     }
-}
-
-/// True when `gh auth status` is asked to print the token: `--show-token`
-/// (unless set to false), or `-t` alone or in a cluster of short flags (`-at`).
-fn shows_token(args: &[OsString]) -> bool {
-    args.iter().filter_map(|arg| arg.to_str()).any(|value| {
-        if value == "--show-token" {
-            return true;
-        }
-        if let Some(setting) = value.strip_prefix("--show-token=") {
-            return !setting.eq_ignore_ascii_case("false");
-        }
-        value
-            .strip_prefix('-')
-            .filter(|cluster| !cluster.starts_with('-'))
-            .is_some_and(|cluster| {
-                cluster.chars().all(|flag| flag.is_ascii_alphabetic()) && cluster.contains('t')
-            })
-    })
 }
 
 /// Refuse a `gh auth` command that reveals or changes the operator's
@@ -13610,10 +13598,6 @@ mod github_read_mutation_tests {
             "the successful mutation must still evict its own issue"
         );
     }
-}
-
-pub(crate) fn speech_protected_without_view(args: &[OsString]) -> bool {
-    !is_unbound_safe(args)
 }
 
 #[cfg(test)]

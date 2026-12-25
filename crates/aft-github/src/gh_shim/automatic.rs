@@ -151,6 +151,12 @@ pub(super) fn connection_file() -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
+/// Whether an alias in the person's `gh` configuration may stand behind these
+/// arguments.
+pub(super) fn may_be_an_alias(args: &[OsString]) -> bool {
+    aliases::of(args) != aliases::Alias::None
+}
+
 /// Whether this command's repository is known to have a bot whose owner cannot
 /// be read now. The list then counts as unread, whatever the file says.
 pub(super) fn owner_unread() -> bool {

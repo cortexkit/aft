@@ -45,6 +45,11 @@ pub(crate) fn speech_start_classification(
 ) -> Result<bool, crate::gh_shim_speech::Refusal> {
     let paths = StatePaths::from_process();
     let mut manifest = saved_list(snapshot)?;
+    // The list names only some of the reads, and help for a write counts as
+    // that write there.
+    if is_unbound_safe(args) {
+        return Ok(false);
+    }
     live_owners::view(&paths).apply(&mut manifest);
     Ok(!matches!(
         classify(args, &manifest, current_platform()),
