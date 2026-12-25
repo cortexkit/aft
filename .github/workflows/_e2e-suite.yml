@@ -496,7 +496,6 @@ jobs:
     # on its own. Leave time for runner setup and the native e2e suite as well.
     timeout-minutes: 60
     env:
-      CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5

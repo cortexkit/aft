@@ -1834,8 +1834,6 @@ jobs:
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Leave room for a build without stored dependencies.
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -1930,8 +1928,6 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -1986,8 +1982,6 @@ jobs:
     needs: [unit-windows-nextest-archive, unit-windows-native-inputs]
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2037,8 +2031,6 @@ jobs:
     # index-store resume tests alone take 90-120 s each, so 20 minutes cut a
     # passing shard off mid-run.
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     strategy:
       fail-fast: false
       max-parallel: 9
@@ -2142,8 +2134,6 @@ jobs:
     # Without stored dependencies, x64 jobs that had passed their tests were
     # cancelled at 25 minutes and arm64 jobs at 30 minutes.
     timeout-minutes: 40
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -2210,8 +2200,6 @@ jobs:
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Allow up to 15 minutes to recover the archive before running the shard.
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2242,8 +2230,6 @@ jobs:
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2274,8 +2260,6 @@ jobs:
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -2313,8 +2297,6 @@ jobs:
     if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 45
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 
@@ -2397,8 +2379,6 @@ jobs:
     # building aft before the tests start.
     timeout-minutes: 40
     continue-on-error: ${{ !inputs.windows_arm64_only }}
-    env:
-      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v5
 

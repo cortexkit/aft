@@ -2542,7 +2542,8 @@ class WindowsUnitWorkflowTests(unittest.TestCase):
         for name, job in hosted.items():
             with self.subTest(job=name):
                 self.assertEqual(job["runs-on"], "windows-2025" if name == "e2e-windows" else WINDOWS_UNIT_RUNNER)
-                self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
+                # These runners have four processors, 16 GB and a 32 GB paging file.
+                self.assertNotIn("CARGO_BUILD_JOBS", job.get("env", {}))
                 self.assertNotIn("AFT_CI_TARGET_DIR", str(job))
                 self.assertNotIn("--legacy-msvc-profile-dir", str(job))
                 self.assertFalse(any(

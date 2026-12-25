@@ -63,8 +63,8 @@ jobs:
           - folder: windows-arm64-dev
             os: windows-11-arm
     env:
-      # The macOS and Windows runners run out of memory with more.
-      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'ubuntu') && '4' || '2' }}
+      # The macOS runner has 7 GB, and one compiler process can need 3 of them.
+      CARGO_BUILD_JOBS: ${{ startsWith(matrix.os, 'macos') && '2' || '4' }}
     steps:
       - uses: actions/checkout@v5
         with:
