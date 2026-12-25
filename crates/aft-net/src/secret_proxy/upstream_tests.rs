@@ -147,3 +147,40 @@ fn a_company_proxy_that_fails_gives_the_refusal_for_an_unreachable_host() {
         assert!(!command.vault.audits.lock().iter().any(sent));
     });
 }
+
+/// The company's proxy runs on this computer, and the name leads it to a service
+/// here that the command's sandbox closes. AFT itself can't resolve the name.
+#[test]
+fn a_company_proxy_opens_no_port_that_the_sandbox_forbids() {
+    if !alone("secret_proxy::tests::upstream_tests::a_company_proxy_opens_no_port_that_the_sandbox_forbids")
+    {
+        return;
+    }
+    run(async {
+        let server = Server::new("echo-request-h1").await;
+        let port = server.address.port();
+        let mut config = config(Vault::new(), 443, &[("test", Location::Bearer)]);
+        config.forbidden_loopback_ports = vec![port];
+        let proxy = SecretProxy::start_with_tls(config, server.client_tls.clone()).unwrap();
+        let mut client = Client::spawn(&proxy, &server);
+        proxy.arm_command(client.process.id()).unwrap();
+        let mut connect = |host: &str| {
+            client.command(json!({
+                "op":"connect", "authority":format!("{host}:{port}"), "trust_upstream_only":true
+            }))
+        };
+        // Straight to this computer the port is closed.
+        assert_ne!(connect("127.0.0.1")["ok"], true);
+
+        let company = TestProxy::start(Behavior::ConnectTo(server.address));
+        std::env::set_var("HTTPS_PROXY", company.url());
+        let reply = connect(HOST);
+        assert_ne!(reply["ok"], true, "{:?} {reply}", company.requests());
+
+        // One elsewhere can only reach services of other computers.
+        std::env::set_var("HTTPS_PROXY", "http://203.0.113.9:8080");
+        let authority = ConnectAuthority::parse(&format!("{HOST}:{port}")).unwrap();
+        let route = proxy.state.upstream_route(&authority).await;
+        assert!(matches!(route, Ok(upstream::Route::Through(_))));
+    });
+}

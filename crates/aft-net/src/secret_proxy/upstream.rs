@@ -1,9 +1,11 @@
 //! The way from AFT's proxy to the real server: directly, or through the proxy that
 //! the computer's network needs.
 //!
-//! The network's proxy only ever gets the server's name and port. The encrypted
-//! connection starts behind it and ends at the server, whose certificate AFT checks,
-//! so no request and no key is readable on the way.
+//! AFT gives the network's proxy only the server's name and port. The encrypted
+//! connection starts behind it, and AFT checks the server's certificate. But AFT also
+//! accepts the certificate authorities on the computer's own list. If a company has put
+//! its authority there and its proxy opens encrypted connections to inspect them, that
+//! proxy can read the requests and the keys in them.
 
 use std::io;
 use std::net::SocketAddr;
@@ -47,15 +49,25 @@ impl State {
                 if addresses.iter().any(is_private) {
                     self.checked(addresses).map(Route::Direct)
                 } else {
-                    Ok(Route::Through(proxy))
+                    self.through(proxy, port).await
                 }
             }
             // Behind such a proxy, the computer itself often can't resolve names.
-            _ if may_resolve => Ok(Route::Through(proxy)),
+            _ if may_resolve => self.through(proxy, port).await,
             Ok(Err(error)) => Err(error),
             Ok(Ok(_)) => Err(io::ErrorKind::NotFound.into()),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
         }
+    }
+
+    /// The proxy finds the server's address, so AFT can't tell whether it's this
+    /// computer. If the proxy runs here, any name can lead to a service that the
+    /// command's sandbox closes, and only the port number is left to check.
+    async fn through(&self, proxy: Proxy, port: u16) -> io::Result<Route> {
+        if self.config.forbidden_loopback_ports.contains(&port) && runs_here(&proxy).await {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(Route::Through(proxy))
     }
 
     async fn resolve_upstream(&self, authority: &ConnectAuthority) -> io::Result<Vec<SocketAddr>> {
@@ -122,4 +134,17 @@ impl State {
             }
         }
     }
+}
+
+/// Whether the proxy may be on this computer. A name that can't be found counts too.
+async fn runs_here(proxy: &Proxy) -> bool {
+    let place = (proxy.address().host(), proxy.address().port());
+    let Ok(mut addresses) = tokio::net::lookup_host(place).await else {
+        return true;
+    };
+    addresses.any(|address| {
+        let ip = address.ip().to_canonical();
+        // Only an address of this computer can be bound.
+        ip.is_loopback() || ip.is_unspecified() || std::net::UdpSocket::bind((ip, 0)).is_ok()
+    })
 }

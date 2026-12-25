@@ -141,6 +141,8 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 
 An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests on the usual port 443, and only to the web address that the secret is meant for. If AFT couldn't put the value in, the agent sees that in the command's result.
 
+If your company inspects encrypted traffic, it can read these keys, too.
+
 ### Run commands on a build server
 
 If you use Remote Builds on macOS or Linux, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
