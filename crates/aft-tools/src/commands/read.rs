@@ -14,7 +14,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, GenericImageView, ImageDecoder};
 use serde_json::Value;
@@ -32,6 +31,7 @@ use image_encode::{
     caller_is_broca, encode_fitted_image, encode_jpeg, encode_resized_image, image_is_opaque,
 };
 mod image_encode;
+mod image_resize;
 mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
@@ -637,7 +637,7 @@ fn process_image_fitting(
     let (source_width, source_height) = decoded.dimensions();
     let (target_width, target_height) = resized_dimensions(source_width, source_height);
     let mut current = if source_width.max(source_height) > MAX_INLINE_IMAGE_DIMENSION {
-        decoded.resize_exact(target_width, target_height, FilterType::Lanczos3)
+        image_resize::shrink(&decoded, target_width, target_height)
     } else {
         decoded
     };
@@ -691,7 +691,7 @@ fn process_image_fitting(
         let height =
             ((u64::from(current.height()) * u64::from(next)) / u64::from(long_side)).max(1) as u32;
         if !at_floor {
-            current = current.resize_exact(width, height, FilterType::Lanczos3);
+            current = image_resize::shrink(&current, width, height);
         }
         if Instant::now() >= deadline {
             return Err("image processing timed out while fitting reply".into());
@@ -777,7 +777,7 @@ fn process_image(
     }
     let (oriented_width, oriented_height) = decoded.dimensions();
     let (target_width, target_height) = resized_dimensions(oriented_width, oriented_height);
-    let resized = decoded.resize_exact(target_width, target_height, FilterType::Lanczos3);
+    let resized = image_resize::shrink(&decoded, target_width, target_height);
     let (bytes, mime) = encode_resized_image(&resized, kind, allow_webp)?;
 
     Ok(ProcessedImage {

@@ -68,6 +68,7 @@ which = "7"
 url = "2"
 content_inspector = "0.2.4"
 base64 = "0.22"
+fast_image_resize = { version = "=6.2.0", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 memchr = "2"
 rayon = "1"

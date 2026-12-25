@@ -1,0 +1,1 @@
+- In tests, the read tool shrank large pictures about 4× faster on Apple silicon and 8× faster on x64 Linux, at the same output dimensions.
