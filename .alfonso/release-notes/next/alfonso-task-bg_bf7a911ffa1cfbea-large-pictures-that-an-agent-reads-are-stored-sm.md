@@ -1,0 +1,1 @@
+- Pictures scaled down when an agent reads them are smaller without losing detail, and Broca gets lossless WebP when it beats PNG.

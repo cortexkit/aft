@@ -475,7 +475,7 @@ pub(super) mod fixtures {
                 for token_index in 0..5u32 {
                     let index = ((line_no * 3 + token_index * 7) % tokens.len() as u32) as usize;
                     let token = tokens[index];
-                    let fg = palette[((line_no as usize + token_index as usize) % palette.len())];
+                    let fg = palette[(line_no as usize + token_index as usize) % palette.len()];
                     draw_text(&mut buf, x, y, token, s, fg, [255, 255, 255]);
                     x += (token.len() as u32 + 2) * 6 * s;
                     if x > width.saturating_sub(minimap_w + sx(80)) {
@@ -494,7 +494,7 @@ pub(super) mod fixtures {
                         y,
                         bw,
                         sy(5),
-                        palette[((line_no as usize + k as usize) % palette.len())],
+                        palette[(line_no as usize + k as usize) % palette.len()],
                     );
                 }
                 mx = mx.saturating_add(bw + sx(2));
