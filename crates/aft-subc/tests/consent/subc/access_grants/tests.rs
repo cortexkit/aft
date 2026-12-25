@@ -1056,9 +1056,14 @@ fn outside_project_keeps_real_scope_grants_denials() {
             ScopeGrantsDenial::NotSessionHost,
         ),
     ] {
+        // The federated scope is a worker's, and `allow` never counts for one.
+        let under_allow = match reason {
+            ScopeGrantsDenial::UnknownScopeKind => AccessDecision::Ask,
+            _ => AccessDecision::Allow,
+        };
         for (setting, fallback) in [
             (OutsideProject::Ask, AccessDecision::Ask),
-            (OutsideProject::Allow, AccessDecision::Allow),
+            (OutsideProject::Allow, under_allow),
         ] {
             ctx.update_config(|config| config.file_access.outside_project = setting);
             let _io = crate::fixture_io::enter();
