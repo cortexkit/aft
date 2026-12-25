@@ -103,6 +103,11 @@ fn audit2_temp_delete_sqlite_reason_names_first_failing_entry() {
         } else {
             std::fs::write(&entry, "not a database").unwrap();
         }
+        // Linux can see that no process uses the file and deletes it: see
+        // `delete_open_database_tests`.
+        if cfg!(target_os = "linux") {
+            continue;
+        }
         for (requested, recursive) in [(&entry, false), (&dir, true)] {
             assert_temp_delete_denial(&f, requested, recursive, &format!(
                 "temporary path '{}' contains a SQLite file ('{}'); AFT does not change SQLite files under the temporary directory, because they can be another program's live database",
@@ -467,6 +472,11 @@ fn audit2_temp_sqlite_files_refuse_before_read_write_or_delete() {
             &request("delete_file", json!({"file":path})),
             &f.ctx,
         );
+        if cfg!(target_os = "linux") {
+            assert!(response.success, "{name}: {:?}", response.data);
+            assert!(!path.exists());
+            continue;
+        }
         assert_eq!(
             response.data["code"], "unsafe_temp_path",
             "{name}: {:?}",
@@ -2600,3 +2610,7 @@ fn outside_retry_cannot_override_a_floor_and_logs_the_refusal() {
 }
 
 use crate::native_route::with_native_route;
+
+#[cfg(target_os = "linux")]
+#[path = "delete_open_database_tests.rs"]
+mod delete_open_database_tests;
