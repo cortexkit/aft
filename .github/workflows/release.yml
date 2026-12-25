@@ -26,7 +26,7 @@ env:
   # windows show a readable name and a reason. All other files stay the same.
   # Turn it on only when released CortexKit services can install apps, and raise
   # REQUIRES_CORE in scripts/release-installer-assets.py to the first of them.
-  AFT_MACOS_APP: "false"
+  AFT_MACOS_APP: "true"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # The aft binary reports the commit it was built from when it registers

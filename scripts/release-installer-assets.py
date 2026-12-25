@@ -35,8 +35,9 @@ PAGE_MARKER = "[//]: # (settings:"
 # Daemons before 0.25.12 refuse the safety marks in AFT's settings declaration
 # (issue #2031). Before 0.25.19, a daemon on a new computer doesn't recognise
 # AFT as CortexKit's own, so AFT gets none of the vault permissions in its
-# manifest: no bots and no saved keys.
-REQUIRES_CORE = "0.25.19"
+# manifest: no bots and no saved keys. Before 0.25.37, a daemon installs the
+# macOS app but doesn't recognise the program in it as CortexKit's own.
+REQUIRES_CORE = "0.25.37"
 # What `ck upgrade --undo` needs to know about AFT's data. Stores are databases
 # that it copies before an upgrade and puts back; the key is the file's path in
 # AFT's data folder. Formats are files that it leaves as they are, so it must
