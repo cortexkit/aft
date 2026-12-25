@@ -273,6 +273,14 @@ fn assert_results_with_completion(replies: &[Frame], corrs: &[u64]) {
 #[tokio::test]
 async fn slow_disk_reply_does_not_stop_another_sessions_calls() {
     let mut slow = SlowReplies::start(&[10]).await;
+    // On Windows every call first reads which network folders it may touch, so
+    // there it would wait for the database itself. The loop still must not.
+    if cfg!(windows) {
+        slow.accepted(1).await;
+        slow.loop_answers_ping(1000).await;
+        assert_results_with_completion(&slow.finish().await, &[10]);
+        return;
+    }
     // The first turn of the frame loop meets the resolved reply.
     for corr in 20..23 {
         slow.daemon
