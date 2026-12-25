@@ -22,8 +22,8 @@ use subc_protocol::manifest::ProviderRole;
 use subc_protocol::{BindIdentity, RouteTarget};
 
 use super::{
-    gh_session_id, governed_seam_state, governed_wire_request, render_applied_state,
-    render_governed_response, seam_state, write_last_probe_silently, write_seam_state,
+    gh_session_id, governed_seam_state, governed_wire_request, read_plain, render_applied_state,
+    render_governed_response, seam_state, write_last_probe_silently, write_plain, write_seam_state,
     AgentBinding, GovernedRequest, LastProbeReport, LastSeamRefusal, Manifest, ProbeStage,
     RouteOutcome, RungRecord, SeamState, StatePaths,
 };
@@ -805,13 +805,13 @@ pub(super) struct BindingsCheck {
 }
 
 fn load_check(paths: &StatePaths) -> Option<BindingsCheck> {
-    serde_json::from_slice(&std::fs::read(paths.root.join(BINDINGS_CHECK_FILE)).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.root.join(BINDINGS_CHECK_FILE)).ok()?).ok()
 }
 
 fn store_check(paths: &StatePaths, check: &BindingsCheck) {
     let _ = crate::private_storage::open_root(&paths.root);
     if let Ok(bytes) = serde_json::to_vec(check) {
-        let _ = crate::private_storage::write(paths.root.join(BINDINGS_CHECK_FILE), bytes);
+        let _ = write_plain(&paths.root.join(BINDINGS_CHECK_FILE), &bytes);
     }
 }
 

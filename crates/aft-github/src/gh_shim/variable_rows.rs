@@ -111,7 +111,8 @@ fn dispatch_action(
                 &admin_tier_refusal_text(action.tuple()),
             );
         }
-        if let Some(status) = refuse_bypass_bot_credentials(&manifest.detectors) {
+        let detectors = manifest.as_ref().map(|manifest| &manifest.detectors);
+        if let Some(status) = detectors.and_then(refuse_bypass_bot_credentials) {
             return status;
         }
     }
@@ -156,8 +157,17 @@ fn dispatch_action(
     }
 }
 
-fn declared(action: Action, args: &[OsString], paths: &StatePaths) -> Result<Manifest, i32> {
+/// The list of commands in force, which must have this command. `variable list`
+/// also goes on without one, because it only reads.
+fn declared(
+    action: Action,
+    args: &[OsString],
+    paths: &StatePaths,
+) -> Result<Option<Manifest>, i32> {
     let Some(manifest) = list_in_force(paths) else {
+        if action == Action::List {
+            return Ok(None);
+        }
         return Err(refuse(
             RefusalCode::ManifestUnavailable,
             command_list::texts::NO_LIST_FOR_VARIABLES,
@@ -171,7 +181,7 @@ fn declared(action: Action, args: &[OsString], paths: &StatePaths) -> Result<Man
         };
         return Err(refuse(RefusalCode::Unclassified, &text));
     }
-    Ok(manifest)
+    Ok(Some(manifest))
 }
 
 #[derive(Default)]

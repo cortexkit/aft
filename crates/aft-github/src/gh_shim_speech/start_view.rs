@@ -116,7 +116,7 @@ pub(crate) fn protected(args: &[std::ffi::OsString]) -> bool {
         return false;
     }
     let view = crate::environment::non_empty_var(START_VIEW_ENV)
-        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|path| crate::gh_shim::read_plain(path.as_ref()).ok())
         .and_then(|bytes| serde_json::from_slice::<View>(&bytes).ok());
     let ticket = crate::environment::non_empty_var(crate::gh_shim_paths::GH_SHIM_TICKET_ENV)
         .and_then(|ticket| crate::gh_shim_ticket::speech_digest(&ticket));

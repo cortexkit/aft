@@ -63,7 +63,8 @@ mod state_paths;
 pub mod switched_on;
 #[cfg(test)]
 use state_paths::gh_shim_state_dir_from;
-use state_paths::StatePaths;
+pub(crate) use state_paths::read_plain;
+use state_paths::{open_plain, write_plain, StatePaths};
 #[doc(hidden)]
 pub mod live_owners;
 mod local_text;
@@ -113,7 +114,8 @@ pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
 };
 use thread_target::{governed_thread_target, invalid_thread_target, thread_url_repository};
-use unbound_safe::{help_requested, is_unbound_safe};
+pub(crate) use unbound_safe::speech_protected_without_view;
+use unbound_safe::{help_requested, is_unbound_safe, shows_token};
 use v22_rows::{
     canonicalize_pr_edit_from, canonicalize_review_thread, canonicalize_v22_api_from,
     classify_review_thread_mutation, is_review_thread_tuple, review_reply_tuple,
@@ -413,10 +415,9 @@ const READ_ONLY_ACTION_TUPLES: &[&str] = &[
 /// Aliases and extensions run code the shim cannot inspect (`native_commands`).
 /// `operator_credential_use` handles `gh auth` before this list is consulted.
 const UNBOUND_SAFE_COMMANDS: &[&str] = &[
-    // Reads beyond `READ_ONLY_ACTION_TUPLES`. They only fetch from GitHub.
-    // (That table also feeds classification on bound repositories, so these
-    // stay here instead of widening it.) `status` takes no subcommand; a
-    // value flag such as `status -o org` reads as a subcommand and is refused.
+    // Reads beyond `READ_ONLY_ACTION_TUPLES`, which also feeds classification on
+    // bound repositories. `status` takes no subcommand; a value flag such as
+    // `status -o org` reads as a subcommand and is refused.
     "search issues",
     "search prs",
     "search repos",
@@ -427,6 +428,7 @@ const UNBOUND_SAFE_COMMANDS: &[&str] = &[
     "gist list",
     "gist view",
     "variable get",
+    "variable list",
     "ruleset list",
     "ruleset view",
     "ruleset check",
@@ -786,6 +788,9 @@ fn run_with_native(
         native_commands::refuse_native(checked)
             .unwrap_or_else(|| native_dispatch(Some(&manifest_guard), checked, &relay))
     };
+    if unbound_safe::is_the_persons_help(args, &relay.relay) {
+        return native(args);
+    }
     let mut delegate = |args: &[OsString]| workflow_approval::guard_native(args, &mut native);
     if local_text::for_captured_head(args) {
         return delegate(args);
@@ -934,6 +939,9 @@ fn run_with_native(
     }
     if let Some(write) = unbound_write(args, manifest, current_platform(), &target, &cwd) {
         return dispatch_unbound_write(args, &write, &manifest.detectors, &paths, now, delegate);
+    }
+    if unbound_safe::is_an_unlisted_read(args, manifest, &relay.relay) {
+        return delegate(args);
     }
     let determination = determine_rung(&paths, &target, &cwd, now);
     if determination.record.rung != Rung::R3 {
@@ -1591,25 +1599,6 @@ fn operator_credential_use(args: &[OsString]) -> Option<(String, CredentialUse)>
     }
 }
 
-/// True when `gh auth status` is asked to print the token: `--show-token`
-/// (unless set to false), or `-t` alone or in a cluster of short flags (`-at`).
-fn shows_token(args: &[OsString]) -> bool {
-    args.iter().filter_map(|arg| arg.to_str()).any(|value| {
-        if value == "--show-token" {
-            return true;
-        }
-        if let Some(setting) = value.strip_prefix("--show-token=") {
-            return !setting.eq_ignore_ascii_case("false");
-        }
-        value
-            .strip_prefix('-')
-            .filter(|cluster| !cluster.starts_with('-'))
-            .is_some_and(|cluster| {
-                cluster.chars().all(|flag| flag.is_ascii_alphabetic()) && cluster.contains('t')
-            })
-    })
-}
-
 /// Refuse a `gh auth` command that reveals or changes the operator's
 /// credentials, or run it under `GH_SHIM_BYPASS=operator` after an audit line.
 /// This holds whatever repository the command runs in: the token works on
@@ -2168,13 +2157,13 @@ fn write_last_probe_silently(paths: &StatePaths, probe: &LastProbeReport) {
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.last_probe.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.last_probe);
     }
 }
 
 fn read_last_probe(paths: &StatePaths) -> Option<LastProbeReport> {
-    serde_json::from_slice(&fs::read(&paths.last_probe).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.last_probe).ok()?).ok()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5390,11 +5379,8 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
     crate::private_storage::open_root(&paths.root)?;
     let bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
     let temporary = paths.seam_state.with_extension("tmp");
-    let mut file = crate::private_storage::options()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&temporary)?;
+    let mut options = crate::private_storage::options();
+    let mut file = open_plain(&temporary, options.create(true).truncate(true).write(true))?;
     file.write_all(&bytes)?;
     // A governed result is visible only after its self-report transition is
     // durable enough to survive a process exit. Failure stays on the seam path
@@ -5404,7 +5390,7 @@ fn write_seam_state(paths: &StatePaths, state: SeamState) -> io::Result<()> {
 }
 
 fn seam_state(paths: &StatePaths) -> SeamState {
-    fs::read(&paths.seam_state)
+    read_plain(&paths.seam_state)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -5885,7 +5871,7 @@ fn disabled_last_rung_report() -> LastRungReport {
 }
 
 fn last_rung_report(paths: &StatePaths) -> LastRungReport {
-    match fs::read(&paths.rung) {
+    match read_plain(&paths.rung) {
         Ok(bytes) => match serde_json::from_slice::<RungRecord>(&bytes) {
             Ok(record) => LastRungReport {
                 rung: Some(record.rung.label()),
@@ -5959,7 +5945,7 @@ fn summarize_bypass_audit(paths: &StatePaths) -> Result<(usize, VecDeque<Value>)
 
 fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<(), String> {
     let unavailable = |error| format!("bypass audit is unavailable: {error}");
-    let file = match fs::File::open(&paths.bypass_audit) {
+    let file = match open_plain(&paths.bypass_audit, fs::OpenOptions::new().read(true)) {
         Ok(file) => file,
         // The audit file is created on the first bypass, so absence means no entries yet.
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -5979,7 +5965,7 @@ fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Resul
 }
 
 fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&fs::read(&paths.unexpected_gh_route_advertisers).ok()?)
+    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
         .ok()
         .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
 }
@@ -5998,7 +5984,7 @@ fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[Str
     };
     let _ = crate::private_storage::open_root(&paths.root);
     let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if crate::private_storage::write(&temporary, bytes).is_ok() {
+    if write_plain(&temporary, &bytes).is_ok() {
         let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
     }
 }
@@ -13610,10 +13596,6 @@ mod github_read_mutation_tests {
             "the successful mutation must still evict its own issue"
         );
     }
-}
-
-pub(crate) fn speech_protected_without_view(args: &[OsString]) -> bool {
-    !is_unbound_safe(args)
 }
 
 #[cfg(test)]

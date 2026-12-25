@@ -323,3 +323,26 @@ fn variable_set_refuses_without_operator_bypass_or_with_bot_credentials() {
     let _bot = Env::set("GH_TOKEN", Some("fake-bot-token"));
     fixture.refuses(SET, "gh_shim_bypass_bot_credentials");
 }
+
+/// While Service Connections hasn't said which repositories have a bot, no list of
+/// commands is in force. Listing variables changes nothing, so it runs then, too,
+/// except in a worker's shell, which never uses the person's `gh`.
+#[test]
+fn variables_are_listed_without_a_list_of_commands_except_for_workers() {
+    let fixture = Fixture::new();
+    live_owners::decide_for_test(&fixture.paths.root, None);
+    assert!(list_in_force(&fixture.paths).is_none());
+    let ran = std::cell::Cell::new(false);
+    let (status, lines) = fixture.run(LIST, |args| {
+        assert_eq!(args[..2], argv(LIST)[..]);
+        ran.set(true);
+        73
+    });
+    assert_eq!((status, ran.get()), (73, true), "{lines:?}");
+    {
+        let _bypass = Env::set("GH_SHIM_BYPASS", Some("operator"));
+        fixture.refuses(SET, "gh_shim_manifest_unavailable");
+    }
+    let _worker = Env::set("AFT_GH_WORKER_WRITE_POLICY", Some("1"));
+    fixture.refuses(LIST, "not available in worker shells");
+}

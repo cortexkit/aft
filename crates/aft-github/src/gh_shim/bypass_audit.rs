@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::{OperatorLabelEdit, StatePaths};
+use super::{open_plain, OperatorLabelEdit, StatePaths};
 
 pub(super) fn append_bypass_audit(
     paths: &StatePaths,
@@ -58,10 +58,8 @@ fn append_record(paths: &StatePaths, record: &Value, origin: AuditOrigin) -> io:
     crate::private_storage::open_root(&paths.root)?;
     let mut line = serde_json::to_vec(&AuditLine { record, origin }).map_err(io::Error::other)?;
     line.push(b'\n');
-    let mut file = crate::private_storage::options()
-        .create(true)
-        .append(true)
-        .open(&paths.bypass_audit)?;
+    let mut options = crate::private_storage::options();
+    let mut file = open_plain(&paths.bypass_audit, options.create(true).append(true))?;
     file.write_all(&line)?;
     // An operator bypass is allowed only after the audit record is durable enough
     // to survive a process replacement. If this returns an error we do not exec.

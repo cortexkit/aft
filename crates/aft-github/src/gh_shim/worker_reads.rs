@@ -170,9 +170,7 @@ pub(super) fn candidate(args: &[OsString], manifest: &Manifest, platform: &str) 
 fn reviewed_tuple(args: &[OsString]) -> Option<String> {
     if enable_gate::operator_disabled()
         || args.iter().any(|arg| arg.to_str().is_none())
-        || args
-            .iter()
-            .any(|arg| matches!(arg.to_str(), Some("--help" | "-h")))
+        || help_requested(args)
     {
         return None;
     }
@@ -277,7 +275,7 @@ fn record_lookup(paths: &StatePaths, result: &Result<Option<bool>, String>) {
 }
 
 pub(super) fn last_lookup(paths: &StatePaths) -> Option<LookupRecord> {
-    serde_json::from_slice(&fs::read(paths.root.join("read-session-lookup.json")).ok()?).ok()
+    serde_json::from_slice(&read_plain(&paths.root.join("read-session-lookup.json")).ok()?).ok()
 }
 
 pub(super) fn refuse_unavailable_command(args: &[OsString]) -> Option<i32> {

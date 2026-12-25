@@ -6,6 +6,8 @@ use super::*;
 #[path = "bot_writes.rs"]
 mod bot_writes;
 use bot_writes::*;
+#[path = "unusual_commands.rs"]
+mod unusual_commands;
 
 const PERSON: i32 = 73;
 const REFUSED: i32 = 86;
