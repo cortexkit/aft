@@ -431,6 +431,8 @@ fn sandbox_level_policy_selects_real_roles_and_shares_the_full_credential_floor(
                 ".npmrc",
                 ".pypirc",
                 ".kube/config",
+                ".local/share/cortexkit/claustrum",
+                ".local/share/cortexkit/claustrum-key",
             ]
             .map(|path| h.join(path)),
         );
