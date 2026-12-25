@@ -1315,8 +1315,9 @@ mod hot_path_tests {
     fn minimum_window_does_not_allocate_per_overlapping_window() {
         let tokens = vec!["alpha".to_string(), "beta".to_string()];
         let text = format!("alpha\n{}beta\n", "unrelated\n".repeat(1000));
-        // Builds this thread's finder for the tokens.
-        minimum_content_token_window("warmup", &tokens);
+        // Builds this thread's finder for the tokens, and the word search that
+        // only a line with a token reaches.
+        minimum_content_token_window("alpha", &tokens);
         let (actual, allocations) =
             aft_base::test_allocations::count(|| minimum_content_token_window(&text, &tokens));
         assert_eq!(actual, None);

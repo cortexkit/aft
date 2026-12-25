@@ -116,9 +116,10 @@ fn check(root: &Path, worker: bool) {
             "{label}: no login file"
         );
         // The sandbox has a rule of its own for Cargo's login file: it closes
-        // every name in that folder that starts with `credentials`.
+        // every name in that folder that starts with `credentials`. With
+        // bubblewrap, a closed file is there and empty.
         let cargo = format!(
-            "/bin/cat {} >/dev/null 2>&1 && echo CARGO_LOGIN_OPEN; \
+            "/usr/bin/grep -q disposable {} 2>/dev/null && echo CARGO_LOGIN_OPEN; \
              echo 'error: no token found, please run `cargo login`' >&2; exit 101",
             path_arg(&token)
         );
