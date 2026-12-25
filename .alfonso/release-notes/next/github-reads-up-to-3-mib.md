@@ -1,0 +1,1 @@
+- GitHub `gh` reads such as run and release lists now work up to 3 MiB instead of failing over 1 MiB; job logs are unchanged.

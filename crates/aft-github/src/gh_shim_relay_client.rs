@@ -1866,7 +1866,9 @@ pub(super) fn read_request_budget(relay: &RelayContext) -> Duration {
 }
 
 /// Send one github_read request through AFT's ticket-authenticated management
-/// relay. Tool refusals remain Response bodies; Error frames are transport errors.
+/// relay. Tool refusals remain Response bodies; Error frames are transport
+/// errors except `response_too_large`, which is returned in the decoder's
+/// refusal shape so the caller sees a narrowable size refusal.
 pub(super) fn read_request(
     relay: &RelayContext,
     request: &Value,
@@ -1913,7 +1915,25 @@ pub(super) fn read_request(
             let body = json!({"op": crate::gh_shim_relay::READ_REQUEST_OPERATION, "params": {"ticket": ticket, "request": request}});
             let reply = consumer.request(&route, serde_json::to_vec(&body).map_err(|error| error.to_string())?, CallOptions::default()).await;
             let _ = consumer.close_handle(&route, CloseRouteOptions::default()).await;
-            let bytes = reply.map_err(|error| format!("read relay transport error: {error}"))?;
+            let bytes = match reply {
+                Ok(bytes) => bytes,
+                Err(subc_client_rs::CallError::Module(error)) if error.code == "response_too_large" => {
+                    // A read whose encoded envelope exceeds the daemon's
+                    // delivery limit arrives as a response_too_large Error
+                    // frame. Wrap it in the refusal envelope `decode_reply`
+                    // expects (including transmission) so it decodes as a
+                    // ResponseTooLarge refusal to narrow, not as a malformed
+                    // reply or a generic transport failure.
+                    return Ok(json!({
+                        "error": {
+                            "code": "response_too_large",
+                            "transmission": "sent",
+                            "message": error.message,
+                        }
+                    }));
+                }
+                Err(error) => return Err(format!("read relay transport error: {error}")),
+            };
             let envelope: Value = serde_json::from_slice(&bytes).map_err(|error| format!("malformed read relay response: {error}"))?;
             match envelope["status"].as_str() {
                 Some("ok") => envelope.get("data").cloned().ok_or_else(|| "read relay response omitted data".to_string()),

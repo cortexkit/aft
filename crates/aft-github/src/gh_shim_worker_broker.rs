@@ -31,12 +31,17 @@ pub const CHILD_KEYS: [&str; 5] = [
 #[doc(hidden)]
 pub const MAX_FRAME: usize = 65_536;
 #[cfg(unix)]
-const MAX_RESPONSE: usize = 2_097_152;
-// A UTF-8 body byte can expand to six JSON bytes (for example, NUL becomes
-// \u0000). Leave one request frame for the typed result's metadata and wrapper.
+// Largest single unchunked reply frame; larger replies use chunked framing.
 #[cfg(unix)]
-const MAX_ENCODED_RESPONSE: usize =
-    crate::gh_shim::read_contract::MAX_REPLY_BYTES as usize * 6 + MAX_FRAME;
+const MAX_RESPONSE: usize = 2_097_152;
+
+// Worst case a body byte grows sixfold in JSON (NUL becomes \u0000). Allow that
+// expansion plus one frame for the typed result's metadata and wrapper, scaled
+// to each request's body cap so a 1 MiB job log never claims a bulk read's wire ceiling.
+#[cfg(unix)]
+fn max_encoded_reply_bytes(body_cap: u64) -> usize {
+    body_cap as usize * 6 + MAX_FRAME
+}
 
 #[cfg(unix)]
 #[doc(hidden)]
@@ -71,6 +76,16 @@ pub enum Operation {
     },
 }
 
+/// Reply body byte cap for replies to this operation, shared by the broker
+/// server and client so both enforce the same job-log or bulk read limit.
+#[doc(hidden)]
+pub fn operation_reply_body_cap(operation: &Operation) -> u64 {
+    match operation {
+        Operation::ReadRequest { request } => request.reply_cap_bytes(),
+        Operation::SessionContext => crate::gh_shim::read_contract::MAX_READ_REPLY_BYTES,
+    }
+}
+
 #[cfg(unix)]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -99,10 +114,28 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, RelayReply> {
 }
 
 #[cfg(unix)]
+fn json_len<T: serde::Serialize + ?Sized>(value: &T) -> Result<u64, serde_json::Error> {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+#[cfg(unix)]
 #[doc(hidden)]
 pub async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     mut response: RelayReply,
+    body_cap: u64,
 ) -> std::io::Result<()> {
     // Lean Plexus replies omit `isError`; there a missing `error` member marks
     // success, so the size cap applies to both reply forms.
@@ -113,18 +146,17 @@ pub async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
     if response.ok && !is_error {
         if let Some(result) = response.data.get("result") {
             let body = result.get("body").unwrap_or(result);
+            // Measure compact JSON without building a throwaway copy of the body.
             let size = match body.as_str() {
-                Some(text) => text.len(),
-                None => serde_json::to_vec(body)
-                    .map_err(std::io::Error::other)?
-                    .len(),
+                Some(text) => text.len() as u64,
+                None => json_len(body).map_err(std::io::Error::other)?,
             };
-            let cap = crate::gh_shim::read_contract::MAX_REPLY_BYTES;
-            if size as u64 > cap {
+            if size > body_cap {
                 response = RelayReply {
                     ok: false,
                     data: json!({"refusal_code":"response_too_large","message":format!(
-                        "worker read response is {size} bytes; cap is {cap} bytes (1 MiB); narrow the request"
+                        "worker read response is {size} bytes; cap is {body_cap} bytes ({} MiB); narrow the request",
+                        body_cap / (1024 * 1024)
                     )}),
                 };
             }
@@ -132,7 +164,7 @@ pub async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
     }
     // Plexus also returns human-readable and structured copies of the result.
     // The worker decoder only consumes these three contract fields; carrying
-    // the duplicate bodies can overflow the wire cap below the 1 MiB body cap.
+    // the duplicate bodies can overflow the wire cap below the body cap.
     if response.data["isError"].is_boolean() {
         if let Some(data) = response.data.as_object_mut() {
             data.retain(|key, _| matches!(key.as_str(), "isError" | "result" | "error"));
@@ -140,12 +172,16 @@ pub async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
     }
     let body = json!({"status": if response.ok { "ok" } else { "error" }, "data": response.data});
     let mut bytes = serde_json::to_vec(&body).map_err(std::io::Error::other)?;
-    if bytes.len() > MAX_ENCODED_RESPONSE {
+    // Free the decoded reply tree before streaming frames so a large chunked
+    // reply is not held alongside its encoded bytes for the whole write.
+    drop(body);
+    let wire_cap = max_encoded_reply_bytes(body_cap);
+    if bytes.len() > wire_cap {
         bytes = serde_json::to_vec(&json!({
             "status":"error",
             "data":{"refusal_code":"response_too_large","message":format!(
-                "encoded worker read reply is {} bytes; wire cap is {MAX_ENCODED_RESPONSE} bytes (read body cap is {} bytes)",
-                bytes.len(), crate::gh_shim::read_contract::MAX_REPLY_BYTES
+                "encoded worker read reply is {} bytes; wire cap is {wire_cap} bytes (read body cap is {body_cap} bytes)",
+                bytes.len()
             )}
         }))
         .map_err(std::io::Error::other)?;
@@ -168,7 +204,10 @@ pub async fn write_reply<W: tokio::io::AsyncWrite + Unpin>(
 }
 
 #[cfg(unix)]
-async fn read_reply<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Value, String> {
+async fn read_reply<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    body_cap: u64,
+) -> Result<Value, String> {
     let bytes = read_frame(reader, MAX_RESPONSE)
         .await
         .map_err(|error| format!("worker read broker reply failed: {error}"))?;
@@ -180,17 +219,19 @@ async fn read_reply<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> Result<V
     let size = reply["bytes"]
         .as_u64()
         .ok_or_else(|| "worker read broker chunk length malformed".to_string())?;
-    if size == 0 || size > MAX_ENCODED_RESPONSE as u64 {
+    let wire_cap = max_encoded_reply_bytes(body_cap);
+    if size == 0 || size > wire_cap as u64 {
         return Err(format!(
-            "worker read broker chunked reply is {size} bytes; cap is {MAX_ENCODED_RESPONSE} bytes"
+            "worker read broker chunked reply is {size} bytes; cap is {wire_cap} bytes"
         ));
     }
-    let mut bytes = Vec::with_capacity(size as usize);
+    // Grow only by frames that actually arrive, never by the peer's claimed total.
+    let mut bytes = Vec::new();
     while bytes.len() < size as usize {
-        let chunk = read_frame(reader, MAX_FRAME.min(size as usize - bytes.len()))
+        let remaining = size as usize - bytes.len();
+        read_frame_into(reader, MAX_FRAME.min(remaining), &mut bytes)
             .await
             .map_err(|error| format!("worker read broker reply chunk failed: {error}"))?;
-        bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| "worker read broker reply malformed".to_string())
 }
@@ -201,6 +242,17 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     cap: usize,
 ) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_frame_into(reader, cap, &mut bytes).await?;
+    Ok(bytes)
+}
+
+#[cfg(unix)]
+async fn read_frame_into<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    cap: usize,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<()> {
     let size = reader.read_u32().await? as usize;
     if size == 0 || size > cap {
         return Err(std::io::Error::new(
@@ -208,9 +260,9 @@ pub async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
             format!("broker frame is {size} bytes; cap is {cap} bytes (size must be nonzero)"),
         ));
     }
-    let mut bytes = vec![0; size];
-    reader.read_exact(&mut bytes).await?;
-    Ok(bytes)
+    let start = bytes.len();
+    bytes.resize(start + size, 0);
+    reader.read_exact(&mut bytes[start..]).await.map(|_| ())
 }
 
 #[cfg(unix)]
@@ -245,9 +297,9 @@ impl std::fmt::Display for ClientError {
 
 pub(crate) struct Client {
     #[cfg(unix)]
-    socket: PathBuf,
+    pub(crate) socket: PathBuf,
     #[cfg(unix)]
-    capability_file: PathBuf,
+    pub(crate) capability_file: PathBuf,
 }
 impl Client {
     pub(crate) fn from_process() -> Result<Self, ClientError> {
@@ -315,6 +367,7 @@ pub(crate) fn request(
         if capability.len() != 32 || !capability.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(failure_text("capability_malformed"));
         }
+        let body_cap = operation_reply_body_cap(&operation);
         let bytes = serde_json::to_vec(&Envelope {
             capability,
             operation,
@@ -341,7 +394,7 @@ pub(crate) fn request(
                 write_frame(&mut stream, &bytes)
                     .await
                     .map_err(|_| failure_text("broker_unavailable"))?;
-                let reply = read_reply(&mut stream)
+                let reply = read_reply(&mut stream, body_cap)
                     .await
                     .map_err(|error| failure_text(&error))?;
                 match reply["status"].as_str() {
@@ -391,7 +444,7 @@ pub mod test_wire {
     pub async fn read_reply<R: tokio::io::AsyncRead + Unpin>(
         reader: &mut R,
     ) -> Result<Value, String> {
-        super::read_reply(reader).await
+        super::read_reply(reader, crate::gh_shim::read_contract::MAX_READ_REPLY_BYTES).await
     }
 
     pub async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
