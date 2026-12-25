@@ -785,7 +785,8 @@ fn effective_identity(
         consumer_elicitation_capable: owner.consumer_elicitation_capable,
         held_reply: run.held_reply,
         held_update: run.held_update,
-        // Only a build-server job that is held for earlier calls sends them.
+        // Among a program's calls, only a build-server job that is held for
+        // earlier calls sends call keepalives.
         call_keepalive: run.call_keepalive,
         call_yield: false,
         held_release: false,
