@@ -1,0 +1,1 @@
+- With `file_access.outside_project: allow`, workers still ask their main agent before their file tools leave their own checkout. `allow` counts for main agents.

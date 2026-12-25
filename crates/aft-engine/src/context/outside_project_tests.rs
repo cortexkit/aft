@@ -105,8 +105,10 @@ fn outside_project_read_and_write_matrix() {
         } else {
             access_policy::ACCESS_ASK_REQUIRED
         };
+        // `allow` counts for main agents. A worker still asks its head.
+        let under_allow = (role == "worker").then_some(ask_code);
         for (setting, code) in [
-            (OutsideProject::Allow, None),
+            (OutsideProject::Allow, under_allow),
             (OutsideProject::Ask, Some(ask_code)),
             (OutsideProject::Refuse, Some("path_outside_root")),
         ] {
@@ -122,7 +124,7 @@ fn outside_project_read_and_write_matrix() {
                         response.data["code"], code,
                         "{role} {setting:?}: {response:?}"
                     );
-                    if setting == OutsideProject::Ask {
+                    if setting != OutsideProject::Refuse {
                         assert!(access_policy::is_access_request(&response));
                     }
                 } else {

@@ -190,13 +190,13 @@ fn head_checkout_typo_keeps_asking_for_edit_and_not_found_for_read() {
     assert_eq!(f.read(&f.typo).data["code"], "not_found");
 }
 
-/// `allow` skips the question for a path that a file tool names, also in a
-/// worker's session and in another worker's checkout.
+/// `allow` is for main agents: a worker's file tools still ask before they
+/// leave its checkout, also for another worker's checkout.
 #[test]
-fn worker_file_tools_leave_the_checkout_unasked_under_allow() {
+fn worker_file_tools_ask_outside_the_checkout_under_allow() {
     let name = concat!(
         module_path!(),
-        "::worker_file_tools_leave_the_checkout_unasked_under_allow"
+        "::worker_file_tools_ask_outside_the_checkout_under_allow"
     );
     let Some(f) = Fixture::isolated(name) else {
         return;
@@ -207,10 +207,7 @@ fn worker_file_tools_leave_the_checkout_unasked_under_allow() {
     let _scope = f.scope("worker");
     let _route = consent();
     for path in [&f.sibling, &f.outside] {
-        let read = f.read(path);
-        assert!(read.success, "{path:?}: {:?}", read.data);
-        let edit = f.edit(path);
-        assert!(edit.success, "{path:?}: {:?}", edit.data);
-        assert_eq!(std::fs::read_to_string(path).unwrap(), "after\n");
+        assert_asks(f.edit(path), path);
+        assert_asks(f.read(path), path);
     }
 }
