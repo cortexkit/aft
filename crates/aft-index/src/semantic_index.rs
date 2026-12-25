@@ -1830,14 +1830,15 @@ enum SemanticEmbeddingEngine {
     /// backend string stays "fastembed" for index-fingerprint compatibility.
     Local(LocalEmbeddingEngine),
     OpenAiCompatible {
-        client: Client,
+        /// The settings took the address from a variable, so messages leave it out.
+        url_is_private: bool,
         model: String,
         base_url: String,
         api_key: Option<model::OpenAiApiKey>,
         usage: Option<aft_base::spend_usage::Provider>,
     },
     Ollama {
-        client: Client,
+        url_is_private: bool,
         model: String,
         base_url: String,
     },
@@ -3575,7 +3576,7 @@ impl SemanticEmbeddingModel {
                 .embed(&texts)
                 .map_err(|error| format!("failed to embed batch: {error}")),
             SemanticEmbeddingEngine::OpenAiCompatible {
-                client,
+                url_is_private,
                 model,
                 base_url,
                 api_key,
@@ -3589,7 +3590,7 @@ impl SemanticEmbeddingModel {
                 };
                 let usage = usage.as_ref().map(|provider| (provider, owner));
                 let vectors = model::embed_openai(
-                    client,
+                    *url_is_private,
                     model,
                     base_url,
                     api_key.as_ref(),
@@ -3601,12 +3602,13 @@ impl SemanticEmbeddingModel {
                 Ok(vectors)
             }
             SemanticEmbeddingEngine::Ollama {
-                client,
+                url_is_private,
                 model,
                 base_url,
             } => {
                 let expected_text_count = texts.len();
                 let endpoint = build_ollama_embeddings_endpoint(base_url);
+                let client = model::server_client(base_url, *url_is_private, policy)?;
 
                 #[derive(Serialize)]
                 struct OllamaPayload<'a> {
@@ -3621,10 +3623,8 @@ impl SemanticEmbeddingModel {
 
                 let raw = send_embedding_request(
                     || {
-                        // `.json(&payload)` sets Content-Type automatically.
-                        // Same duplicate-header trap as the OpenAI branch above
-                        // — most Ollama servers tolerate it, but the
-                        // single-Content-Type form is the correct one.
+                        // `.json(&payload)` sets Content-Type; most Ollama
+                        // servers tolerate a second one, but it isn't correct.
                         client.post(&endpoint).json(&payload)
                     },
                     "ollama",

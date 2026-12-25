@@ -33,7 +33,7 @@ pub(super) fn probe_remote_backend(base_url: &str) -> Result<(), String> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| "invalid base_url: no port".to_string())?;
-    if let Some(proxy) = outbound_proxy::for_url(&url) {
+    if let Some(proxy) = aft_net::model_server::proxy(&url, PROXY_TIMEOUT).map_err(unreachable)? {
         return probe_through(&proxy, url.scheme(), &host, port)
             .map_err(|error| unreachable(error.to_string()));
     }
@@ -87,7 +87,7 @@ mod tests {
         let proxy = TestProxy::start(Behavior::ConnectTo(backend.local_addr().unwrap()));
         std::env::set_var("ALL_PROXY", proxy.url_with_sign_in("name", "secret"));
         assert_eq!(probe_remote_backend("https://backend.test/v1"), Ok(()));
-        assert_eq!(probe_remote_backend("http://backend.test/v1"), Ok(()));
+        assert_eq!(probe_remote_backend("http://203.0.113.9/v1"), Ok(()));
         assert_eq!(
             proxy.requests().first().map(String::as_str),
             Some("CONNECT backend.test:443 HTTP/1.1")
