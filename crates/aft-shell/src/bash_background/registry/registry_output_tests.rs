@@ -1426,14 +1426,6 @@ fn cargo_verdict_nextest_keeps_fail_and_timeout_names() {
 }
 
 #[test]
-fn cargo_verdict_nextest_keeps_timeout_name_independently() {
-    let (foreground, completion) = nextest_agent_text();
-    for text in [foreground, completion] {
-        assert!(text.contains("TIMEOUT [  60.001s] demo::unit hangs"));
-    }
-}
-
-#[test]
 fn cargo_verdict_nextest_keeps_summary() {
     let (foreground, completion) = nextest_agent_text();
     for text in [foreground, completion] {
