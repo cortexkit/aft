@@ -67,6 +67,18 @@ def requests(connections, user):
     print("SIGN bound", ask(connections[2], sign(login))[0], flush=True)
 
 
+def is_channel(number):
+    """Whether this is the kind of socket on which AFT hears who connects."""
+    try:
+        with socket.socket(fileno=os.dup(number)) as copy:
+            return copy.type == socket.SOCK_SEQPACKET
+    except OSError:
+        return False
+
+
+# With the channel, this program could name any other one as the one that connects.
+if any(is_channel(number) for number in range(3, 64)):
+    sys.exit("the command inherited the channel")
 mode, user = sys.argv[1], sys.argv[2]
 connections = [connect() for _ in range(3)]
 if mode == "other":
