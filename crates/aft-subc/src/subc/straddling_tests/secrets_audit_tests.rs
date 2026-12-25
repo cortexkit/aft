@@ -1062,10 +1062,12 @@ fn audit_time_limit_during_an_approval_names_the_open_card() {
                     8192,
                 )
                 .unwrap();
-            assert_eq!(
+            // AFT stops the proxy before it ends the command, so curl can see
+            // the closed connection first and fail by itself.
+            assert!(matches!(
                 snapshot.info.status,
-                crate::protocol::BgTaskStatus::TimedOut
-            );
+                crate::protocol::BgTaskStatus::TimedOut | crate::protocol::BgTaskStatus::Failed
+            ));
             let lines: Vec<_> = snapshot
                 .output_preview
                 .lines()
