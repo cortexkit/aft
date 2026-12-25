@@ -31,6 +31,12 @@ on:
         description: Allow saving shared CI caches
         type: boolean
         default: true
+      reuse_train:
+        description: >-
+          A green train run already tested exactly these files, so every job
+          here reports as skipped. Only tests.yml on a push to main sets it.
+        type: boolean
+        default: false
 
 env:
   AFT_CI_CACHE_READ_ONLY: ${{ !inputs.cache_write }}
@@ -50,7 +56,7 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e-linux-binary:
     name: E2E binary (Linux x64)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     # Without stored build results a slow runner needs more than 25 minutes.
     timeout-minutes: 45
@@ -97,7 +103,7 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e-opencode2-binary:
     name: E2E binary (OpenCode 2, Linux x64)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     # Without stored build results a slow runner needs more than 25 minutes.
     timeout-minutes: 45
@@ -165,7 +171,7 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e-linux:
     name: E2E (Linux Docker)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: e2e-linux-binary
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -248,7 +254,7 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e-opencode2-linux:
     name: OpenCode 2 (Linux Docker)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: e2e-opencode2-binary
     runs-on: ubuntu-22.04
     timeout-minutes: 37
@@ -430,7 +436,7 @@ jobs:
   # ---------------------------------------------------------------------------
   pi-rpc-e2e:
     name: E2E (Pi RPC)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: e2e-linux-binary
     runs-on: ubuntu-22.04
     # 25: the job builds cargo + bun deps + dists before testing; with cold or
@@ -484,7 +490,7 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e-windows:
     name: E2E (Windows native)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: windows-2025
     # A cold Cargo build on GitHub's 4-core Windows runner takes 21-25 minutes
     # on its own. Leave time for runner setup and the native e2e suite as well.
@@ -586,7 +592,7 @@ jobs:
 
   e2e-macos:
     name: E2E (macOS native)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: macos-26
     # Landing E2E tests exercise behavior, not release-calibrated latency.
     # Publication still tests the shipped release binary in release.yml.

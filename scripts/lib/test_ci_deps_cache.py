@@ -187,9 +187,12 @@ class HealthTests(unittest.TestCase):
         def api(method, endpoint, **params):
             self.assertEqual(method, "GET")
             if endpoint.endswith("/tests.yml/runs"):
-                self.assertEqual(params["branch"], "main")
-                listed = [{"id": 99, "conclusion": "cancelled", "head_sha": "c" * 40}]
-                listed += [{"id": i, "conclusion": "success", "head_sha": "a" * 40} for i in range(len(runs))]
+                self.assertEqual(params["event"], "push")
+                listed = [{"id": 99, "conclusion": "cancelled", "head_sha": "c" * 40, "head_branch": "main"},
+                          # No jobs are defined for this run, so reading it fails the test.
+                          {"id": 98, "conclusion": "success", "head_sha": "b" * 40, "head_branch": "ci-speed/x"}]
+                listed += [{"id": i, "conclusion": "success", "head_sha": "a" * 40,
+                            "head_branch": "train/post1" if i % 2 else "main"} for i in range(len(runs))]
                 return json.dumps({"workflow_runs": listed}).encode()
             parts = endpoint.split("/")
             if parts[2] == "runs":
@@ -207,7 +210,7 @@ class HealthTests(unittest.TestCase):
             status = deps.health(api)
         return status, output.getvalue()
 
-    def test_fails_only_when_three_main_runs_in_a_row_got_nothing(self):
+    def test_fails_only_when_three_main_or_train_runs_in_a_row_got_nothing(self):
         good, bad = [job_log("exact", 10)] * 3, [job_log("none", 500)] * 2 + [job_log("exact", 10)]
         status, output = self.health([bad, bad, bad, good])
         self.assertEqual(status, 1)

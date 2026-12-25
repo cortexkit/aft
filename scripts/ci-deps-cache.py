@@ -228,12 +228,15 @@ def run_results(run_id: int, api=github) -> list[dict]:
 
 
 def health(api=github) -> int:
-    """Fail when the last main runs all got nothing out of the stored folders."""
-    runs = json.loads(api("GET", "/actions/workflows/tests.yml/runs", branch="main",
-                          status="completed", per_page=20))["workflow_runs"]
+    """Fail when the last main and train runs all got nothing out of the stored folders."""
+    runs = json.loads(api("GET", "/actions/workflows/tests.yml/runs", event="push",
+                          status="completed", per_page=50))["workflow_runs"]
     useful = []
     for run in runs:
         if run["conclusion"] not in ("success", "failure"):
+            continue
+        # Main builds nothing when a train run already tested its files.
+        if run["head_branch"] != "main" and not run["head_branch"].startswith("train/"):
             continue
         results = run_results(run["id"], api)
         if not results:
@@ -247,11 +250,11 @@ def health(api=github) -> int:
         if len(useful) == HEALTH_RUNS:
             break
     if len(useful) == HEALTH_RUNS and not any(useful):
-        print(f"::error title=Stored dependencies save nothing::In each of the last {HEALTH_RUNS} main runs, "
+        print(f"::error title=Stored dependencies save nothing::In each of the last {HEALTH_RUNS} full runs, "
               "fewer than half of the builds got their third-party crates from a stored folder. "
               "The lines above show each build; .github/workflows/dependency-cache.yml writes the folders.")
         return 1
-    print(f"Stored dependencies are useful in {sum(useful)} of {len(useful)} checked main runs")
+    print(f"Stored dependencies are useful in {sum(useful)} of {len(useful)} checked runs")
     return 0
 
 

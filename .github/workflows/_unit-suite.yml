@@ -37,6 +37,12 @@ on:
         description: Allow saving shared CI caches
         type: boolean
         default: true
+      reuse_train:
+        description: >-
+          A green train run already tested exactly these files, so every job
+          here reports as skipped. Only tests.yml on a push to main sets it.
+        type: boolean
+        default: false
     outputs:
       windows_archive_result:
         description: Result of the Windows nextest archive build
@@ -72,7 +78,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-nextest-archive:
     name: Cargo test archive (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     # Without stored dependencies a slow runner needs 26-30 minutes.
     timeout-minutes: 45
@@ -135,7 +141,7 @@ jobs:
 
   unit-linux-native-inputs:
     name: Audit native Rust inputs (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -183,7 +189,7 @@ jobs:
 
   unit-linux-default-guards:
     name: Engine source and shell registration guards (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -214,7 +220,7 @@ jobs:
 
   unit-linux-archive-probes:
     name: Serial Rust archive probes (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     # Three bounded archive attempts can take 30 minutes including backoff.
@@ -241,7 +247,7 @@ jobs:
 
   unit-linux-inventory-proof:
     name: Prove Rust test inventory (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: [unit-linux-nextest-archive, unit-linux-native-inputs]
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -271,7 +277,7 @@ jobs:
 
   unit-linux-summary:
     name: Unit tests (Linux)
-    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-linux
       - unit-linux-nextest-archive
@@ -300,7 +306,7 @@ jobs:
 
   unit-linux-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     # Spawned ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
@@ -360,7 +366,7 @@ jobs:
 
   unit-linux:
     name: Cargo conformance + Bun tests (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     # Green runs take 28-30 minutes (library tests, conformance, then the Bun
@@ -422,6 +428,7 @@ jobs:
           python3 -m unittest discover -s scripts/lib -p test_ci_storm_inventory.py -v
           python3 -m unittest discover -s scripts/lib -p test_cache_write_policy.py -v
           python3 -m unittest discover -s scripts/lib -p test_ci_deps_cache.py -v
+          python3 -m unittest discover -s scripts/lib -p test_train_result.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_artifact.py -v
           python3 -m unittest discover -s scripts/lib -p test_native_release_workflow.py -v
           python3 -m unittest discover -s scripts/lib -p test_release_macos_app.py -v
@@ -534,7 +541,7 @@ jobs:
 
   unit-linux-real-daemon:
     name: Real-daemon tool-provider tests (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     # Usually 10 minutes; fetching the code from GitHub alone has taken 10 more.
     timeout-minutes: 30
@@ -561,7 +568,7 @@ jobs:
 
   plugin-e2e-linux:
     name: Plugin e2e (${{ matrix.suite }}, Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # ck-subc release binaries need glibc 2.39 (Ubuntu 24.04).
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -648,7 +655,7 @@ jobs:
   # a skipped matrix does not expand its names. The shared action owns execution.
   unit-linux-nextest:
     name: Cargo integration shard 1/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     # Allow up to 30 minutes to recover the archive before running the shard.
@@ -662,7 +669,7 @@ jobs:
 
   unit-linux-nextest-2:
     name: Cargo integration shard 2/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -675,7 +682,7 @@ jobs:
 
   unit-linux-nextest-3:
     name: Cargo integration shard 3/3 (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs: unit-linux-nextest-archive
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -688,7 +695,7 @@ jobs:
 
   worker-gh-read-landlock:
     name: Worker GitHub reads (required Landlock)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # The Ubuntu 24.04 runner kernel meets the required Landlock ABI v3 floor.
     runs-on: ubuntu-24.04
     # Green runs take 14-25 minutes, most of it building the aft binary; on
@@ -769,7 +776,7 @@ jobs:
   # ---------------------------------------------------------------------------
   sandbox-landlock-probes:
     name: Sandbox real-kernel Landlock probes
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -820,7 +827,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-storm:
     name: Release storm (Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     env:
@@ -869,7 +876,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-linux-msrv:
     name: MSRV check (rustc 1.92)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
@@ -891,7 +898,7 @@ jobs:
   # Compile Windows GNU test targets without linking or running test binaries.
   unit-linux-windows-gnu-check:
     name: Cargo check deny-warnings (Windows GNU on Linux)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -937,7 +944,7 @@ jobs:
   # ---------------------------------------------------------------------------
   unit-macos-nextest-archive:
     name: Cargo test archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 80
     env:
@@ -1023,7 +1030,7 @@ jobs:
 
   unit-macos-libtest-archive:
     name: Cargo libtest archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     # Leave extra time for a cold build of all library test harnesses.
     runs-on: macos-26
     timeout-minutes: 140
@@ -1121,7 +1128,7 @@ jobs:
   unit-macos-native-checks:
     # Each check runs on its own runner so neither blocks archive upload.
     name: ${{ matrix.check == 'inputs' && 'Audit native Rust inputs (macOS)' || 'Serial backtrace probe (macOS)' }}
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 80
     strategy:
@@ -1171,7 +1178,7 @@ jobs:
 
   unit-macos-bin-archive:
     name: Cargo bin-test archive (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     runs-on: macos-26
     timeout-minutes: 75
     env:
@@ -1240,7 +1247,7 @@ jobs:
 
   unit-macos-inventory-proof:
     name: Prove Rust test inventory (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1317,7 +1324,7 @@ jobs:
 
   unit-macos:
     name: Unit tests (macOS)
-    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     needs:
       - unit-macos-nextest-archive
       - unit-macos-libtest-archive
@@ -1361,7 +1368,7 @@ jobs:
 
   unit-macos-nextest:
     name: Cargo integration shard 1/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1400,7 +1407,7 @@ jobs:
 
   unit-macos-nextest-2:
     name: Cargo integration shard 2/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1439,7 +1446,7 @@ jobs:
 
   unit-macos-nextest-3:
     name: Cargo integration shard 3/3 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs: unit-macos-nextest-archive
     runs-on: macos-26
     timeout-minutes: 70
@@ -1478,7 +1485,7 @@ jobs:
 
   unit-macos-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/8 (macOS)
-    if: ${{ !inputs.windows_arm64_only && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ !inputs.windows_arm64_only && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs:
       - unit-macos-libtest-archive
       - unit-macos-bin-archive
@@ -1578,7 +1585,7 @@ jobs:
 
   unit-macos-watcher:
     name: Cargo watcher tests (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: macos-26
     timeout-minutes: 70
     env:
@@ -1659,7 +1666,7 @@ jobs:
 
   unit-macos-conformance:
     name: Cargo conformance + Bun tests (macOS)
-    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}
+    if: ${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' && !inputs.reuse_train }}
     # This lane builds its own binary and consumes no test archives.
     # The summary still requires both conformance and every archive/shard lane.
     runs-on: macos-26
@@ -1823,7 +1830,7 @@ jobs:
 
   unit-windows-nextest-archive:
     name: Cargo test archive (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Leave room for a build without stored dependencies.
     timeout-minutes: 60
@@ -1920,7 +1927,7 @@ jobs:
 
   unit-windows-native-inputs:
     name: Audit native Rust inputs (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
     env:
@@ -1975,7 +1982,7 @@ jobs:
 
   unit-windows-inventory-proof:
     name: Prove Rust test inventory (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: [unit-windows-nextest-archive, unit-windows-native-inputs]
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 60
@@ -2023,7 +2030,7 @@ jobs:
 
   unit-windows-libtest-shard:
     name: Cargo libtest shard ${{ matrix.shard }}/9 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A shard normally takes 11-13 minutes. On a slow hosted runner the
@@ -2110,7 +2117,7 @@ jobs:
 
   unit-windows-results:
     name: Collect Windows unit results
-    if: ${{ always() && (github.event_name != 'pull_request' || inputs.pr_platform_advisory) }}
+    if: ${{ always() && ((github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory) }}
     needs:
       - unit-windows-nextest-archive
       - unit-windows-libtest-shard
@@ -2129,7 +2136,7 @@ jobs:
 
   unit-windows-watcher:
     name: Cargo watcher + conformance (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # A cold arm64 build and the serial watcher tests can take over 20 minutes.
     # Without stored dependencies, x64 jobs that had passed their tests were
@@ -2198,7 +2205,7 @@ jobs:
 
   unit-windows-cargo:
     name: Cargo integration shard 1/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Allow up to 15 minutes to recover the archive before running the shard.
@@ -2231,7 +2238,7 @@ jobs:
 
   unit-windows-cargo-2:
     name: Cargo integration shard 2/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
@@ -2263,7 +2270,7 @@ jobs:
 
   unit-windows-cargo-3:
     name: Cargo integration shard 3/3 (Windows)
-    if: ${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}
+    if: ${{ (github.event_name != 'pull_request' && !inputs.reuse_train) || inputs.pr_platform_advisory }}
     needs: unit-windows-nextest-archive
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 30
@@ -2303,7 +2310,7 @@ jobs:
 
   unit-windows-check:
     name: Cargo check deny-warnings (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     timeout-minutes: 45
     env:
@@ -2384,7 +2391,7 @@ jobs:
 
   unit-windows-bash:
     name: Bash permission e2e (Windows)
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.reuse_train }}
     runs-on: ${{ inputs.windows_arm64_only && 'windows-11-arm' || 'windows-2025' }}
     # Without stored dependencies the arm64 runner spends about 16 minutes
     # building aft before the tests start.

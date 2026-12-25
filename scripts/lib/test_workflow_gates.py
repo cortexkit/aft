@@ -1586,13 +1586,13 @@ class LightPREventGateTests(unittest.TestCase):
             self.assertIn("main", config["branches"])
             self.assertNotIn("paths", config)
             self.assertNotIn("paths-ignore", config)
-        self.assertNotIn("if", workflow["jobs"]["unit"])
+        self.assertEqual(workflow["jobs"]["unit"]["if"], "${{ !cancelled() }}")
         suite = workflow_gates.parse_workflow(str(root / ".github/workflows/_unit-suite.yml"))
         job = suite["jobs"]["worker-gh-read-landlock"]
         self.assertEqual(job["name"], "Worker GitHub reads (required Landlock)")
         # Like every other unit leaf job it skips pull requests and runs in the
         # merge queue and on main, so every commit that lands has passed it.
-        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(job["if"]), "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(str(job["env"]["AFT_REQUIRE_LANDLOCK"]), "1")
 
     def test_required_landlock_jobs_stay_on_ubuntu_24_04(self) -> None:
@@ -1604,6 +1604,25 @@ class LightPREventGateTests(unittest.TestCase):
 
     def test_pr_exclusion_is_an_event_warning_not_a_dead_train_ref_gate(self) -> None:
         self.assertEqual(workflow_gates.classify("${{ github.event_name != 'pull_request' }}"), "warn")
+
+    def test_a_main_only_job_counts_unless_it_can_never_turn_the_run_red(self) -> None:
+        template = """name: Tests
+on:
+  push:
+    branches: [main, "train/**"]
+jobs:
+  look:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+%s    steps:
+      - run: "true"
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tests.yml"
+            for line, found in (("", 1), ("    continue-on-error: false\n", 1), ("    continue-on-error: true\n", 0)):
+                with self.subTest(line=line):
+                    path.write_text(template % line, encoding="utf-8")
+                    self.assertEqual(len(workflow_gates.scan(str(path))[0]), found)
 
     def test_pr_exclusion_does_not_hide_a_main_only_ref_gate(self) -> None:
         self.assertEqual(workflow_gates.classify(
@@ -1633,7 +1652,7 @@ class LightPREventGateTests(unittest.TestCase):
                 self.assertIn(context, jobs)
                 self.assertNotIn("strategy", jobs[context])
                 if " / " in context or context == task_scopes["name"]:
-                    self.assertIn(jobs[context]["if"], (
+                    self.assertIn(workflow_gates.landing_condition(jobs[context]["if"]), (
                         "${{ github.event_name != 'pull_request' }}",
                         "${{ github.event_name != 'pull_request' || inputs.pr_platform_advisory }}",
                         "${{ always() && github.event_name != 'pull_request' }}",
@@ -2016,15 +2035,15 @@ class RustPRAdvisoryWorkflowTests(unittest.TestCase):
                 if job_id.startswith("unit-macos-"):
                     events = f"{SKIP_ON_ARM64}({events})"
                 self.assertEqual(
-                    suite["jobs"][job_id]["if"],
+                    workflow_gates.landing_condition(suite["jobs"][job_id]["if"]),
                     f"${{{{ {events} }}}}",
                 )
         self.assertEqual(
-            suite["jobs"]["unit-macos-watcher"]["if"],
+            workflow_gates.landing_condition(suite["jobs"]["unit-macos-watcher"]["if"]),
             "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}",
         )
         self.assertEqual(
-            suite["jobs"]["unit-windows-watcher"]["if"],
+            workflow_gates.landing_condition(suite["jobs"]["unit-windows-watcher"]["if"]),
             "${{ github.event_name != 'pull_request' }}",
         )
 
@@ -2056,7 +2075,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
     def test_real_daemon_job_runs_ignored_tool_provider_tests_on_landing_events(self) -> None:
         job = self.jobs["unit-linux-real-daemon"]
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
-        self.assertEqual(job["if"], "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(job["if"]), "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
         # The script stops hung tests after 15 minutes (checked below). The rest
         # of the job's limit is for fetching the code, which can take ten.
@@ -2228,7 +2247,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
     def test_required_linux_check_aggregates_shards_and_preserves_isolated_phases(self) -> None:
         summary = self.jobs["unit-linux-summary"]
         self.assertEqual(summary["name"], "Unit tests (Linux)")
-        self.assertEqual(summary["if"], "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(summary["if"]), "${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(set(summary["needs"]), {
             "unit-linux", "unit-linux-nextest-archive", "unit-linux-libtest-shard",
             "unit-linux-nextest", "unit-linux-nextest-2", "unit-linux-nextest-3",
@@ -2282,6 +2301,89 @@ def step_uses_hosted_cargo(step: dict) -> bool:
         if CARGO_STEP.search(nested.get("run") or ""):
             return True
     return False
+
+
+class TrainResultWorkflowTests(unittest.TestCase):
+    """Main skips its heavy jobs only for a train's result, and nothing else ever does."""
+
+    # These look at the commit or at the pull request itself, or run a manual comparison.
+    ALWAYS = {"landing-policy", "release-notices", "pr-checks", "train-result"}
+    MANUAL = {"unit-linux-storm-profile-probe"}
+
+    def setUp(self) -> None:
+        self.tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))["jobs"]
+        self.suites = {name: workflow_gates.parse_workflow(str(REPO_ROOT / self.tests[name]["uses"]))["jobs"]
+                       for name in ("unit", "unit-windows-arm64", "e2e")}
+
+    @staticmethod
+    def runs(condition: str, **values: object) -> bool:
+        """Evaluate a job condition; a name without a value is an error."""
+        text = condition.strip().removeprefix("${{").removesuffix("}}")
+        names = {"always()": True, "cancelled()": False, "inputs.windows_arm64_only": False,
+                 "inputs.pr_platform_advisory": False, "inputs.reuse_train": False,
+                 "github.event_name": "push", "github.ref": "refs/heads/train/post1",
+                 "needs.train-result.outputs.run_id": "", **values}
+        text = re.sub(r"!(?!=)", " not ", text).replace("&&", " and ").replace("||", " or ")
+        for name, value in sorted(names.items(), key=lambda item: -len(item[0])):
+            text = re.sub(rf"(?<![\w.'/]){re.escape(name)}", repr(value), text)
+        return bool(eval(text, {"__builtins__": {}}))  # noqa: S307 - text comes from this repository's workflows
+
+    def heavy(self) -> list[tuple[str, str]]:
+        return [(name, job["if"]) for name, job in self.tests.items() if name not in self.ALWAYS and "uses" not in job]
+
+    def nested(self) -> list[tuple[str, str]]:
+        return [(f"{caller}/{name}", job["if"]) for caller, jobs in self.suites.items()
+                for name, job in jobs.items() if name not in self.MANUAL]
+
+    def test_every_heavy_job_is_skipped_when_a_train_tested_the_same_files(self) -> None:
+        main = {"github.ref": "refs/heads/main", "needs.train-result.outputs.run_id": "17"}
+        for name, condition in self.heavy():
+            with self.subTest(job=name):
+                self.assertFalse(self.runs(condition, **main))
+        self.assertFalse(self.runs(self.tests["sandbox-acceptance"]["if"], **main))
+        for name, condition in self.nested():
+            with self.subTest(job=name):
+                self.assertFalse(self.runs(condition, **{**main, "inputs.reuse_train": True}))
+
+    def test_every_job_runs_without_a_train_result(self) -> None:
+        for event, ref in (("push", "refs/heads/main"), ("push", "refs/heads/train/post1"),
+                           ("push", "refs/heads/release/0.74"), ("merge_group", "refs/heads/gh-readonly-queue/main/x"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main")):
+            values = {"github.event_name": event, "github.ref": ref}
+            for name, condition in [*self.heavy(), *self.nested()]:
+                with self.subTest(event=event, ref=ref, job=name):
+                    self.assertTrue(self.runs(condition, **values))
+            for name in self.suites:
+                self.assertTrue(self.runs(self.tests[name]["if"], **values), name)
+
+    def test_only_a_push_to_main_looks_for_a_train(self) -> None:
+        job = self.tests["train-result"]
+        self.assertTrue(self.runs(job["if"], **{"github.ref": "refs/heads/main"}))
+        for event, ref in (("push", "refs/heads/train/post1"), ("push", "refs/heads/release/0.74"),
+                           ("schedule", "refs/heads/main"), ("workflow_dispatch", "refs/heads/main"),
+                           ("pull_request", "refs/pull/7/merge")):
+            with self.subTest(event=event, ref=ref):
+                self.assertFalse(self.runs(job["if"], **{"github.event_name": event, "github.ref": ref}))
+        # Without an answer everything runs, so a fault must not turn main red.
+        self.assertEqual(job["continue-on-error"], "true")
+        self.assertEqual(job["outputs"], {"run_id": "${{ steps.find.outputs.run_id }}"})
+        find = next(step for step in job["steps"] if step.get("id") == "find")
+        self.assertEqual(find["run"], 'python3 scripts/lib/train_result.py find "$GITHUB_SHA" "$GITHUB_REPOSITORY"')
+
+    def test_the_suites_take_the_answer_from_that_job_only(self) -> None:
+        for name, job in self.tests.items():
+            if name in self.ALWAYS:
+                continue
+            with self.subTest(job=name):
+                needs = job["needs"] if isinstance(job["needs"], list) else [job["needs"]]
+                self.assertIn("train-result", needs)
+                # A skipped train-result would skip its dependents without one of these.
+                self.assertRegex(job["if"], r"!cancelled\(\)|always\(\)")
+        for name in self.suites:
+            self.assertEqual(self.tests[name]["with"]["reuse_train"], "${{ needs.train-result.outputs.run_id != '' }}")
+        for path in sorted((REPO_ROOT / ".github/workflows").glob("*.y*ml")):
+            if path.name != "tests.yml":
+                self.assertNotIn("reuse_train:", re.sub(r"(?s)\non:.*?\n(?=env:|jobs:|permissions:)", "\n", path.read_text()), path.name)
 
 
 class WindowsUnitWorkflowTests(unittest.TestCase):
@@ -2538,7 +2640,7 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         self.assertFalse((REPO_ROOT / ".github/workflows/windows-arm64.yml").exists())
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
         caller = tests["jobs"]["unit-windows-arm64"]
-        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(caller["if"]), "${{ github.event_name != 'pull_request' }}")
         self.assertEqual(caller["uses"], "./.github/workflows/_unit-suite.yml")
         self.assertEqual(caller["with"]["windows_arm64_only"], "true")
         self.assertNotIn("continue-on-error", caller)
@@ -2554,8 +2656,8 @@ class WindowsArm64WorkflowTests(unittest.TestCase):
         tests = workflow_gates.parse_workflow(str(REPO_ROOT / ".github/workflows/tests.yml"))
         aggregate = tests["jobs"]["unit-windows-libtest"]
         self.assertEqual(aggregate["name"], "Unit / Cargo libtest + watcher (Windows)")
-        self.assertEqual(aggregate["needs"], ["unit", "unit-windows-arm64"])
-        self.assertEqual(aggregate["if"], "${{ always() && github.event_name != 'pull_request' }}")
+        self.assertEqual(aggregate["needs"], ["train-result", "unit", "unit-windows-arm64"])
+        self.assertEqual(workflow_gates.landing_condition(aggregate["if"]), "${{ always() && github.event_name != 'pull_request' }}")
         outputs = self.suite["on"]["workflow_call"]["outputs"]
         step = aggregate["steps"][0]
         self.assertEqual(step["env"]["ARM64_SUITE"], "${{ needs.unit-windows-arm64.result }}")
@@ -3050,7 +3152,7 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         acceptance = workflow_gates.parse_workflow(str(REPO_ROOT / acceptance_path))
         caller = tests["jobs"]["sandbox-acceptance"]
         self.assertEqual(caller["uses"], f"./{acceptance_path}")
-        self.assertEqual(caller["if"], "${{ github.event_name != 'pull_request' }}")
+        self.assertEqual(workflow_gates.landing_condition(caller["if"]), "${{ github.event_name != 'pull_request' }}")
         self.assertEqual(acceptance["jobs"]["macos"]["runs-on"], "macos-26")
         self.assertNotIn("if", acceptance["jobs"]["macos"])
         jobs = suite["jobs"]
@@ -3184,7 +3286,8 @@ class MacOSUnitWorkflowTests(unittest.TestCase):
         }
 
         self.assertIn("name: Unit tests (macOS)", summary)
-        self.assertIn("if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' }}", summary)
+        self.assertIn("if: ${{ always() && !inputs.windows_arm64_only && github.event_name != 'pull_request' "
+                      "&& !inputs.reuse_train }}", summary)
         for lane in expected_lanes:
             self.assertIn(f"- {lane}", summary)
             self.assertIn(f"needs.{lane}.result", summary)
