@@ -14,7 +14,7 @@ use super::ImageKind;
 /// build on 1024x640 screenshots: level 9 (`Best`) took 155 ms on a textured
 /// wallpaper-and-terminal screenshot against 83 ms for level 6, while saving
 /// only 1.3% in size (and 20.9 ms against 8.0 ms on flat text UI for no size
-/// gain). Level 6 stays well inside the picture time budget.
+/// gain).
 pub(super) const PNG_COMPRESSION: CompressionType = CompressionType::Level(6);
 
 /// Broca's principal ID on a tool-provider route. Other runners (OpenCode 2,

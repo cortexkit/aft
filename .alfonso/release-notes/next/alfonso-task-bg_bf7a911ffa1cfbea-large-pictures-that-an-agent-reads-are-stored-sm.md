@@ -1,1 +1,1 @@
-- Pictures scaled down when an agent reads them are smaller without losing detail, and Broca gets lossless WebP when it beats PNG.
+- Pictures scaled down when read are smaller without losing detail; agents on the Broca runner also get lossless WebP when it is smaller than PNG.
