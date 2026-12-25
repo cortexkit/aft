@@ -535,14 +535,14 @@ async fn prepare_and_send(
         .map(|r| (r.label.clone(), b"proxy-planning-value-0000".to_vec()))
         .collect();
     let plan = evaluate_request_with_connect(&view, authority, &rules, &dummy);
-    if plan.refusal.is_some() {
-        return Err(Refusal::new(Reason::LocationMismatch));
-    }
     // A released key without a place means that its name would go out instead.
     let unplaced = plan.labels.iter().position(|label| !label.is_substituted());
     if let Some(index) = unplaced {
         let label = &rules[index].label;
         return Err(Refusal::for_label(Reason::LocationMismatch, label));
+    }
+    if plan.refusal.is_some() {
+        return Err(Refusal::new(Reason::LocationMismatch));
     }
     if has_json {
         let json: serde_json::Value =

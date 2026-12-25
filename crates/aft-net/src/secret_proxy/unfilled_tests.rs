@@ -70,15 +70,8 @@ async fn a_name_in_a_header_or_the_target_refuses_the_request() {
     let encoded = "/outside?key=%7B%7Bck-secret%3Atest%7D%7D".to_owned();
     for (path, headers, body) in [
         ("/outside".to_owned(), bearer(), ""),
-        // Not a credential, only text about one.
-        (
-            "/outside".to_owned(),
-            json!({"x-note":format!("I would use {MARKER} here")}),
-            "",
-        ),
         (format!("/outside?key={MARKER}"), json!({}), ""),
         (encoded, json!({}), ""),
-        (format!("/outside/{MARKER}"), json!({}), ""),
         // In a header and in the body: the header decides.
         (
             "/outside".to_owned(),

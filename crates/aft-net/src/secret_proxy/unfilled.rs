@@ -185,6 +185,8 @@ pub(super) struct Unfilled {
     more: bool,
     /// Keys that were filled in for some site.
     filled: BTreeSet<String>,
+    /// The same with their sites, so that the log names each pair once.
+    filled_sites: BTreeSet<(String, String)>,
     /// The final lines, made while the command's keys could still be scrubbed.
     closed: Option<Vec<String>>,
 }
@@ -242,12 +244,19 @@ impl Unfilled {
     }
 
     /// A request got this key, so an earlier try without it no longer matters.
-    fn filled(&mut self, filled_label: &str, filled_host: &str) {
+    /// Returns whether the log should name it, by the same rule as `request`.
+    fn filled(&mut self, filled_label: &str, filled_host: &str) -> bool {
         self.filled.insert(filled_label.to_owned());
         self.entries.retain(|entry| {
             !matches!(entry, Entry::Request { label, host, .. }
                 if label == filled_label && host == filled_host)
         });
+        let site = (filled_label.to_owned(), filled_host.to_owned());
+        if self.filled_sites.len() < REMEMBERED {
+            self.filled_sites.insert(site)
+        } else {
+            !self.filled_sites.contains(&site)
+        }
     }
 
     #[cfg(all(test, unix))]
@@ -332,7 +341,17 @@ impl State {
     }
 
     pub(super) fn key_filled(&self, label: &str, host: &str) {
-        self.unfilled.lock().filled(label, host);
+        if !self.unfilled.lock().filled(label, host) {
+            return;
+        }
+        let line = format!(
+            "secret proxy filled in label={:?} host={:?}",
+            self.safe_text(label),
+            self.safe_text(host)
+        );
+        #[cfg(any(test, feature = "test-support"))]
+        self.test_fills.lock().push(line.clone());
+        aft_base::slog_info!("{line}");
     }
 
     /// The command sent bytes through a tunnel that AFT can't look into.
