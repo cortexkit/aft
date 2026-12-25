@@ -176,8 +176,10 @@ pub fn run(args: Vec<OsString>) -> Result<(), SandboxLaunchError> {
             // Seal while still privileged: confinement must not be able to
             // block descriptor flag changes. CLOEXEC keeps this launcher’s
             // error write available but closes the channel in the target.
-            if let Some(fd) = args.failure_fd {
-                seal_failure_fd(fd).map_err(SandboxLaunchError::unavailable)?;
+            let agent_channel = profile.local_secret.as_ref();
+            let agent_channel = agent_channel.and_then(|local| local.agent_channel);
+            for fd in [args.failure_fd, agent_channel].into_iter().flatten() {
+                seal_channel_fd(fd).map_err(SandboxLaunchError::unavailable)?;
             }
             if let Some(original) = original {
                 if profile != original {
@@ -517,9 +519,9 @@ fn write_marker_fd(fd: RawFd, marker: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn seal_failure_fd(fd: RawFd) -> Result<(), String> {
-    // Keep the channel available for launcher failures, but never delegate it
-    // to the successfully jailed executable, even in reserved marker slots.
+fn seal_channel_fd(fd: RawFd) -> Result<(), String> {
+    // Keep the channel available to the launcher, but never delegate it to the
+    // successfully jailed executable, even in reserved marker slots.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 {
         if std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF) {

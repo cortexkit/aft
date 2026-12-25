@@ -667,9 +667,16 @@ impl BgTaskRegistry {
         let pty_evidence = task
             .lock_state()
             .ok()
-            .filter(|state| matches!(state.runtime, TaskRuntime::Pty(Some(_))))
-            .map(|state| state.metadata.clone())
-            .and_then(|metadata| verified_kill::pty_evidence_before_hangup(&metadata));
+            .and_then(|state| match &state.runtime {
+                TaskRuntime::Pty(Some(pty)) => Some((
+                    state.metadata.clone(),
+                    !pty.exit_observed.load(Ordering::SeqCst),
+                )),
+                _ => None,
+            })
+            .and_then(|(metadata, leader_unreaped)| {
+                verified_kill::pty_evidence_before_hangup(&metadata, leader_unreaped)
+            });
         #[cfg(not(unix))]
         let pty_evidence: Option<verified_kill::GroupEvidence> = None;
         let plan = {

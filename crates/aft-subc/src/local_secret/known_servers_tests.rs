@@ -272,6 +272,15 @@ impl Fixture {
                 "{output}"
             );
         }
+        // The other way round for a run that must prove the way without bubblewrap.
+        if std::env::var_os("AFT_TEST_REQUIRE_LANDLOCK").is_some() && mode != SandboxMode::Off {
+            assert!(
+                output.contains(&format!("profile={mode} unenforced=["))
+                    && output.contains("using direct Landlock")
+                    && output.contains("sandbox-launch: local_sockets=served"),
+                "{output}"
+            );
+        }
         output
     }
 
@@ -383,6 +392,57 @@ fn sandboxed_ssh_and_git_log_in_to_a_known_server() {
             assert_eq!(fixture.server.logins(), logins + 4, "{mode}: {output}");
         }
     });
+}
+
+/// The agent decides by the program that connects. A program can connect and then
+/// become ssh, so it must get no signature for what isn't this ssh's own login. The
+/// answers are the same whether the kernel names the program or the sandbox launcher
+/// does, which is the way without bubblewrap.
+#[cfg(target_os = "linux")]
+#[ignore = "needs the aft binary beside the tests: cargo build -p agent-file-tools --bin aft"]
+#[test]
+fn a_program_that_only_becomes_ssh_gets_no_signature() {
+    with_home(
+        "a_program_that_only_becomes_ssh_gets_no_signature",
+        |root| {
+            let fixture = Fixture::new(root);
+            let client = fixture.project.join("agent_client.py");
+            std::fs::write(&client, include_str!("agent_client.py")).unwrap();
+            let refused = ["SIGN any closed", "SIGN login closed", "BIND closed"];
+            for (program, listed) in [("other", "LIST closed"), ("exec", "LIST 12")] {
+                for mode in [SandboxMode::Off].into_iter().chain(LEVELS) {
+                    let command = format!(
+                        "/usr/bin/python3 -I -B agent_client.py {program} {}",
+                        fixture.user
+                    );
+                    let output = fixture.admitted(mode, &command);
+                    let answers: Vec<_> = output
+                        .lines()
+                        .map(str::trim_end)
+                        .filter(|line| {
+                            ["LIST ", "SIGN ", "BIND "]
+                                .iter()
+                                .any(|start| line.starts_with(start))
+                        })
+                        .collect();
+                    let expected: Vec<_> = [listed]
+                        .into_iter()
+                        .chain(refused)
+                        .chain(["SIGN bound closed"])
+                        .collect();
+                    assert_eq!(answers, expected, "{mode} {program}: {output}");
+                }
+            }
+            assert!(fixture.cards.0.lock().unwrap().is_empty());
+            assert_eq!(
+                fixture
+                    ._upstream
+                    .signs
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+        },
+    );
 }
 
 /// Whether the sandbox that wrote `output` closes the person's folders. Without

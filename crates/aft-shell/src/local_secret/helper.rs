@@ -1,6 +1,8 @@
 //! Task-owned transports. Program owners supply protocol and caller-image checks;
 //! the transport never exposes an unchecked output descriptor to a handler.
 
+#[cfg(target_os = "linux")]
+use super::announced;
 use super::caller::{CallSession, ProcessIdentity, VerifiedCaller};
 use super::refusal::{Program, Refusal};
 #[cfg(windows)]
@@ -86,6 +88,10 @@ impl Shared {
 pub struct Listener {
     shared: Arc<Shared>,
     endpoint: PathBuf,
+    /// What the sandbox launcher gets, so that it can announce connections to the
+    /// endpoint. Kept until the command has started.
+    #[cfg(target_os = "linux")]
+    launchers_end: Mutex<Option<std::os::fd::OwnedFd>>,
     #[cfg(windows)]
     capability: Option<Arc<CallCapability>>,
 }
@@ -181,6 +187,27 @@ impl Listener {
             }
             (endpoint, directory, server)
         };
+        #[cfg(unix)]
+        let server = Doors {
+            server,
+            #[cfg(target_os = "linux")]
+            announced: None,
+        };
+        // Only ssh asks for its agent from inside the sandbox.
+        #[cfg(target_os = "linux")]
+        let (server, launchers_end) = if program == Program::Ssh {
+            let (channel, launchers_end) = announced::channel()?;
+            let announced = Some(channel);
+            (
+                Doors {
+                    announced,
+                    ..server
+                },
+                Some(launchers_end),
+            )
+        } else {
+            (server, None)
+        };
         #[cfg(windows)]
         let (endpoint, server) = {
             let _ = parent;
@@ -245,6 +272,8 @@ impl Listener {
         Ok(Self {
             shared,
             endpoint,
+            #[cfg(target_os = "linux")]
+            launchers_end: Mutex::new(launchers_end),
             #[cfg(windows)]
             capability,
         })
@@ -260,7 +289,24 @@ impl Listener {
         &self.endpoint
     }
 
+    /// A copy of the channel's end for the sandbox launcher of this call, before the
+    /// command has started.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn launchers_end(&self) -> Option<std::os::fd::OwnedFd> {
+        let end = self.launchers_end.lock().unwrap_or_else(|p| p.into_inner());
+        end.as_ref()?.try_clone().ok()
+    }
+
+    /// Without this copy, AFT sees the channel's end when the command has ended.
+    #[cfg(target_os = "linux")]
+    fn drop_launchers_end(&self) {
+        let mut end = self.launchers_end.lock().unwrap_or_else(|p| p.into_inner());
+        end.take();
+    }
+
     pub fn arm(&self, session: CallSession) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        self.drop_launchers_end();
         let mut gate = self
             .shared
             .gate
@@ -279,6 +325,8 @@ impl Listener {
     }
 
     pub fn revoke(&self) {
+        #[cfg(target_os = "linux")]
+        self.drop_launchers_end();
         self.shared.revoke();
     }
 
@@ -500,8 +548,90 @@ fn pipe_from_handle(pipe: std::os::windows::io::OwnedHandle) -> io::Result<Serve
     unsafe { Server::from_raw_handle(pipe.into_raw_handle()) }
 }
 
+/// The two ways to the agent of a call.
 #[cfg(unix)]
-async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
+struct Doors {
+    server: Server,
+    /// Connections that the sandbox launcher passes on instead of making them.
+    #[cfg(target_os = "linux")]
+    announced: Option<announced::Channel>,
+}
+
+/// A connection whose other end isn't verified yet.
+#[cfg(unix)]
+enum Arrival {
+    /// The kernel names the process at the other end.
+    Direct(Stream),
+    #[cfg(target_os = "linux")]
+    Announced(announced::Announced),
+    #[cfg(target_os = "linux")]
+    Refused(Refusal<'static>),
+}
+
+#[cfg(unix)]
+impl Doors {
+    /// `None` when the listener can't go on. Nothing is lost if the caller stops
+    /// waiting for this.
+    async fn next(&mut self, #[allow(unused)] program: Program) -> Option<Arrival> {
+        #[cfg(target_os = "linux")]
+        if let Some(announced) = &mut self.announced {
+            return tokio::select! {
+                accepted = self.server.accept() => accepted.ok().map(|(stream, _)| Arrival::Direct(stream)),
+                announced = announced.next(program) => Some(announced.map_or_else(Arrival::Refused, Arrival::Announced)),
+            };
+        }
+        let accepted = self.server.accept().await;
+        accepted.ok().map(|(stream, _)| Arrival::Direct(stream))
+    }
+}
+
+#[cfg(unix)]
+impl Shared {
+    /// Judge whoever is at the other end, whichever way the connection came.
+    fn admit(self: &Arc<Self>, arrival: Arrival) -> Result<Connection> {
+        let gate = self.gate.lock().unwrap_or_else(|error| error.into_inner());
+        let session = gate
+            .session
+            .as_ref()
+            .ok_or_else(|| unverified(self.program))?;
+        let connection = |stream, caller| Connection {
+            stream: Arc::new(stream),
+            shared: self.clone(),
+            caller,
+            #[cfg(target_os = "linux")]
+            process: None,
+            stop: self.stop.subscribe(),
+            closed: false,
+        };
+        let connection = match arrival {
+            Arrival::Direct(stream) => {
+                let caller = session.verify_peer(&stream, self.program)?;
+                connection(stream, caller)
+            }
+            #[cfg(target_os = "linux")]
+            Arrival::Announced(announced) => {
+                let caller = session.verify_session(announced.pid, self.program)?;
+                announced
+                    .stream
+                    .set_nonblocking(true)
+                    .map_err(|_| unverified(self.program))?;
+                let stream =
+                    Stream::from_std(announced.stream).map_err(|_| unverified(self.program))?;
+                Connection {
+                    process: Some(announced.process),
+                    ..connection(stream, caller)
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Arrival::Refused(refusal) => return Err(refusal),
+        };
+        connection.check(&gate)?;
+        Ok(connection)
+    }
+}
+
+#[cfg(unix)]
+async fn serve(mut doors: Doors, shared: Arc<Shared>, handler: Handler) {
     let mut stop = shared.stop.subscribe();
     let mut tasks = tokio::task::JoinSet::new();
     let mut timer = tokio::time::interval(Duration::from_millis(25));
@@ -511,19 +641,10 @@ async fn serve(server: Server, shared: Arc<Shared>, handler: Handler) {
             _ = stop.changed() => break,
             _ = timer.tick() => if !shared.leader_live() { break; },
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = server.accept() => {
-                let Ok((stream, _)) = accepted else { break; };
-                let verified = {
-                    let gate = shared.gate.lock().unwrap_or_else(|error| error.into_inner());
-                    gate.session.as_ref().ok_or_else(|| unverified(shared.program)).and_then(|session| {
-                        let caller = session.verify_peer(&stream, shared.program)?;
-                        shared.check(&gate, &caller)?;
-                        Ok(caller)
-                    })
-                };
-                match verified {
-                    Ok(caller) => {
-                        let connection = Connection { stream: Arc::new(stream), shared: shared.clone(), caller, stop: shared.stop.subscribe(), closed: false };
+            arrival = doors.next(shared.program) => {
+                let Some(arrival) = arrival else { break; };
+                match shared.admit(arrival) {
+                    Ok(connection) => {
                         let handler = handler.clone();
                         let program = shared.program;
                         tasks.spawn(async move {
@@ -696,6 +817,9 @@ pub struct Connection {
     stream: Arc<Stream>,
     shared: Arc<Shared>,
     caller: VerifiedCaller,
+    /// The announced process itself, a pidfd. Its number could name another one later.
+    #[cfg(target_os = "linux")]
+    process: Option<std::os::fd::OwnedFd>,
     stop: watch::Receiver<bool>,
     closed: bool,
 }
@@ -703,6 +827,21 @@ pub struct Connection {
 impl Connection {
     pub fn caller(&self) -> &VerifiedCaller {
         &self.caller
+    }
+
+    /// The call's checks, and then whether an announced process still lives. In this
+    /// order, because the checks read `/proc` by its number.
+    fn check(&self, gate: &Gate) -> Result<()> {
+        self.shared.check(gate, &self.caller)?;
+        #[cfg(target_os = "linux")]
+        if self
+            .process
+            .as_ref()
+            .is_some_and(|process| !announced::lives(process))
+        {
+            return Err(unverified(self.shared.program));
+        }
+        Ok(())
     }
 
     pub async fn read_exact(&mut self, bytes: &mut [u8]) -> Result<()> {
@@ -749,7 +888,7 @@ impl Connection {
                 .gate
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            self.shared.check(&gate, &self.caller)?;
+            self.check(&gate)?;
             match self.stream.try_write(bytes) {
                 Ok(0) => return Err(Refusal::SecretNotDelivered),
                 Ok(written) => bytes = &bytes[written..],
@@ -782,7 +921,7 @@ impl Connection {
             }
             let written = {
                 let gate = self.shared.gate.lock().unwrap_or_else(|e| e.into_inner());
-                self.shared.check(&gate, &self.caller)?;
+                self.check(&gate)?;
                 write_sync(&self.stream, bytes, deadline)
             };
             match written {
@@ -1392,6 +1531,8 @@ mod tests {
         let connection = Connection {
             stream,
             caller,
+            #[cfg(target_os = "linux")]
+            process: None,
             stop: shared.stop.subscribe(),
             shared,
             closed: false,

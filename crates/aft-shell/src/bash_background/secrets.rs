@@ -569,6 +569,13 @@ impl Runtime {
         self.ssh.as_ref()?.path_with_starter(path)
     }
 
+    /// What the sandbox launcher needs so that this call's ssh reaches AFT's agent
+    /// where bubblewrap is missing. Gone once the command has started.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn agent_channel(&self) -> Option<std::os::fd::OwnedFd> {
+        self.ssh.as_ref()?.agent_channel()
+    }
+
     pub(crate) fn stop(&mut self) {
         if let Some(ssh) = self.ssh.take() {
             ssh.stop();

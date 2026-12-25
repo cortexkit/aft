@@ -16,6 +16,8 @@ use crate::sandbox_profile::{SandboxProfile, WorkerGhFence};
 use cortexkit_sandbox as native;
 use std::path::{Path, PathBuf};
 
+mod local_sockets;
+
 /// Background task identifiers are `bash-` and sixteen lowercase hex digits.
 const TASK_ID_PREFIX: &str = "bash-";
 const TASK_ID_HEX_DIGITS: usize = 16;
@@ -199,13 +201,25 @@ fn local_secret_resources(
 /// would not inherit the sandbox. Seatbelt calls with a registered helper or
 /// proxy also get their exact paths, which the launcher validates before exec.
 /// Linux calls name the files that must show as the user's own: bubblewrap
-/// shows root's files as nobody's, and ssh refuses such configuration files.
+/// shows root's files as nobody's, and ssh refuses such configuration files. They
+/// also name the local sockets that stay open where bubblewrap is missing.
 pub fn optional_rules(
     profile: &SandboxProfile,
     backend: NativeBackend,
 ) -> Result<native::SandboxOptionalRules, String> {
     let mut rules = native::SandboxOptionalRules::default();
     rules.deny_app_launch = true;
+    if backend == NativeBackend::Linux {
+        rules.local_sockets = Some(local_sockets::reachable(profile));
+        // Over this channel AFT's SSH agent learns who connects to it.
+        rules.announced_sockets = profile.local_secret.as_ref().and_then(|local| {
+            let agent = local.helper_socket.clone()?;
+            Some(native::AnnouncedSockets::new(
+                vec![agent],
+                local.agent_channel?,
+            ))
+        });
+    }
     if let Some(mounts) = profile
         .linux_mounts
         .as_ref()

@@ -13,6 +13,24 @@ const SESSION_DBUS_KEYRING: &str = "session_dbus_keyring";
 /// The shared launcher's name for the rule that keeps a command from asking a
 /// session service to start a program.
 const APP_LAUNCH: &str = "app_launch";
+/// How far the launcher's list of local sockets holds. Where the computer lets no
+/// process look at another one, a command makes no local socket at all, so also a
+/// worker's GitHub reads get no answer.
+pub(super) fn local_sockets_line(served: bool) -> String {
+    if served {
+        "sandbox-launch: local_sockets=served".to_string()
+    } else {
+        "sandbox-launch: local_sockets=closed (kernel.yama.ptrace_scope lets no process look at another one, so a command reaches no local socket, not even AFT's)".to_string()
+    }
+}
+
+/// Whether the command can ask the session's bus to start a program. The shared
+/// launcher closes the bus with its list of local sockets, and names this entry
+/// where it stays open.
+fn session_bus_open(unenforced: &[String]) -> bool {
+    unenforced.iter().any(|entry| entry == APP_LAUNCH)
+}
+
 const SESSION_DBUS_KEYRING_REASON: &str =
     " session_dbus_keyring_reason=Landlock_does_not_mediate_AF_UNIX_connect";
 /// The shared report's summary entries that AFT words differently or not at
@@ -89,15 +107,15 @@ pub(super) fn direct_landlock_line(
     profile: &NativeProfile,
     unenforced: &[String],
 ) -> String {
-    let worker = profile.scope_signals;
-    if mode == SandboxMode::Strict {
-        return strict_line(profile, worker, unenforced);
-    }
     // Landlock's filesystem rights do not mediate AF_UNIX connect. Removing
     // the address from the environment does not hide predictable session-bus
     // paths.
+    let bus_open = profile.scope_signals && session_bus_open(unenforced);
+    if mode == SandboxMode::Strict {
+        return strict_line(profile, bus_open, unenforced);
+    }
     let mut denies = Vec::new();
-    if worker {
+    if bus_open {
         denies.push(SESSION_DBUS_KEYRING.to_string());
     }
     for entry in unenforced {
@@ -120,7 +138,7 @@ pub(super) fn direct_landlock_line(
     format!(
         "sandbox-launch: profile={mode} backend=landlock unenforced=[{}]{}",
         denies.join(","),
-        session_bus_reason(worker)
+        session_bus_reason(bus_open)
     )
 }
 
@@ -141,8 +159,8 @@ fn exposes_same_uid(unenforced: &[String]) -> bool {
         .any(|entry| entry == "proc_same_uid_exposure")
 }
 
-fn session_bus_reason(worker: bool) -> &'static str {
-    if worker {
+fn session_bus_reason(open: bool) -> &'static str {
+    if open {
         SESSION_DBUS_KEYRING_REASON
     } else {
         ""
@@ -164,7 +182,7 @@ fn strict_line(profile: &NativeProfile, session_bus_reachable: bool, shared: &[S
     if session_bus_reachable {
         unenforced.push(SESSION_DBUS_KEYRING);
     }
-    if shared.iter().any(|entry| entry == APP_LAUNCH) {
+    if session_bus_open(shared) {
         unenforced.push(APP_LAUNCH);
     }
     if !profile.deny_prefixes.is_empty() {

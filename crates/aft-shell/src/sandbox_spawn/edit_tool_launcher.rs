@@ -87,6 +87,13 @@ impl<'ctx> ToolLaunchPolicy<'ctx> {
             command.args(args);
             command
         };
+        // AFT's own standard input can be a socket, and without bubblewrap the
+        // launcher refuses to hand most of them on. A tool that needs input gets a
+        // pipe of its own from its caller.
+        #[cfg(unix)]
+        if launch.plan.is_native_launcher() {
+            command.stdin(std::process::Stdio::null());
+        }
         if clean {
             command.env_clear();
             if let Some(path) = crate::effective_path::search_path() {

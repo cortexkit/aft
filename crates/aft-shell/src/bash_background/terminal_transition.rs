@@ -155,7 +155,9 @@ impl BgTaskRegistry {
             // running, so a check that found nothing new writes nothing. A
             // result whose write failed is still owed and is written again.
             if changed || task.terminal_persist_dirty.load(Ordering::SeqCst) {
-                let survivors = sample.as_ref().is_ok_and(|listing| !listing.is_clean());
+                let survivors = sample
+                    .as_ref()
+                    .is_ok_and(|listing| !listing.shows_no_survivor());
                 let when = if survivors { SaveResult::Now } else { when };
                 if let Err(error) = self.save_result_locked(task, &state.metadata, when, &mut db) {
                     crate::slog_warn!(

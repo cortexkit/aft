@@ -225,6 +225,29 @@ pub struct LinuxMountPolicy {
     /// refuses an included configuration file whose owner is unknown in the sandbox.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_owned_files: Vec<PathBuf>,
+    /// Decides which local sockets the command reaches where bubblewrap is missing.
+    #[serde(default, skip_serializing_if = "LocalSocketFolders::is_empty")]
+    pub local_sockets: LocalSocketFolders,
+}
+
+/// Folders that decide which local sockets a Linux command without bubblewrap may
+/// connect to. The launcher adds the task's own folder and sockets to them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalSocketFolders {
+    /// The call's project folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<PathBuf>,
+    /// The person's home folder. Many programs keep their sockets in it, so it is
+    /// never opened as a whole, even if it is the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<PathBuf>,
+}
+
+impl LocalSocketFolders {
+    fn is_empty(&self) -> bool {
+        self.projects.is_empty() && self.home.is_none()
+    }
 }
 
 /// The daemon's values of the two variables that place a Linux session bus.
@@ -282,6 +305,10 @@ impl LinuxMountPolicy {
 pub struct LocalSecretProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_socket: Option<PathBuf>,
+    /// The launcher's descriptor on which AFT learns who connects to that socket where
+    /// bubblewrap is missing. Set for one launch, and never saved with its policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_channel: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<LocalSecretProxy>,
     /// AFT's other files for the call, which it may read but not change.
@@ -363,6 +390,7 @@ impl LocalSecretProfile {
         }
         Ok(Self {
             helper_socket,
+            agent_channel: self.agent_channel,
             proxy,
             read_only_files: self.read_only_files,
         })
@@ -415,6 +443,7 @@ mod local_secret_profile_tests {
         .unwrap();
         profile.local_secret = Some(LocalSecretProfile {
             helper_socket: Some(socket.clone()),
+            agent_channel: None,
             proxy: Some(LocalSecretProxy {
                 port: 45678,
                 ca_bundle: bundle.clone(),
