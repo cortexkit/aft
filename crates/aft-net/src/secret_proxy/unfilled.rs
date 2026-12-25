@@ -164,9 +164,10 @@ pub(crate) fn log_line(
         "passed on"
     };
     let detail = match cause {
-        Cause::NoPlace | Cause::NoKey(None) => String::new(),
+        Cause::NoKey(None) => String::new(),
         Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
         Cause::Port(port) | Cause::PlainHttp(port) => format!(" port={port}"),
+        Cause::NoPlace => String::new(),
     };
     let sent = sent.map_or("unknown".to_owned(), |sent| sent.to_string());
     format!(
@@ -366,13 +367,6 @@ impl State {
         }
     }
 
-    /// A request with the key's name inside a longer text reached the site.
-    pub(super) fn key_mentioned(&self, label: &str, host: &str) {
-        if !self.unfilled.lock().mention_is_known(label, host) {
-            self.key_unfilled(label, host, Cause::NoPlace, true);
-        }
-    }
-
     pub(super) fn key_filled(&self, label: &str, host: &str) {
         if !self.unfilled.lock().filled(label, host) {
             return;
@@ -402,6 +396,13 @@ impl State {
             missing.join(",")
         };
         self.log_unfilled(&label, host, Cause::Port(port), None);
+    }
+
+    /// A request with the key's name inside a longer text reached the site.
+    pub(super) fn key_mentioned(&self, label: &str, host: &str) {
+        if !self.unfilled.lock().mention_is_known(label, host) {
+            self.key_unfilled(label, host, Cause::NoPlace, true);
+        }
     }
 
     pub(super) fn unfilled_lines(&self) -> Vec<String> {
