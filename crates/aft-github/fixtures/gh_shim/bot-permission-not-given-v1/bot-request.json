@@ -1,0 +1,41 @@
+{
+  "reply": {
+    "content": [
+      {
+        "text": "{\n  \"repo_binding_generation\": 1,\n  \"result\": {\n    \"code\": \"bot_permission_not_given\",\n    \"detail\": {\n      \"message\": \"Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card.\"\n    },\n    \"refusal_code\": \"bot_permission_not_given\",\n    \"retry_same_nonce\": true,\n    \"retryable\": false,\n    \"status\": \"refused\",\n    \"transmission\": \"not_sent\"\n  }\n}",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "repo_binding_generation": 1,
+    "result": {
+      "code": "bot_permission_not_given",
+      "detail": {
+        "message": "Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card."
+      },
+      "refusal_code": "bot_permission_not_given",
+      "retry_same_nonce": true,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    },
+    "structuredContent": {
+      "code": "bot_permission_not_given",
+      "detail": {
+        "message": "Your GitHub bot doesn't have the permission for this yet (github.actions.run.rerun on org/repo). The person gives it on an approval card."
+      },
+      "refusal_code": "bot_permission_not_given",
+      "retry_same_nonce": true,
+      "retryable": false,
+      "status": "refused",
+      "transmission": "not_sent"
+    }
+  },
+  "request": {
+    "action": "run rerun",
+    "repository": "org/repo",
+    "target": {
+      "run_id": 123
+    }
+  }
+}

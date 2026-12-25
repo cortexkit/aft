@@ -250,6 +250,19 @@ async fn a_programs_other_calls_and_its_own_commands_hold_nothing_up() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_programs_job_does_not_wait_for_a_call_with_a_malformed_step() {
+    let session = Session::new("head");
+    let call = json!({"name": "bash", "arguments": local(), "step": null});
+    let call = Session::frame(HEAD, 1, call);
+    let admission = session.order.admit(call, Some(&session.head));
+    assert!(matches!(admission, Admission::Invalid(_, _)));
+    // The refusal passes the same place as every other reply.
+    session.order.reply(route_key(HEAD, 1), 1, FrameType::Error);
+    assert!(session.order.registry.lock().unwrap().writers.is_empty());
+    assert!(!session.waits(2));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_programs_job_waits_for_a_command_that_carries_a_step() {
     let session = Session::new("head");
     let step = CallStep::new("msg", 0, vec![], vec![]);
