@@ -160,20 +160,19 @@ pub(crate) fn use_current_secret_labels(
                                 let dummy =
                                     [(label.clone(), b"proxy-planning-value-0000".to_vec())];
                                 // Without a pending secret-consent request, the vault reveals a deposit location only when releasing its key, so location-dependent refusals can follow that release.
-                                if let Some(refusal) =
-                                    secret_rules::location::evaluate_request_with_connect(
-                                        &view,
-                                        &authority,
-                                        &[rule],
-                                        &dummy,
-                                    )
-                                    .refusal
-                                {
-                                    Err(crate::secret::requests::UseError::InvalidPlan(
-                                        refusal.reason(),
-                                    ))
-                                } else {
+                                let plan = secret_rules::location::evaluate_request_with_connect(
+                                    &view,
+                                    &authority,
+                                    &[rule],
+                                    &dummy,
+                                );
+                                if plan.substituted() {
                                     Ok(())
+                                } else {
+                                    let reason = plan
+                                        .refusal
+                                        .map_or("location_mismatch", |refusal| refusal.reason());
+                                    Err(crate::secret::requests::UseError::InvalidPlan(reason))
                                 }
                             },
                             |key| {

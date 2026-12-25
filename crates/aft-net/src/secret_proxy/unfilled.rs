@@ -28,6 +28,9 @@ const HOST_BYTES: usize = 255;
 /// Why a key wasn't filled in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {
+    /// No location could take a key where the name stands. The vault wasn't
+    /// asked. A request that was sent only had the name inside a longer text.
+    NoPlace,
     /// The vault answered `not_found`, with the reason if it gave one.
     NoKey(Option<NotFoundReason>),
     /// No key of the command may go to this port, or the vault says so of the
@@ -40,6 +43,7 @@ pub(crate) enum Cause {
 impl Cause {
     pub(super) fn reason(self) -> Reason {
         match self {
+            Self::NoPlace => Reason::LocationMismatch,
             Self::NoKey(reason) => Reason::KeyNotFilled(reason),
             Self::Port(_) => Reason::PortNotAllowed,
             Self::PlainHttp(_) => Reason::HttpsOnly,
@@ -61,6 +65,14 @@ impl Cause {
         self == other || matches!((self, other), (Self::NoKey(_), Self::NoKey(_)))
     }
 }
+
+/// Why AFT stopped a request without asking for the key, and what helps.
+const NO_PLACE: [&str; 2] = [
+    "it isn't in a place where AFT fills keys in.",
+    "The request wasn't sent. Put it alone after `Authorization: Bearer` or `token`, or make it the whole value of a header, a query parameter or a JSON string.",
+];
+/// Why a request that only talks about the key was sent without it.
+const INSIDE_LONGER_TEXT: &str = "it stood inside longer text.";
 
 /// Why a request or a tunnel to this port got no key.
 pub(super) const PORT_NOT_ALLOWED: &str = "the key isn't allowed for this port.";
@@ -85,12 +97,15 @@ pub(super) fn no_key_sentence(reason: Option<NotFoundReason>) -> &'static str {
 /// The agent's line about one key and one site.
 pub(crate) fn line(label: &str, host: &str, cause: Cause, sent: bool) -> String {
     let (site, why) = match cause {
+        Cause::NoPlace if sent => (host.to_owned(), INSIDE_LONGER_TEXT),
+        Cause::NoPlace => (host.to_owned(), NO_PLACE[0]),
         Cause::NoKey(reason) => (host.to_owned(), no_key_sentence(reason)),
         Cause::Port(port) => (format!("{host}:{port}"), PORT_NOT_ALLOWED),
         Cause::PlainHttp(port) => (format!("{host}:{port}"), HTTPS_ONLY),
     };
     let ending = match (sent, cause) {
         (true, _) => "The request went out with the key's name as plain text.",
+        (false, Cause::NoPlace) => NO_PLACE[1],
         (false, Cause::NoKey(None)) => {
             "The request wasn't sent. Ask the person to check the name and the sites the key is allowed for."
         }
@@ -149,7 +164,7 @@ pub(crate) fn log_line(
         "passed on"
     };
     let detail = match cause {
-        Cause::NoKey(None) => String::new(),
+        Cause::NoPlace | Cause::NoKey(None) => String::new(),
         Cause::NoKey(Some(reason)) => format!(" vault_reason={}", reason.code()),
         Cause::Port(port) | Cause::PlainHttp(port) => format!(" port={port}"),
     };
@@ -259,6 +274,17 @@ impl Unfilled {
         }
     }
 
+    /// Whether a request that only talks about the key adds nothing: a line says
+    /// so already, or this site got the key.
+    fn mention_is_known(&self, label: &str, host: &str) -> bool {
+        self.filled_sites
+            .contains(&(label.to_owned(), host.to_owned()))
+            || self.entries.iter().any(|entry| {
+                matches!(entry, Entry::Request { label: known, cause: Cause::NoPlace, sent: true, .. }
+                    if known == label)
+            })
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn remembered(&self) -> usize {
         self.entries.len()
@@ -337,6 +363,13 @@ impl State {
     pub(super) fn key_unfilled(&self, label: &str, host: &str, cause: Cause, sent: bool) {
         if self.unfilled.lock().request(label, host, cause, sent) {
             self.log_unfilled(label, host, cause, Some(sent));
+        }
+    }
+
+    /// A request with the key's name inside a longer text reached the site.
+    pub(super) fn key_mentioned(&self, label: &str, host: &str) {
+        if !self.unfilled.lock().mention_is_known(label, host) {
+            self.key_unfilled(label, host, Cause::NoPlace, true);
         }
     }
 

@@ -1,4 +1,6 @@
 - Saved keys now work in GitHub's `gh` and other programs that write `Authorization: token` before the key.
 - You no longer get a card for a saved key that AFT can't fill in where the agent put it. AFT stops such a request instead of sending the key's name to the site.
+- The agent now learns when a saved key wasn't filled in because of where it stood in the request.
+- A request with a saved key and JSON that has an emoji, as Python programs write it, is no longer refused.
 - AFT's log says when a saved key was filled in for a site.
 - For modules that use the `aft-secret-rules` crate: `encode_for_location` needs the word before the key as a fourth argument, from `bearer_scheme`.

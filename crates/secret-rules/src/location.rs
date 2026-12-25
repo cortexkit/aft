@@ -14,7 +14,7 @@
 
 mod json;
 
-pub use json::{is_json_content_type, is_json_string_value};
+pub use json::{is_json_content_type, is_json_string_value, json_string_texts};
 
 /// Validate JSON structure without selecting a deposit location or holding a key.
 pub fn validate_json_request(request: &RequestView<'_>) -> Result<(), RequestRefusal> {
@@ -121,6 +121,10 @@ pub enum RequestRefusal {
     NonStringJsonTarget,
     /// The JSON body cannot be parsed (P4).
     MalformedJsonBody,
+    /// The JSON body is fine except for a `\u` escape that is half of a
+    /// surrogate pair. Parsers don't agree on such text, so no key goes into
+    /// the body; a caller that sends the body unchanged may let it pass.
+    LoneSurrogate,
     /// The body is over the 1 MiB cap (P4).
     BodyTooLarge,
     /// The body nests deeper than the duplicate check will walk (P4).
@@ -166,6 +170,7 @@ impl RequestRefusal {
             RequestRefusal::InvalidJsonPointer => "invalid_json_pointer",
             RequestRefusal::NonStringJsonTarget => "non_string_json_target",
             RequestRefusal::MalformedJsonBody => "malformed_json_body",
+            RequestRefusal::LoneSurrogate => "lone_surrogate",
             RequestRefusal::BodyTooLarge => "body_too_large",
             RequestRefusal::BodyTooDeep => "body_too_deep",
             RequestRefusal::ContentEncodingPresent => "content_encoding",
