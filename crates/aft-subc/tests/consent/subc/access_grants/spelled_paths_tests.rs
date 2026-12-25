@@ -213,13 +213,23 @@ fn a_file_on_a_mount_inside_the_project_can_be_used() {
     const IN_NAMESPACE: &str = "AFT_TEST_OWN_MOUNT_NAMESPACE";
     if std::env::var_os(IN_NAMESPACE).is_none() {
         let name = std::thread::current().name().unwrap().to_owned();
-        let inside = std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--mount"])
+        // GitHub's runners give a namespace only to the administrator.
+        let mut inside = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            let mut sudo = std::process::Command::new("sudo");
+            sudo.args(["-n", "env", &format!("{IN_NAMESPACE}=1")]);
+            sudo.args(["unshare", "--mount"]);
+            sudo
+        } else {
+            let mut unshare = std::process::Command::new("unshare");
+            unshare.args(["--user", "--map-root-user", "--mount"]);
+            unshare
+        };
+        let output = inside
             .arg(std::env::current_exe().unwrap())
             .args([&name, "--exact", "--nocapture"])
             .env(IN_NAMESPACE, "1")
             .output();
-        let Ok(output) = inside else {
+        let Ok(output) = output else {
             eprintln!("skipped: no unshare here");
             return;
         };
