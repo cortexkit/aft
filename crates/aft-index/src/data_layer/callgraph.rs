@@ -2417,7 +2417,7 @@ pub(crate) fn resolve_checkout_into(
                     .into_par_iter()
                     .map(|(path, bytes, site_results)| {
                         let _label = carry.enter();
-                        let record = source.read_path(&path)?;
+                        let (record, methods) = source.read_path(&path)?;
                         #[cfg(feature = "callgraph-shape-census")]
                         let mut census = super::shape_census::Census::default();
                         let (sites, dependencies) = answers.assemble(
@@ -2438,7 +2438,7 @@ pub(crate) fn resolve_checkout_into(
                             .map_err(|error| ManifestJoinError::Parse(error.to_string()))?;
                         file.sites = sites;
                         file.site_dependencies = dependencies;
-                        file.methods = record.declared.clone();
+                        file.methods = methods;
                         #[cfg(feature = "test-hooks")]
                         super::checkout::exactness::flip_site_for_control(&path, &mut file);
                         Ok((path, file))

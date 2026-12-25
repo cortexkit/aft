@@ -3,9 +3,6 @@ pub use aft_parse::callgraph_store::join::dispatch::projected::*;
 // Shared import scope for the unit tests below.
 #[cfg(test)]
 #[allow(unused_imports)]
-use super::declared::{DeclaredMethods, MethodRow, OwnerRow, TraitRow};
-#[cfg(test)]
-#[allow(unused_imports)]
 use super::{dependency, DispatchFacts, MethodHint, ParseBlob, Resolver, SiteHint, TypeHint};
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -24,35 +21,6 @@ mod scratch_tests {
             has_body: true,
             shape: "(&self)".to_string(),
             private: false,
-        }
-    }
-
-    fn sample_declared() -> DeclaredMethods {
-        let at = |name: &str| ("src/é.rs".to_string(), name.to_string());
-        let row = |trait_name| MethodRow {
-            name: "run".into(),
-            symbol: "Owner::run".into(),
-            shape: "(&self)".into(),
-            has_body: true,
-            owner: 0,
-            trait_name,
-            is_abstract: trait_name.is_none(),
-        };
-        DeclaredMethods {
-            language: "rust".into(),
-            rows: vec![row(None), row(Some(0))],
-            owners: vec![OwnerRow {
-                name: "Owner".into(),
-                found: Some(at("Owner")),
-                scoped: None,
-                above: [at("Base"), at("Root")].into(),
-            }],
-            traits: vec![TraitRow {
-                name: "Run".into(),
-                found: None,
-                scoped: Some(("src/api.rs".into(), "Run".into(), true)),
-            }],
-            dependencies: ["r:src/é.rs".into(), "d:src".into()].into(),
         }
     }
 
@@ -149,7 +117,6 @@ mod scratch_tests {
             resolvable_name_projections: 5,
             sites,
             associated: vec![7],
-            declared: sample_declared(),
         }
     }
 
@@ -169,7 +136,6 @@ mod scratch_tests {
             resolvable_name_projections: 0,
             sites: Vec::new(),
             associated: Vec::new(),
-            declared: Default::default(),
         };
         let mut empty_bytes = Vec::new();
         empty.encode_scratch(&mut empty_bytes).unwrap();

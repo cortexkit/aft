@@ -31,6 +31,7 @@ use aft_store::segment::{
 };
 use rayon::prelude::*;
 
+use crate::callgraph_store::join::dispatch::declared::DeclaredMethods;
 use crate::callgraph_store::join::dispatch::projected::{
     FileRecord, ProjectedMro, ProjectedType, Projections, Recorded,
 };
@@ -38,11 +39,13 @@ use crate::callgraph_store::join::dispatch::{DispatchFiles, Resolver};
 use crate::callgraph_store::join::{ManifestJoinError, ParseBlob};
 
 use super::super::checkout::DataError;
+use super::super::fragment;
 use super::{CheckoutInputs, MethodCallInputs, NoResolutions, SiteSource};
 
 /// The one section of a pass-4 record segment: every record's scratch
-/// encoding (see [`FileRecord::encode_scratch`]), one after another. Only a
-/// build's own scratch folder holds it; no published segment does.
+/// encoding (see [`FileRecord::encode_scratch`]), each followed by the file's
+/// method rows. Only a build's own scratch folder holds it; no published
+/// segment does.
 const RECORDS: SectionKind = SectionKind::new(0x02F1);
 const RECORDS_VERSION: u16 = 1;
 
@@ -81,6 +84,10 @@ struct Placed {
     segment: u32,
     offset: u64,
     len: u32,
+    /// The length of the file's encoded method rows, which follow the record.
+    /// Only the file's own fragment needs them, so the many readers of the
+    /// record do not decode or hold them.
+    rows: u32,
     heap: u32,
 }
 
@@ -99,7 +106,9 @@ struct RecordCensus {
 /// One record encoded on a projecting thread, ready to append.
 struct EncodedRecord {
     path: String,
+    /// The record, then the method rows.
     bytes: Vec<u8>,
+    rows: usize,
     heap: usize,
     methods: Vec<String>,
     go_required: Vec<String>,
@@ -168,22 +177,25 @@ impl RecordWriter {
     /// refuses, or a write fails.
     pub(crate) fn append(
         &mut self,
-        records: Vec<(String, FileRecord)>,
+        records: Vec<(String, FileRecord, DeclaredMethods)>,
     ) -> Result<(), ManifestJoinError> {
         let carry = crate::alloc_trace::carry();
         let encoded = records
             .into_par_iter()
-            .map(|(path, record)| {
+            .map(|(path, record, declared)| {
                 let _label = carry.enter();
                 use aft_store::heap::HeapBytes as _;
                 let mut bytes = Vec::new();
                 record.encode_scratch(&mut bytes).map_err(record_error)?;
+                let rows = fragment::encode_declared_methods(&declared);
+                bytes.extend_from_slice(&rows);
                 let heap = record.heap_bytes(&mut aft_store::heap::Seen::new());
                 let (answers, rust_names, projection_bytes) =
                     record.projection_census(&mut aft_store::heap::Seen::new());
                 Ok(EncodedRecord {
                     path,
                     bytes,
+                    rows: rows.len(),
                     heap,
                     methods: record
                         .method_names()
@@ -263,7 +275,8 @@ impl RecordWriter {
         let placed = Placed {
             segment: u32::try_from(self.finished).map_err(|_| too_large())?,
             offset: self.segment_bytes,
-            len: u32::try_from(len).map_err(|_| too_large())?,
+            len: u32::try_from(record.bytes.len() - record.rows).map_err(|_| too_large())?,
+            rows: u32::try_from(record.rows).map_err(|_| too_large())?,
             heap: u32::try_from(record.heap).unwrap_or(u32::MAX),
         };
         self.writer
@@ -426,7 +439,10 @@ pub(super) fn project_batch(
                                 "missing method-call facts for {path}"
                             ))
                         })?;
-                    Ok(((*path).clone(), record))
+                    let declared = resolver.declared_methods(path).ok_or_else(|| {
+                        ManifestJoinError::Parse(format!("missing method rows for {path}"))
+                    })?;
+                    Ok(((*path).clone(), record, declared))
                 })
                 .collect::<Result<Vec<_>, ManifestJoinError>>()
         })
@@ -740,6 +756,30 @@ impl RecordSource {
     /// File `file`'s record, read and decoded from its segment, without
     /// keeping it; `for_cache` says whether the cache asked for it.
     fn read(&self, file: u32, for_cache: bool) -> Result<FileRecord, String> {
+        let bytes = self.read_bytes(file, false)?;
+        self.note_read(file, for_cache);
+        self.decode(file, &bytes)
+    }
+
+    fn note_read(&self, file: u32, for_cache: bool) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_read(file, for_cache);
+    }
+
+    fn decode(&self, file: u32, bytes: &[u8]) -> Result<FileRecord, String> {
+        FileRecord::decode_scratch(bytes).map_err(|error| {
+            format!(
+                "the pass-4 record of {}: {error}",
+                self.paths[file as usize]
+            )
+        })
+    }
+
+    /// The bytes of `file`'s record, with those of its method rows after them
+    /// when `with_rows`.
+    fn read_bytes(&self, file: u32, with_rows: bool) -> Result<Vec<u8>, String> {
         let placed = self
             .placed
             .get(file as usize)
@@ -748,22 +788,11 @@ impl RecordSource {
             .segments
             .get(placed.segment as usize)
             .ok_or_else(|| format!("no pass-4 record segment {}", placed.segment))?;
-        let bytes = segment
-            .read_range(
-                *section,
-                placed.offset..placed.offset + u64::from(placed.len),
-            )
-            .map_err(|error| error.to_string())?;
-        self.cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .note_read(file, for_cache);
-        FileRecord::decode_scratch(&bytes).map_err(|error| {
-            format!(
-                "the pass-4 record of {}: {error}",
-                self.paths[file as usize]
-            )
-        })
+        let rows = if with_rows { placed.rows } else { 0 };
+        let end = placed.offset + u64::from(placed.len) + u64::from(rows);
+        segment
+            .read_range(*section, placed.offset..end)
+            .map_err(|error| error.to_string())
     }
 
     /// File `file`'s record, from the cache or else read and, when it fits,
@@ -790,11 +819,22 @@ impl RecordSource {
     /// # Errors
     ///
     /// When `path` has no record, or reading it fails.
-    pub(super) fn read_path(&self, path: &str) -> Result<FileRecord, ManifestJoinError> {
+    pub(super) fn read_path(
+        &self,
+        path: &str,
+    ) -> Result<(FileRecord, DeclaredMethods), ManifestJoinError> {
         let file = self.number(path).ok_or_else(|| {
             ManifestJoinError::Parse(format!("missing method-call record for {path}"))
         })?;
-        self.read(file, false).map_err(ManifestJoinError::Parse)
+        let read = || {
+            let bytes = self.read_bytes(file, true)?;
+            self.note_read(file, false);
+            let (record, rows) = bytes.split_at(self.placed[file as usize].len as usize);
+            let rows = fragment::decode_declared_methods(rows)
+                .map_err(|error| format!("the method rows of {path}: {error}"))?;
+            Ok((self.decode(file, record)?, rows))
+        };
+        read().map_err(ManifestJoinError::Parse)
     }
 
     /// How many files declare a method named `member`.
@@ -1048,6 +1088,14 @@ mod tests {
         format!("src/{index:03}.ts")
     }
 
+    fn rows(index: u32) -> DeclaredMethods {
+        DeclaredMethods {
+            language: "typescript".to_string(),
+            dependencies: [format!("r:{}", path(index))].into(),
+            ..DeclaredMethods::default()
+        }
+    }
+
     /// A writer holding `count` sample records, in path order, written in
     /// batches of seven.
     fn written(workspace: &Arc<BuildScratch<DataError>>, count: u32) -> RecordWriter {
@@ -1058,7 +1106,7 @@ mod tests {
                 .append(
                     batch
                         .iter()
-                        .map(|&index| (path(index), FileRecord::sample(index)))
+                        .map(|&index| (path(index), FileRecord::sample(index), rows(index)))
                         .collect(),
                 )
                 .unwrap();
@@ -1085,7 +1133,10 @@ mod tests {
         assert_eq!(source.paths().len(), 60);
         assert_eq!(source.declarers("shared"), 60);
         assert_eq!(source.declarers("m1"), 20);
-        assert_eq!(source.read_path(&path(17)).unwrap(), FileRecord::sample(17));
+        assert_eq!(
+            source.read_path(&path(17)).unwrap(),
+            (FileRecord::sample(17), rows(17))
+        );
         assert!(source.read_path("src/missing.ts").is_err());
 
         // A one-byte cache keeps nothing: every record is read through,
@@ -1185,7 +1236,7 @@ mod tests {
         let workspace = workspace(root.path());
         let mut writer = written(&workspace, 20);
         assert!(writer
-            .append(vec![(path(5), FileRecord::sample(5))])
+            .append(vec![(path(5), FileRecord::sample(5), rows(5))])
             .is_err());
         let source = writer.finish(64 << 20).unwrap();
         for _round in 0..2 {

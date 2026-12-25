@@ -438,7 +438,16 @@ fn decode_declared(input: &mut Decoder<'_>) -> Result<DeclaredMethods, DecodeErr
     })
 }
 
-/// The method rows of a fragment, decoding nothing else of it.
+/// `declared` alone, as [`decode_declared_methods`] reads it.
+pub(crate) fn encode_declared_methods(declared: &DeclaredMethods) -> Vec<u8> {
+    let mut out = Encoder::default();
+    out.byte(FORMAT);
+    encode_declared(&mut out, declared);
+    strings::encode(&out.finish())
+}
+
+/// The method rows of a fragment, or of [`encode_declared_methods`],
+/// decoding nothing after them.
 ///
 /// # Errors
 ///
