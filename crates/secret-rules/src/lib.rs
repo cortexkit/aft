@@ -23,9 +23,10 @@ pub use audit::{
     AuditReason, AuditRecordV1, AuditRefusal, Decision, MatchedPrefix, ScopeRef, AUDIT_VERSION_V1,
 };
 pub use location::{
-    apply_target_edits, evaluate_request_with_connect, is_json_content_type, location_kind_token,
-    parse_vault_location, Edit, HeaderEdit, HeaderEditKind, HeaderField, HeaderValueForm,
-    LabelOutcome, LabelRule, Location, RequestOutcome, RequestRefusal, RequestView,
+    apply_target_edits, bearer_scheme, can_be_filled, evaluate_request_with_connect,
+    is_json_content_type, is_json_string_value, location_kind_token, parse_vault_location, Edit,
+    HeaderEdit, HeaderEditKind, HeaderField, HeaderValueForm, LabelOutcome, LabelRule, Location,
+    RequestOutcome, RequestRefusal, RequestView,
 };
 pub use material::{
     check_admissible, encode_for_location, key_contains_placeholder_prefix,

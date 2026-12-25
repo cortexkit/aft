@@ -257,7 +257,7 @@ fn evaluate_pointer(
     if body.get(span.0..span.1) != Some(escaped.as_bytes()) {
         return Err(RequestRefusal::MalformedJsonBody);
     }
-    let replacement = encode_for_location(key, &rule.label, &rule.location)?;
+    let replacement = encode_for_location(key, &rule.label, &rule.location, b"")?;
     edits.push(Edit {
         start: span.0,
         end: span.1,
@@ -268,6 +268,48 @@ fn evaluate_pointer(
         byte_end: span.1,
         replacement: Zeroizing::new(replacement),
     })
+}
+
+/// Whether some pointer leads to a string that is exactly `label`'s placeholder.
+pub(super) fn can_be_filled(request: &RequestView<'_>, label: &str) -> bool {
+    // A vault's pointer names a member or an item, never the whole body.
+    let inside = matches!(
+        request.body.get(skip_ws(request.body, 0)),
+        Some(b'{' | b'[')
+    );
+    inside && is_json_string_value(request.body, label) && evaluate(request, &[], &[]).is_ok()
+}
+
+/// True when a string value in `body` is exactly `label`'s placeholder. Member
+/// names and longer texts that only mention it don't count.
+///
+/// Only strings are looked at, so this also works on the start of a body that
+/// is too large to be read whole.
+pub fn is_json_string_value(body: &[u8], label: &str) -> bool {
+    let placeholder = crate::placeholder::placeholder_text(label);
+    let mut index = 0;
+    while index < body.len() {
+        if body[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index + 1;
+        let mut end = start;
+        while body.get(end).is_some_and(|byte| *byte != b'"') {
+            end += if body[end] == b'\\' { 2 } else { 1 };
+        }
+        let Some(text) = body.get(start..end) else {
+            return false;
+        };
+        index = end + 1;
+        if text == placeholder.as_bytes()
+            && end < body.len()
+            && body.get(skip_ws(body, index)) != Some(&b':')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn mentions_placeholder(bytes: &[u8]) -> bool {

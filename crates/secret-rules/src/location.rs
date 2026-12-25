@@ -14,7 +14,7 @@
 
 mod json;
 
-pub use json::is_json_content_type;
+pub use json::{is_json_content_type, is_json_string_value};
 
 /// Validate JSON structure without selecting a deposit location or holding a key.
 pub fn validate_json_request(request: &RequestView<'_>) -> Result<(), RequestRefusal> {
@@ -29,9 +29,10 @@ use zeroize::Zeroizing;
 /// Where a key is substituted (P2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
-    /// The `Authorization` value is exactly `Bearer <placeholder>`, with the
-    /// scheme matched case-insensitively, or a credential the caller parsed
-    /// from such a value (see [`HeaderValueForm`]).
+    /// The `Authorization` value is exactly `Bearer <placeholder>` or
+    /// `token <placeholder>`, with the scheme matched case-insensitively (see
+    /// [`bearer_scheme`]), or a credential the caller parsed from such a value
+    /// (see [`HeaderValueForm`]).
     Bearer,
     /// The whole value of the named header.
     Header(String),
@@ -66,7 +67,26 @@ pub fn parse_vault_location(token: &str) -> Option<Location> {
     }
 }
 
-/// Short name of a location kind, used in audit records.
+/// The words that may stand before a key in an `Authorization` value. GitHub's
+/// `gh` writes `token` where other programs write `Bearer`.
+const BEARER_SCHEMES: [&[u8]; 2] = [b"Bearer", b"token"];
+
+/// The start of an `Authorization` value that [`Location::Bearer`] accepts: the
+/// scheme as the request spelled it, and the one space after it. `None` for
+/// every other value.
+///
+/// A key goes out behind these bytes, so that the server gets the scheme that
+/// the program chose.
+pub fn bearer_scheme(value: &[u8]) -> Option<&[u8]> {
+    BEARER_SCHEMES.iter().find_map(|word| {
+        let scheme = value.get(..=word.len())?;
+        let (name, space) = scheme.split_at(word.len());
+        (name.eq_ignore_ascii_case(word) && space == b" ").then_some(scheme)
+    })
+}
+
+/// Short name of a location kind, used in audit records. `bearer` stands for
+/// every scheme that [`bearer_scheme`] accepts.
 pub fn location_kind_token(location: &Location) -> String {
     match location {
         Location::Bearer => "bearer".to_string(),
@@ -126,7 +146,7 @@ pub enum RequestRefusal {
     /// The label's placeholder would disclose an installed key.
     ReplacementDisclosesKey,
     /// A whole `Authorization` value is this label's bare placeholder, with no
-    /// `Bearer` scheme. A bearer rule substitutes only `Bearer <placeholder>`.
+    /// scheme. A bearer rule substitutes only behind a [`bearer_scheme`].
     BearerSchemeMissing,
 }
 
@@ -257,8 +277,8 @@ impl std::fmt::Debug for Edit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderEditKind {
     /// The replacement is the complete new field value. For a
-    /// [`Location::Bearer`] rule it keeps the `Bearer ` scheme exactly as the
-    /// request spelled it, followed by the key.
+    /// [`Location::Bearer`] rule it keeps the scheme (`Bearer ` or `token `)
+    /// exactly as the request spelled it, followed by the key.
     WholeValue,
     /// The replacement is the bearer credential only, because the caller
     /// passed the credential through [`HeaderField::bearer_credential`] or
@@ -348,10 +368,10 @@ impl RequestOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderValueForm {
     /// The whole field value as it appears on the wire. An `Authorization`
-    /// value in this form must carry its `Bearer ` scheme to be substituted;
-    /// a bare placeholder with no scheme is refused.
+    /// value in this form must start with a [`bearer_scheme`] to be
+    /// substituted; a bare placeholder with no scheme is refused.
     WholeValue,
-    /// Only the credential of an `Authorization` value whose `Bearer` scheme
+    /// Only the credential of an `Authorization` value whose [`bearer_scheme`]
     /// the caller has already parsed and will keep.
     BearerCredential,
 }
@@ -391,8 +411,8 @@ impl<'a> HeaderField<'a> {
         }
     }
 
-    /// The credential of an `Authorization: Bearer` value, already split from
-    /// its scheme by the caller.
+    /// The credential of an `Authorization` value, already split by the caller
+    /// from its [`bearer_scheme`].
     pub fn bearer_credential(credential: &'a [u8]) -> Self {
         Self {
             name: "Authorization",
@@ -402,8 +422,8 @@ impl<'a> HeaderField<'a> {
         }
     }
 
-    /// The credential of an `Authorization: Bearer` value as a range inside
-    /// the request buffer; the range covers the credential only.
+    /// The credential of such an `Authorization` value as a range inside the
+    /// request buffer; the range covers the credential only.
     pub fn ranged_bearer_credential(start: usize, end: usize) -> Self {
         Self {
             name: "Authorization",
@@ -688,7 +708,7 @@ fn decide_location<'q>(
                 return Ok(Decision::OutOfScope);
             };
             if decoded == placeholder.as_bytes() {
-                let replacement = encode_for_location(key, &rule.label, &rule.location)?;
+                let replacement = encode_for_location(key, &rule.label, &rule.location, b"")?;
                 Ok(Decision::Substituted {
                     start,
                     end,
@@ -704,6 +724,60 @@ fn decide_location<'q>(
         }
         Location::Json(_) => Ok(Decision::OutOfScope),
     }
+}
+
+/// Whether a key named `label` could be filled into this request at any
+/// location at all.
+///
+/// A vault names a key's location only together with the key, or on the card it
+/// shows a person. A caller asks this first, so that nobody is asked to approve
+/// a request that no location could make work. `true` promises nothing about
+/// the key's real location: check that again once the vault has named it.
+pub fn can_be_filled(request: &RequestView<'_>, label: &str) -> bool {
+    // Stands in for the key. `~` can't be part of a placeholder, so this value
+    // is admissible for every label.
+    const STAND_IN: &[u8] = &[b'~'; crate::material::MIN_KEY_LEN];
+
+    if !is_label(label) {
+        return false;
+    }
+    let placeholder = crate::placeholder::placeholder_text(label);
+    let headers = request
+        .headers
+        .iter()
+        .filter(|field| request.field_value(field) == placeholder.as_bytes())
+        .map(|field| Location::Header(field.name.to_string()));
+    let fields = QueryIndex::parse(request.target);
+    let parameters = fields
+        .fields
+        .iter()
+        .filter(|(name, start, end)| {
+            // A vault can't name a parameter without a name.
+            let raw = &fields.text.as_bytes()[*start..*end];
+            !name.is_empty()
+                && crate::placeholder::percent_decode_lossy(raw) == placeholder.as_bytes()
+        })
+        .map(|(name, _, _)| Location::Query(name.clone()));
+    let rules: Vec<LabelRule> = std::iter::once(Location::Bearer)
+        .chain(headers)
+        .chain(parameters)
+        .map(|location| LabelRule {
+            label: label.to_string(),
+            host: String::new(),
+            port: 443,
+            path_prefix: String::new(),
+            location,
+        })
+        .collect();
+    // The rules that place a real key decide here too, so the two can't differ.
+    // A repeated parameter name never fits, so claiming it here changes nothing.
+    let mut query = QueryIndex::parse(request.target);
+    rules.iter().any(|rule| {
+        matches!(
+            decide_location(rule, request, &mut query, STAND_IN),
+            Ok(Decision::Substituted { .. })
+        )
+    }) || json::can_be_filled(request, label)
 }
 
 /// Evaluate every rule against one request.
@@ -1020,13 +1094,13 @@ fn value_range(
 #[derive(Debug)]
 enum BearerForm {
     /// The credential is exactly this label's placeholder. `scheme_len` bytes
-    /// of the value (`Bearer ` for a whole value, none for a parsed
+    /// of the value (its [`bearer_scheme`] for a whole value, none for a parsed
     /// credential) come before it and are kept in the replacement.
     Whole {
         scheme_len: usize,
     },
     /// A whole wire value that is exactly this label's placeholder, with no
-    /// `Bearer` scheme at all.
+    /// scheme at all.
     SchemeMissing,
     NotWhole,
     Absent,
@@ -1035,10 +1109,10 @@ enum BearerForm {
 /// Decide how an `Authorization` value relates to `label`.
 ///
 /// `form` says whether `value` is the complete field value or a credential
-/// whose `Bearer` scheme the caller already parsed. A complete value must start
-/// with `Bearer ` (scheme case-insensitive); one that is the bare placeholder
-/// is not treated as a bearer credential, because the scheme it would be sent
-/// with is not known, and is refused instead.
+/// whose scheme the caller already parsed. A complete value must start with a
+/// [`bearer_scheme`]; one that is the bare placeholder is not treated as a
+/// bearer credential, because the scheme it would be sent with is not known,
+/// and is refused instead.
 fn bearer_form(value: &[u8], label: &str, form: HeaderValueForm) -> BearerForm {
     let is_this_placeholder = |text: &[u8]| {
         std::str::from_utf8(text)
@@ -1049,10 +1123,7 @@ fn bearer_form(value: &[u8], label: &str, form: HeaderValueForm) -> BearerForm {
     let (scheme_len, credential) = match form {
         HeaderValueForm::BearerCredential => (0, value),
         HeaderValueForm::WholeValue => {
-            let has_scheme = value.get(..7).is_some_and(|scheme| {
-                scheme[..6].eq_ignore_ascii_case(b"Bearer") && scheme[6] == b' '
-            });
-            if !has_scheme {
+            let Some(scheme) = bearer_scheme(value) else {
                 return if is_this_placeholder(value) {
                     BearerForm::SchemeMissing
                 } else if mentions_placeholder(value) {
@@ -1060,8 +1131,8 @@ fn bearer_form(value: &[u8], label: &str, form: HeaderValueForm) -> BearerForm {
                 } else {
                     BearerForm::Absent
                 };
-            }
-            (7, &value[7..])
+            };
+            (scheme.len(), &value[scheme.len()..])
         }
     };
     // The credential must be exactly this label's placeholder. Anything else

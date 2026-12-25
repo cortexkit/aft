@@ -8,7 +8,8 @@ use hyper::body::{Body as _, Frame, Incoming};
 use hyper::{Request, Response, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use secret_rules::location::{
-    evaluate_request_with_connect, HeaderField, LabelOutcome, Location, RequestView,
+    bearer_scheme, can_be_filled, evaluate_request_with_connect, is_json_string_value, HeaderField,
+    LabelOutcome, Location, RequestView,
 };
 use secret_rules::material::{check_admissible, encode_for_location, MaterialRefusal};
 use secret_rules::target::{authority_matches_connect, normalize_request_target, ConnectAuthority};
@@ -243,7 +244,7 @@ async fn prepare_and_send(
     // In an oversized JSON body, discover labels only within the first 1 MiB.
     // A discovered label that needs a JSON location is refused before sending.
     // Otherwise replay this prefix and stream the tail without inspecting it.
-    let labels: Vec<_> = state
+    let mut labels: Vec<_> = state
         .config
         .scanned_labels
         .iter()
@@ -269,6 +270,25 @@ async fn prepare_and_send(
     {
         return Err(fail());
     }
+    // Don't ask the vault, and with it a person, about a key that has no place
+    // in this request. A key's real location is known only once it is released.
+    let mut misplaced = None;
+    labels.retain(|label| {
+        audit.mention(label);
+        if can_be_filled(&structure, label) {
+            return true;
+        }
+        // A name inside a longer JSON text is only talked about, as in a
+        // comment that is being posted, and goes out as written. Anywhere else
+        // the program meant the key, and the site would get its name instead.
+        if named_in_head(&target, &parts.headers, label) || is_json_string_value(&body, label) {
+            misplaced.get_or_insert_with(|| label.clone());
+        }
+        false
+    });
+    if let Some(label) = misplaced {
+        return Err(Refusal::for_label(Reason::LocationMismatch, &label));
+    }
     drop(structure);
     let mut budget = state.approvals.budget();
     // Finish verified TLS before any releasing call. Approval waits check or
@@ -280,7 +300,6 @@ async fn prepare_and_send(
     let refusing = AtomicBool::new(false);
     let mut pending = futures_util::stream::FuturesUnordered::new();
     for label in &labels {
-        audit.mention(label);
         let addressed = &addressed;
         let upstream = &upstream;
         let approval_metadata = &approval_metadata;
@@ -468,15 +487,13 @@ async fn prepare_and_send(
                 let view =
                     RequestView::new(&target, headers).with_body(location_body.unwrap_or_default());
                 let dummy = [(label.to_string(), b"proxy-planning-value-0000".to_vec())];
-                if evaluate_request_with_connect(
+                let plan = evaluate_request_with_connect(
                     &view,
                     authority,
                     std::slice::from_ref(&rule),
                     &dummy,
-                )
-                .refusal
-                .is_some()
-                {
+                );
+                if !plan.substituted() {
                     return Err(Refusal::for_label(Reason::LocationMismatch, label));
                 }
                 check_admissible(material.expose(), label, &rule.location)
@@ -518,6 +535,12 @@ async fn prepare_and_send(
         .map(|r| (r.label.clone(), b"proxy-planning-value-0000".to_vec()))
         .collect();
     let plan = evaluate_request_with_connect(&view, authority, &rules, &dummy);
+    // A released key without a place means that its name would go out instead.
+    let unplaced = plan.labels.iter().position(|label| !label.is_substituted());
+    if let Some(index) = unplaced {
+        let label = &rules[index].label;
+        return Err(Refusal::for_label(Reason::LocationMismatch, label));
+    }
     if plan.refusal.is_some() {
         return Err(Refusal::new(Reason::LocationMismatch));
     }
@@ -552,10 +575,20 @@ async fn prepare_and_send(
                 let material = material
                     .as_ref()
                     .ok_or_else(|| Refusal::new(Reason::MaterialInvalid))?;
+                // The program chose the word before the key, so it stays.
+                let scheme: &[u8] = match &rule.location {
+                    Location::Bearer => parts
+                        .headers
+                        .get("authorization")
+                        .and_then(|value| bearer_scheme(value.as_bytes()))
+                        .ok_or_else(fail)?,
+                    _ => b"",
+                };
                 let encoded = Zeroizing::new(
-                    encode_for_location(material.expose(), &rule.label, &rule.location).map_err(
-                        |refusal| Refusal::for_label(material_reason(refusal), &rule.label),
-                    )?,
+                    encode_for_location(material.expose(), &rule.label, &rule.location, scheme)
+                        .map_err(|refusal| {
+                            Refusal::for_label(material_reason(refusal), &rule.label)
+                        })?,
                 );
                 match &rule.location {
                     Location::Query(_) => query_edits.push((*byte_start, *byte_end, encoded)),
@@ -775,15 +808,12 @@ fn plan_location(
         .collect();
     let view = RequestView::new(target, headers).with_body(body.unwrap_or_default());
     let dummy = [(label.to_owned(), b"proxy-planning-value-0000".to_vec())];
-    if evaluate_request_with_connect(&view, authority, &[rule], &dummy)
-        .refusal
-        .is_some()
-    {
+    if evaluate_request_with_connect(&view, authority, &[rule], &dummy).substituted() {
+        Ok(())
+    } else {
         Err(UseError::InvalidPlan(
             "placeholder is not in the key's place",
         ))
-    } else {
-        Ok(())
     }
 }
 

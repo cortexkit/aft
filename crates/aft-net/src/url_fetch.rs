@@ -1863,7 +1863,7 @@ fn secret_hop(
             let (Some(material), true) = (material, *byte_start >= query_start) else {
                 return Err(refused(&*held, "missing_material"));
             };
-            let encoded = encode_for_location(material.expose(), &rule.label, &rule.location)
+            let encoded = encode_for_location(material.expose(), &rule.label, &rule.location, b"")
                 .map_err(|_| refused(&*held, "material_not_admissible"))?;
             edits.push((
                 byte_start - query_start,
