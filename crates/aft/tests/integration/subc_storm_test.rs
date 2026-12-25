@@ -546,18 +546,6 @@ fn max_paths_single_event() {
 }
 
 #[test]
-#[ignore = "quiet-box latency harness; run explicitly with --ignored --nocapture"]
-fn max_paths_single_event_benchmark() {
-    subc_bridge_test::run_subc_bridge_test_with_dispatch(
-        "max_paths_single_event_benchmark",
-        Duration::from_secs(30),
-        drive_max_paths_single_event_with_report,
-        |_, _, _| {},
-        storm_dispatch,
-    );
-}
-
-#[test]
 fn reads_during_maintenance() {
     subc_bridge_test::run_subc_bridge_test_with_dispatch(
         "reads_during_maintenance",
@@ -641,10 +629,6 @@ fn overflow_control() {
 
 async fn drive_max_paths_single_event(input: FakeDaemonInput) {
     drive_max_paths_single_event_inner(input, false).await;
-}
-
-async fn drive_max_paths_single_event_with_report(input: FakeDaemonInput) {
-    drive_max_paths_single_event_inner(input, true).await;
 }
 
 async fn drive_max_paths_single_event_inner(input: FakeDaemonInput, benchmark: bool) {
