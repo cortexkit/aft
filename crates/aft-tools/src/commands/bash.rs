@@ -16,6 +16,7 @@ mod host_lane;
 mod network_shares;
 #[cfg(any(unix, windows))]
 pub mod run_once_check;
+mod settings_watch;
 
 // Foreground bash no longer has a 30s default kill cap. When `params.timeout`
 // is `None`, the spawn path passes `None` through and the registry applies
@@ -1218,6 +1219,9 @@ fn handle_with_preflight(
             db,
         ))
     });
+    if remote.is_none() {
+        settings_watch::expect(ctx, &params, &params.command, &requested_workdir);
+    }
     let mut response = crate::bash_background::spawn_with_secrets(
         &req.id,
         req.session(),
@@ -1359,6 +1363,7 @@ fn handle_sudo(
         session: plan.session,
         mask_scope: plan.authorization,
     };
+    settings_watch::expect(ctx, params, &argv_text, &workdir);
     match sudo::with_handoff(handoff, || {
         crate::bash_background::spawn_with_secrets(
             &req.id,
@@ -1543,16 +1548,18 @@ fn scanner_permission_asks(
     if params.shell.is_powershell() {
         conservative_powershell_permission_asks(&params.command)
     } else if force_scan || params.permissions_requested || ctx.config().bash_permissions {
-        crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
-            analysis_command,
-            ctx,
-            analysis_workdir,
-            session,
-            launch_names,
-            safe_locale,
-            may_use_cdpath,
-            scan_shell,
-        )
+        settings_watch::listen(&params.command, analysis_workdir, || {
+            crate::bash_permissions::scan::scan_with_cwd_for_session_and_launch_env(
+                analysis_command,
+                ctx,
+                analysis_workdir,
+                session,
+                launch_names,
+                safe_locale,
+                may_use_cdpath,
+                scan_shell,
+            )
+        })
     } else {
         Vec::new()
     }
@@ -5060,6 +5067,10 @@ exec "$@"
     #[cfg(unix)]
     #[path = "bash_cd_tests.rs"]
     mod bash_cd_tests;
+
+    #[cfg(unix)]
+    #[path = "settings_watch_tests.rs"]
+    mod settings_watch_tests;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[path = "bash_unsafe_kill_tests.rs"]

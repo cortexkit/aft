@@ -23,6 +23,15 @@ pub fn is_case_only_alias(source: &Path, destination: &Path) -> bool {
 /// case-only rename would be a no-op on this filesystem.
 pub fn rename(source: &Path, destination: &Path) -> io::Result<()> {
     aft_base::settings_approval::before_write(destination)?;
+    let moving = aft_base::settings_notes::watch_move(source, destination);
+    rename_through_folder(source, destination)?;
+    if let Some(moving) = moving {
+        moving.moved();
+    }
+    Ok(())
+}
+
+fn rename_through_folder(source: &Path, destination: &Path) -> io::Result<()> {
     let (source, destination) = (HeldEntry::of(source)?, HeldEntry::of(destination)?);
     super::remote_links::check_entry(&source)?;
     let temporary = source.sibling(format!(".aft-case-rename-{}", crate::backup::new_op_id()));

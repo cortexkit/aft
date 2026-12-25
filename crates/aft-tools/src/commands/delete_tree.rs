@@ -819,8 +819,14 @@ mod platform {
                 // AT_REMOVEDIR refuses a directory swapped in since the check.
                 crate::edit::remote_links::check_at(dir_fd.as_raw_fd(), &name, &entry.path)
                     .map_err(|e| stopped(&entry.path, e))?;
+                let watched = aft_base::settings_notes::watch(&entry.path);
                 match unlink(dir_fd, &name, false) {
-                    Ok(()) => progress.removed(false),
+                    Ok(()) => {
+                        if let Some(watched) = watched {
+                            watched.removed();
+                        }
+                        progress.removed(false);
+                    }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(stopped(&entry.path, e)),
                 }
@@ -1043,7 +1049,11 @@ mod platform {
                         .map_err(|e| stopped(&entry.path, e))?;
                     #[cfg(test)]
                     crate::commands::delete_file::count_unlink_for_test();
+                    let watched = aft_base::settings_notes::watch(&entry.path);
                     dispose(&handle).map_err(|e| stopped(&entry.path, e))?;
+                    if let Some(watched) = watched {
+                        watched.removed();
+                    }
                     progress.removed(false);
                 }
             }

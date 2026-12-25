@@ -298,6 +298,7 @@ fn handle_append_with_open(
 
     // Opening creates a missing file, so the check belongs before it.
     let may_write = aft_base::settings_approval::before_write(path.as_path());
+    let watched = aft_base::settings_notes::watch(path.as_path());
     let (mut file_handle, read_access) = match may_write.and_then(|()| open(path.as_path())) {
         Ok(opened) => opened,
         Err(error) => {
@@ -349,6 +350,11 @@ fn handle_append_with_open(
     ) {
         let restored = restore_error.is_none();
         drop(file_handle);
+        // The file that this append created is removed below, as a step of
+        // its own.
+        if let Some(watched) = watched.filter(|_| restored) {
+            watched.left_as_it_was();
+        }
         let removal_error = if !existed && restored {
             edit::remote_links::unlink(path.as_path()).err()
         } else {
@@ -394,6 +400,9 @@ fn handle_append_with_open(
             ),
             data,
         );
+    }
+    if let Some(watched) = watched {
+        watched.appended(append_content.as_bytes());
     }
     let bytes_written = append_content.len();
     let mut warnings = Vec::new();
@@ -2655,6 +2664,40 @@ mod audit_regressions {
                 .lock()
                 .preview_last_operation_paths(request.session())
                 .is_err());
+        }
+    }
+
+    #[test]
+    fn failed_append_to_a_settings_file_gives_no_note() {
+        struct NoNote;
+        impl aft_base::settings_notes::Reporter for NoNote {
+            fn report(&self, note: aft_base::settings_notes::Note) {
+                panic!("{note:?}");
+            }
+        }
+        for existed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("aft.jsonc");
+            if existed {
+                std::fs::write(&path, "{}").unwrap();
+            }
+            let ctx = crate::test_context(
+                Box::new(crate::parser::TreeSitterProvider::new()),
+                crate::config::Config::default(),
+            );
+            let request: RawRequest = serde_json::from_value(serde_json::json!({
+                "id": "failed-settings-append", "command": "edit_match", "op": "append",
+                "file": path, "append_content": "// end"
+            }))
+            .unwrap();
+            APPEND_FAILURE.with(|slot| *slot.borrow_mut() = Some((1, Box::new(|| {}))));
+            let _recording = aft_base::settings_notes::Recording::start(
+                std::sync::Arc::new(NoNote),
+                dir.path().to_path_buf(),
+            );
+            let response = handle_edit_match(&request, &ctx);
+            assert_eq!(response.data["rolled_back"], true, "{:?}", response.data);
+            assert_eq!(path.exists(), existed);
         }
     }
 

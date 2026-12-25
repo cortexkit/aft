@@ -656,6 +656,65 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_and_a_move_of_a_settings_file_give_one_note_each() {
+        use aft_base::settings_notes::{Note, Recording, Reporter};
+        #[derive(Default)]
+        struct Notes(std::sync::Mutex<Vec<Note>>);
+        impl Reporter for Notes {
+            fn report(&self, note: Note) {
+                self.0.lock().unwrap().push(note);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let ctx = crate::test_context(
+            default_language_provider_factory(),
+            Config {
+                project_root: Some(root.clone()),
+                ..Default::default()
+            },
+        );
+        ctx.hashline_bindings().register(
+            &root,
+            DEFAULT_SESSION_ID.to_string(),
+            RegistrationRequest {
+                configured_enabled: true,
+                edit_slot_survives: true,
+                read_slot_survives: true,
+            },
+        );
+        let edit = |name: &str, operations: &str| {
+            let mut read = request("read", json!({ "file": root.join(name) }));
+            read.params["_hashline_requested_path"] = json!(name);
+            let tagged = crate::commands::read::handle_read(&read, &ctx);
+            let tag = tagged.data["hashline_tag"].as_str().unwrap();
+            let notes = std::sync::Arc::new(Notes::default());
+            let recording = Recording::start(notes.clone(), root.clone());
+            let patch = format!("[{name}#{tag}]\n{operations}");
+            let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+            assert!(response.success, "{}", response.data);
+            drop(recording);
+            let notes = std::mem::take(&mut *notes.0.lock().unwrap());
+            notes
+        };
+        std::fs::write(root.join("aft.jsonc"), "{}\n// old\n").unwrap();
+        let edited = edit("aft.jsonc", "PUT 2:\n+// new");
+        assert_eq!(edited.len(), 1, "{edited:?}");
+        assert_eq!(edited[0].path, root.join("aft.jsonc"));
+
+        let mut moved = edit("aft.jsonc", "MV subc.jsonc");
+        moved.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(moved.len(), 2, "{moved:?}");
+        assert_eq!(moved[0].path, root.join("aft.jsonc"));
+        assert_eq!(moved[0].before, edited[0].after);
+        assert_eq!(moved[0].after, None);
+        assert_eq!(moved[1].path, root.join("subc.jsonc"));
+        assert_eq!(moved[1].before, None);
+        assert_eq!(moved[1].after, edited[0].after);
+    }
+
+    #[test]
     fn preflight_then_apply_mutates_bytes_and_records_undo() {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = std::fs::canonicalize(temp.path()).expect("canonical root");

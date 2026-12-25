@@ -179,6 +179,7 @@ pub mod scope_watch_events;
 #[doc(hidden)]
 pub mod semantic_status;
 pub mod settings_approval;
+pub mod settings_notes;
 pub mod shared_timer;
 pub mod shell_format;
 pub mod spend_usage;

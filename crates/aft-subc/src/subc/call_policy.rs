@@ -36,6 +36,7 @@ pub fn with_tool_call_policy<T, R>(
     if matches!(ask_route, crate::access_policy::AskRoute::Plugin { .. }) {
         ctx.mark_standalone_plugin_host();
     }
+    let _settings_notes = settings::record_settings_edits(ctx, identity, trust);
     let _settings = settings_without_card(ctx, &ask_route, trust, tool, &arguments);
     let _ask_route = crate::access_policy::ask_route_guard(Some(ask_route));
     let _read_deny = ctx.read_deny_guard();

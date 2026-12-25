@@ -13,6 +13,8 @@ pub struct BgTask {
     #[cfg(unix)]
     pub(super) provider_preflight: Mutex<Option<Arc<crate::shell_env_provider::PreflightLayout>>>,
     pub(super) changed_files: Option<Arc<crate::bash_changed_files::Capture>>,
+    /// Set while a command runs that names the CortexKit settings folder.
+    pub(super) settings_watch: Option<aft_base::settings_notes::CommandWatch>,
     #[cfg(target_os = "linux")]
     pub(super) control_rollback: Mutex<Option<super::super::control_rollback::PendingCapture>>,
     /// Absent after replay: secret values must never be persisted or recovered
@@ -178,6 +180,10 @@ impl BgTask {
         self.finish_local_capture_command();
         if let Ok(mut terminal_at) = self.terminal_at.lock() {
             terminal_at.get_or_insert_with(Instant::now);
+        }
+        // Before anybody learns of the end and changes the files again.
+        if let Some(watch) = &self.settings_watch {
+            watch.ended();
         }
         self.terminal_published.store(true, Ordering::Release);
         self.remote_control.signal();

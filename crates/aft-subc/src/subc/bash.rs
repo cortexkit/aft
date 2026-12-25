@@ -2793,6 +2793,9 @@ fn submit_admitted_bash(
                     let (response, storage_dir) =
                         crate::sandbox_spawn::with_authenticated_principal(spawn_principal, || {
                             let history_route = secret_identity.clone();
+                            let _settings_notes = secret_identity.as_ref().and_then(|identity| {
+                                super::settings::record_settings_edits(ctx, identity, bind_trust)
+                            });
                             let _awaited = awaited_for_spawn.as_ref().map(|item| item.prepare(ctx.bash_background()));
                             let _can_ask = super::consent::sandbox_escape::offered_scope(ctx, secret_identity.as_ref());
                             // Declared first so its test-only drop check runs after
