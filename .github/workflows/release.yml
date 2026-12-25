@@ -1234,11 +1234,14 @@ jobs:
 
       # A released main version would make Cargo reject the dry run as already
       # published. Relabel only this checkout, not the built/tested binaries.
+      # The next minor version, because aft-secret-rules is also published
+      # between releases: Cargo would prefer such a patch version to a trial
+      # version of the same minor, and test the siblings against old code.
       - name: Set an unpublished rehearsal version
         run: |
           # Node, not the shell, expands the JavaScript template expression.
           # shellcheck disable=SC2016
-          version=$(node -p 'const [major, minor, patch] = require("./packages/aft-bridge/package.json").version.split("-")[0].split(".").map(Number); `${major}.${minor}.${patch + 1}-rehearsal.${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT}`')
+          version=$(node -p 'const [major, minor] = require("./packages/aft-bridge/package.json").version.split("-")[0].split(".").map(Number); `${major}.${minor + 1}.0-rehearsal.${process.env.GITHUB_RUN_NUMBER}.${process.env.GITHUB_RUN_ATTEMPT}`')
           node scripts/version-sync.mjs "$version"
           # A fresh runner has no registry index for offline lockfile refresh.
           cargo update -w
