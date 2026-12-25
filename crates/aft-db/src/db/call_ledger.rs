@@ -1502,30 +1502,30 @@ fn enforce_retention_bounds(
     Ok(())
 }
 
-/// Reduces the rows that just moved past the custodian's newest `kept`
-/// numbers. Each settle moves one, so two at a time also catch up with an older
-/// ledger. Counting by number and not by row finds them with two index lookups.
+/// Reduces the results that just moved past the custodian's newest `kept`
+/// numbers. Every settle and every held update takes the next number and then
+/// calls this, so each result passes the bound in one of these calls. The window
+/// behind the bound also catches the numbers of calls that failed in between.
 fn reduce_old_payloads(conn: &Connection, custodian: &str, kept: usize) -> rusqlite::Result<()> {
+    const WINDOW: i64 = 64;
     let mut stmt = conn.prepare(
-        "SELECT carrier,call_key,frame_type FROM call_ledger WHERE custodian=?1
-         AND seq <= (SELECT MAX(seq) FROM call_ledger WHERE custodian=?1) - ?2
-         ORDER BY seq DESC LIMIT 2",
+        "WITH bound(seq) AS (SELECT last_seq - ?2 FROM call_ledger_ack WHERE custodian=?1)
+         SELECT carrier,call_key FROM call_ledger, bound
+         WHERE custodian=?1 AND call_ledger.seq > bound.seq - ?3 AND call_ledger.seq <= bound.seq
+         AND frame_type IS NOT 'Error'",
     )?;
-    let rows = stmt
-        .query_map(params![custodian, bind_usize(kept)?], |row| {
-            let key = Key {
+    let keys = stmt
+        .query_map(params![custodian, bind_usize(kept)?, WINDOW], |row| {
+            Ok(Key {
                 carrier: row.get(0)?,
                 call_key: row.get(1)?,
-            };
-            Ok((key, row.get::<_, Option<String>>(2)?))
+            })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (key, frame_type) in rows {
+    for key in keys {
         // A reduced row has an `Error` frame, and a real error is small.
-        if frame_type.as_deref() != Some("Error") {
-            if let Some(row) = get(conn, &key)? {
-                reduce_payload(conn, &row)?;
-            }
+        if let Some(row) = get(conn, &key)? {
+            reduce_payload(conn, &row)?;
         }
     }
     Ok(())
@@ -4506,6 +4506,48 @@ pub mod tests {
         );
         assert!(get(&actual, &key("running")).unwrap().is_some());
     }
+    /// Held updates share the numbers of the results, so the bound can move by
+    /// several numbers between two results. None of them may be passed over.
+    #[test]
+    fn every_result_past_the_bound_keeps_only_its_outcome() {
+        const KEPT: usize = 5;
+        let conn = database();
+        let mut last = 0;
+        for call in 0..30 {
+            last += 1 + call % 4;
+            let key = key(&format!("call-{call}"));
+            let entry = json!({"kind": "result", "result": {"content": "long"}});
+            conn.execute(
+                "INSERT INTO call_ledger(carrier,call_key,digest,state,owner,scope_ref,scope_epoch,
+                     custodian,frame_type,frame_body,outcome,event_id,settled_at,seq,late_entry)
+                 VALUES (?1,?2,'digest','Settled','owner','ref',7,'owner','Response',x'7b7d','ok',?2,100,?3,?4)",
+                params![key.carrier, key.call_key, last, entry.to_string()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO call_ledger_ack(custodian,last_seq) VALUES ('owner',?1)
+                 ON CONFLICT(custodian) DO UPDATE SET last_seq=?1",
+                [last],
+            )
+            .unwrap();
+            reduce_old_payloads(&conn, "owner", KEPT).unwrap();
+            let count = |condition: &str| -> i64 {
+                conn.query_row(
+                    &format!("SELECT count(*) FROM call_ledger WHERE {condition}"),
+                    [last - KEPT as i64],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            let reduced = "json_extract(late_entry,'$.reduced') AND json_extract(late_entry,'$.outcome')='ok'";
+            assert_eq!(
+                count(&format!("seq <= ?1 AND NOT coalesce({reduced},0)")),
+                0
+            );
+            assert_eq!(count(&format!("seq > ?1 AND coalesce({reduced},0)")), 0);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     /// Wall-clock settle time on ledgers of 20 KB results, printed for a
     /// manual before-and-after comparison. Run it with
