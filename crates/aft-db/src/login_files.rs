@@ -546,6 +546,7 @@ mod login_floor_tests {
         GrantKind,
     };
     use crate::config::Config;
+    use crate::policy_path::policy_path;
 
     /// The file tools and the sandbox read the same list, so a login that one
     /// closes can't be missing from the other.
