@@ -37,6 +37,7 @@ import {
   unmarkTaskWaiting,
 } from "../bg-notifications.js";
 import { resolveBashConfig } from "../config.js";
+import { markLostTask, withMessageTask } from "../message-calls.js";
 import { resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
 import type { PluginContext } from "../types.js";
@@ -186,132 +187,153 @@ export function createBashWatchTool(ctx: PluginContext): ToolDefinition {
         .optional()
         .describe("Async-only. Defaults true; false keeps the watch sticky until task exit."),
     },
-    execute: async (args, context) => {
-      const taskId = await resolveBashTaskId(args.taskId as string, (reference) =>
-        callBashBridge(ctx, context, "bash_status", { task_id: reference }),
-      );
-      // Coerce at the boundary: stringified background must enable async mode (coerceBoolean).
-      const requestedAsync = coerceBoolean(args.background);
-      const waitFor = parseWaitPattern(args.pattern);
-      const bashCfg = resolveBashConfig(ctx.config);
-      // An unknown role (the host lookup failed or was slow) follows the
-      // subagent rule, as in the shell tool: an async watch would make a
-      // subagent end its turn to hear the result.
-      const subagentStatus = await resolveSubagentStatus(
-        ctx.client,
-        context.sessionID,
-        context.directory,
-      );
-      const subagentForcedSync =
-        requestedAsync && subagentStatus !== false && !bashCfg.subagent_background;
-      const isSubagent = subagentStatus === true;
-      const asyncMode = requestedAsync && !subagentForcedSync;
-      if (args.deliver !== undefined && !asyncMode) {
-        throw new Error(WATCH_EACH_LINE_NEEDS_BACKGROUND);
-      }
-      if (args.deliver !== undefined && args.deliver !== "each_line") {
-        throw new Error("invalid_request: bash_watch deliver must be each_line");
-      }
-
-      if (asyncMode) {
-        if (!waitFor) {
-          throw new Error(
-            "invalid_request: Use auto-reminder; bash_watch without pattern in async mode is redundant",
-          );
-        }
-        const notifyParams: Record<string, unknown> = {
-          task_id: taskId,
-          once: coerceBoolean(args.once, true),
-        };
-        if (args.deliver !== undefined) notifyParams.deliver = args.deliver;
-        if (waitFor.kind === "regex") notifyParams.regex = waitFor.source;
-        else notifyParams.pattern = waitFor.value;
-        markExplicitControl(context.sessionID, taskId, false);
-        let registered: Record<string, unknown>;
-        try {
-          registered = await callBashBridge(ctx, context, "bash_notify", notifyParams);
-        } catch (err) {
-          unmarkExplicitControl(context.sessionID, taskId);
-          throw err;
-        }
-        if (registered.success === false) {
-          unmarkExplicitControl(context.sessionID, taskId);
-          const code = String(registered.code ?? "invalid_request");
-          const message = String(registered.message ?? "bash_notify failed");
-          if (code === "too_many_watches") throw new Error(`invalid_request: ${message}`);
-          throw new Error(`${code}: ${message}`);
-        }
-        await trackV2Watch(ctx, context, taskId, registered.watch_id);
-        await metadataUpdater(context)({ taskId, registered: true, watchId: registered.watch_id });
-        return `Watch registered: ${registered.watch_id} on task ${taskId}\nA notification will fire when the pattern matches or the task exits.`;
-      }
-
-      const syncWaitCap = bashCfg.watch_sync_max_ms;
-      const role: WatchCallerRole = isSubagent ? "worker" : "primary";
-      // A worker's async request that was turned into a sync wait keeps the
-      // async request's meaning, "tell me when it's done", so it waits like any
-      // worker watch without a timeout: up to the worker wait limit.
-      const effectiveWaitMs = subagentForcedSync
-        ? bashCfg.worker_wait_max_ms
-        : resolveWatchTimeoutMs(
-            coerceConfiguredWatchTimeout(args.timeoutMs, role, syncWaitCap),
-            role,
-            syncWaitCap,
-            bashCfg.worker_wait_max_ms,
-          );
-      const data = await waitForBashStatus(
-        ctx,
-        context,
-        taskId,
-        undefined,
-        waitFor,
-        effectiveWaitMs,
-        role,
-      );
-      // The stop handler treats an unknown role as a subagent, so the stop
-      // check here must too.
-      const maybeSubagent = subagentStatus !== false;
-      if (maybeSubagent && context.abort.aborted)
-        await awaitV2ExecutionSettlement(ctx.client, context.sessionID);
-      const stopped = maybeSubagent && v2SubagentStopped(ctx.client, context.sessionID);
-      if (stopped && data.waited?.reason === "user_message") data.waited.reason = "aborted";
-      const waited = data.waited;
-      // User-message abort: the sync wait was interrupted because the user
-      // sent a message. Auto-register the equivalent async watch so the
-      // notification still arrives, and return text explaining the conversion.
-      if (waited?.reason === "user_message") {
-        const convertedText = await convertToAsyncWatchOnAbort(
-          ctx,
-          context,
-          taskId,
-          waitFor,
-          coerceBoolean(args.once, true),
-          waited.elapsed_ms,
-          role,
-        );
-        await metadataUpdater(context)({
-          taskId,
-          status: data.status,
-          waited,
-          convertedToAsync: true,
-        });
-        return withKillDeadline(convertedText, data, role);
-      }
-      if (waited)
-        await metadataUpdater(context)({ taskId, status: data.status, waited, effectiveWaitMs });
-      const text = formatWatchResultText(
-        taskId,
-        data,
-        waited,
-        role,
-        syncWaitCap,
-        waitFor !== undefined,
-      );
-      return (
-        withKillDeadline(text, data, role) + folderWaitSuffix(data, !isTerminalStatus(data.status))
+    execute: (args, context) => {
+      // Clear a stale flag here, because a message that arrives while the call
+      // waits for a shell call must still end the watch. An async watch does not
+      // wait, and must not clear the flag of a sync watch that runs now.
+      if (!coerceBoolean(args.background)) clearSyncWatchAbort(context.sessionID);
+      return withMessageTask("bash_watch", args.taskId as string, context, (taskId, substituted) =>
+        runBashWatch(ctx, args, context, taskId, substituted),
       );
     },
   };
+}
+
+/** `substituted` is true when the task is not the one the caller named. */
+async function runBashWatch(
+  ctx: PluginContext,
+  args: Record<string, unknown>,
+  context: ToolContext,
+  reference: string,
+  substituted: boolean,
+): Promise<string> {
+  const taskId = await resolveBashTaskId(reference, (alias) =>
+    callBashBridge(ctx, context, "bash_status", { task_id: alias }),
+  );
+  // Coerce at the boundary: stringified background must enable async mode (coerceBoolean).
+  const requestedAsync = coerceBoolean(args.background);
+  const waitFor = parseWaitPattern(args.pattern);
+  const bashCfg = resolveBashConfig(ctx.config);
+  // An unknown role (the host lookup failed or was slow) follows the
+  // subagent rule, as in the shell tool: an async watch would make a
+  // subagent end its turn to hear the result.
+  const subagentStatus = await resolveSubagentStatus(
+    ctx.client,
+    context.sessionID,
+    context.directory,
+  );
+  const subagentForcedSync =
+    requestedAsync && subagentStatus !== false && !bashCfg.subagent_background;
+  const isSubagent = subagentStatus === true;
+  const asyncMode = requestedAsync && !subagentForcedSync;
+  if (args.deliver !== undefined && !asyncMode) {
+    throw new Error(WATCH_EACH_LINE_NEEDS_BACKGROUND);
+  }
+  if (args.deliver !== undefined && args.deliver !== "each_line") {
+    throw new Error("invalid_request: bash_watch deliver must be each_line");
+  }
+
+  if (asyncMode) {
+    if (!waitFor) {
+      throw new Error(
+        "invalid_request: Use auto-reminder; bash_watch without pattern in async mode is redundant",
+      );
+    }
+    const notifyParams: Record<string, unknown> = {
+      task_id: taskId,
+      once: coerceBoolean(args.once, true),
+    };
+    if (args.deliver !== undefined) notifyParams.deliver = args.deliver;
+    if (waitFor.kind === "regex") notifyParams.regex = waitFor.source;
+    else notifyParams.pattern = waitFor.value;
+    markExplicitControl(context.sessionID, taskId, false);
+    let registered: Record<string, unknown>;
+    try {
+      registered = await callBashBridge(ctx, context, "bash_notify", notifyParams);
+    } catch (err) {
+      unmarkExplicitControl(context.sessionID, taskId);
+      throw err;
+    }
+    if (registered.success === false) {
+      unmarkExplicitControl(context.sessionID, taskId);
+      const code = String(registered.code ?? "invalid_request");
+      const message = String(registered.message ?? "bash_notify failed");
+      if (code === "too_many_watches") throw new Error(`invalid_request: ${message}`);
+      const error = new Error(`${code}: ${message}`);
+      // A resolved remote job ID named a known task, whose record is gone now.
+      if (taskId !== reference) markLostTask(error);
+      throw error;
+    }
+    await trackV2Watch(ctx, context, taskId, registered.watch_id);
+    await metadataUpdater(context)({ taskId, registered: true, watchId: registered.watch_id });
+    return `Watch registered: ${registered.watch_id} on task ${taskId}\nA notification will fire when the pattern matches or the task exits.`;
+  }
+
+  const syncWaitCap = bashCfg.watch_sync_max_ms;
+  const role: WatchCallerRole = isSubagent ? "worker" : "primary";
+  // A worker's async request that was turned into a sync wait keeps the
+  // async request's meaning, "tell me when it's done", so it waits like any
+  // worker watch without a timeout: up to the worker wait limit.
+  const effectiveWaitMs = subagentForcedSync
+    ? bashCfg.worker_wait_max_ms
+    : resolveWatchTimeoutMs(
+        coerceConfiguredWatchTimeout(args.timeoutMs, role, syncWaitCap),
+        role,
+        syncWaitCap,
+        bashCfg.worker_wait_max_ms,
+      );
+  const data = await waitForBashStatus(
+    ctx,
+    context,
+    taskId,
+    undefined,
+    waitFor,
+    effectiveWaitMs,
+    role,
+    substituted,
+  );
+  // The stop handler treats an unknown role as a subagent, so the stop
+  // check here must too.
+  const maybeSubagent = subagentStatus !== false;
+  if (maybeSubagent && context.abort.aborted)
+    await awaitV2ExecutionSettlement(ctx.client, context.sessionID);
+  const stopped = maybeSubagent && v2SubagentStopped(ctx.client, context.sessionID);
+  if (stopped && data.waited?.reason === "user_message") data.waited.reason = "aborted";
+  const waited = data.waited;
+  // User-message abort: the sync wait was interrupted because the user
+  // sent a message. Auto-register the equivalent async watch so the
+  // notification still arrives, and return text explaining the conversion.
+  if (waited?.reason === "user_message") {
+    const convertedText = await convertToAsyncWatchOnAbort(
+      ctx,
+      context,
+      taskId,
+      waitFor,
+      coerceBoolean(args.once, true),
+      waited.elapsed_ms,
+      role,
+    );
+    await metadataUpdater(context)({
+      taskId,
+      status: data.status,
+      waited,
+      convertedToAsync: true,
+    });
+    return withKillDeadline(convertedText, data, role);
+  }
+  if (waited)
+    await metadataUpdater(context)({ taskId, status: data.status, waited, effectiveWaitMs });
+  const text = formatWatchResultText(
+    taskId,
+    data,
+    waited,
+    role,
+    syncWaitCap,
+    waitFor !== undefined,
+  );
+  return (
+    withKillDeadline(text, data, role) + folderWaitSuffix(data, !isTerminalStatus(data.status))
+  );
 }
 
 /**
@@ -503,6 +525,7 @@ export async function waitForBashStatus(
   waitFor: BashWaitPattern | undefined,
   effectiveWaitMs: number | undefined,
   role: WatchCallerRole,
+  keepAbortFlag = false,
 ): Promise<BashStatusWithWait> {
   // The deadline and reported elapsed time include suspend. Backward wall
   // steps cannot extend the wait; large forward steps count as suspend.
@@ -551,8 +574,8 @@ export async function waitForBashStatus(
     await validateWaitRegex(ctx, runtime, waitFor);
   }
   // Clear any stale abort flag from a previous turn so it doesn't insta-abort
-  // this new wait.
-  clearSyncWatchAbort(runtime.sessionID);
+  // this new wait. A substituted task continues a wait that already did this.
+  if (!keepAbortFlag) clearSyncWatchAbort(runtime.sessionID);
   markTaskWaiting(runtime.sessionID, taskId);
   let sawTerminal = false;
   let lastData: Record<string, unknown> | undefined;
@@ -579,7 +602,10 @@ export async function waitForBashStatus(
         // Don't abort the whole watch (which surfaces a red "Failed" to the
         // user every poll); honor abort/deadline and otherwise retry. A
         // genuine non-timeout error still propagates.
-        if (!isBridgeTransportTimeout(err)) throw err;
+        if (!isBridgeTransportTimeout(err)) {
+          if (lastData !== undefined) markLostTask(err);
+          throw err;
+        }
         busySince ??= watchClock.now();
         if (isSyncWatchAborted(runtime.sessionID)) {
           return withWaited(lastData ?? unavailableSnapshot(), waited("user_message"));
