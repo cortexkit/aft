@@ -48,6 +48,7 @@ use crate::callgraph_store::join::dispatch::{
 use crate::callgraph_store::join::ManifestJoinError;
 
 use super::super::checkout::DataError;
+use super::resolver_pool::BuildPool;
 use super::site_records::{self, Pinned, RecordSource, Touches};
 use super::SiteResolution;
 
@@ -1107,6 +1108,7 @@ fn collect_keys(context: &Context<'_>, sorter: &mut Sorter) -> Result<u64, Manif
 /// it reports.
 struct Flusher<'a, 's> {
     context: &'a Context<'s>,
+    pool: &'a BuildPool,
     results: Sorter,
     threads: usize,
     /// The most keys one thread's pack of small groups takes.
@@ -1158,13 +1160,16 @@ impl Flusher<'_, '_> {
         let carry = crate::alloc_trace::carry();
         let mut answers = Vec::with_capacity(unit.keys.len());
         let mut tallies = Vec::new();
-        let packed = packs
-            .par_iter()
-            .map(|(range, segments)| {
-                let _label = carry.enter();
-                context.resolve_keys(&unit.keys[range.clone()], segments, None)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let keys = &unit.keys;
+        let packed = self.pool.batch(|| {
+            packs
+                .par_iter()
+                .map(|(range, segments)| {
+                    let _label = carry.enter();
+                    context.resolve_keys(&keys[range.clone()], segments, None)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })?;
         for (pack, touched) in packed {
             answers.extend(pack);
             tallies.extend(touched);
@@ -1182,13 +1187,14 @@ impl Flusher<'_, '_> {
                 .map_or(0, |segment| segment.group);
             let keys = &unit.keys[small_end..];
             let chunk = keys.len().div_ceil(self.threads * 4).max(1);
-            let resolved = keys
-                .par_chunks(chunk)
-                .map(|keys| {
-                    let _label = carry.enter();
-                    context.resolve_keys(keys, &[(0, group)], Some(&methods))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let resolved = self.pool.batch(|| {
+                keys.par_chunks(chunk)
+                    .map(|keys| {
+                        let _label = carry.enter();
+                        context.resolve_keys(keys, &[(0, group)], Some(&methods))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
             for (chunk, touched) in resolved {
                 answers.extend(chunk);
                 tallies.extend(touched);
@@ -1270,6 +1276,7 @@ pub(super) fn resolve(
     projects: &CSharpProjects,
     runs: &ScratchDir<DataError>,
     budget: Budget,
+    pool: &BuildPool,
     memory: Option<&mut Vec<(String, usize)>>,
 ) -> Result<(Answers, SiteResults), ManifestJoinError> {
     // A file's number is its position in `paths` and among the records.
@@ -1286,13 +1293,14 @@ pub(super) fn resolve(
         counting: memory.is_some(),
     };
     let mut keys = Sorter::new(runs.path(), budget.sort_config()).map_err(sort_error)?;
-    let site_count = collect_keys(&context, &mut keys)?;
+    let site_count = pool.batch(|| collect_keys(&context, &mut keys))?;
     let mut sorted = keys.finish().map_err(sort_error)?;
     let results = Sorter::new(runs.path(), budget.sort_config()).map_err(sort_error)?;
     let threads = rayon::current_num_threads().max(1);
     let unit_keys = budget.unit_keys();
     let mut flusher = Flusher {
         context: &context,
+        pool,
         results,
         threads,
         pack_keys: (unit_keys / threads).max(1),

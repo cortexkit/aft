@@ -422,9 +422,10 @@ impl Checkout {
             // Release the slot before the write attempt handles disk-full:
             // at that point the kept files can be the first to go.
             let slot = slot;
-            let Some(mut writer) = self.family.try_write().map_err(DataError::store)? else {
-                return Ok(KeptCommit::Skipped);
-            };
+            // Another writer holds the store for a moment at a time, and
+            // without the kept graph a whole build may follow, so wait for
+            // it as a publication does.
+            let mut writer = self.writer()?;
             if writer.base().checkout(self.checkout)
                 != served.snapshot().manifest().checkout(self.checkout)
             {
@@ -574,7 +575,10 @@ impl Checkout {
                     work.stats.changed_paths
                 );
                 self.keep_after_publication(Arc::clone(served), installed);
-                Restore::Applied(work.stats)
+                Restore::Applied(UpdateStats {
+                    published: true,
+                    ..work.stats
+                })
             }
             KeptCommit::Fallback(fallback) => Restore::Fallback(fallback, work, reservation),
         })

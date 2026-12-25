@@ -923,11 +923,11 @@ impl Work {
                     work.ensure_grammar_driver();
                     if result
                         .as_ref()
-                        .is_ok_and(|stats| stats.as_ref().is_some_and(|stats| stats.cold_build))
+                        .is_ok_and(|stats| stats.as_ref().is_some_and(|stats| stats.published))
                     {
-                        // A cold fallback already published its content, just
-                        // as start_build does, so semantic search can embed and
-                        // index the newly published content.
+                        // The refresh replaced the publication itself, as a
+                        // build does, so semantic search can embed and index
+                        // the newly published content.
                         work.start_fill();
                     }
                     continue;
@@ -3253,7 +3253,7 @@ pub mod publication_fixture;
 
 mod busy_retry;
 mod gap_retry;
-mod pool;
+pub(in crate::data_layer) mod pool;
 mod rebind;
 mod resolved_publication;
 mod side_copy;

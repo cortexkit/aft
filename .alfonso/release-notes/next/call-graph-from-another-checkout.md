@@ -1,0 +1,1 @@
+- After a large change, such as a branch switch, AFT now uses the call graph that another worktree of the repository already has for nearly the same files instead of building it again. On AFT's own repository that takes 4 seconds instead of more than a minute. Two worktrees opened together at a new commit share one build.

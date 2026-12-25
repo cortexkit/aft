@@ -70,6 +70,9 @@ pub struct UpdateStats {
     /// Content records reused by the cold build, including extracted changes
     /// handed over by the abandoned incremental update.
     pub cold_reused_records: usize,
+    /// What the refresh did is published already: it replaced the
+    /// publication instead of laying its changes over it.
+    pub published: bool,
     pub changed_paths: usize,
     /// Recorded checkout reads asked again, and how many got a different
     /// answer.
