@@ -722,7 +722,8 @@ const LOCATION_KEYS: [&str; 6] = ["path", "filePath", "target", "directory", "fi
 
 /// The value of each location key `value` holds. Tools trim argument keys, so
 /// a padded key names a location too.
-fn locations(value: &Value) -> impl Iterator<Item = &Value> {
+#[doc(hidden)]
+pub fn locations(value: &Value) -> impl Iterator<Item = &Value> {
     value
         .as_object()
         .into_iter()

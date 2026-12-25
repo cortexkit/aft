@@ -230,7 +230,8 @@ async fn a_sandboxed_command_reads_only_its_sessions_folder() {
     if !linux_launcher_has_landlock() {
         return;
     }
-    // A worker's command also needs an account home that can hold its marker.
+    // A worker's sandbox also writes a marker file below the home folder of the
+    // system account. Without it, only the head's commands can run.
     let channels = if native_available() {
         vec![HEAD, WORKER]
     } else {

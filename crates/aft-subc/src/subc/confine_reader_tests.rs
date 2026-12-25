@@ -500,6 +500,9 @@ fn a_confined_reader_opens_only_its_own_saved_outputs() {
     let read = f.call("read", ranged(&own));
     assert!(read.success, "{read:?}");
     assert!(text(&read).contains("pinned_token kept") && !text(&read).contains("first line"));
+    // A session that began with an older catalog names the argument this way.
+    let read = f.call("read", arguments("read", &own.display().to_string()));
+    assert!(text(&read).contains("pinned_token kept"), "{read:?}");
     let found = f.call("grep", search(&own));
     assert!(found.success, "{found:?}");
     assert!(text(&found).contains("pinned_token kept"));

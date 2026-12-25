@@ -972,10 +972,9 @@ fn confined_saved_output(
     if !matches!(confined_tool(name), Some("read" | "grep")) {
         return Ok(None);
     }
-    // Every other form of these arguments is judged by the usual checks.
-    ["path", "filePath"]
-        .iter()
-        .find_map(|key| args.get(key)?.as_str())
+    // A location in any other form is judged by the usual checks.
+    crate::context::confinement::locations(args)
+        .find_map(Value::as_str)
         .and_then(|path| ctx.open_saved_output(id, Path::new(path)))
         .transpose()
 }

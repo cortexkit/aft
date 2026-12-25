@@ -358,7 +358,8 @@ pub(crate) struct HeadSettings {
     pub(crate) escape_sandbox: bool,
     /// Whether calls on this route open saved tool outputs (see
     /// `RouteIdentityData::saved_output_route`). It decides a tag in every
-    /// catalog, so that no runner saves a file for a caller AFT refuses.
+    /// catalog, so that no runner saves a file for a caller whose `read`,
+    /// `grep` and `bash` would refuse to open it.
     pub(crate) saved_outputs: bool,
 }
 
