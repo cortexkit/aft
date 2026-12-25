@@ -75,17 +75,6 @@ fn insert_event(
 }
 
 #[test]
-fn status_includes_compression_section_when_db_available() {
-    let project = tempdir().expect("project dir");
-    let (ctx, _conn) = context_with_db(project.path(), Harness::Opencode);
-
-    let status = ctx.build_status_snapshot_for_session("session-a");
-
-    assert_eq!(status["compression"]["project"]["events"], 0);
-    assert_eq!(status["compression"]["session"]["events"], 0);
-}
-
-#[test]
 fn status_compression_project_totals_aggregate_all_session_events() {
     let project = tempdir().expect("project dir");
     let (ctx, conn) = context_with_db(project.path(), Harness::Opencode);

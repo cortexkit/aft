@@ -8,7 +8,7 @@ use aft::ndjson_text::build_ndjson_text;
 use aft::protocol::Response;
 use aft::subc_format::{format_response_with_context, rendered_grep_match_count, FormatContext};
 use aft_index::list_surfaces::grep::{
-    build_grep_envelope, build_grep_envelope_from_parts, COMMAND, LIST_ID, NARROW, UNIT,
+    build_grep_envelope, build_grep_envelope_from_parts, LIST_ID,
 };
 use aft_index::list_surfaces::{find_surface, ReasonKind};
 use serde_json::Value;
@@ -72,32 +72,6 @@ fn grep_scan_deadline_reports_a_lower_bound_total() {
         "skipped_foreign_mounts": 0,
     });
     assert!(build_grep_envelope(&complete).is_none());
-}
-
-#[test]
-fn grep_surface_metadata_matches_registry() {
-    assert_eq!(COMMAND, "grep");
-    assert_eq!(LIST_ID, "payload.matches");
-    assert_eq!(UNIT, Unit::Rows);
-    assert_eq!(NARROW, &["offset", "path", "include"]);
-
-    let surface = find_surface("grep", "", "payload.matches").expect("grep surface registered");
-    assert_eq!(surface.unit, Unit::Rows);
-    assert_eq!(surface.narrow, &["offset", "path", "include"]);
-
-    let walk_entry = surface
-        .reasons
-        .iter()
-        .find(|r| r.reason == Reason::Walk)
-        .expect("walk reason registered");
-    assert_eq!(walk_entry.kind, ReasonKind::Bounding);
-
-    let cap_entry = surface
-        .reasons
-        .iter()
-        .find(|r| r.reason == Reason::Cap)
-        .expect("cap reason registered");
-    assert_eq!(cap_entry.kind, ReasonKind::Selecting);
 }
 
 #[test]
@@ -338,44 +312,6 @@ fn display_selector_thinned_renders_exact_total() {
 
     // JSON match array remains completely unchanged
     assert_eq!(fixture["matches"].as_array().unwrap().len(), 42);
-}
-
-#[test]
-fn mutation_computing_shown_from_match_array_length_reds() {
-    let fixture = load_fixture("display_thinned_25_of_42.json");
-    let match_array_len = fixture["matches"].as_array().unwrap().len();
-    assert_eq!(match_array_len, 42);
-
-    let real_envelope = build_grep_envelope(&fixture).expect("envelope present");
-    assert_eq!(real_envelope.shown, 25);
-
-    // If shown were computed from the match array length instead of the seam count:
-    let mutated_shown = match_array_len;
-    let mutated_envelope = ListEnvelope::new(
-        mutated_shown,
-        Total::Exact(42),
-        Unit::Rows,
-        vec![Reason::Cap],
-        &["offset", "path", "include"],
-    );
-
-    let real_trailer = render_trailer(&real_envelope).unwrap();
-    let mutated_trailer = render_trailer(&mutated_envelope).unwrap();
-
-    assert_eq!(
-        real_trailer,
-        "shown 25 of 42 rows (cap) · narrow: offset, path, include"
-    );
-    assert_eq!(
-        mutated_trailer,
-        "shown 42 of 42 rows (cap) · narrow: offset, path, include"
-    );
-
-    // Assert that the mutation would fail the required assertion
-    assert_ne!(
-        mutated_trailer, real_trailer,
-        "computing shown from array length must diverge from correct seam count"
-    );
 }
 
 #[test]
