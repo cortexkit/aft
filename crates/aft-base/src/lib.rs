@@ -127,6 +127,7 @@ pub mod ndjson_text;
 pub mod network_share;
 pub mod no_follow_file;
 pub mod opened_floor;
+pub mod opened_location;
 pub mod ort_lifecycle;
 pub mod os_metadata;
 pub mod outbound_proxy;

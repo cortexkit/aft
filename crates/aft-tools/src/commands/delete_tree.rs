@@ -420,6 +420,17 @@ pub(crate) type AuthorizeRoot<'a> =
 
 /// The tree root's location changed between finding it and authorizing it.
 #[cfg(any(unix, windows))]
+fn location_unknown(req_id: &str, root: &Path) -> DeleteStopped {
+    refused(
+        root,
+        crate::protocol::Response::error(
+            req_id,
+            "path_changed",
+            aft_base::opened_floor::LOCATION_UNKNOWN,
+        ),
+    )
+}
+
 fn root_changed(req_id: &str, root: &Path) -> DeleteStopped {
     refused(
         root,
@@ -557,8 +568,8 @@ fn replaced(path: &Path) -> DeleteStopped {
 #[cfg(unix)]
 mod platform {
     use super::{
-        refused, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped, NodeKind,
-        TreeEntry,
+        location_unknown, refused, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -658,7 +669,7 @@ mod platform {
         req_id: &str,
         authorize: AuthorizeRoot<'_>,
     ) -> Result<(), DeleteStopped> {
-        use std::os::unix::fs::MetadataExt;
+        use aft_base::call_places::{held_folder, plain};
         let root = root_entry.path.as_path();
         progress.checkpoint(root)?;
         let (Some(parent), Some(root_name)) = (root.parent(), root.file_name()) else {
@@ -677,27 +688,24 @@ mod platform {
         // tree itself, from its root down, is never entered through one.
         let parent_fd =
             open_dir(libc::AT_FDCWD, &parent_name, false).map_err(|e| stopped(parent, e))?;
+        #[cfg(test)]
+        crate::commands::delete_file::unlink_seam(UnlinkStage::Pinned);
         // Bind the held parent to an authorized location, as a single-entry
-        // delete does: find where it is, authorize the root there, then check
-        // that the policy judged that directory and that it is still the one
-        // held open.
-        let pinned = fstat(&parent_fd).map_err(|e| stopped(parent, e))?;
-        let held = |path: &Path| {
-            std::fs::metadata(path).is_ok_and(|current| {
-                current.dev() == pinned.st_dev as u64 && current.ino() == pinned.st_ino as u64
-            })
-        };
-        let located = std::fs::canonicalize(parent).map_err(|_| root_changed(req_id, root))?;
-        if !held(&located) {
-            return Err(root_changed(req_id, root));
-        }
+        // delete does: ask it where it is, authorize the root there, then
+        // check that the policy judged that directory and that the held one is
+        // still there.
+        let parent_folder =
+            std::fs::File::from(parent_fd.try_clone().map_err(|e| stopped(parent, e))?);
+        let locate =
+            || held_folder(&parent_folder, parent).map_err(|_| location_unknown(req_id, root));
+        let located = locate()?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged =
             authorize(&located.join(root_name)).map_err(|response| refused(root, response))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::AfterAuthorize);
-        if judged.parent() != Some(located.as_path()) || !held(&located) {
+        if judged.parent().map(plain).as_ref() != Some(&located) || locate()? != located {
             return Err(root_changed(req_id, root));
         }
         #[cfg(test)]
@@ -934,8 +942,8 @@ pub(crate) mod win {
 mod platform {
     use super::win::{dispose, location, open_child, open_entry};
     use super::{
-        refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress, DeleteStopped,
-        NodeKind, TreeEntry,
+        location_unknown, refused, replaced, root_changed, stopped, AuthorizeRoot, DeleteProgress,
+        DeleteStopped, NodeKind, TreeEntry,
     };
     #[cfg(test)]
     use crate::commands::delete_file::UnlinkStage;
@@ -963,14 +971,14 @@ mod platform {
         if !metadata.is_dir() {
             return Err(root_changed(req_id, root));
         }
-        let located = location(&root_handle).map_err(|_| root_changed(req_id, root))?;
+        let located = location(&root_handle, root).map_err(|_| location_unknown(req_id, root))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::BeforeAuthorize);
         let judged = authorize(&located).map_err(|response| refused(root, response))?;
         #[cfg(test)]
         crate::commands::delete_file::unlink_seam(UnlinkStage::AfterAuthorize);
         if crate::path_identity::normalize_path(&judged) != located
-            || location(&root_handle).ok().as_deref() != Some(located.as_path())
+            || location(&root_handle, root).ok().as_deref() != Some(located.as_path())
         {
             return Err(root_changed(req_id, root));
         }

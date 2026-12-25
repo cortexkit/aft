@@ -54,6 +54,9 @@ pub struct ScanPolicy {
     /// File names that are never members, chosen by a rule rather than from
     /// a list: files a running AFT creates and removes for itself.
     pub skip_file: Option<fn(&Path) -> bool>,
+    /// Judges each member that was opened, before it is read. A refused one
+    /// counts as unreadable.
+    pub check_opened: Option<member_file::CheckOpened>,
     /// Tells a folder in which the walk must not open ignore files, also when
     /// that holds only for a folder directly in it: the walker opens them as
     /// soon as it finds a folder. The walk stays out of such a folder. When the
@@ -89,6 +92,7 @@ impl Default for ScanPolicy {
             .map(String::from)
             .to_vec(),
             skip_file: None,
+            check_opened: None,
             leaves_ignore_files: None,
             threads: 0,
         }
@@ -636,7 +640,7 @@ fn record_file(
         SizeClass::Indexed | SizeClass::Unread => policy.max_indexed_len,
     }
     .min(policy.file_limit(&relative));
-    let Ok(bytes) = read_bounded(real, limit) else {
+    let Ok(bytes) = read_bounded(real, limit, policy.check_opened) else {
         return Some(unreadable(relative, stat, counters));
     };
     counters.read.fetch_add(1, Ordering::Relaxed);
@@ -736,8 +740,12 @@ fn unreadable(relative: Vec<u8>, stat: StatEvidence, counters: &Counters) -> Pat
 }
 
 /// Reads at most `limit` bytes; `None` when the file holds more.
-fn read_bounded(real: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    let file = member_file::open(real)?;
+fn read_bounded(
+    real: &Path,
+    limit: u64,
+    check: Option<member_file::CheckOpened>,
+) -> io::Result<Option<Vec<u8>>> {
+    let file = member_file::open(real, check)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))

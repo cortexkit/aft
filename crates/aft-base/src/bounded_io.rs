@@ -2057,11 +2057,13 @@ fn run_with_timeout<T: Send + 'static>(
             let _alloc_label = alloc_label.enter();
             let _checked_folder = crate::task_temp_reads::enter_checked_folder(checked_folder);
             let _for_itself = crate::call_places::ForItself::enter(for_itself);
-            let _project_work = project_work.enter();
             #[cfg(any(test, feature = "test-support"))]
             regression_tests::before_helper(&owned);
             let result = (|| {
                 let _carry = enter_carry(&owned, carry)?;
+                // `carry` also sets who judges opened files, but it was made
+                // earlier. What applies on the caller's thread now comes last.
+                let _project_work = project_work.enter();
                 with_budget(budget, || {
                 // Owning a slot does not mean the OS has scheduled this helper.
                 // Never start expired work or blame its scheduling delay on I/O.

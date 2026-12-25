@@ -341,6 +341,17 @@ fn native_publish_no_replace(from: &Path, to: &Path) -> io::Result<Option<io::Er
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
     fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        // Windows takes longer paths only with the prefix `\\?\`. Shorter ones
+        // go without it, because it also changes what a space or a dot at the
+        // end of a name means.
+        const LONGEST_USUAL: usize = 247;
+        let absolute = std::path::absolute(path)?;
+        let exact = crate::held_entry::exact(&absolute, true);
+        let path = if absolute.as_os_str().encode_wide().count() > LONGEST_USUAL {
+            &exact
+        } else {
+            path
+        };
         let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"));

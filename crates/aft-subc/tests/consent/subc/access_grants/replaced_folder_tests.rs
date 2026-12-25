@@ -86,6 +86,42 @@ impl Fixture {
     }
 }
 
+/// A file in the project is a hard link to a file in a closed folder. The first
+/// call after a start, or after the person closed the folder, has to know that
+/// folder, although no path was checked yet.
+#[test]
+fn the_first_search_leaves_out_a_second_name_of_a_closed_file() {
+    for (tool, params) in [
+        ("grep", json!({"pattern": "SECRET"})),
+        (
+            "semantic_search",
+            json!({"query": "what is returned", "pattern": "return|SECRET"}),
+        ),
+        (
+            "ast_search",
+            json!({"pattern": "def $F(): $$$B", "lang": "python"}),
+        ),
+    ] {
+        let f = Fixture::new();
+        if tool == "semantic_search" {
+            aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&f.ctx);
+        }
+        let closed = policy_path(f.dir.path()).join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("secret.py"), SECRET).unwrap();
+        f.ctx
+            .update_config(|config| config.sandbox.read_deny.push(closed.clone()));
+        std::fs::remove_file(f.file()).unwrap();
+        std::fs::hard_link(closed.join("secret.py"), f.file()).unwrap();
+        for turn in 1..=2 {
+            let reply = f.call(tool, params.clone());
+            let text = reply.data.to_string();
+            assert!(!text.contains("return 'SECRET"), "{tool} {turn}: {text}");
+            assert!(!text.contains("def SECRET_NAME"), "{tool} {turn}: {text}");
+        }
+    }
+}
+
 #[test]
 fn a_replaced_folder_never_leads_a_reading_tool_out() {
     let file = |f: &Fixture| f.file();

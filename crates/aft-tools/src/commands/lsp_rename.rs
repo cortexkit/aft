@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use aft_base::call_places;
-use aft_base::held_entry::HeldEntry;
 use lsp_types::request::Rename;
 use lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, Range, RenameParams, WorkspaceEdit,
@@ -33,6 +32,8 @@ struct PendingTextEdit {
 struct FileChange {
     file: PathBuf,
     edits: usize,
+    /// What the person should know about how the file was written.
+    warnings: Vec<String>,
 }
 
 struct RenameRollback {
@@ -185,10 +186,14 @@ fn apply_rename_response(
             let changes_json: Vec<serde_json::Value> = changes
                 .iter()
                 .map(|change| {
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "file": change.file.display().to_string(),
                         "edits": change.edits,
-                    })
+                    });
+                    if !change.warnings.is_empty() {
+                        entry["warnings"] = serde_json::json!(change.warnings);
+                    }
+                    entry
                 })
                 .collect();
 
@@ -461,12 +466,14 @@ fn apply_collected_changes(
         };
         let updated_content = apply_text_edits(&original_content, edits)?;
 
-        HeldEntry::overwrite(path, updated_content.as_bytes()).map_err(LspError::Io)?;
+        let written = crate::edit::atomic_write_source(path, updated_content.as_bytes())
+            .map_err(LspError::Io)?;
         ctx.lsp_notify_file_changed(path, &updated_content);
 
         results.push(FileChange {
             file: path.clone(),
             edits: edits.len(),
+            warnings: written.warnings,
         });
     }
 
@@ -656,6 +663,39 @@ thread_local! {
 mod tests {
     use super::*;
     use lsp_types::Position;
+
+    /// The new text is written beside the file and then takes its place, so an
+    /// interruption leaves the old text or the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_replaces_each_file_in_one_step() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("a.rs");
+        std::fs::write(&path, "let old = 1;\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            },
+        );
+        // Whoever has the old file open still reads the whole old text.
+        let old = std::fs::File::open(&path).unwrap();
+        let edit = PendingTextEdit {
+            range: Range::new(Position::new(0, 4), Position::new(0, 7)),
+            new_text: "new".into(),
+        };
+        let changes = BTreeMap::from([(path.clone(), vec![edit])]);
+        let done = apply_collected_changes(&changes, &HashMap::new(), &ctx).unwrap();
+        assert!(done[0].warnings.is_empty(), "{:?}", done[0].warnings);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "let new = 1;\n");
+        assert_eq!(std::io::read_to_string(&old).unwrap(), "let old = 1;\n");
+        assert_ne!(
+            old.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+    }
 
     #[test]
     fn rename_large_workspace_edits_scan_source_once() {

@@ -5385,9 +5385,9 @@ impl AppContext {
             return None;
         }
         let planes = self.data_layer_planes();
+        self.register_closed_places();
         let mut slot = self.data_checkout.lock();
-        // The index switches take effect at the next bind, as they do for
-        // today's indexes; a checkout bound with other planes is replaced.
+        // Indexes turned on or off in the settings change at the next bind.
         if slot.as_ref().is_none_or(|checkout| {
             checkout.root() != root || checkout.checkout().planes() != planes
         }) {

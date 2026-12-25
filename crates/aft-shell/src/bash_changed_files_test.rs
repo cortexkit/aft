@@ -1326,6 +1326,29 @@ fn bash_changed_files_diff_never_reads_swapped_ancestor_git_hook() {
     assert_eq!(file.reason.as_deref(), Some(NOT_SHOWN));
 }
 
+/// A command gives a file of a closed folder a second name in the project.
+#[test]
+fn bash_changed_files_diff_leaves_out_a_second_name_of_a_closed_file() {
+    let root = repo();
+    let closed = tempfile::tempdir().unwrap();
+    let folder = closed.path().canonicalize().unwrap();
+    std::fs::write(folder.join("secret"), "CLOSED_MUST_NOT_APPEAR\n").unwrap();
+    aft_base::opened_floor::register([folder.clone()], []);
+    let (journal, capture) = capture(root.path(), BashChangedFiles::Diff);
+    std::fs::hard_link(folder.join("secret"), root.path().join("second.txt")).unwrap();
+    std::fs::write(root.path().join("plain.txt"), "SHOWN\n").unwrap();
+    for name in ["second.txt", "plain.txt"] {
+        let kind = notify::EventKind::Create(CreateKind::File);
+        event(&journal, root.path(), name, kind);
+    }
+    let report = capture.finish();
+    let text = serde_json::to_string(report).unwrap();
+    assert!(text.contains("SHOWN"), "{text}");
+    assert!(!text.contains("CLOSED_MUST_NOT_APPEAR"), "{text}");
+    let second = report.files.iter().find(|file| file.path == "second.txt");
+    assert_eq!(second.unwrap().reason.as_deref(), Some(NOT_SHOWN));
+}
+
 #[cfg(unix)]
 #[test]
 fn bash_changed_files_diff_rechecks_opened_handle_after_ancestor_swap() {

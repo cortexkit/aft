@@ -189,6 +189,7 @@ pub fn scan_policy() -> aft_store::scan::ScanPolicy {
         // A marker exists for a moment, and the watcher never reports its
         // removal, so a scan that recorded one would keep it for good.
         skip_file: Some(crate::watcher_markers::is_marker_path),
+        check_opened: Some(aft_base::call_places::check_member),
         leaves_ignore_files: Some(aft_base::project_walk::leaves_ignore_files),
         ..aft_store::scan::ScanPolicy::default()
     }
@@ -1895,4 +1896,34 @@ mod tests {
             // passes whose cost grows with the square of the depth.
         }
     }
+}
+
+/// The index keeps nothing from a second name of a file in a closed folder.
+#[cfg(test)]
+#[test]
+fn a_scan_does_not_read_a_second_name_of_a_closed_file() {
+    use aft_store::scan::{scan, ContentKind, ContentSink};
+    #[derive(Default)]
+    struct Paths(std::sync::Mutex<Vec<Vec<u8>>>);
+    impl ContentSink for Paths {
+        fn read(&self, path: &[u8], _: aft_store::ids::ContentKey, _: ContentKind, _: &[u8]) {
+            self.0.lock().unwrap().push(path.to_vec());
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let (root, closed) = (base.join("root"), base.join("closed"));
+    for folder in [&root, &closed] {
+        std::fs::create_dir(folder).unwrap();
+        std::fs::write(folder.join("own.rs"), "fn own() {}\n").unwrap();
+    }
+    std::fs::hard_link(root.join("own.rs"), root.join("copy.rs")).unwrap();
+    std::fs::hard_link(closed.join("own.rs"), root.join("second.rs")).unwrap();
+    aft_base::opened_floor::register([closed], []);
+    let paths = Paths::default();
+    let done = scan(&root, &scan_policy(), None, &paths).unwrap();
+    let mut read = paths.0.into_inner().unwrap();
+    read.sort();
+    assert_eq!(read, [b"copy.rs".to_vec(), b"own.rs".to_vec()]);
+    assert_eq!(done.counters.unreadable, 1);
 }

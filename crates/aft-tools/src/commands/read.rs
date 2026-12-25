@@ -2426,6 +2426,13 @@ fn handle_read_path(
         Ok(magic) => magic,
         Err(e) => {
             if let Some(alias) = aft_base::opened_floor::protected_alias(&e) {
+                if alias.is_location_unknown() {
+                    return PreparedPathRead::Response(Response::error(
+                        &req.id,
+                        "denied_floor",
+                        alias.to_string(),
+                    ));
+                }
                 return PreparedPathRead::Floor {
                     protected: alias.protected().map(Path::to_path_buf),
                     fallback: alias.to_string(),

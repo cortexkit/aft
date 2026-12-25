@@ -32,6 +32,14 @@ fn target(judged: &Option<(PathBuf, PathBuf)>, path: &Path) -> Option<PathBuf> {
         .map(|(_, target)| target.clone())
 }
 
+/// Replace the content of the existing file `path` in place.
+fn overwrite(path: &Path, content: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = HeldEntry::for_content(path)?.open(false, true)?;
+    file.set_len(0)?;
+    file.write_all(content)
+}
+
 struct InCall;
 
 impl InCall {
@@ -103,7 +111,7 @@ fn the_steps_of_a_write_work_in_one_folder() {
     let copy = entry.sibling("copy");
     entry.copy_to(&copy).unwrap();
     assert_eq!(fs::read(copy.location()).unwrap(), b"second");
-    HeldEntry::overwrite(&path, b"3").unwrap();
+    overwrite(&path, b"3").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"3");
     entry.open_append(true).unwrap().write_all(b"4").unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"34");
@@ -164,7 +172,7 @@ fn a_name_that_ends_with_a_space_keeps_it_in_the_exact_form() {
             entry: places(&spaced),
         })),
     ] {
-        HeldEntry::overwrite(&spaced, b"after").unwrap();
+        overwrite(&spaced, b"after").unwrap();
         assert_eq!(fs::read(&spaced).unwrap(), b"after");
         let entry = HeldEntry::of(&spaced).unwrap();
         entry.remove_file().unwrap();
@@ -281,6 +289,26 @@ mod replaced {
         refused(HeldEntry::with_folders(&path, &mut Vec::new()));
     }
 
+    /// As on Linux without `/proc`.
+    #[test]
+    fn a_system_that_names_no_open_file_gets_its_own_refusal() {
+        use crate::opened_floor::LOCATION_UNKNOWN;
+        use crate::opened_location::unnamed_for_test::{below, Question};
+        let f = Fixture::new();
+        let path = f.root.join("folder/file");
+        fs::write(&path, "content").unwrap();
+        let _call = f.call();
+        crate::call_places::read(&path).unwrap();
+        let _unnamed = below(&f.root, Question::Usual);
+        for error in [
+            crate::call_places::read(&path).unwrap_err(),
+            HeldEntry::of(&path).unwrap_err(),
+        ] {
+            assert!(protected_alias(&error).is_some());
+            assert_eq!(error.to_string(), LOCATION_UNKNOWN);
+        }
+    }
+
     /// The system reports another location than the judged one, as it does for
     /// a name in another case. What counts is whether the call may write there.
     #[test]
@@ -332,7 +360,7 @@ mod replaced {
         let (link, file) = (f.root.join("link"), f.root.join("folder/file"));
         fs::write(&file, "before").unwrap();
         symlink(&file, &link).unwrap();
-        HeldEntry::overwrite(&link, b"no call").unwrap();
+        overwrite(&link, b"no call").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"no call");
         {
             let _call = InCall::enter(Places {
@@ -340,14 +368,14 @@ mod replaced {
                 content: Some((link.clone(), file.clone())),
                 entry: Some((link.clone(), link.clone())),
             });
-            HeldEntry::overwrite(&link, b"judged").unwrap();
+            overwrite(&link, b"judged").unwrap();
             // Removing the entry means the link, not the file it leads to.
             let entry = HeldEntry::of(&link).unwrap();
             assert_eq!(entry.kind().unwrap(), Some(EntryKind::Link));
             assert_eq!(entry.read_link().unwrap(), file);
         }
         let _call = f.call();
-        let error = HeldEntry::overwrite(&link, b"new link").unwrap_err();
+        let error = overwrite(&link, b"new link").unwrap_err();
         assert!(protected_alias(&error).is_some(), "{error}");
         assert_eq!(fs::read(&file).unwrap(), b"judged");
     }

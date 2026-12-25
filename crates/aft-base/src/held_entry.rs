@@ -73,19 +73,16 @@ impl HeldEntry {
         Self::with_folders(path, &mut Vec::new()).map(|_| ())
     }
 
-    /// Replace the content of the existing file `path` in place.
-    pub fn overwrite(path: &Path, content: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        let mut file = Self::for_content(path)?.open(false, true)?;
-        file.set_len(0)?;
-        file.write_all(content)
-    }
-
     /// Copy the regular file at this name to the new file `to`, with its
     /// permissions and whatever else the system's own copy keeps.
     pub fn copy_to(&self, to: &Self) -> io::Result<()> {
         #[cfg(windows)]
-        return std::fs::copy(self.location(), to.location()).map(|_| ());
+        {
+            // While this handle is open, nobody can put another file at the
+            // name that the system's copy opens.
+            let _source = self.open_unmovable()?;
+            std::fs::copy(self.location(), to.location()).map(|_| ())
+        }
         #[cfg(not(windows))]
         {
             let mut source = self.open(true, false)?;
@@ -463,9 +460,11 @@ impl HeldEntry {
     /// itself is followed by the open and refused here.
     fn checked(&self, file: File) -> io::Result<File> {
         #[cfg(windows)]
-        if plain(&crate::task_temp_reads::opened_location(&file)?)
-            != plain(&self.compared_location())
-            && self.stat_kind()? == EntryKind::Link
+        if self.stat_kind()? == EntryKind::Link
+            && plain(&crate::task_temp_reads::opened_location_as(
+                &file,
+                &self.location(),
+            )?) != plain(&self.compared_location())
         {
             return Err(refused(&self.shown));
         }
@@ -483,6 +482,24 @@ impl HeldEntry {
                 .write(write)
                 .open(self.location())?,
         )
+    }
+
+    /// Open the existing file at this name for reading so that nobody can
+    /// rename or remove it meanwhile. A link there is refused.
+    #[cfg(windows)]
+    fn open_unmovable(&self) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(crate::pinned_dir::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.location())?;
+        // The link itself was opened, so nothing can replace it unseen.
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(refused(&self.shown));
+        }
+        self.admitted(file)
     }
 
     /// Open the file at this name for appending, creating it if it is missing.
@@ -635,7 +652,8 @@ fn judged_folder(
 ) -> io::Result<PinnedDir> {
     // Without an answer nothing can be compared. Linux needs `/proc` for it.
     let actual =
-        crate::task_temp_reads::opened_location(&folder.file).map_err(|_| refused(shown))?;
+        crate::task_temp_reads::opened_location_as(&folder.file, &exact(location, is_exact))
+            .map_err(|_| crate::opened_floor::location_unknown(shown))?;
     let actual = plain(&actual);
     if actual == plain(location) {
         return Ok(folder);
@@ -698,7 +716,7 @@ fn is_exact(path: &Path) -> bool {
 
 /// The real location `location` for a call by path, in the exact form if the
 /// caller used it. Locations are compared without the prefix.
-fn exact(location: &Path, is_exact: bool) -> PathBuf {
+pub(crate) fn exact(location: &Path, is_exact: bool) -> PathBuf {
     let text = location.as_os_str().as_encoded_bytes();
     if !is_exact || text.starts_with(br"\\?\") {
         return location.to_path_buf();
