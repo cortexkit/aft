@@ -1970,6 +1970,21 @@ pub fn late_results_for_consumer(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };
+    // Bodies are read one row at a time, so a page that stops at `max_body`
+    // never loads the rows after it.
+    let read_entry = |key: &Key| -> rusqlite::Result<Option<(Value, Option<i64>)>> {
+        tx.prepare_cached(
+            "SELECT late_entry,settled_at FROM call_ledger WHERE carrier=?1 AND call_key=?2",
+        )?
+        .query_row(params![key.carrier, key.call_key], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get(1)?))
+        })
+        .optional()?
+        .map(|(entry, settled_at)| {
+            Ok((parse_entry(entry.as_deref().unwrap_or("null"))?, settled_at))
+        })
+        .transpose()
+    };
     // The largest wrapper a page can have: the longest seq and `false`.
     let overhead = serde_json::to_vec(&json!({
         "entries": [],
@@ -1979,13 +1994,15 @@ pub fn late_results_for_consumer(
     .expect("late results reply is JSON")
     .len();
     let mut more = rows.len() > cap;
-    let mut size = overhead;
     let mut last = since_seq;
-    let mut entries = Vec::new();
+    // The page's entries as JSON, separated by commas.
+    let mut entries: Vec<u8> = Vec::new();
     let mut converted = false;
     for (key, seq, update) in rows.into_iter().take(cap) {
         if update {
-            let (raw, effective_at): (String, i64) = tx.query_row("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?], |row| Ok((row.get(0)?,row.get(1)?)))?;
+            let (raw, effective_at): (String, i64) = tx
+                .prepare_cached("SELECT entry,settled_at FROM call_ledger_updates WHERE carrier=?1 AND call_key=?2 AND seq=?3")?
+                .query_row(params![key.carrier,key.call_key,bind_u64(seq)?], |row| Ok((row.get(0)?,row.get(1)?)))?;
             let update: cortexkit_role_tool_provider::late_results::LateEntry =
                 serde_json::from_str(&raw)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
@@ -1993,56 +2010,46 @@ pub fn late_results_for_consumer(
                 .validate()
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
             let entry = serde_json::to_value(update).expect("validated held update is JSON");
-            let len = serde_json::to_vec(&entry)
-                .expect("held entry is JSON")
-                .len();
-            if effective_at.saturating_add(RETENTION_MS) <= now || overhead + len > max_body {
+            let encoded = serde_json::to_vec(&entry).expect("held entry is JSON");
+            if effective_at.saturating_add(RETENTION_MS) <= now
+                || overhead + encoded.len() > max_body
+            {
                 tx.execute("UPDATE call_ledger_updates SET entry=NULL WHERE carrier=?1 AND call_key=?2 AND seq=?3", params![key.carrier,key.call_key,bind_u64(seq)?])?;
                 last = seq;
                 continue;
             }
-            let added = len + usize::from(!entries.is_empty());
-            if size + added > max_body {
+            if !append_entry(&mut entries, &encoded, max_body.saturating_sub(overhead)) {
                 more = true;
                 break;
             }
-            size += added;
             last = seq;
-            entries.push(entry);
             continue;
         }
-        let Some(mut row) = get(&tx, &key)? else {
+        let Some((mut entry, settled_at)) = read_entry(&key)? else {
             continue;
         };
-        let due = row.settled_at.is_some_and(|at| at + RETENTION_MS <= now);
-        let entry_kind = |row: &Row| -> rusqlite::Result<Option<String>> {
-            row.late_entry
-                .as_deref()
-                .map(|entry| Ok(parse_entry(entry)?["kind"].as_str().map(str::to_owned)))
-                .transpose()
-                .map(Option::flatten)
-        };
-        if due && entry_kind(&row)?.as_deref() != Some("expired") {
+        let due = settled_at.is_some_and(|at| at + RETENTION_MS <= now);
+        if due && entry["kind"] != "expired" {
             reduce_expired(&tx, &key, now)?;
             converted = true;
-            row = get(&tx, &key)?.expect("the row read above still exists");
+            entry = read_entry(&key)?
+                .expect("the row read above still exists")
+                .0;
         }
-        let mut entry = parse_entry(row.late_entry.as_deref().unwrap_or("null"))?;
-        let mut len = serde_json::to_vec(&entry).expect("entry is JSON").len();
-        if overhead + len > max_body {
+        let mut encoded = serde_json::to_vec(&entry).expect("entry is JSON");
+        if overhead + encoded.len() > max_body {
+            let row = get(&tx, &key)?.expect("the row read above still exists");
             reduce_payload(&tx, &row)?;
-            row = get(&tx, &key)?.expect("the row read above still exists");
-            entry = parse_entry(row.late_entry.as_deref().unwrap_or("null"))?;
-            len = serde_json::to_vec(&entry).expect("entry is JSON").len();
+            entry = read_entry(&key)?
+                .expect("the row read above still exists")
+                .0;
+            encoded = serde_json::to_vec(&entry).expect("entry is JSON");
         }
-        let added = len + usize::from(!entries.is_empty());
-        if size + added > max_body {
+        if !append_entry(&mut entries, &encoded, max_body.saturating_sub(overhead)) {
             more = true;
             break;
         }
-        size += added;
         last = seq;
-        entries.push(entry);
     }
     // Finish the page before trimming so retention cannot remove a row while
     // the page is still reading it or move its cursor back.
@@ -2050,14 +2057,37 @@ pub fn late_results_for_consumer(
         drop_expired_entries_over_bound(&tx, custodian)?;
     }
     tx.commit()?;
-    let reply = json!({
-        "entries": entries,
+    let mut reply = serde_json::to_string(&json!({
+        "entries": [],
         "cursor": {"provider_incarnation": incarnation, "seq": last},
         "more": more,
-    });
-    Ok(Ok(
-        serde_json::to_vec(&reply).expect("late results reply is JSON")
-    ))
+    }))
+    .expect("late results reply is JSON")
+    .into_bytes();
+    // Put the encoded entries in without encoding them a second time. A quote
+    // inside a JSON string is escaped, so only the member itself matches.
+    let member = br#""entries":["#;
+    let at = reply
+        .windows(member.len())
+        .position(|window| window == member)
+        .expect("the reply has an entries member")
+        + member.len();
+    reply.splice(at..at, entries);
+    Ok(Ok(reply))
+}
+
+/// Adds one encoded entry to a page's comma-separated entries, or returns
+/// `false` when the entries would then take more than `limit` bytes.
+fn append_entry(entries: &mut Vec<u8>, encoded: &[u8], limit: usize) -> bool {
+    let comma = usize::from(!entries.is_empty());
+    if entries.len() + comma + encoded.len() > limit {
+        return false;
+    }
+    if comma == 1 {
+        entries.push(b',');
+    }
+    entries.extend_from_slice(encoded);
+    true
 }
 
 /// `late_results.ack {through}` for `custodian`: refuses a cursor from another
@@ -4595,6 +4625,10 @@ pub mod tests {
 #[cfg(test)]
 #[path = "call_ledger_held_release_tests.rs"]
 mod held_release_tests;
+
+#[cfg(test)]
+#[path = "call_ledger_late_page_tests.rs"]
+mod late_page_tests;
 
 #[cfg(test)]
 #[path = "call_ledger_call_cost_tests.rs"]
