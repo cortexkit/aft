@@ -14,8 +14,12 @@ pub(in crate::subc) use line::ApprovalLine;
 pub(super) const WATCH_CAPABILITY: &str = subc_control::config::CONFIG_SETTINGS_CAPABILITY;
 /// Longest wait for the answer to one question. A file tool waits for it.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Longest wait for the answer while AFT starts.
-const START_TIMEOUT: Duration = Duration::from_secs(2);
+/// Usual wait for the answer about a settings file that the service refuses.
+const FILE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for it while AFT starts. A busy computer can need more than the
+/// usual time, and without an answer AFT runs with its strict standard settings
+/// until the file changes. The service waits much longer for AFT to be ready.
+pub(super) const START_TIMEOUT: Duration = Duration::from_secs(10);
 const REOPEN_MIN: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 const WATCH: &str = "config.watch";
@@ -50,6 +54,10 @@ struct ModuleRow {
 }
 
 impl ModulesReply {
+    fn state(&self) -> Option<bool> {
+        (self.op == MODULES).then_some(self.stamped).flatten()
+    }
+
     fn holds_back(&self, file: &str) -> bool {
         self.op == MODULES
             && self.stamped == Some(true)
@@ -98,10 +106,107 @@ async fn modules(control: &readiness::DaemonControl) -> Option<ModulesReply> {
 
 /// Whether settings approval is on, or `None` when the service doesn't say.
 pub(super) async fn is_on(control: &readiness::DaemonControl) -> Option<bool> {
-    let reply = tokio::time::timeout(START_TIMEOUT, modules(control))
+    tokio::time::timeout(FILE_TIMEOUT, modules(control))
         .await
-        .ok()??;
-    (reply.op == MODULES).then_some(reply.stamped).flatten()
+        .ok()??
+        .state()
+}
+
+/// Like [`is_on`], but when the answer doesn't come in the usual time, wait
+/// until `deadline` for it or for the first event of a watch.
+pub(super) async fn is_on_at_start(
+    control: &readiness::DaemonControl,
+    deadline: tokio::time::Instant,
+) -> Option<bool> {
+    let answer = async { modules(control).await.and_then(|reply| reply.state()) };
+    tokio::pin!(answer);
+    let usual = deadline.min(tokio::time::Instant::now() + FILE_TIMEOUT);
+    if let Ok(state) = tokio::time::timeout_at(usual, &mut answer).await {
+        return state;
+    }
+    let first_event = async {
+        let mut state = None;
+        watch(control, |on| {
+            state = Some(on);
+            false
+        })
+        .await;
+        state
+    };
+    tokio::pin!(first_event);
+    let whichever = async {
+        tokio::select! {
+            state = &mut answer => match state {
+                Some(on) => Some(on),
+                None => first_event.await,
+            },
+            state = &mut first_event => match state {
+                Some(on) => Some(on),
+                None => answer.await,
+            },
+        }
+    };
+    tokio::time::timeout_at(deadline, whichever).await.ok()?
+}
+
+/// Follow one `config.watch` stream until it ends or `tell` returns false.
+/// `tell` gets the state each time that the service says it.
+async fn watch(control: &readiness::DaemonControl, mut tell: impl FnMut(bool) -> bool) {
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        watch_own(control, &mut tell).await;
+        if !line.own_refused() {
+            return;
+        }
+    }
+    watch_as_client(line, &mut tell).await;
+}
+
+fn state_in(event: &ConfigWatchEvent) -> Option<bool> {
+    match event {
+        ConfigWatchEvent::Resync { stamped, .. } => Some(*stamped),
+        _ => None,
+    }
+}
+
+async fn watch_own(control: &readiness::DaemonControl, tell: &mut impl FnMut(bool) -> bool) {
+    let request = subc_control::config::ConfigControlRequest::Watch {
+        modules: Some(vec!["aft".into()]),
+        projects: None,
+    };
+    let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
+        return;
+    };
+    while let Some(frame) = stream.frames.recv().await {
+        if frame.header.ty == FrameType::Error {
+            if let Ok(refusal) = serde_json::from_slice::<ErrorBody>(&frame.body) {
+                control.approval_line.refused_as_stranger(&refusal.code);
+            }
+        }
+        if frame.header.ty != FrameType::StreamData {
+            return;
+        }
+        let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
+            return;
+        };
+        if state_in(&event.event).is_some_and(|on| !tell(on)) {
+            return;
+        }
+    }
+}
+
+async fn watch_as_client(line: &ApprovalLine, tell: &mut impl FnMut(bool) -> bool) {
+    let Some(client) = line.client().await else {
+        return;
+    };
+    let Ok(mut stream) = client.config_watch(Some(vec!["aft".into()])).await else {
+        return;
+    };
+    while let Ok(Some(event)) = stream.next().await {
+        if state_in(&event).is_some_and(|on| !tell(on)) {
+            return;
+        }
+    }
 }
 
 impl SettingsApproval for ServiceApproval {
@@ -132,66 +237,21 @@ impl ServiceApproval {
         settings_approval::note_service_state(on);
     }
 
-    /// Take over the state that an event tells, if it tells one.
-    fn note(&self, event: &ConfigWatchEvent, told: &mut bool) {
-        if let ConfigWatchEvent::Resync { stamped, .. } = event {
-            if !*told || self.announced_on() != *stamped {
-                let state = if *stamped { "on" } else { "off" };
-                crate::slog_info!("settings approval is {state}");
-            }
-            *told = true;
-            self.announce(Some(*stamped));
-        }
-    }
-
     /// Follow one stream until it ends. Returns whether it told the state.
     async fn follow(&self, control: &readiness::DaemonControl) -> bool {
-        let line = &control.approval_line;
         let mut told = false;
-        if !line.own_refused() {
-            self.follow_own(control, &mut told).await;
-        }
-        if !told && line.own_refused() {
-            self.follow_client(line, &mut told).await;
-        }
+        watch(control, |on| {
+            if !told || self.announced_on() != on {
+                let state = if on { "on" } else { "off" };
+                crate::slog_info!("settings approval is {state}");
+            }
+            told = true;
+            self.announce(Some(on));
+            true
+        })
+        .await;
         self.announce(None);
         told
-    }
-
-    async fn follow_own(&self, control: &readiness::DaemonControl, told: &mut bool) {
-        let request = subc_control::config::ConfigControlRequest::Watch {
-            modules: Some(vec!["aft".into()]),
-            projects: None,
-        };
-        let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
-            return;
-        };
-        while let Some(frame) = stream.frames.recv().await {
-            if frame.header.ty == FrameType::Error {
-                if let Ok(refusal) = serde_json::from_slice::<ErrorBody>(&frame.body) {
-                    control.approval_line.refused_as_stranger(&refusal.code);
-                }
-            }
-            if frame.header.ty != FrameType::StreamData {
-                break;
-            }
-            let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
-                break;
-            };
-            self.note(&event.event, told);
-        }
-    }
-
-    async fn follow_client(&self, line: &ApprovalLine, told: &mut bool) {
-        let Some(client) = line.client().await else {
-            return;
-        };
-        let Ok(mut stream) = client.config_watch(Some(vec!["aft".into()])).await else {
-            return;
-        };
-        while let Ok(Some(event)) = stream.next().await {
-            self.note(&event, told);
-        }
     }
 }
 

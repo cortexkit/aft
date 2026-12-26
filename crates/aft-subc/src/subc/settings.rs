@@ -421,7 +421,8 @@ impl Session {
                 if own_file::is_file_refusal(&error) && self.file_notice.lock().is_some() =>
             {
                 let file = self.user_file.as_str();
-                match own_file::recover(control, file, &self.schema, false).await {
+                let approval = approval::is_on(control).await;
+                match own_file::recover(approval, file, &self.schema, false).await {
                     own_file::Recovery::Own(own) => {
                         notice = Some(own.notice);
                         own.view
