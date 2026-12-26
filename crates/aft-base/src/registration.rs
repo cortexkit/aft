@@ -72,7 +72,8 @@ pub async fn connect_consumer(
 
 /// Like [`connect_consumer`], but over the service's local socket or pipe. The
 /// service sees there which user account asks, and answers some questions only
-/// to its own. Fails with a service that has no local endpoint.
+/// when that is the account it runs under itself. Fails with a service that has
+/// no local endpoint.
 pub async fn connect_local_consumer(
     owner: &'static str,
     path: &Path,

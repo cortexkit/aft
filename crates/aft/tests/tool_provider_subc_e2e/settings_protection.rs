@@ -3,11 +3,12 @@
 
 use super::*;
 
-/// The settings file, the files' text after AFT's start, and what AFT's health
-/// report says about it.
 struct Case {
+    /// The person's settings file before AFT starts.
     file: &'static str,
+    /// Checks the file's text after AFT's start against the text before it.
     check: fn(text: &str, before: &str),
+    /// The setting that AFT's health report says it leaves out.
     named: Option<&'static str>,
 }
 
@@ -55,8 +56,15 @@ async fn starts(registration_channel: bool, case: &Case) {
     std::fs::write(&file, case.file).unwrap();
 
     let authority = home.join("authority");
+    // The path of a socket can only be about a hundred bytes long, and the
+    // fixture's folder can be longer. Without a socket the service has nothing
+    // but its TCP port, where it doesn't see who asks.
+    let sockets = tempfile::tempdir_in("/tmp").unwrap();
     let daemon = HermeticDaemon::start_with(&home, |config| {
-        config.with_config_store_root(authority).unwrap()
+        config
+            .with_config_store_root(authority)
+            .unwrap()
+            .with_local_listener_socket_dir(sockets.path().join("s"))
     })
     .await;
     let consumer = SubcConsumer::connect_local(&daemon.connection_file, ConsumerOptions::default())
