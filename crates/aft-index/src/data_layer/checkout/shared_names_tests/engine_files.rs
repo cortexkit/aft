@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::data_layer::callgraph::{stored_site_file_for_test as site_file, SiteFile};
+use crate::data_layer::checkout::engines::SharedForTest;
+use crate::data_layer::shared_files::slots_visited_for_test;
 use aft_store::heap::Seen;
 
 fn site(checkout: &Checkout, path: &str) -> Arc<SiteFile> {
@@ -215,7 +217,12 @@ fn the_budget_counts_what_engines_share_once() {
     let temp = tempfile::tempdir().unwrap();
     let [first, second] = edited_siblings(temp.path(), "budget", "src/util.rs");
     let layer = &first.layer;
-    layer.engines.set_shared_for_test(|| SHARED);
+    let shared = |at_most, held| {
+        layer
+            .engines
+            .set_shared_for_test(SharedForTest { at_most, held })
+    };
+    shared(SHARED, SHARED);
     let held = || [&first, &second].map(|checkout| checkout.engine.lock().unwrap().is_some());
     let keep = |checkout: &Checkout| {
         let bytes = checkout.engine_census_bytes();
@@ -232,7 +239,37 @@ fn the_budget_counts_what_engines_share_once() {
         [true, true],
         "each engine was charged the shared part"
     );
+    // An estimate that still has what is gone in it sends no engine away.
+    shared(SHARED * 100, SHARED);
+    keep(&second);
+    assert_eq!(held(), [true, true], "an engine went for an estimate");
     layer.set_engine_budget(own[0] + own[1] + SHARED - 1);
     keep(&second);
     assert_eq!(held(), [false, true]);
+}
+
+/// Every edit's refresh checks the budget, whatever other checkouts' engines
+/// hold: while it can't be exceeded, nothing they share is counted.
+#[test]
+fn a_refresh_within_the_budget_counts_no_shared_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let [first, second] = edited_siblings(temp.path(), "visits", "src/util.rs");
+    let layer = &first.layer;
+    layer.set_engine_budget(u64::MAX);
+    write(
+        first.root(),
+        "src/util.rs",
+        "pub fn callee() {}\npub fn visits_again() {}\n",
+    );
+    first.record_paths(&[b"src/util.rs".to_vec()]).unwrap();
+    let before = slots_visited_for_test();
+    first.refresh_callgraph().unwrap().expect("applied");
+    assert_eq!(slots_visited_for_test(), before);
+
+    // Past the budget they are, and the other engine goes.
+    layer.set_engine_budget(0);
+    layer.engines.kept(&first.engine, None);
+    assert!(slots_visited_for_test() > before);
+    assert!(second.engine.lock().unwrap().is_none());
+    assert!(first.engine.lock().unwrap().is_some());
 }
