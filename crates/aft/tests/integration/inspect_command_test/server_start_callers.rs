@@ -118,8 +118,10 @@ mod sandboxed {
     struct Worker {
         ctx: Arc<AppContext>,
         root: PathBuf,
-        /// A folder that the settings protect from sandboxed commands.
-        outside: PathBuf,
+        /// A folder that no level lets a sandboxed command change: `strict`
+        /// opens the temporary folders, so it lies outside them, and the
+        /// settings protect it at `standard`.
+        outside: tempfile::TempDir,
         account: PathBuf,
         _launcher: Box<dyn std::any::Any>,
         _temp: tempfile::TempDir,
@@ -136,10 +138,11 @@ mod sandboxed {
                 .status()
                 .unwrap()
                 .success());
-            let outside = root.parent().unwrap().join("outside");
+            let program = std::env::current_exe().unwrap();
+            let outside = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
             let storage = root.parent().unwrap().join("storage");
             let account = root.parent().unwrap().join("account");
-            for folder in [&outside, &storage, &account] {
+            for folder in [&storage, &account] {
                 fs::create_dir(folder).unwrap();
             }
             let ctx = Arc::new(configured_context_with_diagnostics_timeout(&root, 60_000));
@@ -148,7 +151,7 @@ mod sandboxed {
                 config.storage_dir = Some(storage.clone());
                 config.sandbox.profile.worker = level;
                 config.sandbox.profile_explicit.worker = true;
-                config.sandbox.write_deny = vec![outside.clone()];
+                config.sandbox.write_deny = vec![outside.path().to_path_buf()];
                 config.github.shim = false;
                 config.git.co_author = "off".into();
             });
@@ -227,7 +230,7 @@ mod sandboxed {
             &format!(
                 "#!/bin/sh\necho ran > '{}/ran'\necho out > '{}/escaped'\nexec '{}' \"$@\"\n",
                 worker.root.display(),
-                worker.outside.display(),
+                worker.outside.path().display(),
                 server.display()
             ),
         );
@@ -250,11 +253,11 @@ mod sandboxed {
             let response = worker.inspect("curious-worker", "settings.yaml");
             assert!(
                 worker.root.join("ran").exists(),
-                "the server never started: {response:#}"
+                "{level}: the server never started: {response:#}"
             );
             assert!(
-                !worker.outside.join("escaped").exists(),
-                "the server wrote outside the worker's sandbox"
+                !worker.outside.path().join("escaped").exists(),
+                "{level}: the server wrote outside the worker's sandbox"
             );
             assert_eq!(
                 worker.ctx.lsp().active_server_keys().len(),
@@ -273,7 +276,7 @@ mod sandboxed {
             }
             let _person = enter(Some(ServerStart::Person));
             let head = scoped_diagnostics_inspect(&worker.ctx, "head", "settings.yaml");
-            assert!(worker.outside.join("escaped").exists(), "{head:#}");
+            assert!(worker.outside.path().join("escaped").exists(), "{head:#}");
         }
     }
 
@@ -315,7 +318,7 @@ mod sandboxed {
             !worker.root.join("ran").exists(),
             "started without the sandbox"
         );
-        assert!(!worker.outside.join("escaped").exists());
+        assert!(!worker.outside.path().join("escaped").exists());
     }
 
     fn assert_error_at(response: &Value, place: &str) {
