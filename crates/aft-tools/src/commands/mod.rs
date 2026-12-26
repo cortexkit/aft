@@ -150,6 +150,39 @@ pub(crate) mod url_output;
 pub(crate) mod url_resolution;
 pub mod write;
 
+fn include_tests_param(req: &crate::protocol::RawRequest) -> bool {
+    req.params
+        .get("includeTests")
+        .or_else(|| req.params.get("include_tests"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[test]
+fn include_tests_param_prefers_present_camel_case_key() {
+    use serde_json::json;
+
+    for (params, expected) in [
+        (json!({}), false),
+        (json!({"includeTests": false}), false),
+        (json!({"include_tests": true}), true),
+        (json!({"include_tests": false, "includeTests": true}), true),
+        (json!({"include_tests": true, "includeTests": false}), false),
+        (
+            json!({"include_tests": true, "includeTests": "invalid"}),
+            false,
+        ),
+        (json!({"include_tests": true, "includeTests": null}), false),
+    ] {
+        let mut req = params;
+        req["id"] = json!("test");
+        req["command"] = json!("outline");
+        let req = serde_json::from_value(req).unwrap();
+        assert_eq!(include_tests_param(&req), expected, "{:?}", req.params);
+    }
+}
+
 /// Optional display facts that never enter a command's response.
 #[doc(hidden)]
 pub enum FilePageFailure<'a> {

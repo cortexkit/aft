@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub use crate::list_surfaces::trace;
 
+use super::include_tests_param;
 use crate::commands::callgraph_store_adapter::{
     note_callgraph_served, serialized_value, store_error_response, trace_to_result,
 };
@@ -85,12 +86,4 @@ fn answer_trace_to(req: &RawRequest, ctx: &AppContext) -> Response {
             Err(error) => store_error_response(&req.id, "trace_to", error),
         }
     })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use super::include_tests_param;
 use crate::commands::callgraph_store_adapter::{
     impact_result, note_callgraph_served, store_error_response,
 };
@@ -71,12 +72,4 @@ fn answer_impact(req: &RawRequest, ctx: &AppContext) -> Response {
             Err(error) => store_error_response(&req.id, "impact", error),
         }
     })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
