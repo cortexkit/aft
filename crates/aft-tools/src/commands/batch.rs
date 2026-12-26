@@ -104,6 +104,18 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     }
 
+    // At EOF only the first append needs a separator from the original last
+    // line. Every append already ends in a newline; keep any leading newlines
+    // the caller actually supplied.
+    if !source.is_empty() && !source.ends_with('\n') {
+        if let Some(first_append) = resolved.iter_mut().find(|r| r.byte_start == source.len()) {
+            let separator = line_ending.as_str();
+            if !first_append.replacement.starts_with(separator) {
+                first_append.replacement.insert_str(0, separator);
+            }
+        }
+    }
+
     let fuzzy_matches: Vec<_> = resolved
         .iter()
         .filter_map(|r| r.fuzzy_match.clone())
@@ -804,17 +816,8 @@ fn resolve_edit_with_offsets(
         if line_start == total_lines {
             let byte_pos = source.len();
             let mut replacement_str = line_ending.normalize(content).into_owned();
-            let separator = line_ending.as_str();
-            // An empty file has no preceding line to separate from the append.
-            // Only add a leading newline when existing content needs separation.
-            if !source.is_empty()
-                && !source.ends_with('\n')
-                && !replacement_str.starts_with(separator)
-            {
-                replacement_str.insert_str(0, separator);
-            }
             if !replacement_str.ends_with('\n') {
-                replacement_str.push_str(separator);
+                replacement_str.push_str(line_ending.as_str());
             }
             return Ok(vec![ResolvedEdit {
                 byte_start: byte_pos,
@@ -1011,6 +1014,34 @@ mod a03_tests {
         std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
         let response = handle_batch(&request(&path, edits, false), &ctx);
         assert_eq!(response.data["code"], "overlapping_edits", "{response:?}");
+    }
+
+    #[test]
+    fn batch_eof_insertions_match_separate_calls_without_a_final_newline() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lines.txt");
+        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
+        for separator in ["\n", "\r\n"] {
+            for end_offset in [0, 1] {
+                for second in ["B", "\nB"] {
+                    let source = format!("one{separator}two");
+                    let edit = |line: usize, content: &str| serde_json::json!({"line_start": line, "line_end": line - end_offset, "content": content});
+                    let run = |edits| {
+                        let response = handle_batch(&request(&path, edits, false), &ctx);
+                        assert!(response.success, "{response:?}");
+                    };
+
+                    std::fs::write(&path, &source).unwrap();
+                    run(serde_json::json!([edit(3, "A")]));
+                    run(serde_json::json!([edit(4, second)]));
+                    let sequential = std::fs::read_to_string(&path).unwrap();
+
+                    std::fs::write(&path, &source).unwrap();
+                    run(serde_json::json!([edit(3, "A"), edit(3, second)]));
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), sequential);
+                }
+            }
+        }
     }
 
     #[test]

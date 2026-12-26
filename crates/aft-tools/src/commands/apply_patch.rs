@@ -224,7 +224,7 @@ fn resolve_path(
         let _usual = aft_base::settings_approval::usual_permission();
         ctx.validate_write_location(&req.id, &input)?
     } else {
-        ctx.validate_path(&req.id, &input)?
+        super::content_target::validate_content_path(ctx, &req.id, &input)?
     };
     let abs = if preserve_final_component {
         normalize_write_location(validated)

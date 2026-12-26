@@ -204,6 +204,26 @@ fn an_edit_through_a_link_without_a_target_is_refused() {
     }
 }
 
+#[test]
+fn apply_patch_refuses_a_dangling_symlink() {
+    let f = fixture();
+    std::fs::remove_file(&f.target).unwrap();
+    let patch = format!(
+        "*** Begin Patch\n*** Add File: {}\n+created\n*** End Patch",
+        f.link.display()
+    );
+    let response = super::apply_patch::handle_apply_patch(
+        &request("apply_patch", json!({ "patch_text": patch })),
+        &f.ctx,
+    );
+
+    assert!(!response.success, "{}", response.data);
+    assert_eq!(response.data["code"], "dangling_symlink");
+    assert!(f.link.is_symlink());
+    assert!(!f.target.exists());
+    assert_eq!(undo(&f.ctx, json!({})).data["code"], "no_undo_history");
+}
+
 /// Save each path itself, even if it is a link, as older versions did, and then
 /// write to it.
 fn edit_as_older_versions_did(ctx: &AppContext, session: &str, paths: &[&Path]) {
