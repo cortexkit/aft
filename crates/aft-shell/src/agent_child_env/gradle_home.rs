@@ -1,5 +1,6 @@
 use crate::config::SandboxMode;
 use crate::sandbox_profile::SandboxProfile;
+use crate::sandbox_spawn::proxy_variables::{self, LocalNetwork};
 use crate::sandbox_spawn::{sandboxed_child_environment, ChildEnvironment};
 use std::path::{Path, PathBuf};
 
@@ -10,7 +11,12 @@ pub(crate) fn launcher_environment(
     profile: &SandboxProfile,
 ) -> ChildEnvironment {
     let mut environment = sandboxed_child_environment(overrides, &profile.temp_dir);
-    crate::sandbox_spawn::proxy_variables::add(&mut environment, overrides);
+    let local_network = if cfg!(windows) {
+        LocalNetwork::Closed
+    } else {
+        LocalNetwork::Open
+    };
+    proxy_variables::add(&mut environment, overrides, local_network);
     if cfg!(unix) && profile.mode == SandboxMode::Strict {
         use_task_gradle_home(&mut environment, &profile.temp_dir);
     }

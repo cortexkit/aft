@@ -4938,7 +4938,11 @@ pub(crate) fn isolated_environment_for_plan(
         SpawnPlan::Unenforced { .. } => {
             let mut environment =
                 sandboxed_child_environment(request_environment, &std::env::temp_dir());
-            proxy_variables::add(&mut environment, request_environment);
+            proxy_variables::add(
+                &mut environment,
+                request_environment,
+                proxy_variables::LocalNetwork::Open,
+            );
             Some(environment)
         }
         SpawnPlan::Unsandboxed | SpawnPlan::Refused { .. } => None,

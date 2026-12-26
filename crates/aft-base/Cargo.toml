@@ -64,6 +64,10 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", 
 vt100 = "0.16"
 jsonc-parser = { version = "0.33", features = ["cst"] }
 
+# The proxy exceptions in the network settings, which cortexkit-tls doesn't hand out.
+[target.'cfg(target_os = "macos")'.dependencies]
+system-configuration = "0.7"
+
 # Allocation-trace reports name frames with dladdr, which exists only on Unix.
 [target.'cfg(unix)'.dependencies]
 rustc-demangle = "0.1"
@@ -76,6 +80,7 @@ tikv-jemalloc-sys = "=0.6.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
