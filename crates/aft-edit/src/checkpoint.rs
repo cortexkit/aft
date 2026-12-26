@@ -1389,6 +1389,9 @@ impl CheckpointStore {
             if checkpoint.file_contents.is_empty() {
                 report.dropped.push(name);
             } else {
+                checkpoint.link_targets.retain(|link, target| {
+                    Checkpoint::holds_link_and_target(&checkpoint.file_contents, link, target)
+                });
                 self.checkpoints
                     .entry(session.to_string())
                     .or_default()
@@ -1436,10 +1439,19 @@ impl CheckpointStore {
         // rewritten, so a failed metadata save cannot corrupt the old snapshot.
         if changed {
             meta.pending_drop = meta.files.is_empty();
+            let retained_paths: HashSet<_> = meta
+                .files
+                .iter()
+                .map(|file| Path::new(&file.original_path))
+                .collect();
+            meta.link_targets.retain(|link, target| {
+                retained_paths.contains(link.as_path()) && retained_paths.contains(target.as_path())
+            });
             if let Err(error) = save_checkpoint_meta(&dir, &meta) {
                 return (Vec::new(), vec![io_error(error)], false);
             }
         }
+        checkpoint.link_targets.clone_from(&meta.link_targets);
         checkpoint.pending_purge = meta.pending_purge.clone();
         let mut failures = Vec::new();
         let mut removed = Vec::new();
@@ -5453,6 +5465,39 @@ mod tests {
         assert!(finished.paths.is_empty(), "{finished:?}");
         assert_eq!(finished.dropped, vec!["only-secret"]);
         assert!(store.list("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn purge_paths_removes_the_checkpoint_link_relation() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let target = project.path().join("secret.txt");
+        let link = project.path().join("link");
+        fs::write(&target, "original").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut store = fresh_checkpoint_store(storage.path());
+        let saved = store
+            .create_for_files_with_link_targets(
+                "s1",
+                "before",
+                vec![link.clone(), target.clone()],
+                HashMap::from([(link, target.clone())]),
+            )
+            .unwrap();
+        let meta = saved.storage_path.unwrap().join("meta.json");
+        let has_relation = || {
+            serde_json::from_slice::<DiskCheckpointMeta>(&fs::read(&meta).unwrap())
+                .unwrap()
+                .link_targets
+                .len()
+        };
+        assert_eq!(has_relation(), 1);
+
+        let purged = store.purge_paths("s1", &|path| path == target).unwrap();
+
+        assert!(purged.failures.is_empty(), "{purged:?}");
+        assert_eq!(has_relation(), 0);
     }
 
     #[test]
