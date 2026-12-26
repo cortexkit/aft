@@ -94,7 +94,7 @@ async fn ssh_git_and_sudo_explain_why_a_removed_computer_gets_no_saved_key() {
 }
 
 #[tokio::test]
-async fn sudo_distinguishes_an_unreachable_vault_from_a_failed_call() {
+async fn a_sudo_command_whose_vault_gives_no_reply_says_that_it_did_not_run() {
     struct VaultError(&'static str);
     impl SecretUseTransport for VaultError {
         fn secret_local_use(&self, _: &Request) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
@@ -104,22 +104,49 @@ async fn sudo_distinguishes_an_unreachable_vault_from_a_failed_call() {
             unreachable!("sudo uses secret.local_use")
         }
     }
-    for (error, expected) in [
-        (
-            "secret.use route unavailable",
-            "The approval service is not reachable, so the command did not run; try again later.",
-        ),
-        (
-            "the call failed",
-            "The approval service is not reachable, so nothing was sent; try again later.",
-        ),
-    ] {
+    for error in ["secret.use route unavailable", "the call failed"] {
         let mut f = waiting_fixture();
         f.broker.vault = Arc::new(VaultError(error));
         let refusal = deliver(&f, Program::Sudo).await.unwrap_err();
-        assert_eq!(refusal.render(), expected);
+        assert_eq!(
+            refusal.render_for(Program::Sudo),
+            "The approval service is not reachable, so the command did not run; try again later."
+        );
         assert_eq!(refusal.code(), "secret_approval_unavailable");
     }
+}
+
+#[tokio::test]
+async fn a_vault_that_refuses_without_asking_blames_nobody() {
+    let error = |code: &str| json!({"result":{"error":{"code":code, "class":"permanent"}}});
+    let several = "The vault has several saved secrets for this request, so nothing was sent.";
+    let refused = "The vault refused this request, so nothing was sent.";
+    let unreadable =
+        "AFT could not understand the vault's answer, so nothing was sent; try again later.";
+    for (reply, line) in [
+        (error("ambiguous"), several),
+        (error("secret_setup_incomplete"), refused),
+        (json!({"result":{"later":true}}), unreadable),
+    ] {
+        for program in [Program::Ssh, Program::Git, Program::Sudo] {
+            let f = waiting_fixture();
+            f.vault.reply_once(reply.clone());
+            let expected = if program == Program::Sudo {
+                line.replace("so nothing was sent", "so the command did not run")
+            } else {
+                line.to_owned()
+            };
+            assert_eq!(deliver(&f, program).await.unwrap_err().render(), expected);
+            assert_no_card_of_aft(&f);
+        }
+    }
+    // A listed key that the vault doesn't have any more.
+    let f = waiting_fixture();
+    f.vault.reply_once(error("not_found"));
+    assert_eq!(
+        deliver(&f, Program::Ssh).await.unwrap_err().render(),
+        "The vault has no saved secret for this request, so nothing was sent."
+    );
 }
 
 async fn yes(program: Program, material: &[u8]) {
@@ -135,12 +162,12 @@ async fn yes(program: Program, material: &[u8]) {
 }
 
 async fn no(program: Program) {
-    let declined = if program == Program::Sudo {
-        Refusal::SudoDeclined
-    } else {
-        not_approved(program)
-    };
-    for (reason, expected) in [("declined", declined), ("expired", expired(program))] {
+    let declined = declined(program);
+    // The fake vault's cards are open for one minute.
+    for (reason, expected) in [
+        ("declined", declined),
+        ("expired", expired(program, 60_000)),
+    ] {
         let f = waiting_fixture();
         let (delivered, ()) = tokio::join!(deliver(&f, program), async {
             tokio::time::sleep(WAITING).await;
@@ -208,7 +235,7 @@ async fn one_yes_to_the_vaults_card_starts_only_one_of_two_sudo_commands() {
     });
     assert_eq!(started.load(Ordering::SeqCst), 1);
     let refused = [first, second].into_iter().filter_map(|run| run.err());
-    assert_eq!(refused.collect::<Vec<_>>(), [Refusal::SudoDeclined]);
+    assert_eq!(refused.collect::<Vec<_>>(), [declined(Program::Sudo)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -224,10 +251,10 @@ async fn sudo_checks_again_at_the_password_question_after_the_vaults_card() {
         approved.spawn_sudo(|| ()).await.unwrap();
         let expected = if stop {
             f.lost.send_replace(true);
-            Refusal::SecretCardLost
+            nothing(Program::Sudo, NothingGiven::RouteLost)
         } else {
             f.scope.revoke();
-            not_approved(Program::Sudo)
+            ended(Program::Sudo)
         };
         assert_eq!(
             approved
@@ -317,7 +344,7 @@ async fn stopping_ssh_or_sudo_stops_the_asking_and_withdraws_no_card() {
             });
             match stop {
                 "revoked" => {
-                    assert_eq!(result.unwrap().err(), Some(not_approved(program)));
+                    assert_eq!(result.unwrap().err(), Some(ended(program)));
                 }
                 "lost" => assert_eq!(result.unwrap().err(), Some(Refusal::SecretCardLost)),
                 _ => assert!(result.is_err(), "the caller went away"),
@@ -342,7 +369,7 @@ async fn ssh_and_sudo_stop_waiting_for_the_vaults_card_after_ten_minutes() {
                     tokio::time::sleep(WAITING).await;
                     clock.store(610_000, Ordering::SeqCst);
                 });
-                assert_eq!(delivered.err(), Some(expired(program)));
+                assert_eq!(delivered.err(), Some(expired(program, CARD_OPEN_MS)));
             })
             .await;
         assert_no_card_of_aft(&f);
@@ -362,7 +389,10 @@ fn ssh_git_and_sudo_refuse_soon_when_the_vault_saved_no_card() {
                     let f = waiting_fixture();
                     f.vault.files_cards(false);
                     let started = tokio::time::Instant::now();
-                    assert_eq!(deliver(&f, program).await.err(), Some(unavailable()));
+                    assert_eq!(
+                        deliver(&f, program).await.err(),
+                        Some(nothing(program, NothingGiven::VaultSavedNoCard))
+                    );
                     assert_eq!(started.elapsed().as_secs(), 10);
                     assert_no_card_of_aft(&f);
                 });

@@ -1,0 +1,1 @@
+- When you approve a `sudo`, SSH or Git request and the command still gets nothing, the agent now reads the true reason, not that you declined.

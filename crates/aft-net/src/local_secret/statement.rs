@@ -383,7 +383,7 @@ impl Request {
     }
 
     /// The program the request is for, as named in agent-facing refusals.
-    pub(crate) fn program(&self) -> super::refusal::Program {
+    pub fn program(&self) -> super::refusal::Program {
         match &self.0 {
             Params::Sudo(_) => super::refusal::Program::Sudo,
             Params::Ssh(_) => super::refusal::Program::Ssh,

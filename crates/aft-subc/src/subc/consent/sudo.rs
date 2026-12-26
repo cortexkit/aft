@@ -7,7 +7,7 @@
 //! the person decides: only the card's own expiry limits the wait.
 
 use super::*;
-use aft_engine::local_secret::refusal::{Program, Refusal};
+use aft_engine::local_secret::refusal::{NothingGiven, Program, Refusal};
 use aft_engine::local_secret::sudo;
 use aft_engine::local_secret::sudo_approval::{SudoGrant, SudoPlan};
 use aft_engine::secret::vault::Material;
@@ -40,7 +40,11 @@ fn can_wait(call: &HeldCall) -> bool {
 
 fn refused(call: &HeldCall, refusal: Refusal<'_>) -> Option<(Response, Option<String>)> {
     Some((
-        Response::error(&call.request_id, refusal.code(), refusal.render()),
+        Response::error(
+            &call.request_id,
+            refusal.code(),
+            refusal.render_for(Program::Sudo),
+        ),
         None,
     ))
 }
@@ -49,10 +53,8 @@ pub(super) fn unavailable(call: &HeldCall) -> Option<(Response, Option<String>)>
     refused(call, Refusal::SecretApprovalUnavailable)
 }
 
-fn not_approved() -> Refusal<'static> {
-    Refusal::SecretNotApproved {
-        program: Program::Sudo,
-    }
+fn not_started() -> Refusal<'static> {
+    Refusal::nothing(Program::Sudo, NothingGiven::SudoNotStarted)
 }
 
 /// Ask the person about `plan` and, if they approve, run the command once.
@@ -89,7 +91,7 @@ where
         Err(refusal) => return refused(call, refusal),
     };
     if approved_command_started(call, grant.id()).await.is_err() {
-        return unavailable(call);
+        return refused(call, not_started());
     }
     let route = match access_grants::ask_route(&call.identity) {
         AskRoute::Consent { .. } => approved_route(call, Vec::new()),
@@ -147,7 +149,7 @@ async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answ
                     Ok(Err(refusal)) => Answer::Refused(refusal),
                     Err(error) => {
                         log::warn!("sudo approval wait failed: {error}");
-                        Answer::Refused(Refusal::SecretApprovalUnavailable)
+                        Answer::Refused(not_started())
                     }
                 };
             }
@@ -165,7 +167,9 @@ async fn answer(call: &HeldCall, plan: SudoPlan, route_hold: &RouteHold) -> Answ
 /// because the key that opens the password exists only in this wait.
 fn stopped(stop: Stop) -> Answer {
     match stop {
-        Stop::RunEnded => Answer::Refused(not_approved()),
+        Stop::RunEnded => {
+            Answer::Refused(Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded))
+        }
         Stop::Withdraw | Stop::Detach => Answer::Abandoned,
     }
 }

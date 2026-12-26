@@ -622,7 +622,7 @@ fn a_command_cannot_make_its_own_server_known() {
 )]
 #[test]
 fn a_named_key_logs_in_although_its_folder_is_closed() {
-    use super::refusal::Refusal;
+    use super::refusal::{NothingGiven, Program, Refusal};
     with_home(
         "a_named_key_logs_in_although_its_folder_is_closed",
         |root| {
@@ -741,7 +741,7 @@ fn a_named_key_logs_in_although_its_folder_is_closed() {
                 *fixture.cards.2.lock().unwrap() = b"wrong passphrase".to_vec();
                 let output =
                     fixture.admitted(mode, &format!("ssh -i ~/.ssh/id_file {only} {login} true"));
-                let line = Refusal::SecretNotDelivered.render();
+                let line = Refusal::nothing(Program::Ssh, NothingGiven::KeyFileLocked).render();
                 assert_eq!(output.matches(&line).count(), 1, "{mode}: {output}");
                 assert_eq!(cards(), first + 5, "{mode}");
 

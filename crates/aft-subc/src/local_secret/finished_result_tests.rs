@@ -19,12 +19,12 @@ const WITHDRAWN: Ending = ("state", "withdrawn");
 /// What the command must say after this ending.
 fn sentence(program: Program, ending: Ending) -> String {
     match ending {
-        DECLINED => Refusal::SecretNotApproved { program },
+        DECLINED => Refusal::SecretDeclined { program },
         TIMED_OUT => Refusal::SecretApprovalExpired {
             program,
             minutes: 10,
         },
-        _ => Refusal::SecretCardLost,
+        _ => Refusal::nothing(program, super::refusal::NothingGiven::CardWithdrawn),
     }
     .render()
 }
