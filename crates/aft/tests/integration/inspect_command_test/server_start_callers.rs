@@ -139,6 +139,22 @@ mod sandboxed {
             inspect_tool_call(&self.ctx, payload)
         }
 
+        /// Ask again while the reply says so, like an agent, and return the
+        /// first reply with a report for the file.
+        fn inspect_until_checked(&self, id: &str, scope: &str) -> Value {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let response = self.inspect(id, scope);
+                eprintln!("{id}: {}", response["partial_reason"]);
+                if response["summary"]["diagnostics"]["coverage"]["authoritative"] == 1
+                    || Instant::now() > deadline
+                {
+                    return response;
+                }
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+
         /// The folders that belong to running servers.
         fn server_folders(&self) -> usize {
             fs::read_dir(self.ctx.storage_dir().join("language-servers"))
@@ -172,6 +188,7 @@ mod sandboxed {
         let worker = Worker::new(SandboxMode::Strict);
         install_curious_server(&worker);
         let response = worker.inspect("strict-worker", "settings.yaml");
+        eprintln!("{}", response["gaps"]);
         assert!(
             worker.root.join("ran").exists(),
             "the server never started: {response:#}"
@@ -187,7 +204,7 @@ mod sandboxed {
         );
         assert_eq!(worker.server_folders(), 1);
 
-        // The head's own program check: the same file without the sandbox
+        // The person's own call as a check of this test: the same file without the sandbox
         // does write there, so the assertion above can fail.
         worker.ctx.lsp().shutdown_all();
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -214,6 +231,7 @@ mod sandboxed {
         // The launcher ends before it runs anything.
         let _broken = install_sandbox_launcher_for_test(&worker.root, "/bin/false".into());
         let response = worker.inspect("broken-sandbox", "settings.yaml");
+        eprintln!("{} {}", response["gaps"], response["text"]);
         assert_eq!(response["complete"], false, "{response:#}");
         assert!(
             response["gaps"]
@@ -271,10 +289,9 @@ mod sandboxed {
                 "pub fn broken() { let x = ; }\n",
             );
             let started = Instant::now();
-            let response = worker.inspect("worker-rust", "src/lib.rs");
+            let response = worker.inspect_until_checked("worker-rust", "src/lib.rs");
             eprintln!("rust-analyzer {level}: {:?}", started.elapsed());
             assert_one_error(&response, "rust-analyzer");
-            // Longer than the interval at which Node servers look for AFT.
             assert_eq!(worker.server_folders(), 1);
         }
     }
@@ -297,7 +314,7 @@ mod sandboxed {
             write_file(&worker.root, "tsconfig.json", "{}");
             write_file(&worker.root, "index.ts", "const value: number = 'wrong';\n");
             let started = Instant::now();
-            let response = worker.inspect("worker-ts", "index.ts");
+            let response = worker.inspect_until_checked("worker-ts", "index.ts");
             eprintln!("typescript {level}: {:?}", started.elapsed());
             assert_one_error(&response, "typescript");
             // Node servers look for their parent process every few seconds.
