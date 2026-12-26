@@ -15,7 +15,10 @@ use crate::commands::ast_scope::language::{
     hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
     AstLanguage,
 };
-use crate::commands::multi_file::{describe_left, discard_undo_steps_except, UnwrittenSteps};
+use crate::commands::multi_file::{
+    broke_syntax, describe_left, discard_undo_steps_except, report_skipped_files, SkipReason,
+    SkippedFile, UnwrittenSteps,
+};
 use crate::context::AppContext;
 use crate::edit::guarded::ReplacedFiles;
 use crate::error::AftError;
@@ -39,7 +42,9 @@ struct FileChange {
 struct DryRunResult {
     /// Unified diff between original and proposed content.
     diff: String,
-    /// Whether the proposed content has valid syntax. `None` for unsupported languages.
+    /// Whether the proposed content has valid syntax. `None` for unsupported
+    /// languages. Without a refusal, `false` means that the original was
+    /// already invalid.
     syntax_valid: Option<bool>,
 }
 
@@ -81,6 +86,10 @@ fn render_diff(original: &str, proposed: &str, path: &Path) -> String {
 ///
 /// Returns (dry_run=false):
 ///   `{ ok: true, files: [{ file, replacements, backup_id? }], total_replacements: N, total_files: N, files_with_matches: N, files_searched: N }`
+///
+/// Both add `skipped_files` and `complete: false` when a file isn't valid
+/// UTF-8. A file whose syntax was already invalid is changed like the others
+/// and has `syntax_valid: false`.
 pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     let op_id = crate::backup::new_op_id();
     let pattern = match req.params.get("pattern").and_then(|v| v.as_str()) {
@@ -292,12 +301,20 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             let (original, observation) = if lang.is_hdl() {
                 crate::parser::downloaded::check_file_size(file_path)?;
                 crate::edit::read_hdl_edit_source(file_path)
+                    .map_err(|error| io_error(file_path, error))?
             } else {
-                crate::edit::read_edit_source(file_path)
-            }
-            .map_err(|error| io_error(file_path, error))?;
+                let (bytes, observation) = crate::edit::read_edit_bytes(file_path)
+                    .map_err(|error| io_error(file_path, error))?;
+                // The pattern can't be searched for in such a file, so it is
+                // named even if it has no match.
+                let Ok(text) = std::str::from_utf8(&bytes) else {
+                    let skipped = SkippedFile::new(file_path, SkipReason::NotUtf8);
+                    return Ok((false, None, Some(skipped)));
+                };
+                (text.to_owned(), observation)
+            };
             let Some(document) = lang.document(hdl.as_ref(), file_path, &original)? else {
-                return Ok((false, None));
+                return Ok((false, None, None));
             };
             let mut edits = match document {
                 AstDocument::Linked(root) => {
@@ -309,7 +326,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     .edits(&document, &compiled_pattern),
             };
             if edits.is_empty() {
-                return Ok((true, None));
+                return Ok((true, None, None));
             }
 
             let replacement_count = edits.len();
@@ -346,6 +363,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     replacement_count,
                     observation,
                 }),
+                None,
             ))
         };
         let outcome = match within_deadline(deadline, scan) {
@@ -386,11 +404,13 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let mut computed = Vec::new();
     let mut read_errors = Vec::new();
+    let mut skipped_files = Vec::new();
     let mut files_searched = 0usize;
     for outcome in outcomes {
         match outcome {
-            Ok((searched, change)) => {
+            Ok((searched, change, skipped)) => {
                 files_searched += usize::from(searched);
+                skipped_files.extend(skipped);
                 if let Some(change) = change {
                     computed.push(change);
                 }
@@ -503,6 +523,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
     // is `RefCell`-wrapped on AppContext) so this stays on the main thread.
     let undo_steps = (!dry_run).then(|| UnwrittenSteps::new(ctx, req.session(), &op_id));
     let mut changes_to_apply: Vec<(FileChange, PathBuf, Option<String>)> = Vec::new();
+    let mut already_broken = std::collections::HashSet::new();
     for change in computed {
         total_replacements += change.replacement_count;
         total_files += 1;
@@ -522,7 +543,11 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             };
             // Apply refuses a rewrite that fails syntax validation, so the
             // preview must refuse it too rather than promise the change.
-            if diff_result.syntax_valid == Some(false) {
+            if broke_syntax(
+                diff_result.syntax_valid,
+                &change.file_path,
+                &change.original,
+            ) {
                 invalid_rewrites.push(change.file_path.display().to_string());
                 continue;
             }
@@ -539,10 +564,13 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     Err(resp) => return resp,
                 };
 
-            if !lang.is_hdl()
-                && crate::edit::validate_syntax_str(&change.new_content, validated_path.as_path())
-                    == Some(false)
-            {
+            // HDL files were checked before the locks were taken.
+            let syntax_valid = if lang.is_hdl() {
+                Some(true)
+            } else {
+                crate::edit::validate_syntax_str(&change.new_content, validated_path.as_path())
+            };
+            if broke_syntax(syntax_valid, validated_path.as_path(), &change.original) {
                 invalid_rewrites.push(change.file_path.display().to_string());
                 continue;
             }
@@ -557,6 +585,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             };
 
+            if syntax_valid == Some(false) {
+                already_broken.insert(validated_path.clone());
+            }
             changes_to_apply.push((change, validated_path, backup_id));
         }
         crate::tool_progress::report();
@@ -631,6 +662,9 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                         "file": change.file_path.display().to_string(),
                         "replacements": change.replacement_count,
                     });
+                    if already_broken.contains(validated_path) {
+                        entry["syntax_valid"] = serde_json::json!(false);
+                    }
                     if !outcome.warnings.is_empty() {
                         entry["warnings"] = serde_json::json!(outcome.warnings);
                     }
@@ -697,6 +731,8 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
         "scope_warnings": scope.scope_warnings,
         "dry_run": dry_run,
     });
+    skipped_files.sort_by(|a, b| a.path().cmp(b.path()));
+    report_skipped_files(&mut payload, &skipped_files);
     if !scope.skipped_folders.is_empty() {
         payload["skipped_folders"] = serde_json::json!(scope.skipped_folders);
     }

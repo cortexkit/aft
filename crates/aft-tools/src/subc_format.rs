@@ -364,8 +364,12 @@ pub(crate) fn format_response_unbounded(
         "ast_search" => format_ast_search(data),
         "ast_replace" => {
             let mut text = format_ast_replace(data, ctx.ast_dry_run);
+            append_already_broken_files(&mut text, data);
             append_skipped_folders(&mut text, data);
-            text
+            if data.get("skipped_files").is_some() {
+                pop_line_ends(&mut text);
+            }
+            append_ast_skipped_files(text, data.get("skipped_files"))
         }
         "delete" => format_delete(data),
         "move" => format_move(data, ctx),
@@ -2554,12 +2558,34 @@ fn append_scope_warnings(output: &mut String, data: &Value) {
     }
 }
 
+fn pop_line_ends(output: &mut String) {
+    while output.ends_with('\n') {
+        output.pop();
+    }
+}
+
+/// Name the files that a rewrite changed although they didn't parse before it.
+fn append_already_broken_files(output: &mut String, data: &Value) {
+    let files: Vec<_> = data
+        .get("files")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|file| file.get("syntax_valid").and_then(Value::as_bool) == Some(false))
+        .filter_map(|file| file.get("file").and_then(Value::as_str))
+        .map(|file| format!("  {file}"))
+        .collect();
+    if !files.is_empty() {
+        pop_line_ends(output);
+        output.push_str("\n\nAlready had invalid syntax before this rewrite:\n");
+        output.push_str(&files.join("\n"));
+    }
+}
+
 fn append_skipped_folders(output: &mut String, data: &Value) {
     let folders = string_array(data.get("skipped_folders"));
     if !folders.is_empty() {
-        while output.ends_with('\n') {
-            output.pop();
-        }
+        pop_line_ends(output);
         output.push_str("\n\nSkipped folders (name one in paths to include it):\n");
         output.push_str(
             &folders

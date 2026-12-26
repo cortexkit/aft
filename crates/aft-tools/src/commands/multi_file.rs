@@ -4,6 +4,52 @@ use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SkipReason {
+    DeniedFloor,
+    /// The file isn't valid UTF-8, so it can't be edited as text.
+    NotUtf8,
+    /// The file couldn't be read, so whether it had to be edited is unknown.
+    Unreadable,
+}
+
+/// A file that the call left out, for the reply's `skipped_files`.
+#[derive(serde::Serialize)]
+pub(super) struct SkippedFile {
+    file: String,
+    reason: SkipReason,
+}
+
+impl SkippedFile {
+    pub(super) fn new(path: &Path, reason: SkipReason) -> Self {
+        Self {
+            file: path.display().to_string(),
+            reason,
+        }
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.file
+    }
+}
+
+/// Name the skipped files in the reply, which then isn't complete.
+pub(super) fn report_skipped_files(data: &mut serde_json::Value, skipped: &[SkippedFile]) {
+    if !skipped.is_empty() {
+        data["skipped_files"] = serde_json::json!(skipped);
+        data["complete"] = serde_json::json!(false);
+    }
+}
+
+/// Whether the change to `path` broke its syntax, given the verdict on the new
+/// text. A file that already failed to parse, for example because the grammar
+/// doesn't know its syntax, is not the change's fault.
+pub(super) fn broke_syntax(valid: Option<bool>, path: &Path, original: &str) -> bool {
+    valid == Some(false)
+        && crate::edit::check_edited_source_syntax(path, original).valid != Some(false)
+}
+
 /// The undo steps of an operation that saves one for each file before it writes
 /// the first. If it stops before that, for example because saving the next one
 /// failed, dropping this discards them: the next undo would otherwise restore

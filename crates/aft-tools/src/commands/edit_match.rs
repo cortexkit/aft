@@ -12,7 +12,10 @@ use aft_base::held_entry::HeldEntry;
 
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
-use crate::commands::multi_file::{discard_undo_steps_except, UnwrittenSteps};
+use crate::commands::multi_file::{
+    broke_syntax, discard_undo_steps_except, report_skipped_files, SkipReason, SkippedFile,
+    UnwrittenSteps,
+};
 use crate::commands::rollback_outcome::RollbackOutcome;
 use crate::context::AppContext;
 use crate::edit::guarded::ReplacedFiles;
@@ -804,28 +807,8 @@ fn handle_glob_edit_match(
     if ignored_files > 0 {
         response.data["ignored_files"] = serde_json::json!(ignored_files);
     }
-    if !skipped_files.is_empty() {
-        response.data["skipped_files"] = serde_json::json!(skipped_files);
-        response.data["complete"] = serde_json::json!(false);
-    }
+    report_skipped_files(&mut response.data, &skipped_files);
     response
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum GlobEditSkipReason {
-    DeniedFloor,
-    /// The searched text is in the file, but the file isn't valid UTF-8, so
-    /// it can't be edited as text.
-    NotUtf8,
-    /// The file couldn't be read, so whether it holds the text is unknown.
-    Unreadable,
-}
-
-#[derive(serde::Serialize)]
-struct SkippedGlobEditFile {
-    file: String,
-    reason: GlobEditSkipReason,
 }
 
 /// The spellings of a glob edit's searched text. Files matched by one glob can
@@ -929,7 +912,7 @@ fn handle_glob_edit_match_inner(
     match_str: &str,
     replacement: &str,
     op_id: &str,
-    skipped_files: &mut Vec<SkippedGlobEditFile>,
+    skipped_files: &mut Vec<SkippedFile>,
     ignored_files: &mut usize,
 ) -> Response {
     // Resolve glob relative to project root (or cwd)
@@ -1010,10 +993,7 @@ fn handle_glob_edit_match_inner(
             .file_floor(AccessOperation::Write, &location)
             .is_some()
         {
-            skipped_files.push(SkippedGlobEditFile {
-                file: path.display().to_string(),
-                reason: GlobEditSkipReason::DeniedFloor,
-            });
+            skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
             continue;
         }
         if let Some(judged) = &judged {
@@ -1029,10 +1009,7 @@ fn handle_glob_edit_match_inner(
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::Unreadable,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::Unreadable));
                 continue;
             }
         };
@@ -1044,10 +1021,7 @@ fn handle_glob_edit_match_inner(
                 if needles.iter().any(|needle| {
                     memchr::memmem::find(error.as_bytes(), needle.as_bytes()).is_some()
                 }) {
-                    skipped_files.push(SkippedGlobEditFile {
-                        file: path.display().to_string(),
-                        reason: GlobEditSkipReason::NotUtf8,
-                    });
+                    skipped_files.push(SkippedFile::new(path, SkipReason::NotUtf8));
                 }
                 continue;
             }
@@ -1061,10 +1035,7 @@ fn handle_glob_edit_match_inner(
         let validated_path = match validate_glob_edit_path(ctx, &req.id, path) {
             Ok(validated) => validated,
             Err(resp) if resp.data["code"] == "denied_floor" => {
-                skipped_files.push(SkippedGlobEditFile {
-                    file: path.display().to_string(),
-                    reason: GlobEditSkipReason::DeniedFloor,
-                });
+                skipped_files.push(SkippedFile::new(path, SkipReason::DeniedFloor));
                 continue;
             }
             Err(resp) => return resp,
@@ -1331,10 +1302,7 @@ fn handle_glob_edit_match_inner(
             }
         };
 
-        if syntax.valid == Some(false)
-            && edit::check_edited_source_syntax(&edit.path, &edit.original_source).valid
-                != Some(false)
-        {
+        if broke_syntax(syntax.valid, &edit.path, &edit.original_source) {
             syntax_failures.push(file_str.clone());
         }
 

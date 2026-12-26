@@ -291,3 +291,79 @@ fn a_failed_undo_step_leaves_no_step_for_the_files_before_it() {
         assert_eq!(project.undoable(), [second]);
     }
 }
+
+/// The text that the agent sees, with `/` in paths also on Windows.
+fn reply(response: &Response) -> String {
+    crate::subc_format::format_response("ast_replace", response, false).replace('\\', "/")
+}
+
+#[test]
+fn ast_replace_is_not_blocked_by_a_file_that_was_already_broken() {
+    let project = Project::new();
+    let good = project.file("good.ts", "before(1);\n");
+    let broken = project.file("broken.ts", "before(2);\nconst = ;\n");
+    let files: [&Path; 2] = [&good, &broken];
+
+    let preview = project.ast_replace(true, &files);
+    assert!(preview.success, "{preview:?}");
+    assert_eq!(text(&good), "before(1);\n");
+
+    let applied = project.ast_replace(false, &files);
+    assert!(applied.success, "{applied:?}");
+    assert_eq!(text(&good), "after(1);\n");
+    assert_eq!(text(&broken), "after(2);\nconst = ;\n");
+
+    for response in [&preview, &applied] {
+        let reply = reply(response);
+        let (_, named) = reply
+            .split_once("\n\nAlready had invalid syntax before this rewrite:\n")
+            .unwrap_or_else(|| panic!("{reply}"));
+        assert!(named.ends_with("/broken.ts"), "{reply}");
+        assert_eq!(named.lines().count(), 1, "{reply}");
+    }
+}
+
+#[test]
+fn ast_replace_blames_only_the_file_it_would_break() {
+    let project = Project::new();
+    let good = project.file("good.ts", "before(1);\n");
+    let broken = project.file("broken.ts", "before(2);\nconst = ;\n");
+    for dry_run in [true, false] {
+        let response = project.call(
+            "ast_replace",
+            json!({
+                "pattern": "before($ARG)", "rewrite": "after(($ARG", "lang": "typescript",
+                "dry_run": dry_run, "paths": [good, broken],
+            }),
+            super::ast_replace::handle_ast_replace,
+        );
+        assert_eq!(response.data["code"], "invalid_rewrite", "{response:?}");
+        let invalid = response.data["invalid_files"].as_array().unwrap();
+        assert_eq!(invalid.len(), 1, "{response:?}");
+        assert!(invalid[0].as_str().unwrap().ends_with("good.ts"));
+        assert_eq!(text(&good), "before(1);\n");
+        assert_eq!(text(&broken), "before(2);\nconst = ;\n");
+    }
+    assert!(project.undoable().is_empty());
+}
+
+#[test]
+fn ast_replace_skips_and_names_a_file_that_is_not_utf8() {
+    let project = Project::new();
+    let good = project.file("good.ts", "before(1);\n");
+    let latin1 = project.file("latin1.ts", b"// caf\xe9\n");
+    let files: [&Path; 2] = [&good, &latin1];
+    for dry_run in [true, false] {
+        let response = project.ast_replace(dry_run, &files);
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["complete"], false);
+        let reply = reply(&response);
+        let (before, skipped) = reply
+            .split_once("\n\nIncomplete: skipped 1 file(s)\n")
+            .unwrap_or_else(|| panic!("{reply}"));
+        assert!(!before.ends_with('\n'), "{reply}");
+        assert!(skipped.ends_with("/latin1.ts: not_utf8"), "{reply}");
+    }
+    assert_eq!(text(&good), "after(1);\n");
+    assert_eq!(std::fs::read(&latin1).unwrap(), b"// caf\xe9\n");
+}

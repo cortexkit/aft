@@ -304,7 +304,7 @@ fn ast_replace_unwritable_target_fails_without_partial_write() {
 }
 
 #[test]
-fn ast_replace_read_error_fails_without_partial_write() {
+fn ast_replace_names_a_file_that_is_not_utf8_and_changes_the_others() {
     let project = setup_project(&[("valid.js", "console.log(\"old-valid\");\n")]);
     let invalid = project.path().join("invalid.js");
     fs::write(
@@ -313,12 +313,68 @@ fn ast_replace_read_error_fails_without_partial_write() {
     )
     .expect("write non-UTF8 JavaScript fixture");
     let valid = project.path().join("valid.js");
-    let valid_before = fs::read(&valid).expect("read valid fixture bytes");
     let invalid_before = fs::read(&invalid).expect("read invalid fixture bytes");
 
     // Node executes this file despite the non-UTF8 comment, so silently skipping it
     // would leave runnable code unchanged while claiming the replacement succeeded.
     assert_eq!(node_stdout(&invalid), "old-invalid");
+
+    let mut aft = AftProcess::spawn();
+    configure(&mut aft, project.path());
+    let replace = send(
+        &mut aft,
+        json!({
+            "id": "replace-not-utf8",
+            "command": "ast_replace",
+            "pattern": "console.log($ARG)",
+            "rewrite": "console.log(\"new\")",
+            "lang": "javascript",
+            "paths": [valid.display().to_string(), invalid.display().to_string()],
+            "dry_run": false,
+        }),
+    );
+
+    assert_eq!(replace["success"], true, "{replace:?}");
+    assert_eq!(replace["complete"], false, "{replace:?}");
+    assert_eq!(replace["files_searched"], 1);
+    let skipped = replace["skipped_files"]
+        .as_array()
+        .expect("skipped_files array");
+    assert_eq!(skipped.len(), 1, "exactly one file is skipped: {replace:?}");
+    assert!(
+        skipped[0]["file"]
+            .as_str()
+            .expect("skipped file path")
+            .replace('\\', "/")
+            .ends_with("invalid.js"),
+        "skipped file should name invalid.js: {replace:?}"
+    );
+    assert_eq!(skipped[0]["reason"], "not_utf8", "{replace:?}");
+    assert_eq!(node_stdout(&valid), "new");
+    assert_eq!(
+        fs::read(&invalid).expect("read invalid fixture after the call"),
+        invalid_before
+    );
+
+    let status = aft.shutdown();
+    assert!(status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn ast_replace_read_error_fails_without_partial_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let project = setup_project(&[
+        ("readable.js", "console.log(\"old-valid\");\n"),
+        ("unreadable.js", "console.log(\"old-secret\");\n"),
+    ]);
+    let valid = project.path().join("readable.js");
+    let invalid = project.path().join("unreadable.js");
+    let set_mode = |mode| {
+        fs::set_permissions(&invalid, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o000);
 
     let mut aft = AftProcess::spawn();
     configure(&mut aft, project.path());
@@ -334,6 +390,7 @@ fn ast_replace_read_error_fails_without_partial_write() {
             "dry_run": false,
         }),
     );
+    set_mode(0o644);
 
     assert_eq!(
         replace["success"], false,
@@ -341,7 +398,6 @@ fn ast_replace_read_error_fails_without_partial_write() {
     );
     assert_eq!(replace["code"], "io_error");
     assert_eq!(replace["rolled_back"], true);
-    assert_eq!(replace["files_searched"], 1);
     let failed = replace["failed_files"]
         .as_array()
         .expect("failed_files array");
@@ -350,9 +406,8 @@ fn ast_replace_read_error_fails_without_partial_write() {
         failed[0]["file"]
             .as_str()
             .expect("failed file path")
-            .replace('\\', "/")
-            .ends_with("invalid.js"),
-        "failed file should name invalid.js: {replace:?}"
+            .ends_with("unreadable.js"),
+        "failed file should name unreadable.js: {replace:?}"
     );
     assert!(
         failed[0]["reason"]
@@ -362,15 +417,10 @@ fn ast_replace_read_error_fails_without_partial_write() {
         "failure should identify the read error: {replace:?}"
     );
     assert_eq!(
-        fs::read(&valid).expect("read valid fixture after failure"),
-        valid_before,
+        read_file(project.path(), "readable.js"),
+        "console.log(\"old-valid\");\n",
         "a readable peer must not be partially rewritten"
     );
-    assert_eq!(
-        fs::read(&invalid).expect("read invalid fixture after failure"),
-        invalid_before
-    );
-    assert_eq!(node_stdout(&invalid), "old-invalid");
 
     let valid_only = send(
         &mut aft,
