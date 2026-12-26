@@ -47,7 +47,12 @@ pub(crate) fn collect_ast_files(
 ) -> Result<AstScope, Response> {
     refuse_unusable_globs(req_id, command, globs)?;
     let search_tool = read_session.map(|_| WorkerSearchTool::AstGrepSearch);
-    let roots = resolve_roots(req_id, read_session, ctx, project_root, paths, search_tool)?;
+    let mut roots = resolve_roots(req_id, read_session, ctx, project_root, paths, search_tool)?;
+    if read_session.is_none() {
+        for root in &mut roots {
+            keep_language_link(ctx, lang, root);
+        }
+    }
 
     for root in &roots {
         if !root.path.exists() {
@@ -178,6 +183,21 @@ fn resolve_roots(
     }
 
     Ok(dedupe_search_roots(roots))
+}
+
+/// Goes by the link that the caller named if only its name tells the language
+/// of the file it leads to, for example `app.ts` for `store/3f2a`. A replacement
+/// still checks and writes the file behind it.
+fn keep_language_link(ctx: &AppContext, lang: &AstLanguage, root: &mut SearchRoot) {
+    let Some(label) = &root.label else { return };
+    let named = ctx.resolve_relative_path(Path::new(label));
+    if named.is_symlink()
+        && !lang.matches_path(&root.path)
+        && lang.matches_path(&named)
+        && root.path.is_file()
+    {
+        root.path = named;
+    }
 }
 
 fn dedupe_search_roots(roots: Vec<SearchRoot>) -> Vec<SearchRoot> {
@@ -402,12 +422,7 @@ fn walk_root(
             Err(_) => continue,
         };
         crate::tool_progress::report();
-        // The walk doesn't follow links, but a link that the caller named itself
-        // stands for its file, and its name tells the language.
-        let is_file = entry.file_type().is_some_and(|kind| {
-            kind.is_file() || (entry.depth() == 0 && kind.is_symlink() && entry.path().is_file())
-        });
-        if is_file && lang.matches_path(entry.path()) {
+        if entry.file_type().is_some_and(|kind| kind.is_file()) && lang.matches_path(entry.path()) {
             files.push(entry.into_path());
             if files.len() == limit {
                 break;
