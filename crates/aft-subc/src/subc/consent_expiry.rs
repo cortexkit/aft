@@ -12,7 +12,10 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-pub const IDLE_MS: i64 = 30 * 60 * 1000;
+/// An agent that asked has ended its turn and waits for the answer, and nobody
+/// tells it that AFT took the question back. So a question stays long enough for
+/// a person who is away for the day.
+pub const IDLE_MS: i64 = 24 * 60 * 60 * 1000;
 const SWEEP_PERIOD: Duration = Duration::from_secs(60);
 const SWEEP_BUDGET: Duration = Duration::from_secs(5);
 const ROW_LIMIT: i64 = 32;

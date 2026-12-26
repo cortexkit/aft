@@ -36,7 +36,14 @@ async fn first_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     op: &str,
     request: &T,
 ) -> Result<R, FirstViewError> {
-    match request_reply(control, request).await {
+    first_reply(op, request_reply(control, request).await)
+}
+
+fn first_reply<R>(
+    op: &str,
+    reply: Result<R, readiness::ControlError>,
+) -> Result<R, FirstViewError> {
+    match reply {
         Err(readiness::ControlError::Refused { code, detail, .. })
             if matches!(
                 code.as_str(),
@@ -290,10 +297,32 @@ pub(super) async fn drive_first_view(
                 let _: ConfigDeclareReply = first_request(control, "config.declare", input).await?;
                 declared.store(true, std::sync::atomic::Ordering::Release);
             }
-            let reply: ConfigGetReply =
-                first_request(control, "config.get", &ConfigGetRequest::new()).await?;
-            let recovery = reply.pending.as_ref().and_then(|_| reply.active.clone());
-            let mut view = view_from_reply(reply)?;
+            let mut rewrite = true;
+            let (mut view, recovery, file_notice) = loop {
+                match request_reply(control, &ConfigGetRequest::new()).await {
+                    Err(error) if own_file::is_file_refusal(&error) => {
+                        log::warn!("the service refused the settings file: {error}");
+                        match own_file::recover(control, &input.user_file, schema, rewrite).await {
+                            own_file::Recovery::Rewritten => rewrite = false,
+                            own_file::Recovery::Own(own) => {
+                                log::warn!("{}", own.notice);
+                                break (own.view, None, Some(own.notice));
+                            }
+                        }
+                    }
+                    reply => {
+                        let reply: ConfigGetReply = first_reply("config.get", reply)?;
+                        let recovery = reply.pending.as_ref().and_then(|_| reply.active.clone());
+                        let (view, notice) =
+                            own_file::usable(view_from_reply(reply)?, &input.user_file, schema)
+                                .await;
+                        if let Some(notice) = &notice {
+                            log::warn!("{notice}");
+                        }
+                        break (view, recovery, notice);
+                    }
+                }
+            };
             let candidate = view.clone();
             let apply_ctx = ctx.clone();
             let overrides = control.metrics.text_overrides.clone();
@@ -325,13 +354,10 @@ pub(super) async fn drive_first_view(
             .map_err(|_| "settings_catalog_unavailable")?
             .map_err(|_| "settings_catalog_unavailable")?;
             report(control, &view, Ok(())).await?;
-            Ok::<_, FirstViewError>(Arc::new(Session::new(
-                schema.clone(),
-                ctx.clone(),
-                tier,
-                view,
-                project_views,
-            )))
+            Ok::<_, FirstViewError>(Arc::new(
+                Session::new(schema.clone(), ctx.clone(), tier, view, project_views)
+                    .with_user_file(input.user_file.clone(), file_notice),
+            ))
         };
         tokio::pin!(fetch);
         let mut changed = false;
