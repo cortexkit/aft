@@ -1,2 +1,0 @@
-- OpenCode uses less memory to show diffs for edits far apart in the same file. The diff itself is unchanged.
-- Pi shows the summary for a collapsed long diff without preparing the full view first.

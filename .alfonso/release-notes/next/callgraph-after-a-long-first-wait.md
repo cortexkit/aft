@@ -1,1 +1,0 @@
-- The first `callgraph` question in a large new checkout gets its answer. Before, when the call graph took more than a few seconds to build, it ended with `read_deadline_exceeded`.

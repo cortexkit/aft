@@ -1,1 +1,0 @@
-- Shell commands write less to the disk and wake the processor less often: AFT saves a finished command's record in fewer steps, no longer reads other sessions' old commands when a session starts, and lets a waiting `bash` call sleep until something happens.

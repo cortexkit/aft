@@ -1,1 +1,0 @@
-- `git status` no longer shows AFT's short-lived `.aft-…` marker in your project.

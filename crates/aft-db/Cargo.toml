@@ -1,6 +1,6 @@
 [package]
 name = "aft-db"
-version = "0.75.0"
+version = "0.76.0"
 edition = "2021"
 rust-version.workspace = true
 license = "MIT"
@@ -17,7 +17,7 @@ test-hooks = ["aft-base/test-hooks"]
 test-timing-hooks = ["aft-base/test-timing-hooks"]
 
 [dependencies]
-aft-base = { path = "../aft-base", version = "0.75.0" }
+aft-base = { path = "../aft-base", version = "0.76.0" }
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -39,6 +39,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }
-aft-base = { path = "../aft-base", version = "0.75.0", features = ["test-support"] }
+aft-base = { path = "../aft-base", version = "0.76.0", features = ["test-support"] }
 tempfile = "3"
 filetime = "0.2"

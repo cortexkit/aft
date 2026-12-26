@@ -1,1 +1,0 @@
-- In OpenCode 2, `bash_status` checks the task ID it is given and answers from one snapshot of that task, right away. An explicit placeholder such as `bash-latest` uses the task started in the same message.

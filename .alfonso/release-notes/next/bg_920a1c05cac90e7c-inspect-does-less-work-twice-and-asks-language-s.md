@@ -1,2 +1,0 @@
-- Checking a folder for errors now asks rust-analyzer about up to 16 files at a time once `cargo check` has finished, and Pyright about up to 16 files once it is ready. Until now AFT asked for these files one by one, so a large folder could run out of time and leave files unchecked.
-- The unused-export, import-cycle and duplicate checks no longer work out an answer for the changed files alone before they work out the project's answer. The results are the same; the first check of a project, and one after many files changed, does less work.

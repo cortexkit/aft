@@ -1,2 +1,0 @@
-- Your answer to a permission card now counts even if it comes just as AFT takes the question back, so the Fonso doesn't ask for the same again.
-- If Approvals has lost a card, for example after an update was undone, the Fonso's question for a file or command appears once more.

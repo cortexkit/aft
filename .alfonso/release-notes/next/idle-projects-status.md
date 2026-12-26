@@ -1,1 +1,0 @@
-In OpenCode and Pi without the CortexKit service, showing AFT's status no longer keeps an unused project's program running, and a project isn't shut down right after a command that ran for more than half an hour. (#1476)

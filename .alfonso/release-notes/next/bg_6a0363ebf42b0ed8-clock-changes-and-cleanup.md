@@ -1,5 +1,0 @@
-- Undo takes back the latest change even after you turn the clock back. New checkpoints also stay newer than the ones you already saved.
-- After a big clock jump, AFT skips one round of age-based cleanup instead of removing old history, commands, or search indexes at once. After a long time away, you have a day to reopen projects before their saved indexes can be removed for disuse.
-- Command cleanup keeps going if it can't save one record. When it sets a damaged command folder aside, the 30 days start then, not when the command ran.
-- The GitHub bypass audit still shows valid entries if a line was damaged. It tells you how many lines it skipped.
-- Health metrics show when scheduled maintenance last succeeded. Failed passes leave a warning in the log.

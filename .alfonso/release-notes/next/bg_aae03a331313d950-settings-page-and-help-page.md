@@ -1,5 +1,0 @@
-- On Windows, AFT Settings now lets you turn on remote runs, choose the variables sent to them, and list extra writable folders for the command sandbox.
-- The GitHub bots setting now explains what happens when it is on, off, or not set.
-- The help page explains when agents can change CortexKit settings and when those changes take effect.
-- On Windows, `ck doctor` tells you when workers' commands run without a sandbox because this computer can't run it.
-- Upgrading: The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.

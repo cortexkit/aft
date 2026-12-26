@@ -1,1 +1,0 @@
-- With settings protection on and a CortexKit service that supports it, the card for changed settings files names the Fonso that changed them. For a change made while a command ran, it also shows what the Fonso said the command was for. If nobody can tell who changed a file, no Fonso is named.

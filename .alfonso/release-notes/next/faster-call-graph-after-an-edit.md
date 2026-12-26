@@ -1,1 +1,0 @@
-- Adding a method with a common name, such as `get` or `new`, no longer makes AFT work through every file that calls a method of that name. On a repository of 18,000 files, the call graph was up to date again after 0.02 seconds instead of 26, and it takes up a third less space. After this update, AFT builds each call graph once more; text and meaning search are not affected.

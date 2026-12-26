@@ -1,2 +1,0 @@
-- When an agent runs a GitHub command that isn't for bots, the refusal now starts with the way out: run it again with `GH_SHIM_BYPASS=operator`.
-- With `GH_SHIM_BYPASS=operator`, an agent can read a repository's private security reports and change one, under your own GitHub login. AFT records each use. Without it, both are refused, also reading.

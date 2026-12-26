@@ -1,2 +1,0 @@
-- On Linux, a sandboxed command keeps running while AFT restarts, for example during an update of CortexKit, and its result arrives afterwards. This needs a systemd user manager. Interactive commands in a terminal still end with AFT, and `bash.linux_scope: false` turns it off.
-- When AFT restarts while a command runs, it first saves that the agent will get a notice about the command's end, and only then tells the agent so.

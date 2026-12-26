@@ -1,1 +1,0 @@
-- Undo keeps what you saved while the edit was still running, and a moved file whose old path lost its history. A native LSP rename refuses a file that changed while the language server worked.

@@ -1,5 +1,0 @@
-- In OpenCode and Pi, a `bash_watch` with a regex now finds matches up to 64 KiB long in large output. A match after an emoji is reported at the right offset.
-- In OpenCode and Pi, a regex `bash_watch` that matches a growing stretch of output keeps the start of that match across pages of output, for matches up to 128 KiB long.
-- `bash_watch` now says so when a command's output passed the 100 MiB limit and some of it was removed before the watch could read it.
-- OpenCode and Pi can exit, and AFT frees an idle project's memory, once a command with a `background: true` watch has finished.
-- The OpenCode sidebar connects without waiting for older OpenCode windows that don't answer.

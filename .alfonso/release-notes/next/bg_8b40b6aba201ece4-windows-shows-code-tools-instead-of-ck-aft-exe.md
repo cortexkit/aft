@@ -1,1 +1,0 @@
-- Windows now shows AFT as Code Tools, with the CortexKit icon and a version in file properties.

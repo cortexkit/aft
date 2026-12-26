@@ -1,4 +1,0 @@
-- `trace_data` follows a value from a local variable again. Asking where `x` goes in `let x = 7; sink(x);` found nothing before.
-- `trace_data` follows a value through `let (a, b) = (0, x)` into `b`, and no longer reports the value that `a` held before.
-- `impact` names the right parameters of a function whose type parameters take several lines and mention a callback.
-- When many files of a project are changed or deleted at once, AFT gives back the memory their old symbols took.

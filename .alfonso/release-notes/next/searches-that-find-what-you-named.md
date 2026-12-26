@@ -1,2 +1,0 @@
-- Searches, outlines and links return what you named: ignored folders searched beside the project, files listed once, `jest --showConfig` output, and GitLab subgroup files.
-- Pull requests from GitHub open faster, and very broad searches use less memory.

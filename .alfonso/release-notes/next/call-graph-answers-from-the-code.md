@@ -1,2 +1,0 @@
-- `trace_data` no longer follows a name after a new declaration with the same name replaces it, and names the right parameter of TypeScript functions that declare `this`. `impact` now shows parameters written over several lines.
-- Call-graph traces through very large files, greps for very long patterns, and searches for a name that doesn't exist take less work. On Linux, so does deleting many files at once.

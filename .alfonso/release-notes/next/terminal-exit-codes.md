@@ -1,1 +1,0 @@
-- A terminal command (`pty: true`) that a signal ended shows the usual exit code, such as 143 for `kill`, instead of 1.

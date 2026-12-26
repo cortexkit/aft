@@ -1,1 +1,0 @@
-- `grep` and `glob` no longer call an answer incomplete because of changes that an index hasn't taken in yet, when they read every file from disk.
