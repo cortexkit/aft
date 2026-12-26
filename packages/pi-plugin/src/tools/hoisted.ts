@@ -25,6 +25,7 @@ import {
   decodeFileUrl,
   formatEditSummary,
   formatReadFooter as formatSharedReadFooter,
+  hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
@@ -47,7 +48,6 @@ import { Text } from "@earendil-works/pi-tui/dist/components/text.js";
 import { type Component, Container } from "@earendil-works/pi-tui/dist/tui.js";
 import { type Static, type TObject, Type } from "typebox";
 import { resolveBashConfig, resolveGithubConfig, toolEnabled } from "../config.js";
-import { hashlineTagSourceSentence } from "../hashline-tag-sources.js";
 import { hashlinePatchSections } from "../omp-approval.js";
 import { OMP_FILESYSTEM_GREP, type OmpFilesystemGrepOptions } from "../omp-internal-urls.js";
 import type { PluginContext } from "../types.js";

@@ -301,6 +301,7 @@ export * from "./feature-config.js";
 export { type FormatFetchErrorOptions, formatFetchError } from "./fetch-error.js";
 // --- compact UI formatting ---
 export { compressionSavingsPercent, formatTokenCount } from "./format.js";
+export { hashlineTagSourceSentence } from "./hashline-tag-sources.js";
 // --- jsonc helpers ---
 export { stripJsoncSymbols } from "./jsonc.js";
 // --- transport ---
