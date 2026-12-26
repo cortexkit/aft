@@ -16,7 +16,7 @@ use aft_lsp_install::version::VersionCheck;
 use chrono::{DateTime, Utc};
 use github_fixture::{Fixture, Reply, API, ASSET, UNLISTED};
 use serde_json::json;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const HOST: Host = Host {
@@ -299,14 +299,11 @@ fn stall() -> (Reply, oneshot::Receiver<()>, oneshot::Receiver<()>) {
 }
 
 #[tokio::test]
-async fn redirects_and_stalled_bodies_share_the_list_tag_and_download_deadlines() {
+async fn redirects_and_stalled_bodies_share_the_list_and_tag_deadlines() {
     let mut fixture = Fixture::new().await;
-    for (first, budget) in [(LIST, 10), (TAG, 15), ("/download", 120)] {
+    for (first, budget) in [(LIST, 10), (TAG, 15)] {
         let cache = Cache::new();
         let attempt = start(&fixture, &cache, (first != LIST).then_some("v1"));
-        if first == "/download" {
-            fixture.next(TAG).await.respond(Reply::ok(released(None)));
-        }
         let request = fixture.next(first).await;
         shift_clock(budget - 3).await;
         request.respond(Reply::redirect("/late-body"));
@@ -319,20 +316,93 @@ async fn redirects_and_stalled_bodies_share_the_list_tag_and_download_deadlines(
             .expect("a redirect must not reset the original deadline")
             .unwrap();
         let message = format!("HTTP operation exceeded {budget} s");
-        if first == "/download" {
-            failed(result, &message);
-        } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-            assert!(error.to_string().contains(&message));
-            assert!(!cache.paths.version_check(REPO).exists());
-        }
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains(&message));
+        assert!(!cache.paths.version_check(REPO).exists());
         tokio::time::timeout(Duration::from_secs(1), stopped)
             .await
             .unwrap()
             .unwrap();
         cache.assert_clean();
     }
+}
+
+async fn await_downloaded(cache: &Cache, bytes: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !fs::metadata(cache.archive()).is_ok_and(|meta| meta.len() == bytes) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the bytes sent so far should be in the partial archive");
+}
+
+/// Starts a download that gets one byte every 50 seconds.
+async fn trickle(
+    fixture: &mut Fixture,
+    cache: &Cache,
+    body: Vec<u8>,
+    seconds: u64,
+) -> (Attempt, mpsc::UnboundedSender<usize>) {
+    let attempt = start(fixture, cache, Some("v1"));
+    fixture.next(TAG).await.respond(Reply::ok(released(None)));
+    let (step, steps) = mpsc::unbounded_channel();
+    fixture
+        .next("/download")
+        .await
+        .respond(Reply::Paced { body, steps });
+    for bytes in 1..=seconds / 50 {
+        step.send(1).unwrap();
+        await_downloaded(cache, bytes).await;
+        shift_clock(50).await;
+    }
+    (attempt, step)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_download_that_keeps_moving_is_installed() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n";
+    let body = tar_gz(&[("texlab", tar::EntryType::Regular, "", script)]);
+    let (attempt, step) = trickle(&mut fixture, &cache, body, 600).await;
+    drop(step);
+    let result = finish(attempt).await.unwrap();
+    assert!(
+        matches!(result, GithubOutcome::Installed { .. }),
+        "{result:?}"
+    );
+    cache.assert_clean();
+}
+
+#[tokio::test]
+async fn a_download_ends_after_a_minute_without_data() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let attempt = start(&fixture, &cache, Some("v1"));
+    fixture.next(TAG).await.respond(Reply::ok(released(None)));
+    let (reply, sent, stopped) = stall();
+    fixture.next("/download").await.respond(reply);
+    sent.await.unwrap();
+    await_downloaded(&cache, 1).await;
+    shift_clock(50).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!attempt.is_finished());
+    shift_clock(10).await;
+    failed(finish(attempt).await, "download received no data for 60 s");
+    stopped.await.unwrap();
+    cache.assert_clean();
+}
+
+#[tokio::test]
+async fn a_download_that_only_trickles_ends_after_fifteen_minutes() {
+    let mut fixture = Fixture::new().await;
+    let cache = Cache::new();
+    let (attempt, _step) = trickle(&mut fixture, &cache, vec![0; 1024], 900).await;
+    failed(finish(attempt).await, "HTTP operation exceeded 900 s");
+    cache.assert_clean();
 }
 
 #[tokio::test]

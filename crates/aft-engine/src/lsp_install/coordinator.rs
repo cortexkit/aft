@@ -28,7 +28,8 @@ use super::{Clock, Installers, Request};
 mod coordinator_tests;
 
 const LOCK_POLL: TimeDelta = TimeDelta::seconds(1);
-const LOCK_WAIT: TimeDelta = TimeDelta::minutes(10);
+// Longer than the 15 minutes that the process with the lock may download for.
+const LOCK_WAIT: TimeDelta = TimeDelta::minutes(20);
 // Cover bursts of short-lived routes. A new language can be missed until the
 // first bind after expiry; rebinding does not extend the freshness deadline.
 const DISCOVERY_TTL: Duration = Duration::from_secs(10 * 60);

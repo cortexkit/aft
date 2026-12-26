@@ -1005,7 +1005,7 @@ mod unix {
         let busy = snapshot(&state, &reloaded.bind(root.clone()).unwrap());
         assert!(busy.inflight_by_root[&root].contains(NPM_BIN));
         assert!(busy.folders.is_empty());
-        *time.lock() += TimeDelta::minutes(10);
+        *time.lock() += TimeDelta::minutes(20);
         wait_for(Duration::from_secs(5), || {
             state.snapshot().inflight_by_root.is_empty()
         });

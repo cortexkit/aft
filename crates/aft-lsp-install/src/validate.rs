@@ -20,8 +20,9 @@ use crate::quarantine;
 use crate::tables::{GithubSpec, Host, InstallSource, Layout, Platform, RuntimeKind, ServerSpec};
 use crate::version::{is_safe_version, strip_tag_v};
 
-pub const LOCK_TIMEOUT_REASON: &str = "install lock held by another process for 10 minutes";
-const LOCK_WAIT: Duration = Duration::from_secs(10 * 60);
+pub const LOCK_TIMEOUT_REASON: &str = "install lock held by another process for 20 minutes";
+// Longer than the 15 minutes that the process with the lock may download for.
+const LOCK_WAIT: Duration = Duration::from_secs(20 * 60);
 const LOCK_POLL: Duration = Duration::from_secs(1);
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(2);
 const SMOKE_OUTPUT_LIMIT: usize = 64 * 1024;
