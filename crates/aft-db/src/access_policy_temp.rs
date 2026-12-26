@@ -221,14 +221,21 @@ pub(crate) fn new(entry: &Path, reason: TempReason) -> Self {
     }
 }
 
-/// Checks run before a temp allowance, never after opening data for modification.
-pub(crate) fn safe_file(path: &Path) -> Result<(), TempDenial> {
+/// Whether the temp guards handle `path` as a file of a SQLite database.
+pub fn is_sqlite_file(path: &Path) -> bool {
     let sqlite_name = path.file_name().is_some_and(|name| {
         name.to_string_lossy()
             .to_ascii_lowercase()
             .contains(".sqlite")
     });
-    if sqlite_name || crate::project_content::is_sqlite_or_metadata(path) {
+    sqlite_name || crate::project_content::is_sqlite_or_metadata(path)
+}
+
+/// Checks run before a temp allowance, never after opening data for modification.
+/// `admit_sqlite` is [`super::AccessPolicy::delete_checks_open_files`].
+pub(crate) fn safe_file(path: &Path, admit_sqlite: bool) -> Result<(), TempDenial> {
+    let admitted = admit_sqlite && !aft_base::os_metadata::is_os_metadata_path(path);
+    if !admitted && is_sqlite_file(path) {
         return Err(TempDenial::new(path, TempReason::SqliteFile));
     }
     let metadata = match std::fs::symlink_metadata(path) {
@@ -306,9 +313,10 @@ pub(crate) fn safe_tree(
     path: &Path,
     managed_roots: &[PathBuf],
     owned: bool,
+    admit_sqlite: bool,
 ) -> Result<(), TempDenial> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        return safe_file(path);
+        return safe_file(path, admit_sqlite);
     }
     let mut pending = vec![path.to_path_buf()];
     while let Some(path) = pending.pop() {
@@ -318,7 +326,7 @@ pub(crate) fn safe_tree(
         {
             return Err(TempDenial::new(&path, TempReason::OtherSessionScratch));
         }
-        safe_file(&path)?;
+        safe_file(&path, admit_sqlite)?;
         if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             let Ok(entries) = std::fs::read_dir(&path) else {
                 return Err(TempDenial::new(&path, TempReason::Unreadable));
@@ -356,7 +364,7 @@ mod tests {
         let scratch = old.join("012345abcdef");
         std::fs::create_dir(&scratch).unwrap();
         assert_eq!(
-            safe_tree(&scratch, &roots(), false),
+            safe_tree(&scratch, &roots(), false, false),
             Err(TempDenial::new(&scratch, TempReason::OtherSessionScratch))
         );
         std::fs::remove_dir_all(&old).unwrap();
@@ -437,14 +445,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let src = temp.path().join("src");
         std::fs::create_dir(&src).unwrap();
-        assert!(safe_file(&src.join("*.ts")).is_ok());
+        assert!(safe_file(&src.join("*.ts"), false).is_ok());
         let compound = PathBuf::from(format!("{} {}", src.display(), temp.path().display()));
-        assert!(safe_file(&compound).is_ok());
+        assert!(safe_file(&compound, false).is_ok());
         let file = src.join("a.ts");
         std::fs::write(&file, "export {};\n").unwrap();
         std::fs::hard_link(&file, src.join("b.ts")).unwrap();
         assert_eq!(
-            safe_file(&file),
+            safe_file(&file, false),
             Err(TempDenial::new(&file, TempReason::HardLink))
         );
     }

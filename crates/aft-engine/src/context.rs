@@ -1477,6 +1477,8 @@ enum ReadPathPurpose {
     Search(WorkerSearchTool),
     IndexMember(WorkerSearchTool),
     Revision,
+    /// A write location of `delete_file`, which checks for open files itself.
+    Delete,
 }
 
 /// Per-context memo for the configured project root used by containment checks.
@@ -7797,90 +7799,6 @@ impl AppContext {
         self.validate_path_with_artifact_session(req_id, path, None, ReadPathPurpose::File, true)
     }
 
-    /// [`AppContext::validate_write_location`], also returning the identity
-    /// the access policy judged: the canonical parent plus the final
-    /// component as spelled. A caller that holds the parent directory open
-    /// can check that the directory it holds is the one that was judged.
-    pub fn authorize_write_location(
-        &self,
-        req_id: &str,
-        path: &Path,
-    ) -> Result<(PathBuf, PathBuf), crate::protocol::Response> {
-        // Only mutations validate write locations (see `MutationScope`).
-        let _io = crate::bounded_io::enter_mutation();
-        path_access::refuse_by_name(self, req_id, path)?;
-        self.check_unrestored_path(
-            req_id,
-            &crate::path_identity::normalize_path(&self.resolve_relative_path(path)),
-            None,
-            true,
-        )?;
-        let _share = self.admit_write_on_network_share(req_id, path)?;
-        let Some(PathRestrictionContext {
-            raw_root,
-            resolved_root,
-            path_for_resolution,
-        }) = self.path_restriction_context(req_id, path)?
-        else {
-            // Root restriction is off, so the caller's spelling is kept, but a
-            // relative spelling is rooted at the project root (or the working
-            // directory when none is configured): that location
-            // is what gets checked, and the handler must touch the same one
-            // rather than resolve the spelling against the daemon's cwd.
-            let rooted = self.resolve_relative_path(path);
-            let identity = self.check_path_access(
-                req_id,
-                path,
-                &rooted,
-                None,
-                ReadPathPurpose::File,
-                true,
-                true,
-                None,
-            )?;
-            return Ok((rooted, identity));
-        };
-        let Some(file_name) = path_for_resolution.file_name() else {
-            let location = self.validate_path(req_id, path)?;
-            let identity = crate::policy_path::policy_path(&location);
-            return Ok((location, identity));
-        };
-        let parent = path_for_resolution
-            .parent()
-            .unwrap_or_else(|| Path::new(""));
-        let id = req_id.to_string();
-        let original = path.to_path_buf();
-        let resolved_parent = crate::bounded_io::run(parent, None, move |parent| {
-            Ok(match std::fs::canonicalize(&parent) {
-                Ok(resolved) => Ok(resolved),
-                Err(_) => {
-                    reject_escaping_symlink(&id, &original, &parent, &resolved_root, &raw_root)
-                        .map(|()| resolve_with_existing_ancestors(&parent))
-                }
-            })
-        })
-        .map_err(|error| {
-            crate::protocol::Response::error(
-                req_id,
-                crate::bounded_io::timeout_code(&error),
-                error.to_string(),
-            )
-        })??;
-        let resolved = resolved_parent.join(file_name);
-
-        let identity = self.check_path_access(
-            req_id,
-            path,
-            &resolved,
-            None,
-            ReadPathPurpose::File,
-            true,
-            true,
-            None,
-        )?;
-        Ok((resolved, identity))
-    }
-
     /// Keep the live path policy check when reading at a Git ref, without requiring
     /// the file to exist in today's checkout.
     pub fn validate_revision_read_path(
@@ -8440,15 +8358,20 @@ impl AppContext {
                 owned_artifact,
             )
         };
+        let checks_open_files =
+            cfg!(target_os = "linux") && matches!(purpose, ReadPathPurpose::Delete);
         let implicit_ask = |policy: &crate::access_policy::AccessPolicy| {
             !allow_approval && path_access::needs_grant_under_allow(policy, &purpose)
         };
         let mut policy =
             self.policy_for_saved_path(req_id, operation, &identity, preserve_final, |policy| {
                 let mut restricted;
-                let policy = if implicit_ask(policy) {
+                let policy = if implicit_ask(policy) || checks_open_files {
                     restricted = policy.clone();
-                    restricted.outside = AccessDecision::Ask;
+                    if implicit_ask(policy) {
+                        restricted.outside = AccessDecision::Ask;
+                    }
+                    restricted.delete_checks_open_files = checks_open_files;
                     &restricted
                 } else {
                     policy
@@ -8459,6 +8382,9 @@ impl AppContext {
             })?;
         if implicit_ask(&policy) {
             Arc::make_mut(&mut policy).outside = AccessDecision::Ask;
+        }
+        if checks_open_files {
+            Arc::make_mut(&mut policy).delete_checks_open_files = true;
         }
         path_access::check_read_link_floor(self, req_id, original, &links, &policy)?;
         // A lost thread-local route must not turn a known plugin host into the

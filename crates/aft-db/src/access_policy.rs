@@ -725,6 +725,9 @@ pub struct AccessPolicy {
     /// judge only what no other rule opens: the agent's project, or a file it
     /// has a permission for, can be in the temporary folder too.
     head_temp: bool,
+    /// Admit SQLite files in the temp guards. Only `delete_file` sets this: it
+    /// must then find that no process uses the files before it deletes one.
+    pub delete_checks_open_files: bool,
     /// Native host compatibility roots, not additional shell write roots.
     pub standalone_main_roots: Vec<PathBuf>,
     linked_worktrees: Option<linked_worktree::Project>,
@@ -928,6 +931,7 @@ impl AccessPolicy {
             standalone_managed_temp_roots: Vec::new(),
             standalone_owned_scratch: false,
             head_temp: false,
+            delete_checks_open_files: false,
             standalone_main_roots: Vec::new(),
             linked_worktrees: None,
             project_folders: Vec::new(),
@@ -1234,10 +1238,11 @@ impl AccessPolicy {
                     PATH_ONLY.with(|state| state.set(PathOnly::NeedsFile));
                     return AccessDecision::Deny(AccessDenial::Floor);
                 }
-                let checked = crate::bounded_io::run(path, None, |path| Ok(temp::safe_file(&path)))
-                    .unwrap_or_else(|_| {
-                        Err(temp::TempDenial::new(path, temp::TempReason::Unreadable))
-                    });
+                let admit_sqlite = self.delete_checks_open_files;
+                let checked = crate::bounded_io::run(path, None, move |path| {
+                    Ok(temp::safe_file(&path, admit_sqlite))
+                })
+                .unwrap_or_else(|_| Err(temp::TempDenial::new(path, temp::TempReason::Unreadable)));
                 if let Err(denial) = checked {
                     return AccessDecision::Deny(AccessDenial::UnsafeTemp(denial));
                 }
@@ -1790,8 +1795,9 @@ impl AccessPolicy {
             {
                 let managed = self.standalone_managed_temp_roots.clone();
                 let owned = self.standalone_owned_scratch;
+                let admit_sqlite = self.delete_checks_open_files;
                 let checked = crate::bounded_io::run(path, None, move |path| {
-                    Ok(temp::safe_tree(&path, &managed, owned))
+                    Ok(temp::safe_tree(&path, &managed, owned, admit_sqlite))
                 })
                 .unwrap_or_else(|_| Err(temp::TempDenial::new(path, temp::TempReason::Unreadable)));
                 if let Err(denial) = checked {

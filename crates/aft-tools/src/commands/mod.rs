@@ -55,6 +55,7 @@ pub mod conflicts;
 #[cfg(test)]
 mod data_surface_tests;
 pub mod delete_file;
+pub(crate) mod delete_open_files;
 pub(crate) mod delete_tree;
 #[cfg(test)]
 mod edit_behavior_tests;

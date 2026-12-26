@@ -1324,6 +1324,14 @@ Under the temporary directory, AFT refuses to change SQLite files (including nam
 may be live in another program, another link may be outside the directory, and scratch belongs
 to its owning session. These access checks apply even when no backup is made.
 
+On Linux, this tool deletes a SQLite file there when it finds no process that uses the requested
+files. It looks for processes that have a file of the request open or mapped, work in one of its
+folders, or hold a lock on it. If there is one, the reply names the process. If the check fails or
+takes too long, or the database belongs to a different user, the file is not deleted. The check
+examines a full batch before the first deletion, and each later member again. It cannot see each
+use: Linux hides the open files of other users' processes, and AFT in a container does
+not see the processes outside it.
+
 ```json
 { "files": ["build/cache"], "recursive": true }
 ```
