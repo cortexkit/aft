@@ -1,0 +1,1 @@
+- The release gate can find an older passing train even after newer runs push it off the first page.

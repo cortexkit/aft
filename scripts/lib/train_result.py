@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta, timezone
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -122,20 +123,25 @@ def not_proven(api, repo: str, run_id: int, checks: list[str]) -> str | None:
 def green_trains(repo: str, api, max_age: timedelta | None, now: datetime | None, say):
     """Successful test runs of this repository's train branches, the newest first."""
     now = now or datetime.now(timezone.utc)
-    runs = api(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs"
-               f"?event=push&status=success&per_page={RUNS_PER_PAGE}")["workflow_runs"]
-    for run in sorted(runs, key=lambda run: run["id"], reverse=True):
-        # The filters of the request are repeated here, so an answer that
-        # ignores them can't let another run through.
-        if not (run["event"] == "push" and run["status"] == "completed" and run["conclusion"] == "success"
-                and run["path"].split("@")[0] == WORKFLOW and run["head_branch"].startswith("train/")
-                and run["head_repository"]["full_name"] == repo):
-            continue
-        age = now - datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
-        if max_age is not None and age > max_age:
-            say(f"{label(run)}: finished more than {max_age.total_seconds() / 3600:.0f} hours ago")
-            continue
-        yield run
+    for page in count(1):
+        runs = api(f"repos/{repo}/actions/workflows/{Path(WORKFLOW).name}/runs"
+                   f"?event=push&status=success&per_page={RUNS_PER_PAGE}&page={page}")["workflow_runs"]
+        for run in sorted(runs, key=lambda run: run["id"], reverse=True):
+            # The filters of the request are repeated here, so an answer that
+            # ignores them can't let another run through.
+            if not (run["event"] == "push" and run["status"] == "completed" and run["conclusion"] == "success"
+                    and run["path"].split("@")[0] == WORKFLOW and run["head_branch"].startswith("train/")
+                    and run["head_repository"]["full_name"] == repo):
+                continue
+            age = now - datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+            if max_age is not None and age > max_age:
+                say(f"{label(run)}: finished more than {max_age.total_seconds() / 3600:.0f} hours ago")
+                continue
+            yield run
+        # Live reuse can fall back to running the tests. A delayed release
+        # needs to find proof even after newer runs have filled the first page.
+        if max_age is not None or len(runs) < RUNS_PER_PAGE:
+            return
 
 
 def label(run: dict) -> str:

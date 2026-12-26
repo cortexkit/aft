@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train_result  # noqa: E402
@@ -67,7 +68,10 @@ class GitHub:
         if path.startswith("git/trees/"):
             return self.trees[path.split("/")[-1]]
         if path.startswith("actions/workflows/tests.yml/runs?"):
-            return {"workflow_runs": self.runs}
+            query = parse_qs(path.partition("?")[2])
+            page = int(query.get("page", ["1"])[0])
+            size = int(query["per_page"][0])
+            return {"workflow_runs": self.runs[(page - 1) * size:page * size]}
         run_id, page = int(path.split("/")[2]), int(path.rsplit("page=", 1)[1])
         size = train_result.JOBS_PER_PAGE
         return {"jobs": self.jobs[run_id][(page - 1) * size:page * size]}
@@ -141,6 +145,14 @@ class TrainResultTests(unittest.TestCase):
         self.github.run(1, "train", updated_at="2026-12-24T11:59:00Z")
         self.assert_full_run("more than 24 hours ago")
         self.assertEqual(self.find(max_age=None)["id"], 1)
+
+    def test_a_delayed_release_finds_its_train_on_the_second_page(self):
+        for run_id in range(train_result.RUNS_PER_PAGE + 1, 1, -1):
+            self.github.run(run_id, "main", branch="main")
+        self.github.run(1, "train", updated_at="2026-12-24T11:59:00Z")
+        self.assertIsNone(self.find())
+        self.assertEqual(len(self.github.asked), 1)
+        self.assertEqual(self.find(max_age=None), self.github.runs[-1])
 
     def test_every_required_check_must_have_succeeded_there(self):
         green = {"name": CHECKS[0], "conclusion": "success"}
