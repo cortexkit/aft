@@ -147,7 +147,8 @@ impl Left {
 
 impl BackupStore {
     /// True when undoing `top` would overwrite or delete content that is
-    /// neither what AFT left at the path nor what the undo puts back. An entry
+    /// neither what AFT left at the path nor what the undo puts back, or the
+    /// only copy of a file that AFT moved there. An entry
     /// with no recorded result (AFT stopped before the mutation finished, or an
     /// older version wrote it) says nothing about whose content is there now,
     /// so anything but the restored state itself counts as someone else's.
@@ -175,6 +176,9 @@ impl BackupStore {
         if live == PathFingerprint::Absent {
             return false;
         }
+        if self.deletes_the_only_copy(session, top, &live) {
+            return true;
+        }
         // `Other` names no particular content, so it never proves a match.
         let known = live != PathFingerprint::Other;
         if known && top.post_state.as_ref() == Some(&live) {
@@ -199,8 +203,9 @@ impl BackupStore {
         entry: &BackupEntry,
         restoring: &[PathBuf],
     ) -> PathFingerprint {
-        let Some(target) = &entry.link_to else {
-            return PathFingerprint::of_entry(entry);
+        let target = match &entry.link_to {
+            Some(target) if entry.kind == BackupEntryKind::HardLink => target,
+            _ => return PathFingerprint::of_entry(entry),
         };
         if !restoring.contains(target) {
             return PathFingerprint::of_path(target);

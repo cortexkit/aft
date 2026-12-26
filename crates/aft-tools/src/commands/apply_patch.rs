@@ -460,6 +460,7 @@ fn snapshot_for_write_once(
     path: &Path,
     op_id: &str,
     existed: bool,
+    moved_from: Option<&Path>,
     description: &str,
     backed_paths: &mut HashSet<PathBuf>,
 ) -> Result<bool, String> {
@@ -472,11 +473,15 @@ fn snapshot_for_write_once(
             .map(|_| ())
             .map_err(|error| error.to_string())
     } else {
-        ctx.backup()
-            .lock()
-            .snapshot_op_tombstone(req.session(), op_id, path, description)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        let mut backup = ctx.backup().lock();
+        match moved_from {
+            Some(source) => {
+                backup.snapshot_move_destination(req.session(), op_id, path, source, description)
+            }
+            None => backup.snapshot_op_tombstone(req.session(), op_id, path, description),
+        }
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }?;
     backed_paths.insert(path.to_path_buf());
     Ok(true)
@@ -517,7 +522,16 @@ fn write_patched_file(
     };
 
     let snapshot_taken = crate::backup::with_expected_content(content.as_bytes(), || {
-        snapshot_for_write_once(req, ctx, path, op_id, existed, description, backed_paths)
+        snapshot_for_write_once(
+            req,
+            ctx,
+            path,
+            op_id,
+            existed,
+            moved_from,
+            description,
+            backed_paths,
+        )
     })?;
     if let Err(error) = ensure_parent_dirs(path) {
         if snapshot_taken {
@@ -1082,6 +1096,7 @@ fn apply_move_update(
             source,
             op_id,
             true,
+            None,
             "patch: case-only move source backup",
             backed_paths,
         )?;

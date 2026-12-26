@@ -25,6 +25,7 @@ pub mod keys;
 mod locks;
 use locks::*;
 pub mod latency;
+mod moves;
 pub mod namespace;
 pub(crate) use namespace::request_harness_segment;
 use namespace::request_session;
@@ -330,7 +331,8 @@ pub struct BackupEntry {
     /// the undo overwrote it (restore it with `aft_safety restore`).
     pub external_change_checkpoint: Option<String>,
     /// For a [`BackupEntryKind::HardLink`] entry: the key of the entry in the
-    /// same operation that carries the shared content; undo links to it.
+    /// same operation that carries the shared content; undo links to it. For a
+    /// tombstone: the key of the file that the operation moved here.
     pub link_to: Option<PathBuf>,
     /// For a content entry of a hard-linked file that also had links outside
     /// the deleted tree: undo can restore the content, but only as an
@@ -1542,48 +1544,6 @@ impl BackupStore {
         let _disk_lock = self.begin_snapshot(session, &key)?;
         let (id, order) = self.next_id_and_order();
         let entry = backup_entry_from_capture(capture, id.clone(), order, description, op_id);
-
-        self.persist_new_entry_locked(session, &key, entry)?;
-        self.touch_session(session);
-
-        Ok(Some(id))
-    }
-
-    /// Record that `path` was created by the operation and should be removed
-    /// if that operation is undone. No file content is captured.
-    pub fn snapshot_op_tombstone(
-        &mut self,
-        session: &str,
-        op_id: &str,
-        path: &Path,
-        description: &str,
-    ) -> Result<Option<String>, AftError> {
-        let session = &*request_session(session)?;
-        if !self.prepare_snapshot(session, path, Some(op_id), true)? {
-            return Ok(None);
-        }
-        let key = canonicalize_key(path);
-        let _disk_lock = self.begin_snapshot(session, &key)?;
-        let created_dirs = path.parent().map(missing_parent_dirs).unwrap_or_default();
-        let (id, order) = self.next_id_and_order();
-        let entry = BackupEntry {
-            backup_id: id.clone(),
-            content: BackupContent::Captured(Arc::from([])),
-            timestamp: current_timestamp(),
-            order,
-            description: description.to_string(),
-            op_id: Some(op_id.to_string()),
-            kind: BackupEntryKind::Tombstone,
-            mode: None,
-            link_target: None,
-            created_dirs,
-            post_state: None,
-            external_change_before: false,
-            external_change_checkpoint: None,
-            link_to: None,
-            hardlink_detached: false,
-            imported_guard: None,
-        };
 
         self.persist_new_entry_locked(session, &key, entry)?;
         self.touch_session(session);
