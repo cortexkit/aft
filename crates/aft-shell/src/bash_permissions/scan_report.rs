@@ -9,7 +9,8 @@
 //! function here does nothing, and none of them returns anything the scanner
 //! decides on, so the scan before `bash` and the scan of a report are the same.
 //!
-//! [`places_of`] listens to a scan that does ask a person, for the places alone.
+//! [`places_of`] and [`unreadable_part_of`] listen to a scan that does ask a
+//! person, for the places or the unreadable part alone.
 //!
 //! The one way a report acts on the scan is its time limit: [`checkpoint`]
 //! ends the scan by unwinding, and [`scan`] catches that.
@@ -144,6 +145,8 @@ thread_local! {
     static COLLECTOR: RefCell<Option<Collector>> = const { RefCell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static PLACES: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
+    /// The outer `Option` is empty when nobody listens.
+    static UNREADABLE_PART: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
 }
 
 /// Run `scan`, a scan that asks a person, and also return the places that it
@@ -167,6 +170,38 @@ fn note_place(path: &Path) {
             places.push(path.to_owned());
         }
     });
+}
+
+/// Run `scan`, a scan that asks a person, and also return the first part of
+/// the line that it can't read. `None` when it read the whole line, or can't
+/// say which part is to blame.
+pub fn unreadable_part_of<T>(scan: impl FnOnce() -> T) -> (T, Option<String>) {
+    let _restore = RestorePart(UNREADABLE_PART.replace(Some(None)));
+    let result = scan();
+    (result, UNREADABLE_PART.take().flatten())
+}
+
+struct RestorePart(Option<Option<String>>);
+
+impl Drop for RestorePart {
+    fn drop(&mut self) {
+        UNREADABLE_PART.set(self.0.take());
+    }
+}
+
+fn note_unreadable_part(text: &str) {
+    UNREADABLE_PART.with_borrow_mut(|part| {
+        if let Some(part @ None) = part {
+            *part = text_of_line(text).map(str::to_owned);
+        }
+    });
+}
+
+/// `text` without the word that stands for a launcher's input, which isn't in
+/// the line. `None` when nothing else is left.
+fn text_of_line(text: &str) -> Option<&str> {
+    Some(indirect::without_input_word(text.trim()))
+        .filter(|text| !text.is_empty() && !indirect::is_input_word(text))
 }
 
 /// The payload that unwinds a scan which a report ends.
@@ -339,6 +374,9 @@ fn stop() -> ! {
 
 /// Note why the scan can't read `text`, or some part of the line.
 pub(super) fn note(reason: Reason, text: Option<&str>) {
+    if let Some(text) = text {
+        note_unreadable_part(text);
+    }
     with(|report| report.note(reason, text));
 }
 
@@ -353,6 +391,7 @@ pub(super) fn quietly<T>(read: impl FnOnce() -> T) -> T {
     }
     with(|report| report.quiet = true);
     let _restore = Restore;
+    let _part = RestorePart(UNREADABLE_PART.take());
     read()
 }
 
@@ -401,9 +440,10 @@ pub(super) fn begin_check() {
 /// first problem and passes that on through the enclosing nodes, so only the
 /// first, innermost call counts. Always returns `None`, the check's answer.
 pub(super) fn cannot_read<T>(node: Node<'_>, source: &str) -> Option<T> {
+    let text = &source[node.byte_range()];
+    note_unreadable_part(text);
     with(|report| {
         if !report.explained {
-            let text = &source[node.byte_range()];
             report.note(reason_at(node, source), Some(text));
         }
     });
@@ -695,11 +735,7 @@ impl Collector {
             return;
         }
         self.explained = true;
-        // The word that stands for a launcher's input isn't in the line.
-        let text = text
-            .map(|text| indirect::without_input_word(text.trim()))
-            .filter(|text| !text.is_empty() && !indirect::is_input_word(text))
-            .map(str::to_owned);
+        let text = text.and_then(text_of_line).map(str::to_owned);
         let entry = Unreadable { reason, text };
         if self.unreadable.contains(&entry) {
             return;

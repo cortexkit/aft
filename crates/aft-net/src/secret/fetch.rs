@@ -287,6 +287,17 @@ pub(crate) fn use_current_secret_labels(
             .zip(answers)
             .map(|(label, answer)| {
                 let answer = answer.unwrap_or(crate::secret::UseAnswer::Unavailable);
+                if matches!(&answer, crate::secret::UseAnswer::Failed(fault) if fault.too_many_open())
+                {
+                    return FetchDecision::Refuse(fetch_consent_refusal(
+                        label,
+                        &target.host,
+                        UseError::TooManyOpen,
+                        &observed
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ));
+                }
                 let outcome = crate::secret::outcome_for(label, &answer);
                 if outcome.proceeds() {
                     FetchDecision::Proceed(answer)

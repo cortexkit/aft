@@ -18,7 +18,7 @@
 use super::caller::{CallSession, VerifiedCaller};
 use super::helper::{Connection, Handler};
 use super::known_hosts::{self, put_string, verify_signature, KnownHosts, Reader};
-use super::refusal::{Program, Refusal};
+use super::refusal::{NothingGiven, Program, Refusal};
 use super::statement::SshTarget;
 use super::trusted_binary::{self, FileIdentity, TrustedBinary};
 use crate::sandbox_spawn::SpawnPlan;
@@ -595,10 +595,18 @@ impl State {
                 return Err(Refusal::SecretNotDelivered);
             }
             if !verify_signature(key, data, signature) {
-                failure = Some(SignError::Refusal(Refusal::SecretNotDelivered));
-                return Err(Refusal::SecretNotDelivered);
+                let refusal = Refusal::nothing(Program::Ssh, NothingGiven::SignatureInvalid);
+                failure = Some(SignError::Refusal(refusal));
+                return Err(refusal);
             }
             if let Err(refusal) = deliver(signature) {
+                // The connection doesn't know that it carried an approved signature.
+                let refusal = match refusal {
+                    Refusal::SecretNotDelivered => {
+                        Refusal::nothing(Program::Ssh, NothingGiven::HandoffFailed)
+                    }
+                    refusal => refusal,
+                };
                 failure = Some(SignError::Refusal(refusal));
                 return Err(refusal);
             }
@@ -614,7 +622,8 @@ impl State {
         }
         result?;
         if !delivered {
-            return Err(SignError::Refusal(Refusal::SecretNotDelivered));
+            let refusal = Refusal::nothing(Program::Ssh, NothingGiven::HandoffFailed);
+            return Err(SignError::Refusal(refusal));
         }
         Ok(())
     }
@@ -1322,8 +1331,35 @@ mod tests {
         let result = bound(&key)
             .test_sign(&signer, &login(), &key, &auth(&key), 0)
             .await;
-        assert_eq!(result, Err(SignError::Refusal(Refusal::SecretNotDelivered)));
+        let Err(SignError::Refusal(refusal)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            refusal.render(),
+            "The signature for this login was not valid, so nothing was sent."
+        );
         assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_signature_that_does_not_reach_ssh_is_no_unreadable_typed_secret() {
+        let (_, key) = test_key(1);
+        let signer = Signer {
+            seed: 1,
+            calls: AtomicUsize::new(0),
+        };
+        let result = bound(&key)
+            .sign(&signer, &login(), &key, &auth(&key), 0, &mut |_| {
+                Err(Refusal::SecretNotDelivered)
+            })
+            .await;
+        let Err(SignError::Refusal(refusal)) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(
+            refusal.render(),
+            "AFT could not hand the secret to ssh, so nothing was sent; run the command again."
+        );
     }
 
     #[tokio::test]
@@ -1383,9 +1419,7 @@ mod tests {
             Box::pin(async move {
                 let guard = self.live.read().unwrap();
                 if !*guard {
-                    return Err(Refusal::SecretNotApproved {
-                        program: Program::Ssh,
-                    });
+                    return Err(Refusal::nothing(Program::Ssh, NothingGiven::AskerEnded));
                 }
                 let result = deliver(&test_signature(&test_key(1).0, data));
                 drop(guard);
@@ -1462,9 +1496,10 @@ mod tests {
             .await;
         assert_eq!(
             result,
-            Err(SignError::Refusal(Refusal::SecretNotApproved {
-                program: Program::Ssh
-            }))
+            Err(SignError::Refusal(Refusal::nothing(
+                Program::Ssh,
+                NothingGiven::AskerEnded
+            )))
         );
         assert!(!called);
         reader.set_nonblocking(true).unwrap();

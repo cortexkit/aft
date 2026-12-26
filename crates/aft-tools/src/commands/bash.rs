@@ -210,7 +210,10 @@ fn handle_with_preflight(
             },
         );
         match route {
-            Err(refusal) => return Response::error(&req.id, refusal.code(), refusal.render()),
+            Err(refusal) => {
+                let text = refusal.render_for(crate::local_secret::refusal::Program::Sudo);
+                return Response::error(&req.id, refusal.code(), text);
+            }
             #[cfg(unix)]
             Ok(SudoRoute::Managed(command)) => {
                 return handle_sudo(
@@ -1009,22 +1012,27 @@ fn handle_with_preflight(
     let safe_locale = crate::agent_child_env::bash_launch_locale_is_safe(
         launch_names.as_ref().map(|_| &params.env),
     );
+    let unreadable_part = std::cell::Cell::new(None);
     let scan = || {
         if let Some(asks) = &shares.instead_of_scan {
             return asks.clone();
         }
-        scanner_permission_asks(
-            &params,
-            ctx,
-            analysis_command,
-            analysis_workdir,
-            req.session(),
-            defer_permission_asks,
-            launch_names.as_ref(),
-            safe_locale,
-            may_use_cdpath,
-            scan_shell,
-        )
+        let (asks, part) = crate::bash_permissions::scan_report::unreadable_part_of(|| {
+            scanner_permission_asks(
+                &params,
+                ctx,
+                analysis_command,
+                analysis_workdir,
+                req.session(),
+                defer_permission_asks,
+                launch_names.as_ref(),
+                safe_locale,
+                may_use_cdpath,
+                scan_shell,
+            )
+        });
+        unreadable_part.set(part);
+        asks
     };
     let mut escape_targets = crate::bash_permissions::scan::EscapeTargets::default();
     let mut permission_asks = if list_scanner_checked {
@@ -1063,11 +1071,17 @@ fn handle_with_preflight(
     let scanner_requires_approval = !permission_asks.is_empty()
         && !permissions_granted_cover(&permission_asks, &params.permissions_granted);
     if !defer_permission_asks && scanner_requires_approval {
-        return crate::bash_permissions::permission_required(
-            &req.id,
+        let part = unreadable_part
+            .take()
+            .filter(|_| permission_asks.iter().any(|ask| ask.unreadable));
+        let mut response =
+            crate::bash_permissions::permission_required(&req.id, &params.command, permission_asks);
+        crate::bash_permissions::name_unreadable_part(
+            &mut response,
             &params.command,
-            permission_asks,
+            part.as_deref(),
         );
+        return response;
     }
 
     // Rewrite (cat→read, grep→grep tool, append→edit, …) resolves relative
@@ -1285,8 +1299,11 @@ fn handle_sudo(
     command: crate::local_secret::sudo_shape::SudoCommand,
     eligible: &crate::local_secret::eligibility::EligibleCall,
 ) -> Response {
-    use crate::local_secret::{refusal::Refusal, statement, sudo, sudo_approval};
-    let fail = |refusal: Refusal<'_>| Response::error(&req.id, refusal.code(), refusal.render());
+    use crate::local_secret::refusal::{NothingGiven, Program, Refusal};
+    use crate::local_secret::{statement, sudo, sudo_approval};
+    let fail = |refusal: Refusal<'_>| {
+        Response::error(&req.id, refusal.code(), refusal.render_for(Program::Sudo))
+    };
     if let Err(error) = crate::local_secret::env_names::check_request(&params.env) {
         return fail(error);
     }
@@ -1342,9 +1359,7 @@ fn handle_sudo(
         return fail(Refusal::SecretApprovalUnavailable);
     }
     if crate::local_secret::authorization::for_call(&plan.authorization, &plan.lifetime).is_none() {
-        return fail(Refusal::SecretNotApproved {
-            program: crate::local_secret::refusal::Program::Sudo,
-        });
+        return fail(Refusal::nothing(Program::Sudo, NothingGiven::AskerEnded));
     }
     let Some(grant) = params
         .permissions_granted
@@ -1947,6 +1962,38 @@ mod tests {
                 ..crate::config::Config::default()
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reply_that_asks_names_the_part_it_cannot_read() {
+        use aft_engine::test_bridge::bash_remote::with_spawn_plan_for_test;
+
+        let project = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = spawn_test_context(project.path(), storage.path());
+        ctx.update_config(|config| config.sandbox.profile.head = crate::config::SandboxMode::Off);
+        for (command, unreadable, part) in [
+            ("git status; eval \"$CMD\"", true, json!("eval \"$CMD\"")),
+            ("git status; eval\t\"$CMD\"", true, json!("eval \"$CMD\"")),
+            // Naming the whole command as its own unreadable part helps nobody.
+            ("eval \"$CMD\"", true, json!(null)),
+            ("git status", false, json!(null)),
+        ] {
+            let mut request = spawn_test_request("unreadable-part", command, false);
+            request.params["params"]["permissions_requested"] = json!(true);
+            let response = with_spawn_plan_for_test(
+                crate::sandbox_spawn::SpawnPlan::refused_for_test("unexpected_spawn"),
+                || handle(&request, &ctx),
+            );
+            let asks = response.data["asks"].as_array().unwrap();
+            assert_eq!(
+                asks.iter().any(|ask| ask["unreadable"] == true),
+                unreadable,
+                "{response:?}"
+            );
+            assert_eq!(response.data["unreadable_part"], part, "{command:?}");
+        }
     }
 
     #[cfg(unix)]

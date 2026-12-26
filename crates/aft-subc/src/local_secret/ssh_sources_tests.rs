@@ -7,7 +7,7 @@ use crate::secret::vault::Material;
 use crate::secret::vault::SecretUseTransport;
 use aft_engine::local_secret::approval::{ApprovalFuture, Consent, Context, Result};
 use aft_engine::local_secret::known_hosts::{put_string, Reader};
-use aft_engine::local_secret::refusal::{Program, Refusal};
+use aft_engine::local_secret::refusal::{NothingGiven, Program, Refusal};
 use aft_engine::local_secret::ssh_agent::{Backend, BackendFuture, Identity, Login};
 use aft_engine::local_secret::ssh_sources::{sign_private_for_test as sign_private, *};
 use base64::Engine as _;
@@ -192,12 +192,7 @@ impl Consent for Cards {
             Ok(id)
         })
     }
-    fn read<'a>(
-        &'a self,
-        id: &'a str,
-        _: bool,
-        _: &'a crate::local_secret::card_log::CardLog,
-    ) -> ApprovalFuture<'a, Value> {
+    fn read<'a>(&'a self, id: &'a str, _: bool) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
             let index = id.strip_prefix("el_").unwrap().parse::<usize>().unwrap() - 1;
             Ok(self.answers.lock().unwrap()[index].clone())
@@ -420,7 +415,14 @@ async fn wrong_passphrase_and_replacement_after_listing_deliver_nothing() {
                 Ok(())
             })
             .await;
-        assert_eq!(result, Err(Refusal::SecretNotDelivered));
+        assert_eq!(
+            result.unwrap_err().render(),
+            if replacement {
+                "AFT could not sign with the key file, so nothing was sent."
+            } else {
+                "The key file could not be unlocked, so nothing was sent; the passphrase may be wrong."
+            }
+        );
         assert!(!signed);
         assert_eq!(f.cards.requests.lock().unwrap().len(), 1);
     }
@@ -471,19 +473,20 @@ fn a_typed_passphrase_stays_in_the_card_log_until_ssh_has_its_signature() {
     let unverified = Refusal::SecretCallerUnverified {
         program: Program::Ssh,
     };
+    let not_handed_over = Refusal::nothing(Program::Ssh, NothingGiven::HandoffFailed);
     assert_eq!(file_key_log(correct, || Ok(())), (Ok(()), Vec::new()));
     for (passphrase, delivery, refusal, reason) in [
         (
             b"wrong passphrase".as_slice(),
             Ok(()),
-            Refusal::SecretNotDelivered,
+            Refusal::nothing(Program::Ssh, NothingGiven::KeyFileLocked),
             "source_failed",
         ),
         (correct, Err(unverified), unverified, "process_unverified"),
         (
             correct,
-            Err(Refusal::SecretNotDelivered),
-            Refusal::SecretNotDelivered,
+            Err(not_handed_over),
+            not_handed_over,
             "handoff_failed",
         ),
     ] {
@@ -587,9 +590,7 @@ async fn shared_revocation_fence_rejects_approval_races_and_oversized_commands()
     *f.cards.action.lock().unwrap() = Some(Box::new(move || super::authorization::revoke(&stamp)));
     assert_eq!(
         sign(&f.sources, &login, &public).await,
-        Err(Refusal::SecretNotApproved {
-            program: Program::Ssh
-        })
+        Err(Refusal::nothing(Program::Ssh, NothingGiven::AskerEnded))
     );
     assert_eq!(f.agent.1.load(Ordering::SeqCst), 0);
 }

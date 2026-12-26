@@ -549,6 +549,11 @@ async fn prepare_and_send(
                 rules.push(rule);
                 materials.push(Some(material));
             }
+            crate::secret::UseAnswer::Failed(fault) if fault.too_many_open() => {
+                let mut refusal = Refusal::for_label(Reason::TooManyOpen, label);
+                refusal.unfilled = vec![(label.clone(), Cause::TooManyOpen)];
+                return Err(refusal);
+            }
             crate::secret::UseAnswer::Failed(fault) => {
                 return Err(Refusal::vault_unavailable(label, fault.code()))
             }

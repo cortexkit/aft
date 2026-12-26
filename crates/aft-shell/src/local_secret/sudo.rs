@@ -430,7 +430,7 @@ mod execution {
     use super::*;
     use crate::local_secret::approval::{Approved, Result};
     use crate::local_secret::card_log::{CardEnd, CardLog};
-    use crate::local_secret::refusal::{Program, Refusal};
+    use crate::local_secret::refusal::{NothingGiven, Program, Refusal};
     use crate::secret::vault::Material;
     use std::cell::RefCell;
     use std::fs::File;
@@ -441,6 +441,10 @@ mod execution {
     use std::sync::{Arc, OnceLock};
     use std::task::Poll;
     use std::time::{Duration, Instant};
+
+    fn nothing(reason: NothingGiven) -> Refusal<'static> {
+        Refusal::nothing(Program::Sudo, reason)
+    }
 
     struct Capture {
         done: AtomicBool,
@@ -647,12 +651,7 @@ mod execution {
             }
         }
         let log = handoff.approved.card_log();
-        let not_started = || {
-            let refusal = Refusal::SecretNotApproved {
-                program: Program::Sudo,
-            };
-            Err(log.refused(CardEnd::StartFailed, refusal))
-        };
+        let not_started = || Err(log.refuse(nothing(NothingGiven::SudoNotStarted)));
         if pending() {
             return not_started();
         }
@@ -682,7 +681,7 @@ mod execution {
         let log = handoff.approved.card_log();
         start(handoff, command, workdir, stdout, stderr_output, give_way)
             .map(Some)
-            .map_err(|refusal| log.refused(CardEnd::StartFailed, refusal))
+            .map_err(|refusal| log.refuse(refusal))
     }
 
     fn start(
@@ -697,12 +696,10 @@ mod execution {
             || handoff.argv.first().map(String::as_str)
                 != Some(crate::local_secret::sudo_shape::SUDO_PATH)
         {
-            return Err(Refusal::SecretNotApproved {
-                program: Program::Sudo,
-            });
+            return Err(nothing(NothingGiven::SudoNotStarted));
         }
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|_| Refusal::SecretNotDelivered)?;
+        getrandom::fill(&mut random).map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
         let marker = format!("{:032x}", u128::from_le_bytes(random));
         let executable = std::path::PathBuf::from(&handoff.argv[0]);
         let observer: Arc<dyn ProcessObserver> = Arc::new(SystemObserver);
@@ -741,12 +738,12 @@ mod execution {
         // Lowered before sudo starts: once it runs as root, AFT may no longer
         // change its priority.
         crate::privacy_spawn::install_for_command(&mut cmd, false, give_way, true)
-            .map_err(|_| Refusal::SecretNotDelivered)?;
+            .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
         let mut child = run_async(handoff.approved.spawn_sudo(|| {
             // Includes std's creation of stdin/stderr pipes, not merely fork.
             crate::process_spawn::with_spawn_lock(|held| held.spawn(&mut cmd))
         }))?
-        .map_err(|_| Refusal::SecretNotDelivered)?;
+        .map_err(|_| nothing(NothingGiven::SudoNotStarted))?;
         let pid = child.id();
         #[cfg(test)]
         TEST_DIAGNOSTICS
@@ -764,8 +761,14 @@ mod execution {
                 .insert(pid, writes.clone());
             writes
         };
-        let input = child.stdin.take().ok_or(Refusal::SecretNotDelivered)?;
-        let error = child.stderr.take().ok_or(Refusal::SecretNotDelivered)?;
+        let input = child
+            .stdin
+            .take()
+            .ok_or(nothing(NothingGiven::HandoffFailed))?;
+        let error = child
+            .stderr
+            .take()
+            .ok_or(nothing(NothingGiven::HandoffFailed))?;
         let mut initial_latch = Latch {
             pid,
             start: None,
@@ -815,7 +818,7 @@ mod execution {
                 #[cfg(test)]
                 writes,
             )
-            .map(|refusal| log.refused(CardEnd::of_handoff(&refusal), refusal));
+            .map(|refusal| log.refuse(refusal));
             *capture
                 .refusal
                 .lock()
@@ -842,7 +845,7 @@ mod execution {
         use std::os::fd::AsRawFd;
         let fd = error.as_raw_fd();
         if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Some(Refusal::SecretNotDelivered);
+            return Some(nothing(NothingGiven::HandoffFailed));
         }
         let mut approved = Some(handoff.approved);
         let mut input = Some(input);
@@ -907,11 +910,7 @@ mod execution {
                         let Some(approval) = approved.take() else {
                             // Only a failed process check takes the approval away
                             // before the first prompt.
-                            failure =
-                                Some(log.refused(
-                                    CardEnd::ProcessUnverified,
-                                    Refusal::SecretNotDelivered,
-                                ));
+                            failure = Some(nothing(NothingGiven::SudoUnverified));
                             break;
                         };
                         let delivery = approval.deliver(|password| {
@@ -924,10 +923,7 @@ mod execution {
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .check(observer)
                             {
-                                return Err(log.refused(
-                                    CardEnd::ProcessUnverified,
-                                    Refusal::SecretNotDelivered,
-                                ));
+                                return Err(nothing(NothingGiven::SudoUnverified));
                             }
                             if !password.is_empty() {
                                 handoff.registry.register_local_secret_mask(
@@ -938,14 +934,16 @@ mod execution {
                                 )?;
                             }
                             if capture.draining() {
-                                return Err(
-                                    log.refused(CardEnd::CommandEnded, Refusal::SecretNotDelivered)
-                                );
+                                return Err(log.refused(
+                                    CardEnd::CommandEnded,
+                                    nothing(NothingGiven::HandoffFailed),
+                                ));
                             }
-                            let mut pipe = input.take().ok_or(Refusal::SecretNotDelivered)?;
+                            let failed = nothing(NothingGiven::HandoffFailed);
+                            let mut pipe = input.take().ok_or(failed)?;
                             pipe.write_all(password.expose())
                                 .and_then(|()| pipe.write_all(b"\n"))
-                                .map_err(|_| Refusal::SecretNotDelivered)?;
+                                .map_err(|_| failed)?;
                             log.delivered();
                             #[cfg(test)]
                             writes.fetch_add(1, Ordering::Release);
@@ -1003,7 +1001,13 @@ mod execution {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(_) => {
-                    failure = Some(Refusal::SecretNotDelivered);
+                    // After the first prompt sudo has the password, so the
+                    // command may be running.
+                    failure = Some(nothing(if prompted {
+                        NothingGiven::SudoOutputLost
+                    } else {
+                        NothingGiven::HandoffFailed
+                    }));
                     break;
                 }
             }
@@ -1403,8 +1407,8 @@ mod tests {
         let argv = fake_argv();
         let (launch, _, _root) = handoff(b"tiny", argv.clone());
         assert_eq!(
-            with_handoff(launch, || ()).unwrap_err().code(),
-            "secret_not_approved"
+            with_handoff(launch, || ()).unwrap_err().render(),
+            "sudo did not start, so the command did not run; run the command again."
         );
         assert!(!pending());
         let root = tempfile::tempdir().unwrap();
@@ -1420,7 +1424,7 @@ mod tests {
             spawn("different argv", root.path(), out, err, true)
         })
         .unwrap();
-        assert_eq!(result.unwrap_err().code(), "secret_not_approved");
+        assert_eq!(result.unwrap_err().code(), "sudo_not_started");
         assert!(!pending());
     }
 
@@ -1470,7 +1474,10 @@ mod tests {
                 )
             })
         });
-        assert_eq!(result.unwrap_err().code(), "secret_not_approved");
+        assert_eq!(
+            result.unwrap_err().render(),
+            "The Fonso or worker that asked has ended, so the command did not run."
+        );
         assert!(!marker.exists());
     }
 

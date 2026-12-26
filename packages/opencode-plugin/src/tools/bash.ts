@@ -43,9 +43,9 @@ import {
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
 import { noteMessageTask, withMessageTask } from "../message-calls.js";
-import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
+import { v1UnreadableResource } from "../permissions/unreadable-v1.js";
 import { resolveIsSubagent, resolveSubagentStatus } from "../shared/subagent-detect.js";
 import { v2HostReportsEverySubagentTurn } from "../shared/v2-context.js";
 import type { PluginContext } from "../types.js";
@@ -59,7 +59,7 @@ import {
 } from "./_shared.js";
 import { metadataUpdater } from "./metadata.js";
 import { withHostPermissionGrants } from "./outside-permissions.js";
-import { permissionRuleDenial, runAsk } from "./permissions.js";
+import { runAsk } from "./permissions.js";
 
 const z = tool.schema;
 export const BASH_LOCAL_SECRET_DESCRIPTION =
@@ -160,33 +160,41 @@ async function withPermissionLoop(
   bridgeCall: BridgeCaller,
   options?: BridgeRequestOptions,
 ): ReturnType<BridgeCaller> {
+  let unreadablePart: string | undefined;
   return withBashPermissionLoop({
-    request: (granted) =>
-      bridgeCall(ctx, runtime, "bash", withHostPermissionGrants(params, granted), options),
+    request: async (granted) => {
+      const response = await bridgeCall(
+        ctx,
+        runtime,
+        "bash",
+        withHostPermissionGrants(params, granted),
+        options,
+      );
+      const part = response.unreadable_part;
+      unreadablePart = typeof part === "string" ? part : undefined;
+      return response;
+    },
     approve: async (asks: readonly BashPermissionAsk[]) => {
-      for (const ask of groupBashPermissionAsks(asks)) {
+      const groups = groupBashPermissionAsks(asks);
+      // This can refuse the command, so it comes before the first question.
+      const v1Resource =
+        runtime.hostVersion !== 2 && groups.some((ask) => ask.kind === "bash" && ask.unreadable)
+          ? await v1UnreadableResource(ctx.client, runtime, params.command, unreadablePart)
+          : undefined;
+      for (const ask of groups) {
         const permission = ask.kind === "external_directory" ? "external_directory" : "bash";
         const unreadable = ask.kind === "bash" && ask.unreadable;
-        const runon = params.runon !== undefined;
         // The texts are Bash texts. Without `directories`, the module did not read
         // the line as Bash.
         const texts =
           unreadable &&
           ask.directories &&
-          !runon &&
+          params.runon === undefined &&
           runtime.hostVersion === 2 &&
           resolveBashConfig(ctx.config).match_unreadable_text
             ? unreadableShellPatterns(params.command)
             : [];
         const matchText = texts.length > 0;
-        if (
-          unreadable &&
-          !runon &&
-          runtime.hostVersion !== 2 &&
-          (await v1BashRestrictions(ctx.client, runtime))
-        ) {
-          throw new Error(permissionRuleDenial(permission));
-        }
         // The question for `*` covered these folders. Rules that match the text of
         // the command do not, so the folders need their own request.
         if (matchText && ask.directories?.length) {
@@ -204,12 +212,17 @@ async function withPermissionLoop(
         // deny rules when the working directory is unknown.
         const reasonKey =
           runtime.hostVersion === 2 && ask.kind === "bash" && !unreadable ? "aftReason" : "reason";
+        // Only a rule for all commands allows `*`. Without `*`, a rule such as
+        // `rm *` or `*true` can match each text and skip the prompt.
+        const ownPatterns = matchText
+          ? [...texts, "*"]
+          : unreadable && v1Resource !== undefined
+            ? [v1Resource]
+            : undefined;
         const request = {
           permission,
-          // Only a rule for all commands allows `*`. Without `*`, a rule such as
-          // `rm *` or `*true` can match each text and skip the prompt.
-          patterns: matchText ? [...texts, "*"] : (ask.patterns ?? []),
-          always: matchText ? [] : (ask.always ?? []),
+          patterns: ownPatterns ?? ask.patterns ?? [],
+          always: ownPatterns ? [] : (ask.always ?? []),
           metadata: {
             ...(ask.reason ? { [reasonKey]: ask.reason } : {}),
             // From OpenCode 2.4.4, a managed policy that denies some shell commands
@@ -221,7 +234,7 @@ async function withPermissionLoop(
               : {}),
           },
         };
-        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request, runon) : request));
+        await runAsk(runtime.ask(unreadable ? tagUnreadableCommand(request) : request));
       }
     },
   });

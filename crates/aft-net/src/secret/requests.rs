@@ -82,6 +82,8 @@ pub(crate) enum UseError {
     HostNotReached,
     /// The vault asked for the same approval again after the person allowed it.
     NotReleased,
+    /// Too many of the vault's cards are open, so it asks no more.
+    TooManyOpen,
 }
 }
 
@@ -101,6 +103,7 @@ pub(crate) fn consent_failure_message(label: &str, host: &str, reason: UseError)
     match reason {
         UseError::Declined => line(label, host, Cause::Declined, false),
         UseError::Expired => line(label, host, Cause::Expired, false),
+        UseError::TooManyOpen => line(label, host, Cause::TooManyOpen, false),
         UseError::StillOpen { notice } => line(label, host, Cause::Open { notice }, false),
         UseError::Cancelled => format!("secret {label}: the request for {host} was cancelled; the request was not sent"),
         _ => format!("secret {label}: the approval request for {host} could not be filed; the request was not sent"),

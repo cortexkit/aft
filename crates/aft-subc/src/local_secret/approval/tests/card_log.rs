@@ -1,4 +1,5 @@
-//! The log line for each way in which an asked card gives the command nothing.
+//! What the command reads and what the log says for each way in which an asked
+//! card gives the command nothing.
 
 use super::*;
 use crate::logging::capture_log_lines;
@@ -45,6 +46,18 @@ fn asked(program: Program, prepare: impl FnOnce(&mut Fixture)) -> (Result<()>, V
     })
 }
 
+const ASKER_ENDED: &str = "The Fonso or worker that asked has ended, so nothing was sent.";
+
+/// `sentence` is as ssh and Git say it; a sudo command "did not run" instead.
+fn assert_reads(result: Result<()>, program: Program, sentence: &str) {
+    let expected = if program == Program::Sudo {
+        sentence.replace("so nothing was sent", "so the command did not run")
+    } else {
+        sentence.to_owned()
+    };
+    assert_eq!(result.unwrap_err().render(), expected);
+}
+
 fn cards(lines: &[String]) -> Vec<&String> {
     lines
         .iter()
@@ -85,9 +98,9 @@ impl Consent for Changed {
     ) -> ApprovalFuture<'a, String> {
         self.0.request(params, key)
     }
-    fn read<'a>(&'a self, id: &'a str, first: bool, log: &'a CardLog) -> ApprovalFuture<'a, Value> {
+    fn read<'a>(&'a self, id: &'a str, first: bool) -> ApprovalFuture<'a, Value> {
         Box::pin(async move {
-            let mut record = self.0.read(id, first, log).await?;
+            let mut record = self.0.read(id, first).await?;
             (self.1)(&mut record);
             Ok(record)
         })
@@ -145,6 +158,13 @@ impl AfterApproval {
                 token: Material::new(b"fake-token".to_vec()),
             })
             .unwrap();
+        f.vault
+            .deposit(Record::Ssh {
+                target: target(),
+                credential_id: "signing:fake-key".into(),
+                signature: Material::new(b"signature".to_vec()),
+            })
+            .unwrap();
         f.broker.vault = Arc::new(Self {
             vault: f.vault.clone(),
             calls: AtomicUsize::new(0),
@@ -197,8 +217,18 @@ fn a_withdrawn_card_is_logged() {
                 record["state"] = json!("withdrawn")
             }));
         });
-        assert_eq!(result, Err(Refusal::SecretCardLost));
-        assert_line(&lines, program, "withdrawn", "secret_card_lost", "el_1");
+        assert_reads(
+            result,
+            program,
+            "The approval card was withdrawn, so nothing was sent.",
+        );
+        assert_line(
+            &lines,
+            program,
+            "withdrawn",
+            "secret_card_withdrawn",
+            "el_1",
+        );
     }
 }
 
@@ -209,7 +239,13 @@ fn an_expired_card_is_logged() {
             deposit_sudo(f);
             *f.cards.mode.lock().unwrap() = "expired".into();
         });
-        assert_eq!(result, Err(expired(program)));
+        // The fake vault keeps its card for sudo open for one minute.
+        let open_ms = if program == Program::Sudo {
+            60_000
+        } else {
+            CARD_OPEN_MS
+        };
+        assert_eq!(result, Err(expired(program, open_ms)));
         assert_line(
             &lines,
             program,
@@ -222,6 +258,8 @@ fn an_expired_card_is_logged() {
 
 #[test]
 fn an_unreadable_or_unknown_answer_is_logged() {
+    const UNREADABLE_ANSWER: &str =
+        "AFT could not understand the card's answer, so nothing was sent; run the command again.";
     let changes: [fn(&mut Value); 4] = [
         |record| record["kind"] = json!("fake-password"),
         |record| record["state"] = json!("fake-password"),
@@ -233,30 +271,29 @@ fn an_unreadable_or_unknown_answer_is_logged() {
             let (result, lines) = asked(program, |f| {
                 f.broker.consent = Arc::new(Changed(f.cards.clone(), change));
             });
-            assert_eq!(result, Err(unavailable()));
+            assert_reads(result, program, UNREADABLE_ANSWER);
             assert_line(
                 &lines,
                 program,
                 "answer_invalid",
-                "secret_approval_unavailable",
+                "secret_answer_invalid",
                 "el_1",
             );
         }
     }
-    // The vault's own card carries the answer in another member. AFT tells the
-    // command "declined" here, so only the log shows that nobody declined.
+    // The vault's own card carries the answer in another member.
     let (result, lines) = asked(Program::Sudo, |f| {
         deposit_sudo(f);
         f.broker.consent = Arc::new(Changed(f.cards.clone(), |record| {
             record["secret_use_answer"]["items"][0]["decision"] = json!("fake-password")
         }));
     });
-    assert_eq!(result, Err(not_approved(Program::Sudo)));
+    assert_reads(result, Program::Sudo, UNREADABLE_ANSWER);
     assert_line(
         &lines,
         Program::Sudo,
         "answer_invalid",
-        "secret_not_approved",
+        "secret_answer_invalid",
         "el_1",
     );
 }
@@ -268,42 +305,44 @@ fn each_failed_read_of_a_card_is_logged_with_its_own_reason() {
         message: "fake-password".into(),
     };
     let answered = super::super::super::sealed_text::fixtures::fixture_record;
+    let not_deleted = "The approval service did not confirm that it deleted the answer, so nothing was sent; run the command again.";
+    let not_shown = "The approval service could not show AFT the card's answer, so nothing was sent; run the command again.";
     let cases = [
         (
             vec![Ok(answered()), Err(refused())],
-            Refusal::SecretCardLost,
+            not_deleted,
             "answer_not_released",
-            "secret_card_lost",
+            "secret_answer_not_deleted",
         ),
         (
             vec![
                 Ok(answered()),
                 Err(ConsentError::Unavailable("fake-password".into())),
             ],
-            Refusal::SecretCardLost,
+            not_deleted,
             "answer_not_released",
-            "secret_card_lost",
+            "secret_answer_not_deleted",
         ),
         (
             vec![Err(refused())],
-            Refusal::SecretCardLost,
+            not_shown,
             "card_unreadable",
-            "secret_card_lost",
+            "secret_card_unreadable",
         ),
         (
             vec![Err(ConsentError::Unavailable("fake-password".into()))],
-            Refusal::SecretCardLost,
+            "The approval card closed before an answer (AFT stopped or lost its connection); run the command again.",
             "route_closed",
             "secret_card_lost",
         ),
         (
             vec![Err(ConsentError::ScopeGone("fake-password".into()))],
-            not_approved(Program::Sudo),
+            ASKER_ENDED,
             "scope_ended",
-            "secret_not_approved",
+            "secret_asker_ended",
         ),
     ];
-    for (reads, refusal, reason, code) in cases {
+    for (reads, sentence, reason, code) in cases {
         // Without a saved password, sudo's card asks the person to type it.
         let (result, lines) = asked(Program::Sudo, |f| {
             let mut answers = vec![Ok(json!({"elicitation_id": "el_1"}))];
@@ -311,7 +350,7 @@ fn each_failed_read_of_a_card_is_logged_with_its_own_reason() {
             answers.push(Ok(json!({})));
             service(f, answers);
         });
-        assert_eq!(result, Err(refusal));
+        assert_reads(result, Program::Sudo, sentence);
         assert_line(&lines, Program::Sudo, reason, code, "el_1");
     }
 }
@@ -336,14 +375,8 @@ fn a_scope_that_ended_is_logged_before_and_after_the_answer() {
             deposit_sudo(f);
             *f.cards.mode.lock().unwrap() = "revoke".into();
         });
-        assert_eq!(result, Err(not_approved(program)));
-        assert_line(
-            &lines,
-            program,
-            "scope_ended",
-            "secret_not_approved",
-            "el_1",
-        );
+        assert_reads(result, program, ASKER_ENDED);
+        assert_line(&lines, program, "scope_ended", "secret_asker_ended", "el_1");
     }
     let (result, lines) = logged(|| async {
         let f = fixture();
@@ -351,12 +384,12 @@ fn a_scope_that_ended_is_logged_before_and_after_the_answer() {
         f.scope.revoke();
         hand_over(approved).await
     });
-    assert_eq!(result, Err(not_approved(Program::Ssh)));
+    assert_reads(result, Program::Ssh, ASKER_ENDED);
     assert_line(
         &lines,
         Program::Ssh,
         "scope_ended",
-        "secret_not_approved",
+        "secret_asker_ended",
         "el_1",
     );
 }
@@ -381,36 +414,93 @@ fn a_closed_route_is_logged() {
 
 #[test]
 fn a_vault_that_does_not_give_an_approved_secret_is_logged() {
-    for (program, result, code) in [
+    let refused = "The vault did not give the approved secret, so nothing was sent.";
+    let silent =
+        "The vault did not answer after the approval, so nothing was sent; try again later.";
+    let replies: [(fn() -> Reply, _, _, _); 5] = [
         (
-            Program::Sudo,
-            Err(not_approved(Program::Sudo)),
-            "secret_not_approved",
-        ),
-        (Program::Git, Ok(()), "none"),
-    ] {
-        let (actual, lines) = asked(program, |f| {
-            AfterApproval::install(f, || {
+            || {
                 Ok(Zeroizing::new(
                     br#"{"error":{"code":"not_found","class":"permanent"}}"#.to_vec(),
                 ))
-            })
-        });
-        assert_eq!(actual, result);
-        assert_line(&lines, program, "vault_refused", code, "el_1");
-
-        let (actual, lines) = asked(program, |f| {
-            AfterApproval::install(f, || Err("fake-password".into()))
-        });
-        assert_eq!(actual, Err(unavailable()));
-        assert_line(
-            &lines,
-            program,
+            },
+            refused,
+            "vault_refused",
+            "secret_vault_refused",
+        ),
+        (
+            || {
+                Ok(Zeroizing::new(
+                    br#"{"error":{"code":"later_code","class":"permanent"}}"#.to_vec(),
+                ))
+            },
+            refused,
+            "vault_refused",
+            "secret_vault_refused",
+        ),
+        (
+            || Ok(Zeroizing::new(b"fake-password".to_vec())),
+            refused,
+            "vault_refused",
+            "secret_vault_refused",
+        ),
+        (
+            || Err("fake-password".into()),
+            silent,
             "vault_unreachable",
-            "secret_approval_unavailable",
-            "el_1",
-        );
+            "secret_vault_silent",
+        ),
+        (
+            || Err("secret.use route unavailable".into()),
+            silent,
+            "vault_unreachable",
+            "secret_vault_silent",
+        ),
+    ];
+    for program in PROGRAMS {
+        for (reply, sentence, reason, code) in replies {
+            let (actual, lines) = logged(|| async move {
+                let mut f = fixture();
+                AfterApproval::install(&mut f, reply);
+                if program != Program::Ssh {
+                    return ask(&f, program).await;
+                }
+                let mut request = ssh();
+                request.source = SshKey::Vault {
+                    credential_id: "signing:fake-key".into(),
+                };
+                hand_over(f.broker.ssh_sign(request).await?).await
+            });
+            assert_reads(actual, program, sentence);
+            assert_line(&lines, program, reason, code, "el_1");
+        }
     }
+}
+
+#[test]
+fn a_saved_password_that_sudo_cannot_read_blames_no_typed_text() {
+    let (result, lines) = asked(Program::Sudo, |f| {
+        f.vault
+            .deposit(Record::Sudo {
+                target: SudoTarget {
+                    user: "root".into(),
+                },
+                password: Material::new(b"fake-password\n".to_vec()),
+            })
+            .unwrap();
+    });
+    assert_reads(
+        result,
+        Program::Sudo,
+        "The saved sudo password is too long or holds a line break, so nothing was sent.",
+    );
+    assert_line(
+        &lines,
+        Program::Sudo,
+        "typed_text_unusable",
+        "sudo_password_unusable",
+        "el_1",
+    );
 }
 
 #[test]
@@ -418,8 +508,52 @@ fn a_credential_helper_without_a_login_is_logged() {
     let (result, lines) = asked(Program::Git, |f| {
         f.sources.empty.store(true, Ordering::SeqCst)
     });
-    assert_eq!(result, Ok(()));
+    let no_login = "Git's credential helper has no login for this site, so nothing was sent.";
+    assert_reads(result, Program::Git, no_login);
     assert_line(&lines, Program::Git, "source_failed", "none", "el_1");
+
+    // A vault that can't be reached either isn't what the person said yes to.
+    let (result, _) = asked(Program::Git, |f| {
+        f.sources.empty.store(true, Ordering::SeqCst);
+        f.broker.vault = Arc::new(AfterApproval {
+            vault: f.vault.clone(),
+            calls: AtomicUsize::new(1),
+            reply: || Err("fake-password".into()),
+        });
+    });
+    assert_reads(result, Program::Git, no_login);
+}
+
+#[test]
+fn an_ssh_agent_that_gives_no_signature_is_logged() {
+    struct Silent;
+    impl SshSigner for Silent {
+        fn agent_sign<'a>(&'a self, _: &'a [u8], _: &'a [u8]) -> ApprovalFuture<'a, Material> {
+            Box::pin(async { Err(Refusal::SecretNotDelivered) })
+        }
+        fn file_sign<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [u8],
+            _: &'a [u8],
+            _: Material,
+        ) -> ApprovalFuture<'a, Material> {
+            unreachable!("the key is in the agent")
+        }
+    }
+    let (result, lines) = asked(Program::Ssh, |f| f.broker.signer = Arc::new(Silent));
+    assert_reads(
+        result,
+        Program::Ssh,
+        "The user's ssh agent gave no signature, so nothing was sent.",
+    );
+    assert_line(
+        &lines,
+        Program::Ssh,
+        "source_failed",
+        "ssh_agent_gave_nothing",
+        "el_1",
+    );
 }
 
 #[test]
@@ -452,12 +586,16 @@ fn a_card_that_could_not_be_filed_or_stored_is_logged() {
         };
         tokio::join!(ask(&f, Program::Ssh), fail_storing).0
     });
-    assert_eq!(result, Err(unavailable()));
+    assert_reads(
+        result,
+        Program::Ssh,
+        "AFT could not save the approval, so nothing was sent; run the command again.",
+    );
     assert_line(
         &lines,
         Program::Ssh,
         "storage_failed",
-        "secret_approval_unavailable",
+        "secret_approval_not_saved",
         "el_1",
     );
 }

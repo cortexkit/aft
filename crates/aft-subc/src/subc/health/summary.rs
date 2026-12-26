@@ -47,7 +47,7 @@ impl Reason {
             Self::FirstHealthCheck => "Code Tools works, but its first health check isn't ready. Look again in a few minutes.",
             Self::BusyHealthCheck => "Code Tools works, but is too busy to check itself. Look again in a few minutes.",
             Self::SettingsFileUnread => "Code Tools can't use its settings file, so it works with the standard settings and may apply stricter limits. See why: `ck health aft --verbose`",
-            Self::SettingsEntriesSkipped => "Code Tools can still work with the settings it could recover. See the details: `ck health aft --verbose`",
+            Self::SettingsEntriesSkipped => "Code Tools leaves out some settings in its file because it can't use them. The rest works. See which ones: `ck health aft --verbose`",
             Self::GitHubBotsUnavailable => "Agents can't write on GitHub as your bot at the moment, because Service Connections can't confirm the bot. Other Code Tools features are unaffected.",
             Self::SettingsApprovalPending => "New settings for Code Tools wait for your approval. Until then it works with the ones you approved last.",
             Self::MeaningNeedsModel => "Search by meaning is off because its model isn't installed (1.2 GB). Text search works. Download it: `ck synapse models download qwen3-embedding-0.6b`",

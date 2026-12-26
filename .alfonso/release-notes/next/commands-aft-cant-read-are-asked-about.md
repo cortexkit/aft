@@ -1,0 +1,2 @@
+- In OpenCode 1, a command that AFT can't read is asked about when you have a "deny" or "ask" rule for shell commands. Before, AFT refused it and blamed your rules. Where OpenCode 1 can't ask, because another rule allows everything, AFT says which part it can't read, and a rule for `unreadable *` gives you the question.
+- Commands for a build server follow the same rules as local ones when AFT can't read them. In OpenCode 1 they ran without a question even if you had a "deny" rule; in OpenCode 2 they no longer ask when you have only "allow" rules (from OpenCode 2.4.4).
