@@ -67,6 +67,19 @@ pub(crate) fn relative_to_root(root: &Path, path: &Path) -> PathBuf {
 }
 
 impl PathFilters {
+    /// Match an explicit include without opening the candidate or treating an
+    /// empty include as a match. Closed paths may only be checked by name.
+    #[doc(hidden)]
+    pub fn matches_include_name(&self, root: &Path, path: &Path) -> bool {
+        self.includes.as_ref().is_some_and(|includes| {
+            let relative = relative_to_root(
+                &lexical_normalize(self.filter_root.as_deref().unwrap_or(root)),
+                &lexical_normalize(path),
+            );
+            includes.is_match(to_glob_path(&relative))
+        })
+    }
+
     /// Resolve include/exclude globs against the caller's scope, not the
     /// repository whose index supplied the candidates.
     #[doc(hidden)]

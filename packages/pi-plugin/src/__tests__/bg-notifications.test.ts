@@ -137,6 +137,7 @@ describe("Pi background notifications", () => {
         task_id: "bash-queued",
         elapsed_ms: 3_002_000,
         remote_timing: { phase: "queued" },
+        waiting_for_server: true,
       },
       {
         ...local,
@@ -149,6 +150,9 @@ describe("Pi background notifications", () => {
       "- bash-queued still running after 50m 2s (queued the whole time): cargo test",
       "- bash-remote still running after 60m 2s (queued 58m 45s, then running 1m 17s): cargo test",
     ]);
+    const note = "Waiting in line doesn't use up the job's time limit.";
+    expect(text.split("\n")).toContain(note);
+    expect(formatLongRunningReminder([{ ...local, remote_timing: { phase: "queued" } }])).not.toContain(note);
   });
 
   test("a Shells stop names the person on the completion line", () => {

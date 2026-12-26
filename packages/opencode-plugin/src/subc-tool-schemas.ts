@@ -175,7 +175,7 @@ function catalogBashParts(
 ): DescriptionParts {
   const { compress, background } = resolveBashConfig(ctx.config);
   return bashDescriptionParts(
-    { compress, background, role, remoteRuns },
+    { compress, background, role, remoteRuns, catalogAwaitedWork: role === "worker" },
     ctx.config.secrets?.local?.enabled ? BASH_LOCAL_SECRET_DESCRIPTION : undefined,
   );
 }

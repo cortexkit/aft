@@ -16,6 +16,7 @@ from "ran but partial":
   response will name the gap with one or more of:
   - `pending_files`, `unchecked_files`, `walk_truncated` — files the tool didn't get to
   - `skipped_files: [{file, reason}]` — files intentionally skipped (parse error, unsupported language)
+  - In `glob` and `grep`, AFT counts the files and folders it keeps closed. It names a closed path only if you named it or its name matched the glob pattern or grep `include`. If the walk stopped early, the count is a lower bound.
   - `scope_warnings`, `no_files_matched_scope` — paths/globs that resolved to zero files
 - **Side-effect skips** — when the main work succeeded but a non-essential post-step was
   skipped, the response carries a `<step>_skipped_reason`. Approved values:
@@ -335,6 +336,10 @@ Runner heads and daemon-stamped workers are offered `escape_sandbox` on macOS, L
 On macOS and Linux, `bash` refuses `pkill`, `killall` and `kill` commands that would end far more programs than meant, before anything runs, with code `unsafe_kill_refused`: a pattern with fewer than three literal characters, every program of the user, or, on macOS, a `pkill` option after the first pattern. The check applies to every session and to `escape_sandbox`, but not to `runon` jobs or PowerShell.
 
 For calls admitted under the `worker` catalog preset, AFT sets `NEXTEST_TEST_THREADS` and `RUST_TEST_THREADS` for local bash children only when the private budget file `../.cargo/alfonso-test-threads` exists and contains a decimal integer from 1 through 256 followed by a newline. If the file is missing, unreadable, or invalid, AFT injects neither variable. Existing inherited or per-call values take precedence, and shell command prefixes still override them; head sessions and unscoped plugin worker flags receive no injected budget, and exec-remote requests never carry these variables.
+
+When Agent Coordination offers `awaited-work/v1`, the worker catalog says: “One that runs long moves to the background, and its result reaches you when it ends, even after you end your turn.” If a background command's wake could not be registered, the reply says: “Its end won't wake you. Wait for it with bash_watch before you report.”
+
+A build-server job's time limit can't be changed. It counts from the job's start; waiting for a free server doesn't use it up.
 
 **Command environment:**
 

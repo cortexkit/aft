@@ -18,7 +18,7 @@ impl BashTestDeadline {
 pub(in crate::subc) struct BashTimingForTest {
     pub(super) commit_time: Instant,
     pub(super) capture_wait: Option<Duration>,
-    pub(super) capture_registered: tokio::sync::Notify,
+    pub(in crate::subc) capture_registered: tokio::sync::Notify,
     pub(super) startup: BashTestDeadline,
     pub(super) inline_settle: BashTestDeadline,
     pub(in crate::subc) reply: BashTestDeadline,

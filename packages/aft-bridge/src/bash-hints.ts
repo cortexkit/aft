@@ -37,6 +37,7 @@ interface BashDescriptionOptions {
   remoteRuns?: boolean;
   powershell?: boolean;
   role?: WatchCallerRole;
+  catalogAwaitedWork?: boolean;
   search?: boolean;
   grep?: boolean;
   read?: boolean;
@@ -60,21 +61,39 @@ export function bashDescriptionParts(
   const foreground: DescriptionPart[] = ["Commands run in the foreground and return inline."];
   if (options.background) {
     const worker = options.role === "worker";
+    const workerHandoff = " One that runs long moves to the background as a task that never wakes you.";
     foreground.push(
       worker
-        ? " One that runs long moves to the background as a task that never wakes you."
+        ? options.catalogAwaitedWork
+          ? {
+              needs_capability: "awaited-work/v1",
+              parts: [
+                " One that runs long moves to the background, and its result reaches you when it ends, even after you end your turn.",
+              ],
+              else: [workerHandoff],
+            }
+          : workerHandoff
         : " One that runs long moves to the background, and a completion reminder arrives when it exits.",
       " Use wait: true when you need the result before doing anything else.",
       " Use background: true only when you have other work to do meanwhile",
     );
     if (worker) {
+      const waitAdvice = needsTools("bash_watch", [
+        ", then wait on it with ",
+        toolName("bash_watch"),
+        " before you report",
+        needsTools("bash_status", ["; never poll ", toolName("bash_status"), " in a loop"]),
+      ]);
       foreground.push(
-        needsTools("bash_watch", [
-          ", then wait on it with ",
-          toolName("bash_watch"),
-          " before you report",
-          needsTools("bash_status", ["; never poll ", toolName("bash_status"), " in a loop"]),
-        ]),
+        options.catalogAwaitedWork
+          ? {
+              needs_capability: "awaited-work/v1",
+              parts: [
+                needsTools("bash_status", ["; never poll ", toolName("bash_status"), " in a loop"]),
+              ],
+              else: [waitAdvice],
+            }
+          : waitAdvice,
       );
     }
     foreground.push(".");

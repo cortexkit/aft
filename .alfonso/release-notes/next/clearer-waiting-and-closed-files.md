@@ -1,0 +1,1 @@
+Workers can see whether a background command will wake them when it finishes, and build-server reminders explain that time spent waiting for a machine doesn't count against the job's limit. Glob and grep now count the files and folders AFT keeps closed without naming unrelated paths. The Mac build server's memory refusal now explains that every Mac job gets the same machine.

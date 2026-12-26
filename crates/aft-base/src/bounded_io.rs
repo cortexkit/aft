@@ -777,7 +777,7 @@ pub(crate) fn disclose_large_read_skips(response: &mut Response) {
             }
         }
     }
-    if files.is_empty() {
+    if files.is_empty() && response.data.get("closed_paths_left_out").is_none() {
         return;
     }
     let total = files.len();
@@ -848,6 +848,29 @@ fn skipped_files_text(data: &serde_json::Value) -> String {
         .map(|(reason, names)| format!("{reason}\n{}", names.join("\n")))
         .collect::<Vec<_>>()
         .join("\n\n");
+    let closed = &data["closed_paths_left_out"];
+    if let Some(count) = closed["count"].as_u64().filter(|count| *count > 0) {
+        let prefix = if closed["at_least"] == true {
+            "At least "
+        } else {
+            ""
+        };
+        let what = if count == 1 {
+            "1 file or folder that AFT keeps closed was left out."
+        } else {
+            "files and folders that AFT keeps closed were left out."
+        };
+        let note = if count == 1 {
+            format!("{prefix}{what}")
+        } else {
+            format!("{prefix}{count} {what}")
+        };
+        gap = if gap.is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{gap}")
+        };
+    }
     let trailer =
         crate::ndjson_text::build_ndjson_text("", data, Some("payload.skipped_files"), false);
     if !trailer.is_empty() {

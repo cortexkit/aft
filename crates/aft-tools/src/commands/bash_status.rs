@@ -590,7 +590,7 @@ fn timeout_extension_error(
         ExtendHardKillError::NotRunning => {
             "Cannot extend the timeout: the task is no longer running."
         }
-        ExtendHardKillError::Remote => "Cannot extend the timeout of a remote task.",
+        ExtendHardKillError::Remote => "A build-server job's time limit can't be changed. It counts from the job's start; waiting for a free server doesn't use it up.",
         ExtendHardKillError::TooLarge => "Cannot extend the timeout: the new limit is too large.",
         ExtendHardKillError::SaveFailed => {
             "Could not save the new timeout. The limit did not change."
@@ -793,6 +793,25 @@ mod tests {
         assert_eq!(
             observation.data["message"],
             "Cannot extend a timeout from a read-only status call."
+        );
+    }
+
+    #[test]
+    fn extend_timeout_refusal_explains_when_a_build_job_limit_starts() {
+        let req = serde_json::from_value(serde_json::json!({
+            "id": "extend-status", "command": "bash_status", "session_id": SESSION,
+            "params": { "task_id": RUNNING_TASK, "extend_timeout": 60_000 },
+        }))
+        .unwrap();
+        let response = super::timeout_extension_error(
+            &req,
+            RUNNING_TASK,
+            crate::bash_background::registry::ExtendHardKillError::Remote,
+        );
+        assert_eq!(response.data["code"], "timeout_extension_refused");
+        assert_eq!(
+            response.data["message"],
+            "A build-server job's time limit can't be changed. It counts from the job's start; waiting for a free server doesn't use it up."
         );
     }
 

@@ -18,6 +18,7 @@ use std::time::Instant;
 
 const MINUTE: Duration = Duration::from_secs(60);
 const QUEUED: &str = "(queued the whole time)";
+const WAIT_LIMIT_NOTE: &str = "Waiting in line doesn't use up the job's time limit.";
 const PREPARING: &str = "The remote job is preparing its build host";
 
 /// A `runon` task that has been submitted but not accepted, with its stream
@@ -138,10 +139,21 @@ fn reminder(registry: &BgTaskRegistry, task_id: &str) -> Option<String> {
         PushFrame::BashLongRunning(frame) => Some(frame),
         _ => None,
     })?;
-    let text =
-        crate::bash_background::notice_text::long_running(&serde_json::to_value(frame).unwrap());
+    let value = serde_json::to_value(frame).unwrap();
+    let text = crate::bash_background::notice_text::long_running(&value);
     assert!(text.contains("[BACKGROUND BASH STILL RUNNING]"), "{text}");
-    text.lines().nth(2).map(str::to_owned)
+    let note = text.lines().any(|line| line == WAIT_LIMIT_NOTE);
+    assert_eq!(
+        value.get("waiting_for_server"),
+        note.then_some(&serde_json::Value::Bool(true))
+    );
+    text.lines().nth(2).map(|line| {
+        if note {
+            format!("{line}\n{WAIT_LIMIT_NOTE}")
+        } else {
+            line.to_owned()
+        }
+    })
 }
 
 #[test]
@@ -158,26 +170,33 @@ fn waiting_line_job_without_any_record_has_not_started() {
 #[test]
 fn waiting_line_follows_every_step_until_the_command_starts() {
     let mut job = Job::submitted();
-    let still = |after: &str, timing: &str| {
+    let still = |after: &str, timing: &str, waiting: bool| {
+        let note = if waiting {
+            format!("\n{WAIT_LIMIT_NOTE}")
+        } else {
+            String::new()
+        };
         Some(format!(
-            "- {} still running after {after} {timing}: cargo test",
+            "- {} still running after {after} {timing}: cargo test{note}",
             job.task_id
         ))
     };
     // The queue is over long before the last step here, so each of these
     // reminders depends on its own step being recognized as waiting.
     let reminders = [
-        still("2m 0s", QUEUED),
-        still("10m 0s", QUEUED),
-        still("12m 0s", QUEUED),
-        still("13m 0s", QUEUED),
-        still("14m 0s", QUEUED),
-        still("18m 0s", QUEUED),
-        still("20m 0s", "(queued 18m 0s, then running 2m 0s)"),
+        still("2m 0s", QUEUED, false),
+        still("10m 0s", QUEUED, true),
+        still("12m 0s", QUEUED, true),
+        still("13m 0s", QUEUED, true),
+        still("14m 0s", QUEUED, false),
+        still("18m 0s", QUEUED, false),
+        still("20m 0s", "(queued 18m 0s, then running 2m 0s)", false),
     ];
 
     job.clock.advance(2 * MINUTE);
     assert_eq!(job.reminder(), reminders[0], "nothing reported yet");
+    job.progress("upload", MINUTE, None);
+    assert_eq!(job.reminder(), reminders[0], "uploading is not waiting");
 
     job.progress("placement_wait", 6 * MINUTE, Some("no free machine"));
     job.clock.advance(8 * MINUTE);

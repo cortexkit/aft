@@ -67,7 +67,15 @@ pub struct Fence {
 #[derive(Default)]
 struct FloorOmissions {
     paths: BTreeSet<PathBuf>,
-    filter: Option<(PathBuf, crate::path_filters::PathFilters)>,
+    search: Option<SearchFloorOmissions>,
+}
+
+struct SearchFloorOmissions {
+    root: PathBuf,
+    filter: crate::path_filters::PathFilters,
+    explicitly_named: Vec<PathBuf>,
+    named_omissions: BTreeSet<PathBuf>,
+    walk_incomplete: bool,
 }
 
 impl PartialEq for Fence {
@@ -139,22 +147,21 @@ impl Fence {
     /// The caller already matched this candidate with its discovery filters.
     #[doc(hidden)]
     pub fn record_matched_floor(&self, path: &Path) {
-        if let Some(omissions) = self.omissions_for(path) {
-            omissions.lock().paths.insert(path.to_path_buf());
-        }
+        self.record_floor(path);
     }
 
     #[doc(hidden)]
     pub fn record_floor(&self, path: &Path) {
         if let Some(omissions) = self.omissions_for(path) {
-            let is_dir = path.is_dir();
             let mut omissions = omissions.lock();
-            if is_dir
-                || omissions.filter.as_ref().is_none_or(|(root, filter)| {
-                    filter.matches(self.floor_filter_root.as_deref().unwrap_or(root), path)
-                })
-            {
-                omissions.paths.insert(path.to_path_buf());
+            omissions.paths.insert(path.to_path_buf());
+            if let Some(search) = &mut omissions.search {
+                let root = self.floor_filter_root.as_deref().unwrap_or(&search.root);
+                if search.filter.matches_include_name(root, path)
+                    || search.explicitly_named.iter().any(|named| named == path)
+                {
+                    search.named_omissions.insert(path.to_path_buf());
+                }
             }
         }
     }
@@ -274,7 +281,16 @@ pub fn with_floor_disclosure(run: impl FnOnce() -> Response) -> Response {
     let omissions = omissions.lock();
     if !omissions.paths.is_empty() {
         if crate::bounded_io::skip_disclosure_active() {
-            for path in &omissions.paths {
+            let names = if let Some(search) = &omissions.search {
+                response.data["closed_paths_left_out"] = serde_json::json!({
+                    "count": omissions.paths.len(),
+                    "at_least": search.walk_incomplete,
+                });
+                &search.named_omissions
+            } else {
+                &omissions.paths
+            };
+            for path in names {
                 crate::bounded_io::note_skipped_file(path, "denied_floor");
             }
         } else {
@@ -294,10 +310,31 @@ pub fn with_floor_disclosure(run: impl FnOnce() -> Response) -> Response {
 }
 
 #[doc(hidden)]
-pub fn set_floor_filter(root: &Path, filter: &crate::path_filters::PathFilters) {
+pub fn set_floor_name_filter(
+    root: &Path,
+    filter: &crate::path_filters::PathFilters,
+    explicitly_named: Vec<PathBuf>,
+) {
     FENCE.with(|fence| {
         if let Some(omissions) = &fence.borrow().floor_omissions {
-            omissions.lock().filter = Some((root.to_path_buf(), filter.clone()));
+            omissions.lock().search = Some(SearchFloorOmissions {
+                root: root.to_path_buf(),
+                filter: filter.clone(),
+                explicitly_named,
+                named_omissions: BTreeSet::new(),
+                walk_incomplete: false,
+            });
+        }
+    });
+}
+
+#[doc(hidden)]
+pub fn note_incomplete_floor_walk() {
+    FENCE.with(|fence| {
+        if let Some(omissions) = &fence.borrow().floor_omissions {
+            if let Some(search) = &mut omissions.lock().search {
+                search.walk_incomplete = true;
+            }
         }
     });
 }

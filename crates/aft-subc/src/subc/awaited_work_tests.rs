@@ -337,9 +337,9 @@ mod bash_background {
             crate::bash_background::HardKill::from_timeout_ms(Some(12_000)),
             ctx,
             false,
-            req.params["background"] == true,
+            req.params["background"] == true || req.params["pty"] == true,
             false,
-            false,
+            req.params["pty"] == true,
             24,
             80,
             Vec::new(),
@@ -436,7 +436,12 @@ mod bash_background {
                 "while [ ! -f '{}' ]; do sleep 0.02; done;\nprintf 'awaited-finish-tail\\n'",
                 self.dir.path().join("release").display()
             );
-            args["command"] = json!(command);
+            let remote = args["runon"].is_string();
+            args["command"] = if remote {
+                json!("printf awaited-remote")
+            } else {
+                json!(command)
+            };
             TEST_SERVICE.with(|slot| {
                 let previous = slot.replace(service);
                 bash::submit_deferred_bash(
@@ -445,7 +450,11 @@ mod bash_background {
                     &tx,
                     &touch,
                     &Arc::new(DispatchPathMetrics::new()),
-                    spawn,
+                    if remote {
+                        bash::remote_runon_stub
+                    } else {
+                        spawn
+                    },
                     self.root.clone(),
                     self.root.as_path().into(),
                     "shell-session".into(),
@@ -480,7 +489,7 @@ mod bash_background {
                     worker,
                     worker,
                     false,
-                    true,
+                    !remote,
                     crate::subc::remote_policy::RemoteSource::None,
                     budget,
                 );
@@ -497,6 +506,109 @@ mod bash_background {
             .await
             .expect("shell reply")
             .unwrap()
+    }
+
+    fn assert_wake_text(reply: &bash::BashDeferredCompletion, opened: bool) {
+        let wake = "Its result reaches you when it ends, even after you end your turn.";
+        let fallback = "Its end won't wake you. Wait for it with bash_watch before you report.";
+        for text in [
+            reply.text_for_test().unwrap(),
+            reply.response_for_test().data["output"].as_str().unwrap(),
+        ] {
+            assert_eq!(text.contains(wake), opened, "{text}");
+            assert_eq!(text.contains(fallback), !opened, "{text}");
+            assert!(
+                !text.contains("It won't wake you when it finishes"),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_background_and_pty_use_the_open_result() {
+        for pty in [false, true] {
+            for (answer, slow) in [
+                (Answer::Open, false),
+                (Answer::Refuse, false),
+                (Answer::Open, true),
+            ] {
+                let f = Fixture::new();
+                let (service, fake, mut calls) = fake(answer, Vec::new());
+                let (elapsed, budget) = held_reply_budget();
+                let args = if pty {
+                    json!({"pty":true})
+                } else {
+                    json!({"background":true})
+                };
+                let mut rx = f.start_with_budget(Some(service), true, args, budget);
+                let (Request::Open(open), Some(_)) = call(&mut calls).await else {
+                    panic!("expected a scoped Open")
+                };
+                if slow {
+                    elapsed.store(PROMOTION_REPLY_GRACE.as_millis() as u64, Ordering::SeqCst);
+                } else {
+                    fake.allow_open.notify_one();
+                }
+                let launch = reply(&mut rx).await;
+                assert_eq!(launch.response_for_test().data["task_id"], open.key);
+                assert_wake_text(&launch, !slow && matches!(answer, Answer::Open));
+                f.release();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn subc_bash_worker_runon_handoffs_use_the_open_result() {
+        use aft_engine::test_bridge::bash_remote::remote_wire::Script;
+        for background in [false, true] {
+            for (answer, slow) in [
+                (Answer::Open, false),
+                (Answer::Refuse, false),
+                (Answer::Open, true),
+            ] {
+                let (daemon, dir, root, executor, ctx) =
+                    bash::capture_fixture(Script::GatedAcceptanceThenExit).await;
+                ctx.update_config(|config| config.foreground_wait_window_ms = FOREGROUND_WINDOW_MS);
+                let f = Fixture {
+                    dir,
+                    root,
+                    executor,
+                    ctx,
+                };
+                let (service, fake, mut calls) = fake(answer, Vec::new());
+                let (elapsed, budget) = held_reply_budget();
+                let timing = bash::BashTimingForTest::new(budget.received_at);
+                let mut rx = bash::with_bash_timing_for_test(Some(timing.clone()), || {
+                    f.start_with_budget(
+                        Some(service),
+                        true,
+                        json!({"runon":"linux", "background":background}),
+                        budget,
+                    )
+                });
+                if !background {
+                    tokio::time::timeout(
+                        Duration::from_secs(30),
+                        timing.capture_registered.notified(),
+                    )
+                    .await
+                    .expect("capture wait did not start");
+                    elapsed.store(FOREGROUND_WINDOW_MS, Ordering::SeqCst);
+                }
+                let (Request::Open(open), Some(_)) = call(&mut calls).await else {
+                    panic!("expected a scoped Open")
+                };
+                if slow {
+                    elapsed.fetch_add(PROMOTION_REPLY_GRACE.as_millis() as u64, Ordering::SeqCst);
+                } else {
+                    fake.allow_open.notify_one();
+                }
+                let launch = reply(&mut rx).await;
+                assert_eq!(launch.response_for_test().data["task_id"], open.key);
+                assert_wake_text(&launch, !slow && matches!(answer, Answer::Open));
+                daemon.acceptance_gate().notify_one();
+            }
+        }
     }
 
     #[tokio::test]
@@ -637,13 +749,7 @@ mod bash_background {
         let response = promotion.response_for_test();
         assert_eq!(response.data["task_id"], open.key);
         assert_eq!(response.data["status"], "running");
-        assert_eq!(
-            response.data["output"]
-                .as_str()
-                .unwrap()
-                .contains("It won't wake you when it finishes. Wait for it again to keep waiting"),
-            wait
-        );
+        assert_wake_text(&promotion, matches!(answer, Answer::Open));
         f.release();
         if matches!(answer, Answer::Open) {
             let (Request::Finish(finish), None) = call(&mut calls).await else {
@@ -799,6 +905,7 @@ mod bash_background {
         let response = promotion.response_for_test();
         assert_eq!(response.data["task_id"], open.key);
         assert_eq!(response.data["status"], "running");
+        assert_wake_text(&promotion, false);
         assert!(
             matches!(call(&mut calls).await, (Request::Open(replay), _) if replay.key == open.key)
         );
@@ -900,7 +1007,9 @@ mod bash_background {
                 .await;
         assert!(result.response.success);
         assert_eq!(result.response.data["task_id"], key);
-        assert!(result.text.contains("It won't wake you when it finishes"));
+        assert!(result
+            .text
+            .contains("Its end won't wake you. Wait for it with bash_watch before you report."));
         no_more(&mut calls).await;
     }
 
