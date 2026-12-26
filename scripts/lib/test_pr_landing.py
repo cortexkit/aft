@@ -151,6 +151,9 @@ endpoint = next((x for x in a[1:] if x.startswith('repos/')), '')
 if endpoint:
     assert endpoint == f'repos/{repo}' or endpoint.startswith(f'repos/{repo}/'), a
     endpoint = 'repos/example/repo' + endpoint[len(f'repos/{repo}'):]
+if endpoint == 'repos/example/repo/releases?per_page=100':
+    assert '--paginate' in a, a
+    answer(s.get('published_releases', []))
 if '/contents/.github/merge-pr.json' in endpoint:
     assert a[a.index('--method')+1] == 'GET'
     ref = a[a.index('-f')+1].removeprefix('ref=')
@@ -2214,6 +2217,53 @@ class ReleaseQueueTests(PRFixture):
         # Pushing to the fixture origin's path can update origin/main on Git 2.56 and later.
         self.git("--git-dir", str(self.origin), "fetch", "-q", "--no-tags", str(self.repo),
                  "refs/heads/main:refs/heads/main")
+
+    def publish_fixture_tag(self, tag: str, oid: str) -> None:
+        self.git("tag", "-a", tag, "-m", tag, oid)
+        self.git("push", "-q", "origin", f"refs/tags/{tag}")
+        self.git("tag", "-d", tag)
+
+    def test_release_refuses_to_tag_without_previous_published_commits(self) -> None:
+        self.queue_release()
+        oid = self.merge_queued_release()
+        self.git("checkout", "-qb", "earlier-release", self.base)
+        for index in range(11):
+            self.git("commit", "--allow-empty", "-qm", f"previous release change {index:02}")
+        missing = self.git("rev-parse", "HEAD")
+        self.publish_fixture_tag("v1.0.0", missing)
+        self.git("checkout", "-q", "main")
+        self.write_state(published_releases=[{"tag_name": "v1.0.0", "draft": False}])
+
+        result = self.run_script("release.sh", "1.0.1")
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"release commit {oid} does not include published release v1.0.0", result.stderr)
+        self.assertIn("previous release change 10", result.stderr)
+        self.assertIn("previous release change 01", result.stderr)
+        self.assertNotIn("previous release change 00", result.stderr)
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "refs/tags/v1.0.1"), "")
+
+    def test_release_checks_highest_lower_published_version_not_newer_or_draft(self) -> None:
+        self.queue_release()
+        oid = self.merge_queued_release()
+        self.publish_fixture_tag("v1.0.0", self.base)
+        self.git("checkout", "-qb", "other-line", self.base)
+        self.git("commit", "--allow-empty", "-qm", "not part of this release")
+        other = self.git("rev-parse", "HEAD")
+        for tag in ("v0.10.0", "v1.0.1-rc.2", "v1.10.0"):
+            self.publish_fixture_tag(tag, other)
+        self.git("checkout", "-q", "main")
+        self.write_state(published_releases=[
+            {"tag_name": "v1.10.0", "draft": False},
+            {"tag_name": "v1.0.0", "draft": False},
+            {"tag_name": "v0.10.0", "draft": False},
+            {"tag_name": "v1.0.1-rc.2", "draft": True},
+        ])
+
+        result = self.run_script("release.sh", "1.0.1")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git("rev-list", "-n", "1", "v1.0.1"), oid)
 
     def test_release_recovers_merge_after_landing_was_interrupted_in_queue(self) -> None:
         path = self.queue_release()
