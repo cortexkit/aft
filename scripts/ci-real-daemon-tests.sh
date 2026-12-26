@@ -61,12 +61,17 @@ heartbeat=$!
 # The filter names the whole module rather than a test-name prefix: every
 # ignored test there needs the real daemon, and a prefix silently skips tests
 # named differently (the runner_notice_real_daemon_* tests).
+selection=(--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner)
 rc=0
-timeout 15m cargo nextest run --features wasm-grammars -p agent-file-tools --test rest \
-  --features test-hooks,test-scope-owner --profile gate --no-fail-fast \
-  --run-ignored only --test-threads 2 --failure-output final \
-  --status-level pass --final-status-level fail \
-  -E 'test(/^tool_provider_subc_e2e::/)' > "$log" 2>&1 || rc=$?
+# Without stored dependencies the build alone takes up to 14 minutes, so the
+# limit that ends hung tests starts after it.
+cargo nextest run "${selection[@]}" --no-run > "$log" 2>&1 || rc=$?
+if (( rc == 0 )); then
+  timeout 10m cargo nextest run "${selection[@]}" --profile gate --no-fail-fast \
+    --run-ignored only --test-threads 2 --failure-output final \
+    --status-level pass --final-status-level fail \
+    -E 'test(/^tool_provider_subc_e2e::/)' >> "$log" 2>&1 || rc=$?
+fi
 if (( rc != 0 )); then
   printf '==> Real-daemon gate FAILED (rc=%s); failing test names:\n' "$rc" >&2
   grep -E '(FAIL|TIMEOUT|LEAK) \[' "$log" >&2 || true

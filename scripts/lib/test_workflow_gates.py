@@ -2109,8 +2109,8 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         self.assertEqual(job["name"], "Real-daemon tool-provider tests (Linux)")
         self.assertEqual(workflow_gates.landing_condition(job["if"]), "${{ !inputs.windows_arm64_only && github.event_name != 'pull_request' }}")
         self.assertEqual(job["runs-on"], "ubuntu-24.04")
-        # The script stops hung tests after 15 minutes (checked below). The rest
-        # of the job's limit is for fetching the code, which can take ten.
+        # The script stops hung tests after 10 minutes (checked below). The rest
+        # of the job's limit is for the build, which can take 14.
         self.assertLessEqual(int(job["timeout-minutes"]), 30)
         self.assertNotIn("needs", job)
         self.assertNotIn("continue-on-error", job)
@@ -2125,8 +2125,9 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         script = (root / "scripts/ci-real-daemon-tests.sh").read_text()
         for required in (
-            "timeout 15m cargo nextest run --features wasm-grammars -p agent-file-tools --test rest",
-            "--features test-hooks,test-scope-owner", "--run-ignored only",
+            "--features wasm-grammars -p agent-file-tools --test rest --features test-hooks,test-scope-owner",
+            'cargo nextest run "${selection[@]}" --no-run', 'timeout 10m cargo nextest run "${selection[@]}"',
+            "--run-ignored only",
             "--no-fail-fast", "--failure-output final", "--status-level pass", "--final-status-level fail",
             "-E 'test(/^tool_provider_subc_e2e::/)'",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=",
@@ -2200,6 +2201,7 @@ class LinuxUnitWorkflowTests(unittest.TestCase):
             cargo.write_text(textwrap.dedent(f'''\
                 #!/usr/bin/env bash
                 if [[ $2 == --version ]]; then echo 'cargo-nextest fixture'; exit 0; fi
+                for argument; do if [[ $argument == --no-run ]]; then echo 'built'; exit 0; fi; done
                 exec bash {shlex.quote(str(runner))} bash {shlex.quote(str(case))} tool_provider_subc_e2e::fixture_case
                 '''))
             cargo.chmod(0o755)
