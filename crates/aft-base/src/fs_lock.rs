@@ -5287,6 +5287,7 @@ mod tests {
 
         let check = |heartbeat_at_ms: u64, machine: Option<String>, hostname: &str| {
             let _ = fs::remove_file(&token_path);
+            let _ = fs::remove_file(&path);
             write_synthetic_lock(&path, &stale_lock);
             let mut token = synthetic_metadata(999_999_999, hostname.to_string(), heartbeat_at_ms);
             token.machine = machine;
