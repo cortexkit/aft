@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter};
+use aft_base::lsp_install_state::{BindTicket, InstallerStateWriter, PathProgram};
 use aft_lsp_install::{
     cache_paths::CachePaths,
     github::GithubInstallOptions,
@@ -43,6 +43,7 @@ pub(super) async fn run(
     clock: Clock,
     mut rx: mpsc::UnboundedReceiver<Request>,
 ) {
+    let mut path_failures = writer.handle().subscribe_path_failures();
     let mut coordinator = Coordinator::new(writer, paths, installers, window, clock);
     coordinator.publish_settings();
     let mut timer = tokio::time::interval(Duration::from_secs(1));
@@ -89,6 +90,7 @@ pub(super) async fn run(
                 continue;
             }
             _ = timer.tick(), if coordinator.has_waiters() => {},
+            _ = path_failures.changed() => {},
         }
         coordinator.drive();
     }
@@ -161,9 +163,12 @@ struct LeaseRetry {
 }
 
 enum Event {
-    Validated(&'static ServerSpec, u64, io::Result<CacheStatus>),
-    // The person's own copy is on the search path, so AFT's isn't needed.
-    OnPath(&'static ServerSpec, u64),
+    Validated(
+        &'static ServerSpec,
+        u64,
+        io::Result<CacheStatus>,
+        Option<PathProgram>,
+    ),
     Installed(&'static ServerSpec, Outcome),
 }
 
@@ -197,10 +202,9 @@ struct Coordinator {
     installing: HashMap<Server, Installing>,
     finishing: HashMap<Server, Finishing>,
     quarantined: HashSet<Server>,
-    // GitHub servers that the person installed. AFT neither downloads these nor
-    // publishes its own copy, which readers would otherwise try before PATH.
-    // Every bind looks again, so a server that was removed is downloaded then.
-    on_path: HashSet<Server>,
+    // Every bind checks PATH again. A cached managed binary remains published
+    // so startup can fall back to it without waiting for the installer.
+    on_path: HashMap<Server, PathProgram>,
     attempts: Attempts,
     // Do not loop on a due result, a lock timeout, or a cache that disappears
     // just as an attempt completes. The next bind or generation can retry.
@@ -241,7 +245,7 @@ impl Coordinator {
             installing: HashMap::new(),
             finishing: HashMap::new(),
             quarantined: HashSet::new(),
-            on_path: HashSet::new(),
+            on_path: HashMap::new(),
             attempts: Attempts::default(),
             attempted: HashSet::new(),
         }
@@ -418,16 +422,18 @@ impl Coordinator {
         self.tasks.spawn(async move {
             #[cfg(debug_assertions)]
             pause_cache_validation_for_test(&cancel).await;
-            if let Some(on_path) = on_path {
-                let found = tokio::task::spawn_blocking(move || on_path(spec.binary)).await;
-                if matches!(found, Ok(true)) {
-                    return Event::OnPath(spec, generation);
-                }
-            }
+            let path_program = if let Some(on_path) = on_path {
+                tokio::task::spawn_blocking(move || on_path(spec.binary))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             let status = validator
                 .validate(spec, host, pin.as_deref(), now, move || cancel.requested())
                 .await;
-            Event::Validated(spec, generation, status)
+            Event::Validated(spec, generation, status, path_program)
         });
     }
 
@@ -473,20 +479,19 @@ impl Coordinator {
 
     fn complete(&mut self, event: Event) {
         match event {
-            Event::Validated(spec, generation, status) => {
-                self.validated(spec, generation, Some(status))
+            Event::Validated(spec, generation, status, path_program) => {
+                self.validated(spec, generation, status, path_program)
             }
-            Event::OnPath(spec, generation) => self.validated(spec, generation, None),
             Event::Installed(spec, outcome) => self.installed(spec, outcome),
         }
     }
 
-    /// `status` is `None` when the person's own copy makes AFT's unnecessary.
     fn validated(
         &mut self,
         spec: &'static ServerSpec,
         generation: u64,
-        status: Option<io::Result<CacheStatus>>,
+        status: io::Result<CacheStatus>,
+        path_program: Option<PathProgram>,
     ) {
         let probe = self
             .probes
@@ -502,18 +507,16 @@ impl Coordinator {
         if matches!(self.finishing.get(spec.id), Some(Finishing::Validate)) {
             self.finishing.remove(spec.id);
         }
-        let status = if let Some(status) = status {
-            self.on_path.remove(spec.id);
-            status
-        } else {
-            if self.on_path.insert(spec.id) {
+        if let Some(path_program) = path_program {
+            if self.on_path.insert(spec.id, path_program).is_none() {
                 log::info!(
                     "[lsp] {} on PATH is used; AFT doesn't download its own",
                     spec.binary
                 );
             }
-            Ok(CacheStatus::Miss)
-        };
+        } else {
+            self.on_path.remove(spec.id);
+        }
         let is_busy = matches!(status, Ok(CacheStatus::Busy));
         let hit = match status {
             Ok(CacheStatus::Hit(install)) => Some(install),
@@ -619,7 +622,15 @@ impl Coordinator {
         self.installers.available(spec)
             && self.needed(spec)
             && !self.quarantined.contains(spec.id)
-            && !self.on_path.contains(spec.id)
+            && self.on_path.get(spec.id).is_none_or(|program| {
+                !self.publication.has_install(spec.id)
+                    && self
+                        .writer
+                        .handle()
+                        .failed_path_program(spec.binary)
+                        .as_ref()
+                        == Some(program)
+            })
             && !self.attempted.contains(spec.id)
             && self.attempts.due(spec.id, now)
     }

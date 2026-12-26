@@ -130,6 +130,7 @@ mod event_drain;
 pub mod idle_fixture;
 pub(crate) mod lookup_path;
 mod memory;
+mod path_start;
 mod provider_pulls;
 mod push_authority;
 mod rust_compiler_retry;
@@ -1450,6 +1451,7 @@ impl LspManager {
         let failed = self.failed_spawns.get(key)?;
         let now = self.retry_clock.now();
         if installer.folders_epoch > self.last_folders_epoch
+            || self.failed_path_program_changed(key, installer)
             || ((installer.revision > self.last_install_revision
                 || crate::effective_path::generation() != self.last_path_generation)
                 && matches!(
@@ -5500,7 +5502,7 @@ impl LspManager {
             .or_else(|| {
                 self.starting
                     .get(&key)
-                    .map(|reservation| reservation.instance)
+                    .map(|r| r.signal.fallback_instance.lock().unwrap_or(r.instance))
             });
         // A final exit still needs to reap/log its child after ownership was
         // released. It is harmless only when no replacement owns the key.
@@ -6214,30 +6216,31 @@ impl LspManager {
         source_file: &Path,
         config: &Config,
     ) -> Result<PreparedSpawn, LspError> {
-        self.prepare_spawn_with_folders(
+        self.prepare_spawn_with_installer(
             def,
             root,
             source_file,
             config,
-            &self.installer.snapshot().folders,
+            &self.installer.snapshot(),
         )
     }
 
     /// Gather everything a spawn needs from manager state, so the spawn and
     /// its `initialize` handshake can run without the manager lock.
-    fn prepare_spawn_with_folders(
+    fn prepare_spawn_with_installer(
         &mut self,
         def: &ServerDef,
         root: &Path,
         source_file: &Path,
         config: &Config,
-        folders: &[PathBuf],
+        installer: &InstallerSnapshot,
     ) -> Result<PreparedSpawn, LspError> {
         // Configure can start a server while holding the root lifecycle mutex.
         // Read only this atomic here; locking that mutex again would deadlock.
         if self.is_quiesced() {
             return Err(LspError::ProjectClosed);
         }
+        let folders = &installer.folders;
         let mut initialization_options =
             initialization_options_for_spawn(def, source_file, root, config)?;
         let sourcekit_scratch = super::sourcekit::track_computed_scratch(
@@ -6257,7 +6260,13 @@ impl LspManager {
         let mut runtime_note = None;
         let mut project_typescript = None;
         let mut typescript_lookup = None;
-        let binary = if let ServerKind::TypeScriptNative(identity) = &def.kind {
+        let mut path_start = None;
+        let binary = if !has_binary_override && installer.path_first_binaries.contains(&def.binary)
+        {
+            let (binary, start) = self.resolve_path_first(def, config, folders)?;
+            path_start = start;
+            binary
+        } else if let ServerKind::TypeScriptNative(identity) = &def.kind {
             let project = super::typescript_project::project_typescript_for(
                 source_file,
                 root,
@@ -6353,6 +6362,7 @@ impl LspManager {
                 && super::sourcekit::uses_apple_launcher(def, config, &binary),
             sourcekit_scratch,
             binary,
+            path_start,
             env,
             event_tx: self.event_tx.clone(),
             child_registry: self.child_registry.clone(),
@@ -6418,52 +6428,6 @@ impl LspManager {
         };
         self.record_exit_log_line(report.log_line(&reason.to_string()));
         true
-    }
-
-    fn resolve_binary(
-        &self,
-        def: &ServerDef,
-        root: &Path,
-        config: &Config,
-        folders: &[PathBuf],
-    ) -> Result<PathBuf, LspError> {
-        if let Some(path) = self.binary_overrides.get(&def.kind).or_else(|| {
-            matches!(def.kind, ServerKind::TypeScript(_))
-                .then(|| self.binary_overrides.get(&ServerKind::TypeScript(None)))
-                .flatten()
-        }) {
-            if path.exists() {
-                return Ok(path.clone());
-            }
-            return Err(LspError::NotFound(format!(
-                "override binary for {:?} not found: {}",
-                def.kind,
-                path.display()
-            )));
-        }
-
-        if let Some(path) = env_binary_override(&def.kind) {
-            if path.exists() {
-                return Ok(path);
-            }
-            return Err(LspError::NotFound(format!(
-                "environment override binary for {:?} not found: {}",
-                def.kind,
-                path.display()
-            )));
-        }
-
-        resolve_server_binary(def, Some(root), config, folders).ok_or_else(|| {
-            let searched = if matches!(def.kind, ServerKind::Python | ServerKind::Ty) {
-                "the workspace virtualenv, node_modules/.bin, managed installs, or PATH"
-            } else {
-                "node_modules/.bin, managed installs, or PATH"
-            };
-            LspError::NotFound(format!(
-                "language server binary '{}' not found in {searched}",
-                def.binary,
-            ))
-        })
     }
 
     fn server_key_for_file(&self, file_path: &Path, config: &Config) -> Option<ServerKey> {
@@ -7074,6 +7038,7 @@ struct PreparedSpawn {
     binary_name: String,
     root: PathBuf,
     binary: PathBuf,
+    path_start: Option<path_start::PathStart>,
     select_sourcekit_toolchain: bool,
     sourcekit_scratch: Option<super::sourcekit::ScratchPath>,
     args: Vec<String>,
@@ -7137,7 +7102,10 @@ impl PreparedSpawn {
 
     /// Start the process and run the `initialize` handshake. Touches no
     /// manager state, so it runs without the manager lock.
-    fn run(mut self, initialize_timeout: Option<Duration>) -> Result<LspClient, SpawnFailure> {
+    fn run_once(
+        &mut self,
+        initialize_timeout: Option<Duration>,
+    ) -> Result<LspClient, SpawnFailure> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(hook) = &self.spawn_hook {
             hook();
@@ -7227,10 +7195,10 @@ impl PreparedSpawn {
                 &self.args,
                 &self.env,
                 LspEventSender::Managed {
-                    sender: self.event_tx,
+                    sender: self.event_tx.clone(),
                     instance: self.instance,
                 },
-                self.child_registry,
+                self.child_registry.clone(),
                 Some(&self.reclaim_root),
                 permit,
             )
@@ -7271,7 +7239,7 @@ impl PreparedSpawn {
                 exit_log_line: String::new(),
             });
         }
-        client.runtime_note = self.runtime_note;
+        client.runtime_note = self.runtime_note.clone();
         client.completed_rust_check = completed_rust_check;
         // A worker can arrive while spawn runs without the manager lock.
         // Apply its policy before initialize; finish also rejects an unsafe
@@ -7297,7 +7265,7 @@ impl PreparedSpawn {
         }
         let initialize = client.initialize_with_cancellation(
             &self.root,
-            self.initialization_options,
+            self.initialization_options.clone(),
             initialize_timeout.unwrap_or(super::client::HANDSHAKE_REQUEST_TIMEOUT),
             cancellation,
         );

@@ -1,0 +1,2 @@
+- The answer to a `git commit` shows the commit once. Before, its lines could stand there twice.
+- A job on a build server no longer warns that files may be missing from its copy because a `git status`, `git diff`, `git log` or `git show` was still running.

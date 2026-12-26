@@ -1139,8 +1139,28 @@ pub fn keep_path_ordered_batch<T>(
     max_results: usize,
     allowance: usize,
     per_file: Vec<(Vec<T>, bool)>,
+    search_again: impl FnMut(usize, usize) -> (Vec<T>, bool),
+    held: impl FnMut(usize),
+) -> bool {
+    keep_path_ordered_batch_with(
+        kept,
+        max_results,
+        allowance,
+        per_file,
+        search_again,
+        held,
+        |_| true,
+    )
+}
+
+fn keep_path_ordered_batch_with<T>(
+    kept: &mut Vec<T>,
+    max_results: usize,
+    allowance: usize,
+    per_file: Vec<(Vec<T>, bool)>,
     mut search_again: impl FnMut(usize, usize) -> (Vec<T>, bool),
     mut held: impl FnMut(usize),
+    mut admit: impl FnMut(&T) -> bool,
 ) -> bool {
     let mut not_taken: usize = per_file.iter().map(|(rows, _)| rows.len()).sum();
     held(kept.len() + not_taken);
@@ -1163,7 +1183,12 @@ pub fn keep_path_ordered_batch<T>(
             (rows, more)
         };
         lines_past |= more || rows.len() > need;
-        kept.extend(rows.into_iter().take(need));
+        for row in rows.into_iter().take(need) {
+            if !admit(&row) {
+                return true;
+            }
+            kept.push(row);
+        }
     }
     lines_past
 }
@@ -1199,6 +1224,15 @@ struct SharedGrepMatch {
     line_text: String,
     match_text: String,
     match_full_bytes: Option<usize>,
+}
+
+impl SharedGrepMatch {
+    fn answer_bytes(&self) -> usize {
+        std::mem::size_of::<GrepMatch>()
+            + self.file.as_os_str().len()
+            + self.line_text.capacity()
+            + self.match_text.capacity()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1656,6 +1690,7 @@ impl SearchIndexSnapshot {
             PATH_ORDER_BATCH_ROW_BUDGET,
             INDEXED_GREP_SCAN_BUDGET,
             crate::executor::current_job_cancellation(),
+            None,
         )
     }
 
@@ -1677,40 +1712,7 @@ impl SearchIndexSnapshot {
         row_budget: usize,
         scan_budget: Duration,
         job_cancellation: Option<crate::executor::JobCancellation>,
-    ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
-        self.search_grep_profiled_with_filters_and_query_and_limits(
-            pattern,
-            query,
-            filters,
-            search_root,
-            max_results,
-            path_exclusion,
-            None,
-            scan_budget,
-            order,
-            row_budget,
-            job_cancellation,
-        )
-    }
-
-    /// Indexed grep over `search_root`. `max_files` bounds how many candidate
-    /// files are read; `scan_budget` bounds the wall-clock time of the scan,
-    /// checked before each file and at each match occurrence inside it. A scan
-    /// that runs out of budget returns what it found with `engine_capped` and
-    /// `scan_deadline_reached` set, never an empty success.
-    fn search_grep_profiled_with_filters_and_query_and_limits(
-        &self,
-        pattern: &CompiledPattern,
-        query: &RegexQuery,
-        filters: &PathFilters,
-        search_root: &Path,
-        max_results: usize,
-        path_exclusion: Option<GrepPathExclusion>,
-        max_files: Option<usize>,
-        scan_budget: Duration,
-        order: GrepScanOrder,
-        row_budget: usize,
-        job_cancellation: Option<crate::executor::JobCancellation>,
+        admit_answer_row: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         self.search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
             pattern,
@@ -1719,15 +1721,21 @@ impl SearchIndexSnapshot {
             search_root,
             max_results,
             path_exclusion,
-            max_files,
+            None,
             scan_budget,
-            || GrepScanDeadline::after_with_clock(scan_budget, Instant::now),
+            || GrepScanDeadline::after(scan_budget),
             order,
             row_budget,
             job_cancellation,
+            admit_answer_row,
         )
     }
 
+    /// Indexed grep over `search_root`. `max_files` bounds how many candidate
+    /// files are read; `scan_budget` bounds the wall-clock time of the scan,
+    /// checked before each file and at each match occurrence inside it. A scan
+    /// that runs out of budget returns what it found with `engine_capped` and
+    /// `scan_deadline_reached` set, never an empty success.
     fn search_grep_profiled_with_filters_and_query_and_limits_with_deadline(
         &self,
         pattern: &CompiledPattern,
@@ -1742,6 +1750,7 @@ impl SearchIndexSnapshot {
         order: GrepScanOrder,
         row_budget: usize,
         job_cancellation: Option<crate::executor::JobCancellation>,
+        mut admit_answer_row: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> std::io::Result<(GrepResult, GrepQueryPhaseTimings)> {
         let _io_scope = crate::bounded_io::enter_if_absent(scan_budget);
         let matcher = match pattern {
@@ -1900,16 +1909,27 @@ impl SearchIndexSnapshot {
                     );
                     (rows, file_truncated.load(Ordering::Relaxed))
                 };
-                let lines_past = keep_path_ordered_batch(
+                let mut answer_full = false;
+                let lines_past = keep_path_ordered_batch_with(
                     &mut kept,
                     max_results,
                     allowance,
                     per_file,
                     search_again,
                     |rows| note_path_order_held_rows(&search_root, rows),
+                    |row| {
+                        answer_full = admit_answer_row
+                            .as_mut()
+                            .is_some_and(|admit| !admit(row.answer_bytes()));
+                        !answer_full
+                    },
                 );
                 if lines_past {
                     truncated.store(true, Ordering::Relaxed);
+                }
+                if answer_full {
+                    engine_capped.store(true, Ordering::Relaxed);
+                    break;
                 }
                 if kept.len() >= max_results {
                     if batch_index + 1 < batch_count {
@@ -6086,6 +6106,7 @@ mod tests {
                 GrepScanOrder::Arrival,
                 PATH_ORDER_BATCH_ROW_BUDGET,
                 crate::executor::current_job_cancellation(),
+                None,
             )
             .unwrap()
             .0

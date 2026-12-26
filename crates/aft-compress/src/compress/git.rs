@@ -903,7 +903,7 @@ mod tests {
         let compressed = compress("git commit -m 'add git write compression'", raw);
         assert_eq!(
             compressed,
-            "[main 1a2b3c4] add git write compression\n3 files changed, 42 insertions(+), 7 deletions(-)"
+            "[main 1a2b3c4] add git write compression\n 3 files changed, 42 insertions(+), 7 deletions(-)"
         );
     }
     #[test]

@@ -11,6 +11,7 @@ const CAP: usize = 400;
 const DENSE: &str = "HELD_ANSWERS_DENSE_TOKEN";
 const DENSE_ROWS: usize = 300;
 const SPARSE: &str = "HELD_ANSWERS_SPARSE_TOKEN";
+const SKEWED: &str = "HELD_ANSWERS_SKEWED_TOKEN";
 const WIDE: &str = "HELD_ANSWERS_WIDE_TOKEN";
 
 /// The reply when `threads` repositories are searched at once.
@@ -55,6 +56,13 @@ fn searched_folder(temp: &tempfile::TempDir) -> (PathBuf, Arc<AppContext>) {
             );
         }
         write(&child, "sparse.txt", &format!("{SPARSE}\n").repeat(5));
+        if index == 1 {
+            write(
+                &child,
+                "skewed.txt",
+                &format!("{SKEWED}\n").repeat(DENSE_ROWS),
+            );
+        }
         write(
             &child,
             "wide.txt",
@@ -152,4 +160,31 @@ fn a_parent_grep_out_of_time_or_cancelled_searches_no_repository_again() {
     // The searches that run side by side know of the cancellation too.
     cancellable_grep_with(CHILDREN, &parent, DENSE, job);
     assert_eq!(held_answers::take(&root).most_rows, 0);
+}
+
+#[test]
+fn a_parent_grep_keeps_the_waiting_childs_rows_without_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let (root, parent) = searched_folder(&temp);
+    held_answers::take(&root);
+    let budget = Duration::from_secs(3);
+    held_answers::set_scan_budget(&root, budget);
+    // Both children have finished; the later groups cannot start. The first
+    // group's matching child must already have kept all the rows in the reply.
+    held_answers::before_second_searches(&root, move || std::thread::sleep(budget));
+    let answer = grep_with(2, &parent, SKEWED);
+    assert_eq!(matched_files(&answer).len(), DENSE_ROWS);
+    assert_eq!(held_answers::take(&root).searches, 2);
+    assert_eq!(answer["scan_deadline_reached"], true);
+}
+
+#[test]
+fn a_parent_grep_does_not_give_a_loading_child_a_fresh_deadline() {
+    with_loading_child(|parent, root, _| {
+        held_answers::set_scan_budget(root, Duration::ZERO);
+        let answer = grep(parent, COMMON);
+        assert!(matched_files(&answer).is_empty(), "{answer:#}");
+        assert_eq!(answer["scan_deadline_reached"], true);
+        assert_eq!(answer["complete"], false);
+    });
 }

@@ -15,7 +15,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle, InstallerStateWriter};
+use aft_base::lsp_install_state::{
+    BindTicket, InstallerStateHandle, InstallerStateWriter, PathProgram,
+};
 use aft_lsp_install::{
     cache_paths::{self, CachePaths},
     github::GithubInstaller,
@@ -67,8 +69,7 @@ struct Installers {
     on_path: OnPath,
 }
 
-/// Whether a server program found on the search path could be started.
-type OnPath = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type OnPath = Arc<dyn Fn(&str) -> Option<PathProgram> + Send + Sync>;
 
 impl Default for Installers {
     /// Finds nothing on the search path, so that a test doesn't depend on the
@@ -77,15 +78,13 @@ impl Default for Installers {
         Self {
             npm: None,
             github: None,
-            on_path: Arc::new(|_: &str| false),
+            on_path: Arc::new(|_| None),
         }
     }
 }
 
-/// The lookup that starts a server, without AFT's own folders. The installer has
-/// to agree with it: it withholds AFT's copy when this finds a program.
-fn on_search_path(binary: &str) -> bool {
-    crate::lsp::registry::resolve_lsp_binary(binary, None, &[]).is_some()
+fn on_search_path(binary: &str) -> Option<PathProgram> {
+    crate::lsp::registry::resolve_lsp_binary(binary, None, &[]).and_then(PathProgram::read)
 }
 
 impl Installers {

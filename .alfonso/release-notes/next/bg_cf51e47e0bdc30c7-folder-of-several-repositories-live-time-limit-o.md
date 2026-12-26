@@ -2,4 +2,4 @@
 - A changed embedding model or provider reaches an open folder of several repositories with the next session that connects. Before, the folder kept the old model for as long as any session held it.
 - `trace_data` follows a local variable of a callback, a closure or a Go function literal. Ask for it with the name of the function around it.
 - `trace_data` no longer loses a Rust variable whose name also stands in an earlier path, such as `new` in `Vec::new()` or `config` in `config::init()`.
-- A `grep` over several repositories no longer takes several time limits in a row. When its time is over, it keeps the lines found so far and says that it stopped early. A cancelled `grep` stops too.
+- A `grep` over several repositories shares one time limit, even while indexes are still building. A repository can keep more matching lines in memory when the others find fewer. If time runs out, `grep` keeps the lines it found and says it stopped early. A cancelled `grep` stops too.

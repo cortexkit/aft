@@ -157,8 +157,7 @@ impl LspManager {
         self.capacity_slots.insert(key.clone(), slot);
         self.reap_unreferenced_children_for(key);
         self.log_transient_retry(key);
-        match self.prepare_spawn_with_folders(def, &key.root, file_path, config, &installer.folders)
-        {
+        match self.prepare_spawn_with_installer(def, &key.root, file_path, config, &installer) {
             Ok(mut prepared) => {
                 prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
                 self.starting.insert(

@@ -157,7 +157,9 @@ pub(super) fn restore_stream_endings(
 ) -> Vec<String> {
     for ending in endings {
         let last = ending.lines().last().unwrap();
-        if compressed.text.lines().any(|line| line.trim_end() == last) {
+        // A compressor may drop the indentation of a line that it keeps.
+        let shown = |line: &str| line.trim() == last.trim_start();
+        if compressed.text.lines().any(shown) {
             continue;
         }
         let cut_form = compressed
