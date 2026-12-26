@@ -11,6 +11,7 @@ use super::app_launch_block;
 use super::buffer::BgBuffer;
 use super::closed_login::{self, MissedLogin};
 use super::persistence::PersistedTask;
+use super::saved_key_write;
 
 /// How much of the captured output is searched, half at each end.
 const SEARCHED_BYTES: usize = 1024 * 1024;
@@ -30,6 +31,7 @@ pub(crate) struct Enforced {
 pub(super) struct Found {
     pub(super) app_launch: bool,
     pub(super) login: Option<MissedLogin>,
+    pub(super) saved_key_write: bool,
 }
 
 impl Found {
@@ -42,9 +44,10 @@ impl Found {
     ) -> Self {
         let app_launch = app_launch_block::applies(metadata, enforced.mounts);
         let login = metadata.closed_logins.is_some();
+        let saved_key_write = metadata.sandbox_confines_saved_keys;
         if exit_code.is_none_or(|code| code == 0)
             || metadata.remote.is_some()
-            || !(app_launch || login)
+            || !(app_launch || login || saved_key_write)
         {
             return Self::default();
         }
@@ -57,12 +60,14 @@ impl Found {
             login: login
                 .then(|| closed_login::find(metadata, &lines, enforced))
                 .flatten(),
+            saved_key_write: saved_key_write && saved_key_write::shown(&lines),
         }
     }
 
     pub(super) fn save(self, metadata: &mut PersistedTask) {
         metadata.app_launch_blocked = self.app_launch;
         metadata.missed_login = self.login;
+        metadata.saved_key_write_refused = self.saved_key_write;
     }
 }
 
@@ -78,6 +83,7 @@ pub fn append_notices(
     output: &mut String,
     app_launch_blocked: bool,
     missed_login: Option<MissedLogin>,
+    saved_key_write_refused: bool,
     trailer: Option<&str>,
 ) {
     use crate::local_secret::refusal::append_ending_line;
@@ -86,6 +92,9 @@ pub fn append_notices(
     }
     if let Some(missed) = missed_login {
         append_ending_line(output, &missed.notice(), trailer);
+    }
+    if saved_key_write_refused {
+        append_ending_line(output, saved_key_write::NOTICE, trailer);
     }
 }
 

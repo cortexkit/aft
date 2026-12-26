@@ -53,6 +53,7 @@ pub use registry::awaited_work::{AwaitedSpawn, OpenOutcome};
 pub mod runner_notice_scheduler;
 #[doc(hidden)]
 pub mod sandbox_refusal;
+mod saved_key_write;
 #[cfg(unix)]
 mod scope_start;
 #[doc(hidden)]

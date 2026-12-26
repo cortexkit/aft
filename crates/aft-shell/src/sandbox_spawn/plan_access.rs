@@ -13,6 +13,20 @@ impl SpawnPlan {
         }
     }
 
+    #[cfg(unix)]
+    pub(crate) fn confines_saved_keys(&self) -> bool {
+        self.enforced_level() == Some(SandboxMode::Strict)
+            && self
+                .prepared_task()
+                .and_then(|task| task.secret_runtime())
+                .is_some_and(|runtime| {
+                    !runtime
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .is_local()
+                })
+    }
+
     #[doc(hidden)]
     pub fn changed_files_read_profile(&self) -> Option<&SandboxProfile> {
         match self.policy() {

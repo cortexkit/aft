@@ -691,7 +691,7 @@ fn judged_folder(
     // Without an answer nothing can be compared. Linux needs `/proc` for it.
     let actual =
         crate::task_temp_reads::opened_location_as(&folder.file, &exact(location, is_exact))
-            .map_err(|_| crate::opened_floor::location_unknown(shown))?;
+            .map_err(|error| crate::opened_floor::location_unknown(shown, &error))?;
     let actual = plain(&actual);
     if actual == plain(location) {
         return Ok(folder);

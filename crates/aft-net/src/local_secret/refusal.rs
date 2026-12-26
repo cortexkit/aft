@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 // Shown instead of output AFT can't mask safely. Keep its text in one place.
 pub const OUTPUT_WITHHELD_NOTICE: &str =
     "Output withheld: it could contain an approved secret that AFT can't mask safely here.";
+pub(crate) const COMPUTER_REMOVED: &str = "This computer isn't in the person's CortexKit account any more, so saved keys given for all their computers can't be used here.";
 
 /// The program whose approval or caller check was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,11 +119,19 @@ pub enum Refusal<'a> {
     SecretNotApproved {
         program: Program,
     },
+    SudoDeclined,
     SecretApprovalExpired {
         program: Program,
         minutes: u64,
     },
+    SudoAnswerTimedOut {
+        minutes: u64,
+    },
     SecretApprovalUnavailable,
+    SecretApprovalUnreachable {
+        program: Program,
+    },
+    SecretComputerRemoved,
     SecretVaultFeatureOff {
         program: Program,
     },
@@ -210,11 +219,22 @@ pub enum SudoRefusal {
     #[serde(rename = "sudo_non_password_prompt")]
     NonPasswordPrompt,
     #[serde(rename = "secret_not_approved")]
-    NotApproved,
+    NotApproved {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        declined: bool,
+    },
     #[serde(rename = "secret_approval_expired")]
-    ApprovalExpired,
+    ApprovalExpired {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_answer: bool,
+    },
     #[serde(rename = "secret_approval_unavailable")]
-    ApprovalUnavailable,
+    ApprovalUnavailable {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unreachable: bool,
+    },
+    #[serde(rename = "not_found")]
+    ComputerRemoved,
     #[serde(rename = "secret_card_lost")]
     CardLost,
     #[serde(rename = "secret_not_maskable")]
@@ -240,9 +260,15 @@ impl SudoRefusal {
             Refusal::SudoPasswordRejected => Self::PasswordRejected,
             Refusal::SudoRequiresTerminal => Self::RequiresTerminal,
             Refusal::SudoNonPasswordPrompt => Self::NonPasswordPrompt,
-            Refusal::SecretNotApproved { .. } => Self::NotApproved,
-            Refusal::SecretApprovalExpired { .. } => Self::ApprovalExpired,
-            Refusal::SecretApprovalUnavailable => Self::ApprovalUnavailable,
+            Refusal::SecretNotApproved { .. } => Self::NotApproved { declined: false },
+            Refusal::SudoDeclined => Self::NotApproved { declined: true },
+            Refusal::SecretApprovalExpired { .. } => Self::ApprovalExpired { no_answer: false },
+            Refusal::SudoAnswerTimedOut { .. } => Self::ApprovalExpired { no_answer: true },
+            Refusal::SecretApprovalUnavailable => Self::ApprovalUnavailable { unreachable: false },
+            Refusal::SecretApprovalUnreachable { .. } => {
+                Self::ApprovalUnavailable { unreachable: true }
+            }
+            Refusal::SecretComputerRemoved => Self::ComputerRemoved,
             Refusal::SecretCardLost => Self::CardLost,
             Refusal::SecretNotMaskable => Self::NotMaskable,
             Refusal::SecretVaultFeatureOff { .. } => Self::VaultFeatureOff,
@@ -256,14 +282,22 @@ impl SudoRefusal {
             Self::PasswordRejected => Refusal::SudoPasswordRejected,
             Self::RequiresTerminal => Refusal::SudoRequiresTerminal,
             Self::NonPasswordPrompt => Refusal::SudoNonPasswordPrompt,
-            Self::NotApproved => Refusal::SecretNotApproved {
+            Self::NotApproved { declined: false } => Refusal::SecretNotApproved {
                 program: Program::Sudo,
             },
-            Self::ApprovalExpired => Refusal::SecretApprovalExpired {
+            Self::NotApproved { declined: true } => Refusal::SudoDeclined,
+            Self::ApprovalExpired { no_answer: false } => Refusal::SecretApprovalExpired {
                 program: Program::Sudo,
                 minutes: 10,
             },
-            Self::ApprovalUnavailable => Refusal::SecretApprovalUnavailable,
+            Self::ApprovalExpired { no_answer: true } => {
+                Refusal::SudoAnswerTimedOut { minutes: 10 }
+            }
+            Self::ApprovalUnavailable { unreachable: false } => Refusal::SecretApprovalUnavailable,
+            Self::ApprovalUnavailable { unreachable: true } => Refusal::SecretApprovalUnreachable {
+                program: Program::Sudo,
+            },
+            Self::ComputerRemoved => Refusal::SecretComputerRemoved,
             Self::CardLost => Refusal::SecretCardLost,
             Self::NotMaskable => Refusal::SecretNotMaskable,
             Self::NotDelivered => Refusal::SecretNotDelivered,
@@ -282,8 +316,12 @@ impl Refusal<'_> {
     fn entry(&self) -> (&'static str, &'static str) {
         match self {
             Self::SecretNotApproved { .. } => ("secret_not_approved", "The user declined the {program} request; nothing was sent."),
+            Self::SudoDeclined => ("secret_not_approved", "The user declined the sudo request; the command did not run."),
+            Self::SudoAnswerTimedOut { .. } => ("secret_approval_expired", "No answer to the sudo request within {minutes} minutes; the command did not run."),
             Self::SecretApprovalExpired { .. } => ("secret_approval_expired", "No answer to the {program} request within {minutes} minutes; nothing was sent."),
-            Self::SecretApprovalUnavailable => ("secret_approval_unavailable", "The approval service is not reachable, so nothing was sent; try again later."),
+            Self::SecretApprovalUnreachable { program: Program::Sudo } => ("secret_approval_unavailable", "The approval service is not reachable, so the command did not run; try again later."),
+            Self::SecretApprovalUnavailable | Self::SecretApprovalUnreachable { .. } => ("secret_approval_unavailable", "The approval service is not reachable, so nothing was sent; try again later."),
+            Self::SecretComputerRemoved => ("not_found", COMPUTER_REMOVED),
             Self::SecretVaultFeatureOff { .. } => ("secret_vault_feature_off", "The credential vault has local secrets for {program} turned off, so nothing was sent; the user can turn it on with `ck auth secret local-programs`."),
             Self::SecretNotDelivered => ("secret_not_delivered", "The typed secret could not be read, so nothing was sent; run the command again."),
             Self::SecretNotMaskable => ("secret_not_maskable", "AFT could not hide this secret in the command's output, so nothing was sent."),
@@ -329,6 +367,9 @@ impl Refusal<'_> {
             Self::SecretApprovalExpired { program, minutes } => template
                 .replace("{program}", program.as_str())
                 .replace("{minutes}", &minutes.to_string()),
+            Self::SudoAnswerTimedOut { minutes } => {
+                template.replace("{minutes}", &minutes.to_string())
+            }
             Self::SecretRequestInvalid { reason } => template.replace("{reason}", reason.as_str()),
             Self::SshHostUnknown { host: Some(host) } => template.replace("{host}", host),
             Self::SshHostUnknown { host: None } => template.replace(" ({host})", ""),
@@ -352,7 +393,10 @@ impl Refusal<'_> {
                 template.replace("{pids}", &pids)
             }
             Self::SecretEnvReserved { name } => template.replace("{NAME}", &escape_env_name(name)),
-            Self::SecretApprovalUnavailable
+            Self::SudoDeclined
+            | Self::SecretApprovalUnavailable
+            | Self::SecretApprovalUnreachable { .. }
+            | Self::SecretComputerRemoved
             | Self::SecretNotDelivered
             | Self::SecretNotMaskable
             | Self::SecretCardLost
@@ -477,6 +521,26 @@ mod tests {
         },
         "secret_not_approved",
         "The user declined the sudo request; nothing was sent."
+    );
+    golden!(
+        sudo_declined,
+        Refusal::SudoDeclined,
+        "secret_not_approved",
+        "The user declined the sudo request; the command did not run."
+    );
+    golden!(
+        sudo_expired,
+        Refusal::SudoAnswerTimedOut { minutes: 9 },
+        "secret_approval_expired",
+        "No answer to the sudo request within 9 minutes; the command did not run."
+    );
+    golden!(
+        sudo_service_unreachable,
+        Refusal::SecretApprovalUnreachable {
+            program: Program::Sudo
+        },
+        "secret_approval_unavailable",
+        "The approval service is not reachable, so the command did not run; try again later."
     );
     golden!(
         secret_approval_expired,

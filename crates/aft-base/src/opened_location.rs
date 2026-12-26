@@ -28,7 +28,62 @@ pub fn opened_location_as(file: &File, named: &Path) -> io::Result<PathBuf> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn system_answer(file: &File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
-    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    let location = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    #[cfg(target_os = "linux")]
+    return location.map_err(|error| proc_error(error, c"/proc"));
+    #[cfg(target_os = "android")]
+    location
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct ProcUnavailable;
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for ProcUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("/proc isn't available here")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for ProcUnavailable {}
+
+#[cfg(target_os = "linux")]
+fn proc_error(error: io::Error, mountpoint: &std::ffi::CStr) -> io::Error {
+    // A failed descriptor lookup alone doesn't prove procfs is missing.
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the path is NUL-terminated and statfs initializes stat on success.
+    let missing = unsafe {
+        if libc::statfs(mountpoint.as_ptr(), stat.as_mut_ptr()) == 0 {
+            stat.assume_init().f_type != libc::PROC_SUPER_MAGIC as _
+        } else {
+            io::Error::last_os_error().kind() == io::ErrorKind::NotFound
+        }
+    };
+    if missing {
+        io::Error::new(error.kind(), ProcUnavailable)
+    } else {
+        error
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn missing_proc_keeps_the_path_refusal_with_mount_advice() {
+    let raw = || io::Error::from_raw_os_error(libc::ENOENT);
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::ffi::OsStrExt;
+    let no_proc = std::ffi::CString::new(temp.path().as_os_str().as_bytes()).unwrap();
+    let path = Path::new("/project/src");
+    let error = crate::opened_floor::location_unknown(path, &proc_error(raw(), &no_proc));
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(crate::opened_floor::protected_alias(&error)
+        .unwrap()
+        .is_location_unknown());
+    assert_eq!(error.to_string(), "path '/project/src' can't be checked, because /proc isn't available here. Mount /proc in this container and try again.");
+    let error = crate::opened_floor::location_unknown(path, &proc_error(raw(), c"/proc"));
+    assert_eq!(error.to_string(), crate::opened_floor::LOCATION_UNKNOWN);
 }
 
 #[cfg(target_os = "macos")]

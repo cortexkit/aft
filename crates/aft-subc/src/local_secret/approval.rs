@@ -268,7 +268,12 @@ impl Broker {
                 approved.defer(move || {
                     Box::pin(async move {
                         tokio::task::spawn_blocking(move || {
-                            let reply = vault.secret_local_use(&wire).map_err(|_| unavailable())?;
+                            let reply = vault.secret_local_use(&wire).map_err(|detail| {
+                                vault_unavailable(
+                                    &VaultFault::from_transport(&detail),
+                                    Program::Sudo,
+                                )
+                            })?;
                             match crate::secret::vault::local_secret_outcome(
                                 &wire,
                                 statement::decode_answer(&wire, &reply)?,
@@ -555,10 +560,11 @@ impl Broker {
             let reply = match reply {
                 Ok(reply) => reply,
                 Err(detail) => {
+                    let fault = VaultFault::from_transport(&detail);
                     return Ok(VaultReply::Failed(
-                        unavailable(),
-                        VaultFault::from_transport(&detail),
-                    ))
+                        vault_unavailable(&fault, program),
+                        fault,
+                    ));
                 }
             };
             let answer = statement::decode_answer(&request, &reply)
@@ -608,8 +614,26 @@ impl Broker {
             };
             match step {
                 Step::AskAgain => {}
-                Step::Declined => return Err(not_approved(program)),
-                Step::Expired => return Err(expired(program)),
+                Step::Declined => return Err(declined(program)),
+                Step::Expired => {
+                    // A replacement card alone does not tell us how the last one ended.
+                    return Err(
+                        if matches!(
+                            reply,
+                            VaultReply::Failed(
+                                _,
+                                VaultFault::Refused {
+                                    reason: Some(crate::secret::RefusalReason::Expired),
+                                    ..
+                                }
+                            )
+                        ) {
+                            expired(program)
+                        } else {
+                            approval_expired(program)
+                        },
+                    );
+                }
                 Step::GiveUp => {
                     return match reply {
                         VaultReply::Answer(answer) => Ok(answer),
@@ -879,12 +903,11 @@ impl Broker {
                         };
                         if decision != Some("allow") {
                             // Only a real "decline" is the person's answer.
-                            let end = if decision == Some("decline") {
-                                CardEnd::Declined
+                            return Err(if decision == Some("decline") {
+                                log.refused(CardEnd::Declined, declined(program))
                             } else {
-                                CardEnd::AnswerInvalid
-                            };
-                            return Err(log.refused(end, not_approved(program)));
+                                log.refused(CardEnd::AnswerInvalid, not_approved(program))
+                            });
                         }
                         "once"
                     } else {
@@ -895,7 +918,7 @@ impl Broker {
                         "hour" => RuleDuration::Hour,
                         "session" => RuleDuration::Session,
                         "decline" => {
-                            return Err(log.refused(CardEnd::Declined, not_approved(program)));
+                            return Err(log.refused(CardEnd::Declined, declined(program)));
                         }
                         _ => return Err(invalid()),
                     };
@@ -911,17 +934,45 @@ fn not_approved(program: Program) -> Refusal<'static> {
     Refusal::SecretNotApproved { program }
 }
 
+fn declined(program: Program) -> Refusal<'static> {
+    match program {
+        Program::Sudo => Refusal::SudoDeclined,
+        _ => not_approved(program),
+    }
+}
+
 fn for_program(error: Refusal<'static>, program: Program) -> Refusal<'static> {
-    if matches!(error, Refusal::SecretNotApproved { .. }) {
-        not_approved(program)
-    } else {
-        error
+    match error {
+        Refusal::SecretNotApproved { .. } => not_approved(program),
+        Refusal::SecretApprovalUnreachable { .. } => unreachable_service(program),
+        _ => error,
     }
 }
 fn unavailable() -> Refusal<'static> {
     Refusal::SecretApprovalUnavailable
 }
+fn unreachable_service(program: Program) -> Refusal<'static> {
+    if program == Program::Sudo {
+        Refusal::SecretApprovalUnreachable { program }
+    } else {
+        unavailable()
+    }
+}
+fn vault_unavailable(fault: &VaultFault, program: Program) -> Refusal<'static> {
+    if *fault == VaultFault::NoRoute {
+        unreachable_service(program)
+    } else {
+        unavailable()
+    }
+}
 fn expired(program: Program) -> Refusal<'static> {
+    if program == Program::Sudo {
+        Refusal::SudoAnswerTimedOut { minutes: 10 }
+    } else {
+        approval_expired(program)
+    }
+}
+fn approval_expired(program: Program) -> Refusal<'static> {
     Refusal::SecretApprovalExpired {
         program,
         minutes: 10,
@@ -2481,7 +2532,7 @@ mod tests {
             f.cards.withdrawal_release.notify_one();
         };
         let (result, ()) = tokio::join!(operation, observe);
-        assert_eq!(result.err(), Some(not_approved(Program::Sudo)));
+        assert_eq!(result.err(), Some(Refusal::SudoDeclined));
     }
 
     #[tokio::test]
@@ -2528,7 +2579,7 @@ mod tests {
             .scope(Arc::new(AtomicI64::new(10)), async {
                 assert_eq!(
                     approved.spawn_sudo(|| panic!("expired spawn")).await,
-                    Err(expired(Program::Sudo))
+                    Err(approval_expired(Program::Sudo))
                 );
                 assert!(approved.test_state().0.is_none());
                 assert_eq!(
@@ -3148,12 +3199,19 @@ impl Consent for ProductionConsent {
             let mut ready = self.ready.clone();
             tokio::time::timeout(Duration::from_secs(10), async {
                 while !*ready.borrow() {
-                    ready.changed().await.map_err(|_| unavailable())?;
+                    ready
+                        .changed()
+                        .await
+                        .map_err(|_| Refusal::SecretApprovalUnreachable {
+                            program: Program::Ssh,
+                        })?;
                 }
                 Ok(())
             })
             .await
-            .map_err(|_| unavailable())??;
+            .map_err(|_| Refusal::SecretApprovalUnreachable {
+                program: Program::Ssh,
+            })??;
             if *self.lost.borrow() {
                 return Err(Refusal::SecretCardLost);
             }

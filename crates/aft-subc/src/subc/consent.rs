@@ -2399,76 +2399,18 @@ fn prepare_shell(
     }))
 }
 
-const READ_TREE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools within the directory tree rooted at {path}. Protected paths remain denied.";
-pub const READ_FILE_SCOPE_REASON: &str = "Allow scope: read-only access for all AFT read tools to the displayed file only. Protected paths remain denied.";
-pub const WRITE_TREE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools within the displayed directory tree. Protected paths remain denied.";
-const WRITE_FILE_SCOPE_REASON: &str = "Allow scope: read/write access for all AFT file tools to the displayed file only. Protected paths remain denied.";
+const READ_TREE_SCOPE_REASON: &str = "Covers reading everything in this folder, except places that are always closed, such as saved logins.";
+pub const READ_FILE_SCOPE_REASON: &str = "Covers reading this file only.";
+pub const WRITE_TREE_SCOPE_REASON: &str = "Covers reading and changing everything in this folder, except places that are always closed, such as saved logins.";
+const WRITE_FILE_SCOPE_REASON: &str = "Covers reading and changing this file only.";
 
 pub fn scope_reason(grant: &AccessGrant) -> String {
     match (grant.operation, grant.kind) {
-        (AccessOperation::Read, GrantKind::Subtree) => {
-            let budget = 160 - READ_TREE_SCOPE_REASON.replace("{path}", "").chars().count();
-            let path = scope_reason_path(&grant.path, &super::permissions::home_folders(), budget);
-            READ_TREE_SCOPE_REASON.replace("{path}", &path)
-        }
+        (AccessOperation::Read, GrantKind::Subtree) => READ_TREE_SCOPE_REASON.into(),
         (AccessOperation::Read, GrantKind::File) => READ_FILE_SCOPE_REASON.into(),
         (AccessOperation::Write, GrantKind::Subtree) => WRITE_TREE_SCOPE_REASON.into(),
         (AccessOperation::Write, GrantKind::File) => WRITE_FILE_SCOPE_REASON.into(),
     }
-}
-
-pub fn scope_reason_path(path: &Path, homes: &[PathBuf], budget: usize) -> String {
-    let displayed = super::permissions::display_path(path, homes);
-    if displayed.chars().count() <= budget {
-        return displayed;
-    }
-    let separator = std::path::MAIN_SEPARATOR;
-    let parts = displayed
-        .split(separator)
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>();
-    let repository = parts.last().copied().unwrap_or(&displayed);
-    if repository.chars().count() > budget {
-        // The card's fixed sentence leaves limited space even for one folder.
-        let leading = (budget - 1).div_ceil(2);
-        let trailing = budget - leading - 1;
-        let end = repository.chars().count() - trailing;
-        return format!(
-            "{}…{}",
-            repository.chars().take(leading).collect::<String>(),
-            repository.chars().skip(end).collect::<String>()
-        );
-    }
-    // A network folder starts at its share, `\\server\share`; the server alone
-    // names no folder.
-    let share = cfg!(windows) && displayed.starts_with(r"\\") && parts.len() > 1;
-    let first = if share {
-        format!(r"\\{}\{}", parts[0], parts[1])
-    } else if displayed.starts_with(separator) {
-        format!("{separator}{}", parts[0])
-    } else {
-        parts[0].to_owned()
-    };
-    let head_parts = if share { 2 } else { 1 };
-    let keep_first = parts.len() > head_parts
-        && format!("{first}{separator}…{separator}{repository}")
-            .chars()
-            .count()
-            <= budget;
-    let mut result = repository.to_owned();
-    for start in (head_parts..parts.len()).rev() {
-        let suffix = parts[start..].join(&separator.to_string());
-        let candidate = if keep_first {
-            format!("{first}{separator}…{separator}{suffix}")
-        } else {
-            format!("…{separator}{suffix}")
-        };
-        if candidate.chars().count() > budget {
-            break;
-        }
-        result = candidate;
-    }
-    result
 }
 
 pub(crate) use crate::access_policy::directory_scope;

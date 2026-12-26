@@ -164,6 +164,7 @@ impl BgTask {
             sudo_refusal: metadata.sudo_refusal.clone(),
             app_launch_blocked: metadata.app_launch_blocked,
             missed_login: metadata.missed_login,
+            saved_key_write_refused: metadata.saved_key_write_refused,
             changed_files: None,
             info: BgTaskInfo {
                 task_id: self.task_id.clone(),

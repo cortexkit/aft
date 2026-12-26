@@ -80,6 +80,48 @@ fn pending_limit(reason: &str) -> Value {
     json!({"result":{"error":{"code":"pending_limit", "class":"transient", "reason":reason}}})
 }
 
+#[tokio::test]
+async fn ssh_git_and_sudo_explain_why_a_removed_computer_gets_no_saved_key() {
+    for program in [Program::Ssh, Program::Git, Program::Sudo] {
+        let f = waiting_fixture();
+        f.vault.reply_once(json!({"result": {"error": {
+            "code": "not_found", "class": "permanent", "reason": "computer_removed"
+        }}}));
+        let refusal = deliver(&f, program).await.unwrap_err();
+        assert_eq!(refusal.render(), "This computer isn't in the person's CortexKit account any more, so saved keys given for all their computers can't be used here.");
+        assert_no_card_of_aft(&f);
+    }
+}
+
+#[tokio::test]
+async fn sudo_distinguishes_an_unreachable_vault_from_a_failed_call() {
+    struct VaultError(&'static str);
+    impl SecretUseTransport for VaultError {
+        fn secret_local_use(&self, _: &Request) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+            Err(self.0.into())
+        }
+        fn secret_use(&self, _: Value) -> std::result::Result<Zeroizing<Vec<u8>>, String> {
+            unreachable!("sudo uses secret.local_use")
+        }
+    }
+    for (error, expected) in [
+        (
+            "secret.use route unavailable",
+            "The approval service is not reachable, so the command did not run; try again later.",
+        ),
+        (
+            "the call failed",
+            "The approval service is not reachable, so nothing was sent; try again later.",
+        ),
+    ] {
+        let mut f = waiting_fixture();
+        f.broker.vault = Arc::new(VaultError(error));
+        let refusal = deliver(&f, Program::Sudo).await.unwrap_err();
+        assert_eq!(refusal.render(), expected);
+        assert_eq!(refusal.code(), "secret_approval_unavailable");
+    }
+}
+
 async fn yes(program: Program, material: &[u8]) {
     let f = waiting_fixture();
     let (delivered, ()) = tokio::join!(deliver(&f, program), async {
@@ -93,10 +135,12 @@ async fn yes(program: Program, material: &[u8]) {
 }
 
 async fn no(program: Program) {
-    for (reason, expected) in [
-        ("declined", not_approved(program)),
-        ("expired", expired(program)),
-    ] {
+    let declined = if program == Program::Sudo {
+        Refusal::SudoDeclined
+    } else {
+        not_approved(program)
+    };
+    for (reason, expected) in [("declined", declined), ("expired", expired(program))] {
         let f = waiting_fixture();
         let (delivered, ()) = tokio::join!(deliver(&f, program), async {
             tokio::time::sleep(WAITING).await;
@@ -108,10 +152,7 @@ async fn no(program: Program) {
     // The person said no less than a minute ago: no card is open at all.
     let f = waiting_fixture();
     f.vault.reply_once(pending_limit("declined"));
-    assert_eq!(
-        deliver(&f, program).await.err(),
-        Some(not_approved(program))
-    );
+    assert_eq!(deliver(&f, program).await.err(), Some(declined));
 }
 
 #[tokio::test(start_paused = true)]
@@ -167,7 +208,7 @@ async fn one_yes_to_the_vaults_card_starts_only_one_of_two_sudo_commands() {
     });
     assert_eq!(started.load(Ordering::SeqCst), 1);
     let refused = [first, second].into_iter().filter_map(|run| run.err());
-    assert_eq!(refused.collect::<Vec<_>>(), [not_approved(Program::Sudo)]);
+    assert_eq!(refused.collect::<Vec<_>>(), [Refusal::SudoDeclined]);
 }
 
 #[tokio::test(start_paused = true)]
