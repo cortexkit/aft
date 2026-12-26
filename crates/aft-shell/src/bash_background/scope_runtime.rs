@@ -422,22 +422,24 @@ impl BgTaskRegistry {
                     .and_then(|record| read_task_at(&record))
                 {
                     Ok(metadata) => Some(metadata),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        // A lost record can still have an in-memory identity.
-                        // Cleanup may already hold the state lock, so never
-                        // block while recovering that identity.
-                        task.state
+                    Err(error) => {
+                        // A lost or damaged record can still have an identity
+                        // in memory. Cleanup may already hold the state lock,
+                        // so never block while recovering that identity.
+                        let known = task
+                            .state
                             .try_lock()
                             .ok()
-                            .map(|state| state.metadata.clone())
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "task scope kill could not read metadata for {task_id}: {error}"
-                        );
-                        return Err(format!(
-                            "task scope aft-task-{task_id}.scope could not be killed"
-                        ));
+                            .map(|state| state.metadata.clone());
+                        if known.is_none() && error.kind() != std::io::ErrorKind::NotFound {
+                            log::warn!(
+                                "task scope kill could not read metadata for {task_id}: {error}"
+                            );
+                            return Err(format!(
+                                "task scope aft-task-{task_id}.scope could not be killed"
+                            ));
+                        }
+                        known
                     }
                 };
                 if let Some(metadata) = metadata {

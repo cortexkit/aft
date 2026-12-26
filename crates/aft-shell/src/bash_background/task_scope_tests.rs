@@ -1355,10 +1355,16 @@ fn task_scope_kill_record_error_is_static_and_cached_handle_wins() {
         root.path().join("system.slice/module.service"),
         root.path().to_path_buf(),
         || {
+            // While somebody holds the task's state, only the damaged record
+            // could say whether the command has a scope.
+            let held = task.lock_state().unwrap();
             assert_eq!(
                 registry.kill_task_scope(&id).unwrap_err(),
                 format!("task scope aft-task-{id}.scope could not be killed")
-            )
+            );
+            drop(held);
+            // The state in memory knows that this command has none.
+            registry.kill_task_scope(&id).unwrap();
         },
     );
     std::fs::write(root.path().join("cgroup.kill"), "0").unwrap();
