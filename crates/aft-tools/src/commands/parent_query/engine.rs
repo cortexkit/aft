@@ -471,8 +471,12 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
     // which reports the failure the way a direct search would.
     let (embedding, _embedding_key) = session.embedding_for_query();
     let semantic = embedding.semantic();
+    // The instruction and the time limit of a query apply without a new
+    // session, and two apps can each have their own, so they come from the
+    // caller's settings and not from the copy the shared session keeps.
     let query_config = ctx.config();
-    let instruction = &query_config.semantic.query_instruction;
+    let query_settings = &query_config.semantic;
+    let instruction = &query_settings.query_instruction;
     let mut model = query_for_embedding
         .and_then(|_| semantic.ready())
         .and_then(|semantic| lock(&semantic.model).take());
@@ -482,7 +486,7 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
         let vector = handle
             .embed_query_cached(
                 query,
-                crate::semantic_index::QueryBudget::from_config(&embedding.config),
+                crate::semantic_index::QueryBudget::from_config(query_settings),
             )
             .ok()?;
         model.adopt_query_dimension(&handle);
@@ -538,12 +542,14 @@ fn search_with_disclosure(req: &RawRequest, ctx: &AppContext, session: &ParentSe
                vector: Option<&Vec<f32>>| {
         let mut engine = lock(&child.engine);
         let engine = engine.get_or_insert_with(|| ChildEngine::new(session, child, &embedding));
-        // A child retry must use the same credential and instruction as the
-        // parent query, not the config from when the child engine was opened.
+        // A child retry must use the same credential, instruction and time
+        // limit as the parent query, not the config from when the child
+        // engine was opened.
         let _embedding_pin = query_for_embedding.map(|_| {
             let mut config = engine.ctx.config().as_ref().clone();
             config.semantic = embedding.config.clone();
             config.semantic.query_instruction.clone_from(instruction);
+            config.semantic.query_timeout_ms = query_settings.query_timeout_ms;
             engine.ctx.pin_config_to(Arc::new(config))
         });
         if let Some(checkout) = checkout {
