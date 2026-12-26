@@ -400,16 +400,16 @@ mod tests {
         let ahead = now + 365 * 24 * HOUR_MS;
         grant(&conn, &scope, &ssh, RuleDuration::Hour, ahead).unwrap();
         assert!(!matches(&conn, &scope, &ssh, now, |_| true).unwrap());
-        let count = || -> i64 {
+        fn rule_count(conn: &Connection) -> i64 {
             conn.query_row(
                 "SELECT count(*) FROM local_secret_source_a_rules",
                 [],
                 |r| r.get(0),
             )
             .unwrap()
-        };
+        }
         assert_eq!(
-            count(),
+            rule_count(&conn),
             0,
             "over-long rule must be deleted, not only hidden"
         );
@@ -419,10 +419,10 @@ mod tests {
         // Exactly an hour left is still allowed; one millisecond more is not.
         grant(&conn, &scope, &ssh, RuleDuration::Hour, now).unwrap();
         assert!(matches(&conn, &scope, &ssh, now, |_| true).unwrap());
-        assert_eq!(count(), 1);
+        assert_eq!(rule_count(&conn), 1);
         grant(&conn, &scope, &ssh, RuleDuration::Hour, now + 1).unwrap();
         assert!(!matches(&conn, &scope, &ssh, now, |_| true).unwrap());
-        assert_eq!(count(), 0);
+        assert_eq!(rule_count(&conn), 0);
 
         // Session rules have no hour length and are untouched by this bound.
         grant(&conn, &scope, &ssh, RuleDuration::Session, now).unwrap();
@@ -432,6 +432,6 @@ mod tests {
         let mut conn = conn;
         grant(&conn, &scope, &ssh, RuleDuration::Hour, now + 60_000).unwrap();
         assert_eq!(prune_startup(&mut conn, now, |_| true).unwrap(), 1);
-        assert_eq!(count(), 1);
+        assert_eq!(rule_count(&conn), 1);
     }
 }

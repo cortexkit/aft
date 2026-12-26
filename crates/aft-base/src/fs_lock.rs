@@ -2303,7 +2303,9 @@ fn machine_mark() -> Option<&'static str> {
 /// True when two Linux marks name one kernel boot but different PID namespaces
 /// (two containers on one host, whose process numbers cannot be compared).
 fn same_boot_other_pid_namespace(recorded: &str, ours: &str) -> bool {
-    let parts = |mark: &str| mark.strip_prefix("linux:")?.split_once(':');
+    fn parts(mark: &str) -> Option<(&str, &str)> {
+        mark.strip_prefix("linux:")?.split_once(':')
+    }
     match (parts(recorded), parts(ours)) {
         (Some((recorded_boot, recorded_ns)), Some((our_boot, our_ns))) => {
             recorded_boot == our_boot && recorded_ns != our_ns
