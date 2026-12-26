@@ -892,8 +892,11 @@ fn not_rolled_back_note(left: &[(PathBuf, String)], checkpoint: &str) -> String 
     if left.is_empty() {
         return String::new();
     }
+    // The rollback goes from the last file to the first.
+    let mut left: Vec<_> = left.iter().collect();
+    left.sort();
     let (changed, failed): (Vec<_>, Vec<_>) =
-        left.iter().partition(|(_, reason)| reason == NOT_OURS);
+        left.into_iter().partition(|(_, reason)| reason == NOT_OURS);
     let mut note = String::new();
     if !changed.is_empty() {
         let changed: Vec<_> = changed

@@ -76,7 +76,7 @@ mod tests {
         let read = |session: &str, start: u64| {
             let request = serde_json::from_value(serde_json::json!({
                 "id": "lines", "command": "read", "session_id": session,
-                "params": {"file": task.paths().stdout, "start_line": start, "end_line": start + 1},
+                "file": task.paths().stdout, "start_line": start, "end_line": start + 1,
             }))
             .unwrap();
             crate::commands::read::handle_read(&request, &ctx)

@@ -58,7 +58,7 @@ mod windows_shells;
 const REGEN_ENV: &str = "AFT_GH_SHIM_WIRE_GOLDENS_REGEN";
 const REPOSITORY: &str = "cortexkit/aft";
 /// The number of AFT's own list of commands in every request.
-const LIST_VERSION: u64 = 33;
+const LIST_VERSION: u64 = 34;
 /// It has a bot like `REPOSITORY`, and it is never the origin of
 /// any checkout a test runs in.
 const OTHER_BOUND_REPOSITORY: &str = "cortexkit/magic-context";
@@ -2224,7 +2224,7 @@ fn write_v23_transcript(section: &str) {
               The real shim ran against the strict Plexus-contract stand-in, not live GitHub.\n\
               Each sent JSON block preserves the received frame body byte for byte; the newline before its closing fence is not part of the payload.\n\
               The frame wraps the governed request in `params.request` and carries a fresh `params.request_nonce`.\n\
-              Request comparisons substitute the rig repository (`cortexkit/aft`) and list number (33), and ignore runtime metadata and rung timestamps.\n\
+              Request comparisons substitute the rig repository (`cortexkit/aft`) and list number (34), and ignore runtime metadata and rung timestamps.\n\
               Vector requests below are the unmodified vendored expectations. GitHub read/write counts come from those vectors, not live traffic.\n\
               Ownership and head-moved refusals reach Plexus by design: only Plexus can read PR ownership and head. Their vectors record no GitHub write.\n\n",
         )

@@ -348,7 +348,7 @@
     "file": "sample.cu",
     "symbol": "transform",
     "expression": "data",
-    "reason": "trace_data hops are exact: an assignment in the origin function, and an argument followed into the callee's parameter",
+    "reason": "trace_data runs the right side of an assignment with the names from before it, so `data[index] = scale(data[index])` passes an element of `data`, which is not followed into the callee",
     "data_layer": {
       "expression": "data",
       "origin_file": "sample.cu",
@@ -360,14 +360,6 @@
           "variable": "data[index]",
           "line": 7,
           "flow_type": "assignment",
-          "approximate": false
-        },
-        {
-          "file": "sample.cu",
-          "symbol": "scale",
-          "variable": "float value",
-          "line": 1,
-          "flow_type": "parameter",
           "approximate": false
         }
       ],

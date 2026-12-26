@@ -290,7 +290,7 @@ fn tagged_line_payload(row: &CorpusRow, response: &Value) -> Result<Vec<u8>, Str
     let mut payload = String::new();
     for line in lines {
         let (number, content) = line
-            .split_once(": ")
+            .split_once(':')
             .ok_or_else(|| format!("missing line number in {line:?}"))?;
         numbers.push(number.parse::<usize>().map_err(|error| error.to_string())?);
         payload.push_str(content);

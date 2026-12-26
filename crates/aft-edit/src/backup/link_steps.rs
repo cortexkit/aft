@@ -40,7 +40,9 @@ impl BackupStore {
         let Ok(session) = request_session(session) else {
             return named;
         };
-        if !path.is_symlink() {
+        // The steps are found by name. Only a link needs a look at the disk,
+        // and a network folder gets none without a permission.
+        if aft_base::network_share::withheld(path) || !path.is_symlink() {
             return named;
         }
         // Also finds the place of a target that is missing by now.

@@ -1645,7 +1645,7 @@ mod tests {
         *f.cards.mode.lock().unwrap() = "desktop-decline".into();
         assert_eq!(
             f.broker.sudo(sudo()).await.err(),
-            Some(not_approved(Program::Sudo))
+            Some(Refusal::SudoDeclined)
         );
     }
 

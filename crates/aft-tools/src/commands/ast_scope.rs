@@ -402,7 +402,12 @@ fn walk_root(
             Err(_) => continue,
         };
         crate::tool_progress::report();
-        if entry.file_type().is_some_and(|kind| kind.is_file()) && lang.matches_path(entry.path()) {
+        // The walk doesn't follow links, but a link that the caller named itself
+        // stands for its file, and its name tells the language.
+        let is_file = entry.file_type().is_some_and(|kind| {
+            kind.is_file() || (entry.depth() == 0 && kind.is_symlink() && entry.path().is_file())
+        });
+        if is_file && lang.matches_path(entry.path()) {
             files.push(entry.into_path());
             if files.len() == limit {
                 break;

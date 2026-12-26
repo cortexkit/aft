@@ -2,10 +2,9 @@ use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const SET: &str = "aft-provider-views-read-picture-v1";
-const README: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../aft/tests/fixtures/tool_views/aft-provider-views-read-picture-v1/README.md"
-));
+const README: &str = include_str!(
+    "../../../../../../../aft/tests/fixtures/tool_views/aft-provider-views-read-picture-v1/README.md"
+);
 
 pub(super) struct Attachment {
     info: Value,

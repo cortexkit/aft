@@ -131,8 +131,8 @@ fn earlier_bash_pages_keep_the_previous_output_as_the_live_shell_fallback() {
         .filter(|(_, entry)| entry.tool.name == "bash")
     {
         let mut history = entry.history.as_slice();
-        if current_bash_pins.contains_key(pin) && offers_runon(&entry.tool.input_schema) {
-            // The help of `runon` has its own revision too.
+        if current_bash_pins.contains_key(pin) {
+            // The later change of the tool's text has its own revision too.
             history = history.split_last().unwrap().1;
         }
         let (_, history) = history.split_last().expect("shortened-output revision");

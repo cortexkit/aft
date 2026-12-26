@@ -240,7 +240,7 @@ impl BgTaskRegistry {
             .into_iter()
             .chain(others)
             .find(|task_id| {
-                resolve_task_layout(&dir, task_id)
+                resolve_uninitialized_task_layout(&dir, task_id)
                     .and_then(|task| read_task_at(&task))
                     .is_ok_and(|metadata| metadata.task_id == *task_id && matches(&metadata))
             })

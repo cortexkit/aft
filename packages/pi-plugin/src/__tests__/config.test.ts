@@ -23,9 +23,9 @@ import {
   migrateAftConfigLocations,
   resolveBashConfig,
   resolveBridgePoolTransportOptions,
-  resolveGithubConfig,
   resolvedDisabledTools,
   resolvedIndexes,
+  resolveGithubConfig,
 } from "../config.js";
 
 const packageRoot = fileURLToPath(new URL("../../", import.meta.url));

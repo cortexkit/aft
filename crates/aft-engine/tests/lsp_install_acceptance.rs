@@ -294,9 +294,9 @@ fn installer_acceptance_typescript_module_extensions_match_direct_selection() {
         "versions": { "typescript-language-server": "4.3.4", "typescript": "5.9.3" },
     }));
     let state = fixture.app.installer_state();
-    let snapshot = await_bind(&state, &ticket);
-    assert!(snapshot.folders.contains(&fixture.paths.npm_bin(TLS)));
-    assert!(snapshot.folders.contains(&fixture.paths.npm_bin(SDK)));
+    await_bind(&state, &ticket);
+    fixture.wait_for_install(&state, TLS, "4.3.4");
+    fixture.wait_for_install(&state, SDK, "5.9.3");
 
     let config = ctx.config();
     assert!(servers_for_file(&mts, &config)

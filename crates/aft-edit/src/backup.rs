@@ -7401,14 +7401,14 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             dml.len(),
-            3,
-            "one append, one eviction and the recorded result must execute exactly three DML statements: {traced:?}"
+            4,
+            "one append, one eviction and the recorded result, which replaces its row, must execute exactly four DML statements: {traced:?}"
         );
         assert_eq!(
             dml.iter()
                 .filter(|sql| sql.trim_start().starts_with("DELETE FROM backups"))
                 .count(),
-            1
+            2
         );
         assert_eq!(
             dml.iter()

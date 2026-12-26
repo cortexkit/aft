@@ -167,7 +167,7 @@ type Project = Awaited<ReturnType<ReturnType<typeof createHost>["open"]>>;
 async function expectHashlineEdit(project: Project, from: string, to: string) {
   expect(project.editArguments()).toEqual(["patch"]);
   const read = await project.call("read", { path: "notes.txt" });
-  const tag = /^\[notes\.txt#([0-9A-F]{4})\]/.exec(read)?.[1];
+  const tag = /^\[[^\]]*\bnotes\.txt#([0-9A-F]{4})\]/.exec(read)?.[1];
   if (!tag) throw new Error(`the read carries no tag for the hashline edit:\n${read}`);
   expect(project.notes()).toStartWith(from);
   // The tool asks the engine for a preflight before it applies the patch.
