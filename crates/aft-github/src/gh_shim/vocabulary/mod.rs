@@ -42,10 +42,6 @@ struct Definition<'a> {
 struct Vocabulary {
     actions: BTreeMap<String, Action>,
     kinds: Vec<Value>,
-    /// Kinds a `github.repo.get` call may select for its own digest: all of
-    /// them except read kinds that exist only as a pre-read of a write and
-    /// have no standalone read action.
-    repo_get_kinds: Vec<Value>,
 }
 
 impl Vocabulary {
@@ -98,26 +94,9 @@ impl Vocabulary {
                 return Err("duplicate action ID".into());
             }
         }
-        // Pre-read-only kinds (v1.6 collaborator permission and review comment
-        // reads) have no action of their own. Keeping them out of `github.repo.get`
-        // selection leaves such paths on their fallback action, so the digest
-        // lookup never asks for an action that does not exist.
-        let repo_get_kinds = document
-            .kinds
-            .iter()
-            .filter(|kind| {
-                kind["class"] != "read"
-                    || kind.get("fallback") == Some(&Value::Bool(true))
-                    || actions
-                        .get(kind["kind"].as_str().unwrap_or(""))
-                        .is_some_and(|action| action.effect == Effect::Read)
-            })
-            .cloned()
-            .collect();
         Ok(Self {
             actions,
             kinds: document.kinds,
-            repo_get_kinds,
         })
     }
 
@@ -138,12 +117,21 @@ impl Vocabulary {
         if id != "github.repo.get" || arguments["args"]["path"] == "" {
             return Ok(self.read_digest(id));
         }
-        let kind = repo_get::selected_kind(&self.repo_get_kinds, arguments).ok_or(())?;
-        let action = self.actions.get(kind).ok_or(())?;
-        if action.effect != Effect::Read || !action.definition.iter().any(|member| member == kind) {
-            return Err(());
+        let kind = repo_get::selected_kind(&self.kinds, arguments).ok_or(())?;
+        if let Some(action) = self.actions.get(kind).filter(|action| {
+            action.effect == Effect::Read && action.definition.iter().any(|member| member == kind)
+        }) {
+            return Ok(Some(action.definition_digest.as_str()));
         }
-        Ok(Some(action.definition_digest.as_str()))
+        // A kind that exists only as a pre-read of a write (v1.6's collaborator
+        // permission and review-comment reads) has no standalone read action
+        // whose digest a `github.repo.get` call could carry. Such a read keeps
+        // the fallback action's digest, as it had before that kind existed.
+        let fallback = self
+            .kinds
+            .iter()
+            .find(|kind| kind.get("fallback") == Some(&Value::Bool(true)))?;
+        Ok(self.read_digest(fallback["kind"].as_str()?))
     }
 
     fn write_digest(&self, request: &Value) -> Option<&str> {

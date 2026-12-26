@@ -204,7 +204,9 @@ fn comment_deletion_is_always_refused_for_a_worker() {
             fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
         }
         {
-            // Bot path (no bypass) in a repository that has a bot: refused too.
+            // Bot path (no bypass) from a marked worker shell on a repository
+            // with a bot: refused too.
+            let _worker = Env::set("AFT_GH_SHIM_WORKER", Some("1"));
             let _no_bypass = Env::set("GH_SHIM_BYPASS", None);
             crate::gh_shim::live_owners::decide_for_test(
                 &fixture.paths.root,

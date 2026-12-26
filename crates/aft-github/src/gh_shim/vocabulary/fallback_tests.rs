@@ -357,7 +357,7 @@ fn formats_with_and_without_a_fallback_are_told_apart() {
     for format in [
         "github-vocabulary/v1.2",
         "github-vocabulary/v1.30",
-        "github-vocabulary/v1.6",
+        "github-vocabulary/v1.7",
     ] {
         without["kind"] = json!(format);
         assert_eq!(
