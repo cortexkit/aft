@@ -1170,16 +1170,44 @@ struct DbFacts {
     root_agents: BTreeMap<String, Vec<String>>,
     truncated_roots: std::collections::BTreeSet<String>,
     holders: HashMap<ScopeKey, GrantHolder>,
-    saved: Vec<crate::db::bash_tasks::BashTaskRow>,
-    saved_key: Option<(usize, u64, i64)>,
+    /// By row id, which is the order the list reads them in.
+    saved: SavedRows,
+    saved_key: Option<SavedKey>,
     samples: ShellSnapshotCache,
+}
+
+type SavedRows = BTreeMap<i64, crate::db::bash_tasks::BashTaskRow>;
+
+/// The state of the task store that saved rows were read at: the connection,
+/// this process's write generation, and SQLite's count of the commits that
+/// other connections made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SavedKey {
+    connection: u64,
+    generation: u64,
+    data_version: i64,
+}
+
+/// How cached [`SavedRows`] have to change to match the store.
+struct SavedChanges {
+    /// Row ids that are still shown and not written since, ascending.
+    kept: Vec<i64>,
+    /// The other shown rows, as they are now.
+    read: Vec<(i64, crate::db::bash_tasks::BashTaskRow)>,
+}
+
+impl SavedChanges {
+    fn apply(self, saved: &mut SavedRows) {
+        saved.retain(|id, _| self.kept.binary_search(id).is_ok());
+        saved.extend(self.read);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct FactsKey {
     revision: u64,
     roots: std::collections::BTreeSet<String>,
-    db_identity: Option<usize>,
+    db_identity: Option<u64>,
 }
 
 // Root-agent associations are sidebar hints, not an exhaustive agent inventory.
@@ -1389,8 +1417,13 @@ fn collect_at_store_revision(
     )
 }
 
-/// The saved task rows the pane can show, keyed by the database state they
-/// were read at; `None` for the rows when that state matches `previous_key`.
+/// What changed in the saved task rows the pane can show since `saved` was read
+/// at `previous_key`, with the state they are at now; no changes when that
+/// state is the same.
+///
+/// Rows that nobody wrote since are kept, not read again. That needs the name
+/// of every task written: if another connection committed, the connection was
+/// replaced or this process no longer knows its own writes, all are read.
 ///
 /// `bash_tasks` keeps every task until retention deletes it, so the table can
 /// be large while the pane shows few rows. The row ids come from one indexed
@@ -1400,38 +1433,55 @@ fn collect_at_store_revision(
 /// on the next collection: it changes the key read with the ids.
 fn read_saved_rows(
     db: &crate::db::DbMutex,
-    previous_key: Option<(usize, u64, i64)>,
+    previous_key: Option<SavedKey>,
+    saved: &SavedRows,
     generation: u64,
-) -> Option<(
-    (usize, u64, i64),
-    Option<Vec<crate::db::bash_tasks::BashTaskRow>>,
-)> {
-    let (saved_key, ids) = with_db_read(db, |conn| {
+) -> Option<(SavedKey, Option<SavedChanges>)> {
+    let (saved_key, changed) = with_db_read(db, |conn| {
         // data_version catches committed writes from other connections
         // and processes; the process generation covers this connection's
         // own writes, which SQLite excludes from data_version.
-        let version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-        let saved_key = (std::ptr::from_ref(db) as usize, generation, version);
-        let ids = if previous_key == Some(saved_key) {
-            None
-        } else {
-            Some(crate::db::bash_tasks::operator_shell_row_ids(
-                conn,
-                now().saturating_sub(RETENTION_MS),
-            )?)
+        let saved_key = SavedKey {
+            connection: db.identity(),
+            generation,
+            data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
         };
-        Ok((saved_key, ids))
+        if previous_key == Some(saved_key) {
+            return Ok((saved_key, None));
+        }
+        let ids = crate::db::bash_tasks::operator_shell_row_ids(
+            conn,
+            now().saturating_sub(RETENTION_MS),
+        )?;
+        // Asked under the lock and not only up to `generation`, so a write that
+        // got in just before the lock is read now, together with its row id.
+        let written = previous_key
+            .filter(|previous| {
+                previous.connection == saved_key.connection
+                    && previous.data_version == saved_key.data_version
+            })
+            .and_then(|previous| crate::db::bash_tasks::tasks_written_since(previous.generation));
+        Ok((saved_key, Some((ids, written))))
     })?;
-    let Some(ids) = ids else {
+    let Some((ids, written)) = changed else {
         return Some((saved_key, None));
     };
-    let mut saved = Vec::with_capacity(ids.len());
-    for batch in ids.chunks(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH) {
-        saved.extend(with_db_read_batch(db, |conn| {
+    // SQLite gives the row id of a deleted task to a new one. The cached row
+    // names the deleted task, whose deletion is a write like any other.
+    let (kept, changed): (Vec<i64>, Vec<i64>) = ids.into_iter().partition(|id| {
+        written.as_ref().is_some_and(|written| {
+            saved
+                .get(id)
+                .is_some_and(|row| !written.contains(&row.task_id))
+        })
+    });
+    let mut read = Vec::with_capacity(changed.len());
+    for batch in changed.chunks(crate::db::bash_tasks::OPERATOR_SHELL_ROW_BATCH) {
+        read.extend(with_db_read_batch(db, |conn| {
             crate::db::bash_tasks::bash_task_rows_by_rowid(conn, batch)
         })?);
     }
-    Some((saved_key, Some(saved)))
+    Some((saved_key, Some(SavedChanges { kept, read })))
 }
 
 fn collect_with_revisions(
@@ -1457,15 +1507,17 @@ fn collect_with_revisions(
     let key = FactsKey {
         revision,
         roots: bound_roots.clone(),
-        db_identity: db.map(|db| std::ptr::from_ref(db) as usize),
+        db_identity: db.map(crate::db::DbMutex::identity),
     };
     let mut dirty = previous.unpublished || previous.key.as_ref() != Some(&key);
     let mut facts = previous;
     let mut db_available = true;
     if let Some(db) = db {
-        if let Some((saved_key, saved)) = read_saved_rows(db, facts.saved_key, generation) {
-            if let Some(saved) = saved {
-                facts.saved = saved;
+        if let Some((saved_key, changes)) =
+            read_saved_rows(db, facts.saved_key, &facts.saved, generation)
+        {
+            if let Some(changes) = changes {
+                changes.apply(&mut facts.saved);
                 dirty = true;
             }
             facts.saved_key = Some(saved_key);
@@ -1507,7 +1559,7 @@ fn collect_with_revisions(
     }
     if observe {
         let observed_at = now();
-        for saved in &facts.saved {
+        for saved in facts.saved.values() {
             if sources.contains_key(&saved.task_id) {
                 continue;
             }

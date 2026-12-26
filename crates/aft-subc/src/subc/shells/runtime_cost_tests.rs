@@ -72,7 +72,7 @@ async fn shells_v1_refreshes_hand_the_saved_rows_on_without_copying_them() {
     let texts = || -> Vec<usize> {
         lock_facts(&service.db_facts)
             .saved
-            .iter()
+            .values()
             .map(|row| row.metadata.as_ptr() as usize)
             .collect()
     };
@@ -146,4 +146,101 @@ async fn shells_v1_dropped_refresh_keeps_its_rows_for_the_next_one() {
     assert_eq!(facts.saved.len(), 1);
     assert!(!facts.unpublished);
     assert_eq!(service.collect_calls.load(Ordering::Relaxed), 3);
+}
+
+fn trace_statements(db: &crate::db::DbMutex) {
+    db.lock()
+        .unwrap()
+        .trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_facts_sql),
+        )
+        .unwrap();
+    take_statements();
+}
+
+/// The statements run on this thread since the last call.
+fn take_statements() -> Vec<String> {
+    FACTS_SQL_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
+}
+
+/// How many saved rows these statements asked for with their metadata.
+fn rows_asked(statements: &[String]) -> usize {
+    statements
+        .iter()
+        .filter_map(|sql| sql.split_once("FROM bash_tasks WHERE rowid IN ("))
+        .map(|(_, ids)| ids.split(')').next().unwrap().split(',').count())
+        .sum()
+}
+
+/// Every step leaves the cached rows as a fresh read would return them. Only
+/// what a step wrote is read again, or everything when nobody can say what
+/// that was.
+#[test]
+fn shells_v1_one_written_task_reads_one_saved_row() {
+    use crate::db::bash_tasks::{delete_bash_task, operator_shell_rows, record_store_write};
+    const ROWS: usize = 3_200;
+    let (dir, _ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    record_tasks(&db.lock().unwrap(), ROWS);
+    let other = crate::db::open(&dir.path().join("aft.db")).unwrap();
+    trace_statements(&db);
+    let changed = |index, metadata: &str| BashTaskRow {
+        metadata: metadata.repeat(4096),
+        ..recorded_task(index)
+    };
+    let mut facts = DbFacts::default();
+    let mut step = |name: &str, expected: usize, write: &dyn Fn(&rusqlite::Connection)| {
+        write(&db.lock().unwrap());
+        take_statements();
+        facts = collect_at_revision(&executor, Some(&db), true, std::mem::take(&mut facts), 0).db;
+        assert_eq!(rows_asked(&take_statements()), expected, "{name}");
+        let fresh =
+            operator_shell_rows(&db.lock().unwrap(), now().saturating_sub(RETENTION_MS)).unwrap();
+        assert!(facts.saved.values().eq(&fresh), "{name}: stale rows");
+        (facts.saved.len(), *facts.saved.keys().last().unwrap())
+    };
+
+    let (shown, last_id) = step("a first read", ROWS, &|_| {});
+    assert_eq!(shown, ROWS);
+    step("one changed row", 1, &|conn| {
+        upsert_bash_task(conn, &changed(7, "n")).unwrap();
+    });
+    step("nothing changed", 0, &|_| {});
+    let reused = step("a new task in a deleted one's place", 1, &|conn| {
+        let gone = recorded_task(ROWS - 1);
+        let deleted = delete_bash_task(conn, &gone.harness, &gone.session_id, &gone.task_id);
+        assert_eq!(deleted.unwrap(), 1);
+        upsert_bash_task(conn, &recorded_task(ROWS)).unwrap();
+    });
+    assert_eq!(
+        reused,
+        (ROWS, last_id),
+        "the row id was not given out again"
+    );
+    step("a write that was taken back", 1, &|conn| {
+        let tx = conn.unchecked_transaction().unwrap();
+        upsert_bash_task(&tx, &changed(3, "r")).unwrap();
+        tx.rollback().unwrap();
+    });
+    let (shown, _) = step("a task that left the window", 0, &|conn| {
+        let old = BashTaskRow {
+            completed_at: Some(1),
+            ..recorded_task(9)
+        };
+        upsert_bash_task(conn, &old).unwrap();
+    });
+    assert_eq!(shown, ROWS - 1);
+    step("another connection's write", ROWS - 1, &|_| {
+        upsert_bash_task(&other, &changed(5, "o")).unwrap();
+    });
+    step("one row after a full read", 1, &|conn| {
+        upsert_bash_task(conn, &changed(5, "p")).unwrap();
+    });
+    step("a write without a task's name", ROWS - 1, &|conn| {
+        let written = record_store_write(
+            conn.execute("UPDATE bash_tasks SET cwd='/moved' WHERE cwd='.'", []),
+        );
+        assert_eq!(written.unwrap(), ROWS);
+    });
 }

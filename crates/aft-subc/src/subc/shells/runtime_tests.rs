@@ -2121,13 +2121,16 @@ fn shells_v1_saved_rows_are_read_in_batches_that_release_the_connection() {
         .unwrap();
         tx.commit().unwrap();
     }
-    let (read, holds) =
-        crate::db::connection_mutex::test_support::record_holds(|| read_saved_rows(&db, None, 1));
-    let (key, Some(saved)) = read.expect("the connection was free") else {
+    let mut saved = SavedRows::new();
+    let (read, holds) = crate::db::connection_mutex::test_support::record_holds(|| {
+        read_saved_rows(&db, None, &saved, 1)
+    });
+    let (key, Some(changes)) = read.expect("the connection was free") else {
         panic!("a first read must load the rows");
     };
+    changes.apply(&mut saved);
     assert_eq!(saved.len(), total);
-    assert!(saved.iter().all(|row| row.task_id != "bash-old"));
+    assert!(saved.values().all(|row| row.task_id != "bash-old"));
     // One hold for the ids, then one per batch of rows.
     assert_eq!(
         holds.len(),
@@ -2139,7 +2142,7 @@ fn shells_v1_saved_rows_are_read_in_batches_that_release_the_connection() {
     );
     // An unchanged database reads no rows again.
     let (unchanged, holds) = crate::db::connection_mutex::test_support::record_holds(|| {
-        read_saved_rows(&db, Some(key), 1)
+        read_saved_rows(&db, Some(key), &saved, 1)
     });
     assert!(matches!(unchanged, Some((_, None))));
     assert_eq!(holds.len(), 1);
