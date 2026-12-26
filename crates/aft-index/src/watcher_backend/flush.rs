@@ -133,7 +133,7 @@ impl FlushControl {
 
     #[doc(hidden)]
     pub fn wait(&self, root: &Path, deadline: Instant) -> bool {
-        // Do not create a file when the caller has too little time to remove it.
+        // Do not create a marker folder when the caller has too little time to remove it.
         if deadline.saturating_duration_since(Instant::now()) < MIN_MARKER_BUDGET {
             return false;
         }
@@ -194,9 +194,10 @@ impl FlushControl {
         let started = {
             // Use .git only when the backend confirmed it is watched; otherwise
             // the root stays watched even when excluded subdirectories are skipped.
-            // Creating the empty marker exclusively cannot overwrite a project
-            // file. Its native event follows earlier writes on the
-            // same native event stream. FSEvents also flushes its pending batch,
+            // Creating an empty marker folder exclusively cannot overwrite a
+            // project file or folder, and Git never lists an empty folder as
+            // untracked. Its native event follows earlier writes on the same
+            // native event stream. FSEvents also flushes its pending batch,
             // but success still requires observing the marker itself.
             let marker = marker.clone();
             #[cfg(test)]
@@ -204,12 +205,7 @@ impl FlushControl {
             std::thread::Builder::new()
                 .name("aft-watcher-marker".into())
                 .spawn(move || {
-                    if std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&marker)
-                        .is_err()
-                    {
+                    if std::fs::create_dir(&marker).is_err() {
                         let _ = tx.send(false);
                         return;
                     }
@@ -230,13 +226,10 @@ impl FlushControl {
                     }
                     let _ = cleanup_rx
                         .recv_timeout(event_deadline.saturating_duration_since(Instant::now()));
-                    let _ = std::fs::remove_file(&marker).or_else(|error| {
-                        if error.kind() == std::io::ErrorKind::NotFound {
-                            Ok(())
-                        } else {
-                            std::fs::remove_file(&marker)
-                        }
-                    });
+                    // Removes the folder without recursing, or a leftover file
+                    // from an older AFT; retry once past transient errors.
+                    let _ = crate::watcher_markers::remove_marker(&marker)
+                        .or_else(|_| crate::watcher_markers::remove_marker(&marker));
                     let _ = cleanup_done_tx.send(());
                 })
                 .is_ok()
@@ -357,7 +350,7 @@ mod tests {
     #[test]
     fn bash_changed_files_flush_limit_leaves_room_for_a_late_acknowledgement() {
         // The Windows cap has to outlast the waits measured on a busy machine:
-        // about 900 ms for the marker file to be created and its event delivered.
+        // about 900 ms for the marker folder to be created and its event delivered.
         assert!(BASH_FLUSH_LIMIT > Duration::from_millis(900));
     }
 
@@ -422,10 +415,7 @@ mod tests {
             // The marker is acknowledged now, but deletion cannot run until
             // after the waiter returns, regardless of thread scheduling.
             let caught_up = wait.join().unwrap();
-            assert!(
-                marker.is_file(),
-                "cleanup gate did not hold marker deletion"
-            );
+            assert!(marker.is_dir(), "cleanup gate did not hold marker deletion");
             release.send(()).unwrap();
             assert!(caught_up, "slow cleanup hid a received acknowledgement");
         });
@@ -451,6 +441,246 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(marker).unwrap(),
             "pre-existing file"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn bash_changed_files_flush_marker_collision_preserves_existing_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root
+            .path()
+            .join(format!(".aft-flush-{}-0", std::process::id()));
+        std::fs::create_dir(&marker).unwrap();
+        let control = FlushControl::default();
+        assert!(!control.wait(root.path(), Instant::now() + BASH_FLUSH_LIMIT));
+        assert!(marker.is_dir());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn flush_marker_folder_is_invisible_to_git_while_held_and_met_on_backend() {
+        use crate::watcher_backend::change_sink::WatcherChangeSink;
+        use crate::watcher_backend::counters::watcher_counters_for_root;
+        use crate::watcher_backend::create_project_watcher;
+        use crate::watcher_filter::{
+            run_watcher_thread, watcher_dispatch_channel, RawEventSender, WatcherDispatchEvent,
+            WatcherFilterConfig,
+        };
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, AtomicU64};
+        use std::sync::RwLock;
+
+        fn run_git(root: &Path, args: &[&str]) -> std::process::Output {
+            let output = Command::new("git")
+                .current_dir(root)
+                .args(["-c", "core.fsmonitor=false", "--no-optional-locks"])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        }
+
+        #[derive(Debug, Default)]
+        struct RecordedJournal {
+            paths: Mutex<Vec<PathBuf>>,
+        }
+        #[derive(Debug)]
+        struct JournalSink(Arc<RecordedJournal>);
+        impl WatcherChangeSink for JournalSink {
+            fn event_for_root(
+                &self,
+                event: &Event,
+                _: &Path,
+                _: &crate::watcher_filter::SharedGitignore,
+            ) {
+                self.0
+                    .paths
+                    .lock()
+                    .unwrap()
+                    .extend(event.paths.iter().cloned());
+            }
+            fn gap(&self) {}
+        }
+
+        struct FilterGuard {
+            shutdown: Arc<AtomicBool>,
+            wake: RawEventSender,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for FilterGuard {
+            fn drop(&mut self) {
+                self.shutdown.store(true, Ordering::SeqCst);
+                let _ = self.wake.send(Ok(Event::new(notify::EventKind::Other)));
+                if let Some(handle) = self.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        run_git(&root, &["init", "-q"]);
+        run_git(&root, &["config", "user.email", "test@example.invalid"]);
+        run_git(&root, &["config", "user.name", "Test"]);
+        std::fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+        run_git(&root, &["add", "tracked.txt"]);
+        run_git(&root, &["commit", "-qm", "initial", "--no-verify"]);
+        assert!(
+            run_git(&root, &["status", "--porcelain", "--untracked-files=all"])
+                .stdout
+                .is_empty()
+        );
+
+        let counters = watcher_counters_for_root(&root);
+        let journal = Arc::new(RecordedJournal::default());
+        counters
+            .bash_changes()
+            .get_or_init(|| Arc::new(JournalSink(journal.clone())));
+
+        let matcher: crate::watcher_filter::SharedGitignore = Arc::new(RwLock::new(None));
+        let generation = Arc::new(AtomicU64::new(1));
+        let (dispatch_tx, dispatch_rx) = watcher_dispatch_channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (attached_tx, attached_rx) = mpsc::channel();
+
+        let handle = {
+            let root = root.clone();
+            let counters = counters.clone();
+            let matcher_outer = matcher.clone();
+            let generation_outer = generation.clone();
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || {
+                let matcher_inner = matcher_outer.clone();
+                let generation_inner = generation_outer.clone();
+                let counters_inner = counters.clone();
+                run_watcher_thread(
+                    WatcherFilterConfig::new(root, None),
+                    Vec::new(),
+                    matcher_outer,
+                    generation_outer,
+                    dispatch_tx,
+                    shutdown,
+                    move |root_path, _extra, raw_tx| {
+                        let wake_sender = raw_tx.clone();
+                        let backend = create_project_watcher(
+                            root_path.clone(),
+                            Vec::new(),
+                            raw_tx,
+                            matcher_inner,
+                            generation_inner,
+                        )?;
+                        // Stand the marker in the checkout root even where `.git`
+                        // is watched, so `git status` would list a file marker.
+                        counters_inner
+                            .bash_flush
+                            .set_marker_directory(root_path.clone());
+                        let _ = attached_tx.send(wake_sender);
+                        Ok::<_, notify::Error>(backend)
+                    },
+                );
+            })
+        };
+        let wake_sender = attached_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("watcher attached");
+        let _guard = FilterGuard {
+            shutdown,
+            wake: wake_sender,
+            handle: Some(handle),
+        };
+
+        // Warm up the real backend and filter on marker folders before gating one.
+        let warm_deadline = Instant::now() + Duration::from_secs(30);
+        while !counters
+            .bash_flush
+            .wait(&root, Instant::now() + Duration::from_secs(2))
+        {
+            assert!(
+                Instant::now() < warm_deadline,
+                "watcher never acknowledged a warm-up flush marker"
+            );
+        }
+        assert!(
+            run_git(&root, &["status", "--porcelain", "--untracked-files=all"])
+                .stdout
+                .is_empty()
+        );
+
+        let (created_tx, created_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *counters.bash_flush.cleanup_gate.lock().unwrap() = Some(MarkerCleanupGate {
+            created: created_tx,
+            release: release_rx,
+        });
+        let control = counters.bash_flush.clone();
+        let wait_root = root.clone();
+        let waiter = std::thread::spawn(move || {
+            control.wait(&wait_root, Instant::now() + Duration::from_secs(20))
+        });
+
+        // Held open by the cleanup gate: `git status` sees nothing.
+        let marker = created_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("marker folder created");
+        assert!(marker.is_dir(), "flush marker must be an empty folder");
+        assert_eq!(marker.parent(), Some(root.as_path()));
+        let status = run_git(&root, &["status", "--porcelain", "--untracked-files=all"]);
+        assert!(
+            status.stdout.is_empty(),
+            "`git status` listed a held flush marker: {:?}",
+            String::from_utf8_lossy(&status.stdout)
+        );
+
+        let beside = root.join("beside-flush-marker.txt");
+        std::fs::write(&beside, "beside\n").unwrap();
+        let beside_canon = std::fs::canonicalize(&beside).unwrap();
+        release_tx.send(()).unwrap();
+        assert!(
+            waiter.join().unwrap(),
+            "flush marker must be met by this platform's watcher"
+        );
+        assert!(!marker.exists(), "met marker folder was removed");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_beside = false;
+        while !saw_beside {
+            assert!(
+                Instant::now() < deadline,
+                "file beside marker was never reported"
+            );
+            let event = dispatch_rx
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("watcher dispatch before deadline");
+            let paths: &[PathBuf] = match &event {
+                WatcherDispatchEvent::Paths(paths)
+                | WatcherDispatchEvent::ContentOnlyPaths(paths) => paths,
+                WatcherDispatchEvent::PathsWithRemovals { paths, .. } => paths,
+                _ => continue,
+            };
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| !crate::watcher_markers::is_marker_path(path)),
+                "a marker path was reported as a changed file: {paths:?}"
+            );
+            saw_beside = paths.contains(&beside_canon);
+        }
+        let recorded = journal.paths.lock().unwrap().clone();
+        assert!(
+            recorded
+                .iter()
+                .all(|path| !crate::watcher_markers::is_marker_path(path)),
+            "journal saw a marker path: {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&beside) || recorded.contains(&beside_canon),
+            "journal recorded beside file: {recorded:?}"
         );
     }
 }

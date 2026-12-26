@@ -55,6 +55,9 @@ pub struct ScanPolicy {
     /// File names that are never members, chosen by a rule rather than from
     /// a list: files a running AFT creates and removes for itself.
     pub skip_file: Option<fn(&Path) -> bool>,
+    /// Folder names that are never entered, chosen by a rule rather than from
+    /// a list: marker folders a running AFT creates and removes for itself.
+    pub skip_dir: Option<fn(&Path) -> bool>,
     /// Judges each member that was opened, before it is read. A refused one
     /// counts as unreadable.
     pub check_opened: Option<CheckOpened>,
@@ -93,6 +96,7 @@ impl Default for ScanPolicy {
             .map(String::from)
             .to_vec(),
             skip_file: None,
+            skip_dir: None,
             check_opened: None,
             leaves_ignore_files: None,
             threads: 0,
@@ -436,6 +440,7 @@ fn walk_records(
     let skip_names = policy.skip_names.clone();
     let skip_dirs = policy.skip_dirs.clone();
     let skip_file = policy.skip_file;
+    let skip_dir = policy.skip_dir;
     let nested_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
         let name = entry.file_name();
@@ -449,6 +454,9 @@ fn walk_records(
             return false;
         }
         if !is_dir && skip_file.is_some_and(|skip| skip(entry.path())) {
+            return false;
+        }
+        if is_dir && entry.depth() > 0 && skip_dir.is_some_and(|skip| skip(entry.path())) {
             return false;
         }
         if is_dir && entry.depth() > 0 && skip_dirs.iter().any(|skip| OsStr::new(skip) == name) {
@@ -972,6 +980,32 @@ mod tests {
     /// One step of a path-scan test: what it changes on disk, the paths a
     /// watcher would report, and the paths whose record must change.
     type Step<'a> = (Box<dyn Fn() + 'a>, Vec<&'a str>, Vec<&'a str>);
+
+    #[test]
+    fn walk_skips_marker_folders_named_by_policy_without_entering_them() {
+        fn is_test_marker(path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".aft-marker-"))
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join(".aft-marker-1");
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("trap.txt"), b"not a member").unwrap();
+        let ordinary = root.join("src");
+        std::fs::create_dir(&ordinary).unwrap();
+        std::fs::write(ordinary.join("kept.txt"), b"member").unwrap();
+
+        let policy = ScanPolicy {
+            skip_dir: Some(is_test_marker),
+            ..ScanPolicy::default()
+        };
+        let sink = Collect::default();
+        let state = scan(root, &policy, None, &sink).unwrap().state;
+        assert_eq!(paths(&state), vec!["src/kept.txt".to_string()]);
+        assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
+        assert!(state.skipped_directories().is_empty());
+    }
 
     #[cfg(unix)]
     #[test]

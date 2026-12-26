@@ -369,6 +369,7 @@ pub fn is_excluded_with_file_type(path: &Path, file_type: Option<&std::fs::FileT
 /// Unlike source walks, this check does not scan live SQLite identities.
 pub fn is_excluded_event(path: &Path) -> bool {
     is_cortexkit_data_read_denied(path)
+        || crate::watcher_markers::is_marker_path(path)
         || is_storage_path(path)
         || crate::os_metadata::is_os_metadata_path(path)
         || crate::live_db_files::is_registered_file_path(path)

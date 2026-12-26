@@ -3870,6 +3870,9 @@ where
             if entry.depth() == 0 {
                 return true;
             }
+            if crate::watcher_backend::flush::is_marker_path(entry.path()) {
+                return false;
+            }
             let Some(file_type) = entry.file_type() else {
                 return false;
             };
@@ -4054,6 +4057,9 @@ fn collect_outline_files_breadth_first_with_device_lookup(
             if !crate::bounded_io::walk_path(&entry.path()) {
                 *collection_truncated = true;
                 return entries_examined;
+            }
+            if crate::watcher_backend::flush::is_marker_path(&entry.path()) {
+                continue;
             }
             if !crate::bash_background::registry::safe_task_entry(&entry.path()) {
                 continue;
@@ -8452,6 +8458,42 @@ impl<T> Boxed for GenericBox<T> { pub fn boxed(&self) {} }
             !files.iter().any(|path| Path::new(path).ends_with(&skip)),
             "foreign-mount contents must not be traversed"
         );
+    }
+
+    #[test]
+    fn outline_walk_never_lists_or_enters_marker_folders_or_files() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [".aft-flush-123-45", ".aft-cookie-123-nonce"] {
+            let marker_dir = root.join(name);
+            std::fs::create_dir(&marker_dir).unwrap();
+            std::fs::write(marker_dir.join("inside.rs"), "pub fn inside() {}\n").unwrap();
+        }
+        std::fs::write(root.join(".aft-flush-123-46"), "pub fn old() {}\n").unwrap();
+        std::fs::write(root.join("visible.rs"), "pub fn visible() {}\n").unwrap();
+
+        let boundary = crate::walk_boundary::DeviceBoundary::from_device_for_test(41);
+        let mut files = Vec::new();
+        let mut directories = Vec::new();
+        let mut walk_truncated = false;
+        let mut collection_truncated = false;
+        let mut skipped_foreign_mounts = 0usize;
+        collect_outline_files_with_device_lookup(
+            &root,
+            &mut files,
+            &mut directories,
+            &mut walk_truncated,
+            &mut collection_truncated,
+            &mut skipped_foreign_mounts,
+            &boundary,
+            |_| Ok(Some(41)),
+            None,
+        );
+
+        assert_eq!(files.len(), 1, "files={files:?}");
+        assert!(Path::new(&files[0]).ends_with("visible.rs"));
+        assert!(directories.is_empty(), "directories={directories:?}");
     }
 
     fn make_symbol(

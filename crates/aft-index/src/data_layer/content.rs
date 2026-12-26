@@ -274,8 +274,10 @@ pub fn scan_policy() -> aft_store::scan::ScanPolicy {
                 .then_some(CSharpProjects::PROJECT_READ_LIMIT)
         }),
         // A marker exists for a moment, and the watcher never reports its
-        // removal, so a scan that recorded one would keep it for good.
+        // removal, so a scan that recorded one would keep it for good. Marker
+        // folders are skipped whole so the walk never enters them either.
         skip_file: Some(crate::watcher_markers::is_marker_path),
+        skip_dir: Some(crate::watcher_markers::is_marker_path),
         check_opened: Some(aft_base::call_places::check_member),
         leaves_ignore_files: Some(aft_base::project_walk::leaves_ignore_files),
         ..aft_store::scan::ScanPolicy::default()

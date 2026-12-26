@@ -1875,6 +1875,9 @@ fn collect_for_unbacked_delete(
         #[cfg(test)]
         DELETE_OPERATIONS.with(|ops| ops.borrow_mut().entries += 1);
         let path = entry.path();
+        if crate::watcher_backend::flush::is_marker_path(&path) {
+            continue;
+        }
         if let Some(message) = entry_denial(&path) {
             return Err(CollectError::DeniedFloor(message));
         }
@@ -1921,6 +1924,34 @@ fn other_filesystem_message(paths: &[String]) -> String {
 
 #[cfg(test)]
 mod reply_tests {
+    #[test]
+    fn unbacked_delete_manifest_never_lists_watcher_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("kept.rs"), b"keep").unwrap();
+        std::fs::write(root.join(".aft-cookie-123-nonce"), b"old file cookie").unwrap();
+        let flush_folder = root.join(".aft-flush-123-2");
+        std::fs::create_dir(&flush_folder).unwrap();
+        std::fs::write(flush_folder.join("inside.rs"), b"inside").unwrap();
+
+        let boundary = crate::walk_boundary::DeviceBoundary::for_root(root).unwrap();
+        let mut manifest = super::TreeManifest::default();
+        let mut mounts = Vec::new();
+        let mut visits = 0usize;
+        super::collect_for_unbacked_delete(
+            root,
+            &boundary,
+            &mut manifest,
+            &mut mounts,
+            &mut visits,
+            &|_| None,
+        )
+        .unwrap();
+        assert_eq!(manifest.entries.len(), 1);
+        assert!(manifest.entries[0].path.ends_with("kept.rs"));
+        assert!(mounts.is_empty());
+    }
+
     #[test]
     fn reply_catalog_mount_refusal_keeps_the_path() {
         aft_base::host_tool_names::for_each_reply_catalog(|catalog, bare| {
