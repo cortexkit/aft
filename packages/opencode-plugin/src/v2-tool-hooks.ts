@@ -31,6 +31,10 @@ class ArgumentError extends Schema.TaggedError<ArgumentError>()("Tool.Error", {
 function gateEditingTools(event: SessionContext, registeredTools: ReadonlySet<string>): void {
   const id = event.model.id;
   const prefersPatch = id.includes("gpt-") && !id.includes("oss") && !id.includes("gpt-4");
+  // The request may offer no patch tool at all: setup removes the host's own
+  // because AFT brings one, and the user can then switch AFT's off. Without
+  // edit and write the model could change files only through the shell.
+  if (prefersPatch && !event.tools[v2HostToolName("apply_patch")]) return;
   for (const name of prefersPatch ? ["edit", "write"] : ["apply_patch"]) {
     if (registeredTools.has(name)) delete event.tools[v2HostToolName(name)];
   }
