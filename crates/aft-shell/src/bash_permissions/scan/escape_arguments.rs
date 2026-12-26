@@ -1,5 +1,7 @@
 use std::cell::RefCell;
 
+mod unplaced_text;
+
 use super::super::{
     created_links, function_scope, heredoc_args::HeredocArgs, msys_path, redirect_args,
 };
@@ -17,6 +19,7 @@ struct Capture {
     only_existing: bool,
     /// A relative argument whose folder the scan cannot place at all.
     unplaced_relative: bool,
+    unplaced_text: Vec<String>,
     /// What the line now read gives to its variables.
     #[cfg(unix)]
     values: std::rc::Rc<super::expanded_line::Values>,
@@ -28,8 +31,13 @@ pub struct EscapeArgumentReport {
     pub targets: Vec<AccessGrant>,
     pub written: Vec<AccessGrant>,
     /// A literal relative argument of a command whose working folder the
-    /// scan can neither name nor guess, so no path check could read it.
+    /// scan can neither name nor guess, or a scan that stopped early. The
+    /// person has to decide about such a command.
     pub unplaced_relative: bool,
+    /// The parts of the line whose working folder isn't certain, and the words
+    /// in them as the shell reads them. A relative path in them may name a
+    /// protected place that no folder known here leads to.
+    pub unplaced_text: Vec<String>,
 }
 
 thread_local! {
@@ -75,6 +83,7 @@ pub fn capture_escape_argument_report<T>(scan: impl FnOnce() -> T) -> (T, Escape
             targets: capture.candidates,
             written: capture.written,
             unplaced_relative: capture.unplaced_relative,
+            unplaced_text: capture.unplaced_text,
         },
     )
 }
@@ -264,9 +273,9 @@ impl<'tree> Placements<'tree> {
     /// Collect `node`'s arguments with `collect` in every folder the walker
     /// names for it, and in every folder it guesses plus the starting folder,
     /// where only paths that exist count. A command the walker cannot place
-    /// after a folder change it could not follow has no folder to read a
-    /// relative operand in: it is reported as unplaced. Without such a
-    /// change, the command runs in the starting folder.
+    /// after a folder change it could not follow may still run in the starting
+    /// folder, where `source .venv/bin/activate` leaves the shell, but it can
+    /// run anywhere else, so its relative operand is reported as unplaced.
     pub(super) fn collect(
         &self,
         node: Node<'_>,
@@ -288,7 +297,7 @@ impl<'tree> Placements<'tree> {
             collect(Some(folder));
         }
         let mut possible: Vec<&Path> = placement.guesses.iter().map(PathBuf::as_path).collect();
-        if !possible.is_empty() || (placement.unplaced && !lost) {
+        if !possible.is_empty() || placement.unplaced {
             possible.extend(self.start.as_deref());
         }
         set_only_existing(true);
@@ -308,9 +317,12 @@ impl<'tree> Placements<'tree> {
 
     /// Collect the wildcards in the values that the line gives to variables
     /// or to a `for` loop, in every folder the line may be in: a later word
-    /// passes them on as `$f`.
+    /// passes them on as `$f`. Collect the paths in the other values too: a
+    /// program may open the file that `KUBECONFIG=…` names. Also collect the
+    /// text that no known folder belongs to.
     pub(super) fn collect_values(&self, root: Node<'_>, source: &str) {
         self.enter();
+        self.collect_unplaced_text(root, source);
         let mut folders: Vec<&Path> = self
             .by_range
             .values()
@@ -330,7 +342,18 @@ impl<'tree> Placements<'tree> {
             let mut cursor = node.walk();
             for value in node.named_children(&mut cursor) {
                 let word = super::node_text(source, value);
-                if matches!(value.kind(), "do_group" | "array") || !word.contains(['*', '?', '[']) {
+                if matches!(value.kind(), "do_group" | "array") {
+                    continue;
+                }
+                if node.kind() == "variable_assignment" {
+                    if let Ok(Some(word)) = decode_escape_argument_word(word) {
+                        for folder in &folders {
+                            let guessed = self.start.as_deref() != Some(folder);
+                            collect_written(&word, Some(folder), guessed);
+                        }
+                    }
+                }
+                if !word.contains(['*', '?', '[']) {
                     continue;
                 }
                 CAPTURE.with_borrow_mut(|state| {
@@ -436,6 +459,16 @@ pub(in crate::bash_permissions) fn collect_written(
                     .into_iter()
                     .filter(|target| !only_existing || target.path.exists()),
             );
+        }
+    });
+}
+
+/// Keep a word or a part of the line whose working folder isn't certain (see
+/// [`EscapeArgumentReport::unplaced_text`]).
+pub(in crate::bash_permissions) fn collect_unplaced_text(text: &str) {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state {
+            state.unplaced_text.push(text.to_owned());
         }
     });
 }

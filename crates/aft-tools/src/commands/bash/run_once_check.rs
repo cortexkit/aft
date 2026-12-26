@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::access_policy::AccessGrant;
+use crate::bash_permissions::scan::EscapeArgumentReport;
 use crate::context::AppContext;
 use crate::protocol::Response;
 
@@ -25,7 +25,7 @@ pub(super) type PowerShellLine<'a> = Option<(&'a str, &'a Path, Option<&'a Path>
 pub(super) fn capture<T>(
     powershell: PowerShellLine<'_>,
     scan: impl FnOnce() -> T,
-) -> (T, crate::bash_permissions::scan::EscapeArgumentReport) {
+) -> (T, EscapeArgumentReport) {
     crate::bash_permissions::scan::capture_escape_argument_report(|| {
         if let Some((command, cwd, project_root)) = powershell {
             crate::bash_permissions::scan::collect_powershell_escape_arguments(
@@ -39,18 +39,20 @@ pub(super) fn capture<T>(
 }
 
 /// Refuse a protected path written in `command` or in a value of the
-/// per-call `env`, or a setting there or in the command that points a
-/// program at a credential or trust file. `written` holds the paths found
-/// inside the decoded argument words. Relative paths are resolved against
-/// each folder in `cwds`. The refusals reuse the existing protected-path and
-/// blocked-variable wording.
+/// per-call `env`. `arguments` holds what the scan found: the paths inside the
+/// decoded words, and the text whose working folder it can't know. Other
+/// relative paths are resolved against each folder in `cwds`. The refusals
+/// reuse the existing protected-path wording.
+///
+/// A setting in `env` that can choose what runs is refused by its name, because
+/// the card doesn't show `env`. Written in the command, the person sees it.
 pub(super) fn check_written(
     ctx: &AppContext,
     req_id: &str,
     command: &str,
     request_env: &HashMap<String, String>,
     cwds: &[&Path],
-    mut written: Vec<AccessGrant>,
+    mut arguments: EscapeArgumentReport,
 ) -> Result<(), Response> {
     let mut folders: Vec<&Path> = Vec::new();
     for cwd in cwds {
@@ -60,24 +62,79 @@ pub(super) fn check_written(
     }
     for cwd in folders {
         for text in std::iter::once(command).chain(request_env.values().map(String::as_str)) {
-            written.extend(crate::bash_permissions::scan::written_path_targets(
-                text,
-                Some(cwd),
-            ));
+            arguments
+                .written
+                .extend(crate::bash_permissions::scan::written_path_targets(
+                    text,
+                    Some(cwd),
+                ));
         }
     }
-    ctx.check_shell_escape_argument_targets(req_id, &written)?;
+    ctx.check_shell_escape_argument_targets(req_id, &arguments.written)?;
+    check_unplaced(ctx, req_id, command, request_env, arguments)?;
     let mut names: Vec<&String> = request_env.keys().collect();
     names.sort();
-    let setting = names
+    match names
         .into_iter()
-        .find(|name| crate::bash_env::points_to_credential_file(name))
-        .cloned()
-        .or_else(|| crate::bash_permissions::scan::assigned_credential_env_name(command));
-    match setting {
-        Some(name) => Err(super::blocked_env_var_refusal(req_id, &name)),
+        .find(|name| crate::bash_env::can_choose_programs(name))
+    {
+        Some(name) => Err(hidden_setting_refusal(req_id, name)),
         None => Ok(()),
     }
+}
+
+/// Refuse a relative path that names a protected place from some folder, in
+/// the text whose folder the scan can't know. Every other such path goes to
+/// the card, where the person sees the command as written.
+fn check_unplaced(
+    ctx: &AppContext,
+    req_id: &str,
+    command: &str,
+    request_env: &HashMap<String, String>,
+    arguments: EscapeArgumentReport,
+) -> Result<(), Response> {
+    let mut texts = arguments.unplaced_text;
+    if texts.is_empty() {
+        if !arguments.unplaced_relative {
+            return Ok(());
+        }
+        // The scan stopped before it could tell the parts apart.
+        texts.push(command.to_owned());
+    }
+    texts.extend(request_env.values().cloned());
+    let written = texts
+        .iter()
+        .flat_map(|text| crate::bash_permissions::scan::relative_written_paths(text))
+        .collect();
+    ctx.check_shell_escape_unplaced_paths(req_id, &written)
+}
+
+fn hidden_setting_refusal(req_id: &str, name: &str) -> Response {
+    Response::error(
+        req_id,
+        "blocked_env_var",
+        format!(
+            "bash env contains blocked variable: {name}. Write {name}=... in front of the command \
+             instead, so that the person sees it on the card."
+        ),
+    )
+}
+
+/// Whether only the person may let this command start. Saved programs start
+/// without a card, so they never cover a relative path in a folder the scan
+/// can't know, or a setting that points a program at another login,
+/// certificate or options file.
+#[cfg(unix)]
+pub(super) fn needs_card(
+    command: &str,
+    request_env: &HashMap<String, String>,
+    unplaced_relative: bool,
+) -> bool {
+    unplaced_relative
+        || request_env
+            .keys()
+            .any(|name| crate::bash_env::points_to_credential_file(name))
+        || crate::bash_permissions::scan::assigned_credential_env_name(command).is_some()
 }
 
 /// Check again, just before an approved Run once command starts, everything
@@ -96,18 +153,7 @@ pub(super) fn recheck_at_launch(
     hooks::before_launch_recheck();
     let ((), arguments) = capture(powershell, scan);
     ctx.check_shell_escape_argument_targets(req_id, &arguments.targets)?;
-    check_written(ctx, req_id, command, request_env, cwds, arguments.written)?;
-    refuse_unplaced(req_id, arguments.unplaced_relative)
-}
-
-/// A relative argument the reader could place in no folder cannot be
-/// checked for protected paths, so it refuses with the unavailable-escape
-/// wording rather than reaching the card unchecked.
-pub(super) fn refuse_unplaced(req_id: &str, unplaced_relative: bool) -> Result<(), Response> {
-    if unplaced_relative {
-        return Err(super::sandbox_escape_unavailable(req_id));
-    }
-    Ok(())
+    check_written(ctx, req_id, command, request_env, cwds, arguments)
 }
 
 /// Lets a test change the filesystem between the card's check and the

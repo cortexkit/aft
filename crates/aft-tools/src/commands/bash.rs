@@ -724,6 +724,8 @@ fn handle_with_preflight(
         let no_responder = crate::bash_permissions::no_shell_permission_responder();
         // Targets outside the project whose question the escape card answers.
         let mut card_outside = Vec::new();
+        #[cfg(unix)]
+        let mut needs_card = false;
         if params.escape_sandbox.is_some() && (no_responder || host_grant_id.is_none()) {
             let check_arguments = host_grant_id.is_none() && !req.worker_session();
             let scanner_required = no_responder
@@ -791,19 +793,22 @@ fn handle_with_preflight(
                 return response;
             }
             if check_arguments {
+                #[cfg(unix)]
+                {
+                    needs_card = run_once_check::needs_card(
+                        &params.command,
+                        &request_env,
+                        arguments.unplaced_relative,
+                    );
+                }
                 if let Err(response) = run_once_check::check_written(
                     ctx,
                     &req.id,
                     &params.command,
                     &request_env,
                     &[analysis_workdir, cwd.as_path()],
-                    arguments.written,
+                    arguments,
                 ) {
-                    return response;
-                }
-                if let Err(response) =
-                    run_once_check::refuse_unplaced(&req.id, arguments.unplaced_relative)
-                {
                     return response;
                 }
             }
@@ -908,8 +913,9 @@ fn handle_with_preflight(
                 session: req.session(),
             };
             // Allowing a program for the project never approved other folders,
-            // so a command that names one always gets the card.
-            let matched = if card_outside.is_empty() {
+            // so a command that names one always gets the card. So does one
+            // with a part that only the person can judge.
+            let matched = if card_outside.is_empty() && !needs_card {
                 escape.mint_match(&prepared, &req.id, &params)
             } else {
                 Ok(None)

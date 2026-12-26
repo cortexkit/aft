@@ -631,6 +631,42 @@ impl super::AppContext {
         Ok(())
     }
 
+    /// Refuse a relative path in an escaping command that names a protected
+    /// place from some folder. For paths whose folder can't be known; the
+    /// others are resolved and go to `check_shell_escape_argument_targets`.
+    pub fn check_shell_escape_unplaced_paths(
+        &self,
+        req_id: &str,
+        written: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Response> {
+        if written.is_empty() {
+            return Ok(());
+        }
+        let policy = self.access_policy(req_id)?;
+        let home = home_folder();
+        let mut spelled: Vec<PathBuf> =
+            aft_db::login_files::closed_to_escapes(&home, |key| std::env::var_os(key)).collect();
+        spelled.extend(
+            self.config()
+                .sandbox
+                .read_deny
+                .iter()
+                .map(|path| aft_base::read_deny::expand_home(path, &home)),
+        );
+        for text in written {
+            if let Some(place) = policy.place_named_by_tail(&spelled, Path::new(text)) {
+                return Err(shell_escape_floor_refusal(
+                    req_id,
+                    &policy,
+                    AccessOperation::Read,
+                    &place,
+                    &place,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn build_access_policy(
         &self,
         req_id: &str,

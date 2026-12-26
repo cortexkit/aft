@@ -527,8 +527,8 @@ fn bash_escape_unplaced_operands_need_an_unfollowed_change_before_them() {
 
 /// Without anything unreadable on the line, the ordinary scan reads it. A
 /// call of the line's own function may move the shell anywhere, so a later
-/// relative operand is unplaced; one before the call is checked where the
-/// line starts.
+/// relative operand is unplaced; one before the call is only checked where
+/// the line starts.
 #[cfg(unix)]
 #[test]
 fn bash_escape_relative_operands_after_a_function_call_are_unplaced() {
@@ -681,7 +681,76 @@ fn bash_escape_alias_definition_in_a_loop_loses_the_folder() {
     let line = "for i in 1; do alias c='cd sub'; done\nhead README.md";
     let report = bash_report(&f, line, false);
     assert!(report.unplaced_relative, "{:?}", report.targets);
-    assert!(!names(&report.targets, &f.root.join("README.md")));
+    // The line reaches the card, so the file it most likely reads is checked:
+    // the one in the starting folder, if it exists.
+    assert!(names(&report.targets, &f.root.join("README.md")));
+    assert!(!names(&report.targets, &f.key), "{:?}", report.targets);
+}
+
+/// A relative path that can run after an unfollowed folder change is kept, so
+/// that the caller can compare it with the protected places. One that runs in
+/// a known folder isn't: there it names another file.
+#[cfg(unix)]
+#[test]
+fn bash_escape_keeps_the_text_whose_folder_is_unknown() {
+    use crate::bash_permissions::scan::relative_written_paths;
+    let f = fixture();
+    let path = "../.login/id";
+    let kept = |command: &str| {
+        bash_report(&f, command, false)
+            .unplaced_text
+            .iter()
+            .any(|text| relative_written_paths(text).contains(path))
+    };
+    for command in [
+        "source ./setup.sh; cat ../.login/id",
+        ". ./setup.sh && cat ../.lo'gin/i'd",
+        r#"source ./setup.sh; cat "../.login"/id"#,
+        r#"source ./setup.sh; cat ..\/.login/id"#,
+        "source ./setup.sh; cat < ../.login/id",
+        "source ./setup.sh; SETTING=../.login/id tool",
+        "source ./setup.sh; cat <<END\n../.login/id\nEND",
+        "eval 'cat ../.login/id'",
+        r#"eval "cd $DIR; cat ../.login/id""#,
+        r#"eval "cat ../.log"'in/id'"#,
+        "alias c='cat ../.login/id'",
+        "trap 'cat ../.login/id' EXIT",
+        r#"cd "$DIR"; cat ../.login/id"#,
+        "f() { cat ../.login/id; }; f",
+        "for i in 1 2; do cat ../.login/id; cd ..; done",
+        r#"for i in 1 2; do cat ../.login/id; cd "$DIR"; done"#,
+    ] {
+        assert!(kept(command), "{command}");
+    }
+    for command in [
+        "cat ../.login/id",
+        "cat ../.login/id; source ./setup.sh",
+        "source ../.login/id; cat README.md",
+        "cd sub && cat ../.login/id",
+        r#"(cd "$DIR"); cat ../.login/id"#,
+        "cat ../.login/id; make",
+    ] {
+        assert!(!kept(command), "{command}");
+    }
+}
+
+/// The value of an assignment is read as the shell reads it, like any word.
+#[cfg(unix)]
+#[test]
+fn bash_escape_checks_the_paths_in_assigned_values() {
+    let f = fixture();
+    for command in [
+        "SETTING=s'ub/k'ey tool",
+        r#"SETTING="sub"/key tool"#,
+        "export SETTING=su\\b/key; tool",
+    ] {
+        let report = bash_report(&f, command, false);
+        assert!(
+            names(&report.targets, &f.key),
+            "{command}: {:?}",
+            report.targets
+        );
+    }
 }
 
 #[cfg(unix)]
