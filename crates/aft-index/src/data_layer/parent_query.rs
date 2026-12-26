@@ -624,13 +624,17 @@ pub fn grep_fan_out(
     order: crate::search_index::GrepScanOrder,
 ) -> Option<(GrepResult, GrepExecutionPhaseTimings, Vec<Value>)> {
     let project_root = crate::grep_executor::project_root(ctx);
-    let budget = scan_budget(&project_root);
-    let deadline = Instant::now() + budget;
-    let mut io =
-        crate::bounded_io::current().unwrap_or_else(|| crate::bounded_io::Budget::after(budget));
-    io.deadline = io.deadline.min(deadline);
-    let deadline = io.deadline;
-    let _io = crate::bounded_io::enter(Some(io));
+    let deadline = Instant::now() + scan_budget(&project_root);
+    let deadline = crate::bounded_io::current().map_or(deadline, |io| io.deadline.min(deadline));
+    // Keep a caller's I/O policy, but native grep needs independent failure
+    // state for each source. A stalled read must not stop unrelated repositories.
+    let source_budget = || {
+        crate::bounded_io::current()
+            .unwrap_or_else(|| {
+                crate::bounded_io::Budget::after(deadline.saturating_duration_since(Instant::now()))
+            })
+            .capped(deadline)
+    };
     let io = crate::bounded_io::capture();
     let query = crate::search_index::decompose_grep_pattern(pattern);
     let mut merge = crate::grep_executor::merge::GrepMerge::new(&project_root, params.max_results);
@@ -650,6 +654,7 @@ pub fn grep_fan_out(
             || search_root.is_file()
             || !search_root.starts_with(session.root())
         {
+            let _io = crate::bounded_io::enter(Some(source_budget()));
             let single = GrepScope {
                 roots: vec![root.clone()],
                 multi_root: false,
@@ -679,6 +684,7 @@ pub fn grep_fan_out(
                 }
             };
             if matches!(text, ChildText::Loading) {
+                let _io = crate::bounded_io::enter(Some(source_budget()));
                 let search_root = if search_root.starts_with(&child.root) {
                     search_root
                 } else {
@@ -790,6 +796,7 @@ pub fn grep_fan_out(
                 .enumerate()
                 .map(|(place, (child, text))| {
                     let _call = as_this_call();
+                    let _io = crate::bounded_io::enter(Some(source_budget()));
                     let mut room = share;
                     let has_files = text.has_files_matching(search_root, filters);
                     let snapshot = match text.candidates(&plan) {
@@ -847,6 +854,7 @@ pub fn grep_fan_out(
                     if !cancelled && !out_of_time {
                         let again = || {
                             let _call = as_this_call();
+                            let _io = crate::bounded_io::enter(Some(source_budget()));
                             search(&snapshot, None)
                         };
                         // On a thread of the pool, as the first time: this
