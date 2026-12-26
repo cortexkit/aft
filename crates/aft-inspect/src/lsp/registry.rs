@@ -19,7 +19,8 @@ use crate::lsp::typescript_project::{typescript_for_server, NATIVE_SERVER_ARGS};
 /// 2. Each path in `extra_paths` joined with `<binary>` — the folders of the
 ///    servers AFT installed, such as
 ///    `~/.cache/aft/lsp-packages/<pkg>/node_modules/.bin/`. The startup manager
-///    tries PATH before these folders for unpinned GitHub servers.
+///    tries PATH before these folders for GitHub servers without a version
+///    set in `lsp.versions`.
 /// 3. The search path via `effective_path::which`
 ///
 /// On Windows, candidate directories are also probed with `.cmd`, `.exe`,
