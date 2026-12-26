@@ -1,1 +1,0 @@
-- On Linux, deleting a temporary directory reuses the list of files it will remove to check for databases in use.
