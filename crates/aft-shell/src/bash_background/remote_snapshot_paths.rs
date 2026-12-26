@@ -53,6 +53,15 @@ pub(super) fn new_server_file(
     if !missing || Instant::now() >= deadline {
         return None;
     }
+    // Windows calls a path below a file missing, too.
+    let below_a_file = path
+        .ancestors()
+        .skip(1)
+        .find_map(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|parent| !parent.is_dir());
+    if below_a_file {
+        return None;
+    }
     let checkout_path = slashed(path.strip_prefix(checkout).ok()?)?;
     // The shell can expand these to other names.
     if checkout_path.contains(['*', '?', '[', '{']) {

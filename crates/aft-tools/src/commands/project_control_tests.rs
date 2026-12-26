@@ -652,6 +652,6 @@ fn a_confined_write_beside_too_many_settings_names_the_large_folder() {
     assert_eq!(refused.data["code"], "path_access_denied", "{refused:?}");
     assert_eq!(
         refused.data["message"],
-        format!("ordinary.txt can't be changed: {} has more than 65536 entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.", root.join(".pi").display())
+        format!("ordinary.txt can't be changed: {} has more than 65536 entries, too many to check whether one of them is a link to this file. Ask the person to make that folder smaller.", root.join(".pi").display().to_string().trim_start_matches(r"\\?\"))
     );
 }

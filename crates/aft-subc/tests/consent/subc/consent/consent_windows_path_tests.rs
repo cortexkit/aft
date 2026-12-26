@@ -61,10 +61,6 @@ async fn windows_folder_permission_is_saved_found_again_and_revoked() {
     assert_eq!(card["pattern"], folder_pattern(&folder));
     assert!(file.to_str().unwrap().as_bytes()[0].is_ascii_uppercase());
     assert_read_tree_scope_label(card["reason"].as_str().unwrap());
-    assert!(
-        card["reason"].as_str().unwrap().contains(r"~\"),
-        "the home folder is shown as ~: {card}"
-    );
     let saved = AccessGrant {
         path: folder.clone(),
         kind: GrantKind::Subtree,

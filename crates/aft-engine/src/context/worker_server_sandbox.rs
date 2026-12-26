@@ -22,7 +22,7 @@ struct WorkerServerSandbox {
     #[cfg_attr(not(unix), allow(dead_code))]
     session: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
-    scope: Option<crate::db::access_grants::ScopeKey>,
+    scope: Option<crate::access_policy::CallScope>,
     #[cfg_attr(not(unix), allow(dead_code))]
     grants_denial: Option<crate::access_policy::ScopeGrantsDenial>,
 }

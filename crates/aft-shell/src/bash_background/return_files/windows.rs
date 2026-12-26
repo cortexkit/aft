@@ -146,7 +146,13 @@ pub(super) fn publish(file: &Publication<'_>, record: &mut Recorder<'_>) -> io::
             .flatten()
             .is_some_and(|entry| entry.same_file(&written))
     {
-        let _ = file.directory.repair_remove_file(file.staged_name);
+        let _ = if file.only_new && published.is_ok() {
+            // The file has two names now, and the removal below refuses such
+            // a file. The open folder keeps this path from leading elsewhere.
+            fs::remove_file(&temp)
+        } else {
+            file.directory.repair_remove_file(file.staged_name)
+        };
     }
     published
 }

@@ -18,6 +18,11 @@ runs:
           # names. Some skip their check without them. Windows creates none on a
           # second drive unless it is told to.
           fsutil 8dot3name set D: 0 | Out-Host
+          # AFT trusts an unchanged file on Windows only with the drive's change
+          # journal. Windows keeps one on the system drive, but not on this one.
+          fsutil usn createjournal m=536870912 a=67108864 D: | Out-Host
+          fsutil usn queryjournal D: | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw 'drive D: has no change journal' }
           $home8 = New-Item -ItemType Directory -Force 'D:\aft-ci-temporary'
           $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($home8.FullName).ShortPath
           if ($short -notmatch '~\d') { throw "drive D: gives no short names ($short)" }

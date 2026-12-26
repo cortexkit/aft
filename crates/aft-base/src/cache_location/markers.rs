@@ -734,7 +734,12 @@ mod tests {
         write_marker_file(&marker_path, &metadata).unwrap();
 
         let now = 1_700_000_000_000;
-        let file = File::open(&marker_path).unwrap();
+        // Windows sets a file's time only through a handle that may write.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(&marker_path)
+            .unwrap();
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(now + 60_000))
             .unwrap();
         assert_eq!(

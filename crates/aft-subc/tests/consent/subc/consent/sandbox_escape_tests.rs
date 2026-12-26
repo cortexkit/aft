@@ -3671,7 +3671,15 @@ async fn sandbox_escape_windows_powershell_refuses_a_protected_argument_before_t
                 "escape_sandbox": "Check the sandbox escape policy.",
             });
             let reply = preflight(command, arguments, no_responder);
-            if reply.data["code"] != expected || reply.data.get("sandbox_escape").is_some() {
+            // Where nobody answers a shell question, the card asks it, too.
+            let card = no_responder && expected == "permission_required";
+            let expected = if card {
+                "sandbox_escape_required"
+            } else {
+                expected
+            };
+            if reply.data["code"] != expected || reply.data.get("sandbox_escape").is_some() != card
+            {
                 mismatches.push(format!(
                     "no_responder={no_responder}, {command}: expected {expected}, got {reply:?}"
                 ));
