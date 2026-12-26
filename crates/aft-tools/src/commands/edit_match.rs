@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 use aft_base::call_places;
 use aft_base::held_entry::HeldEntry;
 
+use super::content_target::validate_content_path;
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -190,7 +191,7 @@ fn handle_append_with_open(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -999,6 +1000,9 @@ fn handle_glob_edit_match_inner(
         count: usize,
     }
     let mut pending: Vec<PendingEdit> = Vec::new();
+    // A link and its target can both match. They are one file, so it is changed
+    // and saved for undo once, under the name that comes first.
+    let mut pending_locations = std::collections::HashSet::new();
     let needles = line_ending_variants(match_str);
 
     let judged = crate::context::confinement::judged_call();
@@ -1017,7 +1021,7 @@ fn handle_glob_edit_match_inner(
             continue;
         }
         if let Some(judged) = &judged {
-            judged.record_candidate(path, location);
+            judged.record_candidate(path, location.clone());
         }
         let mut version = edit::mutation::Version::existing(path, std::sync::Arc::from([]));
         let read = match CapturedRegularFile::read(path) {
@@ -1069,6 +1073,9 @@ fn handle_glob_edit_match_inner(
             }
             Err(resp) => return resp,
         };
+        if !pending_locations.insert(location) {
+            continue;
+        }
         let count = matches.len();
         let replacement = edit::LineEnding::dominant(&source).normalize(replacement);
         let mut new_source = String::with_capacity(source.len());
@@ -1914,7 +1921,7 @@ fn validate_glob_edit_path(
     req_id: &str,
     path: &Path,
 ) -> Result<std::path::PathBuf, Response> {
-    ctx.validate_path(req_id, path)
+    validate_content_path(ctx, req_id, path)
 }
 
 /// Fuzzy line matches include the final newline even when the needle omits it.
@@ -2069,7 +2076,7 @@ fn handle_single_file_edit_match(
         },
     };
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };

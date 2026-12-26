@@ -8,6 +8,7 @@ use lsp_types::{
 };
 use serde::Deserialize;
 
+use super::content_target::validate_content_path;
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
 use crate::edit::mutation;
@@ -25,7 +26,7 @@ struct LspRenameCommandParams {
     new_name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct PendingTextEdit {
     range: Range,
     new_text: String,
@@ -90,7 +91,7 @@ pub fn handle_lsp_rename(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let file_path = match ctx.validate_path(&req.id, Path::new(&params.file)) {
+    let file_path = match validate_content_path(ctx, &req.id, Path::new(&params.file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -320,13 +321,11 @@ fn collect_workspace_edit_changes(
     if let Some(changes) = &edit.changes {
         for (uri, edits) in changes {
             let path = path_for_uri(uri, ctx, req_id)?;
-            let entry = file_changes.entry(path).or_default();
-            for text_edit in edits {
-                entry.push(PendingTextEdit {
-                    range: text_edit.range,
-                    new_text: text_edit.new_text.clone(),
-                });
-            }
+            let edits = edits.iter().map(|text_edit| PendingTextEdit {
+                range: text_edit.range,
+                new_text: text_edit.new_text.clone(),
+            });
+            add_edits(file_changes.entry(path).or_default(), edits.collect());
         }
     }
 
@@ -340,8 +339,7 @@ fn collect_workspace_edit_changes(
         if !sent_texts.has_version(&path, document.version) {
             return Err(stale_file_response(ctx, req_id, &path));
         }
-        let entry = file_changes.entry(path).or_default();
-        entry.extend(document_edit.edits.iter().map(|edit| {
+        let edits = document_edit.edits.iter().map(|edit| {
             let text_edit = match edit {
                 OneOf::Left(text_edit) => text_edit,
                 OneOf::Right(annotated_edit) => &annotated_edit.text_edit,
@@ -350,7 +348,8 @@ fn collect_workspace_edit_changes(
                 range: text_edit.range,
                 new_text: text_edit.new_text.clone(),
             }
-        }));
+        });
+        add_edits(file_changes.entry(path).or_default(), edits.collect());
         Ok(())
     };
     match &edit.document_changes {
@@ -377,6 +376,15 @@ fn collect_workspace_edit_changes(
     }
 
     Ok(file_changes)
+}
+
+/// Add the edits that the reply lists for one name of a file. It can list the
+/// file under the name of a link too, with the same edits. Applying those twice
+/// would garble the text.
+fn add_edits(known: &mut Vec<PendingTextEdit>, edits: Vec<PendingTextEdit>) {
+    if known.is_empty() || !edits.iter().all(|edit| known.contains(edit)) {
+        known.extend(edits);
+    }
 }
 
 fn snapshot_affected_files(
@@ -664,7 +672,7 @@ fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<
             ),
         )
     })?;
-    ctx.validate_path(req_id, &path)
+    validate_content_path(ctx, req_id, &path)
 }
 
 fn line_col_to_byte_lsp(source: &str, line: u32, character: u32) -> Result<usize, LspError> {

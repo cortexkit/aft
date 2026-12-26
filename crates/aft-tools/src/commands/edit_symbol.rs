@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::content_target::validate_content_path;
 use crate::context::AppContext;
 use crate::edit;
 use crate::lsp_hints;
@@ -135,7 +136,7 @@ pub fn handle_edit_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };

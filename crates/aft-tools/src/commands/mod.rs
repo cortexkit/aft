@@ -52,6 +52,7 @@ pub mod configure;
 #[cfg(test)]
 mod configure_test_env;
 pub mod conflicts;
+pub(crate) mod content_target;
 #[cfg(test)]
 mod data_surface_tests;
 pub mod delete_file;
@@ -66,6 +67,8 @@ pub mod edit_match;
 pub mod edit_symbol;
 #[cfg(test)]
 mod edit_target_tests;
+#[cfg(all(test, unix))]
+mod edit_through_link_tests;
 #[cfg(test)]
 mod executor_tests;
 pub mod extract_function;

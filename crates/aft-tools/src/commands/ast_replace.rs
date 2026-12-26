@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use aft_base::held_entry::HeldEntry;
 use rayon::prelude::*;
 
+use super::content_target::validate_content_path;
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::systemverilog::{HdlRewrite, SystemVerilogLang};
 use crate::commands::ast_scope::collect_ast_files;
@@ -885,7 +886,7 @@ fn validate_matched_file_path(
     req_id: &str,
     file_path: &Path,
 ) -> Result<PathBuf, Response> {
-    ctx.validate_path(req_id, file_path)
+    validate_content_path(ctx, req_id, file_path)
 }
 
 /// Detect anonymous `$$$` (three meta-chars NOT followed by a name char) in a

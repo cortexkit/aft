@@ -12,6 +12,8 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
+use super::content_target::validate_content_path;
+
 /// A validated edit ready to apply, carrying byte offsets into the original content.
 struct ResolvedEdit {
     byte_start: usize,
@@ -63,7 +65,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };

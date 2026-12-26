@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::content_target::validate_content_path;
 use super::edit_symbol::{defined_in_another_file, display_from_root};
 use crate::context::AppContext;
 use crate::edit;
@@ -79,7 +80,7 @@ pub fn handle_inline_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
     };
 
     // --- Validate file ---
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };

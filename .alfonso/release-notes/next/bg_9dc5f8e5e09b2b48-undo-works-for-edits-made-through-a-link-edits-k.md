@@ -1,0 +1,1 @@
+- Undo now works for edits made through a link, for example `CLAUDE.md` that links to `AGENTS.md`. Before, it said that it had restored the file, but the old text was lost.
