@@ -590,9 +590,7 @@ fn purge_backups_inner(
                 .chain(session)
                 .collect();
             for session in sessions {
-                working.forget_skips(session, |skip| {
-                    key_matches(&skip.path, path_filter.as_ref())
-                });
+                working.forget_skips(session, |skip| key_matches(&skip.path, path_filter));
             }
         }
     }
