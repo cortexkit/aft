@@ -223,6 +223,48 @@ fn trace_data_follows_a_name_only_while_its_binding_holds_the_value() {
             &[],
         ),
         (
+            "a tuple with the value beside the name",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let (carried, other) = (0, x); sink(carried); }",
+            &[],
+        ),
+        (
+            "a tuple that swaps two names",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = 0; let (x, carried) = (carried, x); other_sink(x, carried); }",
+            &["second"],
+        ),
+        (
+            "a tuple whose parts the source does not show",
+            "src/lib.rs",
+            "fn entry(x: i32) { let carried = x; let (carried, rest) = split(x); sink(carried); }",
+            &["input~"],
+        ),
+        (
+            "an assignment to a tuple",
+            "src/lib.rs",
+            "fn entry(x: i32) { let mut carried = x; let other; (carried, other) = (0, x); sink(carried); }",
+            &[],
+        ),
+        (
+            "a Python assignment to two names",
+            "lib.py",
+            "def sink(value):\n    pass\n\ndef entry(x):\n    carried = x\n    carried, other = 0, x\n    sink(carried)\n",
+            &[],
+        ),
+        (
+            "a TypeScript array pattern",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry(x: number) { let carried = x; { const [carried, other] = [0, x]; sink(carried); } }\n",
+            &[],
+        ),
+        (
+            "a TypeScript array pattern with a gap",
+            "lib.ts",
+            "function sink(input: number) {}\nfunction entry(x: number) { let carried = x; { const [, carried] = [0, x]; sink(carried); } }\n",
+            &["input~"],
+        ),
+        (
             "a TypeScript block",
             "lib.ts",
             "function sink(input: number) {}\nfunction entry(x: number) { let carried = x; { const carried = 0; sink(carried); } sink(carried); }\n",

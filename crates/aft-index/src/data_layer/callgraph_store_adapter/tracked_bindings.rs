@@ -6,7 +6,10 @@ use std::ops::ControlFlow;
 
 use tree_sitter::Node;
 
-use super::{find_child_by_kind, function_container, is_identifier_reference, trace_node_text};
+use super::{
+    find_child_by_kind, function_container, is_identifier_reference, trace_node_text,
+    tracked_reference_approximation,
+};
 
 /// Each name that holds the value, with whether it does so only approximately.
 #[derive(Debug, Default)]
@@ -104,8 +107,9 @@ impl TrackedBindings {
     }
 
     /// Applies the assignment or declaration `node` once its right side has
-    /// run. `carried` is the binding that took the followed value, and whether
-    /// only approximately; without it, whatever the names held is gone.
+    /// run. `carried` is the text of the target that took the followed value,
+    /// and whether only approximately: a name, or a pattern whose names each
+    /// take a part. Whatever the other names held is gone.
     pub(super) fn assign(
         &mut self,
         node: Node<'_>,
@@ -115,17 +119,20 @@ impl TrackedBindings {
     ) {
         let declares = declares_in_block(node);
         let names = assigned_names(node, source, declares);
+        // Read before any name changes: a value can use the names it replaces.
+        let mut parts = HashMap::new();
+        if let (Some(_), Some((target, Some(value)))) = (&carried, target_and_value(node)) {
+            self.follow_parts(target, value, source, &mut parts);
+        }
         if declares {
             for name in &names {
                 self.declare(name);
             }
         }
-        if let Some((binding, approximate)) = carried {
-            self.track(binding, approximate);
-            return;
-        }
         for name in names {
-            if declares {
+            if let Some(approximate) = parts.get(&name) {
+                self.track(name, *approximate || control_flow_uncertain);
+            } else if declares {
                 if !format_string_reads(node, source, &name) {
                     self.kill(&name);
                 }
@@ -137,8 +144,106 @@ impl TrackedBindings {
                 self.kill(&name);
             }
         }
+        if let Some((binding, approximate)) = carried {
+            self.track(binding, approximate);
+        }
         self.pass(node, control_flow_uncertain && !declares);
     }
+
+    /// Adds to `parts` each name of `pattern` that takes the followed value
+    /// from `value`, with whether it does so only approximately.
+    fn follow_parts(
+        &self,
+        pattern: Node<'_>,
+        value: Node<'_>,
+        source: &str,
+        parts: &mut HashMap<String, bool>,
+    ) {
+        if let Some(pairs) = matching_elements(pattern, value) {
+            for (pattern, value) in pairs {
+                self.follow_parts(pattern, value, source, parts);
+            }
+            return;
+        }
+        let Some(approximate) = tracked_reference_approximation(value, source, self) else {
+            return;
+        };
+        let mut names = Vec::new();
+        pattern_names(pattern, source, &mut names);
+        let takes_all = matches!(
+            pattern.kind(),
+            "identifier" | "variable_name" | "mut_pattern" | "ref_pattern"
+        );
+        for name in names {
+            if takes_all {
+                parts.insert(name, approximate);
+            } else if self.approximation(&name).is_some() {
+                // The source does not show which name takes which part. One
+                // that held the followed value may have been given it again.
+                parts.insert(name, true);
+            }
+        }
+    }
+}
+
+/// The elements of `pattern` with those of `value` they take, when both are
+/// written out one by one: `(a, b) = (1, x)`.
+fn matching_elements<'tree>(
+    pattern: Node<'tree>,
+    value: Node<'tree>,
+) -> Option<Vec<(Node<'tree>, Node<'tree>)>> {
+    let both_listed = matches!(
+        pattern.kind(),
+        "tuple_pattern"
+            | "tuple_expression"
+            | "expression_list"
+            | "pattern_list"
+            | "list_pattern"
+            | "array_pattern"
+            | "left_assignment_list"
+    ) && matches!(
+        value.kind(),
+        "tuple_expression"
+            | "expression_list"
+            | "tuple"
+            | "list"
+            | "array"
+            | "right_assignment_list"
+    );
+    if !both_listed {
+        return None;
+    }
+    let (names, values) = (elements(pattern)?, elements(value)?);
+    (names.len() == values.len()).then(|| names.into_iter().zip(values).collect())
+}
+
+/// The elements of a list in the source. `None` when their positions are
+/// unknown, because one of them stands for any number of elements, or is left
+/// out, as in `[, second]`.
+fn elements(list: Node<'_>) -> Option<Vec<Node<'_>>> {
+    let mut elements = Vec::new();
+    let mut after_comma = true;
+    for child in list.children(&mut list.walk()) {
+        match child.kind() {
+            "(" | ")" | "[" | "]" => {}
+            _ if child.is_extra() => {}
+            "," if after_comma => return None,
+            "," => after_comma = true,
+            "remaining_field_pattern"
+            | "rest_pattern"
+            | "rest_assignment"
+            | "list_splat_pattern"
+            | "list_splat"
+            | "parenthesized_list_splat"
+            | "splat_argument"
+            | "spread_element" => return None,
+            _ => {
+                after_comma = false;
+                elements.push(child);
+            }
+        }
+    }
+    Some(elements)
 }
 
 /// Whether nodes of this kind end the life of the names declared in them. An
@@ -268,42 +373,57 @@ fn names_binding(node: Node<'_>) -> bool {
     }
 }
 
+/// The target of the assignment or declaration `node`, and the value it is
+/// given, if any.
+fn target_and_value(node: Node<'_>) -> Option<(Node<'_>, Option<Node<'_>>)> {
+    let (target, value) = match node.kind() {
+        "let_declaration" => ("pattern", "value"),
+        "variable_declarator" => ("name", "value"),
+        "short_var_declaration" | "assignment_expression" | "assignment" => ("left", "right"),
+        "local_variable_declaration" => {
+            return crate::luau::local_pair(node).map(|(name, value)| (name, Some(value)));
+        }
+        "assignment_statement" => {
+            return crate::luau::single_assignment_pair(node)
+                .map(|(name, value)| (name, Some(value)));
+        }
+        _ => return None,
+    };
+    Some((
+        node.child_by_field_name(target)?,
+        node.child_by_field_name(value),
+    ))
+}
+
 /// The names `node` gives a new value.
 fn assigned_names(node: Node<'_>, source: &str, declares: bool) -> Vec<String> {
     let mut names = Vec::new();
+    let Some((target, value)) = target_and_value(node) else {
+        return names;
+    };
     match node.kind() {
-        "let_declaration" => {
-            if let Some(pattern) = node.child_by_field_name("pattern") {
-                pattern_names(pattern, source, &mut names);
+        "assignment_expression" | "assignment" => {
+            if is_identifier_reference(target) {
+                names.push(trace_node_text(target, source));
+            } else if matches!(
+                target.kind(),
+                "tuple_expression"
+                    | "tuple_pattern"
+                    | "pattern_list"
+                    | "list_pattern"
+                    | "array_pattern"
+                    | "object_pattern"
+                    | "left_assignment_list"
+            ) {
+                pattern_names(target, source, &mut names);
             }
         }
-        "short_var_declaration" => {
-            if let Some(left) = node.child_by_field_name("left") {
-                pattern_names(left, source, &mut names);
-            }
+        "local_variable_declaration" | "assignment_statement" => {
+            names.push(trace_node_text(target, source));
         }
         // `var name;` leaves the value an earlier `var name` gave it.
-        "variable_declarator" if declares || node.child_by_field_name("value").is_some() => {
-            if let Some(name) = node.child_by_field_name("name") {
-                pattern_names(name, source, &mut names);
-            }
-        }
-        "local_variable_declaration" => {
-            if let Some((name, _)) = crate::luau::local_pair(node) {
-                names.push(trace_node_text(name, source));
-            }
-        }
-        "assignment_statement" => {
-            if let Some((name, _)) = crate::luau::single_assignment_pair(node) {
-                names.push(trace_node_text(name, source));
-            }
-        }
-        "assignment_expression" | "assignment" => names.extend(
-            node.child_by_field_name("left")
-                .filter(|target| is_identifier_reference(*target))
-                .map(|target| trace_node_text(target, source)),
-        ),
-        _ => {}
+        "variable_declarator" if !declares && value.is_none() => {}
+        _ => pattern_names(target, source, &mut names),
     }
     names
 }
@@ -321,7 +441,7 @@ pub(super) fn luau_declared_names(node: Node<'_>, source: &str) -> Vec<String> {
         .collect()
 }
 
-/// Collects the names a declaration's pattern binds.
+/// Collects the names a pattern gives a value.
 fn pattern_names(pattern: Node<'_>, source: &str, names: &mut Vec<String>) {
     match pattern.kind() {
         "identifier"
@@ -333,6 +453,17 @@ fn pattern_names(pattern: Node<'_>, source: &str, names: &mut Vec<String>) {
         }
         // A path names a type or a constant.
         "scoped_identifier" | "scoped_type_identifier" | "macro_invocation" => return,
+        // An assignment to a part of something leaves the names in it alone.
+        "attribute"
+        | "subscript"
+        | "member_expression"
+        | "subscript_expression"
+        | "field_expression"
+        | "index_expression"
+        | "unary_expression"
+        | "element_reference"
+        | "call"
+        | "call_expression" => return,
         _ => {}
     }
     let mut cursor = pattern.walk();
