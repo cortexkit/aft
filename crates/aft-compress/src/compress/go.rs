@@ -391,9 +391,10 @@ fn is_go_download_chatter(trimmed: &str) -> bool {
         || trimmed.starts_with("go: extracting ")
 }
 
-/// A test that waited for others, went on, or printed after another one.
-fn is_go_test_progress(trimmed: &str) -> bool {
-    ["=== PAUSE", "=== CONT", "=== NAME"]
+/// A test that started, waited for others, went on, or printed after another
+/// one.
+pub(super) fn is_go_test_progress(trimmed: &str) -> bool {
+    ["=== RUN", "=== PAUSE", "=== CONT", "=== NAME"]
         .iter()
         .any(|prefix| trimmed.starts_with(prefix))
 }

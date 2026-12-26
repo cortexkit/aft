@@ -35,6 +35,15 @@ pub(super) fn requested_report(
     if exit_code != Some(0) && output.len() > super::SHAPE_FALLBACK_BYTES {
         return None;
     }
+    if matches!(runner, TestRunner::Go) {
+        // `go test -v` names every test twice. The `--- PASS` line below the
+        // test's own output already says which one it was.
+        let named_once = output
+            .split_inclusive('\n')
+            .filter(|line| !super::go::is_go_test_progress(line.trim_start()))
+            .collect::<String>();
+        return Some(GenericCompressor::compress_output(&named_once).into());
+    }
     Some(GenericCompressor::compress_output(output).into())
 }
 
@@ -272,6 +281,15 @@ mod tests {
             let shortened = shorten(command, output, 0);
             assert!(shortened.contains(row), "{command}\n{shortened}");
         }
+    }
+
+    #[test]
+    fn a_verbose_go_run_names_each_test_once() {
+        let output = "=== RUN   TestA\n    a_test.go:5: noted\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n=== PAUSE TestB\n=== CONT  TestB\n--- PASS: TestB (0.00s)\nPASS\nok  \texample.com/a\t0.004s\n";
+        assert_eq!(
+            shorten("go test -v ./...", output, 0).trim_end(),
+            "    a_test.go:5: noted\n--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\nPASS\nok  \texample.com/a\t0.004s"
+        );
     }
 
     #[test]
