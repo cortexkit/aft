@@ -11,6 +11,52 @@ const FIRST_REPO: &str = "cortexkit/aft";
 const LIVE_REPO: &str = "live/only";
 const AGENT: &str = "alfonso-aft";
 
+#[test]
+fn health_summary_bot_notice_needs_known_bots_and_clears_after_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let owners = for_root(dir.path());
+    let start = Instant::now();
+    let warns_at = |elapsed| {
+        owners
+            .state()
+            .bot_writes_unavailable(start + Duration::from_secs(elapsed))
+    };
+    assert!(!warns_at(0));
+    assert!(owners.described(owners.describe_started(), true));
+    assert!(
+        !warns_at(0),
+        "an unread first list need not contain any bots"
+    );
+    owners.list_read(owners.read_started(), Ok(list(1, &[(LIVE_REPO, AGENT)])));
+    assert!(!warns_at(0));
+
+    let failed = owners.describe_started();
+    owners.describe_failed_at(failed, start);
+    owners.describe_failed_at(owners.describe_started(), start + Duration::from_secs(60));
+    assert!(!warns_at(120));
+    assert!(
+        warns_at(121),
+        "repeated failures do not extend the grace period"
+    );
+    assert!(owners.described(owners.describe_started(), true));
+    owners.describe_failed_at(failed, start);
+    assert!(
+        !warns_at(121),
+        "a late failure cannot undo a successful description"
+    );
+
+    assert!(!owners.described(owners.describe_started(), false));
+    assert!(warns_at(122), "a withdrawn list still has remembered bots");
+    assert!(owners.described(owners.describe_started(), true));
+    owners.list_read(owners.read_started(), Err("no answer".into()));
+    assert!(warns_at(122), "an unread list still has remembered bots");
+    owners.list_read(owners.read_started(), Ok(list(2, &[])));
+    assert!(
+        !warns_at(122),
+        "the new complete list confirms there are no bots"
+    );
+}
+
 fn list(generation: u64, rows: &[(&str, &str)]) -> OwnerList {
     let bindings: Vec<_> = rows
         .iter()

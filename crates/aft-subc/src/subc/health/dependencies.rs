@@ -100,8 +100,15 @@ impl Dependencies {
             }))
     }
 
-    pub(super) fn apply(&self, report: &mut HealthReport) {
-        Self::apply_conditions(self.conditions(), report);
+    pub(super) fn apply(&self, report: &mut HealthReport) -> Option<super::summary::Reason> {
+        use super::summary::Reason;
+        let mut conditions = self.conditions().peekable();
+        let reason = conditions.peek().map(|condition| match condition {
+            Condition::BusUnreachable(_) => Reason::BusUnavailable,
+            Condition::MissingDaemonFeature(_) => Reason::CortexKitTooOld,
+        });
+        Self::apply_conditions(conditions, report);
+        reason
     }
 
     pub fn apply_conditions(

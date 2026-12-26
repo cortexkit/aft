@@ -29,6 +29,23 @@ impl FirstViewError {
             Self::Refused(code) => format!("{REFUSED_HEALTH} ({code})."),
         }
     }
+
+    fn health_summary(&self) -> &'static str {
+        match self {
+            Self::Waiting("waiting_for_settings" | "settings_catalog_starting") =>
+                "Code Tools is starting. Its tools aren't ready yet.",
+            Self::Waiting("settings_request_failed" | "settings_catalog_unavailable") =>
+                "Code Tools can't start its tools because setup with the CortexKit service hasn't finished. It goes on trying by itself.",
+            Self::Waiting("no_approved_config") =>
+                "Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.",
+            Self::Refused(_) | Self::Waiting("invalid_settings_view" | "unknown_project") =>
+                "Code Tools can't start because it and CortexKit don't agree about its settings. Check its settings page, then update CortexKit: `ck upgrade`",
+            Self::Waiting("settings_storage_unavailable") =>
+                "Code Tools can't start because it can't use its data folder. Check that the disk is there and not write-protected.",
+            Self::Waiting(_) =>
+                "Code Tools couldn't get its tools ready. Restart CortexKit; if that doesn't help: `ck doctor`",
+        }
+    }
 }
 
 async fn first_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -305,7 +322,7 @@ pub(super) async fn drive_first_view(
                         match own_file::recover(control, &input.user_file, schema, rewrite).await {
                             own_file::Recovery::Rewritten => rewrite = false,
                             own_file::Recovery::Own(own) => {
-                                log::warn!("{}", own.notice);
+                                log::warn!("{}", own.notice.detail);
                                 break (own.view, None, Some(own.notice));
                             }
                         }
@@ -317,7 +334,7 @@ pub(super) async fn drive_first_view(
                             own_file::usable(view_from_reply(reply)?, &input.user_file, schema)
                                 .await;
                         if let Some(notice) = &notice {
-                            log::warn!("{notice}");
+                            log::warn!("{}", notice.detail);
                         }
                         break (view, recovery, notice);
                     }
@@ -452,7 +469,7 @@ pub(super) async fn pre_ready_reply(
                     status: HealthStatus::Degraded,
                     detail: Some(error.health_detail()),
                     metrics: Some(json!({"settings": {"ready": false, "reason": error.reason()}})),
-                    summary: None,
+                    summary: Some(error.health_summary().into()),
                 };
                 (
                     FrameType::Response,

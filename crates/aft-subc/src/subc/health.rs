@@ -33,6 +33,7 @@ use contention::{root_health_rollup_state, scheduler_contention_degraded, RootCo
 pub(super) mod demand;
 pub(super) mod dependencies;
 mod dispatch_guards;
+pub(super) mod summary;
 pub use dispatch_guards::DeferredBashWaitGuard;
 pub(super) use dispatch_guards::ResponseTaskGuard;
 pub(super) mod index_planes;
@@ -43,6 +44,12 @@ use indexing_progress::indexing_detail;
 mod legacy_root;
 #[path = "health/reply_tracking.rs"]
 mod reply_tracking;
+mod report;
+#[cfg(any(test, feature = "test-hooks"))]
+pub use report::build_health_report;
+#[cfg(feature = "test-hooks")]
+pub use report::{assemble_health_report, budget_health_report};
+pub(super) use report::{build_module_health_report, with_route_ownership_summary};
 #[path = "health/rollup_timing.rs"]
 mod rollup_timing;
 pub(super) mod root_evidence;
@@ -2693,6 +2700,7 @@ fn protected_health_field(field: &str) -> bool {
 pub struct HealthDiagnosticRollup {
     pub status: HealthStatus,
     pub detail: Option<String>,
+    summary_reason: Option<summary::Reason>,
     pub busy_roots: usize,
     pub generated_at_ms: Option<u64>,
     /// Publication number of this census; 0 for the placeholder served before
@@ -2764,6 +2772,7 @@ impl HealthDiagnosticRollup {
         Self {
             status: HealthStatus::Degraded,
             detail: Some("health diagnostic snapshot is being refreshed".to_string()),
+            summary_reason: Some(summary::Reason::FirstHealthCheck),
             busy_roots: 0,
             generated_at_ms: None,
             generation: 0,
@@ -3040,6 +3049,7 @@ impl HealthRollupCache {
             Err(std::sync::TryLockError::Poisoned(error)) => Arc::clone(&error.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => Arc::new(HealthDiagnosticRollup {
                 stale_reason: Some("cache_contended"),
+                summary_reason: Some(summary::Reason::BusyHealthCheck),
                 ..HealthDiagnosticRollup::unavailable()
             }),
         };
@@ -4345,6 +4355,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
     let lifecycle = crate::lifecycle_census::collect(shared_app, &lifecycle_contexts);
     rollup_mark!(timer, "lifecycle OS probes");
     shared_app.publish_lifecycle_census(lifecycle.clone());
+    let disk_full = disk_full_detail.is_some();
     let (status, detail) = with_data_store_failures(
         root_health_rollup_state(
             busy_roots,
@@ -4356,6 +4367,15 @@ pub fn build_health_diagnostic_rollup_from_actors(
         &data_store_failures,
     );
     let (status, detail) = index_planes::with_outages((status, detail), &index_plane_outages);
+    let summary_reason = summary::rollup(
+        disk_full,
+        standing_refusals > 0,
+        &data_store_failures,
+        &index_plane_outages,
+        degraded_busy_roots > 0,
+        meaning_off,
+        warming_roots > 0,
+    );
 
     let bash_retention = bash_task_retention_metrics(cache, shared_app);
     rollup_mark!(timer, "bash retention database count");
@@ -4442,6 +4462,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
     HealthDiagnosticRollup {
         status,
         detail,
+        summary_reason,
         busy_roots,
         generated_at_ms: None,
         generation: 0,
@@ -4461,7 +4482,7 @@ pub fn build_health_diagnostic_rollup_from_actors(
 /// a module's top-level values and leaves out nested ones.
 const MEANING_OFF_METRIC: &str = "search_by_meaning";
 
-/// How many roots with a failed index store the health summary names, in
+/// How many roots with a failed index store the operator detail names, in
 /// path order; the rest are only counted.
 pub const HEALTH_DATA_STORE_FAILED_NAMED: usize = 5;
 /// The most bytes the failed roots' names may add to the health `detail`.
@@ -4469,12 +4490,13 @@ pub const HEALTH_DATA_STORE_FAILED_NAMED: usize = 5;
 /// for the reply's envelope, so it is capped on its own.
 pub const HEALTH_DATA_STORE_FAILED_DETAIL_BYTES: usize = 1024;
 
-/// The roots whose index store failed, as the health summary reports them:
+/// The roots whose index store failed, for operator detail and metrics:
 /// how many, and the first few by path with a reason code, so an alert can
 /// say which roots are degraded and why without reading the logs.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DataStoreFailedRoots {
     pub count: usize,
+    pub needs_newer_reader: bool,
     /// `(project_root, reason)` in path order, at most
     /// [`HEALTH_DATA_STORE_FAILED_NAMED`]. Long paths are abbreviated with
     /// [`abbreviated_health_path`], as the `roots` rows abbreviate theirs.
@@ -4491,12 +4513,19 @@ impl DataStoreFailedRoots {
             .collect::<Vec<_>>();
         failed.sort_unstable();
         let count = failed.len();
+        let needs_newer_reader = failed.iter().any(|(_, reason)| {
+            *reason == crate::data_layer::surfaces::reason::REQUIRES_NEWER_READER
+        });
         let named = failed
             .into_iter()
             .take(HEALTH_DATA_STORE_FAILED_NAMED)
             .map(|(root, reason)| (abbreviated_health_path(root), reason))
             .collect();
-        Self { count, named }
+        Self {
+            count,
+            needs_newer_reader,
+            named,
+        }
     }
 
     /// Adds `data_store_failed_roots` (the count), `data_store_failed` (the
@@ -4583,86 +4612,14 @@ pub fn render_cold_build_limiter_census(
     })
 }
 
-pub fn build_health_report(
-    cache: &HealthRollupCache,
-    executor: &Executor,
-    pending_binds: &HashMap<RouteChannel, PendingBind>,
-    dispatch_path_metrics: &DispatchPathMetrics,
-    shared_app: &App,
-) -> HealthReport {
-    build_health_report_with_snapshots(
-        cache,
-        executor,
-        pending_binds,
-        dispatch_path_metrics,
-        shared_app,
-        crate::cold_build_limiter::progress::snapshot,
-    )
-}
-
-pub(super) fn with_route_ownership_summary(report: &mut HealthReport, summary: Value) {
-    if let Some(Value::Object(metrics)) = report.metrics.as_mut() {
-        metrics.insert("route_ownership_summary".into(), summary);
-    }
-    budget_health_report(report);
-}
-
-pub fn budget_health_report(report: &mut HealthReport) {
-    let Some(Value::Object(mut metrics)) = report.metrics.take() else {
-        return;
-    };
-    report.metrics = Some(json!({}));
-    // The public detail can repeat a refused path. Bound it too if the
-    // envelope alone would leave no useful room for the metrics.
-    if serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len())
-        > HEALTH_METRICS_BUDGET_BYTES
-    {
-        if let Some(detail) = report.detail.as_mut() {
-            *detail = abbreviated_health_refusal(detail);
-        }
-    }
-    let envelope_bytes = serde_json::to_vec(report)
-        .expect("health reply serializes")
-        .len()
-        - 2;
-    budget_health_metrics_with_limits(
-        &mut metrics,
-        HEALTH_METRICS_BUDGET_BYTES.saturating_sub(envelope_bytes),
-        HEALTH_REPLY_HARD_LIMIT_BYTES.saturating_sub(envelope_bytes),
-    );
-    report.metrics = Some(Value::Object(metrics));
-}
-
-fn build_health_report_with_snapshots(
+fn assemble_health_report_with_settings(
     cache: &HealthRollupCache,
     executor: &Executor,
     pending_binds: &HashMap<RouteChannel, PendingBind>,
     dispatch_path_metrics: &DispatchPathMetrics,
     shared_app: &App,
     indexing_snapshot: impl FnOnce(u64) -> crate::cold_build_limiter::progress::Snapshot,
-) -> HealthReport {
-    let mut report = assemble_health_report(
-        cache,
-        executor,
-        pending_binds,
-        dispatch_path_metrics,
-        shared_app,
-        indexing_snapshot,
-    );
-    budget_health_report(&mut report);
-    report
-}
-
-/// The health reply before its metrics are fitted to the byte budget. The
-/// status and detail never read the metrics, so budgeting afterwards gives
-/// the same reply as budgeting first.
-pub fn assemble_health_report(
-    cache: &HealthRollupCache,
-    executor: &Executor,
-    pending_binds: &HashMap<RouteChannel, PendingBind>,
-    dispatch_path_metrics: &DispatchPathMetrics,
-    shared_app: &App,
-    indexing_snapshot: impl FnOnce(u64) -> crate::cold_build_limiter::progress::Snapshot,
+    settings: Option<&super::settings::Session>,
 ) -> HealthReport {
     // The diagnostic payload is fixed-size and cached. Only probe-purpose
     // liveness signals are read fresh, using atomics or non-blocking snapshots.
@@ -4777,6 +4734,7 @@ pub fn assemble_health_report(
             .unwrap_or(0),
     );
     let indexing_detail = indexing_detail(&indexing);
+    let indexing_active = indexing_detail.is_some();
     metrics.insert("indexing".to_string(), json!(indexing));
     metrics.insert(
         "dispatch_liveness".to_string(),
@@ -4849,8 +4807,17 @@ pub fn assemble_health_report(
     };
     report.detail = detail;
     report.metrics = Some(Value::Object(metrics));
-    cache.dependencies.apply(&mut report);
+    let dependency = cache.dependencies.apply(&mut report);
     storage_disk::apply(&rollup.storage_disk, &mut report);
+    summary::finish(
+        &mut report,
+        &rollup,
+        &gap_health,
+        scheduler_degraded,
+        indexing_active,
+        dependency,
+        settings,
+    );
     report
 }
 

@@ -1540,6 +1540,7 @@ fn a_failed_data_store_degrades_the_fleet_and_keeps_its_root_in_detail() {
     let one = DataStoreFailedRoots {
         count: 1,
         named: vec![("/Users/u/Documents".to_string(), "bind_failed")],
+        ..Default::default()
     };
     // Warming alone is ok; a root whose data store failed is not warming.
     let (status, detail) =

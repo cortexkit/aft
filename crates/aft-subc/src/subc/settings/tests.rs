@@ -1,4 +1,42 @@
 use super::*;
+
+#[tokio::test]
+async fn health_summary_startup_reasons_appear_on_the_wire_without_changing_status() {
+    let request = frame(FrameType::Request, 7, json!({"op":"health.check"}));
+    for (reason, words) in [
+        ("waiting_for_settings", "is starting"),
+        ("settings_catalog_starting", "is starting"),
+        ("settings_request_failed", "trying by itself"),
+        ("settings_catalog_unavailable", "trying by itself"),
+        ("no_approved_config", "review and approve"),
+        ("invalid_settings_view", "don't agree"),
+        ("unknown_project", "don't agree"),
+        ("settings_declaration_unavailable", "Restart CortexKit"),
+        ("settings_apply_failed", "Restart CortexKit"),
+        ("settings_storage_unavailable", "can't use its data folder"),
+        ("schema_invalid", "don't agree"),
+    ] {
+        let error = if reason == "schema_invalid" {
+            startup::FirstViewError::Refused(reason.into())
+        } else {
+            startup::FirstViewError::Waiting(reason)
+        };
+        let reply = startup::pre_ready_reply(&request, None, &error)
+            .await
+            .unwrap()
+            .unwrap();
+        let health: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(health["status"], "degraded", "{reason}");
+        assert_eq!(health["metrics"]["settings"]["reason"], reason);
+        let summary = health["summary"].as_str().expect(reason);
+        assert!(summary.contains(words), "{reason}: {summary}");
+        super::super::health::summary::assert_valid_text(summary);
+        if reason == "schema_invalid" {
+            assert_eq!(health["detail"], "AFT is not ready because Subconscious refused its settings request (schema_invalid).");
+            assert!(!summary.contains(reason));
+        }
+    }
+}
 use serde::de::DeserializeOwned;
 
 #[tokio::test]
@@ -609,6 +647,8 @@ async fn exercise_bootstrap() {
             .await;
             let (_, health) = next(&mut written).await;
             assert_eq!(health["detail"], WAITING_HEALTH);
+            assert_eq!(health["status"], "degraded");
+            assert_eq!(health["summary"], "Code Tools waits for you: review and approve its settings in CortexKit, then its tools start.");
             assert_eq!(
                 health["metrics"]["settings"]["reason"],
                 "no_approved_config"
@@ -666,7 +706,9 @@ async fn exercise_bootstrap() {
     let session = boot.unwrap().ok().unwrap();
     assert!(session.pending());
     let mut report = subc_protocol::session::HealthReport::ok();
-    note_health(&mut report, Some(&session));
+    let reason = note_health(&mut report, Some(&session)).unwrap();
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    assert!(reason.text().contains("wait for your approval"));
     assert_eq!(report.detail.as_deref(), Some(PENDING_HEALTH));
 }
 
@@ -870,7 +912,7 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
         let session = boot.unwrap().ok().expect("startup resumed on config.changed");
         assert!(ctx.config_unpinned().format_on_edit);
         let mut report = subc_protocol::session::HealthReport::ok();
-        note_health(&mut report, Some(&session));
+        assert_eq!(note_health(&mut report, Some(&session)), None);
         assert_eq!(report.detail, None);
     })
     .await
