@@ -84,6 +84,7 @@ crates/aft/tests/fixtures/cingulate_consent_v1_1/** -text
 crates/aft/tests/fixtures/ssh-version/** -text
 crates/aft-net/tests/fixtures/sealed-text-v1.1/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-fleet-v1-pretag/** -text
+crates/aft-subc/src/subc/fixtures/sandbox-escape-v1.4-pretag/** -text
 crates/aft-net/tests/fixtures/secret/secret-use-reason-v1.1/** -text
 crates/aft-net/tests/fixtures/secret/secret-card-day-v1/** -text
 crates/aft-net/tests/fixtures/secret_rule_port_v1/** -text

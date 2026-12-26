@@ -204,6 +204,13 @@ impl Checker<'_> {
     fn check_word(&mut self, node: Node<'_>, local: bool) -> Option<()> {
         if matches!(node.kind(), "command_name" | "word" | "concatenation") {
             let raw = text(node, self.source);
+            // Only an unquoted pattern is expanded by the shell as a glob.
+            if node.kind() == "word"
+                && raw.contains(['*', '?', '['])
+                && decode_literal_word(raw).is_none()
+            {
+                super::scan_report::note_partly_read();
+            }
             if raw.contains('{') {
                 let joins_next = self.source[node.end_byte()..].starts_with("\\\n");
                 let mut braces = BraceExpansion::default();
@@ -251,7 +258,12 @@ impl Checker<'_> {
             }
             "simple_expansion" => {
                 let raw = text(node, self.source).strip_prefix('$')?;
-                parameter(raw).then_some(())
+                if parameter(raw) {
+                    super::scan_report::note_partly_read();
+                    Some(())
+                } else {
+                    None
+                }
             }
             "expansion" => self.parameter_expansion(node, local),
             "command_substitution" | "process_substitution" => self.statement(node, local),

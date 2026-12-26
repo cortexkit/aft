@@ -390,6 +390,7 @@ impl Escape<'_> {
                 .escape_sandbox
                 .clone()
                 .expect("only a fresh escape files a card"),
+            partly_read: false,
         };
         super::escape_card_required(self.ctx, request_id, plan, cover)
     }

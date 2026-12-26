@@ -313,6 +313,10 @@ pub struct EscapeCardCover {
     pub outside: Vec<access_policy::AccessGrant>,
     /// AFT couldn't read a part of the command, so there can be other targets.
     pub unread: bool,
+    /// The scanner couldn't read every part of the command's text (script
+    /// file, inline code, expansion, glob, unreadable words). Reported on
+    /// Approvals' card only; never changes what the card asks or covers.
+    pub partly_read: bool,
 }
 
 impl super::AppContext {

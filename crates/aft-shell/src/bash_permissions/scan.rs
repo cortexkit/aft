@@ -1136,6 +1136,15 @@ fn scan_at_depth(
         // asks, so folder and deny rules still match them.
         let non_ascii_head = names.fold_case && !basename(decoded).is_ascii();
         unreadable |= non_ascii_head;
+        // Script files and inline code of interpreters run code the scan does
+        // not read. Only escape cards' partly-read mark listens to this.
+        if !readable.code_files(node).is_empty() {
+            scan_report::note_partly_read();
+        }
+        let inline_args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+        if super::inline_code::runs_inline_code(head, &inline_args) {
+            scan_report::note_partly_read();
+        }
         if let Some(project_root) = local_project.filter(|_| !cwd_builtin) {
             // The words a launcher such as `xargs` adds from its input are
             // paths the scan can't see; a command that writes them asks for

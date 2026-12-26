@@ -147,6 +147,10 @@ thread_local! {
     static PLACES: RefCell<Option<Vec<PathBuf>>> = const { RefCell::new(None) };
     /// The outer `Option` is empty when nobody listens.
     static UNREADABLE_PART: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+    /// Set while `partly_read_of` listens, for parts that the report's
+    /// `unreadable` list doesn't count (script files, inline code, globs,
+    /// variable words). Separate so `shell.scan` reports nothing new.
+    static PARTLY_READ: RefCell<Option<bool>> = const { RefCell::new(None) };
 }
 
 /// Run `scan`, a scan that asks a person, and also return the places that it
@@ -187,6 +191,81 @@ impl Drop for RestorePart {
     fn drop(&mut self) {
         UNREADABLE_PART.set(self.0.take());
     }
+}
+
+struct RestorePartly(Option<Option<bool>>);
+
+impl Drop for RestorePartly {
+    fn drop(&mut self) {
+        PARTLY_READ.set(self.0.take());
+    }
+}
+
+/// Note a part of the command that the scanner doesn't read, for
+/// `partly_read_of` alone. Does nothing unless `partly_read_of` is listening
+/// on this thread (or a quiet sub-read is running).
+pub(super) fn note_partly_read() {
+    PARTLY_READ.with_borrow_mut(|slot| {
+        if let Some(noted) = slot.as_mut() {
+            *noted = true;
+        }
+    });
+}
+
+/// Whether the scanner can't read every part of `command` as the shell tool
+/// runs it (`shell` names the shell, or `None` for the tool's own shell), so an
+/// escape card for it should carry Approvals' partly-read mark. That covers
+/// the report's unreadable parts (without copy-tree budget-only asks, whose
+/// command text was read), script files whose commands the scan doesn't read,
+/// interpreter inline code it doesn't read, variable words and globs, and
+/// scans that hit a limit. Runs its own scan and changes no permission asks
+/// and no `shell.scan` report.
+pub fn partly_read_of(
+    command: &str,
+    project: &Path,
+    cwd: &Path,
+    shell: Option<Shell>,
+    time: Duration,
+) -> bool {
+    let Some(syntax) = launch_syntax(shell) else {
+        return true;
+    };
+    let _shares = network_share_scope(project);
+    let project = scan::resolve_on_disk(project);
+    let cwd = scan::resolve_on_disk(cwd);
+    let _partly = RestorePartly(PARTLY_READ.replace(Some(false)));
+    let active = Active::start(project.clone(), Instant::now() + time);
+    let asks = catch_unwind(AssertUnwindSafe(|| {
+        if matches!(syntax, LaunchSyntax::Posix(_))
+            && !crate::agent_child_env::bash_launch_locale_is_safe(None)
+        {
+            return vec![scan::parse_failed_ask(true)];
+        }
+        scan::scan_in_launch_shell(
+            command,
+            &project,
+            &cwd,
+            None,
+            Some(syntax),
+            ExecutableNames::HOST,
+            None,
+            scan::inherited_cdpath(None),
+        )
+    }));
+    DEADLINE.set(None);
+    let asks = match asks {
+        Ok(asks) => asks,
+        Err(payload) if payload.is::<Stopped>() => return true,
+        Err(payload) => resume_unwind(payload),
+    };
+    let Some(collector) = active.finish() else {
+        return true;
+    };
+    let noted = PARTLY_READ.with_borrow(|slot| slot.unwrap_or(false));
+    let ask_unread = asks
+        .iter()
+        .any(|ask| (ask.unreadable && !ask.copy_budget_only) || ask.reason.is_some());
+    collector.limited || noted || !collector.unreadable.is_empty() || ask_unread
 }
 
 fn note_unreadable_part(text: &str) {
@@ -392,6 +471,7 @@ pub(super) fn quietly<T>(read: impl FnOnce() -> T) -> T {
     with(|report| report.quiet = true);
     let _restore = Restore;
     let _part = RestorePart(UNREADABLE_PART.take());
+    let _partly = RestorePartly(PARTLY_READ.take());
     read()
 }
 

@@ -484,3 +484,98 @@ fn powershell_lines_are_read_as_powershell() {
 
 mod commands;
 mod known_starts;
+
+#[test]
+fn partly_read_of_marks_only_what_the_scan_cannot_read() {
+    let world = world();
+    std::fs::write(world.project.join("build.sh"), "echo hi").unwrap();
+    for (line, expected) in [
+        // Ordinary commands the scanner reads completely.
+        ("git commit -m 'fix: x'", false),
+        ("cargo test mod::test", false),
+        ("curl -o out https://example.com/x", false),
+        ("git push origin HEAD:main", false),
+        ("git checkout HEAD~1", false),
+        ("ls src", false),
+        ("cd src && ls", false),
+        ("echo hello", false),
+        ("cat notes.txt", false),
+        ("bash -c 'echo hi'", false),
+        ("ls '*.rs'", false),
+        ("ls \"*.rs\"", false),
+        ("ls \\*.rs", false),
+        // Bare redirects are read; they only lack an always-pattern.
+        ("> notes.txt", false),
+        // Expansions, inline code, scripts, globs and unreadable words.
+        ("docker build -t app:latest .", true),
+        ("ls *.rs", true),
+        ("cat \"$HOME/notes.txt\"", true),
+        ("python3 -c 'print(1)'", true),
+        ("node -e 'console.log(1)'", true),
+        ("bash ./build.sh", true),
+        ("source ./setup.sh", true),
+        ("cat \"$FILE\"", true),
+        ("echo $UNSET_VAR", true),
+        ("eval \"$CMD\"", true),
+        ("cd \"$DIR\"; make test", true),
+        ("alias ll='ls -l'; ll src", true),
+        ("strace git stash", true),
+        ("sh -c \"$CMD\"", true),
+        ("echo sample '", true),
+        ("if [ -f x ]; then", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::Posix),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+        // Listening changes neither the asks nor the report.
+        let asks = scan_with_project_root(line, &world.project, &world.project);
+        let plain = scan_with_project_root(line, &world.project, &world.project);
+        assert_eq!(format!("{asks:?}"), format!("{plain:?}"), "{line}");
+        let report = world.report(line);
+        let again = world.report(line);
+        assert_eq!(report.unreadable, again.unreadable, "{line}");
+    }
+
+    for (line, expected) in [
+        ("Get-Date", false),
+        ("Write-Output hello", false),
+        ("Get-Content README.md", false),
+        ("Get-Content $file", true),
+        ("Invoke-Expression $cmd", true),
+        ("pwsh -c $cmd", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::PowerShell),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+    }
+}
+
+#[test]
+fn partly_read_listening_respects_quietly_and_restores() {
+    assert!(!PARTLY_READ.with_borrow(|slot| slot.is_some()));
+    super::partly_read_of(
+        "echo hi",
+        Path::new("."),
+        Path::new("."),
+        Some(Shell::Posix),
+        TIME,
+    );
+    assert!(!PARTLY_READ.with_borrow(|slot| slot.is_some()));
+    let restore = super::RestorePartly(PARTLY_READ.replace(Some(false)));
+    quietly(|| super::note_partly_read());
+    assert_eq!(PARTLY_READ.with_borrow(|slot| *slot), Some(false));
+    super::note_partly_read();
+    assert_eq!(PARTLY_READ.with_borrow(|slot| *slot), Some(true));
+    drop(restore);
+    assert!(!PARTLY_READ.with_borrow(|slot| slot.is_some()));
+}
