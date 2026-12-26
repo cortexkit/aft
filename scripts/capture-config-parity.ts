@@ -1,31 +1,44 @@
 #!/usr/bin/env bun
 /**
- * Capture golden parity fixtures for TS config → configure-params resolution.
+ * Capture the tiers the standalone adapters send to configure and check their
+ * local decisions. The checked-in expected.json files are policy expectations,
+ * not output from the TypeScript loaders.
  *
- * Imports the real opencode-plugin loaders (no reimplementation). For each
- * fixture case, writes user.jsonc / project.jsonc (when present) and
- * expected.json under crates/aft/tests/fixtures/config_parity/<case>/.
+ * Writes user.jsonc / project.jsonc (when present) under
+ * crates/aft/tests/fixtures/config_parity/<case>/ for the Rust resolver test.
  *
  * Usage: bun run scripts/capture-config-parity.ts
  */
 
+import { deepStrictEqual, strictEqual } from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.ts";
+import { resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.js";
+import { createSharedPoolOptions } from "../packages/opencode-plugin/src/bridge-bootstrap.js";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
-  resolveProjectOverridesForConfigure as resolveOpenCodeProjectOverridesForConfigure,
+  resolvedDisabledTools as openCodeDisabledTools,
+  resolvedIndexes as openCodeIndexes,
   type AftConfig as OpenCodeAftConfig,
-} from "../packages/opencode-plugin/src/config.ts";
+} from "../packages/opencode-plugin/src/config.js";
 import {
+  buildAftToolDefinitions,
+  openCodeHashlineEditRegistered,
+  openCodeHashlineEffective,
+} from "../packages/opencode-plugin/src/tool-registration.js";
+import type { PluginContext } from "../packages/opencode-plugin/src/types.js";
+import {
+  buildConfigTierConfigureParams as buildPiConfigureParams,
   ConfigRejectedError as PiConfigRejectedError,
   loadAftConfig as loadPiAftConfig,
-  resolveProjectOverridesForConfigure as resolvePiProjectOverridesForConfigure,
+  resolvedDisabledTools as piDisabledTools,
+  resolvedIndexes as piIndexes,
   type AftConfig as PiAftConfig,
-} from "../packages/pi-plugin/src/config.ts";
+} from "../packages/pi-plugin/src/config.js";
+import { piHashlineEffective, resolvePiToolSurface } from "../packages/pi-plugin/src/tool-registration.js";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const FIXTURES_ROOT = join(REPO_ROOT, "crates/aft/tests/fixtures/config_parity");
@@ -45,21 +58,6 @@ interface ParityCase {
   binaryOutsideProject?: "refuse";
 }
 
-function sortKeysDeep(value: unknown): unknown {
-  if (value === null || typeof value !== "object") {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map(sortKeysDeep);
-  }
-  const record = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(record).sort()) {
-    sorted[key] = sortKeysDeep(record[key]);
-  }
-  return sorted;
-}
-
 function tierToFileContent(tier: TierContent): string {
   if (tier === undefined) {
     throw new Error("tierToFileContent called with undefined");
@@ -70,49 +68,72 @@ function tierToFileContent(tier: TierContent): string {
   return `${JSON.stringify(tier, null, 2)}\n`;
 }
 
-function goldenParamsFromMerged(
+const openCodeProjectLoader = createSharedPoolOptions({
+  pluginVersion: "0.0.0",
+  getPool: () => { throw new Error("fixture must not start a pool"); },
+  isProjectEnabled: () => true,
+  notifyForRoot: () => {},
+}).projectConfigLoader!;
+
+interface WireTier {
+  tier: string;
+  source: string;
+  doc: string;
+}
+
+function captureTiers(
+  project: string,
+  userFile: string,
+  projectFile: string,
+  input: Pick<ParityCase, "user" | "project">,
+): WireTier[] {
+  const expected = ([
+    ["user", userFile, input.user],
+    ["project", projectFile, input.project],
+  ] as const).flatMap(([tier, source, doc]) =>
+    doc === undefined ? [] : [{ tier, source, doc: tierToFileContent(doc) }],
+  );
+  const openCode = openCodeProjectLoader(project) as { config: WireTier[] };
+  const pi = buildPiConfigureParams(project);
+  deepStrictEqual(openCode.config, expected, "OpenCode per-project configure tiers");
+  deepStrictEqual(pi.config, expected, "Pi configure tiers");
+  return openCode.config;
+}
+
+function assertSharedDecisions(
   merged: OpenCodeAftConfig | PiAftConfig,
   harness: ActiveHarness,
-): Record<string, unknown> {
-  const params: Record<string, unknown> = {
-    ...(harness === "pi"
-      ? resolvePiProjectOverridesForConfigure(merged as PiAftConfig)
-      : resolveOpenCodeProjectOverridesForConfigure(merged as OpenCodeAftConfig)),
-  };
-  // aft_search_registered is derived from the resolved list on both sides:
-  // registration only, independent of index state.
-  params.aft_search_registered = !(merged.disabled_tools ?? []).includes("aft_search");
-  // The resolved registration list and index switches are always present (the
-  // overrides helper emits them); the parity test also validates their
-  // presence so an omitted list can never pass as a Rust default.
-  if (merged.url_fetch_allow_private !== undefined) {
-    params.url_fetch_allow_private = merged.url_fetch_allow_private;
+  expected: Record<string, unknown>,
+  projectDir: string,
+): void {
+  const config = merged as OpenCodeAftConfig & PiAftConfig;
+  const disabled = harness === "pi" ? piDisabledTools(config) : openCodeDisabledTools(config);
+  const indexes = harness === "pi" ? piIndexes(config) : openCodeIndexes(config);
+  deepStrictEqual(disabled, expected.disabled_tools, "registration disable list");
+  deepStrictEqual(indexes, expected.indexes, "index switches");
+  strictEqual(config.edit_mode === "hashline", expected.hashline_enabled ?? false, "requested edit mode");
+  let search: boolean;
+  let hashline: boolean;
+  if (harness === "pi") {
+    const surface = resolvePiToolSurface(config);
+    search = surface.semantic;
+    hashline = piHashlineEffective(config, surface);
+  } else {
+    const ctx = {
+      config,
+      storageDir: join(projectDir, "storage"),
+      hashlineEffective: openCodeHashlineEffective(config),
+      pool: {
+        getBridge: () => { throw new Error("registration must not start a bridge"); },
+      },
+      client: { lsp: {}, find: {} },
+    } as unknown as PluginContext;
+    const registered = new Set(Object.keys(buildAftToolDefinitions(ctx, config)));
+    search = registered.has("aft_search");
+    hashline = openCodeHashlineEditRegistered(config, registered);
   }
-  // gh_shim carries only the user-tier binary override; it is not part of the
-  // configure-params surface, so carry it through the golden explicitly.
-  if (merged.gh_shim !== undefined) {
-    params.gh_shim = merged.gh_shim;
-  }
-  // The engine receives the source tiers rather than a flat configure param
-  // for this policy; compare the plugin's resolved tier value explicitly.
-  const projectFilters = typeof merged.bash === "object" ? merged.bash.project_filters : undefined;
-  if (projectFilters !== undefined) {
-    params.bash = {
-      ...(params.bash as Record<string, unknown> | undefined),
-      project_filters: projectFilters,
-    };
-  }
-  const cache = merged.storage?.cache_dir;
-  if (cache?.kind === "dir") params.cache_dir = cache.path;
-  if (cache?.kind === "main_disk") params.cache_dir_opt_out = true;
-  if (merged.memory !== undefined) params.memory = merged.memory;
-  // The OpenCode prompt server is read by the plugin itself and is not a
-  // configure param either; it is carried here so the Rust resolver's user-only
-  // handling of it is compared against the TypeScript loader's.
-  if (merged.opencode !== undefined) {
-    params.opencode = merged.opencode;
-  }
-  return sortKeysDeep(params) as Record<string, unknown>;
+  strictEqual(search, expected.aft_search_registered, "search registration");
+  strictEqual(hashline, expected.hashline_enabled === true && !disabled.includes("read") && !disabled.includes("edit"), "effective edit mode");
 }
 
 function writeTierFile(dir: string, filename: string, tier: TierContent | undefined): void {
@@ -138,11 +159,25 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
     writeTierFile(projectCortexKitDir, "aft.jsonc", caseDef.project);
 
     const harness = caseDef.harness ?? "opencode";
-    let expected: Record<string, unknown>;
+    const outDir = join(FIXTURES_ROOT, caseDef.name);
+    const expected: Record<string, unknown> = JSON.parse(readFileSync(join(outDir, "expected.json"), "utf8"));
+    const tiers = captureTiers(
+      projectDir,
+      join(userCortexKitDir, "aft.jsonc"),
+      join(projectCortexKitDir, "aft.jsonc"),
+      caseDef,
+    );
     try {
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
-      expected = goldenParamsFromMerged(merged, harness);
+      strictEqual(expected.rejected, undefined, "fixture should have been rejected");
+      assertSharedDecisions(merged, harness, expected, projectDir);
+      if (harness === "pi") {
+        const storageDir = join(userDir, "storage");
+        const params = buildPiConfigureParams(projectDir, { storage_dir: storageDir });
+        deepStrictEqual(params.config, tiers, "Pi initialization must send the same tiers");
+        strictEqual(params.storage_dir, storageDir, "storage directory comes from the process");
+      }
       if (caseDef.localSecretsEnabled !== undefined) {
         // Pin the opt-in independently of the loader output, including the
         // absent default, and exercise both hosts against the same tier files.
@@ -152,7 +187,7 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
             throw new Error(`${caseDef.name}: unexpected local secret opt-in`);
           }
         }
-        expected.secrets = { local: { enabled: caseDef.localSecretsEnabled } };
+        deepStrictEqual(expected.secrets, { local: { enabled: caseDef.localSecretsEnabled } });
       }
       if (merged.approvals !== undefined) {
         throw new Error(`${caseDef.name}: the ignored approvals.card_check reached the config`);
@@ -162,40 +197,26 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
         if (present !== (caseDef.compareSandboxEscape === "explicit")) {
           throw new Error(`${caseDef.name}: unexpected presence of sandbox.escape (${present})`);
         }
-        expected = sortKeysDeep({
-          ...expected,
-          sandbox: { ...merged.sandbox, escape: resolveSandboxEscape(merged.sandbox) },
-        }) as Record<string, unknown>;
+        deepStrictEqual({ ...merged.sandbox, escape: resolveSandboxEscape(merged.sandbox) }, expected.sandbox);
       }
       if (caseDef.binaryOutsideProject) {
-        if (JSON.stringify(expected.file_access) !== '{"outside_project":"ask"}') {
-          throw new Error(`${caseDef.name}: the plugin must leave the retired key for the binary`);
-        }
-        expected = sortKeysDeep({
-          ...expected,
-          binary_outside_project: caseDef.binaryOutsideProject,
-        }) as Record<string, unknown>;
+        strictEqual(merged.file_access?.outside_project ?? "ask", "ask", "plugin leaves the retired key for the binary");
+        strictEqual(expected.binary_outside_project, caseDef.binaryOutsideProject);
       }
     } catch (err) {
-      // A rejected load is captured as its sorted diagnostics; the Rust
-      // resolver must reject the same candidate with the same codes.
+      // The Rust resolver parity test checks the same rejection codes.
       if (!(err instanceof ConfigRejectedError) && !(err instanceof PiConfigRejectedError)) {
         throw err;
       }
       if (caseDef.binaryOutsideProject) throw err;
-      expected = { rejected: err.errors };
+      deepStrictEqual(err.errors, expected.rejected);
     }
 
-    const outDir = join(FIXTURES_ROOT, caseDef.name);
-    mkdirSync(outDir, { recursive: true });
-    // Remove tier files a case no longer defines so the Rust side never reads
-    // a stale tier the TypeScript capture did not see.
-    for (const [filename, tier] of [
-      ["user.jsonc", caseDef.user],
-      ["project.jsonc", caseDef.project],
-    ] as const) {
-      if (tier === undefined) rmSync(join(outDir, filename), { force: true });
-      else writeTierFile(outDir, filename, tier);
+    for (const tier of ["user", "project"]) {
+      const path = join(outDir, `${tier}.jsonc`);
+      const sent = tiers.find((entry) => entry.tier === tier);
+      if (sent) writeFileSync(path, sent.doc, "utf8");
+      else rmSync(path, { force: true });
     }
     const harnessPath = join(outDir, "harness.json");
     if (caseDef.harness) {
@@ -203,7 +224,8 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
     } else {
       rmSync(harnessPath, { force: true });
     }
-    writeFileSync(join(outDir, "expected.json"), `${JSON.stringify(expected, null, 2)}\n`, "utf-8");
+  } catch (err) {
+    throw new Error(`${caseDef.name}: fixture capture failed`, { cause: err });
   } finally {
     rmSync(userDir, { recursive: true, force: true });
     rmSync(projectDir, { recursive: true, force: true });
@@ -230,6 +252,11 @@ const ABSOLUTE_ROOT = "{ABSOLUTE_ROOT}";
 const USER_CACHE_DIR = `${ABSOLUTE_ROOT}/aft-cache`;
 
 const CASES: ParityCase[] = [
+  ...(["opencode", "pi"] as const).map((harness) => ({
+    name: `bash_priority_${harness}`,
+    harness,
+    user: { bash: { priority: "low" } },
+  })),
   ...(["opencode", "pi"] as const).flatMap((harness) => [
     ...(["base", "harness"] as const).flatMap((placement) => {
       const place = (block: Record<string, unknown>) =>
@@ -454,7 +481,7 @@ const CASES: ParityCase[] = [
     {
       name: `sandbox_escape_user_base_${harness}`,
       harness,
-      compareSandboxEscape: "explicit",
+      compareSandboxEscape: "explicit" as const,
       user: {
         sandbox: { escape: "allow", profile: { worker: "standard" } },
         harnesses: { [harness]: { sandbox: { escape: "ask", profile: { head: "strict" } } } },
@@ -464,7 +491,7 @@ const CASES: ParityCase[] = [
     {
       name: `sandbox_escape_drop_overrides_${harness}`,
       harness,
-      compareSandboxEscape: "default",
+      compareSandboxEscape: "default" as const,
       user: { harnesses: { [harness]: { sandbox: { escape: "allow" } } } },
       project: {
         sandbox: { escape: "allow" },
@@ -474,7 +501,7 @@ const CASES: ParityCase[] = [
     {
       name: `sandbox_escape_ask_${harness}`,
       harness,
-      compareSandboxEscape: "explicit",
+      compareSandboxEscape: "explicit" as const,
       user: { sandbox: { escape: "ask" } },
     },
     {
@@ -1610,16 +1637,4 @@ for (const caseDef of CASES) {
   captureCase(caseDef, savedOpencodeConfigDir);
 }
 
-console.log(`Wrote ${CASES.length} cases under ${FIXTURES_ROOT}`);
-
-const representatives = [
-  "drop_semantic_backend",
-  "bash_user_bool_project_obj",
-  "invalid_section_partial",
-] as const;
-
-for (const name of representatives) {
-  console.log(`\n--- expected.json: ${name} ---`);
-  const path = join(FIXTURES_ROOT, name, "expected.json");
-  process.stdout.write(readFileSync(path, "utf-8"));
-}
+console.log(`Checked adapter decisions and captured configure tiers for ${CASES.length} cases`);

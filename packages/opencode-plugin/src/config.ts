@@ -10,7 +10,6 @@ import {
   type ConfigTier,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
-  DEFAULT_OUTSIDE_PROJECT,
   DEFAULT_PROJECT_FILTERS,
   DEFAULT_SANDBOX_PROFILES,
   DEFAULT_WORKER_WAIT_MAX_MS,
@@ -994,241 +993,8 @@ export function resolveInspectDiagnosticsTimeoutMs(config: AftConfig): number {
   );
 }
 
-export interface ConfigureLspServer {
-  id: string;
-  /** Omitted when overriding a built-in server to inherit its extensions. */
-  extensions?: string[];
-  /** Omitted when overriding a built-in server to inherit its binary. */
-  binary?: string;
-  args: string[];
-  root_markers: string[];
-  disabled: boolean;
-  env?: Record<string, string>;
-  initialization_options?: unknown;
-}
-
-export interface ConfigureLspOverrides {
-  experimental_lsp_ty?: boolean;
-  lsp_servers?: ConfigureLspServer[];
-  disabled_lsp?: string[];
-}
-
-export interface ConfigureExperimentalOverrides {
-  experimental_bash_rewrite?: boolean;
-  experimental_bash_compress?: boolean;
-  experimental_bash_background?: boolean;
-  bash_long_running_reminder_enabled?: boolean;
-  bash_long_running_reminder_interval_ms?: number;
-  experimental_lsp_ty?: boolean;
-}
-
-function normalizeLspExtension(extension: string): string {
-  return extension.trim().replace(/^\.+/, "");
-}
-
-export function resolveLspConfigForConfigure(config: AftConfig): ConfigureLspOverrides {
-  const overrides: ConfigureLspOverrides = {};
-  const disabled = new Set(config.lsp?.disabled ?? []);
-  let experimentalTy = config.experimental?.lsp_ty;
-
-  // Server IDs match Rust's `ServerKind::id_str()` — built-in Pyright is
-  // identified as "python", and the experimental Astral checker as "ty".
-  // Custom IDs are case-insensitive.
-  switch (config.lsp?.python ?? "auto") {
-    case "ty":
-      experimentalTy = true;
-      disabled.add("python");
-      break;
-    case "pyright":
-      experimentalTy = false;
-      disabled.add("ty");
-      break;
-    case "auto":
-      break;
-  }
-
-  if (experimentalTy !== undefined) {
-    overrides.experimental_lsp_ty = experimentalTy;
-  }
-
-  const servers = Object.entries(config.lsp?.servers ?? {}).map(([id, server]) => {
-    const entry: ConfigureLspServer = {
-      id,
-      args: server.args,
-      root_markers: server.root_markers,
-      disabled: server.disabled,
-    };
-    if (server.extensions && server.extensions.length > 0) {
-      entry.extensions = server.extensions.map(normalizeLspExtension);
-    }
-    if (server.binary) {
-      entry.binary = server.binary;
-    }
-    if (server.env && Object.keys(server.env).length > 0) {
-      entry.env = server.env;
-    }
-    if (typeof server.initialization_options === "string") {
-      try {
-        entry.initialization_options = JSON.parse(server.initialization_options);
-      } catch {
-        // This helper projects effective values for compatibility diagnostics.
-        // The original settings still reach Rust, which refuses this server.
-      }
-    }
-    return entry;
-  });
-  if (servers.length > 0) {
-    overrides.lsp_servers = servers;
-  }
-
-  if (disabled.size > 0) {
-    overrides.disabled_lsp = [...disabled];
-  }
-
-  return overrides;
-}
-
 /**
- * Build the per-project subset of configure overrides that come from
- * `aft.jsonc` (user config merged with project config). Used by the OpenCode
- * plugin's per-bridge `projectConfigLoader` so each project's `aft.jsonc` wins
- * over the user-level config for that project's bridge, instead of every
- * bridge inheriting whatever project was visible at plugin init.
- *
- * **DO NOT** put genuinely-global fields here. Things like `storage_dir`,
- * `_ort_dylib_dir`, `harness`, `bash_permissions` are set
- * at plugin init from process state (XDG dirs, ONNX download path, etc.) and
- * MUST NOT be re-derived per-bridge — they're identical across all bridges in
- * one OpenCode/Pi process.
- *
- * Registration (`disabled_tools`) locks at plugin init because OpenCode
- * registers tools synchronously when the plugin function returns; the list is
- * still forwarded so the engine can answer registration questions.
- */
-export function resolveProjectOverridesForConfigure(config: AftConfig): Record<string, unknown> {
-  const overrides: Record<string, unknown> = {};
-
-  // The Rust server also needs disabled_tools to decide which tools to omit from
-  // rendered steering text. loadAftConfig has already merged the project and
-  // session values, so forward the merged value unchanged.
-  overrides.disabled_tools = resolvedDisabledTools(config);
-
-  // Edit-pipeline behavior — overridable per-project.
-  if (config.edit_mode !== undefined) overrides.hashline_enabled = config.edit_mode === "hashline";
-  if (config.format_on_edit !== undefined) overrides.format_on_edit = config.format_on_edit;
-  if (config.revision_reads !== undefined) overrides.revision_reads = config.revision_reads;
-  if (config.formatter_timeout_secs !== undefined)
-    overrides.formatter_timeout_secs = config.formatter_timeout_secs;
-  if (config.validate_on_edit !== undefined) overrides.validate_on_edit = config.validate_on_edit;
-  if (config.formatter !== undefined) overrides.formatter = config.formatter;
-  if (config.checker !== undefined) overrides.checker = config.checker;
-  if (config.shell !== undefined) overrides.shell = config.shell;
-
-  overrides.file_access = {
-    outside_project: config.file_access?.outside_project ?? DEFAULT_OUTSIDE_PROJECT,
-  };
-
-  // Background index switches, always resolved (default on).
-  overrides.indexes = resolvedIndexes(config);
-  if (config.index !== undefined) overrides.index = config.index;
-
-  // Bash / LSP / semantic all flow through dedicated resolvers because they
-  // have their own merge / project-safety rules.
-  Object.assign(overrides, resolveExperimentalConfigForConfigure(config));
-  if (
-    typeof config.bash === "object" &&
-    (config.bash.enabled !== undefined ||
-      config.bash.host_fallback !== undefined ||
-      config.bash.detach_on_user_message !== undefined ||
-      config.bash.changed_files !== undefined ||
-      config.bash.db_schema_hints !== undefined ||
-      config.bash.watch_sync_max_ms !== undefined ||
-      config.bash.worker_wait_max_ms !== undefined ||
-      config.bash.memory_limit_mib !== undefined ||
-      config.bash.disclaim_privacy !== undefined ||
-      config.bash.powershell_tool !== undefined ||
-      config.bash.env !== undefined ||
-      config.bash.runon_env !== undefined)
-  ) {
-    overrides.bash = {
-      ...(config.bash.disclaim_privacy !== undefined
-        ? { disclaim_privacy: config.bash.disclaim_privacy }
-        : {}),
-      ...(config.bash.enabled !== undefined ? { enabled: config.bash.enabled } : {}),
-      ...(config.bash.host_fallback !== undefined
-        ? { host_fallback: config.bash.host_fallback }
-        : {}),
-      ...(config.bash.detach_on_user_message !== undefined
-        ? { detach_on_user_message: config.bash.detach_on_user_message }
-        : {}),
-      ...(config.bash.changed_files !== undefined
-        ? { changed_files: config.bash.changed_files }
-        : {}),
-      ...(config.bash.db_schema_hints !== undefined
-        ? { db_schema_hints: config.bash.db_schema_hints }
-        : {}),
-      ...(config.bash.watch_sync_max_ms !== undefined
-        ? { watch_sync_max_ms: config.bash.watch_sync_max_ms }
-        : {}),
-      ...(config.bash.memory_limit_mib !== undefined
-        ? { memory_limit_mib: config.bash.memory_limit_mib }
-        : {}),
-      ...(config.bash.worker_wait_max_ms !== undefined
-        ? { worker_wait_max_ms: config.bash.worker_wait_max_ms }
-        : {}),
-      ...(config.bash.powershell_tool !== undefined
-        ? { powershell_tool: config.bash.powershell_tool }
-        : {}),
-      ...(config.bash.env !== undefined ? { env: config.bash.env } : {}),
-      ...(config.bash.runon_env !== undefined ? { runon_env: config.bash.runon_env } : {}),
-    };
-  }
-  Object.assign(overrides, resolveLspConfigForConfigure(config));
-  if (config.lsp?.idle_minutes !== undefined) overrides.lsp_idle_minutes = config.lsp.idle_minutes;
-  if (config.lsp?.idle_shutdown !== undefined)
-    overrides.lsp_idle_shutdown = config.lsp.idle_shutdown;
-  if (config.lsp?.max_servers !== undefined) overrides.lsp_max_servers = config.lsp.max_servers;
-  if (config.lsp?.worker_rust_analyzers !== undefined) {
-    overrides.lsp_worker_rust_analyzers = config.lsp.worker_rust_analyzers;
-  }
-  if (config.semantic !== undefined) overrides.semantic = config.semantic;
-  const rerank = definedEntries(config.search?.rerank);
-  if (rerank !== undefined) overrides.search = { rerank };
-  if (config.inspect !== undefined) {
-    const mirrors = config.inspect.duplicates?.expected_mirrors;
-    overrides.inspect =
-      mirrors === undefined
-        ? config.inspect
-        : {
-            ...config.inspect,
-            duplicates: { expected_mirrors: mirrors.map(({ source, mirror }) => [source, mirror]) },
-          };
-  }
-  if (config.idle !== undefined) overrides.idle = config.idle;
-  if (config.backup !== undefined) overrides.backup = config.backup;
-  if (config.durability?.macos_full_sync !== undefined) overrides.durability = config.durability;
-  if (config.sandbox !== undefined) overrides.sandbox = config.sandbox;
-  if (config.github !== undefined) overrides.github = resolveGithubConfig(config);
-  if (config.bash === false) overrides.bash = { enabled: false };
-  if (config.git !== undefined) overrides.git = config.git;
-  if (config.remote_exec !== undefined) {
-    const remoteExec = config.remote_exec as MergedRemoteExecConfig;
-    overrides.remote_exec = {
-      enabled: remoteExec.enabled === true && remoteExec.project_off !== true,
-      ...(remoteExec.default_demand !== undefined
-        ? { default_demand: remoteExec.default_demand }
-        : {}),
-      ...(remoteExec.project_off === true ? { project_off: true } : {}),
-    };
-  }
-
-  return overrides;
-}
-
-/**
- * Resolved bash configuration from top-level `bash`. Everything downstream —
- * configure-override emission, runtime gating, workflow-hints — reads from
- * this single shape.
+ * Resolved bash configuration for the host's runtime gates and workflow hints.
  *
  * `enabled` is the runtime gate: when false, bash and its companions stay
  * registered (registration is `disabled_tools` only) and report
@@ -1383,31 +1149,6 @@ export function resolveBashConfig(config: AftConfig): ResolvedBashConfig {
 
   // No top-level `bash` → everything on.
   return { ...base, enabled: true, rewrite: true, compress: true, background: true };
-}
-
-export function resolveExperimentalConfigForConfigure(
-  config: AftConfig,
-): ConfigureExperimentalOverrides {
-  const overrides: ConfigureExperimentalOverrides = {};
-  // Bash sub-features always flow through `resolveBashConfig` now — that
-  // function handles the graduated top-level surface in one place. We
-  // still emit the three flat `experimental_bash_*` wire keys because the
-  // Rust configure protocol hasn't been renamed; renaming there too would
-  // require a coordinated binary bump.
-  const bash = resolveBashConfig(config);
-  overrides.experimental_bash_rewrite = bash.rewrite;
-  overrides.experimental_bash_compress = bash.compress;
-  overrides.experimental_bash_background = bash.background;
-  if (bash.long_running_reminder_enabled !== undefined) {
-    overrides.bash_long_running_reminder_enabled = bash.long_running_reminder_enabled;
-  }
-  if (bash.long_running_reminder_interval_ms !== undefined) {
-    overrides.bash_long_running_reminder_interval_ms = bash.long_running_reminder_interval_ms;
-  }
-  if (config.experimental?.lsp_ty !== undefined) {
-    overrides.experimental_lsp_ty = config.experimental.lsp_ty;
-  }
-  return overrides;
 }
 
 type Logger = {
@@ -2220,13 +1961,6 @@ function mergeProjectSearchConfig(
 ): AftConfig["search"] {
   if (project?.rerank?.backend !== "off") return base;
   return { ...base, rerank: { ...base?.rerank, backend: "off" } };
-}
-
-/** A copy of `value` without its undefined entries, or undefined when none are left. */
-function definedEntries<T extends object>(value: T | undefined): Partial<T> | undefined {
-  if (value === undefined) return undefined;
-  const entries = Object.entries(value).filter(([, entry]) => entry !== undefined);
-  return entries.length > 0 ? (Object.fromEntries(entries) as Partial<T>) : undefined;
 }
 
 function mergeConfigs(base: AftConfig, override: AftConfig): AftConfig {

@@ -1105,8 +1105,7 @@ fn index_root_indexes_schema(generator: &mut schemars::SchemaGenerator) -> schem
 ///
 /// Empty input is NOT special-cased: no config file is equivalent to an empty
 /// config object, so it still flows through the resolver and picks up the bash
-/// surface default (recommended ⇒ bash on), matching the TypeScript pipeline
-/// which always runs `resolveProjectOverridesForConfigure` even on `{}`.
+/// surface default (recommended ⇒ bash on), matching the plugins' local decisions.
 pub fn resolve_config(tiers: &[ConfigTier]) -> ResolveResult {
     resolve_config_for_harness(tiers, None)
 }

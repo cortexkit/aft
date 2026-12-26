@@ -144,34 +144,63 @@ pub fn record_key(
     aft_store::content::RecordKey::new(content, &keyed_language(language), EXTRACTOR_VERSION)
 }
 
-/// [`graph_version`] of a checkout whose languages have no revision of their
-/// own.
+/// Graph version of a checkout whose languages have no revision of their own.
 pub(super) fn base_graph_version() -> String {
     format!("{EXTRACTOR_VERSION}+graph-{RESOLUTION_VERSION}")
 }
 
-/// The version a checkout's state names its call graph with: what its
-/// fragments store, and the extractors of the records they were made from. It
-/// keeps old graph fragments from being paired with newer records another
-/// checkout wrote for a changed language in the shared store.
-pub(super) fn graph_version(state: &aft_store::checkout::CheckoutState) -> String {
-    let languages: std::collections::BTreeSet<_> = state
+/// Extractor dependencies gathered while processing the checkout's paths.
+#[derive(Default)]
+pub(super) struct GraphDependencies(std::collections::BTreeSet<&'static str>);
+
+impl GraphDependencies {
+    pub(super) fn observe(&mut self, record: &aft_store::checkout::PathRecord) {
+        #[cfg(test)]
+        GRAPH_PATH_VISITS.with(|visits| visits.set(visits.get() + 1));
+        let language = record.language.as_str();
+        if builtin_language_revision(language).is_some() {
+            self.0.insert(language);
+        } else if let Ok(path) = std::str::from_utf8(&record.path) {
+            // A downloaded grammar matters even if this file has no parse.
+            self.0
+                .extend(super::grammar::downloaded_language(Path::new(path)));
+        }
+    }
+
+    pub(super) fn version(self) -> String {
+        let mut version = base_graph_version();
+        for language in self.0 {
+            version.push('+');
+            version.push_str(&keyed_language(language));
+        }
+        version
+    }
+
+    pub(super) fn validate(self, state: &aft_store::checkout::CheckoutState) -> Option<String> {
+        let version = self.version();
+        state.has_fragments_for(&version).then_some(version)
+    }
+}
+
+pub(super) fn stamp_fragments(
+    state: aft_store::checkout::CheckoutState,
+    mut fragment: impl FnMut(&aft_store::checkout::PathRecord) -> Option<aft_store::ids::Digest128>,
+) -> Result<aft_store::checkout::CheckoutState, aft_store::checkout::StateError> {
+    let mut dependencies = GraphDependencies::default();
+    let fragments = state
         .paths()
         .iter()
-        .filter_map(|record| {
-            if builtin_language_revision(&record.language).is_some() {
-                return Some(record.language.as_str());
-            }
-            let path = Path::new(std::str::from_utf8(&record.path).ok()?);
-            super::grammar::downloaded_language(path)
+        .map(|record| {
+            dependencies.observe(record);
+            fragment(record)
         })
         .collect();
-    let mut version = base_graph_version();
-    for language in languages {
-        version.push('+');
-        version.push_str(&keyed_language(language));
-    }
-    version
+    state.with_fragments_for(fragments, &dependencies.version())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static GRAPH_PATH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `language` (as [`language_for`] chose it) is one the call graph
@@ -1110,6 +1139,51 @@ fn blob_ref_kind(kind: RefKind) -> BlobRefKind {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn graph_version_includes_downloaded_extension_even_without_a_parse() {
+        use aft_store::checkout::{CheckoutState, PathKind, PathRecord, StatEvidence};
+        use aft_store::ids::{ContentKey, Digest128};
+
+        let state = |path: &str| {
+            CheckoutState::new(
+                Vec::new(),
+                Digest128::of(b""),
+                vec![PathRecord {
+                    path: path.into(),
+                    mode: 0o100_644,
+                    kind: PathKind::Text,
+                    content: ContentKey::of(b"empty recorded language"),
+                    link: Default::default(),
+                    stat: StatEvidence::default().into(),
+                    language: Default::default(),
+                }],
+            )
+            .unwrap()
+        };
+        let plain = super::base_graph_version();
+        let luau = if cfg!(feature = "wasm-grammars") {
+            format!("{plain}+{}", super::keyed_language("luau"))
+        } else {
+            plain.clone()
+        };
+        for (path, expected) in [("file.luau", &luau), ("file.txt", &plain)] {
+            let stamped = super::stamp_fragments(state(path), |_| None).unwrap();
+            let mut dependencies = super::GraphDependencies::default();
+            let decoded = CheckoutState::decode_payload_with_paths(&stamped.encode(), |record| {
+                dependencies.observe(record);
+            })
+            .unwrap();
+            assert_eq!(dependencies.validate(&decoded).as_ref(), Some(expected));
+            assert_eq!(
+                stamped.encode(),
+                state(path)
+                    .with_fragments_for(vec![None], expected)
+                    .unwrap()
+                    .encode()
+            );
+        }
+    }
+
     #[test]
     fn grammar_unavailable_survives_the_content_record_boundary() {
         const CHILD: &str = "AFT_TEST_CONTENT_MISSING_GRAMMAR_CHILD";
