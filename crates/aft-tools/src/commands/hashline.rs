@@ -454,8 +454,7 @@ fn resolve_write_path(
     // the final component here keeps two requested spellings of one existing file
     // in the same verification and transaction unit while still validating the
     // resolved target against the project boundary.
-    let validated = ctx
-        .validate_path(&req.id, &path)
+    let validated = super::content_target::validate_content_path(ctx, &req.id, &path)
         .map_err(EditFailure::Access)?;
     let canonical = std::fs::canonicalize(&validated).unwrap_or(validated);
     ctx.validate_path(&req.id, &canonical)
@@ -1296,6 +1295,25 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), b"source\n");
         assert_eq!(fs::read(&other).unwrap(), b"other\n");
         assert!(!destination.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hashline_patch_refuses_a_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let (_temp, root, path, ctx, tag) = registered_fixture("one\ntwo\n");
+        let link = root.join("alias.txt");
+        symlink(&path, &link).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let patch = format!("[alias.txt#{tag}]\nCUT 1");
+
+        let response = handle_edit(&request("hashline_edit", json!({ "patch": patch })), &ctx);
+
+        assert!(!response.success, "{}", response.data);
+        assert_eq!(response.data["code"], "dangling_symlink");
+        assert!(link.is_symlink());
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

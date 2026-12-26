@@ -1,0 +1,1 @@
+- Patches now refuse to write through links whose targets are missing, instead of creating a file that undo cannot remove.
