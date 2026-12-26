@@ -508,10 +508,11 @@ fn apply_text_edits(source: &str, edits: &[PendingTextEdit]) -> Result<String, L
         }
         resolved.push((start, end, edit));
     }
-    resolved.sort_by(|left, right| compare_ranges_desc(&left.2.range, &right.2.range));
+    // Stable, so that insertions at one position keep the reply's order.
+    resolved.sort_by(|left, right| compare_ranges(&left.2.range, &right.2.range));
     let mut cursor = 0;
     let mut content = String::with_capacity(source.len());
-    for (start, end, edit) in resolved.into_iter().rev() {
+    for (start, end, edit) in resolved {
         // LSP normally supplies non-overlapping baseline ranges. Preserve the
         // previous sequential semantics for malformed overlapping edits rather
         // than changing their result or introducing a new rejection.
@@ -580,10 +581,11 @@ fn resolve_workspace_positions(
 
 fn apply_text_edits_legacy(source: &str, edits: &[PendingTextEdit]) -> Result<String, LspError> {
     let mut sorted = edits.to_vec();
-    sorted.sort_by(|left, right| compare_ranges_desc(&left.range, &right.range));
+    // Stable, so that insertions at one position keep the reply's order.
+    sorted.sort_by(|left, right| compare_ranges(&left.range, &right.range));
 
     let mut content = source.to_string();
-    for edit in sorted {
+    for edit in sorted.into_iter().rev() {
         let start =
             line_col_to_byte_lsp(&content, edit.range.start.line, edit.range.start.character)?;
         let end = line_col_to_byte_lsp(&content, edit.range.end.line, edit.range.end.character)?;
@@ -600,14 +602,8 @@ fn apply_text_edits_legacy(source: &str, edits: &[PendingTextEdit]) -> Result<St
     Ok(content)
 }
 
-fn compare_ranges_desc(left: &Range, right: &Range) -> std::cmp::Ordering {
-    right
-        .start
-        .line
-        .cmp(&left.start.line)
-        .then(right.start.character.cmp(&left.start.character))
-        .then(right.end.line.cmp(&left.end.line))
-        .then(right.end.character.cmp(&left.end.character))
+fn compare_ranges(left: &Range, right: &Range) -> std::cmp::Ordering {
+    (left.start, left.end).cmp(&(right.start, right.end))
 }
 
 fn path_for_uri(uri: &lsp_types::Uri, ctx: &AppContext, req_id: &str) -> Result<PathBuf, Response> {
@@ -726,6 +722,20 @@ mod tests {
             "workspace edit scanned {scanned} bytes for {} source bytes",
             source.len()
         );
+    }
+
+    #[test]
+    fn insertions_at_one_position_keep_their_order() {
+        let edit = |start, end, text: &str| PendingTextEdit {
+            range: Range::new(Position::new(0, start), Position::new(0, end)),
+            new_text: text.into(),
+        };
+        for apply in [apply_text_edits, apply_text_edits_legacy] {
+            let edits = [edit(0, 0, "A"), edit(0, 0, "B")];
+            assert_eq!(apply("x", &edits).unwrap(), "ABx");
+            let edits = [edit(0, 0, "A"), edit(0, 0, "B"), edit(0, 1, "C")];
+            assert_eq!(apply("xy", &edits).unwrap(), "ABCy");
+        }
     }
 
     #[test]
