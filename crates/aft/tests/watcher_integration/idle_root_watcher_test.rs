@@ -45,6 +45,36 @@ fn open_fd_count() -> Option<usize> {
     )
 }
 
+/// What each open descriptor leads to, so that a failure names the one left over.
+#[cfg(unix)]
+fn open_fd_names() -> Vec<String> {
+    (0..256)
+        .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1)
+        .map(|fd| format!("{fd}: {}", fd_name(fd)))
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn open_fd_names() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "macos")]
+fn fd_name(fd: i32) -> String {
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(fd, libc::F_GETPATH, path.as_mut_ptr()) } == -1 {
+        return "not a file".into();
+    }
+    let end = path.iter().position(|&byte| byte == 0).unwrap_or(0);
+    String::from_utf8_lossy(&path[..end]).into_owned()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn fd_name(fd: i32) -> String {
+    std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        .map_or_else(|error| error.to_string(), |path| path.display().to_string())
+}
+
 // 90s: FSEvents teardown is a mach RPC that can take tens of seconds when the
 // host fseventsd is saturated by other watcher-heavy processes; the assertion
 // stays strict, only the settle window is generous.
@@ -65,7 +95,7 @@ fn wait_for_watcher_count(ctx: &AppContext, expected: usize) {
     }
 }
 
-fn wait_for_fd_count_at_most(maximum: usize) -> Option<usize> {
+fn wait_for_fd_count_at_most(maximum: usize, names_before: &[String]) -> Option<usize> {
     let deadline = Instant::now() + SETTLE_BUDGET;
     loop {
         let observed = open_fd_count()?;
@@ -74,7 +104,12 @@ fn wait_for_fd_count_at_most(maximum: usize) -> Option<usize> {
         }
         assert!(
             Instant::now() < deadline,
-            "watcher descriptors did not close before deadline: maximum={maximum}, observed={observed}"
+            "watcher descriptors did not close before deadline: maximum={maximum}, observed={observed}, \
+             new since the start: {:?}",
+            open_fd_names()
+                .into_iter()
+                .filter(|name| !names_before.contains(name))
+                .collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -124,6 +159,7 @@ fn idle_reap_stops_real_watcher_releases_fd_and_rebind_forces_strict_verify() {
     );
 
     let fds_before = open_fd_count();
+    let names_before = open_fd_names();
     ensure_project_watcher(&ctx);
     wait_for_watcher_count(&ctx, 1);
     let fds_with_watcher = open_fd_count();
@@ -132,7 +168,7 @@ fn idle_reap_stops_real_watcher_releases_fd_and_rebind_forces_strict_verify() {
     assert!(ctx.force_idle_teardown_for_test());
     wait_for_watcher_count(&ctx, 0);
     if let Some(before) = fds_before {
-        let after = wait_for_fd_count_at_most(before);
+        let after = wait_for_fd_count_at_most(before, &names_before);
         assert!(
             after.is_some_and(|after| after <= before),
             "watcher descriptors leaked: before={before}, live={fds_with_watcher:?}, after={after:?}"
