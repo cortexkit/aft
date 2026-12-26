@@ -1444,7 +1444,7 @@ mod tests {
         assert_eq!(rebuilt.skipped_directories(), state.skipped_directories());
         assert_eq!(Decoder::new(&state.encode()).unwrap().byte().unwrap(), 3);
         assert!(matches!(
-            CheckoutState::decode_sections(&state.encode(), true, false),
+            CheckoutState::decode_as_v064(&state.encode()),
             Err(RecordError::Invalid("fragment section flag"))
         ));
     }
