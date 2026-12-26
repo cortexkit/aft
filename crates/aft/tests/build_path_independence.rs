@@ -152,7 +152,8 @@ fn build_script_violations(workspace: &Path, package: &Path) -> Vec<String> {
         }
     }
 
-    let mut pending = VecDeque::from([package.canonicalize().unwrap()]);
+    let program = package.canonicalize().unwrap();
+    let mut pending = VecDeque::from([program.clone()]);
     let mut visited = BTreeSet::new();
     let mut violations = Vec::new();
     while let Some(directory) = pending.pop_front() {
@@ -161,11 +162,15 @@ fn build_script_violations(workspace: &Path, package: &Path) -> Vec<String> {
         }
         let package = manifest(&directory);
         let name = package["package"]["name"].as_str().unwrap();
-        if directory.join("build.rs").exists() {
-            violations.push(format!("{name}: build.rs"));
-        }
-        if package["package"].get("build").is_some() {
-            violations.push(format!("{name}: package.build"));
+        // The program can embed Windows resources. Its library dependencies
+        // must still be reusable from shared build folders.
+        if directory != program {
+            if directory.join("build.rs").exists() {
+                violations.push(format!("{name}: build.rs"));
+            }
+            if package["package"].get("build").is_some() {
+                violations.push(format!("{name}: package.build"));
+            }
         }
 
         let mut tables = vec![package.get("dependencies")];
@@ -249,6 +254,7 @@ fn build_script_guard_follows_normal_target_and_inherited_dependencies_only() {
     )
     .unwrap();
     let app = root.path().join("app");
+    std::fs::write(app.join("build.rs"), "fn main() {}").unwrap();
     assert!(build_script_violations(root.path(), &app).is_empty());
     std::fs::write(root.path().join("core/build.rs"), "fn main() {}").unwrap();
     assert_eq!(

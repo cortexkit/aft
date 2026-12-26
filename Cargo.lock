@@ -910,6 +910,7 @@ dependencies = [
  "cortexkit-role-tool-provider",
  "cortexkit-role-tool-provider-conformance",
  "cortexkit-test-support",
+ "cortexkit-windows-program-info",
  "crossbeam-channel",
  "env_logger",
  "filetime",
@@ -2338,6 +2339,12 @@ dependencies = [
  "cc",
  "tree-sitter",
 ]
+
+[[package]]
+name = "cortexkit-windows-program-info"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
 
 [[package]]
 name = "cortexkit-worktree-include"
