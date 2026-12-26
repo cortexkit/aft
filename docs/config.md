@@ -1516,12 +1516,16 @@ on Windows). See [Uninstall paths](#uninstall-paths) for the complete fallback o
 
 - Rust module processes write `aft-<pid>.log`. Each process file rolls at 32 MiB
   into one `.1` backup; files from dead PIDs are removed after 24 hours, and the
-  log folder is kept under 200 MiB.
+  log folder is kept under 200 MiB. Module records use the CortexKit log format,
+  for example `2026-12-26T17:35:00.000Z WARN  aft.lsp: server exited`. When the
+  harness is known, the record can bind a session after the logger name, such
+  as `[session=opencode:ses_abc]`.
 - OpenCode and Pi plugin messages share `aft-plugin.log`, which also rolls at
   32 MiB into one `.1` backup. The `[aft-plugin]` and `[aft-pi]` tags identify
   the source.
 - Module lines continue to go to stderr as well, so daemon capture remains
-  available while the durable files provide a module-owned history.
+  available while the durable files provide a module-owned history. The plugins
+  do not copy these records into `aft-plugin.log`.
 
 When AFT is active, the module emits a `perf tick:` line at most once per minute.
 It summarizes watcher and drain activity, Tier-2 and semantic work, callgraph

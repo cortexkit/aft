@@ -30,7 +30,7 @@ pub(crate) fn github(
     let dest = destination(&paths.binaries(), id, now)?;
     let source = paths.github(id);
     log::warn!(
-        "[lsp] tofu_mismatch {id}: {reason}; quarantining {} -> {}",
+        "LSP installer tofu_mismatch {id}: {reason}; quarantining {} -> {}",
         source.display(),
         dest.display()
     );
@@ -48,7 +48,7 @@ pub(crate) fn npm(
     let dest = destination(&paths.packages(), package, now)?;
     let source = paths.package(package);
     log::warn!(
-        "[lsp] tofu_mismatch {package}: {reason}; quarantining {} -> {}",
+        "LSP installer tofu_mismatch {package}: {reason}; quarantining {} -> {}",
         source.display(),
         dest.display()
     );

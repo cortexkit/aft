@@ -4493,7 +4493,7 @@ impl AppContext {
             epoch: slot.epoch,
             canonical_cache_root,
             storage_root,
-            session_id,
+            session: crate::log_ctx::SessionContext::capture_for(session_id),
             committed_at: slot.committed_at,
             dispatched_at: None,
         });
@@ -6570,9 +6570,9 @@ impl AppContext {
         drop(receiver);
 
         let circuit = Arc::clone(&self.semantic_refresh_circuit);
-        let session_id = crate::log_ctx::current_session();
+        let session = crate::log_ctx::current_context();
         std::thread::spawn(move || {
-            crate::log_ctx::with_session(session_id, || {
+            crate::log_ctx::with_context(session, || {
                 std::thread::sleep(delay);
                 if circuit.probe_token.load(Ordering::SeqCst) == probe_token {
                     circuit.probe_ready.store(true, Ordering::SeqCst);

@@ -20,6 +20,8 @@
  * on what counts as an "error" line.
  */
 
+import { engineLogLine } from "./engine-log-line.js";
+
 /**
  * GitHub issue body byte budget. GitHub enforces ~64KB (65536 bytes); we
  * leave 4KB of headroom for: GH's own URL encoding when opening the
@@ -47,9 +49,14 @@ export function filterLogToSession(logText: string, sessionId: string): string {
   const keepTokens = [`[ses_${bareId}]`, `[${bareId}]`];
   return logText
     .split(/\r?\n/)
-    .filter(
-      (line) => !SESSION_TAG_PATTERN.test(line) || keepTokens.some((token) => line.includes(token)),
-    )
+    .filter((line) => {
+      const engine = engineLogLine(line);
+      if (engine?.fleet) {
+        const bound = engine.session;
+        return !bound || bound.endsWith(`:${sessionId}`);
+      }
+      return !SESSION_TAG_PATTERN.test(line) || keepTokens.some((token) => line.includes(token));
+    })
     .join("\n");
 }
 
@@ -91,7 +98,7 @@ const ERROR_LOG_PATTERNS = [
 ];
 
 export function isErrorLogLine(line: string): boolean {
-  return ERROR_LOG_PATTERNS.some((rx) => rx.test(line));
+  return engineLogLine(line)?.level === "ERROR" || ERROR_LOG_PATTERNS.some((rx) => rx.test(line));
 }
 
 /**

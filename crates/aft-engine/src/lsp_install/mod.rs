@@ -92,7 +92,7 @@ impl Installers {
         let client = match http::platform_client() {
             Ok(client) => client,
             Err(error) => {
-                log::warn!("[lsp] could not build installer HTTP client: {error}");
+                log::warn!("LSP installer: could not build installer HTTP client: {error}");
                 return Self::default();
             }
         };
@@ -120,7 +120,7 @@ impl Installers {
 
 fn log_input_error<T>(input: std::io::Result<T>) -> Option<T> {
     input
-        .map_err(|error| log::warn!("[lsp] could not configure installer: {error}"))
+        .map_err(|error| log::warn!("LSP installer: could not configure installer: {error}"))
         .ok()
 }
 
@@ -234,7 +234,7 @@ impl InstallCoordinator {
                 {
                     Ok(runtime) => runtime,
                     Err(error) => {
-                        log::warn!("[lsp] could not start installer runtime: {error}");
+                        log::warn!("LSP installer: could not start installer runtime: {error}");
                         state_writer.shutdown();
                         return;
                     }
@@ -316,7 +316,7 @@ impl InstallCoordinator {
             let _ = self.tx.send(Request::Shutdown);
         }
         if thread.join().is_err() {
-            log::warn!("[lsp] installer owner thread panicked");
+            log::warn!("LSP installer owner thread panicked");
         }
     }
 }

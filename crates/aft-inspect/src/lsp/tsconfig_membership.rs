@@ -205,7 +205,7 @@ fn load_project(config_path: &Path) -> Option<ResolvedTsConfig> {
         Ok(fields) => build_resolved_config(config_path.parent()?, fields),
         Err(message) => {
             crate::slog_warn!(
-                "[inspect:diagnostics] unable to resolve {}: {message}",
+                "inspect diagnostics: unable to resolve {}: {message}",
                 config_path.display()
             );
             None
@@ -410,7 +410,7 @@ fn compile_origin_globs(origin_dir: &Path, patterns: &[String]) -> Option<Origin
             }
             Err(err) => {
                 crate::slog_warn!(
-                    "[inspect:diagnostics] invalid tsconfig glob '{}' from {}: {err}",
+                    "inspect diagnostics: invalid tsconfig glob '{}' from {}: {err}",
                     pattern,
                     origin_dir.display()
                 );
@@ -423,7 +423,7 @@ fn compile_origin_globs(origin_dir: &Path, patterns: &[String]) -> Option<Origin
         Ok(glob_set) => glob_set,
         Err(err) => {
             crate::slog_warn!(
-                "[inspect:diagnostics] failed to build tsconfig glob set from {}: {err}",
+                "inspect diagnostics: failed to build tsconfig glob set from {}: {err}",
                 origin_dir.display()
             );
             return None;

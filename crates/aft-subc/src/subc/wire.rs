@@ -24,7 +24,7 @@ pub(super) struct ToolResponseWriteTrace {
     name: String,
     caller: ToolCallCaller,
     root: PathBuf,
-    session: String,
+    session: crate::log_ctx::SessionContext,
     channel: u16,
     corr: u64,
     enqueued_at: Option<std::time::Instant>,
@@ -40,7 +40,7 @@ impl ToolResponseWriteTrace {
         name: String,
         caller: ToolCallCaller,
         root: PathBuf,
-        session: String,
+        session: crate::log_ctx::SessionContext,
         channel: u16,
         corr: u64,
     ) -> Self {
@@ -65,7 +65,7 @@ impl ToolResponseWriteTrace {
         if self.name == "tool.catalog" {
             log::warn!(
                 "tool.catalog reply could not be sent session={} channel={} corr={} error={}",
-                self.session,
+                self.session.id(),
                 self.channel,
                 self.corr,
                 error
@@ -123,7 +123,7 @@ pub(super) struct CompletedToolResponseTrace {
     pub(super) name: String,
     pub(super) caller: ToolCallCaller,
     pub(super) root: PathBuf,
-    pub(super) session: String,
+    pub(super) session: crate::log_ctx::SessionContext,
     pub(super) channel: u16,
     pub(super) corr: u64,
     pub(super) phases: ToolCallPhaseDurations,

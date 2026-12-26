@@ -2192,8 +2192,12 @@ export function collectIssueLog(
 }
 
 /** Collect engine history separately because plugin logs no longer duplicate it. */
-export function collectIssueEngineLog(path: string, selectedSession: RecentSession | null) {
-  const result = readLogHistory(engineLogFiles(dirname(path)), selectedSession);
+export function collectIssueEngineLog(
+  path: string,
+  selectedSession: RecentSession | null,
+  issuer?: string,
+) {
+  const result = readLogHistory(engineLogFiles(dirname(path)), selectedSession, undefined, issuer);
   return {
     logText: result.lines.join("\n"),
     errors: result.errors.join("\n"),
@@ -2252,7 +2256,9 @@ async function runIssueFlow(argv: string[]): Promise<number> {
   const logResults = adapters.flatMap((adapter) => {
     const path = adapter.getLogFile();
     const { logText, errors, notice } = collectIssueLog(path, selectedSession);
-    const engine = collectIssueEngineLog(path, selectedSession);
+    // OMP uses the Pi plugin, which binds native routes as `pi`.
+    const issuer = adapter.kind === "omp" ? "pi" : adapter.kind;
+    const engine = collectIssueEngineLog(path, selectedSession, issuer);
     return [
       {
         section: `#### ${adapter.displayName} log (${path})\n\n${notice}\n\`\`\`\n${logText || "<no log output>"}\n\`\`\`\n`,

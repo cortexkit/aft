@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { engineLogFiles } from "../lib/engine-log-files.js";
+import { engineLogLine, ISO_LOG_TIMESTAMP } from "../lib/engine-log-line.js";
 import { type SanitizeContext, sanitizeContent } from "../lib/sanitize.js";
 import { scanLogLines } from "../lib/session-log.js";
 
@@ -8,9 +9,7 @@ const WINDOW_HOURS = 24;
 const NEWEST_LINES = 5;
 const TOP_KIND_LINES = 3;
 const KIND_MAX_CHARS = 80;
-const ISO_STAMP = "(\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{3})?Z)";
-const PLUGIN_LINE = new RegExp(`^\\[${ISO_STAMP}\\] (WARN|ERROR) `);
-const ENGINE_LINE = new RegExp(`^${ISO_STAMP} \\[aft(?:-lsp)?\\] (WARN|ERROR) `);
+const PLUGIN_LINE = new RegExp(`^\\[${ISO_LOG_TIMESTAMP}\\] (WARN|ERROR) `);
 // A kind groups log lines that differ only in numbers or trailing metadata.
 // Like the perf sweep's top-WARN shapes, digit runs become N and the text is
 // truncated; the field cuts additionally drop trailing metadata. Sanitizing
@@ -54,17 +53,20 @@ export function recentLogLines(
   const { boundHit, filesRead, readFailed } = scanLogLines(
     [...files],
     (line) => {
-      const match = PLUGIN_LINE.exec(line) ?? ENGINE_LINE.exec(line);
-      if (!match) return false;
-      const time = Date.parse(match[1]);
+      const plugin = PLUGIN_LINE.exec(line);
+      const entry = plugin
+        ? { stamp: plugin[1], level: plugin[2], message: line.slice(plugin[0].length) }
+        : engineLogLine(line);
+      if (!entry || (entry.level !== "WARN" && entry.level !== "ERROR")) return false;
+      const time = Date.parse(entry.stamp);
       if (!Number.isFinite(time) || time < since || time > now) return false;
-      const level = match[2];
+      const { level } = entry;
       if (level === "WARN") warnings++;
       else errors++;
-      const kind = normalizeKind(line.slice(match[0].length), context);
+      const kind = normalizeKind(entry.message, context);
       const key = `${level}\n${kind}`;
-      const entry = kindCounts.get(key);
-      if (entry) entry.count++;
+      const previous = kindCounts.get(key);
+      if (previous) previous.count++;
       else kindCounts.set(key, { level, kind, count: 1 });
       if (newest.length < NEWEST_LINES || time > newest[NEWEST_LINES - 1].time) {
         newest.push({ time, line });

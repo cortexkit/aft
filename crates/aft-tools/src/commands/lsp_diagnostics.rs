@@ -205,7 +205,7 @@ fn handle_file_mode(
         ) {
             Ok(results) => results,
             Err(err) => {
-                crate::slog_warn!("[lsp_diagnostics] pull_file_diagnostics failed: {err}");
+                crate::slog_warn!("lsp_diagnostics: pull_file_diagnostics failed: {err}");
                 Vec::new()
             }
         }
@@ -400,7 +400,7 @@ fn handle_directory_mode(
                 });
             }
             Err(err) => {
-                crate::slog_warn!("[lsp_diagnostics] workspace pull failed for {key:?}: {err}");
+                crate::slog_warn!("lsp_diagnostics: workspace pull failed for {key:?}: {err}");
                 all_complete = false;
                 server_status.push(ServerStatusEntry {
                     server_id: key.kind.id_str().to_string(),

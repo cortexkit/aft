@@ -41,6 +41,19 @@ describe("engine stderr flush severity", () => {
     });
   }
 
+  test("keeps shared log records intact and routes TRACE as DEBUG", () => {
+    const { calls, bridge } = capture();
+    const stamp = "2026-10-23T21:26:36.123Z";
+    const warn = `${stamp} WARN  aft.lsp: [session=opencode:ses_probe] message`;
+    const trace = `${stamp} TRACE aft: detail`;
+    bridge.onStderrData(`${warn}\n${trace}\n`);
+    expect(calls).toEqual([
+      ["WARN", warn],
+      ["DEBUG", trace],
+    ]);
+    expect(bridge.formatStderrTail()).toContain(warn);
+  });
+
   test("sends DEBUG to log when the host logger has no debug method", () => {
     const calls: [string, string][] = [];
     const bridge = new BinaryBridge("/unused/aft", process.cwd(), {

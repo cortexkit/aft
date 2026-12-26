@@ -44,10 +44,9 @@ fn spawned_aft_writes_durable_log_under_aft_cache_dir() {
                     .map(str::to_string)
             })
         {
-            // Both copies of a line carry its level after the tag, and the
-            // stderr copy is byte-for-byte the durable one.
+            // The stderr copy is byte-for-byte the durable record.
             assert!(
-                file_line.contains(" [aft] INFO started, pid "),
+                file_line.contains(" INFO  aft: started, pid "),
                 "{file_line}"
             );
             let stderr = String::from_utf8_lossy(&output.stderr);

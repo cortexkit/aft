@@ -105,7 +105,10 @@ impl Drop for PassLease {
             current.pid == self.owner.pid && current.token == self.owner.token
         }) {
             if let Err(error) = remove_if_present(&self.path) {
-                log::warn!("[lsp] could not release {}: {error}", self.path.display());
+                log::warn!(
+                    "LSP installer: could not release {}: {error}",
+                    self.path.display()
+                );
             }
         }
     }

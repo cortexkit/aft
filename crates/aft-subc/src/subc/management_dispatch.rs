@@ -791,6 +791,7 @@ pub(super) async fn submit_provider_read(
     let job_operation = operation.clone();
     let job_session = identity.session.clone();
     let session = identity.session.clone();
+    let log_session = identity.log_session();
     let project_root = identity.project_root.clone();
     let request_id = format!("subc-{}-{}", route.channel, corr);
     let job_id = request_id.clone();
@@ -1001,7 +1002,7 @@ pub(super) async fn submit_provider_read(
                         operation.clone(),
                         crate::logging::ToolCallCaller::Agent,
                         project_root,
-                        session.clone(),
+                        log_session,
                         route.channel,
                         corr,
                     ),

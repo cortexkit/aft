@@ -61,7 +61,7 @@ macro_rules! catalog_info {
         if aft_base::logging::slog_info_enabled(LOG_TARGET) {
             aft_base::logging::emit_slog_info(
                 LOG_TARGET,
-                aft_base::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };
@@ -72,7 +72,7 @@ macro_rules! catalog_warn {
         if aft_base::logging::slog_warn_enabled(LOG_TARGET) {
             aft_base::logging::emit_slog_warn(
                 LOG_TARGET,
-                aft_base::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };

@@ -210,6 +210,65 @@ fn finding(
 mod tests {
     use super::*;
     use cortexkit_doctor::Manifest;
+    use cortexkit_log_manifest::{generate, generate_many, ManifestMetadata};
+
+    const REGENERATE_LOG_MANIFEST: &str = "cargo test -p agent-file-tools --bin aft -- doctor::tests::regenerate_doctor_log_manifest --exact --ignored --nocapture";
+
+    fn log_manifest_inputs() -> (PathBuf, Vec<PathBuf>, ManifestMetadata) {
+        // Nextest supplies the remapped checkout as a runtime environment
+        // variable; the build machine's absolute path may not exist here.
+        let package =
+            PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo package directory"));
+        let mut crates: Vec<_> = std::fs::read_dir(package.parent().expect("crates directory"))
+            .expect("read crates directory")
+            .map(|entry| entry.expect("read crate entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| {
+                        (name == "aft" || name.starts_with("aft-")) && name != "aft-fake-lsp"
+                    })
+                    && path.join("Cargo.toml").is_file()
+            })
+            .collect();
+        crates.sort();
+        let path = package.join("doctor-manifest.json");
+        let current = Manifest::decode(&std::fs::read(&path).expect("read doctor manifest"))
+            .expect("valid doctor manifest");
+        let metadata = ManifestMetadata::new(
+            current.module_id().clone(),
+            current.repository(),
+            current.logs().to_vec(),
+        );
+        (path, crates, metadata)
+    }
+
+    #[test]
+    fn doctor_log_manifest_matches_the_sources() {
+        let (path, crates, metadata) = log_manifest_inputs();
+        let (manifest, _) = generate_many(&crates, &metadata).expect("generate the log manifest");
+        assert!(
+            std::fs::read(path).unwrap() == manifest.to_canonical_bytes().unwrap(),
+            "doctor-manifest.json is out of date; regenerate it with: {REGENERATE_LOG_MANIFEST}"
+        );
+    }
+
+    #[test]
+    #[ignore = "rewrites doctor-manifest.json"]
+    fn regenerate_doctor_log_manifest() {
+        let (path, crates, metadata) = log_manifest_inputs();
+        let (manifest, _) = generate_many(&crates, &metadata).expect("generate the log manifest");
+        for crate_dir in &crates {
+            let (_, skipped) = generate(crate_dir, &metadata).expect("scan crate log calls");
+            println!(
+                "{}: {} skipped log calls",
+                crate_dir.file_name().unwrap().to_string_lossy(),
+                skipped.len()
+            );
+        }
+        println!("{} templates", manifest.templates().len());
+        std::fs::write(path, manifest.to_canonical_bytes().unwrap()).expect("write log manifest");
+    }
 
     #[test]
     fn doctor_manifest_is_canonical() {

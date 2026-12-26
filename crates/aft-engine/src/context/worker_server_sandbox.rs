@@ -20,7 +20,7 @@ struct WorkerServerSandbox {
     #[cfg_attr(not(unix), allow(dead_code))]
     principal: AuthenticatedPrincipal,
     #[cfg_attr(not(unix), allow(dead_code))]
-    session: Option<String>,
+    session: Option<crate::log_ctx::SessionContext>,
     #[cfg_attr(not(unix), allow(dead_code))]
     scope: Option<crate::access_policy::CallScope>,
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -42,7 +42,7 @@ impl ServerSandbox for WorkerServerSandbox {
             .ok_or_else(|| "the project was closed".to_owned())?;
         let _scope = crate::access_policy::scope_guard(self.scope.clone());
         let _grants = crate::access_policy::scope_grants_guard(self.grants_denial);
-        let (command, folders) = crate::log_ctx::with_session(self.session.clone(), || {
+        let (command, folders) = crate::log_ctx::with_context(self.session.clone(), || {
             server_command(
                 &*ctx,
                 &self.principal,
@@ -108,8 +108,15 @@ impl AppContext {
             checkout: self.config().project_root.clone(),
             principal: principal.clone(),
             session: match principal {
-                AuthenticatedPrincipal::RouteBind { session_id, .. } => Some(session_id.clone()),
-                AuthenticatedPrincipal::FirstParty => crate::log_ctx::current_session(),
+                AuthenticatedPrincipal::RouteBind {
+                    session_id,
+                    harness,
+                    ..
+                } => Some(crate::log_ctx::SessionContext::new(
+                    session_id.clone(),
+                    Some(harness),
+                )),
+                AuthenticatedPrincipal::FirstParty => crate::log_ctx::current_context(),
             },
             scope: crate::access_policy::current_scope(),
             grants_denial: crate::access_policy::scope_grants_denial(),

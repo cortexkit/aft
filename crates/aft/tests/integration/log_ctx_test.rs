@@ -62,18 +62,9 @@ fn set_session_direct_manipulation() {
     assert!(aft::log_ctx::current_session().is_none());
 }
 
-/// Test that `slog_info!` prepends `[aft] [ses_xxx]` when a session is set
-/// and `[aft]` when no session is set.
-///
-/// Tests the macro output format by calling session_prefix() directly and
-/// verifying the format string construction, since the global logger may
-/// already be set by other tests.
+/// The legacy prefix used in captured messages still reflects the current scope.
 #[test]
-fn slog_macros_prepend_session_tag() {
-    // Case 1: With session id — verify session_prefix() output.
-    // The slog_* macros expand to `log::info!("{}{}", session_prefix(), ...)`.
-    // env_logger prepends `[aft]` or `[aft-lsp]` based on target at output time;
-    // we test the macro body directly, not env_logger formatting.
+fn legacy_log_context_prefix_follows_the_scope() {
     aft::log_ctx::with_session(Some("abcd1234".to_string()), || {
         let prefix = aft::log_ctx::session_prefix();
         assert_eq!(prefix, "[ses_abcd1234] ");
