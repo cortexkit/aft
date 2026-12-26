@@ -42,6 +42,7 @@ import {
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
 import { flushLog, sessionLog } from "../logger.js";
+import { noteMessageTask, withMessageTask } from "../message-calls.js";
 import { v1BashRestrictions } from "../permissions/bash-policy.js";
 import { tagUnreadableCommand } from "../permissions/unreadable.js";
 import { unreadableShellPatterns } from "../permissions/unreadable-text.js";
@@ -746,6 +747,7 @@ export function createBashTool(
       if (isLiveBackgroundTaskReply(data)) {
         const taskId = data.task_id;
         trackBgTask(context.sessionID, taskId);
+        noteMessageTask(context, { taskId, command: shortenCommand(command) });
         await trackV2BackgroundTask(ctx, context, taskId, startedEpoch);
         let rendered = (data.output as string | undefined) ?? "";
         // Also when subagent background is off: a blocking call that reached
@@ -813,69 +815,76 @@ export function createBashStatusTool(ctx: PluginContext): ToolDefinition {
         ),
     },
     execute: async (args, context) => {
-      const taskId = args.taskId as string;
-      const outputMode = args.outputMode as string | undefined;
-      // bash_status is snapshot-only as of bash_watch landing. waitFor/exit/
-      // timeoutMs moved to bash_watch — if the agent passes them here, they're
-      // silently ignored at the Zod schema layer (extra keys stripped).
-      const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
-      const data = await callBashBridge(ctx, context, "bash_status", {
-        task_id: taskId,
-        output_mode: outputMode,
-        output_offset: coerceOptionalInt(
-          args.outputOffset,
-          "outputOffset",
-          0,
-          Number.MAX_SAFE_INTEGER,
-        ),
-        stderr_offset: coerceOptionalInt(
-          args.stderrOffset,
-          "stderrOffset",
-          0,
-          Number.MAX_SAFE_INTEGER,
-        ),
-        extend_timeout: coerceOptionalInt(
-          args.extend_timeout,
-          "extend_timeout",
-          1,
-          Number.MAX_SAFE_INTEGER,
-        ),
-      });
-      if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
-      let text: string;
-      if (paging) {
-        text = formatBashOutputPages(data, true);
-      } else {
-        const isSubagent = await resolveIsSubagent(
-          ctx.client,
-          context.sessionID,
-          context.directory,
-        );
-        text = await formatBashStatusText(
-          context,
-          taskId,
-          data,
-          outputMode,
-          isSubagent ? "worker" : "primary",
-        );
-        // This reply is the result, so the command's end must not start a turn.
-        if (
-          isSubagent &&
-          v2HostReportsEverySubagentTurn(ctx.client) &&
-          isTerminalStatus(data.status) &&
-          !context.abort?.aborted
-        ) {
-          const finished = typeof data.task_id === "string" ? data.task_id : taskId;
-          consumeBgCompletion(context.sessionID, finished);
-          await markBgCompletionDelivered(
-            { ctx, directory: projectRootFor(context), sessionID: context.sessionID },
-            finished,
+      const extendTimeout = coerceOptionalInt(
+        args.extend_timeout,
+        "extend_timeout",
+        1,
+        Number.MAX_SAFE_INTEGER,
+      );
+      const run = async (taskId: string) => {
+        const outputMode = args.outputMode as string | undefined;
+        // bash_status is snapshot-only as of bash_watch landing. waitFor/exit/
+        // timeoutMs moved to bash_watch — if the agent passes them here, they're
+        // silently ignored at the Zod schema layer (extra keys stripped).
+        const paging = args.outputOffset !== undefined || args.stderrOffset !== undefined;
+        const data = await callBashBridge(ctx, context, "bash_status", {
+          task_id: taskId,
+          output_mode: outputMode,
+          output_offset: coerceOptionalInt(
+            args.outputOffset,
+            "outputOffset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          stderr_offset: coerceOptionalInt(
+            args.stderrOffset,
+            "stderrOffset",
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          extend_timeout: extendTimeout,
+        });
+        if (data.success === false) throw new Error(String(data.message ?? "bash_status failed"));
+        let text: string;
+        if (paging) {
+          text = formatBashOutputPages(data, true);
+        } else {
+          const isSubagent = await resolveIsSubagent(
+            ctx.client,
+            context.sessionID,
+            context.directory,
           );
+          text = await formatBashStatusText(
+            context,
+            taskId,
+            data,
+            outputMode,
+            isSubagent ? "worker" : "primary",
+          );
+          // This reply is the result, so the command's end must not start a turn.
+          if (
+            isSubagent &&
+            v2HostReportsEverySubagentTurn(ctx.client) &&
+            isTerminalStatus(data.status) &&
+            !context.abort?.aborted
+          ) {
+            const finished = typeof data.task_id === "string" ? data.task_id : taskId;
+            consumeBgCompletion(context.sessionID, finished);
+            await markBgCompletionDelivered(
+              { ctx, directory: projectRootFor(context), sessionID: context.sessionID },
+              finished,
+            );
+          }
         }
-      }
-      return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
-        .filter((line) => typeof line === "string" && line.length > 0)
-        .join("\n");
+        return [text, data.folder_wait_note, data.timeout_cleanup_warning, data.timeout_extension]
+          .filter((line) => typeof line === "string" && line.length > 0)
+          .join("\n");
+      };
+      const taskId = args.taskId as string;
+      // A longer limit for the wrong task helps nobody, so it needs a known ID.
+      return extendTimeout === undefined
+        ? await withMessageTask("bash_status", taskId, context, run)
+        : await run(taskId);
     },
   };
 }
