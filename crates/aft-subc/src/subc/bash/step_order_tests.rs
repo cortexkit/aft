@@ -160,6 +160,7 @@ async fn step_order_normal_foreground_promotion_does_not_release_a_running_shell
             "promotion".into(),
             task.task_id().to_owned(),
             "deadline-session".into(),
+            None,
             Some(root.as_path().into()),
             storage_dir,
             received_at - Duration::from_secs(1),

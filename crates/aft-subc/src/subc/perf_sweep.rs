@@ -282,8 +282,10 @@ pub fn parse_log(
     .unwrap();
     let tool = Regex::new(r"name=(\S+)").unwrap();
     let slot = Regex::new(r"slot acquired after (\d+)ms").unwrap();
+    // Try the CortexKit prefix first. Older records can consist of a
+    // timestamp and level without a logger tag.
     let head = Regex::new(
-        r"^\S+ (?:\[aft(?:-lsp)?\] (TRACE|DEBUG|INFO|WARN|ERROR)|(TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?:)(?: |$)",
+        r"^\S+ (?:(TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?:|(?:\[aft(?:-lsp)?\] )?(TRACE|DEBUG|INFO|WARN|ERROR))(?: |$)",
     )
     .unwrap();
     let session = Regex::new(r"^\[(?:ses_[^\]]+|session=[^\s\]]+)\] ").unwrap();
