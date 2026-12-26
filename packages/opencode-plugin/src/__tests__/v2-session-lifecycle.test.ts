@@ -970,3 +970,47 @@ test("V2 subc drain for a deleted session acknowledges its completion and watch 
     sessionBgStates.clear();
   }
 });
+
+/** A call like the host's: its functions hold the chat that the step works on. */
+function callContext(sessionID: string, chat = { messages: ["message"] }) {
+  const abort = new AbortController();
+  return {
+    sessionID,
+    directory: process.cwd(),
+    worktree: process.cwd(),
+    directoryIsSessionRoot: true,
+    hostVersion: 2 as const,
+    abort: abort.signal,
+    effectAbort: abort.signal,
+    metadata: () => chat.messages.length,
+  };
+}
+
+test("V2 a kept task or watch does not keep the call that started it", async () => {
+  const r = await rig();
+  try {
+    const start = async () => {
+      const chat = { messages: ["message"] };
+      const task = callContext("child", chat);
+      const watch = callContext("child", chat);
+      await trackV2BackgroundTask(r.ctx, task, "bash-kept", v2StopEpoch(r.host, "child"));
+      await trackV2Watch(r.ctx, watch, "bash-kept", "watch-kept");
+      return [chat, task, watch, task.abort, watch.abort].map(
+        (value) => new WeakRef<object>(value),
+      );
+    };
+    const refs = await start();
+    for (let turn = 0; turn < 20 && refs.some((ref) => ref.deref()); turn++) {
+      await Bun.sleep(5);
+      Bun.gc(true);
+    }
+    expect(refs.filter((ref) => ref.deref()).length).toBe(0);
+
+    // The stop of the subagent still ends both, for the right session.
+    await r.event("session.execution.interrupted", "user");
+    const sent = r.calls.map(({ name, args }) => `${name} ${args.task_id} ${args.session_id}`);
+    expect(sent.sort()).toEqual(["bash_kill bash-kept child", "bash_unnotify bash-kept child"]);
+  } finally {
+    await r.close();
+  }
+});

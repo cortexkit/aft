@@ -168,9 +168,32 @@ export function v2RevertEpoch(client: unknown, sessionID: string): number {
   return stateFor(client, sessionID)?.revertEpoch ?? 0;
 }
 
+/** The parts of a tool call that a later request for its session needs. */
+interface SessionRuntime {
+  hostVersion?: 2;
+  sessionID: string;
+  directory: string;
+  worktree?: string;
+  directoryIsSessionRoot?: boolean;
+}
+
+/**
+ * A copy to keep after the call. The host's context of a call also holds its
+ * signal and the chat of its step, so to keep the context keeps all of these
+ * in memory for as long as the task or the watch.
+ *
+ * Make a function to keep only in a function that never gets the context, as
+ * `killLater` and `cancelLater` do. In Bun, a function made in an async
+ * function keeps all parameters of that function, also those it doesn't use.
+ */
+function runtimeToKeep(call: SessionRuntime): SessionRuntime {
+  const { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot } = call;
+  return { hostVersion, sessionID, directory, worktree, directoryIsSessionRoot };
+}
+
 async function killBackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  runtime: SessionRuntime,
   taskId: string,
 ): Promise<void> {
   stateFor(ctx.client, runtime.sessionID, false)?.stoppedTasks.add(taskId);
@@ -193,17 +216,21 @@ async function killBackgroundTask(
   markHeldBgCompletions(runtime.sessionID);
 }
 
+function killLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string) {
+  return () => killBackgroundTask(ctx, runtime, taskId);
+}
+
 /** Only a command's spawning call records ownership; watching another session's task does not. */
 export async function trackV2BackgroundTask(
   ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
+  call: SessionRuntime,
   taskId: string,
   startedEpoch: number,
-  startedRevertEpoch = v2RevertEpoch(ctx.client, runtime.sessionID),
+  startedRevertEpoch = v2RevertEpoch(ctx.client, call.sessionID),
 ): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
+  const state = stateFor(ctx.client, call.sessionID);
   if (!state) return;
-  const kill = () => killBackgroundTask(ctx, runtime, taskId);
+  const kill = killLater(ctx, runtimeToKeep(call), taskId);
   // A background spawn can answer after its tool was interrupted, even after
   // a new execution started. A deliberate stop still owns that late task.
   if (state.stopped || state.stopEpoch !== startedEpoch) {
@@ -212,7 +239,7 @@ export async function trackV2BackgroundTask(
   }
   // The host can commit the launch revert while a spawn reply is still on its way.
   if (state.revertEpoch !== startedRevertEpoch && ctx.client && typeof ctx.client === "object")
-    locations.get(ctx.client)?.launches.silence(runtime.sessionID, taskId);
+    locations.get(ctx.client)?.launches.silence(call.sessionID, taskId);
   state.tasks.set(taskId, kill);
 }
 
@@ -449,15 +476,8 @@ function finalizeLaunchRevert(
     launches.silence(sessionID, match.task_id);
 }
 
-export async function trackV2Watch(
-  ctx: PluginContext,
-  runtime: { sessionID: string; directory: string },
-  taskId: string,
-  watchId: unknown,
-): Promise<void> {
-  const state = stateFor(ctx.client, runtime.sessionID);
-  if (!state || typeof watchId !== "string") return;
-  const cancel = () =>
+function cancelLater(ctx: PluginContext, runtime: SessionRuntime, taskId: string, watchId: string) {
+  return () =>
     callBashBridge(
       ctx,
       runtime,
@@ -465,10 +485,22 @@ export async function trackV2Watch(
       { task_id: taskId, watch_id: watchId },
       { abortSignal: undefined },
     );
+}
+
+export async function trackV2Watch(
+  ctx: PluginContext,
+  call: SessionRuntime,
+  taskId: string,
+  watchId: unknown,
+): Promise<void> {
+  const { sessionID } = call;
+  const state = stateFor(ctx.client, sessionID);
+  if (!state || typeof watchId !== "string") return;
+  const cancel = cancelLater(ctx, runtimeToKeep(call), taskId, watchId);
   // Registration may finish after the execution's stop event was pulled.
   if (state.stopped) {
     await cancel();
-    if (sessionDeleted(ctx.client, runtime.sessionID)) releaseSessionState(runtime.sessionID);
+    if (sessionDeleted(ctx.client, sessionID)) releaseSessionState(sessionID);
     return;
   }
   state.wakes.add(taskId);
