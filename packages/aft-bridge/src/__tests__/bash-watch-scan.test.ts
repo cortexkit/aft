@@ -128,6 +128,62 @@ describe("matches across output pages", () => {
     expect(found?.match_offset).toBe(4);
     expect(capture.bytes.subarray(found?.match_offset).toString()).toBe("OK");
   });
+
+  test.each([
+    { kind: "substring", value: "OK" },
+    { kind: "regex", source: "OK" },
+  ] as const)("watch $kind offsets let a raw page start at the match after invalid UTF-8", async (pattern) => {
+    const invalid = Buffer.from([0xff, 0x4f, 0x4b]);
+    const mixed = Buffer.concat([
+      Buffer.from([0xff]),
+      Buffer.from("😀"),
+      Buffer.from([0xe2, 0x82]),
+      Buffer.from("�OK"),
+    ]);
+    for (const [bytes, offset] of [
+      [invalid, 1],
+      [mixed, 10],
+    ] as const) {
+      for (let pageBytes = 2; pageBytes <= bytes.length; pageBytes++) {
+        const capture = new Capture(bytes, pageBytes);
+        const { scan } = scanFor(pattern);
+        const found = await scanToEnd(scan, capture);
+        expect(found).toMatchObject({ match: "OK", match_offset: offset });
+        const page = capture.status({ output: found?.match_offset ?? -1 });
+        expect(Buffer.from(String(page.output_chunk_base64), "base64").toString()).toBe("OK");
+      }
+    }
+  });
+
+  test("a literal replacement character only matches its actual UTF-8 bytes", async () => {
+    const bytes = Buffer.concat([Buffer.from([0xff]), Buffer.from("�")]);
+    const { scan } = scanFor({ kind: "substring", value: "�" });
+    expect(await scanToEnd(scan, new Capture(bytes, 2))).toMatchObject({
+      match: "�",
+      match_offset: 1,
+    });
+  });
+
+  test("a regex scan keeps its raw byte position when the window drops invalid UTF-8", async () => {
+    const page = 64 * 1024;
+    const bytes = Buffer.alloc(page + 2, 0xff);
+    bytes.write("OK!", page - 1);
+    const { scan } = scanFor({ kind: "regex", source: "OK" });
+    expect(await scanToEnd(scan, new Capture(bytes, page))).toMatchObject({
+      match: "OK",
+      match_offset: page - 1,
+    });
+  });
+
+  test("a pending UTF-8 prefix after a match is not the end of regex input", async () => {
+    const { scan } = scanFor({ kind: "regex", source: "OK$" });
+    const capture = new Capture(Buffer.from([0x4f, 0x4b, 0xe2]));
+    capture.running = true;
+    expect(await scanToEnd(scan, capture)).toBeUndefined();
+    capture.bytes = Buffer.from("OK€");
+    capture.running = false;
+    expect(await scanToEnd(scan, capture)).toBeUndefined();
+  });
 });
 
 describe("output removed from the front of a capture", () => {
@@ -167,9 +223,23 @@ describe("output removed from the front of a capture", () => {
     const capture = new Capture(Buffer.from("START😀aREADY!"), 10);
     const { scan } = scanFor({ kind: "regex", source: "(START|READY)!" });
     expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
-    // Cuts the emoji in half; the rest of it has no text of its own.
+    // The new capture begins partway through the emoji.
     capture.cutFront(7);
     expect(await scanToEnd(scan, capture)).toMatchObject({ match: "READY!", match_offset: 3 });
+  });
+
+  test.each([
+    { kind: "substring", value: "READY" },
+    { kind: "regex", source: "READY" },
+  ] as const)("watch $kind offsets follow a capture cut after invalid bytes", async (pattern) => {
+    const capture = new Capture(
+      Buffer.concat([Buffer.from([0x2e, 0xff]), Buffer.from("READY")]),
+      4,
+    );
+    const { scan } = scanFor(pattern);
+    expect(await scan.scan(capture.status(scan.cursor))).toBeUndefined();
+    capture.cutFront(2);
+    expect(await scanToEnd(scan, capture)).toMatchObject({ match: "READY", match_offset: 0 });
   });
 
   test("output removed before the first read is reported, and the rest is scanned", async () => {

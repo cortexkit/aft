@@ -2195,6 +2195,16 @@ export class SubcTransportPool implements AftTransportPool {
       ) {
         return;
       }
+      // The daemon refused registration before making a watch. A transport failure
+      // does not tell us whether registration happened.
+      if (
+        name === "bash_notify" &&
+        data?.success === false &&
+        data.code === "invalid_request" &&
+        data.message === "task_not_found"
+      ) {
+        return;
+      }
       if (affectsBackground) {
         // This invalid_request refusal occurs before bash or powershell launches work.
         if (data?.code === "invalid_request" && launchesShell && typeof args.task_id !== "string")
