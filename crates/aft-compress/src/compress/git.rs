@@ -445,7 +445,7 @@ fn compress_diff(output: &str, keep_commit_header: bool) -> CompressionResult {
     let files = split_diff_files(output, keep_commit_header);
     let total_hunks: usize = files.iter().map(|file| count_hunks(&file.lines)).sum();
 
-    if files.is_empty() || total_hunks <= 2 && output.len() <= 5 * 1024 {
+    if files.is_empty() || is_short_diff(total_hunks, output.len()) {
         return trim_trailing_lines(output).into();
     }
 
@@ -480,6 +480,11 @@ fn compress_diff(output: &str, keep_commit_header: bool) -> CompressionResult {
         7 * 1024,
         7 * 1024,
     )
+}
+
+/// A diff small enough to show as git printed it.
+fn is_short_diff(hunks: usize, bytes: usize) -> bool {
+    hunks <= 2 && bytes <= 5 * 1024
 }
 
 struct DiffFile {
@@ -569,8 +574,37 @@ fn count_hunks(lines: &[String]) -> usize {
     lines.iter().filter(|line| line.starts_with("@@")).count()
 }
 
+/// The line that opens a commit in git's own log formats.
+struct LogCommitHeader<'a> {
+    /// The sign that `--left-right`, `--cherry-mark` or `--boundary` puts in
+    /// front of the hash, or nothing.
+    mark: &'a str,
+    hash: &'a str,
+    /// What follows the hash: the names from `--decorate`, or `--parents`.
+    rest: &'a str,
+}
+
+/// `None` for a line that only starts with the word "commit": with
+/// `--format=%s` or `%B`, a subject or a body line can do that.
+fn parse_log_commit_header(line: &str) -> Option<LogCommitHeader<'_>> {
+    let body = line.strip_prefix("commit ")?.trim_end();
+    let (mark, body) = match body.split_once(' ') {
+        Some((mark @ ("<" | ">" | "-" | "+" | "=" | "^"), body)) => (mark, body),
+        _ => ("", body),
+    };
+    let (hash, rest) = body.split_once(' ').unwrap_or((body, ""));
+    ((7..=64).contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(LogCommitHeader { mark, hash, rest })
+}
+
 fn compress_log(output: &str) -> String {
-    if output.lines().any(|line| line.starts_with("commit ")) {
+    // Lines above the first commit belong to no block and would be lost, so
+    // the output has to open with one.
+    let opens_with_commit = output
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| parse_log_commit_header(line).is_some());
+    if opens_with_commit {
         compress_full_format_log(output)
     } else {
         compress_oneline_log(output)
@@ -581,7 +615,7 @@ fn compress_full_format_log(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
     let mut blocks: Vec<usize> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        if line.starts_with("commit ") {
+        if parse_log_commit_header(line).is_some() {
             blocks.push(index);
         }
     }
@@ -602,9 +636,8 @@ fn compress_full_format_log(output: &str) -> String {
 }
 
 fn format_log_commit_block(block: &[&str]) -> Option<String> {
-    let first = block.first()?;
-    let full_hash = first.strip_prefix("commit ")?.trim();
-    let short_hash = abbreviate_log_hash(full_hash);
+    let commit = parse_log_commit_header(block.first()?)?;
+    let short_hash = abbreviate_log_hash(commit.hash);
 
     let mut merge_parents: Option<String> = None;
     let mut author: Option<String> = None;
@@ -631,7 +664,8 @@ fn format_log_commit_block(block: &[&str]) -> Option<String> {
         }
     }
 
-    let mut body_iter = block[header_end..].iter().copied();
+    let (body, patch) = split_log_patch(&block[header_end..]);
+    let mut body_iter = body.iter().copied();
     let mut subject = String::new();
     let mut body_rest = Vec::new();
     if let Some(first_body) = body_iter.next() {
@@ -643,10 +677,18 @@ fn format_log_commit_block(block: &[&str]) -> Option<String> {
 
     let author = author.unwrap_or_default();
     let date_compact = date_compact.unwrap_or_default();
-    let mut header = format!("{short_hash} {subject}");
-    if let Some(merge) = merge_parents {
-        header = format!("{short_hash} {merge} {subject}");
-    }
+    let merge_parents = merge_parents.unwrap_or_default();
+    let mut header = [
+        commit.mark,
+        short_hash.as_str(),
+        commit.rest,
+        merge_parents.as_str(),
+        subject.as_str(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
     if !author.is_empty() {
         header.push_str(&format!("  {author}"));
     }
@@ -660,7 +702,47 @@ fn format_log_commit_block(block: &[&str]) -> Option<String> {
         out.push('\n');
         out.push_str(&line);
     }
+    for line in compress_log_patch(patch) {
+        out.push('\n');
+        out.push_str(&line);
+    }
     Some(out)
+}
+
+/// A commit's message (with `--stat` lines, if any) and the patch that
+/// `git log -p` prints below it. Git indents every message line, so a line
+/// that starts with `diff --` belongs to the patch.
+fn split_log_patch<'a>(body: &'a [&'a str]) -> (&'a [&'a str], &'a [&'a str]) {
+    let start = body
+        .iter()
+        .position(|line| {
+            ["diff --git ", "diff --cc ", "diff --combined "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        })
+        .unwrap_or(body.len());
+    body.split_at(start)
+}
+
+/// The patch of one commit, shortened as `git show` shortens it. Its lines keep
+/// their indentation and its blank lines stay: an agent may copy old code from
+/// here, and a changed line would look like the real one.
+fn compress_log_patch(patch: &[&str]) -> Vec<String> {
+    // Git separates commits with an empty line that isn't part of the patch.
+    let end = patch
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(0, |last| last + 1);
+    let text = patch[..end].join("\n");
+    let files = split_diff_files(&text, false);
+    let hunks: usize = files.iter().map(|file| count_hunks(&file.lines)).sum();
+    if is_short_diff(hunks, text.len()) {
+        return text.lines().map(ToString::to_string).collect();
+    }
+    files
+        .iter()
+        .flat_map(|file| compress_diff_file(&file.lines))
+        .collect()
 }
 
 fn normalize_log_body_line(line: &str) -> String {
@@ -690,11 +772,11 @@ fn format_author_compact(author: &str) -> String {
 
 fn abbreviate_log_hash(hash: &str) -> String {
     let hash = hash.trim();
-    if hash.len() <= LOG_SHORT_HASH_LEN {
-        hash.to_string()
-    } else {
-        hash[..LOG_SHORT_HASH_LEN].to_string()
-    }
+    let end = hash
+        .char_indices()
+        .nth(LOG_SHORT_HASH_LEN)
+        .map_or(hash.len(), |(end, _)| end);
+    hash[..end].to_string()
 }
 
 fn compact_git_log_date(date_field: &str) -> String {
@@ -732,7 +814,8 @@ fn compact_git_log_date(date_field: &str) -> String {
 fn compress_oneline_log(output: &str) -> String {
     let result: Vec<String> = output
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        // `git log --oneline -p` prints an unchanged blank line as one space.
+        .filter(|line| !line.is_empty())
         .map(|line| {
             if looks_like_oneline_commit(line) {
                 let mut parts = line.splitn(2, ' ');
@@ -968,6 +1051,91 @@ mod tests {
         assert!(compressed.contains("9c4aa18abcde"));
         assert!(compressed.contains("feat"));
         assert!(!compressed.contains("... more commits"));
+    }
+
+    /// `git log -p -1 174985cdff -- scripts/check-file-sizes.py`, run in this
+    /// repository.
+    const LOG_PATCH: &str = include_str!("../../tests/fixtures/git_log_patch.txt");
+
+    #[test]
+    fn log_patch_keeps_the_indentation_and_blank_lines_of_unchanged_code() {
+        let indented = "\n         if source[i].isspace():\n             i += 1\n             continue\n-        start = i\n";
+        let blank_lines = "re.IGNORECASE)\n\n\n class Token(NamedTuple):\n";
+
+        // Two commits: the second one's header must not be taken for patch text.
+        let log = format!("{LOG_PATCH}\n{LOG_PATCH}");
+        let compressed = compress("git log -p -2 -- scripts/check-file-sizes.py", &log);
+        assert_eq!(compressed.matches(indented).count(), 2, "{compressed}");
+        assert_eq!(compressed.matches(blank_lines).count(), 2, "{compressed}");
+        assert_eq!(
+            compressed
+                .matches("174985cdff9c mason: distinguish generated-file headers")
+                .count(),
+            2,
+            "{compressed}"
+        );
+        // A long hunk is cut the way `git diff` and `git show` cut it.
+        assert!(compressed.contains(" more lines\n"), "{compressed}");
+        assert!(compressed.len() < log.len());
+
+        let patch = &LOG_PATCH[LOG_PATCH.find("diff --git").unwrap()..];
+        let oneline = format!("174985cdff mason: distinguish generated-file headers\n{patch}");
+        let compressed = compress("git log --oneline -p -1", &oneline);
+        assert!(compressed.contains(indented), "{compressed}");
+        assert!(compressed.contains(blank_lines), "{compressed}");
+    }
+
+    #[test]
+    fn a_short_log_patch_is_shown_as_git_printed_it() {
+        // The first of the capture's four hunks.
+        let second_hunk = LOG_PATCH.match_indices("\n@@ ").nth(1).unwrap().0;
+        let log = &LOG_PATCH[..second_hunk];
+        let patch: Vec<&str> = log[log.find("diff --git").unwrap()..]
+            .lines()
+            .map(str::trim_end)
+            .collect();
+
+        let compressed = compress("git log -p -1", log);
+
+        assert!(compressed.ends_with(&patch.join("\n")), "{compressed}");
+    }
+
+    #[test]
+    fn a_subject_that_starts_with_commit_does_not_switch_the_log_format() {
+        // `git log --format=%s` in a repository made for this capture.
+        let subjects =
+            "drop the old cache\ncommit die große Änderung\ncommit the lockfile\nadd the parser\n";
+        assert_eq!(
+            compress("git log --format=%s -50", subjects),
+            subjects.trim_end()
+        );
+        // A line that only looks like a header must not hide the lines above it.
+        let subjects = "drop the old cache\ncommit deadbeef broke the build\nadd the parser\n";
+        assert_eq!(
+            compress("git log --format=%s -50", subjects),
+            subjects.trim_end()
+        );
+    }
+
+    #[test]
+    fn log_keeps_the_names_and_marks_beside_the_hash() {
+        // `git log -1 --decorate v0.74.0`, run in this repository.
+        let log = "commit 08a617c9a5e28ec063aa4ea09af4b1d64c5d18ab (tag: v0.74.0)\nMerge: 7b1997bb8f bce6fcc7dd\nAuthor: ualtinok <94532+ualtinok@users.noreply.github.com>\nDate:   Tue Dec 15 04:59:50 2026 +0100\n\n    Merge pull request #1991 from cortexkit/land/release-0.74.0\n    \n    release: v0.74.0\n";
+        assert_eq!(
+            compress("git log -1 --decorate v0.74.0", log),
+            "08a617c9a5e2 (tag: v0.74.0) Merge: 7b1997bb8f bce6fcc7dd Merge pull request #1991 from cortexkit/land/release-0.74.0  <ualtinok 94532+ualtinok@users.noreply.github.com> 2026-12-15 04:59:50\n    release: v0.74.0"
+        );
+
+        // The header line that `git log --left-right` prints.
+        let marked = "commit > 8bdd35ca42aa0ffd738f8d80bb4740598c361a32\nAuthor: x <x@y.com>\nDate:   Sat Dec 26 05:16:55 2026 +0100\n\n    subject\n";
+        assert!(
+            compress("git log --left-right a...b", marked).starts_with("> 8bdd35ca42aa subject")
+        );
+    }
+
+    #[test]
+    fn long_hashes_are_cut_by_character() {
+        assert_eq!(abbreviate_log_hash("die große Änderung"), "die große Än");
     }
 
     #[test]

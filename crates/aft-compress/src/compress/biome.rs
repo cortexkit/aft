@@ -318,12 +318,11 @@ fn is_location_header(trimmed: &str) -> bool {
             .is_some_and(|(_, column)| column.chars().all(|char| char.is_ascii_digit()))
 }
 
+/// The line that opens a diagnostic: `path[:line:col] <rule> [tags] ━━━`, or
+/// the rule alone when the diagnostic has no file. Biome fills only this line
+/// with `━`; a quoted source line that holds one has a `│` after its number.
 fn is_rule_header(trimmed: &str) -> bool {
-    trimmed.contains('━')
-        && (trimmed.starts_with("lint/")
-            || trimmed.starts_with("assist/")
-            || trimmed.starts_with("parse")
-            || trimmed.starts_with("format"))
+    trimmed.ends_with('━') && !trimmed.starts_with('━') && !trimmed.contains('│')
 }
 
 fn is_summary_line(trimmed: &str) -> bool {
@@ -352,6 +351,7 @@ fn finish(input: &str) -> CompressionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compress;
 
     #[test]
     fn matches_biome_token() {
@@ -393,6 +393,42 @@ Found 1 error.
         assert!(compressed.contains("lint/suspicious/noConsole"));
         assert!(compressed.contains("Found 1 error."));
         assert!(!compressed.contains("Checked 1 file in 2ms"));
+    }
+
+    #[test]
+    fn warnings_of_a_passing_run_stay_beside_the_summary() {
+        // `biome lint src` of Biome 2.4.7: one warning and one hint, exit 0.
+        let output = include_str!("../../tests/fixtures/biome_lint_warnings.txt");
+        let compressed = compress::compress_with_registry_exit_code(
+            "npx biome lint src",
+            output,
+            Some(0),
+            &compress::toml_filter::FilterRegistry::default(),
+        );
+
+        for kept in [
+            "src/b.ts:1:30 lint/style/useNodejsImportProtocol  FIXABLE  ━",
+            "  i A Node.js builtin module should be imported with the node: protocol.",
+            "src/a.ts:2:9 lint/correctness/noUnusedVariables  FIXABLE  ━",
+            "  ! This variable debugSession is unused.",
+            "Checked 2 files in 26ms. No fixes applied.\nFound 1 warning.\nFound 1 info.",
+        ] {
+            assert!(compressed.contains(kept), "{kept}\n{compressed}");
+        }
+
+        // A formatter diagnostic names a file without a position.
+        let output =
+            include_str!("../../../../benchmarks/compression-tokens/fixtures/lint/biome-check.txt");
+        let compressed = compress_biome(output);
+        for kept in [
+            "src/hooks/useSession.ts:14:7 lint/correctness/noUnusedVariables ━",
+            "  ✖ This variable is unused.",
+            "src/components/Button.tsx format ━",
+            "  ✖ Formatter would have printed the following content:",
+            "Found 2 errors.",
+        ] {
+            assert!(compressed.contains(kept), "{kept}\n{compressed}");
+        }
     }
 
     #[test]

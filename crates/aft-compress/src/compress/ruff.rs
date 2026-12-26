@@ -122,11 +122,27 @@ fn compress_ruff_probed(probe: &OutputProbe<'_>) -> CompressionResult {
     }
 
     let mut blocks = Vec::new();
-    for line in output.lines() {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
         let trimmed = line.trim();
+        let start = index;
+        index += 1;
         if is_violation_line(trimmed) {
             blocks.push(ClassifiedBlock::new(DropClass::Error, line.to_string()));
-        } else if is_summary_line(trimmed) || trimmed.starts_with("[*]") {
+        } else if opens_violation_block(&lines, start) {
+            while index < lines.len()
+                && !opens_violation_block(&lines, index)
+                && !is_closing_line(lines[index].trim())
+            {
+                index += 1;
+            }
+            blocks.push(ClassifiedBlock::new(
+                DropClass::Error,
+                lines[start..index].join("\n"),
+            ));
+        } else if is_closing_line(trimmed) {
             blocks.push(ClassifiedBlock::unclassified(line.to_string()));
         }
     }
@@ -221,6 +237,26 @@ fn is_violation_line(trimmed: &str) -> bool {
     parts[3].split_whitespace().next().is_some_and(is_rule_code)
 }
 
+/// Whether the violation that starts at `index` is in Ruff's default format:
+/// the rule and its message, ` --> file:line:column` on the next line, then
+/// the quoted source and a proposed fix.
+fn opens_violation_block(lines: &[&str], index: usize) -> bool {
+    !lines[index].trim().is_empty()
+        && lines
+            .get(index + 1)
+            .is_some_and(|next| is_position_line(next))
+}
+
+fn is_position_line(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("--> ")
+        .and_then(|position| position.trim_end().rsplit_once(':'))
+        .and_then(|(rest, column)| Some((rest.rsplit_once(':')?.1, column)))
+        .is_some_and(|(line, column)| {
+            line.parse::<usize>().is_ok() && column.parse::<usize>().is_ok()
+        })
+}
+
 fn is_rule_code(token: &str) -> bool {
     let mut chars = token.chars();
     chars.next().is_some_and(|ch| ch.is_ascii_uppercase()) && chars.any(|ch| ch.is_ascii_digit())
@@ -238,8 +274,9 @@ fn is_ruff_error_summary_line(trimmed: &str) -> bool {
         && (rest.starts_with("error.") || rest.starts_with("errors."))
 }
 
-fn is_summary_line(trimmed: &str) -> bool {
-    is_ruff_error_summary_line(trimmed)
+/// The count at the end, or the line below it about fixable violations.
+fn is_closing_line(trimmed: &str) -> bool {
+    is_ruff_error_summary_line(trimmed) || trimmed.starts_with("[*]")
 }
 
 fn string_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -286,6 +323,20 @@ mod tests {
             compressed.contains("src/b.py:3:8: E711 Comparison to None should be 'cond is None'")
         );
         assert!(compressed.contains("Found 3 errors."));
+    }
+
+    #[test]
+    fn default_format_keeps_each_violation_of_a_passing_run() {
+        // From Ruff's own snapshot `cli__lint__output_format_full.snap`.
+        let output = "F401 [*] `os` imported but unused\n --> input.py:1:8\n  |\n1 | import os  # F401\n  |        ^^\n2 | x = y      # F821\n3 | match 42:  # invalid-syntax\n  |\nhelp: Remove unused import: `os`\n  |\n  - import os  # F401\n1 | x = y      # F821\n  |\n\nF821 Undefined name `y`\n --> input.py:2:5\n  |\n1 | import os  # F401\n2 | x = y      # F821\n  |     ^\n3 | match 42:  # invalid-syntax\n4 |     case _: ...\n  |\n\ninvalid-syntax: Cannot use `match` statement on Python 3.9 (syntax was added in Python 3.10)\n --> input.py:3:1\n  |\n1 | import os  # F401\n2 | x = y      # F821\n3 | match 42:  # invalid-syntax\n  | ^^^^^\n4 |     case _: ...\n  |\n\nFound 3 errors.\n[*] 1 fixable with `--fix`.\n";
+        let compressed = crate::compress::compress_with_registry_exit_code(
+            "ruff check --exit-zero",
+            output,
+            Some(0),
+            &crate::compress::toml_filter::FilterRegistry::default(),
+        );
+        // Everything but the empty lines between the violations.
+        assert_eq!(compressed.text, output.trim_end().replace("\n\n", "\n"));
     }
 
     #[test]

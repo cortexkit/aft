@@ -1,5 +1,6 @@
 use crate::compress::generic::GenericCompressor;
 use crate::compress::json_shape::Key;
+use crate::compress::test_reports::{requested_report, TestRunner, UnknownLines};
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 use serde::Deserialize;
 use serde_json::Value;
@@ -22,7 +23,11 @@ impl Compressor for GoCompressor {
         exit_code: Option<i64>,
     ) -> CompressionResult {
         match go_subcommand(command).as_deref() {
-            Some("test") => preserve_go_failure(output, compress_test(output), exit_code).into(),
+            Some("test") => requested_report(TestRunner::Go, command, output, exit_code)
+                .unwrap_or_else(|| {
+                    let compressed = compress_test(output, UnknownLines::Drop);
+                    preserve_go_failure(output, compressed, exit_code).into()
+                }),
             Some("build") => preserve_go_failure(output, compress_build(output), exit_code).into(),
             Some("vet") => preserve_go_failure(output, compress_vet(output), exit_code).into(),
             _ => GenericCompressor::compress_output(output).into(),
@@ -38,7 +43,12 @@ impl Compressor for GoCompressor {
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        preserve_go_failure(output, compress_test(output), exit_code).into()
+        let has_failures = output.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("--- FAIL") || trimmed.starts_with("FAIL")
+        });
+        let unknown = UnknownLines::of_wrapped_run(exit_code, has_failures);
+        preserve_go_failure(output, compress_test(output, unknown), exit_code).into()
     }
 }
 
@@ -163,7 +173,7 @@ fn go_subcommand(command: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-fn compress_test(output: &str) -> String {
+fn compress_test(output: &str, unknown: UnknownLines) -> String {
     let lines: Vec<&str> = output.lines().collect();
     let mut kept = Vec::new();
     let mut index = 0usize;
@@ -204,7 +214,10 @@ fn compress_test(output: &str) -> String {
             continue;
         }
 
-        if is_panic_or_stack_line(trimmed) || is_final_go_test_line(trimmed) {
+        if is_panic_or_stack_line(trimmed)
+            || is_final_go_test_line(trimmed)
+            || unknown.keeps(line, is_go_test_progress)
+        {
             kept.push(line.to_string());
         }
 
@@ -376,6 +389,13 @@ fn is_go_download_chatter(trimmed: &str) -> bool {
     trimmed.starts_with("go: downloading ")
         || trimmed.starts_with("go: finding ")
         || trimmed.starts_with("go: extracting ")
+}
+
+/// A test that waited for others, went on, or printed after another one.
+fn is_go_test_progress(trimmed: &str) -> bool {
+    ["=== PAUSE", "=== CONT", "=== NAME"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 fn is_go_test_output_final_line(trimmed: &str) -> bool {

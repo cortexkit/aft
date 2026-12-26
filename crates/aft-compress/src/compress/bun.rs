@@ -1,5 +1,6 @@
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
 use crate::compress::generic::GenericCompressor;
+use crate::compress::test_reports::{requested_report, TestRunner, UnknownLines};
 use crate::compress::{CompressionResult, Compressor, Specificity};
 
 pub struct BunCompressor;
@@ -24,7 +25,11 @@ impl Compressor for BunCompressor {
     ) -> CompressionResult {
         match bun_subcommand(command).as_deref() {
             Some("install" | "i" | "add" | "remove") => compress_package(output).into(),
-            Some("test") => preserve_bun_failure(output, compress_test(output), exit_code),
+            Some("test") => requested_report(TestRunner::Bun, command, output, exit_code)
+                .unwrap_or_else(|| {
+                    let compressed = compress_test(output, UnknownLines::Drop);
+                    preserve_bun_failure(output, compressed, exit_code)
+                }),
             Some("build") => compress_build(output),
             _ => GenericCompressor::compress_output(output).into(),
         }
@@ -46,12 +51,18 @@ impl Compressor for BunCompressor {
         false
     }
 
+    fn runs_the_tool_itself(&self, command: &str) -> bool {
+        self.matches(command) && bun_subcommand(command).as_deref() == Some("test")
+    }
+
     fn compress_output_match_with_exit_code(
         &self,
         output: &str,
         exit_code: Option<i64>,
     ) -> CompressionResult {
-        preserve_bun_failure(output, compress_test(output), exit_code)
+        // A run with failures takes a path that ignores unknown lines.
+        let unknown = UnknownLines::of_wrapped_run(exit_code, false);
+        preserve_bun_failure(output, compress_test(output, unknown), exit_code)
     }
 }
 
@@ -108,6 +119,7 @@ fn bun_subcommand(command: &str) -> Option<String> {
 fn compress_package(output: &str) -> String {
     let mut result = Vec::new();
     let mut last_content_line = None;
+    let mut in_binaries = false;
     for line in output.lines() {
         if is_bun_progress(line) {
             continue;
@@ -123,9 +135,13 @@ fn compress_package(output: &str) -> String {
             || trimmed.starts_with("warn:")
             || trimmed.starts_with("bun install error:")
             || trimmed.starts_with("Saved lockfile")
+            || trimmed.starts_with("installed ")
+            || in_binaries && trimmed.starts_with("- ")
         {
             result.push(line.to_string());
         }
+        // `installed semver@7.8.6 with binaries:`, then one ` - name` a line.
+        in_binaries = trimmed.starts_with("installed ") || in_binaries && trimmed.starts_with("- ");
     }
     // Never reduce a non-empty install to nothing: whatever bun printed last
     // is its verdict, and an empty reply hides whether the install ran at all.
@@ -166,8 +182,9 @@ fn compress_build(output: &str) -> CompressionResult {
 ///
 /// Drops:
 ///   - `(pass) test name [Xms]` markers (the summary's `N pass` line
-///     already conveys count) — but if no failures exist, returns the
-///     full original output via the generic compressor for safety
+///     already conveys count)
+///   - Lines it doesn't know, unless `unknown` says to keep those of a passing
+///     run
 ///
 /// Failure blocks are class-capped by the shared semantic cap helper; the
 /// registry emits the single visible omission marker.
@@ -176,18 +193,16 @@ fn compress_build(output: &str) -> CompressionResult {
 /// header and the final summary. With the 30KB inline cap, large test
 /// runs middle-truncate and lose the failure block entirely — agents
 /// see only the header + summary count and have no debugging context.
-fn compress_test(output: &str) -> CompressionResult {
+fn compress_test(output: &str, unknown: UnknownLines) -> CompressionResult {
     let lines: Vec<&str> = output.lines().collect();
     if lines.is_empty() {
         return CompressionResult::new(output.to_string());
     }
 
-    // Quick pre-scan: if no failures, defer to generic. This keeps the
-    // pass-only path cheap and avoids touching outputs that don't have
-    // the truncation problem (small all-pass runs are already short).
+    // Quick pre-scan: a run without failures needs only its header and summary.
     let has_failures = lines.iter().any(|line| is_bun_test_fail_marker(line));
     if !has_failures {
-        return CompressionResult::new(compress_test_pass_only(&lines));
+        return CompressionResult::new(compress_test_pass_only(&lines, unknown));
     }
 
     let mut blocks: Vec<ClassifiedBlock> = Vec::new();
@@ -315,7 +330,7 @@ fn compress_test(output: &str) -> CompressionResult {
 /// is generic content from our perspective (we have no signal about
 /// what it is from the bun-test compressor's POV) so we pass it through
 /// verbatim and let the inline cap handle excess size.
-fn compress_test_pass_only(lines: &[&str]) -> String {
+fn compress_test_pass_only(lines: &[&str], unknown: UnknownLines) -> String {
     let mut result: Vec<String> = Vec::new();
     let mut saw_ran_summary = false;
 
@@ -335,6 +350,8 @@ fn compress_test_pass_only(lines: &[&str]) -> String {
             if is_ran_summary_line(line) {
                 saw_ran_summary = true;
             }
+        } else if unknown.keeps(line, is_bun_test_noise) {
+            result.push((*line).to_string());
         }
     }
 
@@ -400,6 +417,15 @@ fn is_file_section_header(line: &str) -> bool {
         || path.contains(".spec.")
         || path.contains("_test.")
         || path.contains("_spec.")
+}
+
+/// The name of a test file, or of a test that didn't fail. The summary counts
+/// them.
+fn is_bun_test_noise(trimmed: &str) -> bool {
+    is_file_section_header(trimmed)
+        || ["(pass) ", "(skip) ", "(todo) "]
+            .iter()
+            .any(|marker| trimmed.starts_with(marker))
 }
 
 fn is_bun_test_result_marker(line: &str) -> bool {
@@ -569,6 +595,16 @@ mod tests {
         assert_eq!(
             compressed.text,
             "Checked 437 installs across 463 packages (no changes) [18.00ms]"
+        );
+    }
+
+    #[test]
+    fn bun_add_keeps_the_installed_version_and_its_binaries() {
+        // `bun add semver` of Bun 1.4.4.
+        let output = "bun add v1.4.4 (38afee6c8)\nResolving dependencies\nResolved, downloaded and extracted [4]\nSaved lockfile\n\ninstalled semver@7.8.6 with binaries:\n - semver\n\n1 package installed [333.00ms]\n";
+        assert_eq!(
+            BunCompressor.compress("bun add semver", output),
+            "Saved lockfile\ninstalled semver@7.8.6 with binaries:\n - semver\n1 package installed [333.00ms]"
         );
     }
 
