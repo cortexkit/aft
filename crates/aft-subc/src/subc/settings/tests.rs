@@ -439,6 +439,80 @@ async fn settings_no_approved_view_never_admits_a_tool_before_ready() {
         .unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn readiness_leaves_settings_unready_until_catalog_update_succeeds() {
+    let (writer, mut written) = mpsc::channel(8);
+    let replies = readiness::PendingControlReplies::default();
+    let provides = build_manifest_without(&[]).provides;
+    let control = readiness::DaemonControl::new(
+        writer,
+        Arc::new(DispatchPathMetrics::new()),
+        PROTOCOL_VERSION,
+        vec!["catalog.update".into(), "supervisor.live_roots".into()],
+        provides.clone(),
+        replies.clone(),
+        2,
+    );
+    let view = ConfigView::new(
+        1,
+        json!({}),
+        Default::default(),
+        vec![],
+        ConfigStatus::Active,
+    );
+    let session = Arc::new(Session::new(
+        Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap()),
+        crate::subc::test_support::test_ctx(),
+        validate_user(&view.effective).unwrap(),
+        view,
+        false,
+    ));
+    let task = readiness::spawn(
+        Arc::new(control),
+        readiness::SpawnRole::PlainStart,
+        tokio::time::Instant::now(),
+        Some(session.clone()),
+    )
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let expected = serde_json::to_value(
+            subc_protocol::session::ModuleControlRequestFromModule::CatalogUpdate {
+                provides,
+                capabilities: None,
+                ready: Some(true),
+            },
+        )
+        .unwrap();
+        let mut previous = None;
+        for attempt in 0..3 {
+            let (corr, request) = next(&mut written).await;
+            assert_ne!(Some(corr), previous);
+            assert_eq!(request, expected);
+            assert!(!session.ready());
+            match attempt {
+                0 => assert!(replies.resolve(frame(
+                    FrameType::Error,
+                    corr,
+                    json!({"code":"busy", "message":"try again"})
+                ))),
+                1 => (), // Let the attempt time out.
+                _ => assert!(replies.resolve(frame(
+                    FrameType::Response,
+                    corr,
+                    json!({"op":"catalog.update"})
+                ))),
+            }
+            previous = Some(corr);
+        }
+        task.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(session.ready());
+    assert!(written.try_recv().is_err());
+}
+
 async fn exercise_bootstrap() {
     let (writer, mut written) = mpsc::channel(16);
     let (incoming_tx, mut incoming_rx) = mpsc::channel(16);

@@ -14,8 +14,7 @@ name = "lsp_install_acceptance"
 required-features = ["test-support"]
 
 [lints.rust]
-# The ignored navigation profile is enabled explicitly for manual measurements.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 built-in-windows-launcher = ["aft-shell/built-in-windows-launcher"]
@@ -108,14 +107,6 @@ sha1 = "0.10"
 sha2 = { version = "0.10", features = ["compress"] }
 crc32fast = "1"
 blake3 = "1"
-oxc_allocator = "0.126"
-oxc_ast = "0.126"
-oxc_ast_visit = "0.126"
-oxc_parser = "0.126"
-oxc_resolver = "11"
-oxc_semantic = "0.126"
-oxc_span = "0.126"
-oxc_str = "0.126"
 rustc-hash = "2"
 rusqlite = { version = "0.43", features = ["bundled", "backup", "trace", "functions"] }
 aft-tokenizer = { path = "../aft-tokenizer", version = "0.75.0" }
@@ -161,19 +152,7 @@ rustls.workspace = true
 # they can authorise governed routing.
 ring = "0.17"
 tree-sitter-scss = { package = "cortexkit-tree-sitter-scss", version = "1.0.1" }
-# Local embedding backend (all-MiniLM-L6-v2) driven directly through ort, so we
-# control intra-op thread count (fastembed hardcoded all-cores).
-ort = { version = "=2.0.0-rc.11", default-features = false, features = ["ndarray", "load-dynamic", "half"] }
-# We only load tokenizer.json and encode; serde/json support is always-on in
-# tokenizers. The pure-Rust fancy-regex backend satisfies tokenizers
-# compile-time regex selection without pulling in onig's C library.
-tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
-ndarray = "0.17.2"
 half = "2"
-htmd = "0.5.4"
-# The DOM type behind htmd's `Element::node`; keep the major in lockstep with
-# htmd so the URL fetcher can read <pre> text nodes verbatim.
-markup5ever_rcdom = "0.38"
 # Keep protocol and transport pinned in lockstep: the transport Frame codec and
 # the protocol's control bodies must agree on the wire-v2 epoch envelope. Tokio
 # runs only at the --subc transport edge; AFT's command core stays synchronous.

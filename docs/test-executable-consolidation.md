@@ -29,10 +29,11 @@ path remain unchanged. No descriptor changes class because of this fold.
 
 Other ignored benchmarks/probes remain modules in the aggregate harnesses, with
 their ignore attributes intact. `compress_spike` and `synapse_live_test` are
-ordinary runnable tests, not omitted probes. The navigation profile remains
-behind its explicit `aft_views_lazy_benchmark` cfg; the semantic chunk census
-remains behind its existing feature. New test sources must be wired into an
-entrypoint or explicitly declared in Cargo.toml because auto-discovery is off.
+ordinary runnable tests, not omitted probes. The old-store navigation profile
+has since been removed; see the [historical benchmark invocation](investigations/views-lazy-read-benchmark-2026-09.md#subject-and-method).
+The chunk-counting probe remains behind `semantic-chunk-census`. New test sources
+must be wired into an entrypoint or explicitly declared in Cargo.toml because
+auto-discovery is off.
 
 The disk persistence tests launch ignored tests in the current executable.
 Their exact child filter now derives from `module_path!()` with the crate name

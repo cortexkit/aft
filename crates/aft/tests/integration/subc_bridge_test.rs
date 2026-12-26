@@ -3920,11 +3920,11 @@ async fn drive_s1_rejection_daemon(
     drop(stream);
 }
 
-/// The no-op production warmer flips ready without a live-root round trip.
+/// AFT flips ready without a live-root round trip.
 /// The fake daemon advertises the query but refuses the first ready flip, so
 /// the retry and subsequent route bind must still work normally.
 #[test]
-fn subc_registers_not_ready_and_noop_warmer_flips_ready_without_live_roots_query() {
+fn subc_registers_not_ready_and_flips_ready_without_live_roots_query() {
     let root = tempfile::tempdir().expect("root tempdir");
     let storage = tempfile::tempdir().expect("storage tempdir");
     let conn_dir = tempfile::tempdir().expect("connection tempdir");
@@ -4055,8 +4055,8 @@ async fn drive_readiness_daemon(
     // including `delete` and `move`, which plugin routes disable by default.
     let expected_roles = hello_body.manifest.provides;
 
-    // There are no live-root artifacts to warm in this test, so the first
-    // request must be the ready flip. Refuse it once to exercise the retry.
+    // The first request must be the ready flip, not a live-root query.
+    // Refuse the flip once to exercise the retry.
     let mut flip_corrs = Vec::new();
     for attempt in 0..2 {
         let (corr, provides) = read_ready_catalog_update(&mut stream).await;

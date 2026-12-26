@@ -10,9 +10,6 @@
  * `bash.rewrite` on, and each AFT navigation tool when it is registered.
  * `grep` is always named because disabling AFT's grep leaves the host's own
  * grep under that name, and it does not mint tags either.
- *
- * This module has no imports so the tool modules and the hints can both use it
- * without an import cycle. Kept byte-identical to the OpenCode plugin's copy.
  */
 export function hashlineTagSourceSentence(
   bashRewritesMintTags: boolean,

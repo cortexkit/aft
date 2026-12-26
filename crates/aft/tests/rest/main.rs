@@ -65,5 +65,3 @@ mod subc_release_compat;
 mod tool_provider_conformance;
 #[path = "../tool_provider_subc_e2e.rs"]
 mod tool_provider_subc_e2e;
-#[path = "../views_lazy_navigation_profile.rs"]
-mod views_lazy_navigation_profile;

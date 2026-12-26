@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use super::include_tests_param;
 use super::url_resolution::resolve_file_or_url;
 use crate::commands::read::{handle_github_outline, is_github_read_target};
 use crate::context::AppContext;
@@ -630,14 +631,6 @@ fn is_read_excluded(excluded: &HashSet<PathBuf>, path: &Path) -> bool {
         || std::fs::canonicalize(path).is_ok_and(|canonical| {
             excluded.contains(&crate::path_identity::normalize_path(&canonical))
         })
-}
-
-fn include_tests_param(req: &RawRequest) -> bool {
-    req.params
-        .get("includeTests")
-        .or_else(|| req.params.get("include_tests"))
-        .and_then(|value| value.as_bool())
-        .unwrap_or(false)
 }
 
 fn outline_files_from_discovery(

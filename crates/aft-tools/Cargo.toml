@@ -13,7 +13,7 @@ autotests = false
 name = "aft_tools"
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_views_lazy_benchmark)', 'cfg(aft_fake_lsp_helper)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(aft_fake_lsp_helper)'] }
 
 [features]
 wasm-grammars = ["aft-engine/wasm-grammars"]

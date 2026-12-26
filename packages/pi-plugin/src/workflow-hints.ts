@@ -4,10 +4,10 @@
 // the two copies are kept in sync by hand.
 // ---------------------------------------------------------------------------
 
+import { hashlineTagSourceSentence } from "@cortexkit/aft-bridge";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { AftConfig } from "./config.js";
 import { resolveBashConfig } from "./config.js";
-import { hashlineTagSourceSentence } from "./hashline-tag-sources.js";
 import { log } from "./logger.js";
 import { skipsEagerStartup } from "./session-kind.js";
 import { piHashlineEffective } from "./tool-registration.js";

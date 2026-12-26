@@ -14,6 +14,7 @@ import * as path from "node:path";
 import {
   coerceBoolean,
   coerceStringArray,
+  hashlineTagSourceSentence,
   isFindReplaceOnlyEdit,
   REVISION_REF_DESCRIPTION,
   REVISION_REF_TOOL_NOTE,
@@ -25,7 +26,6 @@ import {
 import type { ToolContext, ToolDefinition, ToolResult } from "@opencode-ai/plugin";
 import { tool } from "@opencode-ai/plugin";
 import { resolveBashConfig, resolveGithubConfig, toolEnabled } from "../config.js";
-import { hashlineTagSourceSentence } from "../hashline-tag-sources.js";
 import { prepareToolMap } from "../normalize-schemas.js";
 import { currentSessionVisionCapability } from "../shared/read-vision.js";
 import { measurePreStage } from "../tool-perf.js";

@@ -301,6 +301,7 @@ export * from "./feature-config.js";
 export { type FormatFetchErrorOptions, formatFetchError } from "./fetch-error.js";
 // --- compact UI formatting ---
 export { compressionSavingsPercent, formatTokenCount } from "./format.js";
+export { hashlineTagSourceSentence } from "./hashline-tag-sources.js";
 // --- jsonc helpers ---
 export { stripJsoncSymbols } from "./jsonc.js";
 // --- transport ---
@@ -466,6 +467,7 @@ export {
   type SubcTransportPoolOptions,
   SubcTransportShuttingDownError,
 } from "./subc-transport.js";
+export { createSyncWatchAbortStore } from "./sync-watch-abort.js";
 export { execTarExtractionSync, windowsTarExecutable } from "./tar-executable.js";
 // --- shared agent-facing tool formatting ---
 export type { ReadFooterOptions } from "./tool-format.js";
