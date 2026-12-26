@@ -535,8 +535,9 @@ fn stop(root: &Path, shell: &launch::Shell, stock: bool, terminal: bool, number:
     let server = Server::at(&path);
     let pids = root.join(format!("project/cleanup-pids-{number}"));
     let done = root.join(format!("project/cleanup-done-{number}"));
+    // In a terminal, Stop's TERM and the hang-up can both reach the shell.
     let script = format!(
-        "cleanup() {{\n{}echo done > {}; exit 0; }}\ntrap cleanup TERM HUP\n\
+        "cleanup() {{\n[ -z \"$ran\" ] || return\nran=1\n{}echo done > {}; exit 0; }}\ntrap cleanup TERM HUP\n\
          echo $$ $$ > {pids}.part && mv {pids}.part {pids}\n\
          while :; do sleep 0.05; done",
         connect("cleanup", path.to_str().unwrap()),
