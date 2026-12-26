@@ -399,7 +399,7 @@ async fn settings_review_records_the_cache_choice_as_one_field() {
     assert_eq!(paths, ["/storage/cache_dir"]);
 }
 
-fn frame(kind: FrameType, corr: u64, body: Value) -> Frame {
+pub(super) fn frame(kind: FrameType, corr: u64, body: Value) -> Frame {
     Frame::build(
         kind,
         control_flags(),
@@ -411,7 +411,7 @@ fn frame(kind: FrameType, corr: u64, body: Value) -> Frame {
     .unwrap()
 }
 
-async fn incoming(tx: &mpsc::Sender<Result<DecodedFrame, SubcError>>, frame: Frame) {
+pub(super) async fn incoming(tx: &mpsc::Sender<Result<DecodedFrame, SubcError>>, frame: Frame) {
     tx.send(Ok(DecodedFrame {
         frame,
         phase_trace: PhaseTrace::new(Instant::now()),
@@ -424,7 +424,7 @@ async fn incoming(tx: &mpsc::Sender<Result<DecodedFrame, SubcError>>, frame: Fra
     .unwrap();
 }
 
-async fn next(rx: &mut mpsc::Receiver<WriterFrame>) -> (u64, Value) {
+pub(super) async fn next(rx: &mut mpsc::Receiver<WriterFrame>) -> (u64, Value) {
     let frame = rx.recv().await.unwrap();
     (
         frame.header.corr,
@@ -739,11 +739,6 @@ async fn settings_first_declaration_timeout_is_retried_without_a_push() {
 }
 
 #[test]
-fn settings_startup_permanent_get_refusal_waits_for_change_then_recovers() {
-    check_permanent_startup_refusal("config.get", "value_invalid");
-}
-
-#[test]
 fn settings_startup_permanent_declare_refusal_waits_for_change_then_recovers() {
     check_permanent_startup_refusal("config.declare", "declaration_order");
 }
@@ -799,24 +794,8 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
                 &metrics
             ),
             async {
-                let (declare_corr, first) = next(&mut written).await;
+                let (corr, first) = next(&mut written).await;
                 assert_eq!(first["op"], "config.declare");
-                let corr = if op == "config.get" {
-                    incoming(
-                        &incoming_tx,
-                        frame(
-                            FrameType::Response,
-                            declare_corr,
-                            json_as(golden!("config_declare_reply")),
-                        ),
-                    )
-                    .await;
-                    let (corr, get) = next(&mut written).await;
-                    assert_eq!(get["op"], op);
-                    corr
-                } else {
-                    declare_corr
-                };
                 let error = ErrorBody::new(code, "settings refused")
                     .with_detail(json!({"path":"/old_setting", "rule":"unknown_key"}));
                 incoming(&incoming_tx, frame(FrameType::Error, corr, json!(error))).await;
@@ -853,19 +832,17 @@ async fn permanent_startup_refusal(op: &str, code: &str) {
                     ),
                 )
                 .await;
-                if op == "config.declare" {
-                    let (corr, redeclare) = next(&mut written).await;
-                    assert_eq!(redeclare, first);
-                    incoming(
-                        &incoming_tx,
-                        frame(
-                            FrameType::Response,
-                            corr,
-                            json_as(golden!("config_declare_reply")),
-                        ),
-                    )
-                    .await;
-                }
+                let (corr, redeclare) = next(&mut written).await;
+                assert_eq!(redeclare, first);
+                incoming(
+                    &incoming_tx,
+                    frame(
+                        FrameType::Response,
+                        corr,
+                        json_as(golden!("config_declare_reply")),
+                    ),
+                )
+                .await;
                 let (corr, get) = next(&mut written).await;
                 assert_eq!(get, json_as::<Value>(golden!("config_get_request")));
                 let mut recovered: Value = json_as(golden!("config_get_reply_first_delivery"));

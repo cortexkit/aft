@@ -12,6 +12,7 @@ use subc_client_rs::config::*;
 
 mod approval;
 mod edit_notes;
+mod own_file;
 mod projects;
 mod review;
 mod startup;
@@ -272,6 +273,10 @@ async fn report(
 }
 
 pub(super) struct Session {
+    /// What the health report says while AFT runs on its own reading of a
+    /// settings file that the service refuses.
+    file_notice: parking_lot::Mutex<Option<String>>,
+    user_file: String,
     schema: Arc<Schema>,
     process_context: Arc<AppContext>,
     user: ApprovedUser,
@@ -294,6 +299,8 @@ impl Session {
         project_views: bool,
     ) -> Self {
         Self {
+            file_notice: Default::default(),
+            user_file: String::new(),
             schema,
             process_context,
             user: ApprovedUser::new(user),
@@ -306,6 +313,12 @@ impl Session {
             project_views,
             ready: AtomicBool::new(false),
         }
+    }
+
+    fn with_user_file(mut self, file: String, notice: Option<String>) -> Self {
+        self.user_file = file;
+        self.file_notice = parking_lot::Mutex::new(notice);
+        self
     }
 
     pub(super) fn user(&self) -> &ApprovedUser {
@@ -380,16 +393,32 @@ impl Session {
         control: &readiness::DaemonControl,
         executor: &Arc<Executor>,
     ) -> Result<(), &'static str> {
-        let reply = request_reply(control, &ConfigGetRequest::new())
-            .await
-            .map_err(|error| {
-                if unanswered(&error) {
-                    FETCH_UNANSWERED
-                } else {
-                    request_failure(error)
+        let notice;
+        let next = match request_reply(control, &ConfigGetRequest::new()).await {
+            Ok(reply) => {
+                let (view, own) =
+                    own_file::usable(view_from_reply(reply)?, &self.user_file, &self.schema).await;
+                notice = own;
+                view
+            }
+            Err(error) if unanswered(&error) => return Err(FETCH_UNANSWERED),
+            // After an edit that is still refused, the parts that are right
+            // now count. Without a notice, AFT has a view that the service
+            // served, and keeps it.
+            Err(error)
+                if own_file::is_file_refusal(&error) && self.file_notice.lock().is_some() =>
+            {
+                let file = self.user_file.as_str();
+                match own_file::recover(control, file, &self.schema, false).await {
+                    own_file::Recovery::Own(own) => {
+                        notice = Some(own.notice);
+                        own.view
+                    }
+                    own_file::Recovery::Rewritten => return Err(request_failure(error)),
                 }
-            })?;
-        let next = view_from_reply(reply)?;
+            }
+            Err(error) => return Err(request_failure(error)),
+        };
         let mut current = self.view.lock().await;
         if superseded(&next, &current) {
             return Ok(());
@@ -420,6 +449,7 @@ impl Session {
             self.pending
                 .store(next.declaration_pending.is_some(), Ordering::Release);
             *current = next.clone();
+            *self.file_notice.lock() = notice;
         }
         report(control, &next, result).await?;
         result
@@ -462,7 +492,13 @@ pub(super) fn note_health(
     report: &mut subc_protocol::session::HealthReport,
     session: Option<&Session>,
 ) {
-    if session.is_some_and(Session::pending) {
+    let notice = session.and_then(|session| session.file_notice.lock().clone());
+    if let Some(notice) = notice {
+        report.detail = Some(notice);
+        if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
+            metrics.insert("settings".into(), json!({"file_refused": true}));
+        }
+    } else if session.is_some_and(Session::pending) {
         report.detail = Some(PENDING_HEALTH.into());
         if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
             metrics.insert("settings".into(), json!({"declaration_pending": true}));

@@ -28,8 +28,7 @@ struct ServiceApproval {
 #[derive(serde::Deserialize)]
 struct ModulesReply {
     op: String,
-    #[serde(default)]
-    stamped: bool,
+    stamped: Option<bool>,
     #[serde(default)]
     modules: Vec<ModuleRow>,
 }
@@ -48,7 +47,7 @@ struct ModuleRow {
 impl ModulesReply {
     fn holds_back(&self, file: &str) -> bool {
         self.op == MODULES
-            && self.stamped
+            && self.stamped == Some(true)
             // The service's own two files wait like a module's.
             && (matches!(file, "subc.jsonc" | "daemon.jsonc")
                 || self.modules.iter().any(|row| {
@@ -57,6 +56,12 @@ impl ModulesReply {
                         && file.strip_suffix(".jsonc") == Some(row.module_id.as_str())
                 }))
     }
+}
+
+/// Whether settings approval is on, or `None` when the service doesn't say.
+pub(super) async fn is_on(control: &readiness::DaemonControl) -> Option<bool> {
+    let reply: ModulesReply = request_reply(control, &json!({"op": MODULES})).await.ok()?;
+    (reply.op == MODULES).then_some(reply.stamped).flatten()
 }
 
 impl SettingsApproval for ServiceApproval {

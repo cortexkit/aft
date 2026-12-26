@@ -1,0 +1,309 @@
+use super::super::tests::{frame, incoming, next};
+use super::*;
+
+/// What a person who used the plugins for months can have in the file.
+const PLUGIN_FILE: &str = r#"{
+  // An old name, and one from before the plugin had "allow", "ask" and "refuse".
+  "semantic_search": true,
+  "restrict_to_project_root": false,
+  "format_on_edits": true,
+  "format_on_edit": true,
+  "semantic": {
+    "backend": "openai_compatible",
+    "base_url": "https://api.example.com/v1",
+    "model": "text-embedding-3-small",
+    "api_key": "{env:EXAMPLE_API_KEY}"
+  },
+  "bash": { "detach_on_user_message": false, "env": { "EXAMPLE_FLAG": "1", "HOME_COPY": "{env:HOME}" } }
+}"#;
+
+fn schema() -> Arc<Schema> {
+    Arc::new(Schema::new(crate::config_live::schema::settings_declaration()).unwrap())
+}
+
+fn file(text: &str) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aft.jsonc");
+    std::fs::write(&path, text).unwrap();
+    (dir, path)
+}
+
+fn read(text: &str) -> (Config, String) {
+    let (_dir, path) = file(text);
+    let own = own_view(&schema(), &path);
+    let (_, config) = resolve_user(&own.view).expect("AFT accepts its own reading");
+    (config, own.notice)
+}
+
+#[test]
+fn a_file_from_the_plugins_counts_except_for_its_refused_settings() {
+    let (config, notice) = read(PLUGIN_FILE);
+    assert!(config.format_on_edit);
+    assert!(!config.bash.detach_on_user_message);
+    assert_eq!(config.semantic.model, "text-embedding-3-small");
+    assert!(config.indexes.semantic);
+    assert_eq!(
+        notice,
+        "AFT doesn't use these settings in its settings file: bash.env.HOME_COPY, semantic.api_key, format_on_edits. Correct or remove them. A key can't stand in this file: save it in the vault and write {vault:<name>} instead."
+    );
+}
+
+#[test]
+fn one_refused_setting_leaves_the_others() {
+    for (line, name) in [
+        (
+            r#""semantic": {"backend": "openai_compatible", "base_url": "https://api.example.com/v1", "model": "m", "api_key": "abc"}"#,
+            "semantic.api_key",
+        ),
+        (r#""my_note": "x""#, "my_note"),
+        (
+            r#""formatter_timeout_secs": "soon""#,
+            "formatter_timeout_secs",
+        ),
+        (r#""disabled_tools": ["aft_move", 7]"#, "disabled_tools.1"),
+        (r#""views": {"enabled": true}"#, "views"),
+        (
+            r#""harnesses": {"opencode": {"my_note": 1}}"#,
+            "harnesses.opencode.my_note",
+        ),
+    ] {
+        let (config, notice) = read(&format!("{{ {line}, \"format_on_edit\": true }}"));
+        assert!(config.format_on_edit, "{line}");
+        assert!(notice.contains(&format!(": {name}.")), "{line}: {notice}");
+        assert!(
+            !notice.contains("abc"),
+            "a value in the health line: {notice}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_limit_counts_as_the_strictest_one() {
+    use crate::config::{SandboxMode, SandboxRoles};
+    let strict = SandboxRoles {
+        head: SandboxMode::Strict,
+        worker: SandboxMode::Strict,
+    };
+    for text in [
+        r#"{"sandbox": {"profile": {"head": "strikt", "worker": "off"}}}"#,
+        r#"{"sandbox": {"profil": {"head": "strict"}, "profile": {"head": "off"}}}"#,
+        r#"{"sandbox": {"profile": {"head": "off"}, "write_deny": [5]}}"#,
+        "{ not json",
+    ] {
+        let (config, _) = read(text);
+        assert_eq!(config.sandbox.profile, strict, "{text}");
+    }
+    // The other settings survive a limit that is wrong in a coding app's block.
+    let (config, notice) = read(
+        r#"{"format_on_edit": true, "harnesses": {"runner": {"sandbox": {"read_deny": [5]}, "format_on_edit": true}}}"#,
+    );
+    assert_eq!(config.sandbox.profile, strict);
+    assert!(config.format_on_edit, "{notice}");
+    assert!(
+        notice.contains(": harnesses.runner.sandbox.read_deny.0."),
+        "{notice}"
+    );
+    let (config, _) = read(r#"{"file_access": {"outside_project": "never"}}"#);
+    assert_eq!(
+        config.file_access.outside_project,
+        crate::config::OutsideProject::Refuse,
+        "a refused word opened the computer"
+    );
+    // A closed path stays closed when it isn't written as a list.
+    let (config, _) = read(r#"{"my_note": 1, "sandbox": {"read_deny": "/data/private"}}"#);
+    assert_eq!(config.sandbox.read_deny, [PathBuf::from("/data/private")]);
+    // A limit that the service accepts stays as the person set it.
+    let (config, _) = read(r#"{"my_note": 1, "sandbox": {"profile": {"head": "credentials"}}}"#);
+    assert_eq!(config.sandbox.profile.head, SandboxMode::Credentials);
+}
+
+/// A service that answers `config.get` from `views` in order, `None` standing
+/// for a refused file.
+async fn start(
+    path: &Path,
+    approval: Option<bool>,
+    views: Vec<Option<Value>>,
+) -> (Arc<Session>, Arc<AppContext>, Vec<String>) {
+    let (writer, mut written) = mpsc::channel(16);
+    let (incoming_tx, mut incoming_rx) = mpsc::channel(16);
+    let replies = readiness::PendingControlReplies::default();
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let control = readiness::DaemonControl::new(
+        writer.clone(),
+        metrics.clone(),
+        PROTOCOL_VERSION,
+        vec![],
+        vec![],
+        replies.clone(),
+        2,
+    );
+    let ctx = crate::subc::test_support::test_ctx();
+    let declaration = ConfigDeclareRequest::new(
+        crate::config_live::schema::settings_declaration(),
+        path.to_str().unwrap(),
+        vec![],
+    );
+    let boot = startup::drive_first_view(
+        &control,
+        &ctx,
+        (
+            Some((
+                declaration,
+                Schema::new(crate::config_live::schema::settings_declaration()).unwrap(),
+            )),
+            false,
+        ),
+        &mut incoming_rx,
+        &replies,
+        &writer,
+        &metrics,
+    );
+    let mut asked = Vec::new();
+    let mut views = views.into_iter();
+    let service = async {
+        loop {
+            let (corr, request) = next(&mut written).await;
+            let op = request["op"].as_str().unwrap().to_owned();
+            let reply = match op.as_str() {
+                "config.get" => match views.next().expect("one more config.get than expected") {
+                    Some(effective) => frame(
+                        FrameType::Response,
+                        corr,
+                        json!(ConfigGetReply::new(
+                            Some(ConfigView::new(
+                                0,
+                                effective,
+                                Default::default(),
+                                vec![],
+                                ConfigStatus::Unstamped
+                            )),
+                            None,
+                        )),
+                    ),
+                    None => frame(
+                        FrameType::Error,
+                        corr,
+                        json!(ErrorBody::new("value_invalid", "refused")),
+                    ),
+                },
+                "config.declare" => frame(
+                    FrameType::Response,
+                    corr,
+                    serde_json::from_str(include_str!(
+                        "../../../../../aft/tests/fixtures/settings_wire/config_declare_reply.json"
+                    ))
+                    .unwrap(),
+                ),
+                "config.modules" => {
+                    let mut reply = json!({"op": "config.modules", "modules": []});
+                    if let Some(on) = approval {
+                        reply["stamped"] = json!(on);
+                    }
+                    frame(FrameType::Response, corr, reply)
+                }
+                op => frame(FrameType::Response, corr, json!({"op": op})),
+            };
+            asked.push(op);
+            incoming(&incoming_tx, reply).await;
+        }
+    };
+    let session = tokio::select! {
+        session = tokio::time::timeout(Duration::from_secs(30), boot) => session,
+        () = service => unreachable!(),
+    }
+    .expect("AFT didn't start")
+    .unwrap()
+    .ok()
+    .expect("a session");
+    (session, ctx, asked)
+}
+
+fn health(session: &Session) -> Option<String> {
+    let mut report = subc_protocol::session::HealthReport::ok();
+    note_health(&mut report, Some(session));
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    report.detail
+}
+
+#[tokio::test]
+async fn old_names_are_rewritten_and_the_service_is_asked_again() {
+    let (dir, path) = file(r#"{"semantic_search": true, "format_on_edit": true}"#);
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    // The copy of the old file goes into AFT's data folder.
+    let _storage = crate::test_env::without_storage_override();
+    std::env::set_var("AFT_STORAGE_DIR", &data);
+    let served = json!({"format_on_edit": true});
+    let (session, ctx, asked) = start(&path, Some(false), vec![None, Some(served)]).await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert_eq!(health(&session), None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !text.contains("semantic_search") && text.contains("indexes"),
+        "{text}"
+    );
+    assert_eq!(
+        asked[..4],
+        [
+            "config.declare",
+            "config.get",
+            "config.modules",
+            "config.get"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn aft_starts_with_a_file_that_the_service_refuses() {
+    let text = r#"{"my_note": 1, "format_on_edit": true}"#;
+    let (_dir, path) = file(text);
+    let (session, ctx, _) = start(&path, Some(false), vec![None]).await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert!(health(&session).unwrap().contains("my_note"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
+/// The service's check lets some values pass that AFT refuses, such as a
+/// variable that would load code into every program.
+#[tokio::test]
+async fn a_value_that_only_aft_refuses_leaves_the_rest_in_force() {
+    let text = r#"{"format_on_edit": true, "sandbox": {"profile": {"head": "standard"}}, "bash": {"env": {"NODE_OPTIONS": "--require ./x.js", "EXAMPLE_FLAG": "1"}}}"#;
+    let (_dir, path) = file(text);
+    let schema = schema();
+    let served =
+        view_of(&schema, &serde_json::from_str(text).unwrap()).expect("the service serves it");
+    assert!(resolve_user(&served).is_err());
+    let (session, ctx, asked) =
+        start(&path, Some(false), vec![Some(served.effective.clone())]).await;
+    assert!(ctx.config_unpinned().format_on_edit);
+    assert_eq!(
+        ctx.config_unpinned().sandbox.profile.head,
+        crate::config::SandboxMode::Standard
+    );
+    let env = &ctx.config_unpinned().bash.env;
+    assert_eq!(env.get("EXAMPLE_FLAG").map(String::as_str), Some("1"));
+    assert!(!env.contains_key("NODE_OPTIONS"));
+    assert!(health(&session)
+        .unwrap()
+        .contains(": bash.env.NODE_OPTIONS."));
+    assert_eq!(asked[..2], ["config.declare", "config.get"]);
+}
+
+#[tokio::test]
+async fn an_unapproved_file_is_not_read_while_approval_is_on_or_unknown() {
+    let (_dir, path) = file(
+        r#"{"my_note": 1, "format_on_edit": true, "semantic_search": true, "sandbox": {"profile": {"head": "off"}}}"#,
+    );
+    let before = std::fs::read(&path).unwrap();
+    for approval in [Some(true), None] {
+        let (session, ctx, _) = start(&path, approval, vec![None]).await;
+        let config = ctx.config_unpinned();
+        assert!(!config.format_on_edit);
+        assert_eq!(
+            config.sandbox.profile.head,
+            crate::config::SandboxMode::Strict
+        );
+        assert!(health(&session).unwrap().contains("standard settings"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}

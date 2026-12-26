@@ -160,7 +160,7 @@ async fn consent_expiry_withdraws_an_idle_card_once_and_retry_opens_a_fresh_card
     let old = f.asks().pop().unwrap();
     let aged = last_use(&f) + IDLE_MS;
     sweep(&f, &endpoint, aged).await;
-    assert_eq!(f.asks().len(), 1, "exactly 30 minutes is not yet expired");
+    assert_eq!(f.asks().len(), 1, "exactly a day is not yet expired");
     sweep(&f, &endpoint, aged + 1).await;
     sweep(&f, &endpoint, aged + 2).await;
     assert!(f.asks().is_empty());

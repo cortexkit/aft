@@ -14,7 +14,7 @@
 //! (never more than 100 s); an ask still open then ends the call with
 //! `access_pending`, and the persisted ask (see [`crate::db::access_asks`]) lets
 //! the retried call pick up the same Cingulate ask by its original call key
-//! until the file-access card has been idle for 30 minutes.
+//! until the file-access card has been idle for a day.
 //! Once an answer arrives, local application gets a separate bounded wait;
 //! exhausting that wait asks for an immediate retry, not another notification
 //! from Cingulate.
