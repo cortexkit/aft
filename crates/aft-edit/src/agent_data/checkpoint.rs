@@ -119,10 +119,10 @@ impl CheckpointStore {
         allow_unpublished: bool,
     ) -> Result<(), String> {
         // Check stored lengths before hydration, which otherwise reads every blob.
-        if let Some(dir) = self.durable_session_dir(session) {
-            let mut count = 0usize;
-            let mut bytes = 0u64;
-            let mut names = 0usize;
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut names = 0usize;
+        for (_, dir) in self.durable_session_dirs(session) {
             match fs::read_dir(dir) {
                 Ok(items) => {
                     for item in items {
@@ -343,6 +343,7 @@ impl CheckpointStore {
                 created_at: *created_at,
                 created_order: *created_order,
                 automatic: is_name_of_saved_change(name),
+                automatic_storage: is_name_of_saved_change(name),
                 pending_purge: Vec::new(),
             };
             if imported.insert(name.clone(), checkpoint).is_some() {
@@ -363,8 +364,8 @@ impl CheckpointStore {
                 // metadata and all of the blobs it references untouched.
                 // The last attempt may have renamed the metadata but stopped
                 // before making the directory entry durable.
-                if let Some(dir) = self.durable_session_dir(session) {
-                    fsync_dir(&dir.join(&checkpoint.name)).map_err(|error| error.to_string())?;
+                if let Some(dir) = self.durable_checkpoint_dir(session, &checkpoint.name) {
+                    fsync_dir(&dir).map_err(|error| error.to_string())?;
                 }
                 continue;
             }

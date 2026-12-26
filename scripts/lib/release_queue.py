@@ -283,9 +283,57 @@ def require_tested_run(tag: str, oid: str) -> None:
                          "Run the same release command again once there is one; it continues here")
 
 
+def release_version_key(tag: str) -> tuple | None:
+    match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+                         r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+                         r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", tag)
+    if match is None:
+        return None
+    major, minor, patch, prerelease = match.groups()
+    identifiers = []
+    for identifier in prerelease.split(".") if prerelease else ():
+        if identifier.isdigit():
+            if len(identifier) > 1 and identifier[0] == "0":
+                return None
+            identifiers.append((0, int(identifier)))
+        else:
+            identifiers.append((1, identifier))
+    # A stable release sorts above all of its prereleases; build metadata
+    # does not affect precedence.
+    return (int(major), int(minor), int(patch), prerelease is None, tuple(identifiers))
+
+
+def require_published_ancestor(tag: str, oid: str) -> None:
+    candidate = release_version_key(tag)
+    if candidate is None:
+        raise ValueError(f"{tag} is not a valid release version")
+    repo = gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+    releases = gh("api", "--paginate", f"repos/{repo}/releases?per_page=100",
+                  "--jq", ".[] | select(.draft == false) | .tag_name")
+    earlier = []
+    for previous in releases.splitlines():
+        version = release_version_key(previous)
+        if version is not None and version < candidate:
+            earlier.append((version, previous))
+    if not earlier:
+        return
+
+    _, previous = max(earlier)
+    # Fetch the published ref explicitly: local tags can be missing or stale.
+    git("fetch", "--quiet", "--no-tags", "origin", f"refs/tags/{previous}")
+    parent = git("rev-parse", "--verify", "FETCH_HEAD^{commit}")
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", parent, oid], check=False)
+    if ancestry.returncode == 1:
+        missing = git("log", "--oneline", "-10", f"{oid}..{parent}")
+        raise ValueError(f"{tag} is not tagged: release commit {oid} does not include published release "
+                         f"{previous}. Missing commits (up to 10):\n{missing}")
+    ancestry.check_returncode()
+
+
 def tag_release(version: str, oid: str) -> None:
     tag = f"v{version}"
     require_tested_run(tag, oid)
+    require_published_ancestor(tag, oid)
     remote = git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}")
     remote_refs = {line.split()[1]: line.split()[0] for line in remote.splitlines()}
     remote_oid = remote_refs.get(f"refs/tags/{tag}^{{}}") or remote_refs.get(f"refs/tags/{tag}")
