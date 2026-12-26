@@ -1141,7 +1141,7 @@ fn blob_ref_kind(kind: RefKind) -> BlobRefKind {
 mod tests {
     #[test]
     fn graph_version_includes_downloaded_extension_even_without_a_parse() {
-        use aft_store::checkout::{CheckoutState, PathKind, PathRecord};
+        use aft_store::checkout::{CheckoutState, PathKind, PathRecord, StatEvidence};
         use aft_store::ids::{ContentKey, Digest128};
 
         let state = |path: &str| {
@@ -1154,7 +1154,7 @@ mod tests {
                     kind: PathKind::Text,
                     content: ContentKey::of(b"empty recorded language"),
                     link: Default::default(),
-                    stat: Default::default(),
+                    stat: StatEvidence::default().into(),
                     language: Default::default(),
                 }],
             )

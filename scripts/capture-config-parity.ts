@@ -22,10 +22,14 @@ import {
   loadAftConfig as loadOpenCodeAftConfig,
   resolvedDisabledTools as openCodeDisabledTools,
   resolvedIndexes as openCodeIndexes,
-  toolEnabled as openCodeToolEnabled,
   type AftConfig as OpenCodeAftConfig,
 } from "../packages/opencode-plugin/src/config.js";
-import { openCodeHashlineEffective } from "../packages/opencode-plugin/src/tool-registration.js";
+import {
+  buildAftToolDefinitions,
+  openCodeHashlineEditRegistered,
+  openCodeHashlineEffective,
+} from "../packages/opencode-plugin/src/tool-registration.js";
+import type { PluginContext } from "../packages/opencode-plugin/src/types.js";
 import {
   buildConfigTierConfigureParams as buildPiConfigureParams,
   ConfigRejectedError as PiConfigRejectedError,
@@ -100,16 +104,35 @@ function assertSharedDecisions(
   merged: OpenCodeAftConfig | PiAftConfig,
   harness: ActiveHarness,
   expected: Record<string, unknown>,
+  projectDir: string,
 ): void {
   const config = merged as OpenCodeAftConfig & PiAftConfig;
   const disabled = harness === "pi" ? piDisabledTools(config) : openCodeDisabledTools(config);
   const indexes = harness === "pi" ? piIndexes(config) : openCodeIndexes(config);
-  const surface = harness === "pi" ? resolvePiToolSurface(config) : undefined;
   deepStrictEqual(disabled, expected.disabled_tools, "registration disable list");
   deepStrictEqual(indexes, expected.indexes, "index switches");
-  strictEqual(surface?.semantic ?? openCodeToolEnabled(config, "aft_search"), expected.aft_search_registered);
   strictEqual(config.edit_mode === "hashline", expected.hashline_enabled ?? false, "requested edit mode");
-  const hashline = surface ? piHashlineEffective(config, surface) : openCodeHashlineEffective(config);
+  let search: boolean;
+  let hashline: boolean;
+  if (harness === "pi") {
+    const surface = resolvePiToolSurface(config);
+    search = surface.semantic;
+    hashline = piHashlineEffective(config, surface);
+  } else {
+    const ctx = {
+      config,
+      storageDir: join(projectDir, "storage"),
+      hashlineEffective: openCodeHashlineEffective(config),
+      pool: {
+        getBridge: () => { throw new Error("registration must not start a bridge"); },
+      },
+      client: { lsp: {}, find: {} },
+    } as unknown as PluginContext;
+    const registered = new Set(Object.keys(buildAftToolDefinitions(ctx, config)));
+    search = registered.has("aft_search");
+    hashline = openCodeHashlineEditRegistered(config, registered);
+  }
+  strictEqual(search, expected.aft_search_registered, "search registration");
   strictEqual(hashline, expected.hashline_enabled === true && !disabled.includes("read") && !disabled.includes("edit"), "effective edit mode");
 }
 
@@ -148,7 +171,7 @@ function captureCase(caseDef: ParityCase, savedOpencodeConfigDir: string | undef
       const merged =
         harness === "pi" ? loadPiAftConfig(projectDir) : loadOpenCodeAftConfig(projectDir);
       strictEqual(expected.rejected, undefined, "fixture should have been rejected");
-      assertSharedDecisions(merged, harness, expected);
+      assertSharedDecisions(merged, harness, expected, projectDir);
       if (harness === "pi") {
         const storageDir = join(userDir, "storage");
         const params = buildPiConfigureParams(projectDir, { storage_dir: storageDir });
