@@ -1,2 +1,3 @@
 - `ast_grep_replace` keeps a file that you save while it is still changing others. It then puts the others back and names your file. The rollback also leaves alone what you saved in a file it had already changed.
 - A rename by the language server that fails halfway no longer overwrites files that you saved in the meantime ("Save All"). It names them and keeps their old text in a checkpoint and in undo.
+- Moving a file to another drive no longer deletes the source if you saved it during the move. Both files stay, and the reply says that the move is only partly done.

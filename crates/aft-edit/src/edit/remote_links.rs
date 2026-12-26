@@ -121,6 +121,13 @@ pub fn check_entry(entry: &HeldEntry) -> io::Result<()> {
 /// Remove the file or link at `path` from the folder that was checked for it.
 #[doc(hidden)]
 pub fn unlink(path: &Path) -> io::Result<()> {
+    unlink_if(path, || Ok(()))
+}
+
+/// Like [`unlink`], but only if `still_expected` passes. It runs as the last
+/// thing before the removal.
+#[doc(hidden)]
+pub fn unlink_if(path: &Path, still_expected: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     aft_base::settings_approval::before_remove(path)?;
     let entry = HeldEntry::of(path)?;
     #[cfg(windows)]
@@ -131,9 +138,11 @@ pub fn unlink(path: &Path) -> io::Result<()> {
             return Err(refused(path));
         }
         check_open(&file, path)?;
+        still_expected()?;
         return dispose(&file);
     }
     check_entry(&entry)?;
+    still_expected()?;
     entry.remove_file()
 }
 
