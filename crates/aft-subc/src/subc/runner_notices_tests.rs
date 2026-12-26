@@ -86,7 +86,8 @@ fn handed_down_code_search_notice_preserves_equality_and_debug() {
             "output_offset: \"outputOffset\", stderr_offset: \"stderrOffset\", timeout_ms: \"timeoutMs\" }}, ",
             "host_tool_names: None, bash_code_search_hint: Some(BashCodeSearchHint {{ command: \"rg needle\", ",
             "workdir: None, search_tool: Some(\"search\"), grep_tool: None, shell_tool: \"bash\", ",
-            "runner_notice: Some({0}) }}), runner_notice: Some({0}) }}",
+            "runner_notice: Some({0}) }}), runner_notice: Some({0}), ",
+            "argument_notes: ArgumentNotes {{ ignored: [], read_count: None }} }}",
         ), route_debug),
     );
 }
