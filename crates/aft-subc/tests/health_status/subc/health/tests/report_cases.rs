@@ -1859,6 +1859,39 @@ fn bash_deadline_reply_log_proves_actual_daemon_handoff() {
     );
 }
 #[test]
+fn an_open_stream_is_answered_and_its_end_forgets_it() {
+    use crate::subc::FrameType;
+    let metrics = super::DispatchPathMetrics::new();
+    let now = super::Instant::now();
+    let frame = |ty, corr| {
+        crate::subc::Frame::build_with_version(
+            crate::subc::PROTOCOL_VERSION,
+            ty,
+            crate::subc::control_flags(),
+            24,
+            1,
+            corr,
+            serde_json::to_vec(&serde_json::json!({"method":"shells.watch"})).unwrap(),
+        )
+        .unwrap()
+    };
+    let lines = std::cell::RefCell::new(Vec::new());
+    let sink = |line: &str| lines.borrow_mut().push(line.to_string());
+    for corr in [1, 2] {
+        metrics.tool_received(&frame(FrameType::Request, corr), now);
+    }
+    metrics.tool_replied(&frame(FrameType::StreamData, 1), false);
+    metrics.warn_unanswered_tools_with(now + super::Duration::from_secs(26), &sink);
+    assert_eq!(lines.borrow().len(), 1, "{:?}", lines.borrow());
+    assert!(lines.borrow()[0].contains("name=shells.watch channel=24 epoch=1 corr=2"));
+
+    for corr in [1, 2] {
+        metrics.tool_replied(&frame(FrameType::StreamEnd, corr), false);
+    }
+    assert!(metrics.unanswered_tools.lock().unwrap().is_empty());
+}
+
+#[test]
 fn bash_deadline_watchdog_logs_unanswered_calls_until_actual_write() {
     use std::cell::RefCell;
     let metrics = super::DispatchPathMetrics::new();
