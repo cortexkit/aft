@@ -62,17 +62,21 @@ fn database(path: &Path) {
     db.execute_batch("CREATE TABLE example (value TEXT);")
         .unwrap();
     drop(db);
-    settle(path);
+    settle(path, &[]);
 }
 
-/// Wait until only this process can have `path` open. A child that a parallel
+/// Wait until only this process and `holders` can have `path` open. A child that a parallel
 /// test starts gets a copy of all open files of this process, and closes them
 /// when its own program starts.
-fn settle(path: &Path) {
+fn settle(path: &Path, holders: &[u32]) {
     let own = std::fs::read_link("/proc/self/exe").unwrap();
-    let this = PathBuf::from(format!("/proc/{}", std::process::id()));
+    let known: Vec<_> = holders
+        .iter()
+        .chain([&std::process::id()])
+        .map(|pid| PathBuf::from(format!("/proc/{pid}")))
+        .collect();
     let is_copy = |process: &Path| {
-        process != this
+        !known.iter().any(|known| known == process)
             && std::fs::read_link(process.join("exe")).is_ok_and(|exe| exe == own)
             && std::fs::read_dir(process.join("fd")).is_ok_and(|list| {
                 list.flatten()
@@ -247,7 +251,7 @@ fn delete_open_database_only_mapped_is_refused() {
     // not get a copy of it.
     assert_eq!(unsafe { libc::madvise(map, 4096, libc::MADV_DONTFORK) }, 0);
     drop(open);
-    settle(&file);
+    settle(&file, &[]);
     let response = delete(&f, &[&folder]);
     // SAFETY: `map` is the mapping made above and has no other user.
     assert_eq!(unsafe { libc::munmap(map, 4096) }, 0);
@@ -328,7 +332,7 @@ fn delete_open_database_held_by_a_worker_after_the_main_thread_ended_is_refused(
     let _route = f.plugin();
     let (folder, file) = scratch(&temp);
     let holder = WorkerOnly::opens(&file);
-    settle(&file);
+    settle(&file, &[holder.0 as u32]);
     let name = std::fs::read_to_string(format!("/proc/{}/comm", holder.0)).unwrap();
     let response = delete(&f, &[&folder]);
     assert_held(&response, &file, holder.0 as u32, name.trim_end());
@@ -413,7 +417,7 @@ fn delete_open_database_locked_by_a_process_without_visible_files_is_refused() {
     let shm = PathBuf::from(format!("{}-shm", file.display()));
     std::fs::write(&shm, "index").unwrap();
     let holder = Hidden::locks(&shm);
-    settle(&shm);
+    settle(&shm, &[holder.0 as u32]);
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         assert!(std::fs::read_dir(format!("/proc/{}/fd", holder.0)).is_err());
