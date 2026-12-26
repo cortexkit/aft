@@ -144,7 +144,9 @@ If your company inspects encrypted traffic, it can read these keys, too.
 
 ### Run commands on a build server
 
-If you use Remote Builds on macOS or Linux, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
+If you use Remote Builds, set `/remote_exec/enabled` to `true`. An agent can then send a build or test to a Linux, Windows or macOS build computer. Nothing runs there unless an agent asks for it. The build computer works on a copy of the project. Only the output, the result and the files that the agent names come back.
+
+Windows: agents can run commands on your build servers, as on macOS and Linux, if Remote Builds is installed and `remote_exec` is on. Projects on a network folder can't be used for this.
 
 ### Keep files out of the index
 
@@ -211,7 +213,7 @@ Unused code is a hint. Code that is reached only in an indirect way can appear i
 | Command sandbox | Built in | Best with bubblewrap | Needs a recent Windows 11 |
 | **Always allow these programs** | Yes | Yes | No; you approve each command |
 | Saved secrets in commands | Yes | Yes | No |
-| Send commands to a build server | Yes | Yes | No |
+| Send commands to a build server | Yes | Yes | Yes |
 | Shell | Your shell | Your shell | Git Bash, PowerShell or the Command Prompt |
 
 On the phone, you answer cards and remove permissions. AFT itself runs on your computers.
@@ -448,7 +450,6 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** empty
 - **Set in:** your user settings only
 - **Applies:** at once
-- **Works on:** macOS and Linux only
 
 ### `/sandbox/write_deny`
 
@@ -723,7 +724,6 @@ A CortexKit safety level sets these AFT settings:
 - **Default:** empty
 - **Set in:** your user settings only
 - **Applies:** at once
-- **Works on:** macOS and Linux only
 
 ### `/edit_mode`
 
@@ -825,10 +825,10 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/github/shim`
 
-**Managed gh command.** Give agent shell commands AFT's managed gh command, so GitHub commands follow your GitHub rules. See "GitHub commands" under Security for what this can and can't stop.
+**GitHub bots.** Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in. See "GitHub commands" under Security for what this can and can't stop.
 
 - **Values:** `true` or `false`
-- **Default:** not set: only repositories with a bot follow these rules
+- **Default:** not set
 - **Set in:** your user settings only
 - **Applies:** at once
 

@@ -1,0 +1,3 @@
+- On Windows, AFT Settings now lets you turn on remote runs, choose the variables sent to them, and list extra writable folders for the command sandbox.
+- The GitHub bots setting now explains what happens when it is on, off, or not set.
+- Upgrading: The check that it's you before an approval is a setting of Approvals now. AFT no longer reads approvals.card_check.

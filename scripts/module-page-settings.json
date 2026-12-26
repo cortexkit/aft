@@ -79,7 +79,7 @@
     "note": "The default is 64 MiB. An agent can still change a larger file, but nobody can undo that change with AFT."
   },
   "/github/shim": {
-    "default": "not set: only repositories with a bot follow these rules",
+    "default": "not set",
     "note": "See \"GitHub commands\" under Security for what this can and can't stop."
   },
   "/gh_shim/binary_path": {

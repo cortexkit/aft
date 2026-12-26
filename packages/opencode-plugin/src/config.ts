@@ -8,6 +8,7 @@ import {
   type CacheDirChoice,
   ConfigRejectedError,
   type ConfigTier,
+  cardCheckMovedNotice,
   DATA_LAYER_RETIRED_PATHS,
   DEFAULT_DISABLED_TOOLS,
   DEFAULT_PROJECT_FILTERS,
@@ -1479,6 +1480,10 @@ function loadConfigFromPath(configPath: string, tier: "user" | "project"): AftCo
     parsed = parseConfigPartially(cleanConfig);
   }
   if (!parsed) return null;
+  if (tier === "user") {
+    const notice = cardCheckMovedNotice(configPath, parsed);
+    if (notice) configLoadNotices.push(notice);
+  }
   if (tier === "user" && parsed.disabled_tools === undefined) {
     // The absent-base default applies once, to the user base, before the
     // harness block and the project tier are merged.
