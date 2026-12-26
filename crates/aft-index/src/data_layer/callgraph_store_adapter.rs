@@ -30,7 +30,7 @@ use crate::symbols::Symbol;
 pub type StoreAdapterResult<T> = Result<T, CallGraphStoreError>;
 
 mod tracked_bindings;
-use tracked_bindings::{declaration_scope, luau_declared_names, TrackedBindings};
+use tracked_bindings::{declaration_scope, local_definition, luau_declared_names, TrackedBindings};
 
 pub use crate::list_surfaces::callgraph as callgraph_surface;
 pub use callgraph_surface::*;
@@ -2113,7 +2113,13 @@ fn trace_data_inner(
     // can still trace the current body, but cannot claim exact attribution.
     let stale = !content_matches_store(store, &rel_file, facts.content_hash)?;
     let current_calls = if stale { Vec::new() } else { current_calls };
-    let mut tracked = TrackedBindings::with_origin(tracking_name, tracking_approximate || stale);
+    // Deeper in the trace the name is a parameter. The one asked for can be a
+    // local, whose declaration starts its life instead of ending it.
+    let definition = (current_depth == 0)
+        .then(|| local_definition(body_node, source, tracking_name))
+        .flatten();
+    let mut tracked =
+        TrackedBindings::with_origin(tracking_name, tracking_approximate || stale, definition);
     walk_for_data_flow(
         store,
         symbol_cache,
@@ -2193,6 +2199,10 @@ fn walk_for_data_flow(
                 tracked.shadow(&name);
             }
         }
+        tracked.pass(
+            node,
+            control_flow_uncertain && kind == "assignment_statement",
+        );
         return Ok(());
     }
     let is_var_decl = matches!(

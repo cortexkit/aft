@@ -296,11 +296,7 @@ impl SymbolEntries {
     /// time, to the list for them. Called after a fill, which leaves nearly
     /// every entry like that.
     pub(super) fn settle(&mut self) {
-        let mut files = self
-            .settled
-            .iter()
-            .map(|(name, mtime, content)| (name.clone(), mtime, Arc::clone(content)))
-            .collect::<Vec<_>>();
+        let mut files = self.settled.remaining();
         let before = files.len();
         self.below.retain(|name, entry| {
             let settles =
@@ -310,7 +306,7 @@ impl SymbolEntries {
             }
             !settles
         });
-        if files.len() == before {
+        if files.len() == before && !self.settled.keeps_gone() {
             return;
         }
         self.below.shrink_to_fit();

@@ -150,25 +150,23 @@ impl EngineSlot {
         self.starts.load(Ordering::Acquire)
     }
 
-    /// Lets the engine go for `reason`, unless a refresh holds it now; true
-    /// when one went.
-    fn release(&self, reason: Release, why: &str) -> bool {
+    /// Lets the engine go for `reason`, unless a refresh holds it now. When
+    /// one went, the bytes of what the others share, counted after it.
+    fn release(&self, reason: Release, why: &str) -> Option<u64> {
         self.release_with(reason, why, || {})
     }
 
-    fn release_with(&self, reason: Release, why: &str, after_unlock: impl FnOnce()) -> bool {
+    fn release_with(&self, reason: Release, why: &str, after_unlock: impl FnOnce()) -> Option<u64> {
         #[cfg(any(test, feature = "test-support"))]
         let Some(keeper_access) = self.keeper_access.try_read() else {
-            return false;
+            return None;
         };
         let mut engine = match self.engine.try_lock() {
             Ok(engine) => engine,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::WouldBlock) => return None,
         };
-        let Some(released) = engine.take() else {
-            return false;
-        };
+        let released = engine.take()?;
         // A census that can lock the empty slot must also see its new
         // accounting. The detached graph can be expensive to drop.
         let bytes = self.bytes.swap(0, Ordering::AcqRel);
@@ -178,14 +176,15 @@ impl EngineSlot {
         drop(keeper_access);
         after_unlock();
         drop(released);
-        crate::data_layer::shared_files::sweep();
+        let shared = crate::data_layer::shared_files::sweep();
         log_release(&self.root, bytes, reason, why);
-        true
+        Some(shared)
     }
 
     #[cfg(test)]
     pub(super) fn release_idle_for_test(&self, after_unlock: impl FnOnce()) -> bool {
         self.release_with(Release::Idle, "requested by the test", after_unlock)
+            .is_some()
     }
 
     /// Whether the slot holds an engine, and whether a refresh holds the
@@ -227,10 +226,20 @@ pub(super) struct EngineKeeper {
     budget: AtomicU64,
     state: Mutex<KeeperState>,
     wake: Condvar,
-    /// What the engines share, instead of the figure of the whole process,
+    /// What the engines share, instead of the figures of the whole process,
     /// which other tests' engines change meanwhile.
     #[cfg(test)]
-    shared_for_test: Mutex<Option<fn() -> u64>>,
+    shared_for_test: Mutex<Option<SharedForTest>>,
+}
+
+/// The bytes a test says the engines share.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(super) struct SharedForTest {
+    /// What the estimate says.
+    pub(super) at_most: u64,
+    /// What a count finds.
+    pub(super) held: u64,
 }
 
 #[derive(Default)]
@@ -267,18 +276,29 @@ impl EngineKeeper {
         }
     }
 
-    /// The bytes of what the engines share, each value counted once. Every
-    /// data layer's engines share them, and a process has one data layer.
-    fn shared_bytes(&self) -> u64 {
+    /// The bytes of what the engines share, each value counted once, or more
+    /// (see [`crate::data_layer::shared_files::bytes_at_most`]). Every data
+    /// layer's engines share them, and a process has one data layer.
+    fn shared_bytes_at_most(&self) -> u64 {
         #[cfg(test)]
         if let Some(shared) = *self.shared_for_test.lock().unwrap() {
-            return shared();
+            return shared.at_most;
         }
-        crate::data_layer::shared_files::held_bytes()
+        crate::data_layer::shared_files::bytes_at_most()
+    }
+
+    /// The bytes of what the engines share, of which a sweep `counted` those
+    /// of the whole process.
+    fn shared_bytes(&self, counted: u64) -> u64 {
+        #[cfg(test)]
+        if let Some(shared) = *self.shared_for_test.lock().unwrap() {
+            return shared.held;
+        }
+        counted
     }
 
     #[cfg(test)]
-    pub(super) fn set_shared_for_test(&self, shared: fn() -> u64) {
+    pub(super) fn set_shared_for_test(&self, shared: SharedForTest) {
         *self.shared_for_test.lock().unwrap() = Some(shared);
     }
 
@@ -387,6 +407,10 @@ impl EngineKeeper {
     /// until every engine together holds no more than the budget: what each
     /// holds alone, and once what they share. An engine a refresh holds counts,
     /// but cannot go.
+    ///
+    /// Every refresh comes here, so what the engines share is not counted
+    /// while an estimate that is never too low stays within the budget. Only a
+    /// count lets an engine go.
     fn enforce_budget(&self, current: &Arc<EngineSlot>) {
         let budget = self.budget.load(Ordering::Acquire);
         let slots = self.live_slots();
@@ -402,10 +426,11 @@ impl EngineKeeper {
                 idle.push((slot.used_ms.load(Ordering::Acquire), slot));
             }
         }
-        let mut total = own.saturating_add(self.shared_bytes());
-        if total <= budget {
+        if own.saturating_add(self.shared_bytes_at_most()) <= budget {
             return;
         }
+        let counted = crate::data_layer::shared_files::sweep();
+        let mut total = own.saturating_add(self.shared_bytes(counted));
         idle.sort_by_key(|(used, _)| *used);
         for (_, slot) in idle {
             if total <= budget {
@@ -417,11 +442,11 @@ impl EngineKeeper {
                 total >> 20,
                 budget >> 20
             );
-            if slot.release(Release::Budget, &why) {
+            if let Some(counted) = slot.release(Release::Budget, &why) {
                 own = own.saturating_sub(bytes);
                 // What only that engine still used of the shared part went
                 // with it.
-                total = own.saturating_add(self.shared_bytes());
+                total = own.saturating_add(self.shared_bytes(counted));
             }
         }
     }
@@ -441,7 +466,7 @@ impl EngineKeeper {
             };
             if due <= now {
                 let why = format!("no edit or refresh for {} s", idle / 1000);
-                if slot.release(Release::Idle, &why) {
+                if slot.release(Release::Idle, &why).is_some() {
                     continue;
                 }
                 // A refresh took it meanwhile.

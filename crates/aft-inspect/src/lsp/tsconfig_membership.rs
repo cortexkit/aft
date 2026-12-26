@@ -801,9 +801,11 @@ mod tests {
         assert!(cache.should_skip_diagnostics(&unlisted, &root));
         assert!(cache.should_skip_diagnostics(&excluded, &root));
         let comparisons = MEMBER_COMPARISONS.with(std::cell::Cell::get);
-        // A walk of the list compares about LISTED * LISTED / 2 paths.
+        // A walk of the list compares about LISTED * LISTED / 2 paths. Finding
+        // a listed file takes at least one comparison, so fewer would mean that
+        // the search in use counts none.
         assert!(
-            comparisons <= (LISTED + 2) * 12,
+            (LISTED..=(LISTED + 2) * 12).contains(&comparisons),
             "{comparisons} path comparisons for {} files",
             LISTED + 2
         );

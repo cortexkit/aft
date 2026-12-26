@@ -6649,7 +6649,10 @@ pub fn other() { callee(); }
         // Room for the first and third engines, and half the second's. What
         // engines share is counted for the whole process, so for the engines
         // of the tests running beside this one too: leave it out here.
-        layer.engines.set_shared_for_test(|| 0);
+        layer.engines.set_shared_for_test(engines::SharedForTest {
+            at_most: 0,
+            held: 0,
+        });
         layer.set_engine_budget(bytes[0] + bytes[2] + bytes[1] / 2);
         edit(
             &checkouts[2],

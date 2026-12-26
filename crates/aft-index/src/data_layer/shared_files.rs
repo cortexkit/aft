@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use aft_store::content::RecordKey;
@@ -60,19 +61,26 @@ pub(super) fn keep_surface(surface: Arc<DbFileIndex>, bytes: usize) -> (Arc<DbFi
     SURFACES.keep_equal(surface.fingerprint(), surface, bytes)
 }
 
-/// The bytes of every value some engine holds, each counted once. Waits for
-/// the lists, each held for as long as a walk over it takes.
-pub(super) fn held_bytes() -> u64 {
-    let bytes = PARSES.bytes() + SITE_FILES.bytes() + SURFACES.bytes();
+/// No less than the bytes of the values the engines hold, each counted once,
+/// without looking at the values or waiting for the lists. Too high by the
+/// values that went since the last sweep of their list, never too low: a value
+/// counts from when it is listed until a sweep finds it gone.
+///
+/// A list is swept whenever an engine goes, and otherwise before it grows past
+/// twice the entries its last sweep left (or twice [`SWEEP_FLOOR`]). That
+/// limits how many gone values can still be counted.
+pub(super) fn bytes_at_most() -> u64 {
+    let bytes = PARSES.at_most() + SITE_FILES.at_most() + SURFACES.at_most();
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-/// Frees what is left of the values nobody holds any more. A listed value's
-/// own allocation stays until then, only what it pointed to goes at once.
-pub(super) fn sweep() {
-    PARSES.lock().sweep();
-    SITE_FILES.lock().sweep();
-    SURFACES.lock().sweep();
+/// Frees what is left of the values nobody holds any more, and returns the
+/// bytes of the others, each counted once. A listed value's own allocation
+/// stays until then, only what it pointed to goes at once. Waits for the
+/// lists, each held for as long as a walk over it takes.
+pub(super) fn sweep() -> u64 {
+    let bytes = PARSES.sweep() + SITE_FILES.sweep() + SURFACES.sweep();
+    u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 /// A list with fewer entries than this is not swept.
@@ -86,20 +94,36 @@ struct Slot<V> {
 
 struct State<K, V> {
     slots: HashMap<K, Slot<V>>,
+    /// The bytes of the values in `slots`, also of those that are gone.
+    listed: usize,
     /// How many slots the last sweep left.
     swept: usize,
 }
 
 impl<K: Eq + Hash, V> State<K, V> {
     fn sweep(&mut self) {
-        self.slots.retain(|_, slot| slot.value.strong_count() > 0);
+        let listed = &mut self.listed;
+        self.slots.retain(|_, slot| {
+            let held = slot.value.strong_count() > 0;
+            if !held {
+                *listed -= slot.bytes;
+            }
+            held
+        });
         self.swept = self.slots.len();
         self.slots.shrink_to(2 * self.swept.max(SWEEP_FLOOR));
     }
 
+    /// The list's own bytes.
+    fn table_bytes(&self) -> usize {
+        hash_table_bytes(self.slots.capacity(), size_of::<(K, Slot<V>)>())
+    }
+
     /// How many values are held, and their bytes with the list's.
     fn held(&self) -> (usize, usize) {
-        let table = hash_table_bytes(self.slots.capacity(), size_of::<(K, Slot<V>)>());
+        #[cfg(test)]
+        count_visits(self.slots.len());
+        let table = self.table_bytes();
         let live = self
             .slots
             .values()
@@ -110,19 +134,65 @@ impl<K: Eq + Hash, V> State<K, V> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOTS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_visits(slots: usize) {
+    SLOTS_VISITED.with(|count| count.set(count.get() + slots));
+}
+
+/// How many entries the calling thread looked at so far to count what is held.
+#[cfg(test)]
+pub(super) fn slots_visited_for_test() -> usize {
+    SLOTS_VISITED.with(std::cell::Cell::get)
+}
+
 /// Values some engine holds now, by the key of what they were computed from.
-pub(super) struct Shared<K, V>(Mutex<State<K, V>>);
+pub(super) struct Shared<K, V> {
+    state: Mutex<State<K, V>>,
+    /// The bytes of every listed value and of the list (see
+    /// [`bytes_at_most`]), readable while another thread uses the list.
+    at_most: AtomicUsize,
+}
 
 impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
     fn new() -> Self {
-        Self(Mutex::new(State {
-            slots: HashMap::new(),
-            swept: 0,
-        }))
+        Self {
+            state: Mutex::new(State {
+                slots: HashMap::new(),
+                listed: 0,
+                swept: 0,
+            }),
+            at_most: AtomicUsize::new(0),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State<K, V>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn at_most(&self) -> usize {
+        self.at_most.load(Ordering::Acquire)
+    }
+
+    /// Updates what [`Self::at_most`] says after a change of `state`.
+    fn note_bytes(&self, state: &State<K, V>) -> usize {
+        let bytes = state.listed + state.table_bytes();
+        self.at_most.store(bytes, Ordering::Release);
+        bytes
+    }
+
+    /// Clears the entries of values that are gone. Returns the bytes of the
+    /// others and of the list.
+    fn sweep(&self) -> usize {
+        let mut state = self.lock();
+        #[cfg(test)]
+        count_visits(state.slots.len());
+        state.sweep();
+        self.note_bytes(&state)
     }
 
     /// The value listed under `key` while something holds it.
@@ -152,7 +222,11 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
             value: Arc::downgrade(&value),
             bytes,
         };
-        state.slots.insert(key, slot);
+        if let Some(gone) = state.slots.insert(key, slot) {
+            state.listed -= gone.bytes;
+        }
+        state.listed += bytes;
+        self.note_bytes(&state);
         value
     }
 
@@ -171,6 +245,7 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
         }
     }
 
+    #[cfg(test)]
     fn bytes(&self) -> usize {
         self.lock().held().1
     }
@@ -178,7 +253,7 @@ impl<K: Copy + Eq + Hash, V: HeapBytes> Shared<K, V> {
     /// How many values are held, their bytes and the list's. `None` while
     /// another thread uses the list.
     fn memory(&self) -> Option<(usize, usize)> {
-        let state = match self.0.try_lock() {
+        let state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
@@ -261,5 +336,30 @@ mod tests {
         drop((first, equal));
         assert_eq!(shared.bytes(), table);
         assert!(keep("two").1, "the key is free again");
+    }
+    #[test]
+    fn the_estimate_is_never_below_what_is_held_and_exact_after_a_sweep() {
+        let shared = Shared::<u32, String>::new();
+        let mut held = (0..3_000)
+            .map(|key| shared.keep(key, Arc::new("x".repeat(100))))
+            .collect::<Vec<_>>();
+        assert_eq!(shared.at_most(), shared.bytes(), "nothing is gone yet");
+
+        drop(held.split_off(1_000));
+        let gone = 2_000 * (100 + size_of::<String>());
+        assert!(shared.at_most() >= shared.bytes() + gone);
+        // The same key again, for a value of another size.
+        held.push(shared.keep(2_000, Arc::new("x".repeat(9))));
+        assert!(shared.at_most() > shared.bytes());
+
+        let visited = slots_visited_for_test();
+        assert!(shared.at_most() > 0);
+        assert_eq!(slots_visited_for_test(), visited, "it looks at no entry");
+        let swept = shared.sweep();
+        assert_eq!(slots_visited_for_test(), visited + 3_000);
+        assert_eq!((swept, shared.at_most()), (shared.bytes(), swept));
+        drop(held);
+        shared.sweep();
+        assert_eq!(shared.lock().listed, 0);
     }
 }
