@@ -550,7 +550,7 @@ fn effective_principal_is_rebuilt_and_installed_for_read_and_watch_dispatch() {
                     ));
                     assert_eq!(
                         crate::access_policy::current_scope(),
-                        Some(access_grants::policy_scope_key(&f.carrier))
+                        Some(access_grants::call_scope(&f.carrier))
                     );
                 })
                 .unwrap();

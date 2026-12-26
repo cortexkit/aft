@@ -12,8 +12,9 @@ impl super::AppContext {
     /// Remember what the path checks of the call on this thread decide, until
     /// the guard is dropped (see [`crate::context::confinement`]). `restricted`
     /// says that the call may not leave the project, whatever the setting is.
-    /// The call's route and what it may use of the saved permissions have to be
-    /// installed before, because other threads can't see them.
+    /// The call's route, its scope and what it may use of the saved
+    /// permissions have to be installed before, because other threads can't
+    /// see them.
     #[must_use]
     pub fn judged_call_guard(
         &self,
@@ -27,13 +28,17 @@ impl super::AppContext {
             .as_ref()
             .map(|root| self.resolved_path_restriction_root(root));
         let scope_grants_denial = access_policy::scope_grants_denial();
-        let cannot_ask = cannot_ask();
+        let cannot_ask = self.cannot_ask();
+        let worker = access_policy::called_by_attested_worker();
         crate::context::confinement::judged_call_guard(move || {
             let _grants = access_policy::scope_grants_guard(scope_grants_denial);
             let home = aft_base::read_deny::home_folder();
             let anywhere = root.is_none();
             let mut policy =
                 AccessPolicy::from_config(&config, &storage, root.into_iter().collect(), &home);
+            if worker {
+                policy.limit_to_worker();
+            }
             if cannot_ask && policy.outside == AccessDecision::Allow {
                 policy.outside = AccessDecision::Ask;
             }
@@ -132,7 +137,7 @@ impl super::AppContext {
         // Files are also opened on threads without this call's route, where
         // the policy can't see that nobody could be asked. The exemption for
         // the session's own scratch was for this path alone.
-        let cannot_ask = policy.outside == AccessDecision::Allow && cannot_ask();
+        let cannot_ask = policy.outside == AccessDecision::Allow && self.cannot_ask();
         let policy = if cannot_ask || policy.standalone_owned_scratch {
             let mut plain = AccessPolicy::clone(policy);
             plain.standalone_owned_scratch = false;
@@ -152,14 +157,14 @@ impl super::AppContext {
         }
         Ok(identity)
     }
-}
 
-/// Whether nobody can be asked for permission in the call on this thread.
-fn cannot_ask() -> bool {
-    matches!(
-        access_policy::current_ask_route(),
-        AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny
-    )
+    /// Whether nobody can be asked for permission in the call on this thread.
+    fn cannot_ask(&self) -> bool {
+        matches!(
+            self.ask_route(),
+            AskRoute::Missing | AskRoute::Unavailable | AskRoute::Fork { .. } | AskRoute::Deny
+        )
+    }
 }
 
 /// The entry `path` under its name on disk, if that is written differently:

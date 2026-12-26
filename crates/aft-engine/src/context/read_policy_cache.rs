@@ -1,4 +1,4 @@
-use crate::{access_policy::AccessPolicy, db::access_grants::ScopeKey};
+use crate::access_policy::{AccessPolicy, CallScope};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 // Synchronous request lifetime only. Context, scope and approval-route
@@ -6,7 +6,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 pub(super) struct Entry {
     context: usize,
     request: String,
-    scope: Option<ScopeKey>,
+    scope: Option<CallScope>,
     scope_grants_denial: Option<crate::access_policy::ScopeGrantsDenial>,
     route_generation: u64,
     policy: RefCell<Option<Arc<AccessPolicy>>>,

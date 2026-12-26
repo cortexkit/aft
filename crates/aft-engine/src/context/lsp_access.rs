@@ -1,10 +1,25 @@
 use super::*;
+use crate::access_policy::CallHost;
 use crate::lsp::manager::RustAnalyzerSession;
 use aft_base::lsp_install_state::{BindTicket, InstallerStateHandle};
 
 impl App {
     pub fn new(provider_factory: LanguageProviderFactory) -> Self {
-        Self::new_with_installer(provider_factory, InstallCoordinator::from_environment)
+        Self::new_with_installer(
+            provider_factory,
+            CallHost::Standalone,
+            InstallCoordinator::from_environment,
+        )
+    }
+
+    /// The services of the daemon's module, where a call without a permission
+    /// route is refused instead of allowed.
+    pub fn for_daemon() -> Arc<Self> {
+        Arc::new(Self::new_with_installer(
+            default_language_provider_factory,
+            CallHost::Daemon,
+            InstallCoordinator::from_environment,
+        ))
     }
 
     /// Index warmup needs the app's storage services, not background language
@@ -12,6 +27,7 @@ impl App {
     pub fn for_index_warmup() -> Arc<Self> {
         Arc::new(Self::new_with_installer(
             default_language_provider_factory,
+            CallHost::Standalone,
             |_| InstallCoordinator::disabled(),
         ))
     }
@@ -21,12 +37,14 @@ impl App {
         let coordinator = InstallCoordinator::from_test_inputs(inputs)?;
         Ok(Self::new_with_installer(
             default_language_provider_factory,
+            CallHost::Standalone,
             |_| coordinator,
         ))
     }
 
     fn new_with_installer(
         provider_factory: LanguageProviderFactory,
+        call_host: CallHost,
         installer: impl FnOnce(Option<&Path>) -> InstallCoordinator,
     ) -> Self {
         #[cfg(any(test, feature = "test-support"))]
@@ -51,6 +69,7 @@ impl App {
             installer: installer(test_cache),
             stdout_writer: Arc::new(Mutex::new(BufWriter::new(io::stdout()))),
             provider_factory,
+            call_host,
             memory_contexts: parking_lot::Mutex::new(BTreeMap::new()),
             project_folder_readers: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -232,6 +251,7 @@ mod tests {
     fn validation_app(cache: &Path) -> Arc<App> {
         Arc::new(App::new_with_installer(
             default_language_provider_factory,
+            CallHost::Standalone,
             |_| InstallCoordinator::validation_only(cache.to_owned()),
         ))
     }

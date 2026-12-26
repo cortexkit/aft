@@ -78,7 +78,7 @@ fn context(root: &Path, storage: &Path) -> AppContext {
     let mut config = aft_base::config::Config::default();
     config.project_root = Some(root.into());
     config.storage_dir = Some(storage.into());
-    let ctx = aft_tools::tools_test_support::test_context(
+    let ctx = aft_tools::tools_test_support::daemon_test_context(
         Box::new(aft_engine::parser::TreeSitterProvider::new()),
         config,
     );
@@ -2478,6 +2478,7 @@ fn grants_policy_reads_revocation_on_the_next_check() {
     .unwrap();
     ctx.update_config(|config| config.project_root = Some(worker.project_root.clone()));
     let _io = crate::fixture_io::enter();
+    let _route = aft_engine::access_policy::ask_route_guard(Some(ask_route(&worker)));
     aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert_eq!(
             ctx.access_policy("check").unwrap().decide(
@@ -2778,6 +2779,7 @@ fn grants_deferred_delete_carries_scope() {
         json!({"id":"deferred-grant","command":"delete_file","session_id":"worker","file":target}),
     )
     .unwrap();
+    let _route = aft_engine::access_policy::ask_route_guard(Some(ask_route(&worker)));
     let outcome = aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         aft_tools::commands::delete_file::handle_delete_deferred_with_restriction(
             &request,
@@ -2824,6 +2826,7 @@ fn grants_exact_file_authority_reaches_preserved_final_write_checks() {
         config.project_root = Some(worker.project_root.clone());
         config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
     });
+    let _route = aft_engine::access_policy::ask_route_guard(Some(ask_route(&worker)));
     aft_engine::access_policy::with_scope(Some(scope_key(&worker)), || {
         assert!(ctx.validate_write_location("file-check", &path).is_ok());
         assert!(ctx
@@ -2857,6 +2860,7 @@ fn grants_codemode_run_uses_agent_policy_and_revocation_without_copying() {
     let db = ctx.db().unwrap();
     store::insert(&db.lock().unwrap(), &worker_key, &grant).unwrap();
     let _io = crate::fixture_io::enter();
+    let _route = aft_engine::access_policy::ask_route_guard(Some(ask_route(&worker)));
     aft_engine::access_policy::with_scope(Some(policy_scope_key(&run)), || {
         assert!(ctx.validate_read_path("run-check", "worker", &path).is_ok());
         operation(json!({"path":path}), "grants.revoke", &worker, &ctx).unwrap();

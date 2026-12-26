@@ -71,10 +71,11 @@ impl AppContext {
             return Ok(None);
         }
         let policy = self.shared_access_policy(req_id)?;
-        let route = access_policy::current_ask_route();
+        let route = self.ask_route();
         // Where a file tool needs no question, it needs none for a share.
         let everywhere = !self.request_force_restrict(req_id)
             && match route {
+                AskRoute::Missing => false,
                 AskRoute::Lowered => !self.missing_plugin_route(),
                 AskRoute::Deny | AskRoute::Unavailable | AskRoute::Fork { .. } => {
                     policy.mode == ApprovalMode::FullAccess
@@ -169,8 +170,8 @@ impl AppContext {
                 self, req_id, path, &identity, operation, false, &policy, denial,
             ));
         }
-        if self.missing_plugin_route() {
-            return Err(path_access::route_missing_response(req_id));
+        if self.missing_ask_route() {
+            return Err(path_access::route_missing_response(self, req_id));
         }
         if !allow_approval && policy.outside == AccessDecision::Allow
             || decision == AccessDecision::Ask && !allow_approval

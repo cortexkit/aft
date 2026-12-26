@@ -33,7 +33,7 @@ impl IndexHost for AppContext {
         use crate::access_policy::{AccessDecision, AccessOperation, AskRoute};
 
         let policy = self.access_policy(request);
-        let route = crate::access_policy::current_ask_route();
+        let route = self.ask_route();
         let grants = match &route {
             AskRoute::Plugin { once, .. }
             | AskRoute::Consent { once, .. }

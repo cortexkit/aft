@@ -113,7 +113,7 @@ pub(crate) fn run_after_record_hook() {
 /// and [`BgTaskRegistry::stop_if_folder_grant_revoked`] stops the command that
 /// still holds its folder.
 pub(crate) fn for_plan(plan: &crate::sandbox_spawn::SpawnPlan) -> Option<TaskFolderGrants> {
-    let scope = crate::access_policy::current_scope()?;
+    let scope = crate::access_policy::current_scope()?.into_key();
     let profile = plan.changed_files_read_profile()?;
     for_profile(Some(scope), &profile.saved_grants, Some(profile))
 }

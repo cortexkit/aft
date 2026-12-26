@@ -107,6 +107,44 @@ pub fn missing_read_response(
 }
 
 impl AppContext {
+    pub fn mark_standalone_plugin_host(&self) {
+        self.standalone_plugin_host
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The route that counts for the call on this thread, see
+    /// [`access_policy::CallHost`].
+    pub fn ask_route(&self) -> access_policy::AskRoute {
+        self.app
+            .call_host()
+            .effective_route(access_policy::current_ask_route())
+    }
+
+    /// Whether the call on this thread should have a route but lost it: every
+    /// call in the daemon, and a plugin's in the standalone process.
+    #[doc(hidden)]
+    pub fn missing_ask_route(&self) -> bool {
+        self.ask_route() == access_policy::AskRoute::Missing || self.missing_plugin_route()
+    }
+
+    #[doc(hidden)]
+    pub fn missing_plugin_route(&self) -> bool {
+        matches!(
+            self.ask_route(),
+            access_policy::AskRoute::Missing | access_policy::AskRoute::Lowered
+        ) && (self
+            .standalone_plugin_host
+            .load(std::sync::atomic::Ordering::Acquire)
+            || matches!(
+                self.config().harness,
+                Some(crate::harness::Harness::Opencode | crate::harness::Harness::Pi)
+            ))
+    }
+
+    pub(crate) fn standalone_approval_scope(&self, session: &str) -> access_policy::plugin::Scope {
+        access_policy::plugin::Scope::new(&self.standalone_approval_route, session)
+    }
+
     pub(super) fn check_existing_member_grant(
         &self,
         req_id: &str,
@@ -234,7 +272,7 @@ impl AppContext {
         identity: &Path,
         operation: AccessOperation,
     ) -> Option<Result<(), Response>> {
-        let route = access_policy::current_ask_route();
+        let route = self.ask_route();
         // Codemode programs and fork calls cannot put a question to anyone.
         if let Some(refusal) =
             access_policy::unasked_refusal(&route, req_id, original, identity, operation)
@@ -243,6 +281,9 @@ impl AppContext {
         }
         match &route {
             AskRoute::Lowered => Some(Ok(())),
+            AskRoute::Missing => Some(Err(super::path_access::route_missing_response(
+                self, req_id,
+            ))),
             AskRoute::Deny => {
                 let root = self.config().project_root.clone().unwrap_or_default();
                 Some(Err(path_error_response(req_id, original, &root)))
