@@ -313,8 +313,8 @@ impl SubcSecretUseTransport {
         // sign-in. SSH signing and sudo accept only their own scope.
         let mut asked_for_workers = method == SECRET_USE
             && params["target"]["scheme"] == "https"
-            && SecretScope::coverage(&stamp, workers_choice::supported(&config.connection_file))
-                == Coverage::AgentAndWorkers;
+            && SecretScope::coverage(&stamp, true) == Coverage::AgentAndWorkers
+            && workers_choice::supported(&config.connection_file, deadline).await;
         if asked_for_workers {
             params["coverage"] = json!(Coverage::AgentAndWorkers);
         }

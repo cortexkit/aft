@@ -164,14 +164,7 @@ fn secret_use_workers_choice_is_shared_for_heads_and_falls_back_after_a_downgrad
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().advertises_workers_choice = true;
     workers_choice::prepare(&daemon.path);
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while !workers_choice::supported(&daemon.path) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "catalog answer not kept"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_workers_choice(&daemon);
     let head = golden(0);
     let mut git = head.clone();
     git.as_object_mut().unwrap().remove("name");
@@ -190,7 +183,7 @@ fn secret_use_workers_choice_is_shared_for_heads_and_falls_back_after_a_downgrad
     let ordinary = call(&next, head.clone());
     assert_eq!(downgraded, ordinary);
     assert_eq!(ordinary["result"]["status"], "approval_required");
-    assert!(!workers_choice::supported(&daemon.path));
+    assert_eq!(workers_choice::cached(&daemon.path), None);
 
     let mut wide_head = head.clone();
     wide_head["coverage"] = json!("agent_and_workers");
@@ -214,8 +207,51 @@ fn secret_use_workers_choice_is_shared_for_heads_and_falls_back_after_a_downgrad
     );
 }
 
+fn wait_for_workers_choice(daemon: &FakeClaustrum) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while workers_choice::cached(&daemon.path) != Some(true) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "catalog answer not kept"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
-fn secret_use_workers_choice_does_not_wait_for_a_catalog_answer() {
+fn secret_use_workers_choice_keeps_the_same_card_across_a_slow_refresh() {
+    let daemon = FakeClaustrum::start();
+    daemon.state.lock().unwrap().advertises_workers_choice = true;
+    workers_choice::prepare(&daemon.path);
+    wait_for_workers_choice(&daemon);
+    let head = golden(0);
+    let first = call(&transport(&daemon), head.clone());
+
+    daemon.state.lock().unwrap().hold_catalog = true;
+    workers_choice::prepare_at(
+        &daemon.path,
+        std::time::Instant::now() + Duration::from_secs(31),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while daemon.state.lock().unwrap().catalog_asks < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "refresh did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let second = call(&transport(&daemon), head);
+    assert_eq!(first, second, "coverage changed the pending card");
+    let state = daemon.state.lock().unwrap();
+    assert_eq!(state.params.len(), 2);
+    assert!(state
+        .params
+        .iter()
+        .all(|params| params["coverage"] == "agent_and_workers"));
+}
+
+#[test]
+fn secret_use_workers_choice_uses_scope_when_the_first_lookup_is_slow() {
     let daemon = FakeClaustrum::start();
     daemon.state.lock().unwrap().hold_catalog = true;
     workers_choice::prepare(&daemon.path);
