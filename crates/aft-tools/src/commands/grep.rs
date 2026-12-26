@@ -2145,6 +2145,7 @@ fn index_status_label(status: IndexStatus) -> &'static str {
 pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
     // Leave room for a full display window, including UTF-8 and its cut marker.
     const STRUCTURED_LINE_BYTES: usize = 2 * 1024;
+    use crate::large_read::MATCH_TEXT_BYTES;
     let mut row = serde_json::json!({
         "line": grep_match.line,
         "column": grep_match.column,
@@ -2156,13 +2157,20 @@ pub(super) fn match_fields(grep_match: &GrepMatch) -> serde_json::Value {
         &grep_match.line_text,
         STRUCTURED_LINE_BYTES,
     );
-    crate::tool_output::bounded_record_field(
-        &mut row,
-        "match_text",
-        "match",
-        &grep_match.match_text,
-        STRUCTURED_LINE_BYTES,
-    );
+    if let Some(full_bytes) = grep_match.match_full_bytes {
+        // The scan cut the text the way `bounded_record_field` does.
+        row["match_text"] = serde_json::json!(grep_match.match_text);
+        row["match_original_bytes"] = serde_json::json!(full_bytes);
+        row["match_truncated"] = serde_json::Value::Bool(true);
+    } else {
+        crate::tool_output::bounded_record_field(
+            &mut row,
+            "match_text",
+            "match",
+            &grep_match.match_text,
+            MATCH_TEXT_BYTES,
+        );
+    }
     row
 }
 
@@ -2473,13 +2481,7 @@ mod tests {
     }
 
     fn grep_match(file: &str, line: u32, line_text: &str) -> GrepMatch {
-        GrepMatch {
-            file: PathBuf::from(file),
-            line,
-            column: 1,
-            line_text: line_text.to_string(),
-            match_text: "needle".to_string(),
-        }
+        GrepMatch::new(file, line, 1, line_text.to_string(), "needle".to_string())
     }
 
     fn grep_result(
@@ -3232,13 +3234,7 @@ mod tests {
         let spans = line_spans(&bytes, &[1, 2, 3]);
         for column in [1, 80, 81, 82, 500, 65_535, 67_500, 100_000] {
             let rows = (1..=3)
-                .map(|line| GrepMatch {
-                    file: file.clone(),
-                    line,
-                    column,
-                    line_text: String::new(),
-                    match_text: String::new(),
-                })
+                .map(|line| GrepMatch::new(&file, line, column, String::new(), String::new()))
                 .collect::<Vec<_>>();
             let refs = rows.iter().collect::<Vec<_>>();
             let windows = read_line_windows(&file, &refs).unwrap();

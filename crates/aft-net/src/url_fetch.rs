@@ -2145,19 +2145,22 @@ fn rewrite_url_for_fetch(url: &Url) -> Url {
         } else {
             return rewritten;
         }
-    } else if host == "gitlab.com"
-        && segments.len() >= 6
-        && segments[2] == "-"
-        && segments[3] == "blob"
-    {
+    } else if host == "gitlab.com" {
+        // A project can lie in nested groups, so its path has two or more
+        // segments. The first `-` ends it; a later one belongs to the ref or
+        // the file path.
+        let project = segments.iter().position(|segment| *segment == "-");
+        let Some(project) = project.filter(|project| {
+            *project >= 2 && segments.len() >= project + 4 && segments[project + 1] == "blob"
+        }) else {
+            return rewritten;
+        };
         (
             "gitlab.com",
             format!(
-                "/{}/{}/-/raw/{}/{}",
-                segments[0],
-                segments[1],
-                segments[4],
-                segments[5..].join("/")
+                "/{}/-/raw/{}",
+                segments[..project].join("/"),
+                segments[project + 2..].join("/")
             ),
         )
     } else {
@@ -3965,6 +3968,14 @@ mod tests {
                 "https://gitlab.com/owner/repo/-/blob/main/docs/guide.md?plain=1#L4",
                 "https://gitlab.com/owner/repo/-/raw/main/docs/guide.md?plain=1",
             ),
+            (
+                "https://gitlab.com/group/subgroup/project/-/blob/main/guide.md?plain=1#L4",
+                "https://gitlab.com/group/subgroup/project/-/raw/main/guide.md?plain=1",
+            ),
+            (
+                "https://gitlab.com/group/one/two/project/-/blob/v1/docs/-/blob/guide.md",
+                "https://gitlab.com/group/one/two/project/-/raw/v1/docs/-/blob/guide.md",
+            ),
         ];
 
         for (input, expected) in cases {
@@ -3982,6 +3993,9 @@ mod tests {
             "https://api.github.com/repos/owner/repo",
             "https://notgithub.com/owner/repo/blob/main/file.md",
             "https://gitlab.example.com/owner/repo/-/blob/main/file.md",
+            "https://gitlab.com/group/subgroup/project/-/tree/main/docs",
+            "https://gitlab.com/group/subgroup/project/-/tree/main/-/blob/x/y.md",
+            "https://gitlab.com/group/subgroup/project/-/blob/main",
         ] {
             let url = Url::parse(input).unwrap();
             assert_eq!(rewrite_url_for_fetch(&url).as_str(), input);

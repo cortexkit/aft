@@ -118,6 +118,11 @@ fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
 
 fn compress_json(command: &str, input: &str) -> Option<CompressionResult> {
     let value: Value = serde_json::from_str(input).ok()?;
+    // Both runners also print JSON that reports no run, such as the settings
+    // `jest --showConfig` asks for.
+    if !looks_like_jest_json_value(&value) {
+        return None;
+    }
     let total = number_field(&value, "numTotalTests").unwrap_or(0);
     let passed = number_field(&value, "numPassedTests").unwrap_or(0);
     let failed = number_field(&value, "numFailedTests").unwrap_or(0);
@@ -425,6 +430,33 @@ Duration    1.26s
 
         assert!(compressed.starts_with("jest: 0 pass, 1 fail (out of 1)"));
         assert!(compressed.contains("FAIL app.test.ts > app renders"));
+    }
+
+    #[test]
+    fn a_printed_jest_config_is_not_a_test_report() {
+        let output = r#"{
+  "configs": [
+    {
+      "cacheDirectory": "/tmp/early-sentinel",
+      "testMatch": ["**/*.test.ts"]
+    }
+  ],
+  "globalConfig": {
+    "bail": 0
+  },
+  "version": "29.7.0"
+}"#;
+
+        let compressed = crate::compress::compress_with_registry_exit_code(
+            "npx jest --showConfig",
+            output,
+            Some(0),
+            &crate::compress::toml_filter::FilterRegistry::default(),
+        )
+        .text;
+
+        assert!(compressed.contains("/tmp/early-sentinel"), "{compressed}");
+        assert!(!compressed.contains(" pass, "), "{compressed}");
     }
 
     #[test]

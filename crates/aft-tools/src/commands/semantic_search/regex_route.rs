@@ -650,13 +650,7 @@ mod tests {
     }
 
     fn grep_match(file: &str, line_text: &str, match_text: &str) -> GrepMatch {
-        GrepMatch {
-            file: PathBuf::from(file),
-            line: 1,
-            column: 1,
-            line_text: line_text.to_string(),
-            match_text: match_text.to_string(),
-        }
+        GrepMatch::new(file, 1, 1, line_text.to_string(), match_text.to_string())
     }
 
     #[test]

@@ -15,14 +15,18 @@ use rayon::prelude::*;
 
 #[doc(hidden)]
 pub mod git_exclude;
+pub(crate) mod merge;
 pub mod multi_path;
 mod walk_coverage;
 
 #[doc(hidden)]
 pub use walk_coverage::{plural, walk_coverage_note};
 
-use self::multi_path::{
-    canonical_key, dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution,
+use self::multi_path::{dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution};
+#[cfg(test)]
+use self::{
+    merge::{merge_grep_results, merge_grep_results_with_canonicalizer},
+    multi_path::canonical_key,
 };
 use crate::data_layer::host::{IndexHost, TextView};
 use crate::large_read::{MatchVisit, ScanLines};
@@ -1135,7 +1139,7 @@ pub fn execute_profiled_with_filters_in_order(
         return (result, phases);
     }
 
-    let mut results = Vec::new();
+    let mut merge = merge::GrepMerge::new(&project_root, params.max_results);
     let mut phases: Option<GrepExecutionPhaseTimings> = None;
     for root in &scope.roots {
         let (result, root_phases) = execute_root_profiled(
@@ -1149,7 +1153,7 @@ pub fn execute_profiled_with_filters_in_order(
             &project_root,
             order,
         );
-        results.push(result);
+        merge.add(result);
         if let Some(phases) = phases.as_mut() {
             phases.add(root_phases);
         } else {
@@ -1158,10 +1162,7 @@ pub fn execute_profiled_with_filters_in_order(
     }
     let mut phases = phases.unwrap_or_default();
     phases.query_decomposition = query_decomposition;
-    (
-        merge_grep_results(results, &project_root, params.max_results),
-        phases,
-    )
+    (merge.finish(), phases)
 }
 
 fn resolve_roots(
@@ -1332,6 +1333,7 @@ fn execute_root_profiled(
                 max_results,
                 index_status,
                 root.authorized_task_artifact,
+                order.kept_text(),
             )
         };
         return (result, GrepExecutionPhaseTimings::default());
@@ -1604,7 +1606,14 @@ fn grep_explicit_file(
     max_results: usize,
     index_status: IndexStatus,
 ) -> GrepResult {
-    grep_explicit_file_with_output(file, pattern, max_results, index_status, false)
+    grep_explicit_file_with_output(
+        file,
+        pattern,
+        max_results,
+        index_status,
+        false,
+        Default::default(),
+    )
 }
 
 fn grep_explicit_file_with_output(
@@ -1613,6 +1622,7 @@ fn grep_explicit_file_with_output(
     max_results: usize,
     index_status: IndexStatus,
     authorized_task_artifact: bool,
+    kept_text: crate::large_read::MatchTextKept,
 ) -> GrepResult {
     let _io_scope = crate::bounded_io::enter_if_absent(FALLBACK_WALK_BUDGET);
     // A named file uses the request's remaining time, not a fresh walk budget.
@@ -1624,6 +1634,7 @@ fn grep_explicit_file_with_output(
         index_status,
         authorized_task_artifact,
         &deadline,
+        kept_text,
     )
 }
 
@@ -1634,6 +1645,7 @@ fn grep_explicit_file_until(
     index_status: IndexStatus,
     authorized_task_artifact: bool,
     deadline: &GrepScanDeadline,
+    kept_text: crate::large_read::MatchTextKept,
 ) -> GrepResult {
     let total_matches = AtomicUsize::new(0);
     let files_searched = AtomicUsize::new(0);
@@ -1655,6 +1667,7 @@ fn grep_explicit_file_until(
         job_cancellation.as_ref(),
         deadline,
         authorized_task_artifact,
+        kept_text,
     );
     let engine_capped = engine_capped.load(Ordering::Relaxed);
     let files_searched = files_searched.load(Ordering::Relaxed);
@@ -1676,106 +1689,6 @@ fn grep_explicit_file_until(
         scan_deadline_reached: deadline.reached(),
         files_read_directly: files_searched,
         walk_bound: None,
-    }
-}
-
-pub fn merge_grep_results(
-    results: Vec<GrepResult>,
-    project_root: &Path,
-    max_results: usize,
-) -> GrepResult {
-    merge_grep_results_with_canonicalizer(results, project_root, max_results, canonical_key)
-}
-
-fn merge_grep_results_with_canonicalizer(
-    results: Vec<GrepResult>,
-    project_root: &Path,
-    max_results: usize,
-    mut canonicalize: impl FnMut(&Path) -> PathBuf,
-) -> GrepResult {
-    let index_sources_unavailable = !results.is_empty()
-        && results
-            .iter()
-            .all(|result| result.index_sources_unavailable);
-    let mut index_read_gaps = Vec::new();
-    let mut canonical_files = HashMap::new();
-    let mut matches = Vec::new();
-    let mut total_matches = 0usize;
-    let mut files_searched = 0usize;
-    let mut files_with_matches = 0usize;
-    let mut index_status = IndexStatus::Ready;
-    let mut any_child_truncated = false;
-    let mut fully_degraded = false;
-    let mut engine_capped = false;
-    let mut walk_truncated = false;
-    let mut skipped_foreign_mounts = 0usize;
-    let mut missing_on_disk = 0usize;
-    let mut scan_deadline_reached = false;
-    let mut files_read_directly = 0usize;
-    let mut walk_bound = None;
-    let mut seen_match_keys = HashSet::new();
-    let mut seen_files_with_matches = HashSet::new();
-
-    for result in results {
-        let mut child_files = HashSet::new();
-        index_read_gaps.extend(result.index_read_gaps);
-        total_matches += result.total_matches;
-        files_searched += result.files_searched;
-        files_with_matches += result.files_with_matches;
-        index_status = weakest_index_status(index_status, result.index_status);
-        any_child_truncated |= result.truncated;
-        fully_degraded |= result.fully_degraded;
-        engine_capped |= result.engine_capped;
-        walk_truncated |= result.walk_truncated;
-        skipped_foreign_mounts += result.skipped_foreign_mounts;
-        missing_on_disk += result.missing_on_disk;
-        scan_deadline_reached |= result.scan_deadline_reached;
-        files_read_directly += result.files_read_directly;
-        walk_bound = walk_bound.or(result.walk_bound);
-
-        for grep_match in result.matches {
-            let file_key = canonical_files
-                .entry(grep_match.file.clone())
-                .or_insert_with(|| Arc::new(canonicalize(&grep_match.file)))
-                .clone();
-            if child_files.insert(file_key.clone())
-                && !seen_files_with_matches.insert(file_key.clone())
-            {
-                files_with_matches = files_with_matches.saturating_sub(1);
-            }
-            let match_key = (file_key, grep_match.line, grep_match.column);
-            if seen_match_keys.insert(match_key) {
-                matches.push(grep_match);
-            } else {
-                // A truncated child can omit matching locations, so the merged
-                // total may still count duplicates. Subtract only visible ones.
-                total_matches = total_matches.saturating_sub(1);
-            }
-        }
-    }
-
-    sort_grep_matches_by_mtime_desc(&mut matches, project_root);
-    if matches.len() > max_results {
-        matches.truncate(max_results);
-    }
-
-    GrepResult {
-        index_sources_unavailable,
-        index_read_gaps,
-        matches,
-        total_matches,
-        files_searched,
-        files_with_matches,
-        index_status,
-        truncated: any_child_truncated || total_matches > max_results,
-        fully_degraded,
-        engine_capped,
-        walk_truncated,
-        skipped_foreign_mounts,
-        missing_on_disk,
-        scan_deadline_reached,
-        files_read_directly,
-        walk_bound,
     }
 }
 
@@ -2093,12 +2006,68 @@ impl TargetIgnoreRules {
         Self::load(&mut rules.aft, directory, &directory.join(".aftignore"));
         rules
     }
+
+    /// Whether a rule matches `directory` itself, not one of its parents.
+    fn ignores_directory(&self, directory: &Path) -> bool {
+        [&self.aft, &self.plain, &self.git]
+            .into_iter()
+            .flat_map(|family| family.iter().rev())
+            .map(|matcher| matcher.matched(directory, true))
+            .find(|matched| !matched.is_none())
+            .is_some_and(|matched| matched.is_ignore())
+    }
 }
 
 #[doc(hidden)]
 pub fn target_is_ignored(path: &Path) -> bool {
     crate::bounded_io::run(path, None, |path| Ok(target_is_ignored_unbounded(&path)))
         .unwrap_or(false)
+}
+
+/// Whether a search that starts at `outer` stays out of `inner`, a directory
+/// below it, although naming `inner` on its own would search it: an ignore rule
+/// matches a directory on the way, or a linked worktree of the same repository
+/// begins there. Both paths are canonical. While the read fence is active, the
+/// answer is `false`: a fenced search gives a named ignored directory no
+/// special treatment, and this check must not open ignore files outside it.
+fn walk_leaves_out_named_directory(outer: &Path, inner: &Path) -> bool {
+    if crate::data_layer::read_fence::active() {
+        return false;
+    }
+    let outer = outer.to_path_buf();
+    crate::bounded_io::run(inner, None, move |inner| {
+        Ok(walk_leaves_out_named_directory_unbounded(&outer, &inner))
+    })
+    .unwrap_or(false)
+}
+
+fn walk_leaves_out_named_directory_unbounded(outer: &Path, inner: &Path) -> bool {
+    let Ok(below) = inner.strip_prefix(outer) else {
+        return false;
+    };
+    let worktrees = crate::project_content::NestedWorktreeBoundary::for_root(outer);
+    let bounded = crate::project_walk::BoundedIgnoreRules::for_root(outer);
+    let mut rules = match bounded {
+        Some(_) => TargetIgnoreRules::default(),
+        None => TargetIgnoreRules::for_root(outer),
+    };
+    let mut directory = outer.to_path_buf();
+    // One directory at a time, as a walk meets them. The rule that ignores
+    // `outer` itself must not count, because `outer` is searched by name.
+    for name in below.components() {
+        directory.push(name);
+        let ignored = match &bounded {
+            Some(bounded) => bounded.is_ignored(&directory, true),
+            None => rules.ignores_directory(&directory),
+        };
+        if ignored || worktrees.is_nested_worktree_root(&directory) {
+            return true;
+        }
+        if bounded.is_none() {
+            rules = rules.for_directory(&directory);
+        }
+    }
+    false
 }
 
 /// Compare the walker's admitted names with one immediate directory listing.
@@ -3201,6 +3170,7 @@ fn fallback_grep_with_limits_counted(
                             job_cancellation.as_ref(),
                             &scan_deadline,
                             false,
+                            order.kept_text(),
                         );
                         if let Some(token) = &job_cancellation {
                             token.report_progress();
@@ -3291,6 +3261,7 @@ fn fallback_grep_with_limits_counted(
                 job_cancellation.as_ref(),
                 &scan_deadline,
                 false,
+                order.kept_text(),
             );
             total_matches.fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
             (rows, file_truncated.load(Ordering::Relaxed))
@@ -3345,6 +3316,7 @@ fn fallback_grep_with_limits_counted(
                 job_cancellation.as_ref(),
                 &scan_deadline,
                 false,
+                order.kept_text(),
             );
             // The batch counted `allowance + 1` matches for it.
             total_matches.fetch_add(
@@ -3421,6 +3393,7 @@ fn fallback_search_file(
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
     authorized_task_artifact: bool,
+    kept_text: crate::large_read::MatchTextKept,
 ) -> Vec<GrepMatch> {
     if deadline.passed()
         || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation)
@@ -3466,6 +3439,7 @@ fn fallback_search_file(
                 engine_capped,
                 job_cancellation,
                 deadline,
+                kept_text,
             );
         }
     };
@@ -3476,7 +3450,10 @@ fn fallback_search_file(
     let content = bytes;
     files_searched.fetch_add(1, Ordering::Relaxed);
 
-    let mut state = FallbackScan::default();
+    let mut state = FallbackScan {
+        kept_text,
+        ..FallbackScan::default()
+    };
     let mut lines = crate::large_read::WholeLines::fallback(&content);
     let visit = |start, end| {
         !matches!(
@@ -3535,6 +3512,7 @@ fn fallback_line_matcher(pattern: &CompiledPattern) -> Option<crate::large_read:
 /// whole-buffer scan and the replay of a streamed scan.
 #[derive(Default)]
 struct FallbackScan {
+    kept_text: crate::large_read::MatchTextKept,
     // Start of the line after the last reported one. Grep reports one match
     // per line; once a line is recorded, a literal resumes at the next line
     // start, while a regex engine still decides where its next
@@ -3579,12 +3557,15 @@ impl FallbackScan {
             return MatchVisit::Stop;
         }
 
+        let (match_text, match_full_bytes) =
+            lines.kept_match(match_start, match_end, self.kept_text);
         self.matches.push(GrepMatch {
             file: file.to_path_buf(),
             line,
             column,
             line_text,
-            match_text: lines.match_text(match_start, match_end),
+            match_text,
+            match_full_bytes,
         });
         MatchVisit::Recorded { next_line_start }
     }
@@ -3614,6 +3595,7 @@ struct HeldMatch {
     char_column: u32,
     line_text: String,
     match_text: String,
+    match_full_bytes: Option<usize>,
     next_line_start: usize,
 }
 
@@ -3648,6 +3630,17 @@ impl ScanLines for HeldLines<'_> {
             .match_text
             .clone()
     }
+
+    /// The scan that held the occurrence kept no more than it was asked to.
+    fn kept_match(
+        &self,
+        start: usize,
+        end: usize,
+        _kept: crate::large_read::MatchTextKept,
+    ) -> (String, Option<usize>) {
+        let full_bytes = self.held.and_then(|held| held.match_full_bytes);
+        (self.match_text(start, end), full_bytes)
+    }
 }
 
 /// [`fallback_search_file`] for a large file and a line-local pattern, read
@@ -3674,6 +3667,7 @@ fn fallback_search_file_streamed(
     engine_capped: &AtomicBool,
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
+    kept_text: crate::large_read::MatchTextKept,
 ) -> Vec<GrepMatch> {
     let Some(matcher) = fallback_line_matcher(pattern) else {
         return Vec::new();
@@ -3717,6 +3711,7 @@ fn fallback_search_file_streamed(
             let (line, column, line_text, next_line_start) = lines.line_details(start);
             let char_column = lines.floor_column(start);
             reported_line_end = next_line_start;
+            let (match_text, match_full_bytes) = lines.kept_match(start, end, kept_text);
             held.push(HeldMatch {
                 same_line_before: std::mem::take(&mut same_line),
                 start,
@@ -3724,7 +3719,8 @@ fn fallback_search_file_streamed(
                 column,
                 char_column,
                 line_text,
-                match_text: lines.match_text(start, end),
+                match_text,
+                match_full_bytes,
                 next_line_start,
             });
             MatchVisit::Recorded { next_line_start }
@@ -3783,7 +3779,10 @@ fn fallback_search_file_streamed(
     // Counted where a whole read counts it: after the read, before the scan.
     files_searched.fetch_add(1, Ordering::Relaxed);
 
-    let mut state = FallbackScan::default();
+    let mut state = FallbackScan {
+        kept_text,
+        ..FallbackScan::default()
+    };
     let mut previous_start = 0usize;
     let mut visit = |held: Option<&HeldMatch>, start: usize| {
         let mut lines = HeldLines { held, valid_utf8 };
@@ -4191,6 +4190,7 @@ mod tests {
             None,
             &GrepScanDeadline::at(None, Instant::now),
             false,
+            Default::default(),
         )
     }
 
@@ -4354,6 +4354,7 @@ mod tests {
                 None,
                 &GrepScanDeadline::after(Duration::from_millis(80)),
                 false,
+                Default::default(),
             );
             tx.send((
                 matches,
@@ -4442,13 +4443,7 @@ mod tests {
     }
 
     fn grep_match(file: &Path, line: u32, column: u32) -> GrepMatch {
-        GrepMatch {
-            file: file.to_path_buf(),
-            line,
-            column,
-            line_text: "needle".to_string(),
-            match_text: "needle".to_string(),
-        }
+        GrepMatch::new(file, line, column, "needle".into(), "needle".into())
     }
 
     fn result(matches: Vec<GrepMatch>, truncated: bool, status: IndexStatus) -> GrepResult {
@@ -5408,6 +5403,7 @@ mod tests {
             IndexStatus::Fallback,
             false,
             &deadline,
+            Default::default(),
         );
 
         assert_eq!(
@@ -5510,6 +5506,7 @@ mod streamed_fallback_tests {
             job_cancellation,
             &GrepScanDeadline::at(Some(deadline), Instant::now),
             false,
+            Default::default(),
         );
         (
             rows,
@@ -5520,6 +5517,54 @@ mod streamed_fallback_tests {
             ],
             [truncated.into_inner(), capped.into_inner()],
         )
+    }
+
+    #[test]
+    fn a_printed_scan_keeps_a_bounded_part_of_each_wide_match() {
+        use crate::large_read::{tests::WIDE_SCANS, MATCH_TEXT_BYTES};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wide.txt");
+        for (pattern, invalid, large_from) in WIDE_SCANS {
+            let (bytes, expected) = crate::large_read::tests::wide_lines(40, invalid);
+            std::fs::write(&path, &bytes).unwrap();
+            let crate::pattern_compile::CompileResult::Ok(pattern) =
+                crate::pattern_compile::compile(
+                    pattern,
+                    crate::pattern_compile::CompileOpts::default(),
+                )
+            else {
+                panic!("pattern compiles");
+            };
+            assert_eq!(fallback_line_matcher(&pattern).is_some(), !invalid);
+            let (printed, whole) = crate::large_read::with_test_steps(4096, large_from, || {
+                (
+                    grep_explicit_file_with_output(
+                        &path,
+                        &pattern,
+                        100,
+                        IndexStatus::Fallback,
+                        false,
+                        GrepScanOrder::Path.kept_text(),
+                    )
+                    .matches,
+                    grep_explicit_file(&path, &pattern, 100, IndexStatus::Fallback).matches,
+                )
+            });
+            let kept = printed
+                .iter()
+                .map(|row| (row.match_text.clone(), row.match_full_bytes))
+                .collect::<Vec<_>>();
+            assert_eq!(kept, expected);
+            let kept_bytes: usize = printed.iter().map(|row| row.match_text.capacity()).sum();
+            assert!(kept_bytes <= 40 * (MATCH_TEXT_BYTES + 16), "{kept_bytes}");
+            assert!(whole.iter().all(|row| row.match_full_bytes.is_none()));
+            let place = |row: &GrepMatch| (row.line, row.column, row.line_text.clone());
+            assert_eq!(
+                printed.iter().map(place).collect::<Vec<_>>(),
+                whole.iter().map(place).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

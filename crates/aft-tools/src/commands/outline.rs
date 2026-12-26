@@ -1749,7 +1749,9 @@ fn handle_outline_files_mode(
     let mut empty_targets = Vec::new();
     let mut skipped_files = Vec::new();
     let mut names_folder = false;
-    let mut named_files = Vec::new();
+    // Files that already have their row. Folders of one call can overlap, and
+    // a file can be named beside a folder that holds it.
+    let mut listed_files = HashSet::<PathBuf>::new();
 
     for target in targets {
         capture::next_files_target();
@@ -1786,9 +1788,7 @@ fn handle_outline_files_mode(
         if multiple_targets && metadata.is_file() {
             // A file named beside folders gets one row, unless a folder before
             // it already listed it.
-            let already_listed = file_entries
-                .iter()
-                .any(|entry: &OutlineFileEntry| entry.absolute_path == dir_path);
+            let already_listed = listed_files.contains(&dir_path);
             let parent = dir_path.parent().unwrap_or(&dir_path);
             let display_root = project_root.as_deref().unwrap_or(parent);
             let discovery = OutlineFileDiscovery {
@@ -1815,7 +1815,7 @@ fn handle_outline_files_mode(
                 files_before..file_entries.len(),
             );
             tree_roots.push(root);
-            named_files.push(dir_path);
+            listed_files.insert(dir_path);
             continue;
         }
         if !metadata.is_dir() {
@@ -1849,11 +1849,21 @@ fn handle_outline_files_mode(
                 Err(response) => return response,
             }
         }
-        // A file named on its own before this folder keeps its one row.
-        let admitted = admitted_files.len();
-        admitted_files.retain(|file| !named_files.iter().any(|named| named == Path::new(file)));
-        let listed_before = admitted_files.len() < admitted;
-        discovery.files = admitted_files;
+        // A file listed for an earlier target keeps its one row, and a folder
+        // left with nothing but such files gets no row of its own.
+        let (repeated, new_files): (Vec<String>, Vec<String>) = admitted_files
+            .into_iter()
+            .partition(|file| listed_files.contains(Path::new(file)));
+        let listed_before = !repeated.is_empty();
+        if listed_before {
+            let holds_repeated = folders_holding(&repeated);
+            let holds_new = folders_holding(&new_files);
+            discovery.directories.retain(|folder| {
+                let folder = Path::new(folder);
+                holds_new.contains(folder) || !holds_repeated.contains(folder)
+            });
+        }
+        discovery.files = new_files;
         entries_examined += discovery.entries_examined;
         walk_truncated |= discovery.walk_truncated;
         collection_truncated |= discovery.collection_truncated;
@@ -1890,6 +1900,11 @@ fn handle_outline_files_mode(
             root,
             directory_nodes.len(),
             files_before..file_entries.len(),
+        );
+        listed_files.extend(
+            file_entries[files_before..]
+                .iter()
+                .map(|entry| entry.absolute_path.clone()),
         );
         if file_entries.len() == files_before && !listed_before {
             empty_targets.push(format!(
@@ -2090,6 +2105,14 @@ fn handle_outline_files_mode(
     }
     crate::context::confinement::disclose_denied(&mut response_data);
     Response::success(&req.id, response_data)
+}
+
+/// Every folder above one of `files`.
+fn folders_holding(files: &[String]) -> HashSet<&Path> {
+    files
+        .iter()
+        .flat_map(|file| Path::new(file).ancestors().skip(1))
+        .collect()
 }
 
 fn outline_files_mode_targets(req: &RawRequest) -> Result<Vec<String>, Response> {
@@ -7998,6 +8021,33 @@ macro_rules! not_parsed { () => { trait InMacro { fn never(); } } }
             outline(&["src/a.rs", "src/b.rs"]).data["message"],
             "files mode requires a directory target"
         );
+
+        // Folders that overlap list a file once as well, in the text too.
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        std::fs::write(root.join("src/sub/d.rs"), "fn d() {}\n").unwrap();
+        for targets in [
+            ["src", "src/sub", "src/sub/d.rs"],
+            ["src/sub/d.rs", "src/sub", "src"],
+            ["src/sub", "src/sub/d.rs", "src"],
+        ] {
+            let response = outline(&targets);
+            assert!(response.success, "{targets:?}: {response:?}");
+            let paths = response.data["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file["path"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                paths,
+                ["src/a.rs", "src/b.rs", "src/sub/d.rs"],
+                "{targets:?}"
+            );
+            let text = response.data["text"].as_str().unwrap();
+            assert_eq!(text.matches("d.rs").count(), 1, "{targets:?}: {text}");
+            assert_eq!(response.data["rollup_count"], 0, "{targets:?}: {text}");
+            assert!(!text.contains("0 files under"), "{targets:?}: {text}");
+        }
     }
 
     #[test]
