@@ -154,7 +154,11 @@ fn list_process_group(
     #[cfg(target_os = "linux")]
     return linux_process_group_members(pgid, describe, without_launcher);
     #[cfg(target_os = "macos")]
-    return macos_process_group_members(pgid, describe);
+    {
+        // Only Linux starts commands behind a launcher that a listing can skip.
+        let _ = without_launcher;
+        macos_process_group_members(pgid, describe)
+    }
     #[cfg(windows)]
     {
         let _ = pgid;

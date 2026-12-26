@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveSandboxEscape } from "../packages/aft-bridge/src/settings-shape.js";
-import { createSharedPoolOptions } from "../packages/opencode-plugin/src/bridge-bootstrap.js";
+import { createSharedPoolOptions, defaultBridgeBootstrapDependencies } from "../packages/opencode-plugin/src/bridge-bootstrap.js";
 import {
   ConfigRejectedError,
   loadAftConfig as loadOpenCodeAftConfig,
@@ -73,6 +73,9 @@ const openCodeProjectLoader = createSharedPoolOptions({
   getPool: () => { throw new Error("fixture must not start a pool"); },
   isProjectEnabled: () => true,
   notifyForRoot: () => {},
+  // The real move of old settings files looks in this computer's home folder,
+  // whatever the fixture sets, and would take the developer's own file away.
+  dependencies: { ...defaultBridgeBootstrapDependencies, migrateConfigLocations: () => [] },
 }).projectConfigLoader!;
 
 interface WireTier {
