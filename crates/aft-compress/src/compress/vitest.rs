@@ -3,6 +3,9 @@ use serde_json::Value;
 use crate::compress::caps::{cap_classified_blocks, ClassifiedBlock, DropClass};
 use crate::compress::generic::{dedup_consecutive, strip_ansi, GenericCompressor};
 use crate::compress::json_shape::Key;
+use crate::compress::test_reports::{
+    below_script_banner, requested_report, TestRunner, UnknownLines,
+};
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 
 pub struct VitestCompressor;
@@ -22,9 +25,9 @@ impl Compressor for VitestCompressor {
         &self,
         command: &str,
         output: &str,
-        _exit_code: Option<i64>,
+        exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_test_runner(command, output)
+        self.compress_with_output_probe(command, &OutputProbe::new(output), exit_code)
     }
 
     fn matches_output(&self, output: &str) -> bool {
@@ -55,20 +58,26 @@ impl Compressor for VitestCompressor {
         &self,
         command: &str,
         probe: &OutputProbe<'_>,
-        _exit_code: Option<i64>,
+        exit_code: Option<i64>,
     ) -> CompressionResult {
-        compress_test_runner_probed(command, probe)
+        requested_report(TestRunner::JavaScript, command, probe.output(), exit_code)
+            .unwrap_or_else(|| compress_test_runner_probed(command, probe, UnknownLines::Drop))
     }
 
     fn compress_output_probe_match(
         &self,
         probe: &OutputProbe<'_>,
-        _exit_code: Option<i64>,
+        exit_code: Option<i64>,
     ) -> CompressionResult {
+        let has_failures = probe
+            .output()
+            .lines()
+            .any(|line| is_fail_line(line.trim_start()));
+        let unknown = UnknownLines::of_wrapped_run(exit_code, has_failures);
         if looks_like_jest_output(probe.output()) {
-            compress_test_runner_probed("jest", probe)
+            compress_test_runner_probed("jest", probe, unknown)
         } else {
-            compress_test_runner_probed("vitest", probe)
+            compress_test_runner_probed("vitest", probe, unknown)
         }
     }
 }
@@ -107,11 +116,11 @@ fn looks_like_jest_json_value(value: &Value) -> bool {
     value.get("numTotalTests").is_some() && value.get("testResults").is_some()
 }
 
-fn compress_test_runner(command: &str, output: &str) -> CompressionResult {
-    compress_test_runner_probed(command, &OutputProbe::new(output))
-}
-
-fn compress_test_runner_probed(command: &str, probe: &OutputProbe<'_>) -> CompressionResult {
+fn compress_test_runner_probed(
+    command: &str,
+    probe: &OutputProbe<'_>,
+    unknown: UnknownLines,
+) -> CompressionResult {
     let output = probe.output();
     if output.trim_start().starts_with('{') {
         let report = probe.json().and_then(|value| compress_json(command, value));
@@ -121,7 +130,10 @@ fn compress_test_runner_probed(command: &str, probe: &OutputProbe<'_>) -> Compre
         return GenericCompressor::compress_output(output).into();
     }
 
-    finish(compress_text(output))
+    finish(match unknown {
+        UnknownLines::Drop => compress_text(output, unknown),
+        UnknownLines::Keep => compress_text(below_script_banner(output), unknown),
+    })
 }
 
 fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
@@ -264,7 +276,7 @@ fn first_message_lines(message: &str) -> Vec<String> {
         .collect()
 }
 
-fn compress_text(output: &str) -> CompressionResult {
+fn compress_text(output: &str, unknown: UnknownLines) -> CompressionResult {
     let lines: Vec<&str> = output.lines().collect();
     let mut blocks = Vec::new();
     let mut index = 0usize;
@@ -296,7 +308,10 @@ fn compress_text(output: &str) -> CompressionResult {
             continue;
         }
 
-        if is_pass_line(trimmed) || is_summary_line(trimmed) {
+        if is_pass_line(trimmed)
+            || is_summary_line(trimmed)
+            || unknown.keeps(line, is_passing_run_noise)
+        {
             blocks.push(ClassifiedBlock::unclassified(line.to_string()));
         }
         index += 1;
@@ -337,6 +352,15 @@ fn is_ignored_noise(trimmed: &str) -> bool {
         || trimmed.chars().all(|ch| ch == '.' || ch.is_whitespace())
 }
 
+/// Lines of an ordinary passing run that say nothing beyond its summary: the
+/// opening line and the skipped files or tests, which the summary counts.
+fn is_passing_run_noise(trimmed: &str) -> bool {
+    is_ignored_noise(trimmed)
+        || ["RUN ", "↓ ", "○ "]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn runner_name(command: &str) -> &'static str {
     if command_tokens(command).any(|token| token == "jest") {
         "jest"
@@ -366,6 +390,10 @@ fn finish(input: CompressionResult) -> CompressionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compress_test_runner(command: &str, output: &str) -> CompressionResult {
+        VitestCompressor.compress(command, output)
+    }
 
     #[test]
     fn matches_only_vitest_or_jest_tokens() {

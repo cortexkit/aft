@@ -7,7 +7,9 @@
 //!    `cargo`, `git`). These win before broad package-manager compressors.
 //! 2. **Output-shape [`Compressor`] sniffers** — inner-tool parsers that can
 //!    recognize their own private summaries even when invoked through wrappers
-//!    such as `npm test`, `make test`, or `./scripts/check.sh`.
+//!    such as `npm test`, `make test`, or `./scripts/check.sh`. Test runners
+//!    keep unknown lines of a passing run here, and a flag that asks for a
+//!    report turns them off in tier 1 (see `test_reports`).
 //! 3. **Package-manager [`Compressor`] modules** — broad head-token matchers
 //!    (`npm`, `pnpm`, `bun`) that compress unclaimed package-manager output.
 //! 4. **TOML filters** — declarative strip + truncate + cap + shortcircuit
@@ -39,6 +41,7 @@ pub mod pnpm;
 pub mod prettier;
 pub mod pytest;
 pub mod ruff;
+mod test_reports;
 pub mod toml_filter;
 pub mod tree;
 pub mod trust;
@@ -497,6 +500,14 @@ pub trait Compressor: Send + Sync {
         self.matches_output(probe.output())
     }
 
+    /// Whether `command` starts the very tool whose output
+    /// [`Self::matches_output`] recognizes. Only a package manager that is a
+    /// test runner as well needs this: its output is recognized before its
+    /// command is, and `bun test` has flags that `npm test` hides.
+    fn runs_the_tool_itself(&self, _command: &str) -> bool {
+        false
+    }
+
     /// Reuse the probe's ANSI-stripped text and lazy JSON tree for a
     /// command-selected compressor, not only for output-shape matching.
     fn compress_with_output_probe(
@@ -630,7 +641,11 @@ fn compress_with_registry_exit_code_inner(
             .filter(|c| c.specificity() == specificity)
         {
             if compressor.matches_output_probe(&output_probe) {
-                let result = compressor.compress_output_probe_match(&output_probe, exit_code);
+                let result = if compressor.runs_the_tool_itself(dispatch_cmd) {
+                    compressor.compress_with_output_probe(dispatch_cmd, &output_probe, exit_code)
+                } else {
+                    compressor.compress_output_probe_match(&output_probe, exit_code)
+                };
                 return shape_match_result(command, &output_probe, result, exit_code);
             }
         }
