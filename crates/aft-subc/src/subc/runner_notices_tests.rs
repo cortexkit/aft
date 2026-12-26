@@ -2218,6 +2218,7 @@ fn runner_notices_without_a_free_account_are_offered_until_one_is_free() {
     let _guard = DELIVERY_COUNTER_TEST.lock().unwrap();
     let task = Completion::new("bash-00000000000f0031", 0);
     let capture = test_endpoint::capture(&task.task, false);
+    capture.delivery_order(Some(true));
     let refusals = 40;
     for turn in 0..refusals {
         capture.reply(if turn % 2 == 0 {
@@ -2261,7 +2262,7 @@ fn runner_notices_without_a_free_account_are_offered_until_one_is_free() {
 
 #[test]
 fn a_finished_run_counts_as_undelivered_only_for_an_error_without_a_receipt() {
-    let bytes = |reply: serde_json::Value| serde_json::to_vec(&reply).unwrap();
+    let bytes = |reply: serde_json::Value| serde_json::to_vec(&json!({ "result": reply })).unwrap();
     let refused = bytes(json!({"state": "finished", "run_id": "r", "reason": "error"}));
     assert!(matches!(
         decode_send_reply(&refused, true),
