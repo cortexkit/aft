@@ -1241,7 +1241,6 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                     // Keep the request's configuration snapshot pinned through
                     // standalone response finalization.
                     let _request_pin = runtime.pin_config();
-                    let gates_on_validation = offloads_full_validation(&req, runtime);
                     let dispatch_result = catch_unwind(AssertUnwindSafe(|| {
                         log_ctx::with_session(session_id_for_log, || {
                             dispatch_with_pending_admission(req, runtime, &mut pending)
@@ -1258,6 +1257,7 @@ fn run(invocation: Option<cli::help::Invocation<'_>>) {
                             Some(response)
                         }
                         Ok(DispatchOutcome::Deferred(pending_response)) => {
+                            let gates_on_validation = pending_response.holds_validation_barrier();
                             match pending
                                 .register(pending_response.with_admitted_config(runtime.config()))
                             {
@@ -2359,29 +2359,6 @@ fn duplicate_request_response(id: &str) -> Response {
     )
 }
 
-/// Direct protocol commands that write through `edit::write_format_validate`
-/// and can therefore run the project type checker.
-fn is_validating_mutation_command(command: &str) -> bool {
-    matches!(
-        command,
-        "write"
-            | "edit_match"
-            | "edit_symbol"
-            | "batch"
-            | "apply_patch"
-            | "inline_symbol"
-            | "extract_function"
-            | "move_symbol"
-    )
-}
-
-/// Agent tool names (with or without the `aft_` prefix) that reach the
-/// commands above through `tool_call`.
-fn is_validating_mutation_tool(name: &str) -> bool {
-    let bare_name = name.strip_prefix("aft_").unwrap_or(name);
-    matches!(bare_name, "write" | "edit" | "apply_patch" | "refactor")
-}
-
 fn params_request_full_validation(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
@@ -2398,10 +2375,11 @@ fn params_request_full_validation(value: &serde_json::Value) -> bool {
 /// anywhere in its params (direct commands carry it at the top level,
 /// `tool_call` nests it under `arguments`).
 fn offloads_full_validation(req: &RawRequest, ctx: &AppContext) -> bool {
+    use aft_tools::command_lane_policy::{command_may_run_checker, tool_may_run_checker};
     let mutation = if req.command == "tool_call" {
-        tool_call_name(req).is_some_and(is_validating_mutation_tool)
+        tool_call_name(req).is_some_and(tool_may_run_checker)
     } else {
-        is_validating_mutation_command(&req.command)
+        command_may_run_checker(&req.command)
     };
     mutation
         && (ctx.config().validate_on_edit.as_deref() == Some("full")
@@ -2540,6 +2518,7 @@ fn offloaded_validation_pending(
             }
         }),
     )
+        .with_validation_barrier()
         // The file is already written; cancelling the checker would only hide
         // its result, so the edit is not cancellable once deferred.
         // At shutdown, wait for the checker (bounded by
@@ -4377,6 +4356,20 @@ mod deferred_semantic_search_tests {
         );
         assert!(super::offloads_full_validation(&edit_tool, &full));
         assert!(super::offloads_full_validation(&prefixed_tool, &full));
+        for name in [
+            "patch",
+            "apply_patch",
+            "aft_patch",
+            "aft_apply_patch",
+            "edit_match",
+        ] {
+            let tool = request(
+                "t",
+                "tool_call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            );
+            assert!(super::offloads_full_validation(&tool, &full), "{name}");
+        }
         assert!(super::offloads_full_validation(
             &request("t", "edit_match", serde_json::json!({})),
             &full

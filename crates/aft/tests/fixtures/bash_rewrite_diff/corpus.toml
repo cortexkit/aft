@@ -105,6 +105,72 @@ manifest = [
 ]
 
 [[rows]]
+id = "head-short-count-hashline"
+command = "head -2 lines.txt"
+route = "rewritten:head"
+basis = "bytes"
+decision_class = "dc.head.accept.v1"
+branch_ids = ["head.accept"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = true
+tagged_lines = [1, 2]
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
+id = "head-short-count-no-registration"
+command = "head -2 lines.txt"
+route = "native"
+basis = "bytes"
+branch_ids = ["head.decline"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = false
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
+id = "tail-short-count-hashline"
+command = "tail -2 lines.txt"
+route = "rewritten:tail"
+basis = "bytes"
+decision_class = "dc.tail.accept.v1"
+branch_ids = ["tail.accept"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = true
+tagged_lines = [3, 4]
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
+id = "tail-short-count-no-registration"
+command = "tail -2 lines.txt"
+route = "native"
+basis = "bytes"
+branch_ids = ["tail.decline"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = false
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
+id = "tail-start-line-hashline"
+command = "tail -n +2 lines.txt"
+route = "rewritten:tail"
+basis = "bytes"
+decision_class = "dc.tail.accept.v1"
+branch_ids = ["tail.accept"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = true
+tagged_lines = [2, 3, 4]
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
+id = "tail-start-line-no-registration"
+command = "tail -n +2 lines.txt"
+route = "native"
+basis = "bytes"
+branch_ids = ["tail.decline"]
+semantic_dimensions = ["ordering", "content-limit"]
+hashline = false
+manifest = [{ path = "lines.txt", content = "one\ntwo\nthree\nfour\n" }]
+
+[[rows]]
 id = "append-accept-once"
 command = "echo appended >> notes.txt"
 route = "rewritten:cat_append"

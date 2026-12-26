@@ -1,3 +1,4 @@
+use aft_base::managed_lsp as managed;
 use aft_base::network_share::look;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -270,13 +271,13 @@ impl ServerKind {
 
     pub fn id_str(&self) -> &str {
         match self {
-            Self::TypeScript(_) => "typescript",
+            Self::TypeScript(_) => managed::TYPESCRIPT.id,
             Self::TypeScriptNative(_) => "typescript-native",
-            Self::Python => "python",
+            Self::Python => managed::PYTHON.id,
             Self::Rust => "rust",
             Self::Go => "go",
-            Self::Bash => "bash",
-            Self::Yaml => "yaml",
+            Self::Bash => managed::BASH.id,
+            Self::Yaml => managed::YAML.id,
             Self::Ty => "ty",
             // Pattern A
             Self::Clojure => "clojure-lsp",
@@ -289,28 +290,28 @@ impl ServerKind {
             Self::Julia => "julials",
             Self::Nixd => "nixd",
             Self::OcamlLsp => "ocaml-lsp",
-            Self::PhpIntelephense => "php-intelephense",
+            Self::PhpIntelephense => managed::PHP.id,
             Self::RubyLsp => "ruby-lsp",
             Self::SourceKit => "sourcekit-lsp",
             Self::CSharp => "csharp",
             Self::Razor => "razor",
             Self::SlangServer => "slang-server",
             // Pattern C
-            Self::Clangd => "clangd",
-            Self::LuaLs => "lua-ls",
-            Self::Zls => "zls",
-            Self::Tinymist => "tinymist",
+            Self::Clangd => managed::CLANGD.id,
+            Self::LuaLs => managed::LUA.id,
+            Self::Zls => managed::ZLS.id,
+            Self::Tinymist => managed::TINYMIST.id,
             Self::KotlinLs => "kotlin-ls",
-            Self::Texlab => "texlab",
+            Self::Texlab => managed::TEXLAB.id,
             Self::Oxlint => "oxlint",
             Self::TerraformLs => "terraform",
             // Pattern B/D
-            Self::Vue => "vue",
-            Self::Astro => "astro",
+            Self::Vue => managed::VUE.id,
+            Self::Astro => managed::ASTRO.id,
             Self::Prisma => "prisma",
-            Self::Biome => "biome",
-            Self::Svelte => "svelte",
-            Self::Dockerfile => "dockerfile",
+            Self::Biome => managed::BIOME.id,
+            Self::Svelte => managed::SVELTE.id,
+            Self::Dockerfile => managed::DOCKERFILE.id,
             Self::Custom(id) => id.as_ref(),
         }
     }
@@ -589,7 +590,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::TypeScript(None),
             "TypeScript Language Server",
-            &["ts", "tsx", "js", "jsx", "mjs", "cjs"],
+            managed::TYPESCRIPT.extensions,
             "typescript-language-server",
             &["--stdio"],
             &["tsconfig.json", "jsconfig.json", "package.json"],
@@ -597,7 +598,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server_with_priority_roots(
             ServerKind::Python,
             "Pyright",
-            &["py", "pyi"],
+            managed::PYTHON.extensions,
             "pyright-langserver",
             &["--stdio"],
             &[
@@ -639,7 +640,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Bash,
             "bash-language-server",
-            &["sh", "bash", "zsh"],
+            managed::BASH.extensions,
             "bash-language-server",
             &["start"],
             &["package.json", ".git"],
@@ -647,7 +648,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Yaml,
             "yaml-language-server",
-            &["yaml", "yml"],
+            managed::YAML.extensions,
             "yaml-language-server",
             &["--stdio"],
             &["package.json", ".git"],
@@ -768,7 +769,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::PhpIntelephense,
             "Intelephense",
-            &["php"],
+            managed::PHP.extensions,
             "intelephense",
             &["--stdio"],
             &["composer.json", "composer.lock", ".php-version"],
@@ -818,9 +819,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Clangd,
             "clangd",
-            &[
-                "c", "cpp", "cc", "cxx", "c++", "h", "hpp", "hh", "hxx", "h++",
-            ],
+            managed::CLANGD.extensions,
             "clangd",
             &[],
             &["compile_commands.json", "compile_flags.txt", ".clangd"],
@@ -828,7 +827,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::LuaLs,
             "lua-language-server",
-            &["lua"],
+            managed::LUA.extensions,
             "lua-language-server",
             &[],
             &[".luarc.json", ".luarc.jsonc", ".stylua.toml", "stylua.toml"],
@@ -836,7 +835,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Zls,
             "zls",
-            &["zig", "zon"],
+            managed::ZLS.extensions,
             "zls",
             &[],
             &["build.zig"],
@@ -844,7 +843,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Tinymist,
             "tinymist",
-            &["typ", "typc"],
+            managed::TINYMIST.extensions,
             "tinymist",
             &[],
             &["typst.toml"],
@@ -860,7 +859,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Texlab,
             "texlab",
-            &["tex", "bib"],
+            managed::TEXLAB.extensions,
             "texlab",
             &[],
             &[".latexmkrc", "latexmkrc", ".texlabroot", "texlabroot"],
@@ -898,7 +897,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Vue,
             "Vue Language Server",
-            &["vue"],
+            managed::VUE.extensions,
             "vue-language-server",
             &["--stdio"],
             &[
@@ -912,7 +911,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Astro,
             "Astro Language Server",
-            &["astro"],
+            managed::ASTRO.extensions,
             "astro-ls",
             &["--stdio"],
             &[
@@ -948,9 +947,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             ..builtin_server(
                 ServerKind::Biome,
                 "Biome",
-                &[
-                    "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "json", "jsonc",
-                ],
+                managed::BIOME.extensions,
                 "biome",
                 &["lsp-proxy"],
                 &["biome.json", "biome.jsonc"],
@@ -959,7 +956,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
         builtin_server(
             ServerKind::Svelte,
             "Svelte Language Server",
-            &["svelte"],
+            managed::SVELTE.extensions,
             "svelteserver",
             &["--stdio"],
             &[
@@ -978,7 +975,7 @@ pub fn builtin_servers() -> Vec<ServerDef> {
             // Dockerfiles by extension `.dockerfile`. Plain `Dockerfile`
             // files won't auto-trigger LSP — acknowledged limitation; can
             // be revisited if users complain.
-            &["dockerfile"],
+            managed::DOCKERFILE.extensions,
             "docker-langserver",
             &["--stdio"],
             &["Dockerfile", "dockerfile", ".dockerignore"],

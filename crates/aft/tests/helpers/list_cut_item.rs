@@ -1,20 +1,17 @@
-pub(crate) fn contains_cut_primitive(line: &str, primitive: &str) -> bool {
-    if primitive == ".take(" {
+pub(crate) fn cut_primitive_count(line: &str, primitive: &str) -> usize {
+    line.match_indices(primitive)
         // Option::take() moves a value; Iterator::take(n) limits rows.
-        return line
-            .match_indices(primitive)
-            .any(|(index, _)| !line[index..].starts_with(".take()"));
-    }
-    line.contains(primitive)
+        .filter(|(index, _)| primitive != ".take(" || !line[*index..].starts_with(".take()"))
+        .count()
 }
 
 #[test]
 fn option_take_is_not_a_cut_and_does_not_hide_iterator_take() {
-    assert!(!contains_cut_primitive("value: opt.take(),", ".take("));
-    assert!(contains_cut_primitive(
-        "let rows = opt.take()?.iter().take(5);",
-        ".take("
-    ));
+    assert_eq!(cut_primitive_count("value: opt.take(),", ".take("), 0);
+    assert_eq!(
+        cut_primitive_count("let rows = opt.take()?.iter().take(5).take(4);", ".take("),
+        2
+    );
 }
 
 pub(crate) fn extract_item_name(line: &str) -> Option<String> {
