@@ -312,11 +312,11 @@ export class AftRpcClient {
     const redirect = redirectTargets.get(this.directory);
     if (redirect) {
       const target = new AftRpcClient(this.storageDir, redirect);
-      const [info] = await target.resolvePortInfos(signal);
+      const [info] = await target.resolvePortInfos(signal, true);
       if (info) return { port: info.port, token: info.token };
       // Redirect target gone (process exited) — fall through to own ports.
     }
-    const [info] = await this.resolvePortInfos(signal);
+    const [info] = await this.resolvePortInfos(signal, true);
     if (!info) return null;
     return { port: info.port, token: info.token };
   }
@@ -325,8 +325,10 @@ export class AftRpcClient {
    * Discover all live RPC port files for this project. Tries the per-instance
    * directory first (v0.28.2+), then the single legacy `port` file (older
    * plugin versions in mixed deployments) as the final fallback candidate.
+   * `firstOnly` stops at the first healthy server, the newest one, so older
+   * servers that don't answer cannot hold up a caller that needs only one.
    */
-  private async resolvePortInfos(signal?: AbortSignal): Promise<PortInfo[]> {
+  private async resolvePortInfos(signal?: AbortSignal, firstOnly = false): Promise<PortInfo[]> {
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       throwIfAborted(signal);
       const infos = this.readAllPortFiles();
@@ -337,6 +339,7 @@ export class AftRpcClient {
           if (await this.healthCheck(info.port, info.pid, signal)) {
             this.clearPortFailure(info);
             alive.push(info);
+            if (firstOnly) break;
           } else {
             this.recordPortFailure(info);
           }
