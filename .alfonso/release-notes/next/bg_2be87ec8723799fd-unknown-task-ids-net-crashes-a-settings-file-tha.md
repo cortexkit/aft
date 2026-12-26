@@ -1,0 +1,1 @@
+- **A task ID that doesn't exist no longer keeps an idle session open.** When an agent stopped, wrote to, waited for or watched a background task under a wrong ID, OpenCode and Pi held the connection of that chat until they were closed.
