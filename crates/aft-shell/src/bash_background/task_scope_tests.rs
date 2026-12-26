@@ -195,9 +195,15 @@ fn task_scope_module_helper() {
         .ok()
         .map(|value| value.parse::<u64>().unwrap());
     let registry = BgTaskRegistry::default();
-    let id = scope_spawn(
+    let plan = if root.join("sandboxed").exists() {
+        super::scope_start_tests::sandboxed_plan(&root)
+    } else {
+        SpawnPlan::Unsandboxed
+    };
+    let id = scope_spawn_with_plan(
         &registry,
         &root,
+        plan,
         "echo before; while [ ! -e release ]; do sleep .02; done; echo after; exit 7",
         super::super::HardKill::After(Duration::from_secs(120)),
         cap,
@@ -213,8 +219,17 @@ fn task_scope_module_helper() {
 #[ignore = "requires a systemd user manager"]
 fn task_scope_survives_module_cgroup_kill() {
     require_manager();
-    for (cap, downtime_exit) in [(None, false), (Some(64), false), (None, true)] {
+    for (cap, downtime_exit, sandboxed) in [
+        (None, false, false),
+        (Some(64), false, false),
+        (None, true, false),
+        (None, false, true),
+        (Some(64), true, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
+        if sandboxed {
+            std::fs::write(root.path().join("sandboxed"), "").unwrap();
+        }
         if let Some(cap) = cap {
             std::fs::write(root.path().join("cap"), cap.to_string()).unwrap();
         }

@@ -555,6 +555,8 @@ type LaunchReport = std::convert::Infallible;
 #[cfg(unix)]
 mod launcher_argv;
 #[cfg(unix)]
+pub(crate) use launcher_argv::detached_command_for_plan;
+#[cfg(unix)]
 use launcher_argv::{launcher_argv, LauncherWireMode};
 #[cfg(unix)]
 pub(crate) mod local_launch;
@@ -4858,32 +4860,6 @@ pub(crate) fn with_spawn_plan_for_test<R>(plan: SpawnPlan, run: impl FnOnce() ->
 mod marker_fds;
 #[cfg(unix)]
 pub(crate) use marker_fds::*;
-
-/// Build a detached `Command` while enforcing the required launch plan.
-///
-/// Windows detached spawns route through the shell-candidate ladder, which
-/// enforces the plan inline, so this helper is Unix-only.
-#[cfg(unix)]
-pub(crate) fn detached_command_for_plan(
-    plan: &SpawnPlan,
-    program: &OsStr,
-    args: &[OsString],
-    task_marker: &Path,
-    exit_fd: RawFd,
-    failure_fd: RawFd,
-) -> Result<(Command, Option<LaunchReport>), String> {
-    let (program, args, report) = command_argv_for_plan(
-        plan,
-        program,
-        args,
-        task_marker,
-        Some((exit_fd, failure_fd)),
-    )?;
-    // Session setup requires pre_exec, so execvp can resolve the final child PATH.
-    let mut command = crate::effective_path::new_command(program).build_unresolved();
-    command.args(args);
-    Ok((command, report))
-}
 
 #[cfg(unix)]
 pub(crate) fn spawn_detached_for_plan(

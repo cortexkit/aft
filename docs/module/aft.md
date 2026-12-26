@@ -659,7 +659,7 @@ A CortexKit safety level sets these AFT settings:
 
 ### `/bash/linux_scope`
 
-**Linux command scopes.** On Linux, group each shell command's processes so AFT can limit and stop them together. It needs systemd. Commands in a sandbox and interactive commands don't use it. Commands in such a group can keep running while AFT restarts.
+**Linux command scopes.** On Linux, group each shell command's processes so AFT can limit and stop them together. It needs systemd. Interactive commands in a sandbox don't use it. Commands in such a group can keep running while AFT restarts.
 
 - **Values:** `true` or `false`
 - **Default:** `true`

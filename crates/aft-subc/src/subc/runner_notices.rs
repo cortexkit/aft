@@ -17,7 +17,7 @@ use crate::bash_background::TaskIdentityAuth;
 use aft_engine::test_bridge::bash_remote::QUEUE_CAPACITY;
 use cortexkit_role_llm_runner::{
     delivery_order::{render, template_digest, DeliveryOrder, Mode, TemplateUse},
-    send::{states, SendReply, SendRequest},
+    send::{states, DeliveredAs, SendReply, SendRequest},
     send_status::SendStatusRequest,
 };
 use subc_client_rs::{CallError, CallOptions, CloseRouteOptions, ConsumerOptions, SubcConsumer};
@@ -1697,7 +1697,16 @@ async fn check_send(
         envelope(request)
     };
     match call(path, address, bytes).await {
-        Ok(bytes) => decode_send_reply(&bytes, tracks_delivery_receipt(request, delivery_order)),
+        Ok(bytes) => {
+            let (outcome, ack) = decode_send_reply_with_ack(
+                &bytes,
+                tracks_delivery_receipt(request, delivery_order),
+            );
+            if let Some(ack) = ack {
+                log::info!("runner notice {} settled: {ack:?}", request.send_id);
+            }
+            outcome
+        }
         Err(outcome) => outcome,
     }
 }
@@ -1735,6 +1744,7 @@ fn decode_send_reply(bytes: &[u8], receipt_semantics: bool) -> Outcome {
     decode_send_reply_with_ack(bytes, receipt_semantics).0
 }
 
+#[derive(Debug)]
 enum SendAck {
     Delivered,
     Finished,
@@ -1759,7 +1769,11 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
             // a future state) does not prove ordered notice delivery: without a
             // receipt, both first and later replies need follow-up. Legacy sends
             // never get receipts, so only explicit pending keeps them followed.
-            let ack = if reply.delivered.is_some() {
+            // Only `step`, `turn` and `unknown` are final. After any other
+            // word the runner can still answer differently.
+            let receipt = reply.delivered.as_ref().map(|receipt| receipt.r#as());
+            let undelivered = matches!(receipt, Some(DeliveredAs::Pending | DeliveredAs::Other(_)));
+            let ack = if receipt.is_some() && !undelivered {
                 Some(SendAck::Delivered)
             } else {
                 match reply.state.as_str() {
@@ -1770,7 +1784,7 @@ fn decode_send_reply_with_ack(bytes: &[u8], receipt_semantics: bool) -> (Outcome
                     _ => None,
                 }
             };
-            if ack.is_none() && (receipt_semantics || reply.state == "pending") {
+            if ack.is_none() && (receipt_semantics || undelivered || reply.state == "pending") {
                 (Outcome::Pending, None)
             } else {
                 (Outcome::Accepted, ack)

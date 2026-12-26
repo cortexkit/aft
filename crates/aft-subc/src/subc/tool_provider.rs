@@ -4161,13 +4161,20 @@ impl LedgerEdge {
                         // The shell still owns the durable result. For a call
                         // that already got a held reply, its task write must
                         // still settle the ledger, but no frame goes out again.
+                        // A call that is answered here is told that a notice
+                        // follows, so that is saved before the reply leaves.
+                        let notice_session = outgoing
+                            .bash_drain_notice_session
+                            .take()
+                            .filter(|_| !already_detached);
                         let ticket = order.reserve(route);
                         let rx = executor.submit_async(
                             root,
                             Lane::Mutating,
                             "ledger-detach".into(),
                             Box::new(move |ctx| {
-                                let (saved, task) = detach_shell_row(ctx, &key);
+                                let (saved, task) =
+                                    detach_shell_row(ctx, &key, notice_session.as_deref());
                                 Response::success(
                                     "ledger-detach",
                                     json!({"saved": saved, "task": task}),
@@ -4379,9 +4386,14 @@ fn publish_call_display(
     }
 }
 
+/// Leave the call's result to its task. `notice_session` is the session whose
+/// reply promises a completion notice: the command then becomes a background
+/// task here, because AFT may stop as soon as the reply is out, and a task
+/// saved as foreground owes nobody a notice after the restart.
 fn detach_shell_row(
     ctx: &crate::context::AppContext,
     key: &crate::db::call_ledger::Key,
+    notice_session: Option<&str>,
 ) -> (bool, Option<String>) {
     let (saved, task) = ctx.db().and_then(|db| {
         let conn = db.lock().ok()?;
@@ -4399,6 +4411,11 @@ fn detach_shell_row(
         Some((saved, task))
     }).unwrap_or_default();
     if let Some(task) = task.as_deref() {
+        if let Some(session) = notice_session.filter(|_| saved) {
+            if let Err(error) = ctx.bash_background().promote(task, session) {
+                log::warn!("completion notice of detached task {task} was not saved: {error}");
+            }
+        }
         ctx.bash_background()
             .capture_display_reply(&json!({"task_id":task,"status":"running"}));
         super::rich_ui::display::reply(key, true, false, Some("running"));

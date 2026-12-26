@@ -1,5 +1,6 @@
 use super::{
-    LaunchReport, OsStr, OsString, Path, PreparedTask, RawFd, SandboxMode, SandboxProfile,
+    command_argv_for_plan, Command, LaunchReport, OsStr, OsString, Path, PathBuf, PreparedTask,
+    RawFd, SandboxMode, SandboxProfile, SpawnPlan,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,4 +115,32 @@ exit "$code""#,
     wrapped.extend([OsString::from("--"), program.to_os_string()]);
     wrapped.extend_from_slice(args);
     Ok((OsString::from("/bin/sh"), wrapped, report))
+}
+
+/// Build a detached `Command` while enforcing the required launch plan.
+/// `around` may put another program in front of the plan's launcher.
+///
+/// Windows detached spawns route through the shell-candidate ladder, which
+/// enforces the plan inline, so this helper is Unix-only.
+pub(crate) fn detached_command_for_plan(
+    plan: &SpawnPlan,
+    program: &OsStr,
+    args: &[OsString],
+    task_marker: &Path,
+    exit_fd: RawFd,
+    failure_fd: RawFd,
+    around: impl FnOnce(PathBuf, Vec<OsString>) -> (PathBuf, Vec<OsString>),
+) -> Result<(Command, Option<LaunchReport>), String> {
+    let (program, args, report) = command_argv_for_plan(
+        plan,
+        program,
+        args,
+        task_marker,
+        Some((exit_fd, failure_fd)),
+    )?;
+    let (program, args) = around(program.into(), args);
+    // Session setup requires pre_exec, so execvp can resolve the final child PATH.
+    let mut command = crate::effective_path::new_command(program).build_unresolved();
+    command.args(args);
+    Ok((command, report))
 }

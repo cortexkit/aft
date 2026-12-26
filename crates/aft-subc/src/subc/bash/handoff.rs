@@ -5,7 +5,7 @@ use crate::bash_background::registry::BashDrainReplyState;
 
 /// A tool-provider call ends successfully when AFT takes over delivery of
 /// the running command's completion. Bridge clients still read `detached`.
-pub(super) fn build_drain_detach_reply(
+pub(in crate::subc) fn build_drain_detach_reply(
     target: &drain::BashDetachTarget,
     identity: &RouteIdentity,
     route: RouteChannel,
@@ -33,6 +33,7 @@ pub(super) fn build_drain_detach_reply(
         build_detached_frame(target, route.channel, route.epoch, corr)?.into()
     };
     reply.bash_drain_detach = true;
+    reply.bash_drain_notice_session = (!target.run_scoped).then(|| target.session_id.clone());
     Ok(reply)
 }
 

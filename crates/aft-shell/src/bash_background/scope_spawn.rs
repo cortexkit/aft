@@ -131,20 +131,22 @@ pub(super) fn spawn_detached_child(
                 .into_os_string(),
         ]);
         let manager_session = scope.map(|_| ManagerSession::for_plan(spawn_plan, env));
-        let (executable, args) = match (scope, &manager_session) {
-            (Some(scope), Some(session)) => {
-                let (program, args) = session.with_command_environment(&base_executable, base_args);
-                scope.argv(&program, &args)
-            }
-            _ => (base_executable, base_args),
-        };
+        // `systemd-run` goes around the sandbox launcher: it needs the user's
+        // session bus, which a sandboxed command must not reach.
         let (mut child_command, report) = crate::sandbox_spawn::detached_command_for_plan(
             spawn_plan,
-            executable.as_os_str(),
-            &args,
+            base_executable.as_os_str(),
+            &base_args,
             &paths.json,
             crate::sandbox_spawn::CHILD_EXIT_FD,
             crate::sandbox_spawn::CHILD_FAILURE_FD,
+            |program, args| match (scope, &manager_session) {
+                (Some(scope), Some(session)) => {
+                    let (program, args) = session.with_command_environment(&program, args);
+                    scope.argv(&program, &args)
+                }
+                _ => (program, args),
+            },
         )?;
         io_handles.launch_report = report;
         child_command.current_dir(workdir);

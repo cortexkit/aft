@@ -537,11 +537,7 @@ impl BgTaskRegistry {
         let mut scope = self
             .inner
             .task_scopes
-            .policy(
-                linux_scope && !host_sudo,
-                None,
-                spawn_plan.is_native_launcher(),
-            )
+            .policy(linux_scope && !host_sudo, None)
             .map(|policy| {
                 self.inner.task_scopes.prepare(
                     policy,
@@ -1124,7 +1120,10 @@ impl BgTaskRegistry {
         let mut scope = self
             .inner
             .task_scopes
-            .policy(linux_scope, None, spawn_plan.is_native_launcher())
+            // AFT holds the controlling end of the terminal, so a terminal
+            // command ends with AFT, and a scope can't carry a sandboxed one
+            // over a restart.
+            .policy(linux_scope && !spawn_plan.is_native_launcher(), None)
             .map(|policy| {
                 let root = super::super::persistence::task_store_root(&paths.session_dir)
                     .ok_or("task store root is unavailable")?;

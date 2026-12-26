@@ -24,7 +24,7 @@ mod handoff;
 mod held_wait;
 mod wait_limit;
 pub(super) use self::finished_reply::deliver_bash_completion;
-use self::handoff::build_drain_detach_reply;
+pub(super) use self::handoff::build_drain_detach_reply;
 use self::held_wait::{
     foreground_bash_poll_interval, observe_deferred_bash_wait, DeferredWaitObservation,
 };
@@ -1103,6 +1103,15 @@ fn detach_held_bash_sync(target: drain::BashDetachTarget, cancelled: bool) -> bo
         // A run's carrier can reconnect without ending the run. Leave its
         // process alive until the daemon's scope.describe response confirms the run ended; the
         // command's normal hard timeout still applies while confirmation waits.
+    } else if !cancelled
+        && target
+            .registry
+            .notice_metadata(&target.task_id)
+            .is_some_and(|task| task.notify_on_completion)
+    {
+        // Saving the call's detach already made it a background task, before
+        // the reply left. Doing that again could mark a notice that was
+        // delivered since as undelivered.
     } else if let Err(error) = target.registry.promote(&target.task_id, &target.session_id) {
         // Runs on a shared blocking-pool thread; tag with the task's session.
         crate::log_ctx::with_session(Some(target.session_id.clone()), || {
