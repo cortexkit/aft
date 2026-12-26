@@ -23,6 +23,7 @@ impl LspManager {
         root: &Path,
         config: &Config,
         folders: &[PathBuf],
+        excluded: Option<&Path>,
     ) -> Result<PathBuf, LspError> {
         if let Some(path) = self.binary_overrides.get(&def.kind).or_else(|| {
             matches!(def.kind, ServerKind::TypeScript(_))
@@ -30,7 +31,7 @@ impl LspManager {
                 .flatten()
         }) {
             if path.exists() {
-                return Ok(path.clone());
+                return confined_start::outside(excluded, &def.binary, path.clone());
             }
             return Err(LspError::NotFound(format!(
                 "override binary for {:?} not found: {}",
@@ -41,7 +42,7 @@ impl LspManager {
 
         if let Some(path) = env_binary_override(&def.kind) {
             if path.exists() {
-                return Ok(path);
+                return confined_start::outside(excluded, &def.binary, path);
             }
             return Err(LspError::NotFound(format!(
                 "environment override binary for {:?} not found: {}",
@@ -50,7 +51,18 @@ impl LspManager {
             )));
         }
 
-        resolve_server_binary(def, Some(root), config, folders).ok_or_else(|| binary_not_found(def))
+        if let Some(folder) = excluded {
+            let allowed = |path: &Path| !crate::lsp::server_start::lies_in(path, folder);
+            if let Some(path) =
+                resolve_server_binary_where(def, Some(root), config, folders, &allowed)
+            {
+                return Ok(path);
+            }
+        }
+        // Only a program inside the excluded folder gets here with one.
+        resolve_server_binary(def, Some(root), config, folders)
+            .ok_or_else(|| binary_not_found(def))
+            .and_then(|path| confined_start::outside(excluded, &def.binary, path))
     }
 
     pub(super) fn resolve_path_first(
@@ -58,12 +70,17 @@ impl LspManager {
         def: &ServerDef,
         config: &Config,
         folders: &[PathBuf],
+        excluded: Option<&Path>,
     ) -> Result<(PathBuf, Option<PathStart>), LspError> {
-        if let Some(local) = project_lsp_binary(&def.binary, config.project_root.as_deref()) {
+        let allowed = |path: &Path| {
+            !excluded.is_some_and(|folder| crate::lsp::server_start::lies_in(path, folder))
+        };
+        let project_root = config.project_root.as_deref();
+        if let Some(local) = project_lsp_binary(&def.binary, project_root, &allowed) {
             return Ok((local, None));
         }
-        let managed = managed_lsp_binary(&def.binary, folders);
-        if let Some(path) = path_lsp_binary(&def.binary) {
+        let managed = managed_lsp_binary(&def.binary, folders, &allowed);
+        if let Some(path) = path_lsp_binary(&def.binary).filter(|path| allowed(path)) {
             if let Some(program) = PathProgram::read(path.clone()) {
                 if self.installer.failed_path_program(&def.binary).as_ref() != Some(&program) {
                     let fallback = managed.filter(|binary| *binary != path).map(|binary| {
@@ -85,9 +102,19 @@ impl LspManager {
                 return Ok((path, None));
             }
         }
-        managed
-            .map(|binary| (binary, None))
-            .ok_or_else(|| binary_not_found(def))
+        if let Some(binary) = managed {
+            return Ok((binary, None));
+        }
+        // What is left with an excluded folder lies inside it.
+        match project_lsp_binary(&def.binary, project_root, &|_| true)
+            .or_else(|| path_lsp_binary(&def.binary))
+            .filter(|_| excluded.is_some())
+        {
+            Some(path) => {
+                confined_start::outside(excluded, &def.binary, path).map(|path| (path, None))
+            }
+            None => Err(binary_not_found(def)),
+        }
     }
 
     pub(super) fn failed_path_program_changed(
@@ -146,7 +173,9 @@ impl PreparedSpawn {
                 ..
             }
         );
-        if !too_slow {
+        // A worker's sandbox may be why it failed. The same program can work
+        // for the person.
+        if !too_slow && self.confined.is_none() {
             path.installer
                 .record_path_failure(&self.binary_name, path.program);
         }
@@ -229,7 +258,14 @@ mod tests {
             let file = root.join("example");
             let try_spawn = |manager: &mut LspManager, snapshot: &InstallerSnapshot| {
                 manager
-                    .prepare_spawn_with_installer(&def, root, &file, &config, snapshot)
+                    .prepare_spawn_with_installer(
+                        &def,
+                        root,
+                        &file,
+                        &config,
+                        snapshot,
+                        ServerStart::Person,
+                    )
                     .unwrap()
             };
             let prepared = try_spawn(&mut manager, &snapshot);

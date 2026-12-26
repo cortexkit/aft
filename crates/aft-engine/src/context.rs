@@ -2433,6 +2433,7 @@ pub use lsp_applicability::{ProjectApplicabilityHold, ProjectWatcherStart};
 mod post_edit_diagnostics;
 mod revoke_policy;
 mod route_lifetime;
+mod worker_server_sandbox;
 pub use route_lifetime::MeaningOpenerGuard;
 #[path = "context/runtime_handles.rs"]
 mod runtime_handles;
@@ -2449,12 +2450,7 @@ impl AppContext {
     }
 
     pub(crate) fn status_completion_notifier(&self) -> Arc<dyn Fn() + Send + Sync> {
-        let context = self
-            .status_emitter
-            .context
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
+        let context = self.weak_handle();
         Arc::new(move || {
             if let Some(context) = context.upgrade() {
                 context.signal_status_changed();

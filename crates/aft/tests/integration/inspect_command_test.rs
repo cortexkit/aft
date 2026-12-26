@@ -2293,7 +2293,7 @@ fn rust_worker_inspect_is_partial_and_never_invokes_cargo_on_path() {
     );
 }
 
-#[path = "inspect_command_test/slot_reuse.rs"]
+mod server_start_callers;
 mod slot_reuse;
 #[path = "inspect_command_test/worker_capacity.rs"]
 mod worker_capacity;

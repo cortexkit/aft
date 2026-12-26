@@ -1383,6 +1383,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             .capped(deadline.terminal_at),
     );
     let judged = crate::context::confinement::judged_call();
+    let server_caller = crate::lsp::server_start::current();
     let reply_names = crate::host_tool_names::ReplyToolNames::current();
     std::thread::Builder::new()
         .name("aft-inspect-request".into())
@@ -1394,6 +1395,7 @@ pub(crate) fn handle_inspect_deferred_with_clock(
             let _io = crate::bounded_io::enter(io_budget);
             let _read_deny = crate::context::confinement::carry_read_deny(read_deny);
             let _judged = crate::context::confinement::carry_judged_call(judged);
+            let _server_caller = crate::lsp::server_start::enter(server_caller);
             let _ask_route = ask_route.install();
             let _grant_scope = crate::access_policy::scope_guard(grant_scope);
             let _config_pin = ctx.pin_config_to(admitted_config);
@@ -2546,7 +2548,8 @@ fn diagnostics_unknown_causes(diagnostics: &Value) -> Option<Vec<InspectIncomple
                         | crate::inspect::diagnostics_category::EXCLUDED_BY_TSCONFIG_REASON_CODE
                         | OUTSIDE_PROJECT_REASON_CODE
                 )
-            );
+            ) && crate::lsp::server_start::rights_gap(reason)
+                .is_none_or(|gap| gap.retryable);
             let files = if uncovered {
                 1
             } else {

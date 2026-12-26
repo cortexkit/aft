@@ -1747,6 +1747,8 @@ pub(super) async fn handle_tool_call_with_capabilities(
                 access_grants::scope_grants_denial(&identity_for_run),
             );
             let _head = call_policy::head_scope_guard(&identity_for_run, bind_trust);
+            let _server_caller =
+                call_policy::server_caller_guard(ctx, &identity_for_run, bind_trust);
             let _settings_notes =
                 settings::record_settings_edits(ctx, &identity_for_run, bind_trust);
             let _ask_route = crate::access_policy::ask_route_guard(Some(fork_call::ask_route(

@@ -14,6 +14,7 @@ use aft_base::network_share::{join_from_file, look};
 use serde::{Deserialize, Serialize};
 
 use super::diagnostics::{DiagnosticSeverity, StoredDiagnostic};
+use super::server_start::{confined_lookup, ServerSandbox};
 
 mod inputs;
 use inputs::{CachedFacts, SourceInputs, UnresolvedInput};
@@ -609,13 +610,25 @@ fn version(
     args: &[&str],
     root: &Path,
     env: &HashMap<String, String>,
+    sandbox: Option<&dyn ServerSandbox>,
     deadline: Instant,
 ) -> Option<String> {
     expired(deadline)?;
-    let mut child = Command::new(binary)
-        .args(args)
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let (mut command, _lease) = match confined_lookup(sandbox, binary.as_os_str(), &args, env) {
+        Ok(Some(launch)) => (launch.command, Some(launch.lease)),
+        Ok(None) => {
+            let mut command = Command::new(binary);
+            command.args(&args).envs(env);
+            (command, None)
+        }
+        Err(error) => {
+            crate::slog_warn!("Rust input lookup skipped: {error}");
+            return None;
+        }
+    };
+    let mut child = command
         .current_dir(root)
-        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -659,6 +672,9 @@ pub(crate) struct Runtime {
     pub(crate) env: HashMap<String, String>,
     pub(crate) options: Option<serde_json::Value>,
     pub(crate) launch_env: Option<BTreeMap<String, String>>,
+    /// The worker's sandbox when a worker started the analyzer. AFT's own
+    /// check and its lookups run project code just as the analyzer does.
+    pub(crate) sandbox: Option<Arc<dyn ServerSandbox>>,
     #[cfg(test)]
     pub(crate) validation_gate: Option<(
         crossbeam_channel::Sender<()>,
@@ -733,7 +749,13 @@ impl Runtime {
         for (key, value) in crate::effective_path::environment() {
             env.insert(key.into_string().ok()?, value.into_string().ok()?);
         }
-        env.extend(self.env.clone());
+        env.extend(self.configured_env());
+        Some(env)
+    }
+
+    /// The variables from the settings, without AFT's own environment.
+    fn configured_env(&self) -> HashMap<String, String> {
+        let mut env = self.env.clone();
         for pointer in ["/cargo/extraEnv", "/check/extraEnv"] {
             if let Some(extra) = self
                 .options
@@ -748,7 +770,7 @@ impl Runtime {
                 }
             }
         }
-        Some(env)
+        env
     }
 
     fn hash(&self, root: &Path, deadline: Instant) -> Option<String> {
@@ -782,8 +804,16 @@ impl Runtime {
             .get("RUSTC")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("rustc"));
-        let rustc_version = version(&rustc, &["-vV"], root, &self.env, deadline)?;
-        let analyzer_version = version(&self.binary, &["--version"], root, &self.env, deadline)?;
+        let sandbox = self.sandbox.as_deref();
+        let rustc_version = version(&rustc, &["-vV"], root, &self.env, sandbox, deadline)?;
+        let analyzer_version = version(
+            &self.binary,
+            &["--version"],
+            root,
+            &self.env,
+            sandbox,
+            deadline,
+        )?;
         Some(
             blake3::hash(
                 &serde_json::to_vec(&(
@@ -1645,12 +1675,27 @@ impl CompletedRustCheck {
             .get("CARGO")
             .map(String::as_str)
             .unwrap_or("cargo");
-        let mut command = crate::effective_path::new_command(binary)
-            .envs(&self.runtime.effective_env().unwrap_or_default())
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .build();
+        let mut configured = self.runtime.configured_env();
+        configured.insert("GIT_OPTIONAL_LOCKS".into(), "0".into());
+        let confined = confined_lookup(
+            self.runtime.sandbox.as_deref(),
+            std::ffi::OsStr::new(binary),
+            args,
+            &configured,
+        )
+        .map_err(|error| format!("{inspect}: cargo check could not start: {error}"))?;
+        let (mut command, _lease) = match confined {
+            Some(launch) => (launch.command, Some(launch.lease)),
+            None => {
+                let mut command = crate::effective_path::new_command(binary)
+                    .envs(&self.runtime.effective_env().unwrap_or_default())
+                    .env("GIT_OPTIONAL_LOCKS", "0")
+                    .build();
+                command.args(args);
+                (command, None)
+            }
+        };
         command
-            .args(args)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2343,6 +2388,7 @@ mod tests {
             env: HashMap::new(),
             options: None,
             launch_env: None,
+            sandbox: None,
             validation_gate: None,
         };
         let mut cache =
@@ -2470,6 +2516,7 @@ mod tests {
                 env: HashMap::new(),
                 options: Some(serde_json::json!({section: {"extraEnv": extra}})),
                 launch_env: None,
+                sandbox: None,
                 validation_gate: None,
             }
         };
@@ -3104,6 +3151,7 @@ mod tests {
             env: HashMap::new(),
             options: Some(serde_json::json!({"checkOnSave": false, "cargo": {"targetDir": true}})),
             launch_env: None,
+            sandbox: None,
             validation_gate: None,
         };
         let mut check =
@@ -3863,6 +3911,7 @@ mod tests {
                 serde_json::json!({"cargo":{"targetDir":true,"extraArgs":["--locked"],"metadataExtraArgs":["--locked"]}}),
             ),
             launch_env: None,
+            sandbox: None,
             validation_gate: None,
         };
         let cache =

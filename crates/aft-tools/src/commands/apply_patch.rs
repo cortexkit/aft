@@ -1599,6 +1599,7 @@ fn patch_diagnostics(
         let all: &mut PostEditWaitOutcome = combined.get_or_insert_with(Default::default);
         all.diagnostics.extend(file.diagnostics);
         all.server_selection_pending |= file.server_selection_pending;
+        all.not_for_this_caller |= file.not_for_this_caller;
         for (servers, additional) in [
             (&mut all.pending_servers, file.pending_servers),
             (&mut all.unresponsive_servers, file.unresponsive_servers),

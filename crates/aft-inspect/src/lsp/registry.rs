@@ -31,18 +31,37 @@ pub fn resolve_lsp_binary(
     project_root: Option<&Path>,
     extra_paths: &[PathBuf],
 ) -> Option<PathBuf> {
-    // 1. Project-local node_modules/.bin
-    project_lsp_binary(binary, project_root)
-        .or_else(|| managed_lsp_binary(binary, extra_paths))
-        .or_else(|| path_lsp_binary(binary))
+    resolve_lsp_binary_where(binary, project_root, extra_paths, &|_| true)
 }
 
-pub(super) fn project_lsp_binary(binary: &str, project_root: Option<&Path>) -> Option<PathBuf> {
-    probe_dir(&project_root?.join("node_modules").join(".bin"), binary)
+fn resolve_lsp_binary_where(
+    binary: &str,
+    project_root: Option<&Path>,
+    extra_paths: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    project_lsp_binary(binary, project_root, allowed)
+        .or_else(|| managed_lsp_binary(binary, extra_paths, allowed))
+        .or_else(|| path_lsp_binary(binary).filter(|path| allowed(path)))
 }
 
-pub(super) fn managed_lsp_binary(binary: &str, folders: &[PathBuf]) -> Option<PathBuf> {
-    folders.iter().find_map(|dir| probe_dir(dir, binary))
+/// Each lookup treats a program that `allowed` refuses as not found.
+pub(super) fn project_lsp_binary(
+    binary: &str,
+    project_root: Option<&Path>,
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    probe_dir(&project_root?.join("node_modules").join(".bin"), binary).filter(|path| allowed(path))
+}
+
+pub(super) fn managed_lsp_binary(
+    binary: &str,
+    folders: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    folders
+        .iter()
+        .find_map(|dir| probe_dir(dir, binary).filter(|path| allowed(path)))
 }
 
 pub(super) fn path_lsp_binary(binary: &str) -> Option<PathBuf> {
@@ -62,6 +81,19 @@ pub fn resolve_server_binary(
     config: &Config,
     folders: &[PathBuf],
 ) -> Option<PathBuf> {
+    resolve_server_binary_where(server, workspace_root, config, folders, &|_| true)
+}
+
+/// [`resolve_server_binary`], but a program that `allowed` refuses counts as
+/// not found, so that the lookup goes on to the next place.
+pub(super) fn resolve_server_binary_where(
+    server: &ServerDef,
+    workspace_root: Option<&Path>,
+    config: &Config,
+    folders: &[PathBuf],
+    allowed: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let probe_dir = |dir: &Path, binary: &str| probe_dir(dir, binary).filter(|path| allowed(path));
     if server.kind == ServerKind::Oxlint && server.binary == "oxlint" {
         // Older npm releases ship a standalone server, including versions before
         // oxlint gained --lsp (1.29). Prefer it when present, even alongside
@@ -80,7 +112,9 @@ pub fn resolve_server_binary(
     }
     if server.kind == ServerKind::Biome {
         if let (Some(workspace), Some(project)) = (workspace_root, config.project_root.as_deref()) {
-            if let Some(found) = probe_node_bin_ancestors(&server.binary, workspace, project) {
+            if let Some(found) = probe_node_bin_ancestors(&server.binary, workspace, project)
+                .filter(|path| allowed(path))
+            {
                 return Some(found);
             }
         }
@@ -89,7 +123,9 @@ pub fn resolve_server_binary(
 
     if python_family {
         if let Some(root) = workspace_root.or(config.project_root.as_deref()) {
-            if let Some(found) = probe_project_virtualenv(root, &server.binary) {
+            if let Some(found) =
+                probe_project_virtualenv(root, &server.binary).filter(|path| allowed(path))
+            {
                 return Some(found);
             }
         }
@@ -114,12 +150,13 @@ pub fn resolve_server_binary(
         config.project_root.as_deref()
     };
     if server.kind == ServerKind::Dockerfile && server.binary == "docker-langserver" {
-        if let Some(preferred) = resolve_lsp_binary("docker-language-server", project_root, folders)
+        if let Some(preferred) =
+            resolve_lsp_binary_where("docker-language-server", project_root, folders, allowed)
         {
             return Some(preferred);
         }
     }
-    resolve_lsp_binary(&server.binary, project_root, folders)
+    resolve_lsp_binary_where(&server.binary, project_root, folders, allowed)
 }
 
 /// Find `binary` in the nearest `node_modules/.bin` from `workspace_root` up

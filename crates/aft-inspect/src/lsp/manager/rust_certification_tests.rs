@@ -65,6 +65,7 @@ fn rust_client(
         env: HashMap::new(),
         options: None,
         launch_env: None,
+        sandbox: None,
         validation_gate: None,
     };
     client.completed_rust_check =

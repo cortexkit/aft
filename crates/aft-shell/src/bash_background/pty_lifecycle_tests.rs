@@ -134,7 +134,7 @@ fn a_pty_command_ended_by_a_signal_reports_the_shells_code() {
 
     let completion = wait_for_completion(&registry, &task_id);
 
-    assert_eq!(completion.exit_code, Some(128 + libc::SIGTERM));
+    assert_eq!(completion.exit_code, Some(128 + i64::from(libc::SIGTERM)));
     assert_eq!(completion.status, BgTaskStatus::Failed);
 }
 

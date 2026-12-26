@@ -99,6 +99,27 @@ fn warn_at_capacity(key: &ServerKey, limit: usize, local_full: bool, mut holders
 }
 
 impl LspManager {
+    /// Refuse a start on any thread where no caller was named. The daemon asks
+    /// for this, because it serves callers with different rights: a forgotten
+    /// thread must not start a server with more rights than its caller has.
+    #[doc(hidden)]
+    pub fn require_named_callers(&mut self) {
+        self.callers_named = true;
+    }
+
+    /// The caller that this start is for, or why there is none.
+    fn server_caller(&self) -> Result<ServerStart, &'static str> {
+        match crate::lsp::server_start::current() {
+            Some(ServerStart::Refused) => Err(crate::lsp::server_start::NOT_FOR_THIS_CALLER_REASON),
+            Some(caller) => Ok(caller),
+            None if self.callers_named => {
+                slog_warn!("a language server start came from a thread without a named caller");
+                Err(crate::lsp::server_start::UNKNOWN_CALLER_REASON)
+            }
+            None => Ok(ServerStart::Person),
+        }
+    }
+
     pub(super) fn begin_file_server_start(
         &mut self,
         def: &ServerDef,
@@ -125,6 +146,15 @@ impl LspManager {
         if self.is_quiesced() {
             return FileServerStart::Failed(ServerAttemptResult::ProjectClosed);
         }
+        let caller = match self.server_caller() {
+            Ok(caller) => caller,
+            // Not remembered: another caller's request may start the server.
+            Err(reason) => {
+                return FileServerStart::Failed(ServerAttemptResult::NotStarted {
+                    reason: reason.into(),
+                });
+            }
+        };
         if self.starting.contains_key(key) {
             return FileServerStart::Wait;
         }
@@ -157,7 +187,10 @@ impl LspManager {
         self.capacity_slots.insert(key.clone(), slot);
         self.reap_unreferenced_children_for(key);
         self.log_transient_retry(key);
-        match self.prepare_spawn_with_installer(def, &key.root, file_path, config, &installer) {
+        let confined = matches!(caller, ServerStart::Confined(_));
+        match self
+            .prepare_spawn_with_installer(def, &key.root, file_path, config, &installer, caller)
+        {
             Ok(mut prepared) => {
                 prepared.capacity_slot = Some(Arc::downgrade(&self.capacity_slots[key]));
                 self.starting.insert(
@@ -174,17 +207,16 @@ impl LspManager {
                         pending_notifications: HashSet::new(),
                         removed_during_replay: HashSet::new(),
                         replay_pid: None,
+                        confined,
                     },
                 );
                 FileServerStart::Spawn(Box::new(prepared))
             }
             Err(error) => {
                 self.capacity_slots.remove(key);
-                FileServerStart::Failed(self.record_file_start_failure(
-                    def,
-                    key,
-                    prepare_failure(error),
-                ))
+                let result = self.record_file_start_failure(def, key, prepare_failure(error));
+                self.note_confined_failure(key, confined);
+                FileServerStart::Failed(result)
             }
         }
     }
