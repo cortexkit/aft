@@ -1154,7 +1154,7 @@
                 },
                 "locked": {
                   "value": "strict",
-                  "line": "Workers' commands write only inside the project"
+                  "line": "Workers' commands write only in the project and other allowed locations"
                 }
               },
               "x-ck-apply": "live",
@@ -1210,7 +1210,7 @@
                 },
                 "locked": {
                   "value": "strict",
-                  "line": "Main agents' commands write only inside the project"
+                  "line": "Main agents' commands write only in the project and other allowed locations"
                 }
               },
               "x-ck-apply": "live",
