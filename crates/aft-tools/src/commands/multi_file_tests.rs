@@ -78,6 +78,22 @@ impl Project {
         )
     }
 
+    fn glob_edit(&self, pattern: &str) -> Response {
+        self.call(
+            "edit_match",
+            json!({
+                "file": pattern, "match": "before", "replacement": "after", "replace_all": true,
+            }),
+            super::edit_match::handle_edit_match,
+        )
+    }
+
+    fn checkpoints(&self) -> Vec<String> {
+        let mut checkpoints = self.ctx.checkpoint().lock();
+        let saved = checkpoints.list(SESSION).unwrap();
+        saved.into_iter().map(|saved| saved.name).collect()
+    }
+
     /// The files that the next undo would restore.
     fn undoable(&self) -> Vec<PathBuf> {
         self.ctx
@@ -178,5 +194,52 @@ fn ast_replace_rollback_keeps_a_save_of_a_file_it_wrote() {
         "{response:?}"
     );
     // The old text of the file that stayed changed can still be restored.
+    assert_eq!(project.undoable(), [first]);
+}
+
+#[test]
+fn glob_edit_keeps_a_save_made_while_it_wrote_other_files() {
+    let project = Project::new();
+    let first = project.file("a.ts", "before(1);\n");
+    let second = project.file("b.ts", "before(2);\n");
+    let third = project.file("c.ts", "before(3);\n");
+    let _save = SaveAfter::new(&second, &third, &[&third]);
+
+    let response = project.glob_edit("*.ts");
+
+    assert_eq!(text(&third), SAVED);
+    assert_eq!(text(&first), "before(1);\n");
+    assert_eq!(text(&second), "before(2);\n");
+    assert_eq!(response.data["code"], "file_changed_since_read");
+    assert_eq!(response.data["rollback_complete"], true);
+    assert!(
+        message(&response)
+            .ends_with("c.ts: it changed on disk after this call read it, so it was left as it is"),
+        "{response:?}"
+    );
+    assert!(project.undoable().is_empty());
+    assert!(project.checkpoints().is_empty());
+}
+
+#[test]
+fn glob_edit_rollback_keeps_a_save_and_names_its_checkpoint() {
+    let project = Project::new();
+    let first = project.file("a.ts", "before(1);\n");
+    let second = project.file("b.ts", "before(2);\n");
+    let _save = SaveAfter::new(&first, &second, &[&first, &second]);
+
+    let response = project.glob_edit("*.ts");
+
+    assert_eq!(text(&first), SAVED);
+    assert_eq!(text(&second), SAVED);
+    assert_eq!(response.data["rollback_complete"], false);
+    let checkpoint = response.data["recovery_checkpoint"].as_str().unwrap();
+    assert_eq!(project.checkpoints(), [checkpoint]);
+    assert!(
+        message(&response).ends_with(&format!(
+            "a.ts: it no longer holds what AFT wrote, so it was left as it is; recovery checkpoint: {checkpoint}"
+        )),
+        "{response:?}"
+    );
     assert_eq!(project.undoable(), [first]);
 }

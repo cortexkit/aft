@@ -10,7 +10,7 @@ use lsp_types::{
 use serde::Deserialize;
 
 use crate::backup::CapturedRegularFile;
-use crate::commands::multi_file::{describe_left, discard_undo_steps_except};
+use crate::commands::multi_file::discard_undo_steps_except;
 use crate::context::AppContext;
 use crate::edit::guarded::{ReplaceError, ReplacedFiles};
 use crate::edit::mutation;
@@ -464,9 +464,7 @@ fn rollback_rename(
         }
     });
     discard_undo_steps_except(ctx, session, &rollback.op_id, paths, &left);
-    let outcome = super::rollback_outcome::RollbackOutcome::from_restore(
-        describe_left(&left).map_or(Ok(()), Err),
-    );
+    let outcome = super::rollback_outcome::RollbackOutcome::from_left(&left);
     if outcome.complete() {
         delete_rename_checkpoint(ctx, session, &rollback.checkpoint_name);
     }
