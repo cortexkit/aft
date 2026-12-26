@@ -1,5 +1,5 @@
 //! What a command that runs only under the operator's identity answers without
-//! the operator's marker.
+//! `GH_SHIM_BYPASS=operator`.
 
 use super::*;
 

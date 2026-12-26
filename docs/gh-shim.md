@@ -701,7 +701,8 @@ schema, manifest-version, rung and metadata fields. The relay preserves the
 request and the caller's scoped identity.
 
 A repository's private security reports are read and changed only as
-administration under `GH_SHIM_BYPASS=operator`, with the audit line first:
+administration under `GH_SHIM_BYPASS=operator`, and the shim records each use
+before the command runs:
 `gh api repos/OWNER/REPO/security-advisories` (GET) and
 `gh api repos/OWNER/REPO/security-advisories/GHSA-xxxx-xxxx-xxxx` (GET or PATCH).
 Reading counts too, because a report can describe a hole that isn't fixed yet.
