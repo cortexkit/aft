@@ -48,6 +48,12 @@ pub fn memory() -> Option<BlocksMemory> {
     FILES.memory()
 }
 
+/// The list is made anew once one in this many of its files is gone. Its
+/// shared parts never change, so until then it keeps the symbols of those files
+/// too. Doing it for a share of the files, and not for each one, keeps a
+/// removal cheap: making the list looks at every file in it.
+const GONE_SHARE: usize = 8;
+
 #[derive(Clone, Default)]
 pub(super) struct SettledSymbols {
     files: SharedList<File>,
@@ -86,7 +92,23 @@ impl SettledSymbols {
         }
         self.gone += 1;
         let file = &self.files[position];
-        Some((file.path.clone(), time, Arc::clone(&file.content)))
+        let removed = (file.path.clone(), time, Arc::clone(&file.content));
+        if self.gone * GONE_SHARE >= self.files.len() {
+            *self = Self::of(self.remaining());
+        }
+        Some(removed)
+    }
+
+    /// Whether the list still keeps symbols of files that are gone from it.
+    pub(super) fn keeps_gone(&self) -> bool {
+        self.gone > 0
+    }
+
+    /// Copies of the entries that are not gone, in path order.
+    pub(super) fn remaining(&self) -> Vec<(PathName, Mtime, Arc<ContentSymbols>)> {
+        self.iter()
+            .map(|(name, mtime, content)| (name.clone(), mtime, Arc::clone(content)))
+            .collect()
     }
 
     pub(super) fn len(&self) -> usize {

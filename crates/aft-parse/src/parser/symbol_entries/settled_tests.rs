@@ -137,3 +137,58 @@ fn caches_of_two_worktrees_keep_only_their_times_apart() {
         FILES * size_of::<Mtime>() + size_of::<(u32, Arc<()>)>() * blocks
     );
 }
+
+/// The list keeps the symbols of a file that is gone only until enough files
+/// are, although no fill follows.
+#[test]
+fn removed_files_give_their_symbols_back() {
+    let root = Path::new(if cfg!(windows) { r"C:\a" } else { "/a" });
+    let contents = (0..FILES).map(|_| content(1)).collect::<Vec<_>>();
+    let mut entries = filled(root, &contents, 100);
+    entries.settle();
+    assert_eq!(entries.settled.len(), FILES);
+    let held = contents.iter().map(Arc::downgrade).collect::<Vec<_>>();
+    // The cache is the last owner of every file's symbols.
+    drop(contents);
+    let kept = |held: &[std::sync::Weak<ContentSymbols>]| {
+        held.iter()
+            .filter(|content| content.strong_count() > 0)
+            .count()
+    };
+    assert_eq!(kept(&held), FILES);
+
+    let mut left = answers(&entries, root, 100);
+    for index in 0..FILES {
+        assert!(entries.remove(&path(root, index)));
+        left.remove(&index);
+        let unused = kept(&held[..=index]);
+        assert!(
+            unused * 7 <= FILES - 1 - index,
+            "{unused} removed files hold symbols after {} removals",
+            index + 1
+        );
+        if index % 50 == 0 {
+            assert_eq!(answers(&entries, root, 100), left);
+            assert_eq!(entries.totals(), entries.recounted_totals());
+        }
+    }
+    assert_eq!(kept(&held), 0);
+    assert_eq!(entries.settled.own_bytes(), 0);
+}
+
+#[test]
+fn settling_gives_back_the_symbols_of_removed_files_without_new_ones() {
+    let root = Path::new(if cfg!(windows) { r"C:\a" } else { "/a" });
+    let contents = (0..FILES).map(|_| content(1)).collect::<Vec<_>>();
+    let mut entries = filled(root, &contents, 100);
+    entries.settle();
+    let removed = Arc::downgrade(&contents[7]);
+    drop(contents);
+    assert!(entries.remove(&path(root, 7)));
+    assert_eq!(removed.strong_count(), 1, "one file in {FILES} is too few");
+    let expected = answers(&entries, root, 100);
+    entries.settle();
+    assert_eq!(removed.strong_count(), 0);
+    assert_eq!(answers(&entries, root, 100), expected);
+    assert_eq!(entries.len(), FILES - 1);
+}
