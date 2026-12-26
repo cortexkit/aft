@@ -71,6 +71,7 @@ struct Seen {
 impl Seen {
     /// How many connections carried a request about a card. AFT asks on others
     /// what the vault can do.
+    #[cfg(unix)]
     fn card_connections(&self) -> usize {
         let numbers: std::collections::BTreeSet<_> = self
             .calls
