@@ -31,21 +31,43 @@ const CASES: [Case; 2] = [
     },
 ];
 
+/// The service hashes the program of a module and takes none over 512 MiB. The
+/// debug build is larger, so this one leaves out its debug information.
+fn small_binary() -> PathBuf {
+    let scratch = tempfile::tempdir().unwrap();
+    let stripped = scratch.path().join("aft");
+    let output = Command::new("objcopy")
+        .arg("--strip-debug")
+        .arg(aft_binary::source_binary())
+        .arg(&stripped)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "objcopy: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(stripped).unwrap();
+    crate::test_helpers::executable_cache::cached_executable_named(&bytes, "aft").unwrap()
+}
+
 pub(super) async fn refused_file_counts_while_protection_is_off() {
+    let program = small_binary();
     // With a registration channel, AFT inherits its connection to the service.
     // Without one, it connects to the service's TCP port.
     for registration_channel in [true, false] {
         for case in &CASES {
-            starts(registration_channel, case).await;
+            starts(&program, registration_channel, case).await;
         }
     }
 }
 
-async fn starts(registration_channel: bool, case: &Case) {
+async fn starts(program: &Path, registration_channel: bool, case: &Case) {
     let (_temp, home, _project) = hermetic_home();
     let service_file = home.join("config/cortexkit/subc.jsonc");
     let mut service: Value =
         serde_json::from_slice(&std::fs::read(&service_file).unwrap()).unwrap();
+    service["modules"]["aft"]["program"] = json!(program);
     service["modules"]["aft"]["registration_channel"] = json!(registration_channel);
     service["modules"]
         .as_object_mut()
