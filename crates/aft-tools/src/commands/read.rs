@@ -37,6 +37,7 @@ mod opened_checks;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use opened_checks::after_authorization_for_test;
 mod raw_text;
+mod registered;
 mod saved_output;
 pub(crate) use raw_text::HASHLINE_MODE as HASHLINE_RAW_TEXT_MODE;
 mod unranged;
@@ -963,162 +964,6 @@ fn start_past_end_error(id: &str, start_line: u64, total_lines: u32) -> Response
             "invalid_range: startLine {start_line} is past the end of the file ({total_lines} lines); no lines selected. Use a start line between 1 and {total_lines}."
         ),
     )
-}
-
-fn handle_registered_artifact_read(req: &RawRequest, bytes: Vec<u8>) -> Response {
-    let byte_size = bytes.len();
-    crate::run_tool_call::read_trace::note_file(byte_size as u64);
-    if let Some(media) = sniff_media(&bytes[..bytes.len().min(MEDIA_MAGIC_BYTES)]) {
-        capture::media(media, byte_size as u64);
-        if byte_size as u64 > MAX_FILE_READ_BYTES {
-            return media_file_too_large_response(&req.id, byte_size as u64);
-        }
-        return match media {
-            SniffedMedia::Pdf => handle_pdf_media(&req.id, bytes),
-            SniffedMedia::Image(kind) => handle_image_media(&req.id, bytes, kind),
-        };
-    }
-    if is_binary(&bytes) {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "binary": true,
-                "complete": true,
-                "byte_size": byte_size,
-                "message": format!("Binary file ({} bytes), cannot display as text", byte_size),
-            }),
-        );
-    }
-    let content = match String::from_utf8(bytes) {
-        Ok(content) => content,
-        Err(_) => {
-            return Response::success(
-                &req.id,
-                serde_json::json!({
-                    "binary": true,
-                    "complete": true,
-                    "byte_size": byte_size,
-                    "message": format!("Binary file ({} bytes), not valid UTF-8", byte_size),
-                }),
-            );
-        }
-    };
-    let lines = content.lines().collect::<Vec<_>>();
-    let total_lines = lines.len() as u32;
-    let limit = req
-        .params
-        .get("limit")
-        .and_then(|value| value.as_u64())
-        .filter(|value| *value > 0)
-        .map(|value| value as u32)
-        .unwrap_or(DEFAULT_LIMIT);
-    let start_line = req
-        .params
-        .get("start_line")
-        .and_then(|value| value.as_u64())
-        .map(|value| value.max(1) as u32)
-        .unwrap_or(1);
-    let explicit_end_line = req
-        .params
-        .get("end_line")
-        .and_then(|value| value.as_u64())
-        .filter(|value| *value > 0);
-    if let Some(end_line) = explicit_end_line {
-        if u64::from(start_line) > end_line {
-            return inverted_range_error(&req.id, u64::from(start_line), end_line);
-        }
-    }
-    if start_line > total_lines && total_lines > 0 {
-        return start_past_end_error(&req.id, u64::from(start_line), total_lines);
-    }
-    let end_line = explicit_end_line
-        .map(|value| value as u32)
-        .unwrap_or_else(|| {
-            start_line
-                .saturating_add(limit)
-                .saturating_sub(1)
-                .min(total_lines)
-        });
-    let start = (start_line.saturating_sub(1) as usize).min(lines.len());
-    let end = (end_line as usize).min(lines.len()).max(start);
-    if start >= lines.len() {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "content": "",
-                "complete": true,
-                "total_lines": total_lines,
-                "lines_read": 0,
-                "start_line": start_line,
-                "end_line": start_line,
-                "truncated": false,
-                "byte_size": byte_size,
-            }),
-        );
-    }
-    let mut output = String::new();
-    let mut output_bytes = 0usize;
-    let mut lines_read = 0u32;
-    let mut truncated_by_size = false;
-    let mut clipped_lines = Vec::new();
-    let mut read_output_tail = None;
-    let width = end.to_string().len();
-    for (offset, line) in lines[start..end].iter().enumerate() {
-        let line_number = start + offset + 1;
-        let clipped = line.len() > MAX_LINE_LENGTH;
-        let display = if clipped {
-            let safe_end = line.floor_char_boundary(MAX_LINE_LENGTH);
-            format!(
-                "{:>width$}: {}... (truncated)\n",
-                line_number,
-                &line[..safe_end],
-                width = width
-            )
-        } else {
-            format!("{:>width$}: {}\n", line_number, line, width = width)
-        };
-        output_bytes = output_bytes.saturating_add(display.len());
-        if output_bytes > MAX_BYTES {
-            truncated_by_size = true;
-            read_output_tail = Some(output.len());
-            output.push_str(&format!(
-                "... (output truncated at {}KB, use startLine/endLine to read sections)\n",
-                MAX_BYTES / 1024
-            ));
-            break;
-        }
-        if clipped {
-            clipped_lines.push(line_number);
-        }
-        output.push_str(&display);
-        lines_read = lines_read.saturating_add(1);
-    }
-    let actual_end = start_line + lines_read - u32::from(lines_read > 0);
-    capture::text(&clipped_lines, truncated_by_size);
-    let missing_lines = truncated_by_size || (!has_requested_range(req) && end < lines.len());
-    append_clipped_line_notice(
-        &mut output,
-        &mut read_output_tail,
-        &clipped_lines,
-        (!missing_lines).then_some(lines_read),
-    );
-    let truncated = missing_lines || !clipped_lines.is_empty();
-    let mut response = Response::success(
-        &req.id,
-        serde_json::json!({
-            "content": output,
-            "complete": !truncated,
-            "total_lines": total_lines,
-            "lines_read": lines_read,
-            "start_line": start_line,
-            "end_line": actual_end,
-            "truncated": truncated,
-            "read_output_tail": read_output_tail,
-            "byte_size": byte_size,
-        }),
-    );
-    raw_text::attach_bytes(req, content.as_bytes(), &mut response);
-    response
 }
 
 pub(crate) fn is_github_read_target(file: &str) -> bool {
@@ -2291,29 +2136,33 @@ fn handle_read_file(
     #[cfg(test)]
     opened_checks::authorized();
 
-    if let Some(result) = ctx.output_files().read(req.session(), &path) {
-        return match result {
-            Ok(bytes) => handle_registered_artifact_read(req, bytes),
-            Err(error) => Response::error(
-                &req.id,
-                "artifact_refused",
-                format!("read: tool result refused: {error}"),
-            ),
-        };
+    if let Some(opened) = ctx.output_files().open(req.session(), &path) {
+        return opened
+            .and_then(|file| registered::read(req, file))
+            .unwrap_or_else(|error| {
+                Response::error(
+                    &req.id,
+                    "artifact_refused",
+                    format!("read: tool result refused: {error}"),
+                )
+            });
     }
 
-    if let Some(result) = ctx
+    if let Some(opened) = ctx
         .bash_background()
-        .read_artifact_path(req.session(), path.as_path())
+        .open_artifact_path(req.session(), path.as_path())
     {
-        return match result {
-            Ok(bytes) => handle_registered_artifact_read(req, bytes),
-            Err(error) => Response::error(
-                &req.id,
-                "artifact_refused",
-                format!("read: task artifact refused: {error}"),
-            ),
-        };
+        return opened
+            .and_then(|file| {
+                registered::read(req, file).map_err(|error| format!("artifact_refused: {error}"))
+            })
+            .unwrap_or_else(|error| {
+                Response::error(
+                    &req.id,
+                    "artifact_refused",
+                    format!("read: task artifact refused: {error}"),
+                )
+            });
     }
 
     // The helper owns only request data and file bytes, never the actor or its

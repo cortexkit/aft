@@ -263,6 +263,17 @@ impl OutputFiles {
 
     #[doc(hidden)]
     pub fn read(&self, session: &str, path: &Path) -> Option<io::Result<Vec<u8>>> {
+        Some(self.open(session, path)?.and_then(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }))
+    }
+
+    /// Open the saved result at `path` for its session, after checking that it
+    /// is still the file that was saved. `None` when it is no saved result.
+    #[doc(hidden)]
+    pub fn open(&self, session: &str, path: &Path) -> Option<io::Result<SavedResult>> {
         if !generated_name(path) {
             return None;
         }
@@ -275,16 +286,31 @@ impl OutputFiles {
                     "tool result belongs to another session",
                 ));
             }
-            let mut file = open_verified(&path, artifact.identity)?;
-            let mut bytes = Vec::new();
-            (&mut *file)
-                .take(SAVED_FILE_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > SAVED_FILE_LIMIT {
-                return Err(io::Error::other("tool result exceeds saved-file limit"));
-            }
-            Ok(bytes)
+            Ok(SavedResult {
+                file: open_verified(&path, artifact.identity)?,
+                room: SAVED_FILE_LIMIT,
+            })
         })())
+    }
+}
+
+/// An open saved result. Reading fails past the size limit of saved results,
+/// which only a file that grew after it was opened can reach.
+#[doc(hidden)]
+pub struct SavedResult {
+    file: crate::file_read_exact::OpenedFile,
+    /// Bytes that may still be read.
+    room: usize,
+}
+
+impl Read for SavedResult {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.file.read(buffer)?;
+        self.room = self
+            .room
+            .checked_sub(read)
+            .ok_or_else(|| io::Error::other("tool result exceeds saved-file limit"))?;
+        Ok(read)
     }
 }
 

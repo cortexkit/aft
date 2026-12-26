@@ -1,9 +1,26 @@
 //! Artifact ownership checks and reads for background tasks.
 
 use super::*;
+use crate::bash_background::persistence::ValidatedArtifact;
 
 pub(super) fn canonical_artifact_root(paths: &TaskPaths) -> PathBuf {
     fs::canonicalize(&paths.io_dir).unwrap_or_else(|_| paths.io_dir.clone())
+}
+
+/// The artifacts a session may name by their path.
+const SESSION_ARTIFACTS: [TaskArtifact; 5] = [
+    TaskArtifact::Stdout,
+    TaskArtifact::Stderr,
+    TaskArtifact::Exit,
+    TaskArtifact::Pty,
+    TaskArtifact::Combined,
+];
+
+fn read_whole_artifact(mut file: ValidatedArtifact) -> Result<Vec<u8>, String> {
+    #[cfg(any(test, feature = "test-support"))]
+    ARTIFACT_READ_ALL_CALLS.with(|calls| calls.set(calls.get() + 1));
+    file.read_all()
+        .map_err(|error| format!("artifact_refused: {error}"))
 }
 
 impl BgTaskRegistry {
@@ -32,34 +49,9 @@ impl BgTaskRegistry {
         requested: &Path,
     ) -> bool {
         let registered = self.inner.tasks.lock().is_ok_and(|tasks| {
-            tasks.compacted().any(|entry| {
-                entry.origin.session_id == session_id
-                    && entry
-                        .artifact_at(
-                            requested,
-                            [
-                                TaskArtifact::Stdout,
-                                TaskArtifact::Stderr,
-                                TaskArtifact::Exit,
-                                TaskArtifact::Pty,
-                                TaskArtifact::Combined,
-                            ]
-                            .into_iter(),
-                        )
-                        .is_some()
-            }) || tasks.values().any(|task| {
-                task.session_id == session_id
-                    && [
-                        &task.paths.stdout,
-                        &task.paths.stderr,
-                        &task.paths.exit,
-                        &task.paths.pty,
-                        &task.paths.combined,
-                    ]
-                    .into_iter()
-                    .filter_map(|known| known.file_name())
-                    .any(|name| task.artifact_root.join(name) == requested)
-            })
+            tasks
+                .artifact_owner(session_id, requested, &SESSION_ARTIFACTS)
+                .is_some()
         });
         if registered {
             return requested.is_file();
@@ -117,15 +109,9 @@ impl BgTaskRegistry {
         if metadata.session_id != session_id {
             return None;
         }
-        let allowed = [
-            TaskArtifact::Stdout,
-            TaskArtifact::Stderr,
-            TaskArtifact::Exit,
-            TaskArtifact::Pty,
-            TaskArtifact::Combined,
-        ]
-        .into_iter()
-        .any(|artifact| resolved.paths.artifact_path(artifact) == requested);
+        let allowed = SESSION_ARTIFACTS
+            .into_iter()
+            .any(|artifact| resolved.paths.artifact_path(artifact) == requested);
         if !allowed
             || resolved
                 .dirs
@@ -149,35 +135,25 @@ impl BgTaskRegistry {
         session_id: &str,
         path: &Path,
     ) -> Option<Result<Vec<u8>, String>> {
+        Some(
+            self.open_artifact_path(session_id, path)?
+                .and_then(read_whole_artifact),
+        )
+    }
+
+    /// Open the artifact at `path` for its session, with the same checks as
+    /// [`Self::read_artifact`]. `None` when it is no artifact of the session.
+    pub fn open_artifact_path(
+        &self,
+        session_id: &str,
+        path: &Path,
+    ) -> Option<Result<ValidatedArtifact, String>> {
         let requested = fs::canonicalize(path).ok()?;
         let tasks = self.inner.tasks.lock().ok()?;
-        let compacted = tasks
-            .compacted()
-            .filter(|entry| entry.origin.session_id == session_id)
-            .find_map(|entry| {
-                entry
-                    .artifact_at(&requested, TaskArtifact::ALL.into_iter())
-                    .map(|artifact| (entry.task_id.clone(), artifact))
-            });
-        let full = || {
-            tasks.values().find_map(|task| {
-                if task.session_id != session_id {
-                    return None;
-                }
-                TaskArtifact::ALL.into_iter().find_map(|artifact| {
-                    let expected = task
-                        .paths
-                        .artifact_path(artifact)
-                        .file_name()
-                        .map(|name| task.artifact_root.join(name));
-                    (expected.as_deref() == Some(requested.as_path()))
-                        .then(|| (task.task_id.clone(), artifact))
-                })
-            })
-        };
-        let (task_id, artifact) = compacted.or_else(full)?;
+        let (task_id, artifact) =
+            tasks.artifact_owner(session_id, &requested, &TaskArtifact::ALL)?;
         drop(tasks);
-        Some(self.read_artifact(&task_id, session_id, artifact))
+        Some(self.open_artifact(&task_id, session_id, artifact))
     }
 
     /// Read one bounded raw page. Continue at the returned byte offset; it is
@@ -255,16 +231,21 @@ impl BgTaskRegistry {
         session_id: &str,
         artifact: TaskArtifact,
     ) -> Result<Vec<u8>, String> {
+        self.open_artifact(task_id, session_id, artifact)
+            .and_then(read_whole_artifact)
+    }
+
+    fn open_artifact(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        artifact: TaskArtifact,
+    ) -> Result<ValidatedArtifact, String> {
         validate_task_id(task_id).map_err(|error| error.to_string())?;
         let paths = self
             .task_paths_for_session(task_id, session_id)
             .ok_or_else(|| "task_not_found".to_string())?;
-        let mut file = open_task_artifact(&paths, artifact)
-            .map_err(|error| format!("artifact_refused: {error}"))?;
-        #[cfg(any(test, feature = "test-support"))]
-        ARTIFACT_READ_ALL_CALLS.with(|calls| calls.set(calls.get() + 1));
-        file.read_all()
-            .map_err(|error| format!("artifact_refused: {error}"))
+        open_task_artifact(&paths, artifact).map_err(|error| format!("artifact_refused: {error}"))
     }
 
     pub fn masked_status_page(

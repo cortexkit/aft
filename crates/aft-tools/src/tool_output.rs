@@ -1686,6 +1686,31 @@ mod tests {
         assert!(ctx.output_files().read("owner", &path).unwrap().is_err());
     }
 
+    #[test]
+    fn tool_output_cap_read_stops_when_an_open_result_outgrows_the_limit() {
+        use std::io::Read as _;
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = context(temp.path(), &temp.path().join("store"));
+        let mut text = "x".repeat(60_000);
+        cap(
+            &ctx,
+            "owner",
+            "zoom",
+            &Response::success("id", json!({})),
+            &mut text,
+        );
+        let path = saved_path(&text);
+        let mut open = ctx.output_files().open("owner", &path).unwrap().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::output_store::SAVED_FILE_LIMIT as u64 + 1)
+            .unwrap();
+        let error = open.read_to_end(&mut Vec::new()).unwrap_err();
+        assert_eq!(error.to_string(), "tool result exceeds saved-file limit");
+    }
+
     #[cfg(unix)]
     #[test]
     fn tool_output_cap_read_refuses_symlink_and_hardlink_replacements() {
