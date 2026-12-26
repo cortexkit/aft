@@ -27,6 +27,7 @@ pub mod find;
 pub mod generic;
 pub mod git;
 pub mod go;
+mod json_shape;
 pub mod line_cut;
 pub mod listing_fold;
 pub mod ls;
@@ -56,6 +57,7 @@ use find::FindCompressor;
 use generic::GenericCompressor;
 use git::GitCompressor;
 use go::{GoCompressor, GolangciLintCompressor};
+use json_shape::JsonShape;
 use ls::LsCompressor;
 use mypy::MypyCompressor;
 use next::NextCompressor;
@@ -204,10 +206,12 @@ pub enum Specificity {
 /// Shared, per-dispatch view of command output for output-shape matchers.
 ///
 /// Several matchers recognize JSON by inspecting different top-level keys. A
-/// probe lets them share one lazy parse while leaving each matcher's decision
-/// and dispatch priority unchanged.
+/// probe lets them share one look at those keys, and builds the tree of the
+/// whole document only for the compressor that then renders it. Each matcher's
+/// decision and the dispatch priority stay its own.
 pub struct OutputProbe<'a> {
     output: &'a str,
+    json_shape: OnceCell<Option<JsonShape>>,
     json: OnceCell<Option<serde_json::Value>>,
     strict_json_input: OnceCell<bool>,
 }
@@ -216,6 +220,7 @@ impl<'a> OutputProbe<'a> {
     pub fn new(output: &'a str) -> Self {
         Self {
             output,
+            json_shape: OnceCell::new(),
             json: OnceCell::new(),
             strict_json_input: OnceCell::new(),
         }
@@ -225,19 +230,37 @@ impl<'a> OutputProbe<'a> {
         self.output
     }
 
-    /// Parse plausible JSON at most once for all matchers in this dispatch.
+    /// The top-level keys of plausible JSON, read at most once for all matchers
+    /// in this dispatch. It is there exactly when [`Self::json`] is.
+    fn json_shape(&self) -> Option<&JsonShape> {
+        if !self.is_strict_json_input() {
+            return None;
+        }
+        self.json_shape
+            .get_or_init(|| JsonShape::of(self.output.trim()))
+            .as_ref()
+    }
+
+    /// The tree of plausible JSON, built at most once. It can take many times
+    /// the room of the output, so only a renderer should ask for it; a matcher
+    /// asks for [`Self::json_shape`].
     pub fn json(&self) -> Option<&serde_json::Value> {
-        // Matchers historically accepted JSON's ASCII trailing whitespace, not
-        // every Unicode whitespace character that Rust's trim removes.
-        if !self.strict_json_input.get_or_init(|| {
+        // Text that has no shape has no tree either.
+        if !self.is_strict_json_input() || matches!(self.json_shape.get(), Some(None)) {
+            return None;
+        }
+        self.json_trimmed()
+    }
+
+    /// Matchers historically accepted JSON's ASCII trailing whitespace, not
+    /// every Unicode whitespace character that Rust's trim removes.
+    fn is_strict_json_input(&self) -> bool {
+        *self.strict_json_input.get_or_init(|| {
             let trimmed = self.output.trim_start();
             matches!(trimmed.as_bytes().first(), Some(b'{') | Some(b'['))
                 && trimmed.trim_end().len()
                     == trimmed.trim_end_matches([' ', '\n', '\r', '\t']).len()
-        }) {
-            return None;
-        }
-        self.json_trimmed()
+        })
     }
 
     /// Ruff's command renderer trims both ends before parsing. Share that parse
@@ -249,11 +272,17 @@ impl<'a> OutputProbe<'a> {
                 if !matches!(trimmed.as_bytes().first(), Some(b'{') | Some(b'[')) {
                     return None;
                 }
-                record_output_probe_json_parse();
-                serde_json::from_str(trimmed).ok()
+                parse_json_tree(trimmed)
             })
             .as_ref()
     }
+}
+
+/// Build the tree of a JSON text. Every compressor builds its trees here, so
+/// that a test can count how many one output costs.
+fn parse_json_tree(text: &str) -> Option<serde_json::Value> {
+    record_output_probe_json_parse();
+    serde_json::from_str(text).ok()
 }
 
 #[cfg(debug_assertions)]
@@ -468,7 +497,7 @@ pub trait Compressor: Send + Sync {
         self.matches_output(probe.output())
     }
 
-    /// Reuse the probe's ANSI-stripped text and lazy JSON parse for a
+    /// Reuse the probe's ANSI-stripped text and lazy JSON tree for a
     /// command-selected compressor, not only for output-shape matching.
     fn compress_with_output_probe(
         &self,
@@ -714,7 +743,7 @@ fn shape_match_result(
         return failure_preserving_result(command, output, result, exit_code);
     }
     // One JSON document is the tool's whole report; no script line is beside it.
-    if probe.json().is_some() {
+    if probe.json_shape().is_some() {
         return result;
     }
     // The cargo summary keeps lines it doesn't know and restates each failed
@@ -2192,6 +2221,57 @@ mod output_probe_tests {
             ("empty output".to_string(), String::new()),
             ("ANSI-heavy output".to_string(), ansi_heavy),
         ]
+        .into_iter()
+        .chain(json_reports())
+        .chain(refused_json_reports())
+        .collect()
+    }
+
+    /// One JSON report of each tool that has one, by the tool's name.
+    fn json_reports() -> Vec<(String, String)> {
+        [
+            (
+                "biome",
+                r#"{"diagnostics":[{"category":"lint/a","severity":"warning","description":"Text","location":{"path":"a.ts","range":{"start":{"line":3,"column":4}}}}]}"#,
+            ),
+            (
+                "playwright",
+                r#"{"stats":{"expected":2,"unexpected":1},"suites":[{"file":"a.spec.ts","specs":[{"title":"logs in","line":7,"tests":[{"status":"unexpected","results":[{"status":"failed","error":{"message":"Error: no"}}]}]}]}]}"#,
+            ),
+            (
+                "vitest",
+                r#"{"numTotalTests":3,"numPassedTests":2,"numFailedTests":1,"testResults":[{"name":"a.test.ts","assertionResults":[{"status":"failed","fullName":"adds","failureMessages":["Error: no"]}]}]}"#,
+            ),
+            (
+                "eslint",
+                r#"[{"filePath":"a.js","messages":[{"ruleId":"semi","severity":2,"message":"Missing semicolon.","line":1,"column":2}]}]"#,
+            ),
+            (
+                "ruff",
+                r#"[{"code":"F401","filename":"a.py","location":{"row":1,"column":2},"message":"unused"}]"#,
+            ),
+        ]
+        .map(|(tool, report)| (tool.to_string(), report.to_string()))
+        .into()
+    }
+
+    /// Reports that no JSON tree can hold, so that no compressor may take them
+    /// for its tool's.
+    fn refused_json_reports() -> Vec<(String, String)> {
+        json_reports()
+            .into_iter()
+            .flat_map(|(tool, report)| {
+                let too_deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+                ["1e999".to_string(), r#""\ud800""#.to_string(), too_deep]
+                    .into_iter()
+                    .map(move |value| {
+                        // The added member stands first in the report's object.
+                        let member = format!(r#"{{"extra":{value},"#);
+                        let refused = report.replacen('{', &member, 1);
+                        (format!("{tool} report with {value:.10}"), refused)
+                    })
+            })
+            .collect()
     }
 
     #[test]
@@ -2211,14 +2291,49 @@ mod output_probe_tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    fn unmatched_json_object_is_parsed_once_across_match_phase() {
-        let output = r#"{"payload":{"nested":[1,2,3]},"ok":true}"#;
-        reset_output_probe_json_parse_count();
+    fn unmatched_json_is_read_once_and_its_tree_is_never_built() {
+        let numbers = format!("[{}]", vec!["7"; 100_000].join(","));
+        let outputs = [
+            r#"{"payload":{"nested":[1,2,3]},"ok":true}"#.to_string(),
+            r#"{"payload":{"diagnostics":[],"Issues":[]}}"#.to_string(),
+            // Wrong only in its last character.
+            format!("{}}}", &numbers[..numbers.len() - 1]),
+            numbers,
+        ]
+        .into_iter()
+        .chain(refused_json_reports().into_iter().map(|(_, output)| output));
+        for output in outputs {
+            let start = format!("{output:.60}");
+            reset_output_probe_json_parse_count();
+            json_shape::SHAPE_SCANS.with(|count| count.set(0));
 
-        let result = probe_match_phase(output);
+            let result = probe_match_phase(&output);
 
-        assert_eq!(result.selected, None);
-        assert_eq!(output_probe_json_parse_count(), 1);
+            assert_eq!(result.selected, None, "{start}");
+            let scans = json_shape::SHAPE_SCANS.with(|count| count.get());
+            assert_eq!(scans, 1, "{start}");
+            assert_eq!(output_probe_json_parse_count(), 0, "{start}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_json_report_builds_one_tree_whoever_runs_its_tool() {
+        for (tool, report) in json_reports() {
+            let [named, wrapped] = [tool.as_str(), "./check.sh"].map(|command| {
+                reset_output_probe_json_parse_count();
+                let result = compress_with_registry_exit_code(
+                    command,
+                    &report,
+                    Some(0),
+                    &FilterRegistry::default(),
+                );
+                assert_eq!(output_probe_json_parse_count(), 1, "{tool} by {command}");
+                result
+            });
+            assert_eq!(named, wrapped, "{tool}");
+            assert!(!named.starts_with(['{', '[']), "{tool}: {}", named.text);
+        }
     }
 
     #[cfg(debug_assertions)]

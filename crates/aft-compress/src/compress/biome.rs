@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 use crate::compress::generic::{dedup_consecutive, middle_truncate, strip_ansi, GenericCompressor};
+use crate::compress::json_shape::Key;
 use crate::compress::{CompressionResult, Compressor, OutputProbe};
 
 const MAX_LINES: usize = 200;
@@ -46,7 +47,26 @@ impl Compressor for BiomeCompressor {
             .lines()
             .any(|line| is_biome_output_rule_header(line.trim()))
             || (output.trim_start().starts_with('{')
-                && probe.json().is_some_and(looks_like_biome_json_value))
+                && probe.json_shape().is_some_and(|shape| {
+                    shape.has(&[Key::Diagnostics]) || shape.has(&[Key::Errors])
+                }))
+    }
+
+    fn compress_with_output_probe(
+        &self,
+        _command: &str,
+        probe: &OutputProbe<'_>,
+        _exit_code: Option<i64>,
+    ) -> CompressionResult {
+        compress_biome_probed(probe)
+    }
+
+    fn compress_output_probe_match(
+        &self,
+        probe: &OutputProbe<'_>,
+        _exit_code: Option<i64>,
+    ) -> CompressionResult {
+        compress_biome_probed(probe)
     }
 }
 
@@ -56,9 +76,7 @@ fn looks_like_biome_json_output(output: &str) -> bool {
         return false;
     }
 
-    serde_json::from_str::<Value>(trimmed)
-        .ok()
-        .is_some_and(|value| looks_like_biome_json_value(&value))
+    super::parse_json_tree(trimmed).is_some_and(|value| looks_like_biome_json_value(&value))
 }
 
 fn looks_like_biome_json_value(value: &Value) -> bool {
@@ -73,9 +91,13 @@ fn is_biome_output_rule_header(trimmed: &str) -> bool {
 }
 
 fn compress_biome(output: &str) -> CompressionResult {
-    let trimmed = output.trim_start();
-    if trimmed.starts_with('{') {
-        if let Some(compressed) = compress_json(trimmed) {
+    compress_biome_probed(&OutputProbe::new(output))
+}
+
+fn compress_biome_probed(probe: &OutputProbe<'_>) -> CompressionResult {
+    let output = probe.output();
+    if output.trim_start().starts_with('{') {
+        if let Some(compressed) = probe.json().and_then(compress_json) {
             return finish(&compressed);
         }
         return GenericCompressor::compress_output(output).into();
@@ -103,9 +125,8 @@ fn command_tokens(command: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-fn compress_json(input: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(input).ok()?;
-    let diagnostics = diagnostics_array(&value)?;
+fn compress_json(value: &Value) -> Option<String> {
+    let diagnostics = diagnostics_array(value)?;
     let mut grouped: BTreeMap<String, Vec<Diagnostic>> = BTreeMap::new();
 
     for diagnostic in diagnostics {
