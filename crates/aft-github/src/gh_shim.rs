@@ -11,10 +11,10 @@
 //! routed request, not a property of any token the shim can see or hold.
 
 use crate::process_spawn::CommandExt as _;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -101,6 +101,8 @@ use api_rules::{
     api_invocation_writes, api_request_shape, api_rule_matches_path, api_tuple, command_head,
     is_api_tuple, nested_action, ApiRequestShape,
 };
+#[cfg(test)]
+use bypass_audit::read_bypass_audit;
 use bypass_audit::{append_bypass_audit, append_bypass_audit_record, append_label_bypass_audit};
 use captured_dispatch::run_captured_protected;
 #[cfg(test)]
@@ -5693,24 +5695,12 @@ struct SelfReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_read_lookup: Option<worker_reads::LookupRecord>,
     #[serde(flatten)]
-    bypass_audit: BypassAuditReport,
+    bypass_audit: bypass_audit::BypassAuditReport,
     bypass_audit_error: Option<String>,
     executing_image: Option<String>,
     executing_image_error: Option<String>,
     real_gh_resolution: Option<RealGhResolution>,
     real_gh_resolution_error: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum BypassAuditReport {
-    Recent {
-        bypass_audit_count: Option<usize>,
-        bypass_audit_recent: Option<VecDeque<Value>>,
-    },
-    Full {
-        bypass_audit: Option<Vec<Value>>,
-    },
 }
 
 /// Which list of commands decides. Readers of `gh --status` know the slot by
@@ -5776,27 +5766,7 @@ fn build_self_report(paths: &StatePaths, full_audit: bool) -> SelfReport {
         },
         Err(error) => (None, Some(format!("executing image unavailable: {error}"))),
     };
-    let (bypass_audit, bypass_audit_error) = if full_audit {
-        let (bypass_audit, error) = read_bypass_audit(paths);
-        (BypassAuditReport::Full { bypass_audit }, error)
-    } else {
-        match summarize_bypass_audit(paths) {
-            Ok((count, recent)) => (
-                BypassAuditReport::Recent {
-                    bypass_audit_count: Some(count),
-                    bypass_audit_recent: Some(recent),
-                },
-                None,
-            ),
-            Err(error) => (
-                BypassAuditReport::Recent {
-                    bypass_audit_count: None,
-                    bypass_audit_recent: None,
-                },
-                Some(error),
-            ),
-        }
-    };
+    let (bypass_audit, bypass_audit_error) = bypass_audit::report(paths, full_audit);
     let seam_state = seam_state(paths);
     // When the operator hard-off is set, the shim is byte-transparent passthrough
     // and never probes the daemon or catalog, so the status report reflects that
@@ -5912,51 +5882,6 @@ fn unavailable_last_rung(error: String) -> LastRungReport {
         recorded_by_version: None,
         recorded_by_repo_key: None,
     }
-}
-
-fn read_bypass_audit(paths: &StatePaths) -> (Option<Vec<Value>>, Option<String>) {
-    let mut records = Vec::new();
-    match visit_bypass_audit(paths, |record| records.push(record)) {
-        Ok(()) => (Some(records), None),
-        Err(error) => (None, Some(error)),
-    }
-}
-
-const BYPASS_AUDIT_RECENT_LIMIT: usize = 10;
-
-fn summarize_bypass_audit(paths: &StatePaths) -> Result<(usize, VecDeque<Value>), String> {
-    let mut count = 0;
-    let mut recent = VecDeque::with_capacity(BYPASS_AUDIT_RECENT_LIMIT);
-    visit_bypass_audit(paths, |record| {
-        count += 1;
-        // Count every record, but retain only the tail while reading the JSONL.
-        if recent.len() == BYPASS_AUDIT_RECENT_LIMIT {
-            recent.pop_front();
-        }
-        recent.push_back(record);
-    })?;
-    Ok((count, recent))
-}
-
-fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Result<(), String> {
-    let unavailable = |error| format!("bypass audit is unavailable: {error}");
-    let file = match open_plain(&paths.bypass_audit, fs::OpenOptions::new().read(true)) {
-        Ok(file) => file,
-        // The audit file is created on the first bypass, so absence means no entries yet.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(unavailable(error)),
-    };
-    for (line_number, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(unavailable)?;
-        let record = serde_json::from_str(&line).map_err(|error| {
-            format!(
-                "bypass audit is corrupt at line {}: {error}",
-                line_number + 1
-            )
-        })?;
-        visit(record);
-    }
-    Ok(())
 }
 
 fn self_report_executing_image() -> Result<PathBuf, String> {
@@ -6558,13 +6483,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn status_corrupt_bypass_audit_does_not_report_a_partial_count_or_tail() {
+    fn status_bypass_audit_keeps_valid_records_and_counts_bad_lines() {
         let directory = tempfile::tempdir().unwrap();
         let paths = StatePaths::from_root(directory.path().to_path_buf());
-        fs::write(&paths.bypass_audit, "not JSON\n{}").unwrap();
-        assert_status_audit_error(&paths, "bypass audit is corrupt at line 1: ");
-        fs::write(&paths.bypass_audit, "{}\n{}\nnot JSON").unwrap();
-        assert_status_audit_error(&paths, "bypass audit is corrupt at line 3: ");
+        fs::write(&paths.bypass_audit, b"{\"tuple\":\"first\"}\n\xff\n{").unwrap();
+        append_bypass_audit(&paths, "issue close", Some("owner/repo"), 100).unwrap();
+        for full_audit in [false, true] {
+            let report: Value =
+                serde_json::from_str(&render_self_report(&paths, full_audit).unwrap()).unwrap();
+            assert_eq!(
+                report["bypass_audit_error"],
+                "bypass audit skipped 2 malformed lines"
+            );
+            let records = if full_audit {
+                &report["bypass_audit"]
+            } else {
+                assert_eq!(report["bypass_audit_count"], 2);
+                &report["bypass_audit_recent"]
+            };
+            assert_eq!(records.as_array().unwrap().len(), 2);
+            assert_eq!(records[0]["tuple"], "first");
+            assert_eq!(records[1]["tuple"], "issue close");
+            assert_eq!(records[1]["as_of_unix_secs"], 100);
+        }
     }
 
     #[test]

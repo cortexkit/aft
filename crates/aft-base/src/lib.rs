@@ -64,6 +64,7 @@ pub mod cache_freshness;
 pub mod cache_location;
 pub mod call_places;
 pub mod clock;
+pub mod clock_pass;
 pub mod cold_build_limiter;
 pub mod config;
 pub mod config_fix;

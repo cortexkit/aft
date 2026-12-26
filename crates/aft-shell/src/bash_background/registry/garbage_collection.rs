@@ -2,6 +2,12 @@
 
 use super::super::{gc_cursor::Listing, gc_memo::ValidationSlice};
 use super::*;
+use aft_base::clock_pass::{begin_age_pass, Pass};
+
+#[cfg(test)]
+thread_local! {
+    static GC_FAIL_PERSIST_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// A finished persisted-task sweep covers later requests for the same storage
 /// root for this long. A daemon restart replays every project root within a
@@ -30,30 +36,17 @@ pub(super) fn persisted_gc_slots() -> &'static Mutex<PersistedGcSlots> {
     SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn modified_within(path: &Path, grace: Duration) -> bool {
-    #[cfg(test)]
-    super::super::persistence::work_counts::record_stat();
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-        .map(|age| age < grace)
-        .unwrap_or(false)
-}
-
 /// Quarantine history uses the same resumable iterator budget as task history.
-fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
+fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path, now: SystemTime) -> Option<String> {
     let root = storage_dir.join("bash-tasks-quarantine");
     let key = canonicalized_path(&root);
     let walk = gc_batches(&root, key, false, |_| Listing::Read(None));
-    if let Some(error) = &walk.error {
-        crate::slog_warn!(
+    let mut first_error = walk.error.map(|error| format!(
             "incomplete background task quarantine walk {} ({} unreadable sessions, {} directory read errors): {error}",
             root.display(),
             walk.unreadable_sessions,
             walk.directory_read_errors,
-        );
-    }
+        ));
     for batch in walk.batches {
         let session_dir = batch.session;
         let related_task_sessions =
@@ -61,20 +54,26 @@ fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
         let result =
             registry.with_session_directory_use_fence(&session_dir, &related_task_sessions, || {
                 for name in batch.names {
-                    let path = session_dir.join(name);
-                    if modified_within(&path, QUARANTINE_GC_GRACE) {
+                    // A legacy or damaged name gives no reliable set-aside time.
+                    let old_enough = super::super::persistence::set_aside_time(&name)
+                        .and_then(|at| now.duration_since(at).ok())
+                        .is_some_and(|age| age >= QUARANTINE_GC_GRACE);
+                    if !old_enough {
                         continue;
                     }
+                    let path = session_dir.join(name);
                     let result = if path.is_dir() {
                         fs::remove_dir_all(&path)
                     } else {
                         fs::remove_file(&path)
                     };
                     if let Err(error) = result {
-                        crate::slog_warn!(
-                            "failed to delete old background task quarantine entry {}: {error}",
-                            path.display()
-                        );
+                        first_error.get_or_insert_with(|| {
+                            format!(
+                                "failed to delete old background task quarantine entry {}: {error}",
+                                path.display()
+                            )
+                        });
                     }
                 }
                 super::super::persistence::remove_empty_session_directory_locked(&session_dir)
@@ -85,12 +84,17 @@ fn gc_quarantine(registry: &BgTaskRegistry, storage_dir: &Path) {
                 "kept background task quarantine session {} while a replay or live task owns it",
                 session_dir.display()
             ),
-            Err(error) => crate::slog_warn!(
-                "failed to sweep background task quarantine session {}: {error}",
-                session_dir.display()
-            ),
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "failed to sweep background task quarantine session {}: {error}",
+                        session_dir.display()
+                    )
+                });
+            }
         }
     }
+    first_error
 }
 
 fn task_session_directories_for_quarantine(
@@ -234,8 +238,18 @@ fn gc_harness_stores(base: &Path) -> Vec<PathBuf> {
         return Vec::new();
     }
     scan.last = Some(Instant::now());
+    let wall = SystemTime::now();
+    let mut failure = None;
     if scan.entries.is_none() {
-        scan.entries = fs::read_dir(base).ok();
+        scan.entries = match fs::read_dir(base) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                Pass::CommandStores
+                    .failed(format_args!("could not read {}: {error}", base.display()));
+                return Vec::new();
+            }
+        };
     }
     let Some(entries) = &mut scan.entries else {
         return Vec::new();
@@ -246,12 +260,21 @@ fn gc_harness_stores(base: &Path) -> Vec<PathBuf> {
             scan.entries = None;
             break;
         };
-        let Ok(entry) = entry else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure.get_or_insert(error);
+                continue;
+            }
         };
         if is_harness_store(&entry.path()) && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             roots.push(entry.path());
         }
+    }
+    if let Some(error) = failure {
+        Pass::CommandStores.failed(format_args!("could not read {}: {error}", base.display()));
+    } else {
+        Pass::CommandStores.succeeded(wall);
     }
     roots
 }
@@ -264,6 +287,20 @@ fn abandoned_completion(metadata: &PersistedTask, now_ms: u64, awake: Duration) 
 }
 
 impl BgTaskRegistry {
+    #[cfg(test)]
+    pub(in crate::bash_background) fn fail_next_gc_task_write_for_test() {
+        GC_FAIL_PERSIST_FOR_TEST.with(|fail| fail.set(true));
+    }
+
+    fn persist_gc_task(&self, paths: &TaskPaths, metadata: &PersistedTask) -> std::io::Result<()> {
+        #[cfg(test)]
+        if GC_FAIL_PERSIST_FOR_TEST.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other(
+                "test task record could not be written",
+            ));
+        }
+        self.persist_task(paths, metadata)
+    }
     /// Thread name recorded by the last `maybe_gc_persisted` run, if any.
     /// Recorded as the run exits, so `Some` also means that run has finished.
     /// A registry whose replay request was covered by another registry's
@@ -378,15 +415,12 @@ impl BgTaskRegistry {
             .name("aft-bash-task-gc".to_string())
             .spawn(move || {
                 let mut finish = FinishSlot(Some(slot_key));
-                if let Err(error) =
-                    registry.scheduled_gc_persisted(&storage_dir, Instant::now(), SystemTime::now)
-                {
-                    crate::slog_warn!("failed to GC persisted background bash tasks: {error}");
-                }
+                let _ =
+                    registry.scheduled_gc_persisted(&storage_dir, Instant::now(), SystemTime::now);
                 finish.finish();
             });
         if let Err(error) = spawned {
-            crate::slog_warn!("failed to spawn persisted background task GC: {error}");
+            Pass::Commands.failed(format_args!("could not start the sweep: {error}"));
             let mut slots = persisted_gc_slots()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -547,6 +581,22 @@ impl BgTaskRegistry {
         }
         let _record_thread = RecordThreadOnExit(&self.inner);
 
+        if matches!(storage_dir.try_exists(), Ok(false)) {
+            return Ok(0);
+        }
+        let age = begin_age_pass(storage_dir, Pass::Commands, now);
+        let mut write_failed = age.error.is_some();
+        let marker_error = age
+            .error
+            .map(|error| format!("could not check or save the sweep clock: {error}"));
+        if !age.may_delete {
+            if let Some(error) = marker_error {
+                Pass::Commands.failed(&error);
+                return Err(error);
+            }
+            return Ok(0);
+        }
+
         #[cfg(target_os = "linux")]
         let protected_scope_ids: HashSet<String> = task_scope_cleanup_slots()
             .lock()
@@ -591,7 +641,7 @@ impl BgTaskRegistry {
             validation_skipped: validation.is_none(),
             scheduled_at,
             root_missing: walk.missing,
-            error: walk.error,
+            error: marker_error.or(walk.error),
             unreadable_sessions: walk.unreadable_sessions,
             directory_read_errors: walk.directory_read_errors,
             ..super::super::gc_memo::PassReport::default()
@@ -842,12 +892,12 @@ impl BgTaskRegistry {
                             // file stamps captured above no longer describe it;
                             // drop them so this visit remembers nothing.
                             evidence = None;
-                            if let Err(error) = self.persist_task(&resolved.paths, &metadata) {
+                            if let Err(error) = self.persist_gc_task(&resolved.paths, &metadata) {
+                                write_failed = true;
                                 pass.error.get_or_insert_with(|| {
                                     format!("failed to persist recovered exit of background task {task_id}: {error}")
                                 });
-                                memo.finish_pass(pass);
-                                return Err(error.to_string());
+                                continue;
                             }
                         }
                     }
@@ -931,12 +981,12 @@ impl BgTaskRegistry {
                         // Persist retirement before deleting the bundle so a
                         // failed delete is retried as delivered, never re-pushed.
                         metadata.completion_delivered = true;
-                        if let Err(error) = self.persist_task(&resolved.paths, &metadata) {
+                        if let Err(error) = self.persist_gc_task(&resolved.paths, &metadata) {
+                            write_failed = true;
                             pass.error.get_or_insert_with(|| {
                                 format!("failed to persist retirement of background task {task_id}: {error}")
                             });
-                            memo.finish_pass(pass);
-                            return Err(error.to_string());
+                            continue;
                         }
                         retired += 1;
                         self.inner
@@ -969,10 +1019,12 @@ impl BgTaskRegistry {
                             );
                         }
                         Err(error) => {
-                            crate::slog_warn!(
-                                "failed to delete background task bundle {}: {error}",
-                                metadata.task_id
-                            );
+                            pass.error.get_or_insert_with(|| {
+                                format!(
+                                    "failed to delete background task bundle {}: {error}",
+                                    metadata.task_id
+                                )
+                            });
                         }
                     }
                 }
@@ -1001,10 +1053,22 @@ impl BgTaskRegistry {
         if retired > 0 {
             crate::slog_info!("retired {retired} expired undelivered completions");
         }
+        let quarantine_error = gc_quarantine(self, storage_dir, now);
+        pass.error = pass.error.or(quarantine_error);
+        let result = if let Some(error) = &pass.error {
+            Pass::Commands.failed(error);
+            if write_failed {
+                Err(error.clone())
+            } else {
+                Ok(deleted)
+            }
+        } else {
+            Pass::Commands.succeeded(now);
+            Ok(deleted)
+        };
         memo.finish_pass(pass);
-        gc_quarantine(self, storage_dir);
         image_cleanup.report();
-        Ok(deleted)
+        result
     }
 
     /// Park deletion of exactly this task at the filesystem-delete boundary.

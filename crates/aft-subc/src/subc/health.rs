@@ -2767,6 +2767,7 @@ impl HealthDiagnosticRollup {
             "bash_task_refusals": Value::Null,
             "mutating_lanes": { "scheduler_busy": true },
             "process_io": crate::process_io::ProcessIoSnapshot::capture().to_value(),
+            "maintenance_last_success_unix_ms": aft_base::clock_pass::last_success_unix_ms(),
             "roots": Value::Null,
         });
         Self {
@@ -2786,6 +2787,21 @@ impl HealthDiagnosticRollup {
             memory_census_answers: 0,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clock_pass_success_is_in_health_metrics_not_the_summary() {
+    use aft_base::clock_pass::Pass;
+    let before = HealthDiagnosticRollup::unavailable();
+    let wall = std::time::UNIX_EPOCH + Duration::from_millis(12_345);
+    Pass::LspOrphans.succeeded(wall);
+    let after = HealthDiagnosticRollup::unavailable();
+    assert_eq!(
+        after.metrics["maintenance_last_success_unix_ms"]["lsp_orphans"],
+        12_345
+    );
+    assert_eq!(after.detail, before.detail);
 }
 
 #[derive(Clone)]
@@ -4779,6 +4795,10 @@ fn assemble_health_report_with_settings(
     metrics.insert(
         "write_ledger_folds_deferred_total".to_string(),
         json!(crate::db::write_ledger::folds_deferred_total()),
+    );
+    metrics.insert(
+        "maintenance_last_success_unix_ms".to_string(),
+        json!(aft_base::clock_pass::last_success_unix_ms()),
     );
     // Keep the default health headline focused on root health and freshness.
     // Include a metric only when this snapshot contains a numeric value.
