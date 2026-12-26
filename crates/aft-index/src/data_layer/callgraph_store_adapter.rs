@@ -1410,10 +1410,8 @@ fn impact_result_with_budget(
         budget_exhausted,
     );
     let target_signature = target.representative.signature.clone();
-    let target_parameters = target_signature
-        .as_deref()
-        .map(|signature| callgraph::extract_parameters(signature, target.representative.lang))
-        .unwrap_or_default();
+    let mut declarations = DeclarationSources::default();
+    let target_parameters = declarations.parameters(store, &target.representative)?;
 
     let mut callers = Vec::new();
     // Each caller file is read once, however many of its call sites are shown,
@@ -1456,12 +1454,7 @@ fn impact_result_with_budget(
             call_expression: lines
                 .and_then(|lines| lines.get(&(site.line.saturating_sub(1) as usize)))
                 .cloned(),
-            parameters: site
-                .caller
-                .signature
-                .as_deref()
-                .map(|signature| callgraph::extract_parameters(signature, site.caller.lang))
-                .unwrap_or_default(),
+            parameters: declarations.parameters(store, &site.caller)?,
             approximate: if stale {
                 Some(true)
             } else {
@@ -2551,7 +2544,10 @@ fn check_call_for_data_flow(
                 Some(facts) => !content_matches_store(store, &target.file, facts.content_hash)?,
                 None => false,
             };
-            let params = target_parameters(&target, target_facts.as_deref());
+            let params = declared_parameters(
+                &target,
+                target_facts.as_deref().map(|facts| facts.source.as_str()),
+            );
             let passes_receiver = passes_receiver_as_argument(node, source, &target);
             for argument in &arguments {
                 let Some(param_name) = params
@@ -2734,20 +2730,61 @@ fn borrowed_value<'tree>(mut node: Node<'tree>, source: &str) -> Node<'tree> {
     }
 }
 
-/// The target's parameters. The stored signature is only the declaration's
-/// first line, so a list that continues below it is read from the source.
-fn target_parameters(
-    target: &StoreNode,
-    facts: Option<&TraceFile>,
-) -> Option<callgraph::ParameterList> {
-    let signature = target.signature.as_deref()?;
-    callgraph::parameter_list(signature, target.lang).or_else(|| {
+/// The parameters `node` declares. The stored signature is only the
+/// declaration's first line, so a list that continues below it is read from
+/// `source`, the node's file.
+fn declared_parameters(node: &StoreNode, source: Option<&str>) -> Option<callgraph::ParameterList> {
+    let signature = node.signature.as_deref()?;
+    callgraph::parameter_list(signature, node.lang).or_else(|| {
         let first_line = signature.lines().next_back()?.trim_end_matches('…');
-        let source = &facts?.source;
-        let from = line_col_to_byte(source, target.line.saturating_sub(1), 0);
+        let source = source?;
+        let from = line_col_to_byte(source, node.line.saturating_sub(1), 0);
         let declaration = from + source.get(from..)?.find(first_line)?;
-        callgraph::parameter_list(&source[declaration..], target.lang)
+        callgraph::parameter_list(&source[declaration..], node.lang)
     })
+}
+
+/// The files `impact` reads for parameter lists that continue below the stored
+/// first line of a declaration, each read once. A file whose content is not
+/// the one indexed is `None`: its stored lines may point elsewhere.
+#[derive(Default)]
+struct DeclarationSources {
+    by_file: HashMap<String, Option<String>>,
+}
+
+impl DeclarationSources {
+    /// The names of the parameters `node` declares; none when its list is
+    /// neither in the stored signature nor readable from the indexed source.
+    fn parameters(
+        &mut self,
+        store: &impl CallGraphRead,
+        node: &StoreNode,
+    ) -> StoreAdapterResult<Vec<String>> {
+        let continues = matches!(node.kind.as_str(), "function" | "method")
+            && node
+                .signature
+                .as_deref()
+                .is_some_and(|text| callgraph::parameters_continue_below(text, node.lang));
+        if continues && !self.by_file.contains_key(&node.file) {
+            let path = store.project_root().join(&node.file);
+            let source = match aft_base::call_places::read_to_string(&path) {
+                Ok(source) => {
+                    let hash = crate::cache_freshness::hash_bytes(source.as_bytes());
+                    content_matches_store(store, &node.file, hash)?.then_some(source)
+                }
+                Err(_) => None,
+            };
+            self.by_file.insert(node.file.clone(), source);
+        }
+        let source = self
+            .by_file
+            .get(&node.file)
+            .and_then(Option::as_deref)
+            .filter(|_| continues);
+        Ok(declared_parameters(node, source)
+            .map(|list| list.names)
+            .unwrap_or_default())
+    }
 }
 
 /// Whether the call passes the object a method is called on as its first

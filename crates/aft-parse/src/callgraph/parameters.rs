@@ -47,6 +47,28 @@ pub fn parameter_list(declaration: &str, lang: LangId) -> Option<ParameterList> 
     Some(ParameterList { receiver, names })
 }
 
+/// Whether the parameter list of a function whose declaration starts with
+/// `first_lines` ends below them: they stop inside the list or inside the
+/// generic parameters before it, or, in C and C++, at the return type. False
+/// for a function without a list, such as `const run = x => {`, where the next
+/// parenthesis belongs to something else.
+pub fn parameters_continue_below(first_lines: &str, lang: LangId) -> bool {
+    if let Some((_, start)) = parameters_start(first_lines, lang) {
+        return split_params(first_lines, start, lang).is_none();
+    }
+    matches!(lang, LangId::C | LangId::Cpp)
+        || Code::new(first_lines, 0, lang)
+            .filter(|(_, ch)| *ch == generics_bracket(lang))
+            .any(|(at, _)| balanced_end(first_lines, at + 1, lang).is_none())
+}
+
+fn generics_bracket(lang: LangId) -> char {
+    match lang {
+        LangId::Go | LangId::Python => '[',
+        _ => '<',
+    }
+}
+
 /// The receiver declared before a Go method's name, and the position just
 /// after the `(` that opens the parameter list.
 ///
@@ -54,10 +76,7 @@ pub fn parameter_list(declaration: &str, lang: LangId) -> Option<ParameterList> 
 /// (`pub(crate)`), a Go receiver, a generic bound (`F: Fn(u32)`) or a
 /// decorator's arguments.
 fn parameters_start(text: &str, lang: LangId) -> Option<(Option<String>, usize)> {
-    let generics = match lang {
-        LangId::Go | LangId::Python => '[',
-        _ => '<',
-    };
+    let generics = generics_bracket(lang);
     let mut receiver = None;
     let mut from = match lang {
         LangId::Rust => after_keyword(text, "fn", lang)?,
@@ -438,6 +457,27 @@ mod tests {
             ("const limit = 42", LangId::TypeScript),
         ] {
             assert_eq!(parameter_list(signature, lang), None, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_list_continues_below_only_when_the_text_stops_before_its_end() {
+        for (signature, lang, continues) in [
+            ("function middle(", LangId::TypeScript, true),
+            ("function middle(first: number,", LangId::TypeScript, true),
+            ("function middle<", LangId::TypeScript, true),
+            ("pub(crate) fn put(", LangId::Rust, true),
+            ("func Map[", LangId::Go, true),
+            ("static int", LangId::C, true),
+            ("function middle(first: number)", LangId::TypeScript, false),
+            ("const run = value =>", LangId::TypeScript, false),
+            ("def run", LangId::Ruby, false),
+        ] {
+            assert_eq!(
+                parameters_continue_below(signature, lang),
+                continues,
+                "{signature}"
+            );
         }
     }
 }

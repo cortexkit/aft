@@ -122,6 +122,11 @@ fn impact_names_the_parameters_of_restricted_functions_and_go_methods() {
             "package demo\n\ntype Store struct{}\n\nfunc sink(v int) {}\n\nfunc (s *Store) Put(key string, ttl int) {\n\tsink(ttl)\n}\n",
             ["key", "ttl"],
         ),
+        (
+            "lib.ts",
+            "function sink(\n  v: number,\n) {}\nfunction middle(\n  first: number, second: number\n) { sink(first); }\n",
+            ["first", "second"],
+        ),
     ] {
         let answers = Answers::of(&[(file, source)]);
         let impact = impact_result(
@@ -135,4 +140,20 @@ fn impact_names_the_parameters_of_restricted_functions_and_go_methods() {
         assert_eq!(impact.callers.len(), 1, "{file}");
         assert_eq!(impact.callers[0].parameters, expected, "{file}");
     }
+}
+
+#[test]
+fn impact_reads_a_continued_list_only_from_the_indexed_source() {
+    let source = "function sink(\n  first: number,\n  second: number,\n) {}\nconst middle = value =>\n  sink(value, Number(value));\n";
+    let answers = Answers::of(&[("lib.ts", source)]);
+    let file = answers.root.join("lib.ts");
+    let impact = || impact_result(&answers.view.callgraph(), &file, "sink", 1, true).unwrap();
+    let indexed = impact();
+    assert_eq!(indexed.parameters, ["first", "second"]);
+    // `middle` declares no parenthesized list; the next one is a call's.
+    assert_eq!(indexed.callers.len(), 1);
+    assert!(indexed.callers[0].parameters.is_empty());
+
+    std::fs::write(&file, source.replace("first", "renamed")).unwrap();
+    assert!(impact().parameters.is_empty());
 }
