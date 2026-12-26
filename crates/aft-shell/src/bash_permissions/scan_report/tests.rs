@@ -562,6 +562,7 @@ fn partly_read_of_marks_only_what_the_scan_cannot_read() {
 
 #[test]
 fn partly_read_listening_respects_quietly_and_restores() {
+    use super::PARTLY_READ;
     assert!(!PARTLY_READ.with_borrow(|slot| slot.is_some()));
     super::partly_read_of(
         "echo hi",

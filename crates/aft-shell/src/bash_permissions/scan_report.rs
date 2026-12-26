@@ -193,7 +193,7 @@ impl Drop for RestorePart {
     }
 }
 
-struct RestorePartly(Option<Option<bool>>);
+struct RestorePartly(Option<bool>);
 
 impl Drop for RestorePartly {
     fn drop(&mut self) {
