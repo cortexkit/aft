@@ -61,6 +61,33 @@ fn database(path: &Path) {
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute_batch("CREATE TABLE example (value TEXT);")
         .unwrap();
+    drop(db);
+    settle(path);
+}
+
+/// Wait until only this process can have `path` open. A child that a parallel
+/// test starts gets a copy of all open files of this process, and closes them
+/// when its own program starts.
+fn settle(path: &Path) {
+    let own = std::fs::read_link("/proc/self/exe").unwrap();
+    let this = PathBuf::from(format!("/proc/{}", std::process::id()));
+    let is_copy = |process: &Path| {
+        process != this
+            && std::fs::read_link(process.join("exe")).is_ok_and(|exe| exe == own)
+            && std::fs::read_dir(process.join("fd")).is_ok_and(|list| {
+                list.flatten()
+                    .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|file| file == path))
+            })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .any(|process| is_copy(&process.path()))
+    {
+        assert!(std::time::Instant::now() < deadline, "{path:?} stays open");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// A folder with a database and an ordinary file, below the temporary directory.
@@ -216,7 +243,11 @@ fn delete_open_database_only_mapped_is_refused() {
         )
     };
     assert_ne!(map, libc::MAP_FAILED);
+    // SAFETY: `map` is the mapping made above. A child of a parallel test must
+    // not get a copy of it.
+    assert_eq!(unsafe { libc::madvise(map, 4096, libc::MADV_DONTFORK) }, 0);
     drop(open);
+    settle(&file);
     let response = delete(&f, &[&folder]);
     // SAFETY: `map` is the mapping made above and has no other user.
     assert_eq!(unsafe { libc::munmap(map, 4096) }, 0);
@@ -297,6 +328,7 @@ fn delete_open_database_held_by_a_worker_after_the_main_thread_ended_is_refused(
     let _route = f.plugin();
     let (folder, file) = scratch(&temp);
     let holder = WorkerOnly::opens(&file);
+    settle(&file);
     let name = std::fs::read_to_string(format!("/proc/{}/comm", holder.0)).unwrap();
     let response = delete(&f, &[&folder]);
     assert_held(&response, &file, holder.0 as u32, name.trim_end());
@@ -381,6 +413,7 @@ fn delete_open_database_locked_by_a_process_without_visible_files_is_refused() {
     let shm = PathBuf::from(format!("{}-shm", file.display()));
     std::fs::write(&shm, "index").unwrap();
     let holder = Hidden::locks(&shm);
+    settle(&shm);
     // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } != 0 {
         assert!(std::fs::read_dir(format!("/proc/{}/fd", holder.0)).is_err());
@@ -440,6 +473,28 @@ fn delete_open_database_with_only_a_companion_open_is_refused() {
         assert!(companion.exists());
     }
     assert!(file.exists());
+}
+
+/// SQLite follows a link at the name of the log.
+#[test]
+fn delete_open_database_with_a_linked_log_that_is_open_is_refused() {
+    let f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let _route = f.plugin();
+    let (folder, file) = scratch(&temp);
+    let log = temp.path().join("live-log");
+    std::fs::write(&log, "log").unwrap();
+    let link = PathBuf::from(format!("{}-wal", file.display()));
+    std::os::unix::fs::symlink(&log, &link).unwrap();
+    let holder = Holder::opens(&log);
+    for target in [&folder, &file] {
+        assert_held(&delete(&f, &[target]), &log, holder.pid(), "sh");
+        assert!(file.exists());
+    }
+    drop(holder);
+    let response = delete(&f, &[&folder]);
+    assert!(response.success, "{:?}", response.data);
+    assert!(log.exists());
 }
 
 /// One held member stops the call before the first member is deleted.

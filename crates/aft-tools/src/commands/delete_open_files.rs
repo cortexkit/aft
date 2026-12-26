@@ -252,6 +252,11 @@ mod linux {
                         pending.push(entry?.path());
                     }
                 }
+                // SQLite follows a link at the name of a companion file, so a
+                // process can have the target open.
+                if metadata.is_symlink() && is_companion(&path) {
+                    pending.extend(path.canonicalize().ok().filter(|target| target.is_file()));
+                }
                 if is_sqlite_file(&path) {
                     // The scan cannot read the processes of a different user,
                     // who is the most probable user of this file.
@@ -325,6 +330,13 @@ mod linux {
             io::ErrorKind::TimedOut,
             "the scan of the processes took too long",
         ))
+    }
+
+    fn is_companion(path: &Path) -> bool {
+        let name = path.as_os_str().as_bytes();
+        COMPANIONS
+            .iter()
+            .any(|suffix| name.ends_with(suffix.as_bytes()))
     }
 
     /// The other files that SQLite uses together with `path`, which can be the
