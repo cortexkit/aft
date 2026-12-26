@@ -274,11 +274,19 @@ def seed(aft, directory, session, case_rename):
     })
 
 
-def inventory(aft, directory, session, case_rename):
+CASE_NAMES = ("Case.txt", "case.txt")
+
+
+def inventory(aft, directory, session, case_rename, previous=None):
+    """The undo entries and checkpoints of one cohort, compared with `previous` when given.
+
+    AFT 0.75.0 undoes a case-only rename but lists no history under either of its
+    names, so these two may be empty as long as no entry that was listed is lost.
+    """
     paths = ["edited.txt", "created.txt", "patch-a.txt", "patch-b.txt", "deleted.txt", "move-source.txt",
              "moved.txt", "checkpoint.txt"]
     if case_rename:
-        paths += ["Case.txt", "case.txt"]
+        paths += CASE_NAMES
     histories = {}
     for path in paths:
         reply = aft.send("edit_history", session, file=str(directory / path))
@@ -288,7 +296,12 @@ def inventory(aft, directory, session, case_rename):
     checkpoints = aft.ok(session, "list_checkpoints", session)["checkpoints"]
     aft.checks.equal(f"{session} has its checkpoint", ["before-update"], [cp["name"] for cp in checkpoints])
     aft.checks.equal(f"{session} has undo history for each edit kind", [],
-                     [path for path in paths if not histories[path]])
+                     [path for path in paths if not histories[path] and path not in CASE_NAMES])
+    if previous is not None:
+        old_histories, old_checkpoints = previous
+        unlisted = [name for name in CASE_NAMES if old_histories.get(name) == []]
+        aft.checks.equal(f"{session} keeps every undo entry and checkpoint", (old_histories, old_checkpoints),
+                         ({**histories, **{name: [] for name in unlisted}}, checkpoints))
     return histories, checkpoints
 
 
@@ -512,8 +525,7 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
                 if session != main_session:
                     checks.equal(f"{session} effective settings reported in status", old_features[session],
                                  configure(aft, project, user, session))
-                checks.equal(f"{session} retains every undo entry and checkpoint", old_entries[session],
-                             inventory(aft, project / cohort, session, case))
+                inventory(aft, project / cohort, session, case, old_entries[session])
         for project in projects:
             session = f"step-{project.name}-forward"
             configure(aft, project, user, session)
@@ -530,8 +542,7 @@ def rehearse(old: Path, new: Path, root: Path, checks: Checks):
             session = f"step-{project.name}-rollback"
             checks.equal(f"{session} settings after database rollback", old_features[session],
                          configure(aft, project, user, session))
-            checks.equal(f"{session} rollback keeps old undo entries and checkpoint", old_entries[session],
-                         inventory(aft, project / "rollback", session, case))
+            inventory(aft, project / "rollback", session, case, old_entries[session])
             undo_fixture(aft, project / "rollback", session, case)
 
 
