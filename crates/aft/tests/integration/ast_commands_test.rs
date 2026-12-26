@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 use super::helpers::AftProcess;
 
+mod tool_languages;
+
 fn setup_project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let temp_dir = tempfile::tempdir().expect("create temp dir");
 
