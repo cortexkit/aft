@@ -28,15 +28,18 @@ fi
 if [ -n "${AFT_TEST_GH_DELAY_SECONDS:-}" ] && [ "$1" != "api" ]; then
   sleep "$AFT_TEST_GH_DELAY_SECONDS"
 fi
-case "$1" in
-  issue)
+case "$1:$2" in
+  issue:view)
     printf '%s\n' '{"number":7,"title":"Fixture issue","state":"OPEN","body":"one\ntwo\nthree\nhttps://github.com/user-attachments/files/7/screenshot.png","url":"https://github.com/owner/repo/issues/7","comments":[]}'
     ;;
-  pr)
+  pr:view)
     printf '%s\n' '{"number":9,"title":"Fixture pull request","state":"OPEN","body":"pull request body","url":"https://github.com/owner/repo/pull/9","comments":[],"files":[],"reviews":[]}'
     ;;
-  api)
+  api:graphql)
     printf '%s\n' '{"data":{"repository":{"nameWithOwner":"owner/repo","pullRequest":{"number":9,"title":"Fixture pull request","state":"OPEN","body":"pull request body","comments":[],"files":[],"reviews":[]}}}}'
+    ;;
+  api:repos/*/timeline*)
+    printf '%s\n' '[]'
     ;;
   *)
     exit 1
@@ -102,6 +105,12 @@ fn write_timeline_fake_gh(bin_dir: &Path) {
     link_cached_executable(
         &script,
         br#"#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --json|-R|--paginate|-f|-F) ;;
+    -*) printf 'unknown flag: %s\n' "$arg" >&2; exit 1 ;;
+  esac
+done
 case "$1:$2" in
   pr:view)
     cat <<'JSON'
@@ -113,9 +122,10 @@ JSON
 {"data":{"repository":{"nameWithOwner":"cortexkit/aft","pullRequest":{"number":999,"reviews":{"nodes":[{"author":{"login":"reviewer-one"},"body":"Looks good","state":"APPROVED","submittedAt":"2026-09-03T05:20:00Z","comments":{"totalCount":2,"nodes":[{"author":{"login":"inline-one"},"body":"Inline comment one","createdAt":"2026-09-03T05:40:00Z","path":"src/timeline.rs","line":12},{"author":{"login":"inline-two"},"body":"Inline comment two","createdAt":"2026-09-03T05:45:00Z","path":"src/timeline.rs","line":24}]}}]}}}}}
 JSON
     ;;
-  api:repos/*)
+  api:repos/*/timeline*)
+    [ "$3" = --paginate ] || exit 1
     cat <<'JSON'
-[[{"event":"labeled","created_at":"2026-09-03T05:05:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}},{"event":"closed","created_at":"2026-09-03T06:57:00Z","actor":{"login":"aft-alfonso[bot]"},"commit_id":"0123456789abcdef"},{"event":"reopened","created_at":"2026-09-03T07:00:00Z","actor":{"login":"maintainer"}}]]
+[{"event":"labeled","created_at":"2026-09-03T05:05:00Z","actor":{"login":"maintainer"},"label":{"name":"bug"}}][{"event":"closed","created_at":"2026-09-03T06:57:00Z","actor":{"login":"aft-alfonso[bot]"},"commit_id":"0123456789abcdef"},{"event":"reopened","created_at":"2026-09-03T07:00:00Z","actor":{"login":"maintainer"}}]
 JSON
     ;;
   *)
@@ -638,7 +648,7 @@ case "$1:$2" in
     printf '%s\n' '{"data":{"repository":{"nameWithOwner":"owner/repo","pullRequest":{"number":410,"title":"Counted discussion","state":"OPEN","body":"Fixture body","comments":[],"files":[],"reviews":[]}}}}'
     ;;
   api:repos/*)
-    printf '%s\n' '[[]]'
+    printf '%s\n' '[]'
     ;;
   *) exit 1 ;;
 esac
