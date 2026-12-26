@@ -14,7 +14,7 @@ fn replace_command(ctx: &crate::context::AppContext, task: &ResolvedTask, comman
     .unwrap();
 }
 
-async fn receive(
+pub(super) async fn receive(
     output: &mut tokio::sync::mpsc::Receiver<WriterFrame>,
     corr: u64,
     ty: FrameType,
@@ -37,7 +37,7 @@ async fn receive(
     .unwrap_or_else(|_| panic!("shells request {corr} did not produce {ty:?}"))
 }
 
-async fn request(
+pub(super) async fn request(
     service: &Arc<Service>,
     tx: &WriterSender,
     metrics: &Arc<DispatchPathMetrics>,
@@ -66,7 +66,7 @@ async fn request(
         .unwrap();
 }
 
-async fn settled_calls(service: &Service) -> u64 {
+pub(super) async fn settled_calls(service: &Service) -> u64 {
     let _refresh = service.refresh_gate.lock().await;
     // The per-service counter keeps collections in concurrently running
     // fixtures from affecting the idle assertions.

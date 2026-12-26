@@ -244,3 +244,226 @@ fn shells_v1_one_written_task_reads_one_saved_row() {
         assert_eq!(written.unwrap(), ROWS);
     });
 }
+
+/// A finished task with files and a database row, but in no registry, as every
+/// task of a project that nobody opened since the last restart.
+fn finished_task(dir: &std::path::Path, db: &crate::db::DbMutex) -> ResolvedTask {
+    let (_, _, task) = captured(dir, b"output\n", false, true);
+    save_row(db, &task);
+    task
+}
+
+fn save_row(db: &crate::db::DbMutex, task: &ResolvedTask) {
+    let metadata = read_task_at(task).unwrap();
+    upsert_bash_task(
+        &db.lock().unwrap(),
+        &metadata.to_bash_task_row("test", &task.paths).unwrap(),
+    )
+    .unwrap();
+}
+
+/// What one quiet tick collects while no revision moves, with the files it
+/// opened and the file stamps it read.
+fn tick(executor: &Executor, db: &crate::db::DbMutex, facts: DbFacts) -> (Collected, u64, usize) {
+    use aft_engine::test_bridge::bash_remote::{with_artifact_opens, work_counts};
+    with_artifact_opens(|count| count.set(0));
+    work_counts::reset();
+    let collected =
+        collect_with_revisions(executor, Some(db), SampleRows::ProbeSources, facts, 0, 0);
+    let counts = work_counts::get();
+    let opens = with_artifact_opens(|count| count.get()) + counts.opens as u64;
+    (collected, opens, counts.stats)
+}
+
+/// Ticks until one finds nothing to do. Listing a task for the first time
+/// writes its revision to its file, which the tick after it sees as a change.
+fn settle(executor: &Executor, db: &crate::db::DbMutex, mut facts: DbFacts) -> DbFacts {
+    for _ in 0..5 {
+        let (collected, _, _) = tick(executor, db, facts);
+        facts = collected.db;
+        if !collected.rows_refreshed {
+            return facts;
+        }
+    }
+    panic!("unchanged tasks were collected again on every tick");
+}
+
+fn listed(collected: &Collected, task: &ResolvedTask) -> Row {
+    assert!(collected.rows_refreshed, "a tick missed the change");
+    collected
+        .rows
+        .iter()
+        .find(|row| row.task_id == task.paths.task_id)
+        .expect("the task is listed")
+        .clone()
+}
+
+#[test]
+fn shells_v1_quiet_tick_reads_only_stamps_and_every_change_still_shows() {
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+    let (dir, ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let registry = ctx.bash_background();
+    let saved: Vec<_> = (0..3).map(|_| finished_task(dir.path(), &db)).collect();
+    let live: Vec<_> = (0..2)
+        .map(|_| {
+            let (_, _, task) = captured(dir.path(), b"output\n", false, true);
+            registry
+                .insert_shell_fixture(read_task_at(&task).unwrap(), task.paths.clone())
+                .unwrap();
+            task
+        })
+        .collect();
+    // The files say that this task ended before the window, the row doesn't.
+    // It is not listed, and that must not cost a collection on every tick.
+    let unlisted = finished_task(dir.path(), &db);
+    let mut metadata = read_task_at(&unlisted).unwrap();
+    metadata.finished_at = Some(now() - RETENTION_MS - 60_000);
+    write_task_at(&unlisted, &metadata).unwrap();
+    assert!(!registry.watchdog_started_for_test());
+
+    let first = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 0, 0);
+    assert_eq!(first.rows.len(), 5);
+    let facts = settle(&executor, &db, first.db);
+    let (quiet, opens, stats) = tick(&executor, &db, facts);
+    assert!(!quiet.rows_refreshed && quiet.rows.is_empty());
+    assert_eq!(opens, 0, "a quiet tick opened task files");
+    assert_eq!(stats, 4 * 4 + 2 * 2, "every listed task is still checked");
+
+    // A descendant of the finished command writes on.
+    super::cache::append(&saved[0].paths.stdout, b"late\n");
+    let (late, ..) = tick(&executor, &db, quiet.db);
+    assert_eq!(listed(&late, &saved[0]).output_bytes.stdout, 12);
+
+    // Another file of the same size takes the place of the output.
+    let facts = settle(&executor, &db, late.db);
+    let replacement = dir.path().join("replacement");
+    std::fs::write(&replacement, b"OUTPUT\n").unwrap();
+    std::fs::rename(&replacement, &saved[2].paths.stdout).unwrap();
+    let (replaced, ..) = tick(&executor, &db, facts);
+    listed(&replaced, &saved[2]);
+
+    // A registry's task changes. Normally the facts revision moves with it;
+    // this test keeps that still, so only the look at the registry can tell.
+    let facts = settle(&executor, &db, replaced.db);
+    registry
+        .update_shell_fixture(&live[0].paths.task_id, |metadata| {
+            metadata.exit_code = Some(7);
+        })
+        .unwrap();
+    let (exited, ..) = tick(&executor, &db, facts);
+    let exit = listed(&exited, &live[0]).exit.unwrap();
+    assert_eq!(exit.code, Some(7));
+
+    // Somebody opens the project, and its registry takes over a saved task.
+    let facts = settle(&executor, &db, exited.db);
+    registry
+        .insert_shell_fixture(read_task_at(&saved[1]).unwrap(), saved[1].paths.clone())
+        .unwrap();
+    let (adopted, ..) = tick(&executor, &db, facts);
+    listed(&adopted, &saved[1]);
+    assert!(!adopted.sources[&saved[1].paths.task_id].is_persisted());
+
+    // Tasks that leave the window cost nothing, not even one last collection.
+    let mut facts = settle(&executor, &db, adopted.db);
+    let expired = facts
+        .saved
+        .values_mut()
+        .find(|row| row.task_id == saved[2].paths.task_id)
+        .unwrap();
+    expired.completed_at = Some((now() - RETENTION_MS - 60_000) as i64);
+    let (after, opens, stats) = tick(&executor, &db, facts);
+    assert!(!after.rows_refreshed);
+    assert_eq!((opens, stats), (0, 2 * 4 + 3 * 2));
+}
+
+/// Nothing but reading it again tells how an unfinished task without a
+/// registry is doing. That is done for this one alone, until it ends.
+#[test]
+fn shells_v1_quiet_tick_reads_only_the_unfinished_saved_task_again() {
+    let (dir, _ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    for _ in 0..3 {
+        finished_task(dir.path(), &db);
+    }
+    let (_, _, pending) = captured(dir.path(), b"", false, false);
+    let mut metadata = read_task_at(&pending).unwrap();
+    metadata.remote = Some(serde_json::from_value(json!({"harness":"test","session":"plain-session","job_id":"0b816da2-78cb-4fef-8abc-000000000007","stdout_len":0,"stderr_len":0,"cancel_requested":false})).unwrap());
+    write_task_at(&pending, &metadata).unwrap();
+    save_row(&db, &pending);
+
+    let first = collect_at_store_revision(&executor, Some(&db), true, DbFacts::default(), 0, 0);
+    assert_eq!(listed(&first, &pending).state, "queued");
+    let facts = settle(&executor, &db, first.db);
+    let (quiet, opens, _) = tick(&executor, &db, facts);
+    assert!(!quiet.rows_refreshed);
+    assert!(opens > 0, "the unfinished task was not checked");
+
+    let mut metadata = read_task_at(&pending).unwrap();
+    metadata.mark_terminal(BgTaskStatus::Completed, Some(3), None);
+    write_task_at(&pending, &metadata).unwrap();
+    let (ended, ..) = tick(&executor, &db, quiet.db);
+    assert_eq!(listed(&ended, &pending).state, "ended");
+    let facts = settle(&executor, &db, ended.db);
+    let (quiet, opens, stats) = tick(&executor, &db, facts);
+    assert!(!quiet.rows_refreshed);
+    assert_eq!((opens, stats), (0, 4 * 4));
+}
+
+/// The timer itself, with an app that watches: after the first frames it goes
+/// on looking every second but builds no rows until a file changes.
+#[tokio::test(start_paused = true)]
+async fn shells_v1_watch_ticks_over_finished_tasks_build_no_rows() {
+    use super::idle::{receive, request, settled_calls};
+    use aft_engine::test_bridge::bash_remote::BgTaskRegistryTestExt as _;
+    let (dir, ctx, executor, app) = status_context();
+    let db = app.db().unwrap();
+    let saved: Vec<_> = (0..5).map(|_| finished_task(dir.path(), &db)).collect();
+    for _ in 0..2 {
+        let (_, _, task) = captured(dir.path(), b"output\n", false, true);
+        ctx.bash_background()
+            .insert_shell_fixture(read_task_at(&task).unwrap(), task.paths.clone())
+            .unwrap();
+    }
+    let (_changes, rx) = watch::channel(0);
+    let service = Service::with_changes(app, executor, rx, Some((0, 0)));
+    let _stop = service.stop.clone().drop_guard();
+    let identity = ManagementIdentity {
+        principal: Some(subc_protocol::Principal::Direct),
+        operator_app: Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42)),
+        ..Default::default()
+    };
+    let metrics = Arc::new(DispatchPathMetrics::new());
+    let (tx, mut output) = tokio::sync::mpsc::channel(64);
+    request(&service, &tx, &metrics, &identity, 1, "shells.watch").await;
+    let first = receive(&mut output, 1, FrameType::StreamData).await;
+    assert_eq!(first["rows"].as_array().unwrap().len(), 7);
+
+    let built = || service.rows_built.load(Ordering::Relaxed);
+    let mut before = 0;
+    for _ in 0..10 {
+        settled_calls(&service).await;
+        if built() == before {
+            break;
+        }
+        before = built();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    assert!(before >= 7, "the first frame built no rows");
+    let calls = settled_calls(&service).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let ticks = settled_calls(&service).await - calls;
+    assert!(ticks >= 5, "only {ticks} ticks in ten seconds");
+    assert_eq!(built(), before, "quiet ticks built rows");
+
+    super::cache::append(&saved[3].paths.stdout, b"late\n");
+    loop {
+        let frame = receive(&mut output, 1, FrameType::StreamData).await;
+        let row = &frame["row"];
+        if row["task_id"] == saved[3].paths.task_id && row["output_bytes"]["stdout"] == 12 {
+            break;
+        }
+    }
+    assert!(built() > before);
+    assert!(service.cancel(route_key(41, 1), 1).await);
+}

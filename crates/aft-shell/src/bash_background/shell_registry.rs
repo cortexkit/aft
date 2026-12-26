@@ -165,16 +165,88 @@ pub struct ShellSnapshotCache {
             ShellReader,
         ),
     >,
+    /// Saved rows the last collection could keep no sample of, with what it
+    /// saw: a task that still runs without a registry here, or `None` for one
+    /// whose files could not be read.
+    unsettled: HashMap<String, Option<Vec<u8>>>,
 }
 
 impl ShellSnapshotCache {
+    /// Forget the tasks a collection did not visit: `ids` are the ones it
+    /// lists, `saved_rows` the ones the database still offers it.
+    ///
+    /// A saved row can stay unlisted, for example because its files say the
+    /// task ended longer ago than the database does. Its sample is kept, so
+    /// that its files are not opened again as long as they don't change.
     #[doc(hidden)]
-    pub fn retain(&mut self, ids: &HashMap<String, ShellReader>) {
+    pub fn retain(&mut self, ids: &HashMap<String, ShellReader>, saved_rows: &HashSet<&str>) {
         self.live
             .retain(|id, _| ids.get(id).is_some_and(|reader| !reader.is_persisted()));
-        self.saved
-            .retain(|id, _| ids.get(id).is_some_and(ShellReader::is_persisted));
+        let visited =
+            |id: &str| saved_rows.contains(id) && ids.get(id).is_none_or(ShellReader::is_persisted);
+        self.saved.retain(|id, _| visited(id));
+        self.unsettled.retain(|id, _| visited(id));
     }
+
+    /// Whether a collection would now see something else in this saved row's
+    /// files than the last one did.
+    ///
+    /// This looks only at file stamps, except for an unsettled row. Nothing
+    /// but reading that one again tells whether its process still runs.
+    #[doc(hidden)]
+    pub fn saved_row_changed(&self, row: &BashTaskRow) -> bool {
+        if let Some((_, stamps, _, reader)) = self.saved.get(&row.task_id) {
+            return *stamps != saved_stamps(&reader.paths, &reader.metadata.mode);
+        }
+        self.unsettled.get(&row.task_id).is_none_or(|last| {
+            let now = ShellReader::persisted_observed(row).map(|(snapshot, ..)| snapshot.encoded());
+            *last != now
+        })
+    }
+
+    /// Whether a task that the last collection found in a registry, and that
+    /// `retained` still keeps, is not among the `seen` ones any more.
+    #[doc(hidden)]
+    pub fn live_task_gone(
+        &self,
+        seen: &HashSet<String>,
+        retained: impl Fn(&PersistedTask) -> bool,
+    ) -> bool {
+        self.live
+            .iter()
+            .any(|(id, (_, _, snapshot))| retained(&snapshot.metadata) && !seen.contains(id))
+    }
+}
+
+impl ShellSnapshot {
+    /// Everything in the snapshot, for comparing two of them.
+    fn encoded(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            &self.metadata,
+            self.stdout,
+            self.stderr,
+            self.last_output_at_ms,
+        ))
+        .expect("task metadata serializes")
+    }
+}
+
+/// What the shells list shows of a task and can change while the task is
+/// registered. Reading it copies nothing.
+fn shown_state(metadata: &PersistedTask) -> impl PartialEq + '_ {
+    (
+        &metadata.status,
+        metadata.finished_at,
+        metadata.exit_code,
+        metadata.status_reason.as_deref(),
+        metadata.local_fallback_started,
+        metadata.shell_remote_job_id.as_deref(),
+        metadata.shell_remote_host.as_deref(),
+        metadata
+            .remote
+            .as_ref()
+            .map(|remote| (remote.job_id, super::remote::RemotePhase::of(remote).tag())),
+    )
 }
 
 fn output_stamps(paths: &TaskPaths, mode: &BgMode) -> Vec<Option<FileStamp>> {
@@ -221,18 +293,26 @@ impl ShellReader {
                 return Some((snapshot.clone(), reader.clone()));
             }
         }
-        let (snapshot, reader, stamps) = Self::persisted_observed(row)?;
+        let Some((snapshot, reader, stamps)) = Self::persisted_observed(row) else {
+            cache.saved.remove(&row.task_id);
+            cache.unsettled.insert(row.task_id.clone(), None);
+            return None;
+        };
         // A running process can disappear without writing an exit marker. Its
         // liveness still needs the recovery checks on every observation.
         if snapshot.metadata.is_terminal()
             && stamps == saved_stamps(&reader.paths, &reader.metadata.mode)
         {
+            cache.unsettled.remove(&row.task_id);
             cache.saved.insert(
                 row.task_id.clone(),
                 (row.clone(), stamps, snapshot.clone(), reader.clone()),
             );
         } else {
             cache.saved.remove(&row.task_id);
+            cache
+                .unsettled
+                .insert(row.task_id.clone(), Some(snapshot.encoded()));
         }
         Some((snapshot, reader))
     }
@@ -727,6 +807,46 @@ impl BgTaskRegistry {
         cached
             .into_iter()
             .any(|(task, output, mode)| task.shell_output_key(&watched, mode) != *output)
+    }
+
+    /// Whether a collection would now find another task, another state or
+    /// other output in this registry than the last one did. Copies no task's
+    /// record and opens no file. Adds the tasks it looked at to `seen`; those
+    /// are all that `retained` keeps, unless the answer is yes.
+    #[doc(hidden)]
+    pub fn shell_tasks_changed(
+        &self,
+        cache: &ShellSnapshotCache,
+        retained: impl Fn(&PersistedTask) -> bool,
+        seen: &mut HashSet<String>,
+    ) -> bool {
+        let tasks: Vec<_> = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        let watched = self.shell_watched_tasks();
+        tasks.into_iter().any(|task| {
+            // A collection skips a task whose lock is poisoned.
+            let Ok(state) = task.lock_state() else {
+                return false;
+            };
+            if !retained(&state.metadata) {
+                return false;
+            }
+            seen.insert(task.task_id.clone());
+            let Some((_, output, snapshot)) = cache.live.get(&task.task_id) else {
+                return true;
+            };
+            if shown_state(&state.metadata) != shown_state(&snapshot.metadata) {
+                return true;
+            }
+            drop(state);
+            task.shell_output_key(&watched, &snapshot.metadata.mode) != *output
+        })
     }
 
     /// Snapshot every task that `retained` keeps, reusing cached snapshots

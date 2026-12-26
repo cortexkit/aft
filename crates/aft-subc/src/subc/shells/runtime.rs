@@ -28,6 +28,9 @@ const LIVE_OUTPUT_PROBE_INTERVAL: Duration = Duration::from_secs(3);
 enum SampleRows {
     OnFactsChange,
     ProbeLiveOutput,
+    /// Collect the rows only if a file or a registry shows a change to some
+    /// row, live or saved.
+    ProbeSources,
     Requested,
 }
 
@@ -195,6 +198,9 @@ pub(in crate::subc) struct Service {
     stop: CancellationToken,
     #[cfg(test)]
     collect_calls: std::sync::atomic::AtomicU64,
+    /// Rows built by this service's refreshes.
+    #[cfg(test)]
+    rows_built: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     driver_done: CancellationToken,
     #[cfg(test)]
@@ -251,6 +257,8 @@ impl Service {
             #[cfg(test)]
             collect_calls: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            rows_built: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             driver_done: CancellationToken::new(),
             #[cfg(test)]
             fixed_revisions,
@@ -278,17 +286,23 @@ impl Service {
                 if service.subscriptions.lock().await.is_empty() {
                     continue;
                 }
-                let rows = rows
-                    || service
+                // No watchdog reports what happens to a task without a registry
+                // here, so each tick looks for changes to those itself.
+                let unwatched = !rows
+                    && service
                         .sources
                         .read()
                         .await
                         .values()
                         .any(ShellReader::is_persisted);
                 let at = tokio::time::Instant::now();
-                let sampling = if rows {
+                let sampling = if rows || unwatched {
                     next_live_probe = at + LIVE_OUTPUT_PROBE_INTERVAL;
-                    SampleRows::Requested
+                    if rows {
+                        SampleRows::Requested
+                    } else {
+                        SampleRows::ProbeSources
+                    }
                 } else if at >= next_live_probe {
                     // A descendant can keep writing after its task leaves the
                     // watchdog. Check for late output without rebuilding rows
@@ -299,7 +313,7 @@ impl Service {
                     SampleRows::OnFactsChange
                 };
                 service.refresh_if_subscribed(sampling).await;
-                if rows {
+                if rows || unwatched {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
@@ -391,6 +405,9 @@ impl Service {
         let Ok((_refresh, mut collected)) = collected else {
             return;
         };
+        #[cfg(test)]
+        self.rows_built
+            .fetch_add(collected.rows.len() as u64, Ordering::Relaxed);
         mark("refresh_state_write");
         let mut state = self.state.write().await;
         mark("refresh_sources_write");
@@ -416,7 +433,13 @@ impl Service {
         } else {
             state.update_status(collected.status);
         }
+        let listed = state.rows.len();
         state.expire(now());
+        if state.rows.len() != listed {
+            // Without its row a source can't be asked for any more, but a
+            // saved one would keep the driver looking for changes to it.
+            sources.retain(|id, _| state.rows.contains_key(id));
+        }
         if before != state.sequence {
             self.changed.send_replace(state.sequence);
         }
@@ -1121,14 +1144,17 @@ fn project_row(
     }
 }
 
-fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) {
+/// Whether the row's revision is recorded with its task. If that failed, the
+/// row keeps the `previous` one.
+fn set_row_revision(row: &mut Row, reader: &ShellReader, previous: u64) -> bool {
     row.revision = 0;
     let fingerprint = blake3::hash(&serde_json::to_vec(row).unwrap())
         .to_hex()
         .to_string();
-    row.revision = reader
-        .shell_revision_if_changed(&row.task_id, &fingerprint)
-        .unwrap_or(previous);
+    let recorded = reader.shell_revision_if_changed(&row.task_id, &fingerprint);
+    let saved = recorded.is_ok();
+    row.revision = recorded.unwrap_or(previous);
+    saved
 }
 
 fn readiness(value: &Value) -> Readiness {
@@ -1167,6 +1193,9 @@ struct DbFacts {
     /// here then describe rows nobody has seen, so the next collection must
     /// not take equal keys to mean that nothing changed.
     unpublished: bool,
+    /// The revision of a row without a registry could not be recorded. No
+    /// change will announce that it can be now, so every tick tries again.
+    unsaved_revision: bool,
     root_agents: BTreeMap<String, Vec<String>>,
     truncated_roots: std::collections::BTreeSet<String>,
     holders: HashMap<ScopeKey, GrantHolder>,
@@ -1484,6 +1513,39 @@ fn read_saved_rows(
     Some((saved_key, Some(SavedChanges { kept, read })))
 }
 
+/// Whether the database still offers this row to the list. Rows are read again
+/// only when the store changes, so one that was in the window when it was read
+/// can have left it since.
+fn saved_in_window(row: &crate::db::bash_tasks::BashTaskRow, observed_at: u64) -> bool {
+    let completed_at = row.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
+    state::ended_retained(completed_at, observed_at)
+}
+
+/// Whether collecting the rows now could give others than the last time, given
+/// that the store and the facts did not change since. Rows that only left the
+/// window are not a change: they expire from the published list by themselves.
+fn sources_changed(
+    contexts: &[Arc<crate::context::AppContext>],
+    facts: &DbFacts,
+    observed_at: u64,
+) -> bool {
+    let in_window = |metadata: &crate::bash_background::persistence::PersistedTask| {
+        state::ended_retained(metadata.finished_at, observed_at)
+    };
+    let mut live = std::collections::HashSet::new();
+    facts.unsaved_revision
+        || contexts.iter().any(|ctx| {
+            ctx.bash_background()
+                .shell_tasks_changed(&facts.samples, in_window, &mut live)
+        })
+        || facts.samples.live_task_gone(&live, in_window)
+        || facts
+            .saved
+            .values()
+            .filter(|row| saved_in_window(row, observed_at) && !live.contains(&row.task_id))
+            .any(|row| facts.samples.saved_row_changed(row))
+}
+
 fn collect_with_revisions(
     executor: &Executor,
     db: Option<&crate::db::DbMutex>,
@@ -1539,6 +1601,7 @@ fn collect_with_revisions(
                     ctx.bash_background()
                         .shell_outputs_changed(&facts.samples, in_window)
                 }),
+                SampleRows::ProbeSources => sources_changed(&contexts, &facts, observed_at),
                 SampleRows::Requested => true,
             });
     let mut observations = Vec::new();
@@ -1547,7 +1610,7 @@ fn collect_with_revisions(
         if observe {
             let registry = ctx.bash_background();
             for snapshot in registry.shell_snapshots_cached(&mut facts.samples, in_window) {
-                if !state::retained(&project_row(&snapshot, None), now()) {
+                if !state::ended_retained(snapshot.metadata.finished_at, now()) {
                     continue;
                 }
                 if let Some(reader) = registry.shell_reader(&snapshot.metadata.task_id) {
@@ -1559,31 +1622,28 @@ fn collect_with_revisions(
     }
     if observe {
         let observed_at = now();
+        let mut offered = std::collections::HashSet::new();
         for saved in facts.saved.values() {
             if sources.contains_key(&saved.task_id) {
                 continue;
             }
-            // `facts.saved` is reloaded only when the store changes, so a row
-            // loaded while in the window can expire later. Skip it before
-            // sampling, or each collection would reopen its files and then
-            // drop the sample again.
-            let completed_at = saved.completed_at.map(|ms| u64::try_from(ms).unwrap_or(0));
-            if !state::ended_retained(completed_at, observed_at) {
+            // Skip an expired row before sampling, or each collection would
+            // reopen its files and then drop the sample again.
+            if !saved_in_window(saved, observed_at) {
                 continue;
             }
+            offered.insert(saved.task_id.as_str());
             if let Some((snapshot, reader)) =
                 ShellReader::persisted_cached(saved, &mut facts.samples)
             {
-                if !state::retained(&project_row(&snapshot, None), now()) {
+                if !state::ended_retained(snapshot.metadata.finished_at, now()) {
                     continue;
                 }
                 sources.insert(snapshot.metadata.task_id.clone(), reader);
                 observations.push(snapshot);
             }
         }
-    }
-    if observe {
-        facts.samples.retain(&sources);
+        facts.samples.retain(&sources, &offered);
     }
     if dirty && db_available {
         let scopes = observations
@@ -1617,13 +1677,15 @@ fn collect_with_revisions(
             );
             rows.push(row);
         }
+        facts.unsaved_revision = false;
     }
     let mut root_agents = facts.root_agents.clone();
     root_agents.retain(|root, _| bound_roots.contains(root));
     for row in &mut rows {
         if let Some(reader) = sources.get(&row.task_id) {
             let previous = row.revision;
-            set_row_revision(row, reader, previous);
+            let saved = set_row_revision(row, reader, previous);
+            facts.unsaved_revision |= !saved && reader.is_persisted();
         }
     }
     let mut roots = Vec::new();
