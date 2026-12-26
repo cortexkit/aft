@@ -180,22 +180,21 @@ fn comment_deletion_is_always_refused_for_a_worker() {
     for endpoint in [ISSUE_COMMENT, PULL_COMMENT] {
         {
             let _env = Env::set("AFT_GH_SHIM_WORKER", Some("1"));
-            fixture.refuses(
-                &["api", "-X", "DELETE", endpoint],
-                "gh_shim_worker_native_gh",
-            );
+            // A write from a marked shell is refused at the worker-write gate
+            // before dispatch; every worker refusal refuses it.
+            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
             let _no_bypass = Env::set("GH_SHIM_BYPASS", None);
-            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_");
+            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
         }
         {
             let _env = Env::set("AFT_GH_WORKER_WRITE_POLICY", Some("1"));
-            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_");
+            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
         }
         {
             // A socket for brokered reads also marks a worker, even when the
             // daemon cannot be asked about the session.
             let _env = Env::set("AFT_GH_READ_SOCKET", Some("/nonexistent/read.sock"));
-            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_");
+            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
         }
     }
 }
@@ -378,6 +377,19 @@ fn comment_reads_and_bot_edits_keep_their_own_routes() {
         }
         other => panic!("own-comment PATCH changed route: {other:?}"),
     }
+
+    // Non-DELETE methods keep their existing routes even with a flag our
+    // strict reader doesn't know (`--jqish` on a governed review reply).
+    assert!(judge(&argv(&[
+        "api",
+        "-X",
+        "POST",
+        "repos/cortexkit/aft/pulls/7/comments/99/replies",
+        "-f",
+        "body=Fixed",
+        "--jqish",
+    ]))
+    .is_none());
 
     // A field-free read needs no bypass and still reaches upstream gh.
     let _env = Env::set("GH_SHIM_BYPASS", None);

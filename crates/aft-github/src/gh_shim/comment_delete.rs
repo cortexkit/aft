@@ -84,11 +84,19 @@ fn names_comment_area(endpoint: &str) -> bool {
                 continue;
             };
             let rest = segments.get(index + skip..).unwrap_or(&[]);
-            let pull_target = matches!(rest, ["pulls"] | ["pulls", _])
-                && (rest.len() == 1 || is_comment_id(rest[1]));
-            if matches!(rest, ["issues", ..] | ["comments", ..])
+            let head_is = |words: &[&str]| {
+                rest.first().is_some_and(|head| {
+                    words.iter().any(|word| head.eq_ignore_ascii_case(word))
+                })
+            };
+            let pull_target = match rest {
+                [one] => one.eq_ignore_ascii_case("pulls"),
+                [one, id] => one.eq_ignore_ascii_case("pulls") && is_comment_id(id),
+                _ => false,
+            };
+            if head_is(&["issues", "comments"])
                 || pull_target
-                || (rest.first().is_some_and(|head| head.eq_ignore_ascii_case("pulls"))
+                || (head_is(&["pulls"])
                     && rest.iter().any(|part| {
                         part.eq_ignore_ascii_case("comments") || part.eq_ignore_ascii_case("reviews")
                     }))
@@ -124,7 +132,7 @@ fn judge(args: &[OsString]) -> Option<Option<Request>> {
             let words = || api[1..].iter().filter_map(|word| word.to_str());
             let delete_like = words().any(|word| {
                 let lower = word.to_ascii_lowercase();
-                lower.contains("delete") || lower.starts_with("-x")
+                lower == "delete" || (lower.starts_with('-') && lower.contains("delete"))
             });
             (delete_like && words().any(names_comment_area)).then_some(None)
         }
