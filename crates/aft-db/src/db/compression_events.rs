@@ -1792,9 +1792,16 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBa
         match outcome {
             Ok(true) => pass.succeeded(wall),
             Ok(false) => {} // A budgeted sweep can resume without failing.
-            Err(MutexHeld) => pass.failed("the database connection was busy"),
+            // The next pass, a minute later, tries again. The time of the last
+            // success in the health report shows it if that never works.
+            Err(MutexHeld) => {
+                crate::slog_debug!("{} maintenance deferred: connection busy", pass.name());
+            }
+            Err(Busy(error)) => {
+                crate::slog_debug!("{} maintenance deferred: {error}", pass.name());
+            }
             Err(Poisoned) => pass.failed("the database mutex was poisoned"),
-            Err(Busy(error) | Failed(error)) => pass.failed(error),
+            Err(Failed(error)) => pass.failed(error),
         }
     };
     let step_wait = crate::db::maintenance_busy_budget(MAINTENANCE_STEP_WAIT);
@@ -1845,7 +1852,7 @@ pub(crate) fn run_write_chores(db: &crate::db::DbMutex, now_ms: i64) -> LedgerBa
 
 #[cfg(test)]
 #[test]
-fn clock_pass_database_failure_warns_once_and_leaves_the_last_success() {
+fn clock_pass_busy_database_leaves_the_last_success_without_a_warning() {
     use aft_base::clock_pass::{last_success_unix_ms, Pass};
     let storage = tempfile::tempdir().unwrap();
     let db = crate::db::DbMutex::new(crate::db::open(&storage.path().join("aft.db")).unwrap());
@@ -1860,11 +1867,8 @@ fn clock_pass_database_failure_warns_once_and_leaves_the_last_success() {
         aft_base::logging::capture_log_lines(|| run_write_chores(&db, first + 86_400_000));
     drop(hold);
     assert_eq!(
-        lines
-            .iter()
-            .filter(|line| line.starts_with("WARN display_records maintenance failed:"))
-            .count(),
-        1
+        lines.iter().filter(|line| line.starts_with("WARN")).count(),
+        0
     );
     assert_eq!(
         last_success_unix_ms().get(Pass::DisplayRecords.name()),

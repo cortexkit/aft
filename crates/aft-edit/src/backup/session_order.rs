@@ -33,19 +33,21 @@ impl BackupStore {
         ))
     }
 
-    pub(super) fn seed_session_order(&self, session: &str) -> Result<(), AftError> {
+    pub(super) fn seed_session_order(&self, session: &str) {
         if let Some(lock) = self.session_order_lock(session) {
             let mut highest = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if highest.is_none() {
-                *highest = Some(self.highest_saved_order(session)?);
+                *highest = Some(self.highest_saved_order(session));
             }
         }
-        Ok(())
     }
 
-    fn highest_saved_order(&self, session: &str) -> Result<u128, AftError> {
+    /// The newest order in the session's saved history. One damaged or slow
+    /// record must not stop edits of other files, so a scan that fails counts
+    /// what it saw. The order is then only wrong if the clock went back, too.
+    fn highest_saved_order(&self, session: &str) -> u128 {
         let mut highest = self
             .skips(session)
             .into_iter()
@@ -53,7 +55,7 @@ impl BackupStore {
             .max()
             .unwrap_or(0);
         if let Some(dir) = self.session_dir(session) {
-            stack_discovery::discover_session_stacks_with(
+            let scanned = stack_discovery::discover_session_stacks_with(
                 &dir,
                 &self.discovery_limits(BackupIoBudget::request()),
                 |meta, count| {
@@ -71,9 +73,14 @@ impl BackupStore {
                         highest = highest.max(backup_head_from_meta(None, count - 1).order);
                     }
                 },
-            )?;
+            );
+            if let Err(error) = scanned {
+                crate::slog_warn!(
+                    "could not read all undo history of a session for its order: {error}"
+                );
+            }
         }
-        Ok(highest)
+        highest
     }
 
     // Keep the lock until the entry is written. One process scans a session's
@@ -87,7 +94,7 @@ impl BackupStore {
     ) -> Result<u128, AftError> {
         let highest = match shared.as_deref() {
             Some(Some(highest)) => *highest,
-            _ if self.storage_dir.is_some() => self.highest_saved_order(session)?,
+            _ if self.storage_dir.is_some() => self.highest_saved_order(session),
             _ => self
                 .entries
                 .get(session)
@@ -113,6 +120,38 @@ impl BackupStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_damaged_record_of_one_file_does_not_stop_edits_of_another() {
+        let storage = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let [damaged, other] = ["damaged.txt", "other.txt"].map(|name| {
+            let path = project.path().join(name);
+            std::fs::write(&path, "before").unwrap();
+            path
+        });
+        let mut store = BackupStore::new();
+        store.set_storage_dir(storage.path().to_path_buf());
+        store.set_temp_path_policy_for_tests(false);
+        store
+            .snapshot_with_op("s", &damaged, "edit", Some("first"))
+            .unwrap()
+            .unwrap();
+        let session = store.session_dir("s").unwrap();
+        let meta = std::fs::read_dir(&session)
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("meta.json"))
+            .find(|path| path.exists())
+            .unwrap();
+        std::fs::write(meta, "{").unwrap();
+        *store.session_order_lock("s").unwrap().lock().unwrap() = None;
+
+        store
+            .snapshot_with_op("s", &other, "edit", Some("second"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.history("s", &other).len(), 1);
+    }
 
     #[test]
     fn clock_rollback_orders_new_undo_after_saved_stacks() {

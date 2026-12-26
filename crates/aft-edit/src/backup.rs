@@ -1628,7 +1628,7 @@ impl BackupStore {
             let _maintenance = latency::time(latency::Part::Maintenance);
             self.run_snapshot_maintenance(session, key)?;
         }
-        self.seed_session_order(session)?;
+        self.seed_session_order(session);
         let disk_lock = {
             let _stack_lock = latency::time(latency::Part::StackLock);
             self.acquire_stack_disk_lock(session, key)?
