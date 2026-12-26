@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::context::AppContext;
-use crate::edit::mutation::set_before_check;
+use crate::edit::mutation::{set_before_check, set_before_last_look};
 use crate::protocol::{RawRequest, Response};
 
 const SESSION: &str = "multi-file";
@@ -240,6 +240,47 @@ fn glob_edit_rollback_keeps_a_save_and_names_its_checkpoint() {
             "a.ts: it no longer holds what AFT wrote, so it was left as it is; recovery checkpoint: {checkpoint}"
         )),
         "{response:?}"
+    );
+    assert_eq!(project.undoable(), [first]);
+}
+
+/// The replacement breaks the syntax of all files. Putting them back starts with
+/// the last one, and the person saves the first one meanwhile.
+#[test]
+fn glob_edit_syntax_rollback_keeps_a_save_made_while_it_restores_other_files() {
+    let project = Project::new();
+    let first = project.file("a.ts", "before(1);\n");
+    let second = project.file("b.ts", "before(2);\n");
+    let third = project.file("c.ts", "before(3);\n");
+    let saved = first.clone();
+    set_before_last_look(
+        &third,
+        Some(Arc::new(move || std::fs::write(&saved, SAVED).unwrap())),
+    );
+    let response = project.call(
+        "edit_match",
+        json!({
+            "file": "*.ts", "match": "before", "replacement": "const = ;", "replace_all": true,
+        }),
+        super::edit_match::handle_edit_match,
+    );
+    set_before_last_look(&third, None);
+
+    assert_eq!(response.data["code"], "syntax_invalid", "{response:?}");
+    assert_eq!(text(&first), SAVED);
+    assert_eq!(text(&second), "before(2);\n");
+    assert_eq!(text(&third), "before(3);\n");
+    assert_eq!(response.data["rollback_succeeded"], false);
+    let checkpoint = response.data["recovery_checkpoint"].as_str().unwrap();
+    assert_eq!(project.checkpoints(), [checkpoint]);
+    let message = message(&response);
+    assert!(message.contains("3 of 3 file(s) syntax-invalid; rolled back."));
+    assert!(
+        message.ends_with(
+            &format!("/a.ts; recovery checkpoint: {checkpoint}")
+                .replace('/', std::path::MAIN_SEPARATOR_STR)
+        ),
+        "{message}"
     );
     assert_eq!(project.undoable(), [first]);
 }

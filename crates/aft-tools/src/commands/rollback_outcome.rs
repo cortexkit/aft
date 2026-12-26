@@ -48,6 +48,12 @@ impl RollbackOutcome {
         }
     }
 
+    /// A created file that stays, because it isn't only AFT's any more. Unlike
+    /// after a failed deletion, nobody is told to remove it.
+    pub(super) fn record_kept(&mut self, path: &Path, reason: &str) {
+        self.errors.push(format!("{}: {reason}", path.display()));
+    }
+
     pub(super) fn restored(&self) -> bool {
         self.restored
     }

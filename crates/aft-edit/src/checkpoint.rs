@@ -2789,15 +2789,20 @@ fn restore_paths_atomically(
                 })?;
         if let Err(e) = write_restored_file(path, snapshot, &mut created_dirs) {
             let mut rollback_errors = Vec::new();
-            if let Some(snapshot) = pre_restore_snapshot.get(path) {
-                if let Err(rollback_error) = restore_snapshot_file(path, snapshot.as_ref()) {
+            if let Some(before) = pre_restore_snapshot.get(path) {
+                if let Err(rollback_error) =
+                    roll_back_restored_file(path, before.as_ref(), snapshot)
+                {
                     rollback_errors.push(format!("{}: {}", path.display(), rollback_error));
                 }
             }
             for restored_path in restored_paths.iter().rev() {
-                if let Some(snapshot) = pre_restore_snapshot.get(restored_path) {
+                if let (Some(before), Some(restored)) = (
+                    pre_restore_snapshot.get(restored_path),
+                    checkpoint.file_contents.get(restored_path),
+                ) {
                     if let Err(rollback_error) =
-                        restore_snapshot_file(restored_path, snapshot.as_ref())
+                        roll_back_restored_file(restored_path, before.as_ref(), restored)
                     {
                         rollback_errors.push(format!(
                             "{}: {}",
@@ -2831,6 +2836,39 @@ fn restore_paths_atomically(
     }
 
     Ok(unchanged)
+}
+
+/// Put back what `path` held `before` a restore that failed at this file or a
+/// later one, unless someone else has changed it since the restore wrote
+/// `restored` there.
+fn roll_back_restored_file(
+    path: &Path,
+    before: Option<&CheckpointFile>,
+    restored: &CheckpointFile,
+) -> Result<(), AftError> {
+    let error = |message: String| AftError::IoError {
+        path: path.display().to_string(),
+        message,
+    };
+    crate::edit::mutation::before_check(path);
+    let now = CheckpointFile::read_optional(path)
+        .map_err(|read| error(format!("failed to read file during rollback: {read}")))?;
+    if let Some(now) = &now {
+        if before.is_some_and(|before| now.matches(before)) {
+            return Ok(());
+        }
+        // The restore can have failed before it set the mode.
+        let restored = CheckpointFile {
+            mode: None,
+            ..restored.clone()
+        };
+        if !now.matches(&restored) {
+            return Err(error(
+                "it no longer holds what the restore wrote, so it was left as it is".to_string(),
+            ));
+        }
+    }
+    restore_snapshot_file(path, before)
 }
 
 fn restore_snapshot_file(path: &Path, snapshot: Option<&CheckpointFile>) -> Result<(), AftError> {
@@ -4513,6 +4551,56 @@ mod tests {
         assert!(result.is_err(), "restore should surface write failure");
         assert_eq!(fs::read_to_string(&path_a).unwrap(), "pre-restore-a");
         assert_eq!(fs::read_to_string(&path_b).unwrap(), "pre-restore-b");
+    }
+
+    /// The last file can't be restored, so the ones before it are put back. The
+    /// person has saved two of those by then.
+    #[test]
+    fn a_failed_restore_keeps_files_that_were_saved_after_it_wrote_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let [existed, created, untouched] =
+            ["a.txt", "b.txt", "c.txt"].map(|name| dir.path().join(name));
+        for path in [&existed, &untouched] {
+            fs::write(path, "before").unwrap();
+        }
+        // A file "folder" can't be restored, because restoring "folder/d.txt"
+        // has made a folder of that name just before.
+        let blocked = dir.path().join("folder");
+        let nested = blocked.join("d.txt");
+        let paths = [&existed, &created, &untouched, &nested, &blocked].map(PathBuf::clone);
+        let checkpoint = Checkpoint {
+            pending_purge: Vec::new(),
+            imported_guards: HashMap::new(),
+            name: "saved-meanwhile".to_string(),
+            file_contents: paths
+                .iter()
+                .map(|path| (path.clone(), checkpoint_file("checkpoint")))
+                .collect(),
+            created_at: current_timestamp(),
+            created_order: current_timestamp_nanos(),
+            automatic: false,
+        };
+        for path in [&existed, &created] {
+            let saved = path.clone();
+            crate::edit::mutation::set_before_check(
+                path,
+                Some(Arc::new(move || {
+                    fs::write(&saved, "saved meanwhile").unwrap()
+                })),
+            );
+        }
+        let error = restore_paths_atomically(&checkpoint, &paths)
+            .unwrap_err()
+            .to_string();
+        for path in [&existed, &created] {
+            crate::edit::mutation::set_before_check(path, None);
+            assert_eq!(fs::read_to_string(path).unwrap(), "saved meanwhile");
+        }
+        assert_eq!(fs::read_to_string(&untouched).unwrap(), "before");
+        assert!(!nested.exists());
+        assert!(error.contains("rollback_succeeded: false"), "{error}");
+        let left = "it no longer holds what the restore wrote, so it was left as it is";
+        assert_eq!(error.matches(left).count(), 2, "{error}");
     }
 
     #[test]

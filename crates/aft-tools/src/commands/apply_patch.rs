@@ -1,5 +1,6 @@
 //! Rust implementation of the `apply_patch` command.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::context::AppContext;
 use crate::edit;
+use crate::edit::guarded::{remove_seen, ReplaceError, ReplacedFiles, NOT_OURS};
 use crate::edit::ports::PostWriteDiagnostics;
+use crate::error::AftError;
 use crate::lsp::manager::PostEditWaitOutcome;
 use crate::patch::apply::{apply_update_chunks, apply_update_chunks_reporting};
 use crate::patch::parser::{parse_patch, Hunk};
@@ -39,7 +42,7 @@ struct PatchAdmission {
 }
 
 impl PatchAdmission {
-    fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, crate::error::AftError> {
+    fn acquire(resolved: &[ResolvedHunk]) -> Result<Self, AftError> {
         let mut last = HashMap::new();
         let mut last_removal = HashMap::new();
         for (index, hunk) in resolved.iter().enumerate() {
@@ -493,14 +496,15 @@ fn snapshot_for_write_once(
     Ok(true)
 }
 
-fn restore_pre_write_state(path: &Path, existed: bool, original: Option<&str>) {
-    if existed {
-        if let Some(original) = original {
-            let _ = edit::remote_links::restore(path, original.as_bytes());
-        }
-    } else if path.exists() {
-        let _ = edit::remote_links::unlink(path);
-    }
+/// What a patched text is written over.
+#[derive(Clone, Copy)]
+enum PatchTarget<'a> {
+    /// Nothing: the patch adds the file.
+    Absent,
+    /// The file whose text the patch was applied to, as it was read.
+    Read(&'a str, &'a edit::EditObservation),
+    /// Nothing: the patch moves the file here from this path.
+    MovedFrom(&'a Path),
 }
 
 fn write_patched_file(
@@ -515,17 +519,14 @@ fn write_patched_file(
     created_in_call: bool,
     write_warnings: &mut Vec<String>,
     admission: &PatchAdmission,
-    moved_from: Option<&Path>,
+    target: PatchTarget<'_>,
 ) -> Result<PatchedFile, String> {
-    let existed = moved_from.is_none() && path.exists();
-    let original = if existed {
-        Some(
-            edit::mutation::read_regular_text(path)
-                .map_err(|error| format!("failed to read pre-write content: {error}"))?,
-        )
-    } else {
-        None
+    let (original, moved_from) = match target {
+        PatchTarget::Absent => (None, None),
+        PatchTarget::Read(original, _) => (Some(original), None),
+        PatchTarget::MovedFrom(source) => (None, Some(source)),
     };
+    let existed = original.is_some();
 
     let snapshot_taken = crate::backup::with_expected_content(content.as_bytes(), || {
         snapshot_for_write_once(
@@ -558,8 +559,20 @@ fn write_patched_file(
     // it is never rolled back, and its final content is syntax-checked once
     // after every hunk has run (see `created_file_syntax_checks`).
     let config = ctx.config();
-    let written = match moved_from {
-        Some(source) => edit::create_format_validate_admitted(
+    let write_over = |seen: &edit::mutation::Version| {
+        edit::write_format_validate_admitted(
+            tool_policy,
+            path,
+            content,
+            seen,
+            edit::WriteConfig::for_target(&config),
+            params,
+            created_in_call,
+            &|| admission.written(path),
+        )
+    };
+    let written = match target {
+        PatchTarget::MovedFrom(source) => edit::create_format_validate_admitted(
             tool_policy,
             path,
             content,
@@ -569,21 +582,29 @@ fn write_patched_file(
             source,
             &|| admission.written(path),
         ),
-        None => edit::write_format_validate_admitted(
-            tool_policy,
-            path,
-            content,
-            edit::WriteConfig::for_target(&config),
-            params,
-            created_in_call,
-            &|| admission.written(path),
-        ),
+        PatchTarget::Read(_, observation) => write_over(observation.seen()),
+        PatchTarget::Absent => write_over(&edit::mutation::Version::missing(path)),
     };
     let mut write_result = match written {
         Ok(result) => result,
         Err(error) => {
-            if moved_from.is_none() {
-                restore_pre_write_state(path, existed, original.as_deref());
+            // A write that fails leaves the old text there or puts it back
+            // itself. Only when taking back broken syntax fails does the file
+            // still hold the patched text. A write that was refused because
+            // someone else saved the file has nothing to put back.
+            let mut patched = ReplacedFiles::default();
+            let refused = matches!(error, AftError::FileChangedSinceRead { .. });
+            if let Some(original) = original.filter(|_| !refused) {
+                let original = Some(Cow::Borrowed(original.as_bytes()));
+                patched.note(path, original, content.as_bytes());
+            }
+            // If the old text isn't back, its undo step stays.
+            if let Some((_, reason)) = patched.restore(|_, _| {}).pop() {
+                return Err(if reason == NOT_OURS {
+                    format!("{error}; the file holds neither its old text nor the patched one now, so it was left as it is")
+                } else {
+                    format!("{error}; its old text could not be put back: {reason}")
+                });
             }
             if snapshot_taken {
                 discard_latest_backup(ctx, req, op_id, path);
@@ -629,8 +650,13 @@ fn write_patched_file(
             ctx.add_pending_tier2_paths([path.to_path_buf()]);
         }
     }
+    let mut created = ReplacedFiles::default();
+    if moved_from.is_some() {
+        created.note(path, None, write_result.text_left(content).as_bytes());
+    }
     Ok(PatchedFile {
         final_content,
+        created,
         snapshot_taken,
         rollback_skipped_reason: write_result.rollback_skipped_reason(),
         format_skipped_reason: write_result.format_skipped_reason,
@@ -639,6 +665,8 @@ fn write_patched_file(
 
 struct PatchedFile {
     final_content: String,
+    /// The new file of a move, which a failure in a later step takes back.
+    created: ReplacedFiles<'static>,
     snapshot_taken: bool,
     rollback_skipped_reason: Option<&'static str>,
     format_skipped_reason: Option<String>,
@@ -934,7 +962,7 @@ fn apply_add(
         true,
         write_warnings,
         admission,
-        None,
+        PatchTarget::Absent,
     )?;
     Ok(AppliedHunkResult {
         index: 0,
@@ -1003,7 +1031,7 @@ fn apply_update(
     admission: &PatchAdmission,
     failure_index: usize,
 ) -> Result<AppliedHunkResult, UpdateFailure> {
-    let original = edit::mutation::read_regular_text(&resolved.source.abs)
+    let (original, observation) = edit::read_edit_source(&resolved.source.abs)
         .map_err(|error| format!("failed to read file: {error}"))?;
     let patched = apply_update_chunks_reporting(
         &original,
@@ -1027,6 +1055,7 @@ fn apply_update(
             resolved,
             dest,
             original,
+            observation.seen(),
             patched.content,
             op_id,
             backed_paths,
@@ -1047,7 +1076,7 @@ fn apply_update(
             target_created_in_call,
             write_warnings,
             admission,
-            None,
+            PatchTarget::Read(&original, &observation),
         )?;
         Ok(AppliedHunkResult {
             index: 0,
@@ -1076,6 +1105,7 @@ fn apply_move_update(
     resolved: &ResolvedHunk,
     dest: &ResolvedPath,
     original: String,
+    source_seen: &edit::mutation::Version,
     new_content: String,
     op_id: &str,
     backed_paths: &mut HashSet<PathBuf>,
@@ -1118,20 +1148,37 @@ fn apply_move_update(
     };
     let case_dest_marked = case_only && backed_paths.insert(dest.abs.clone());
 
-    let written = match write_patched_file(
-        tool_policy,
-        req,
-        ctx,
-        &dest.abs,
-        &new_content,
-        op_id,
-        &format!("{}: move destination backup", req.host_tool_names().patch()),
-        backed_paths,
-        dest_created_in_call,
-        write_warnings,
-        admission,
-        (!case_only).then_some(source.as_path()),
-    ) {
+    let mut write = |target: PatchTarget<'_>| {
+        write_patched_file(
+            tool_policy,
+            req,
+            ctx,
+            &dest.abs,
+            &new_content,
+            op_id,
+            &format!("{}: move destination backup", req.host_tool_names().patch()),
+            backed_paths,
+            dest_created_in_call,
+            write_warnings,
+            admission,
+            target,
+        )
+    };
+    let written = if case_only {
+        // The rename changed the file's name and change time, so its version is
+        // taken again, and a save from before that is noticed by its text.
+        match edit::read_edit_source(&dest.abs) {
+            Ok((text, renamed)) if text == original => write(PatchTarget::Read(&text, &renamed)),
+            Ok(_) => Err(AftError::FileChangedSinceRead {
+                path: path_string(source),
+            }
+            .to_string()),
+            Err(error) => Err(format!("failed to read file: {error}")),
+        }
+    } else {
+        write(PatchTarget::MovedFrom(source))
+    };
+    let written = match written {
         Ok(outcome) => outcome,
         Err(error) => {
             if case_only {
@@ -1171,6 +1218,7 @@ fn apply_move_update(
                 ctx,
                 op_id,
                 &dest.abs,
+                written.created,
                 dest_snapshot_taken,
                 backed_paths,
             );
@@ -1194,7 +1242,9 @@ fn apply_move_update(
     let source_unlink = if case_only {
         Ok(())
     } else {
-        edit::remote_links::unlink(source)
+        // The formatter can run for seconds before this, in which the source
+        // can be saved. The destination doesn't have that text.
+        remove_seen(source, source_seen)
     };
     if let Err(error) = source_unlink {
         if source_snapshot_taken {
@@ -1206,14 +1256,25 @@ fn apply_move_update(
             ctx,
             op_id,
             &dest.abs,
+            written.created,
             dest_snapshot_taken,
             backed_paths,
         );
-        let message = format!("move: failed to remove source after writing destination: {error}");
-        return Err(match rollback {
-            Ok(()) => message,
-            Err(restore_error) => {
-                format!("{message}; destination rollback failed: {restore_error}")
+        return Err(match (error, rollback) {
+            (ReplaceError::Changed(error), Ok(())) => format!("move: {error}"),
+            (ReplaceError::Changed(_), Err(restore_error)) => format!(
+                "move: {} was saved during the move, so it was kept. The destination was written too and could not be removed: {restore_error}",
+                source.display()
+            ),
+            (ReplaceError::Failed(error), rollback) => {
+                let message =
+                    format!("move: failed to remove source after writing destination: {error}");
+                match rollback {
+                    Ok(()) => message,
+                    Err(restore_error) => {
+                        format!("{message}; destination rollback failed: {restore_error}")
+                    }
+                }
             }
         }
         .into());
@@ -1252,11 +1313,12 @@ fn rollback_move_destination(
     ctx: &AppContext,
     op_id: &str,
     dest: &Path,
+    created: ReplacedFiles<'_>,
     dest_snapshot_taken: bool,
     backed_paths: &mut HashSet<PathBuf>,
 ) -> Result<(), String> {
-    if dest.exists() {
-        edit::remote_links::unlink(dest).map_err(|error| error.to_string())?;
+    if let Some((_, error)) = created.restore(|_, _| {}).pop() {
+        return Err(error);
     }
     // Recovery data is only expendable after the destination is restored.
     if dest_snapshot_taken {
@@ -1312,6 +1374,7 @@ mod audit_regressions {
                 &resolved,
                 &dest,
                 "source before".into(),
+                &edit::mutation::Version::read(&source),
                 "destination after".into(),
                 "failed-move",
                 &mut backed,
@@ -1949,6 +2012,160 @@ mod tests {
                 assert_eq!(file["rollback_skipped_reason"], "file_changed");
             }
         }
+    }
+
+    /// Runs a patch that changes `source.txt` and moves it to `moved.txt`,
+    /// while something else happens right before the source is deleted.
+    fn move_with(before_removal: fn(&Path)) -> (tempfile::TempDir, Value) {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.txt");
+        fs::write(&source, "old\n").unwrap();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(temp.path().to_path_buf()),
+                storage_dir: Some(temp.path().join("state")),
+                format_on_edit: false,
+                ..Default::default()
+            },
+        );
+        let req = RawRequest {
+            id: "move-with-save".into(),
+            command: "apply_patch".into(),
+            params: json!({"patch_text": "*** Begin Patch\n*** Update File: source.txt\n*** Move to: moved.txt\n@@\n-old\n+new\n*** End Patch"}),
+            lsp_hints: None,
+            session_id: None,
+        };
+        let root = temp.path().to_path_buf();
+        edit::mutation::set_before_check(
+            &source,
+            Some(std::sync::Arc::new(move || {
+                // The hook also runs when the patch starts.
+                if root.join("moved.txt").exists() {
+                    before_removal(&root);
+                }
+            })),
+        );
+        let response = serde_json::to_value(handle_apply_patch(&req, &ctx)).unwrap();
+        edit::mutation::set_before_check(&source, None);
+        assert!(ctx
+            .backup()
+            .lock()
+            .history(req.session(), &source)
+            .is_empty());
+        (temp, response)
+    }
+
+    #[test]
+    fn a_source_saved_during_its_move_is_kept() {
+        let (temp, response) =
+            move_with(|root| fs::write(root.join("source.txt"), "saved meanwhile\n").unwrap());
+        let source = fs::read_to_string(temp.path().join("source.txt")).unwrap();
+        assert_eq!(source, "saved meanwhile\n");
+        // Nothing of the hunk stays, so it can be sent again.
+        assert!(!temp.path().join("moved.txt").exists());
+        assert_eq!(response["success"], false, "{response}");
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(error.starts_with("move: "), "{error}");
+        assert!(
+            error.ends_with("source.txt changed on disk after this call read it; nothing was written. Read the file again and retry."),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_failed_move_keeps_a_destination_that_was_saved_too() {
+        let (temp, response) = move_with(|root| {
+            for name in ["source.txt", "moved.txt"] {
+                fs::write(root.join(name), "saved meanwhile\n").unwrap();
+            }
+        });
+        for name in ["source.txt", "moved.txt"] {
+            let text = fs::read_to_string(temp.path().join(name)).unwrap();
+            assert_eq!(text, "saved meanwhile\n", "{name}");
+        }
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(
+            error.ends_with("source.txt was saved during the move, so it was kept. The destination was written too and could not be removed: it no longer holds what AFT wrote, so it was left as it is"),
+            "{error}"
+        );
+    }
+
+    /// Applies a patch whose text doesn't parse, and makes the replacement
+    /// number `failing` fail by taking away the file with the new content.
+    #[cfg(unix)]
+    fn patch_with_a_failing_write(failing: usize) -> (tempfile::TempDir, u64, Value) {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("value.ts");
+        fs::write(&file, "const value = 1;\n").unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(temp.path().to_path_buf()),
+                storage_dir: Some(temp.path().join("state")),
+                format_on_edit: false,
+                ..Default::default()
+            },
+        );
+        let req = RawRequest {
+            id: "failing-write".into(),
+            command: "apply_patch".into(),
+            params: json!({"patch_text": "*** Begin Patch\n*** Update File: value.ts\n@@\n-const value = 1;\n+const value = {;\n*** End Patch"}),
+            lsp_hints: None,
+            session_id: None,
+        };
+        let folder = temp.path().to_path_buf();
+        let replacements = AtomicUsize::new(0);
+        edit::mutation::set_before_last_look(
+            &file,
+            Some(std::sync::Arc::new(move || {
+                if replacements.fetch_add(1, Ordering::SeqCst) + 1 != failing {
+                    return;
+                }
+                for entry in fs::read_dir(&folder).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".aft-source-")
+                    {
+                        fs::remove_file(entry.path()).unwrap();
+                    }
+                }
+            })),
+        );
+        let response = serde_json::to_value(handle_apply_patch(&req, &ctx)).unwrap();
+        edit::mutation::set_before_last_look(&file, None);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "const value = 1;\n");
+        (temp, inode, response)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_patch_write_is_not_followed_by_a_second_one() {
+        use std::os::unix::fs::MetadataExt;
+        let (temp, inode, response) = patch_with_a_failing_write(1);
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(error.contains("failed to write file"), "{error}");
+        // Writing the old text again would have put a new file there, also
+        // over what someone saved meanwhile.
+        let now = fs::metadata(temp.path().join("value.ts")).unwrap().ino();
+        assert_eq!(now, inode);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_whose_syntax_rollback_failed_still_puts_the_old_text_back() {
+        let (_temp, _, response) = patch_with_a_failing_write(2);
+        let error = response["failures"][0]["error"].as_str().unwrap();
+        assert!(
+            error.contains("failed to roll back invalid edit"),
+            "{error}"
+        );
+        assert!(!error.contains("; "), "{error}");
     }
 
     #[test]

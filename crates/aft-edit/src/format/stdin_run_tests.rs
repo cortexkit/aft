@@ -153,6 +153,51 @@ fn a_save_after_formatting_is_not_rolled_back_as_our_own_text() {
     assert_eq!(fs::read_to_string(&file).unwrap(), theirs);
 }
 
+/// Saves `text` at `path` right before AFT would replace the file.
+fn save_before_replacement(path: &Path, text: &'static str) {
+    let saved = path.to_path_buf();
+    crate::edit::mutation::set_before_last_look(
+        path,
+        Some(std::sync::Arc::new(move || {
+            fs::write(&saved, text).unwrap()
+        })),
+    );
+}
+
+#[test]
+fn a_save_right_before_the_result_is_installed_is_kept() {
+    let project = Project::new(&[]);
+    project.tool("prettier", "cat >/dev/null; echo 'const a = 1;'");
+    let file = project.put("a.ts", "const  a=1\n");
+    save_before_replacement(&file, "const saved = 2;\n");
+    let outcome = project.format("typescript", "prettier", &file);
+    crate::edit::mutation::set_before_last_look(&file, None);
+    assert_eq!(outcome, FormatOutcome::skipped("file_changed"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "const saved = 2;\n");
+}
+
+#[test]
+fn a_save_right_before_a_syntax_rollback_is_kept() {
+    let project = Project::new(&[]);
+    let file = project.put("a.ts", "const a = 1;\n");
+    save_before_replacement(&file, "const saved = 2;\n");
+    let result = crate::edit::write_format_validate(
+        &Unconfined,
+        &file,
+        "const a = {;\n",
+        &Config {
+            format_on_edit: false,
+            ..Config::default()
+        },
+        &serde_json::json!({}),
+    )
+    .unwrap();
+    crate::edit::mutation::set_before_last_look(&file, None);
+    assert!(!result.rolled_back);
+    assert_eq!(result.rollback_skipped_reason(), Some("file_changed"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "const saved = 2;\n");
+}
+
 #[test]
 fn text_returned_untouched_is_an_excluded_path_but_clean_text_is_formatted() {
     for tool in ["biome", "oxfmt", "prettier"] {

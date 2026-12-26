@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 
 use crate::backup::{new_op_id, BackupStore};
+use crate::edit::guarded::{remove_seen, ReplaceError};
 use crate::hashline::apply::{
     commit_registers_if_complete, plan_apply, ApplyPlan, FileClassification, FileResult,
     MutationState, PlannedFile, RegisterStore, SectionPlanInput, StagedRegisters,
@@ -996,7 +997,10 @@ fn execute_mv(
         };
     }
 
-    // Recheck the source and destination while holding the file locks.
+    // Recheck the source and destination while holding the file locks. The
+    // version is taken first, so that a save after the check is noticed right
+    // before the source is removed.
+    let source_version = crate::edit::mutation::Version::without_content(&mv.source_canonical);
     let case_only = mv.dest_kind == MvDestinationKind::CaseOnlyAlias;
     if case_only {
         ctx.backups
@@ -1119,10 +1123,24 @@ fn execute_mv(
     let dest_on_disk =
         call_places::read(&mv.dest_canonical).unwrap_or_else(|_| mv.final_bytes.clone());
 
-    if !case_only
-        && (fault_is(ctx, ExecuteFault::SourceUnlink { step: step_index })
-            || crate::edit::remote_links::unlink(&mv.source_canonical).is_err())
-    {
+    let source_removed = if case_only {
+        Ok(())
+    } else if fault_is(ctx, ExecuteFault::SourceUnlink { step: step_index }) {
+        Err(ReplaceError::Failed(io::Error::other(
+            "injected unlink failure",
+        )))
+    } else {
+        remove_seen(&mv.source_canonical, &source_version)
+    };
+    if let Err(error) = source_removed {
+        let notice = match error {
+            ReplaceError::Changed(_) => {
+                "destination written; the source was saved during the move, so it was kept, and the destination may hold an older version — partial MV under shared op_id"
+            }
+            ReplaceError::Failed(_) => {
+                "destination written; source unlink failed — partial MV under shared op_id"
+            }
+        };
         // Destination stands; source intact. Shared op_id remains for recovery.
         let (final_tag, tag_notice, dest_class) =
             observe_dest_tag(ctx, &mv, &dest_on_disk, step_index);
@@ -1156,10 +1174,7 @@ fn execute_mv(
                     format_skipped_reason: None,
                     backup_id: source_backup_id,
                     remove_file: false,
-                    tag_notice: Some(
-                        "destination written; source unlink failed — partial MV under shared op_id"
-                            .into(),
-                    ),
+                    tag_notice: Some(notice.into()),
                 },
             ],
             reason: "failed_source_unlink",
@@ -2411,6 +2426,69 @@ mod tests {
         assert_eq!(envelope.files[1].mutation_state, MutationState::PartialMv);
         assert_eq!(fs::read(&dest).unwrap(), b"body\n");
         assert!(src.exists(), "source remains after unlink failure");
+    }
+
+    #[test]
+    fn a_source_saved_during_its_move_is_kept() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src.txt");
+        let dest = temp.path().join("dest.txt");
+        write_file(&src, b"body\n");
+        let bytes = fs::read(&src).unwrap();
+        let snapshot = whole_snapshot(&bytes);
+        let baseline = Baseline::from_bytes(bytes);
+        let operations = [Operation::Mv(MvOperation {
+            destination: "dest.txt".into(),
+            line: 1,
+        })];
+        let resolved = [ResolvedOperation {
+            operation_index: 0,
+            address: ResolvedAddress::WholeFile,
+        }];
+        let sections = [TransactionSectionInput {
+            canonical_path: &src,
+            requested_path: "src.txt",
+            baseline: &baseline,
+            snapshot: &snapshot,
+            operations: &operations,
+            resolved: &resolved,
+            mv_destination: Some(MvDestinationInput::observe(&src, &dest, None, "dest.txt")),
+        }];
+        let plan = plan_transaction(&sections, &RegisterStore::new(), true).unwrap();
+        let mut backups = backup_store(&temp.path().join("backups"));
+        let saved = src.clone();
+        crate::edit::mutation::set_before_check(
+            &src,
+            Some(std::sync::Arc::new(move || {
+                fs::write(&saved, "saved during the move").unwrap();
+            })),
+        );
+        let envelope = execute_transaction(
+            plan,
+            &mut ctx(
+                &mut backups,
+                &mut SnapshotStore::new(),
+                &mut RegisterStore::new(),
+                true,
+                None,
+            ),
+        );
+        crate::edit::mutation::set_before_check(&src, None);
+
+        assert_eq!(fs::read(&src).unwrap(), b"saved during the move");
+        assert_eq!(fs::read(&dest).unwrap(), b"body\n");
+        assert!(!envelope.complete);
+        assert_eq!(envelope.stop_reason, Some("failed_source_unlink"));
+        let source = &envelope.files[1];
+        assert_eq!(
+            source.classification,
+            FileClassification::FailedSourceUnlink
+        );
+        assert!(source
+            .tag_notice
+            .as_deref()
+            .unwrap()
+            .starts_with("destination written; the source was saved during the move"));
     }
 
     /// A8: registers commit only when every planned primary file is applied*.

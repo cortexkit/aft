@@ -1,0 +1,4 @@
+- An `edit`, `write` or patch no longer replaces a file that you save in the very moment in which it finishes. The call says that the file changed, and your version stays. Your save also stays when AFT is about to put in the formatter's result, or to take back an edit that broke the syntax.
+- A patch that also moves a file no longer deletes the old file if you save it during the move. Your version stays, and the reply says so.
+- When an `edit` of many files breaks the syntax of one, AFT puts all of them back. It no longer replaces a file that you save while it does that. The reply names your file and the checkpoint that still has its old text.
+- When a patch or a checkpoint restore fails halfway, AFT puts back only files that nobody else has changed since. If your save stays in a restore, the reply names the file.

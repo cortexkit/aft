@@ -146,13 +146,6 @@ pub fn unlink_if(path: &Path, still_expected: impl FnOnce() -> io::Result<()>) -
     entry.remove_file()
 }
 
-/// Put back the content that `path` had. A rollback is a source write like any
-/// other, with the same checks of the place it lands in.
-#[doc(hidden)]
-pub fn restore(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    super::atomic_write_source(path, bytes).map(|_| ())
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
