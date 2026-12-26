@@ -29,6 +29,8 @@ pub type ScriptedReply = dyn Fn(&Value) -> Option<Reply> + Send + Sync;
 
 pub enum Reply {
     Response(Value),
+    #[cfg(test)]
+    RecordedResponse(Vec<u8>),
     Error(Value),
     EngineDisconnected,
 }
@@ -264,6 +266,8 @@ impl Daemon {
                                     if let Some(reply) = computer.as_ref().and_then(|computer| computer.replies.as_ref()).and_then(|reply| reply(&value)) {
                                         match reply {
                                             Reply::Response(body) => respond(&mut stream, &request, body, false).await,
+                                            #[cfg(test)]
+                                            Reply::RecordedResponse(body) => respond_bytes(&mut stream, &request, body, false).await,
                                             Reply::Error(body) => respond(&mut stream, &request, body, true).await,
                                             Reply::EngineDisconnected => {
                                                 let push = Frame::build_with_version(request.header.ver, FrameType::Push, Flags(0), 0, 0, 0,
@@ -500,6 +504,15 @@ fn query_reply(value: &Value) -> Value {
 }
 
 async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, value: Value, error: bool) {
+    respond_bytes(stream, request, serde_json::to_vec(&value).unwrap(), error).await;
+}
+
+async fn respond_bytes(
+    stream: &mut tokio::net::TcpStream,
+    request: &Frame,
+    body: Vec<u8>,
+    error: bool,
+) {
     let frame = Frame::build_with_version(
         request.header.ver,
         if error {
@@ -511,7 +524,7 @@ async fn respond(stream: &mut tokio::net::TcpStream, request: &Frame, value: Val
         request.header.channel,
         request.header.epoch,
         request.header.corr,
-        serde_json::to_vec(&value).unwrap(),
+        body,
     )
     .unwrap();
     let _ = subc_transport::write_frame(stream, &frame).await;

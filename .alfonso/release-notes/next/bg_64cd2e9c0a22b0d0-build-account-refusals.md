@@ -1,0 +1,1 @@
+- When a hosted build is refused because of credit, budget, an account problem that isn't temporary, or a clock that is behind, AFT tells the agent to notify a person instead of retrying.
