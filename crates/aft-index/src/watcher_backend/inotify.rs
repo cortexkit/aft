@@ -1253,16 +1253,29 @@ fn note_closed_parent(
     }
 }
 
+/// Drops the watches at and below `paths`, calling `unwatch` for each once, in
+/// path order. A deleted file is one of `paths` too and usually has none, so
+/// only the watches below a path are looked at, never all of them.
 fn forget_removed_watch_paths(
     watched: &mut DirectoryWatches,
     paths: &[PathBuf],
     mut unwatch: impl FnMut(&Path),
 ) {
-    let removed = watched
-        .keys()
-        .filter(|directory| paths.iter().any(|path| directory.starts_with(path)))
+    // Paths sort by component, so a directory's descendants follow it.
+    let removed = paths
+        .iter()
+        .flat_map(|path| {
+            watched
+                .range(path.clone()..)
+                .map(|(directory, _)| directory)
+                .inspect(|_| {
+                    #[cfg(test)]
+                    tests::WATCHES_VISITED.with(|count| count.set(count.get() + 1));
+                })
+                .take_while(move |directory| directory.starts_with(path))
+        })
         .cloned()
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
     for directory in removed {
         unwatch(&directory);
         watched.remove(&directory);
@@ -2937,6 +2950,67 @@ pub(super) mod tests {
             BTreeSet::from([PathBuf::from("/root"), PathBuf::from("/root/keep")])
         );
         assert_eq!(removed.len(), 2);
+    }
+
+    thread_local! {
+        pub(super) static WATCHES_VISITED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn removals_look_only_at_the_watches_below_them() {
+        const DIRECTORIES: usize = 2_000;
+        let identity = || DirectoryIdentity {
+            device: 0,
+            inode: 0,
+            change_time: (0, 0),
+        };
+        let mut watched = (0..DIRECTORIES)
+            .map(|index| (PathBuf::from(format!("/root/dir{index:04}")), identity()))
+            .chain(
+                [
+                    "/root",
+                    "/root/gone",
+                    "/root/gone/a",
+                    "/root/gone/a/deep",
+                    "/root/gone-too",
+                    "/root/gone.d/a",
+                ]
+                .map(|path| (PathBuf::from(path), identity())),
+            )
+            .collect::<DirectoryWatches>();
+        let before = watched.len();
+        let visits = |watched: &mut DirectoryWatches, paths: &[PathBuf]| {
+            let mut unwatched = Vec::new();
+            WATCHES_VISITED.with(|count| count.set(0));
+            forget_removed_watch_paths(watched, paths, |path| {
+                unwatched.push(path.to_str().unwrap().to_string());
+            });
+            (unwatched, WATCHES_VISITED.with(std::cell::Cell::get))
+        };
+
+        // Deleted files: one look each, however many directories are watched.
+        for index in 0..DIRECTORIES {
+            let file = PathBuf::from(format!("/root/dir{index:04}/file.txt"));
+            let (unwatched, visited) = visits(&mut watched, &[file]);
+            assert!(unwatched.is_empty());
+            assert!(visited <= 1, "{visited} watches visited for one file");
+        }
+        assert_eq!(watched.len(), before);
+
+        // Overlapping removals, in no order: each watch goes once, in path
+        // order, and a sibling whose name only starts the same stays.
+        let paths = ["/root/gone/a", "/root/missing", "/root/gone", "/root/gone"];
+        let (unwatched, visited) = visits(&mut watched, &paths.map(PathBuf::from));
+        assert_eq!(
+            unwatched,
+            ["/root/gone", "/root/gone/a", "/root/gone/a/deep"]
+        );
+        assert!(visited <= 12, "{visited} watches visited");
+        assert_eq!(watched.len(), before - 3);
+        for kept in ["/root", "/root/gone-too", "/root/gone.d/a"] {
+            assert!(watched.contains_key(Path::new(kept)), "{kept}");
+        }
     }
 
     #[test]
