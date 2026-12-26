@@ -46,6 +46,7 @@ pub fn command_lane_explicit(command: &str) -> Option<Lane> {
         | "bash_owned_tasks"
         | "bash_wake_sessions"
         | "bash_wait_detach"
+        | "release_edit_registration"
         | "db_get_state"
         | "db_get_host_state"
         | "read"

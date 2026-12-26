@@ -71,6 +71,8 @@ The daemon may call the tools; the tools do not depend on the daemon. This inven
 | `commands::memory_census::render_memory_census_with_roots` | function | Public API | Tools and daemon health render the same census while choosing their own row cache. |
 | `commands::semantic_search::first_text_index_wait_needed` | function | Public API | The search handler and daemon both use the same first-index readiness check. |
 | `commands::semantic_search::handle_first_index_search_deferred` | function | Public API | The daemon calls the same timed deferred path exercised by the search handler tests. |
+| `edit_registration::bind` | function | Public API | The standalone tool-call handler and the request loop's shell path bind a session to its host registration alike. |
+| `edit_registration::handle_release` | function | Public API | The standalone dispatcher answers a host that closed a project. |
 | `response_finalize::DRIFTING` | const | Public API | Repeat reminders and the daemon notice catalogue share the registered template ID. |
 | `response_finalize::IDENTICAL` | const | Public API | Repeat reminders and the daemon notice catalogue share the registered template ID. |
 | `response_finalize::finalize_redisplayed_bash_response` | function | Public API | Daemon redisplay uses the finalization order pinned by the tools' output-cap tests. |

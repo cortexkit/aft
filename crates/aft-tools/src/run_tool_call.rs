@@ -631,6 +631,13 @@ fn append_hashline_downgrade_text(text: &mut String) {
     text.push_str(crate::commands::configure::HASHLINE_DOWNGRADE_MESSAGE);
 }
 
+/// Tell the caller of a finished call that the project's hashline edit setting
+/// is not in effect for its session.
+pub(crate) fn report_hashline_downgrade(result: &mut ToolCallResult) {
+    attach_hashline_downgrade(&mut result.response);
+    append_hashline_downgrade_text(&mut result.text);
+}
+
 /// A translated request and whether its requested edit surface was downgraded.
 pub struct PreparedToolCall {
     request: RawRequest,

@@ -109,6 +109,7 @@ pub(crate) use aft_engine::db;
 pub mod data_layer;
 pub(crate) use aft_base::developer_tools;
 pub(crate) use aft_base::durability;
+pub mod edit_registration;
 #[cfg(test)]
 pub(crate) use aft_base::effective_path;
 pub(crate) use aft_base::environment;

@@ -2016,20 +2016,37 @@ impl Drop for CacheKeyResolveProfile<'_> {
     }
 }
 
+/// What configure learned about the `edit` tool the host registered.
+#[derive(Clone, Copy)]
+enum EditSlotReport {
+    /// One registration serves the whole host process, and this is its answer.
+    Survives(bool),
+    /// The host has a registration layer but did not report it.
+    Missing,
+    /// The host has one registration per open project, and each request
+    /// carries its own. Configure runs for whichever session calls first, so
+    /// it has nothing to register or to warn about.
+    PerRequest,
+}
+
 fn register_hashline_for_configure(
     ctx: &AppContext,
     root: &Path,
     session: &str,
     configured_enabled: bool,
     read_slot_survives: bool,
-    edit_slot_survives: Option<bool>,
+    edit_slot: EditSlotReport,
     warnings: &mut Vec<Value>,
 ) {
-    let Some(edit_slot_survives) = edit_slot_survives else {
-        if configured_enabled {
-            warnings.push(hashline_downgrade_warning());
+    let edit_slot_survives = match edit_slot {
+        EditSlotReport::Survives(survives) => survives,
+        EditSlotReport::Missing => {
+            if configured_enabled {
+                warnings.push(hashline_downgrade_warning());
+            }
+            return;
         }
-        return;
+        EditSlotReport::PerRequest => return,
     };
     let registration = ctx.hashline_bindings().register(
         root,
@@ -2444,8 +2461,13 @@ fn handle_configure_inner(
     // disabled list (registration only). The plugin-sent flag of the same name
     // is still accepted for older plugins but no longer trusted.
     let _legacy_aft_search_registered = params.get("aft_search_registered");
-    let edit_slot_survives = match params.get("edit_slot_survives") {
-        Some(Value::Bool(value)) => Some(*value),
+    let edit_slot = match params.get("edit_slot_survives") {
+        _ if params.get(aft_base::edit_registration::EDIT_REGISTRATION_PER_REQUEST)
+            == Some(&Value::Bool(true)) =>
+        {
+            EditSlotReport::PerRequest
+        }
+        Some(Value::Bool(value)) => EditSlotReport::Survives(*value),
         Some(_) => {
             return Response::error(
                 &req.id,
@@ -2455,8 +2477,8 @@ fn handle_configure_inner(
         }
         // OpenCode and Pi have a host pruning/schema layer, so absence means
         // no plugin registration. Direct harnesses have no such layer.
-        None if matches!(harness, Harness::Opencode | Harness::Pi) => None,
-        None => Some(true),
+        None if matches!(harness, Harness::Opencode | Harness::Pi) => EditSlotReport::Missing,
+        None => EditSlotReport::Survives(true),
     };
     if let Some(v) = params.get("bash_permissions").and_then(|v| v.as_bool()) {
         next_config.bash_permissions = v;
@@ -2648,7 +2670,7 @@ fn handle_configure_inner(
                 req.session(),
                 next_config.hashline_enabled,
                 next_config.read_slot_survives(),
-                edit_slot_survives,
+                edit_slot,
                 &mut configure_warnings,
             );
             if !session_already_bound || repair_artifacts {
@@ -2858,7 +2880,7 @@ fn handle_configure_inner(
             req.session(),
             next_config.hashline_enabled,
             next_config.read_slot_survives(),
-            edit_slot_survives,
+            edit_slot,
             &mut configure_warnings,
         );
         let first_session_bind = ctx.note_configure_session_binding(
@@ -3134,7 +3156,7 @@ fn handle_configure_inner(
         req.session(),
         next_config.hashline_enabled,
         next_config.read_slot_survives(),
-        edit_slot_survives,
+        edit_slot,
         &mut configure_warnings,
     );
     ctx.begin_configure_ack_step("log_root");
