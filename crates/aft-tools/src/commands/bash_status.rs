@@ -1120,7 +1120,13 @@ mod tests {
             (super::STATUS_PAGE_TEXT_BYTES, true),
             (ARTIFACT_PAGE_BYTES, false),
         ] {
-            let prefix = format!("head{}", " ".repeat(limit - 14));
+            let prefix_len = limit - 10;
+            let row = format!("{}\n", " ".repeat(1023));
+            let prefix = format!(
+                "{}{}",
+                row.repeat(prefix_len / row.len()),
+                " ".repeat(prefix_len % row.len())
+            );
             let text = format!("{prefix}{key} tail");
             fs::write(&fixture.running.stdout, &text).unwrap();
             let page = |offset| {

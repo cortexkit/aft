@@ -2735,7 +2735,9 @@ fn handle_streaming_range_read(
         }
         scanned_bytes += len;
         let partial_line = bytes.last() != Some(&b'\n') && len == allowance;
-        if partial_line && allowance <= MAX_LINE_LENGTH {
+        if partial_line && allowance < LINE_CONTEXT_BYTES {
+            // The input budget stopped before a complete line or enough
+            // lookahead to recognize a key-shaped run crossing the display cut.
             scan_gap = true;
             missing_lines = true;
             break;

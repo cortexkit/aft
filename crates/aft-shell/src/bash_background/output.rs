@@ -1262,33 +1262,29 @@ fn marker_capped_output(
     marker: &str,
     threshold_bytes: usize,
 ) -> PiecedText {
-    let output = marker_output(input, head_end, tail_start, marker, threshold_bytes);
-    if output.text.len() <= threshold_bytes {
-        return output;
-    }
-
     let separator_len = usize::from(head_end > 0 && !input[..head_end].ends_with('\n'));
     let marker_line_len = marker.len().saturating_add(1);
+    let tail_bytes = |start| input.len() - start + usize::from(start < input.len());
+    let head_and_marker = head_end + separator_len + marker.len();
+    // Choose the original byte window first; moving its edges must not let
+    // this reply select a larger head or tail instead of the original cut.
+    if head_and_marker + tail_bytes(tail_start) <= threshold_bytes {
+        return marker_output(input, head_end, tail_start, marker, threshold_bytes);
+    }
+
     let tail_budget = threshold_bytes.saturating_sub(head_end + separator_len + marker_line_len);
     let adjusted_tail_start = ceil_char_boundary(input, input.len().saturating_sub(tail_budget));
-    let output = marker_output(
-        input,
-        head_end,
-        tail_start.max(adjusted_tail_start),
-        marker,
-        threshold_bytes,
-    );
-    if output.text.len() <= threshold_bytes {
-        return output;
+    let tail_start = tail_start.max(adjusted_tail_start);
+    if head_and_marker + tail_bytes(tail_start) <= threshold_bytes {
+        return marker_output(input, head_end, tail_start, marker, threshold_bytes);
     }
 
     // If the marker itself still fits, prefer preserving it and trimming all head
     // content before resorting to a marker-only hard cap.
     let tail_budget = threshold_bytes.saturating_sub(marker_line_len);
     let adjusted_tail_start = ceil_char_boundary(input, input.len().saturating_sub(tail_budget));
-    let output = marker_output(input, 0, adjusted_tail_start, marker, threshold_bytes);
-    if output.text.len() <= threshold_bytes {
-        return output;
+    if marker.len() + tail_bytes(adjusted_tail_start) <= threshold_bytes {
+        return marker_output(input, 0, adjusted_tail_start, marker, threshold_bytes);
     }
 
     let end = floor_char_boundary(marker, threshold_bytes.min(marker.len()));

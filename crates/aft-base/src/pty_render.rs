@@ -69,6 +69,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_boundaries_protect_the_raw_pty_fallback() {
+        let token = "Az-012345_6789+/=BCDef";
+        let tail = " ".repeat(FALLBACK_TAIL_BYTES - 15) + " done";
+        let raw = format!("{} {token}{tail}", " ".repeat(FALLBACK_TAIL_BYTES));
+        let shown = render_raw_fallback(raw.as_bytes());
+        assert_eq!(shown.split_once('\n').unwrap().1, tail);
+    }
+
+    #[test]
     fn wide_glyphs_do_not_insert_spaces_before_following_text() {
         assert_eq!(render_screen("界a 😀b".as_bytes(), 2, 20), "界a 😀b");
         assert_eq!(render_screen("界\x1b[2Cx".as_bytes(), 2, 20), "界  x");
