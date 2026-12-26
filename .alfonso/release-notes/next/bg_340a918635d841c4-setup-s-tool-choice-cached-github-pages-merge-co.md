@@ -1,0 +1,1 @@
+On OpenCode 2, `setup` and `doctor --fix` keep OpenCode's own shell and patch tools when your settings for OpenCode turn AFT's versions off, and `doctor` says so when both are off and how to get one back.

@@ -936,13 +936,20 @@ export function hostToolDoctorLine(
   const { disableEntry, aftTool } = OPENCODE_HOST_TOOLS[hostTool];
   const state = adapter.hostToolState(hostTool);
   if (state === "not_applicable") return null;
+  const replacementOn = adapter.aftHostReplacementEnabled(hostTool);
   if (state === "disabled") {
+    if (!replacementOn) {
+      return {
+        level: "warn",
+        text: `OpenCode's own ${hostTool} tool: disabled (${disableEntry} is set), and AFT's ${aftTool} is disabled too, so agents have neither — run \`${CLI} setup\` to enable OpenCode's ${hostTool} again, or enable AFT's ${aftTool} in ${adapter.detectConfigPaths().aftConfig}`,
+      };
+    }
     return {
       level: "info",
       text: `OpenCode's own ${hostTool} tool: disabled (${disableEntry} is set); agents use AFT's ${aftTool}`,
     };
   }
-  if (!adapter.aftHostReplacementEnabled(hostTool)) {
+  if (!replacementOn) {
     return {
       level: "info",
       text: `OpenCode's own ${hostTool} tool: enabled (AFT's ${aftTool} is disabled, so it stays)`,
