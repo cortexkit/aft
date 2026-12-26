@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AST_LANGUAGES } from "@cortexkit/aft-bridge";
 import { registerAstTools } from "../tools/ast.js";
 import {
   executeTool,
@@ -28,6 +29,17 @@ afterAll(() => {
 });
 
 describe("AST tool adapters", () => {
+  test("both Pi AST tool schemas advertise all canonical languages", () => {
+    const { api, tools } = makeMockApi();
+    const { bridge } = makeMockBridge(() => ({ success: true, text: "ok" }));
+    registerAstTools(api, makePluginContext(bridge), { astSearch: true, astReplace: true });
+    for (const name of ["ast_grep_search", "ast_grep_replace"]) {
+      expect(tools.get(name)?.parameters).toHaveProperty("properties.lang.enum", [
+        ...AST_LANGUAGES,
+      ]);
+    }
+  });
+
   test("ast_grep_search forwards agent-facing contextLines and preserves globs", async () => {
     const { api, tools } = makeMockApi();
     const { bridge, calls } = makeMockBridge(() => ({ success: true, text: "Found 0 matches" }));

@@ -8,7 +8,7 @@ import { tool } from "@opencode-ai/plugin";
 
 const z = tool.schema;
 
-import { coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
+import { AST_LANGUAGES, coerceBoolean, requireStringArray } from "@cortexkit/aft-bridge";
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import type { PluginContext } from "../types.js";
 import { callToolCall, optionalInt, resolvePathArg } from "./_shared.js";
@@ -50,26 +50,10 @@ async function checkAstPathsPermission(
   return undefined;
 }
 
-const SUPPORTED_LANGS = [
-  "typescript",
-  "tsx",
-  "javascript",
-  "python",
-  "rust",
-  "go",
-  "cuda",
-  "metal",
-  "pascal",
-  "r",
-  "objc",
-  "nix",
-  "systemverilog",
-] as const;
-
 export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
   const searchTool: ToolDefinition = {
     description:
-      "Search code patterns across filesystem using AST-aware matching. Supports 13 languages.\n\n" +
+      `Search code patterns across filesystem using AST-aware matching. Supports ${AST_LANGUAGES.length} languages.\n\n` +
       "Use meta-variables: $VAR matches a single AST node, $$$ matches multiple nodes (variadic).\n" +
       "IMPORTANT: Patterns must be complete AST nodes (valid code fragments).\n" +
       "For functions, include params and body: 'export async function $NAME($$$) { $$$ }' not just 'export async function $NAME'.\n\n" +
@@ -79,7 +63,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
       pattern: z
         .string()
         .describe("AST pattern with meta-variables ($VAR, $$$). Must be complete AST node."),
-      lang: z.enum(SUPPORTED_LANGS).describe("Target language"),
+      lang: z.enum(AST_LANGUAGES).describe("Target language"),
       paths: z.array(z.string()).optional().describe("Paths to search (default: ['.'])"),
       globs: z.array(z.string()).optional().describe("Include/exclude globs (prefix ! to exclude)"),
       contextLines: optionalInt(1, Number.MAX_SAFE_INTEGER).describe(
@@ -123,7 +107,7 @@ export function astTools(ctx: PluginContext): Record<string, ToolDefinition> {
         .string()
         .describe("AST pattern with meta-variables ($VAR, $$$). Must be complete AST node."),
       rewrite: z.string().describe("Replacement pattern (can use $VAR from pattern)"),
-      lang: z.enum(SUPPORTED_LANGS).describe("Target language"),
+      lang: z.enum(AST_LANGUAGES).describe("Target language"),
       paths: z.array(z.string()).optional().describe("Paths to search (default: ['.'])"),
       globs: z.array(z.string()).optional().describe("Include/exclude globs (prefix ! to exclude)"),
       dryRun: z.boolean().optional().describe("Preview changes without applying (default: false)"),

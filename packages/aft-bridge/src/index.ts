@@ -8,6 +8,7 @@
  */
 
 export { setActiveLogger } from "./active-logger.js";
+export { AST_LANGUAGES } from "./ast-languages.js";
 // --- bash.env deny list (shared by both plugin hosts and the engine) ---
 export {
   BLOCKED_BASH_ENV_NAMES,

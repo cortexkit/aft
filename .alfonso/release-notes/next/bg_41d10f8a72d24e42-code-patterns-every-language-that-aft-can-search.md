@@ -1,0 +1,1 @@
+- Find and replace code patterns in all 29 supported languages in OpenCode, Pi, and runners, including C++, Java, and Zig.

@@ -8,8 +8,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { BridgePool } from "@cortexkit/aft-bridge";
-import type { ToolContext } from "@opencode-ai/plugin";
+import { AST_LANGUAGES, type BridgePool } from "@cortexkit/aft-bridge";
+import { type ToolContext, tool } from "@opencode-ai/plugin";
 import { astTools } from "../tools/ast.js";
 import type { PluginContext } from "../types.js";
 
@@ -37,6 +37,16 @@ function createSdkContext(directory: string): ToolContext {
 }
 
 describe("AST tool adapters", () => {
+  test("both OpenCode AST tool schemas advertise all canonical languages", () => {
+    const tools = astTools({} as PluginContext);
+    for (const definition of [tools.ast_grep_search, tools.ast_grep_replace]) {
+      expect(tool.schema.toJSONSchema(definition.args.lang, { io: "input" })).toHaveProperty(
+        "enum",
+        [...AST_LANGUAGES],
+      );
+    }
+  });
+
   test('ast_grep_replace treats string dryRun "true" as preview and forwards raw dryRun', async () => {
     const calls: Array<{ name: string; rawArgs: Record<string, unknown> }> = [];
     const bridge = {

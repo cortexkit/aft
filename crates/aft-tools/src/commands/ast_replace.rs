@@ -12,8 +12,8 @@ use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::systemverilog::{HdlRewrite, SystemVerilogLang};
 use crate::commands::ast_scope::collect_ast_files;
 use crate::commands::ast_scope::language::{
-    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
-    AstLanguage,
+    hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, unsupported_language,
+    within_deadline, AstDocument, AstLanguage,
 };
 use crate::context::AppContext;
 use crate::error::AftError;
@@ -69,7 +69,7 @@ fn render_diff(original: &str, proposed: &str, path: &Path) -> String {
 /// Params:
 ///   - `pattern` (string, required) — ast-grep pattern, e.g. `console.log($MSG)`
 ///   - `rewrite` (string, required) — replacement template, e.g. `logger.info($MSG)`
-///   - `lang` (string, required) — selects the source language that ast-grep should parse; accepted values are typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix
+///   - `lang` (string, required) — selects the source language that ast-grep should parse
 ///   - `paths` (array of strings, optional) — restrict to these paths
 ///   - `globs` (array of strings, optional) — include/exclude glob patterns
 ///   - `dry_run` (bool, optional, default true) — preview without writing
@@ -179,16 +179,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let lang = match AstLanguage::from_str(lang_str) {
         Some(l) => l,
-        None => {
-            return Response::error(
-                &req.id,
-                "invalid_request",
-                format!(
-                    "ast_replace: unsupported language '{}'. Supported: typescript, tsx, javascript, python, rust, go, c, cpp, cuda, metal, zig, csharp, solidity, scss, vue, json, java, ruby, kotlin, swift, php, lua, perl, pascal, r, groovy, objc, nix, systemverilog",
-                    lang_str
-                ),
-            );
-        }
+        None => return unsupported_language(&req.id, "ast_replace", lang_str),
     };
 
     let paths: Vec<String> = req
