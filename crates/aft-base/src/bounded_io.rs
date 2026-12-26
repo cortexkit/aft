@@ -137,8 +137,9 @@ pub struct Budget {
     id: u64,
     disclosure_only: bool,
     pub deadline: Instant,
-    // Default I/O budgets can give back grammar preparation time; caller deadlines cannot.
-    excludes_grammar_preparation: bool,
+    // A default I/O budget gets back the time that `outside_budget` spends;
+    // a caller's deadline doesn't move.
+    excludes_waits: bool,
     failure: Arc<Mutex<Option<Failure>>>,
     failed: Arc<AtomicBool>,
     walk_partial: Arc<AtomicBool>,
@@ -188,7 +189,7 @@ impl Budget {
     pub fn capped(&self, deadline: Instant) -> Self {
         let mut budget = self.clone();
         budget.deadline = budget.deadline.min(deadline);
-        budget.excludes_grammar_preparation = false;
+        budget.excludes_waits = false;
         budget
     }
     #[doc(hidden)]
@@ -204,7 +205,7 @@ impl Budget {
             id: NEXT_BUDGET.fetch_add(1, Ordering::Relaxed),
             disclosure_only: false,
             deadline: Instant::now() + duration,
-            excludes_grammar_preparation: false,
+            excludes_waits: false,
             failure: Arc::new(Mutex::new(None)),
             failed: Arc::new(AtomicBool::new(false)),
             walk_partial: Arc::new(AtomicBool::new(false)),
@@ -1024,7 +1025,7 @@ pub fn exclude_secret_approval_wait(elapsed: Duration) {
 pub fn enter_if_absent(duration: Duration) -> Scope {
     let budget = current().unwrap_or_else(|| {
         let mut budget = Budget::after(duration);
-        budget.excludes_grammar_preparation = true;
+        budget.excludes_waits = true;
         budget
     });
     enter(Some(budget))
@@ -1042,15 +1043,46 @@ pub fn with_grammar_preparation<T>(path: &Path, prepare: impl FnOnce() -> T) -> 
     #[cfg(not(any(test, feature = "test-support")))]
     let simulated = Duration::ZERO;
     let elapsed = finished.duration_since(started) + simulated;
+    give_back(elapsed);
+    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
+    Ok(result)
+}
+
+/// Run `wait`, which reads no file of the caller, such as waiting for an index
+/// that is being built. A default filesystem budget doesn't count that time, so
+/// the reads after it have theirs. Whoever calls this bounds the wait itself.
+pub fn outside_budget<T>(wait: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = wait();
+    give_back(started.elapsed());
+    result
+}
+
+fn give_back(elapsed: Duration) {
     CURRENT.with(|current| {
         if let Some(budget) = current.borrow_mut().as_mut() {
-            if budget.excludes_grammar_preparation {
+            if budget.excludes_waits {
                 budget.deadline += elapsed;
             }
         }
     });
-    check_grammar_preparation_deadline(path, finished, finished + simulated)?;
-    Ok(result)
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_outside_the_budget_leaves_the_reads_their_time() {
+    let path = Path::new("file");
+    let wait = || std::thread::sleep(Duration::from_millis(60));
+    let after_wait = |budget: Scope| {
+        outside_budget(wait);
+        let checked = check_request_deadline(path, Instant::now());
+        drop(budget);
+        checked.is_ok()
+    };
+    assert!(after_wait(enter_if_absent(Duration::from_millis(50))));
+    // The time limit of a caller holds for the wait, too.
+    let caller = Budget::after(Duration::from_millis(50));
+    assert!(!after_wait(enter(Some(caller))));
 }
 
 fn check_grammar_preparation_deadline(

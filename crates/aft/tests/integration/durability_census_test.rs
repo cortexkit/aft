@@ -377,7 +377,9 @@ impl Census {
                 }
                 return;
             } else if label.starts_with("checkpoint create") {
-                ("storage: opencode/checkpoints", 8)
+                // One of them is the clean-up's note of the time, which it
+                // saves at most once an hour.
+                ("storage: opencode/checkpoints", 9)
             } else if label.starts_with("checkpoint ") {
                 ("storage: opencode/checkpoints", 0)
             } else {
