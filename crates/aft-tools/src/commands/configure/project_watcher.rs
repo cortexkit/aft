@@ -235,7 +235,7 @@ where
         .with_root_checked_by_daemon(ctx.is_daemon_mode());
     let shared_gitignore = ctx.shared_gitignore();
     let gitignore_generation = ctx.gitignore_generation();
-    let session_id_for_bg = log_ctx::current_session();
+    let session_for_bg = log_ctx::current_context();
     let sync_start = await_backend || file_watcher_sync_start_for_test();
     let (start_tx, start_rx) = mpsc::channel::<Result<(), String>>();
     let start_tx = sync_start.then_some(start_tx);
@@ -243,7 +243,7 @@ where
     let join = spawn(
         thread::Builder::new().name("aft-watcher-filter".to_string()),
         Box::new(move || {
-            log_ctx::with_session(session_id_for_bg, || {
+            log_ctx::with_context(session_for_bg, || {
                 let attach_with_start =
                     move |root: PathBuf,
                           extra_watch_paths: Vec<PathBuf>,

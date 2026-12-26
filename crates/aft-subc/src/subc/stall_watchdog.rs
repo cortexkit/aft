@@ -235,7 +235,7 @@ impl StallWatchdogConfig {
 }
 
 fn write_stderr_line(line: &str) {
-    let line = format!("{line}\n");
+    let line = crate::logging::render_diagnostic(log::Level::Warn, line);
     #[cfg(unix)]
     {
         // SAFETY: the buffer remains valid for this write. Bypass Rust's stderr

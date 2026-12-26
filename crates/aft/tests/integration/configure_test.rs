@@ -420,7 +420,9 @@ fn configure_delivers_only_held_missing_lsp_warning_after_install_fails() {
     let log = fs::read_to_string(log_file).unwrap();
     let failures = log
         .lines()
-        .filter(|line| line.contains(" WARN [lsp] install failed server=texlab "))
+        .filter(|line| {
+            line.contains(" WARN  aft.lsp:") && line.contains("[lsp] install failed server=texlab ")
+        })
         .collect::<Vec<_>>();
     assert_eq!(failures.len(), 1, "{failures:#?}");
     let root = aft_base::path_identity::canonicalize_normalized(project.path());

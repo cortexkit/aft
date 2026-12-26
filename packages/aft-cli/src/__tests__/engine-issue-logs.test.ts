@@ -16,6 +16,7 @@ function withLogs(run: (directory: string) => void) {
 }
 
 const stamp = "2026-01-01T10:01:00.123Z [aft]";
+const fleetStamp = "2026-01-01T10:01:00.123Z";
 
 describe("doctor --issue engine logs", () => {
   test("collects exact engine filenames and the single rotation, not unrelated files", () => {
@@ -40,20 +41,27 @@ describe("doctor --issue engine logs", () => {
         join(directory, "aft-123.log"),
         [
           `${stamp} INFO [ses_target] selected-tag`,
-          `${stamp} ERROR [ses_foreign] foreign-tag`,
-          `${stamp} WARN root=/projects/target selected-project`,
+          `${fleetStamp} ERROR aft: [session=opencode:ses_target] selected-bound`,
+          `${fleetStamp} ERROR aft: [session=pi:ses_target] foreign-issuer`,
+          `${fleetStamp} ERROR aft: [session=opencode:ses_foreign] foreign-tag [ses_target]`,
+          `${fleetStamp} WARN  aft.lsp: root=/projects/target selected-project`,
           `${stamp} WARN root=/projects/foreign foreign-project`,
           "2026-01-01T12:00:00.123Z [aft] WARN root=/projects/target outside-window",
         ].join("\n"),
       );
-      const result = collectIssueEngineLog(join(directory, "aft-plugin.log"), {
-        id: "ses_target",
-        title: "target",
-        projectRoot: "/projects/target",
-        startedAt: Date.parse("2026-01-01T10:00:00Z"),
-        lastActivity: Date.parse("2026-01-01T10:05:00Z"),
-      });
+      const result = collectIssueEngineLog(
+        join(directory, "aft-plugin.log"),
+        {
+          id: "ses_target",
+          title: "target",
+          projectRoot: "/projects/target",
+          startedAt: Date.parse("2026-01-01T10:00:00Z"),
+          lastActivity: Date.parse("2026-01-01T10:05:00Z"),
+        },
+        "opencode",
+      );
       expect(result.logText).toContain("selected-tag");
+      expect(result.errors).toContain("selected-bound");
       expect(result.logText).toContain("selected-project");
       expect(result.logText).not.toContain("foreign-");
       expect(result.logText).not.toContain("outside-window");

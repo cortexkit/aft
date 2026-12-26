@@ -282,7 +282,11 @@ pub fn parse_log(
     .unwrap();
     let tool = Regex::new(r"name=(\S+)").unwrap();
     let slot = Regex::new(r"slot acquired after (\d+)ms").unwrap();
-    let session = Regex::new(r"\[ses_[^\]]+\] ").unwrap();
+    let head = Regex::new(
+        r"^\S+ (?:\[aft(?:-lsp)?\] (TRACE|DEBUG|INFO|WARN|ERROR)|(TRACE|DEBUG|INFO|WARN|ERROR) {1,2}aft(?:\.lsp)?:)(?: |$)",
+    )
+    .unwrap();
+    let session = Regex::new(r"^\[(?:ses_[^\]]+|session=[^\s\]]+)\] ").unwrap();
     let digits = Regex::new(r"\d+").unwrap();
     let mut stats: BTreeMap<&str, Samples> = [
         "slow_total",
@@ -333,6 +337,15 @@ pub fn parse_log(
             continue;
         }
         lines += 1;
+        let record = head.captures(&line);
+        let level = record
+            .as_ref()
+            .and_then(|head| head.get(1).or_else(|| head.get(2)))
+            .map(|level| level.as_str());
+        let body = record
+            .as_ref()
+            .and_then(|head| head.get(0))
+            .map(|head| session.replace(&line[head.end()..], ""));
         let intentional = line.contains("name=bash_watch ") || line.contains("name=bash_status ");
         let slow = line.contains("slow tool_call") && !intentional;
         let name = if slow {
@@ -386,7 +399,12 @@ pub fn parse_log(
                         .0
                         .push(value);
                 }
-                if line.contains("] semantic view fill root=") && field == "elapsed_ms" {
+                if field == "elapsed_ms"
+                    && (body
+                        .as_deref()
+                        .is_some_and(|body| body.starts_with("semantic view fill root="))
+                        || line.contains("] semantic view fill root="))
+                {
                     stats.get_mut("semantic_view_fill").unwrap().0.push(value);
                 }
                 if line.contains("view_publication") && field == "derived_ms" {
@@ -401,11 +419,10 @@ pub fn parse_log(
         }
         refusals += usize::from(line.contains("bash_start_deadline"));
         if !line.contains("bash spawned") {
-            warn += usize::from(line.contains(" WARN "));
-            error += usize::from(line.contains(" ERROR "));
+            warn += usize::from(level == Some("WARN"));
+            error += usize::from(level == Some("ERROR"));
             panic += usize::from(line.contains("panicked at"));
-            if let Some((_, shape)) = line.split_once(" WARN ") {
-                let shape = session.replace_all(shape, "");
+            if let (Some("WARN"), Some(shape)) = (level, body) {
                 let shape: String = digits.replace_all(&shape, "N").chars().take(90).collect();
                 let index = *warn_indices.entry(shape.clone()).or_insert_with(|| {
                     warns.push((shape, 0));

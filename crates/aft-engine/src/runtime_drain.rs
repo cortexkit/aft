@@ -817,13 +817,13 @@ pub fn schedule_semantic_refresh_retry(
         delay.as_millis(),
     );
 
-    let session_id = log_ctx::current_session();
+    let session = log_ctx::current_context();
     let generation = ctx.semantic_refresh_generation();
     let generation_flag = ctx.configure_generation_flag();
     let lifecycle = ctx.subc_lifecycle_admission();
     let (sender_slot, pending_paths_slot) = ctx.semantic_refresh_retry_slots();
     thread::spawn(move || {
-        log_ctx::with_session(session_id, || {
+        log_ctx::with_context(session, || {
             thread::sleep(delay);
             let _ = lifecycle.run_if_current(&generation_flag, generation, || {
                 let sent = sender_slot.lock().as_ref().is_some_and(|sender| {

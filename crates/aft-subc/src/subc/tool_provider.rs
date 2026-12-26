@@ -11557,7 +11557,7 @@ pub(in crate::subc) mod route_tests {
             identity.spawn_principal.clone(),
             || {
                 crate::sandbox_spawn::with_worker_jail(true, || {
-                    crate::log_ctx::with_session(Some(identity.session.clone()), || {
+                    crate::log_ctx::with_issuer(identity.session.clone(), &identity.harness, || {
                         ToolLaunchPolicy::resolve(&ctx)
                     })
                 })

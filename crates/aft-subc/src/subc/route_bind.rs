@@ -43,7 +43,7 @@ pub struct PendingBind {
     /// Session that requested this bind. Periodic warnings about the bind run
     /// on the frame loop, which serves every session, so they log inside this
     /// session's scope to carry the right session tag.
-    pub(super) session: Option<String>,
+    pub(super) session: Option<log_ctx::SessionContext>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1339,7 +1339,10 @@ pub(super) async fn handle_control_request(
             if let Some(project) = project {
                 root_channels.remember_project(&bind_root_id, project);
             }
-            let bind_session = configure_session.clone();
+            let bind_session = log_ctx::SessionContext::new(
+                configure_session.clone(),
+                Some(&route_identity.harness),
+            );
             let root_was_live = live_roots.contains_key(&bind_root_id);
             metrics.mark_frame_loop_wait(
                 "executor.scheduler/register_actor",
@@ -1433,9 +1436,11 @@ pub(super) async fn handle_control_request(
                             }
                             response
                         };
-                        log_ctx::with_session(Some(configure_session.clone()), || {
-                            crate::root_identity::key::bind_git::foreground(configure)
-                        })
+                        log_ctx::with_issuer(
+                            configure_session.clone(),
+                            &output_identity.harness,
+                            || crate::root_identity::key::bind_git::foreground(configure),
+                        )
                     })
                 },
             );

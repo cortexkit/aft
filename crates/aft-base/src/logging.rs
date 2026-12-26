@@ -20,7 +20,10 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+mod frontend;
 mod stderr_mirror;
+
+use frontend::render_log;
 
 static SUBC_LOGGING: AtomicBool = AtomicBool::new(false);
 static STDERR_MIRROR: OnceLock<stderr_mirror::Mirror> = OnceLock::new();
@@ -269,7 +272,7 @@ pub fn capture_log_lines_into<R>(capture: Arc<Mutex<Vec<String>>>, f: impl FnOnc
     // may already have installed the global logger.
     let _ = env_logger::builder().is_test(true).try_init();
     let previous = LOG_LINE_CAPTURE.with(|slot| slot.replace(Some(capture)));
-    let result = f();
+    let result = tracing::subscriber::with_default(frontend::EventSubscriber::default(), f);
     LOG_LINE_CAPTURE.with(|slot| slot.replace(previous));
     result
 }
@@ -372,7 +375,12 @@ pub fn emit_slog_debug(target: &'static str, message: String) {
 
 fn emit_slog(target: &'static str, level: log::Level, message: String) {
     #[cfg(any(test, feature = "test-support"))]
-    capture_log_line(level, &message);
+    if capture_active() {
+        capture_log_line(
+            level,
+            &crate::log_ctx::format_session_message(format_args!("{message}")),
+        );
+    }
     log::log!(target: canonical_slog_target(target).as_ref(), level, "{message}");
 }
 
@@ -940,29 +948,13 @@ fn init_with_stderr_mode(subc: bool) {
             Some(tx)
         })
         .unwrap_or_else(|error| {
-            write_stderr_once(&format!(
-                "[aft] WARN durable log disabled: cannot start writer thread: {error}\n"
+            write_stderr_once(format_args!(
+                "durable log disabled: cannot start writer thread: {error}"
             ));
             None
         });
 
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-        .target(env_logger::Target::Pipe(Box::new(TeeWriter::new(file_tx))))
-        .format(|buf, record| {
-            // Wall-clock stamp so post-hoc log forensics can correlate
-            // lines with external events (health probes, module bounces).
-            // Seconds precision is enough; chrono is avoided on purpose —
-            // this hand-rolls UTC from the epoch to keep deps flat.
-            write_log_line(
-                buf,
-                &format_utc_timestamp(),
-                record.level(),
-                record.target(),
-                record.args(),
-            )
-        })
-        .init();
-    crate::platform_tls::log_certificate_events();
+    frontend::install(TeeWriter::new(file_tx));
 
     install_panic_hook(file_path);
 
@@ -980,7 +972,7 @@ pub fn subc_stderr_tee_for_test() -> impl Write + Send {
 /// stderr retains the default hook's normal short/full/disabled behavior while
 /// the durable diagnostic always includes the stack needed after a respawn.
 /// The shipped program is stripped, so its backtrace names no functions; the
-/// `build_id= frames=` line lets `atos -offset` or `addr2line` name them from
+/// `build_id= frames=` evidence lets `atos -offset` or `addr2line` name them from
 /// the stored symbol file.
 fn install_panic_hook(initial_path: PathBuf) {
     let build_id = crate::alloc_trace::build_id();
@@ -990,15 +982,13 @@ fn install_panic_hook(initial_path: PathBuf) {
         let addresses = crate::alloc_trace::stack_addresses(build_id, PANIC_ADDRESSES_BYTES);
         let trace = std::backtrace::Backtrace::force_capture();
         let trace = bounded_panic_text(format_args!("{trace}"), PANIC_BACKTRACE_BYTES);
-        let report = crate::log_redact::aft_redact_bytes(
-            format!(
-                "{} [aft] ERROR panic {message}\n{addresses}\nforced backtrace:\n{trace}\n",
-                format_utc_timestamp()
-            )
-            .as_bytes(),
-        )
-        .into_owned();
-        // Never enter env_logger or wait on the file writer from its panic
+        let report = render_log(
+            log::Level::Error,
+            "aft",
+            &format!("panic {message}\n{addresses}\nforced backtrace:\n{trace}"),
+        );
+        let report = crate::log_redact::aft_redact_bytes(report.as_bytes());
+        // Never enter the logger or wait on the file writer from its panic
         // hook: the panicking thread may already hold either logger lock.
         let path = FILE_CONTROL
             .try_lock()
@@ -1037,15 +1027,9 @@ pub fn daemon_log_path() -> PathBuf {
 /// Reopen for each line so normal log rotation does not strand later evidence
 /// on a renamed file. The caller must write its guaranteed stderr copy first.
 pub fn write_watchdog_line(path: &Path, message: &str) -> io::Result<()> {
-    let mut line = Vec::new();
-    write_log_line(
-        &mut line,
-        &format_utc_timestamp(),
-        log::Level::Warn,
-        "aft::subc::stall_watchdog",
-        &format_args!("{message}"),
-    )?;
-    open_private_log_file(path, false)?.write_all(&crate::log_redact::aft_redact_bytes(&line))
+    let line = render_log(log::Level::Warn, "aft", message);
+    open_private_log_file(path, false)?
+        .write_all(&crate::log_redact::aft_redact_bytes(line.as_bytes()))
 }
 
 /// The standalone gh shim runs before logger initialization. Preserve its rare
@@ -1058,16 +1042,9 @@ fn write_preinit_warning_to(path: &Path, message: &str) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         create_private_log_dir(parent)?;
     }
-    let mut line = Vec::new();
-    write_log_line(
-        &mut line,
-        &format_utc_timestamp(),
-        log::Level::Warn,
-        "aft::gh_shim_speech",
-        &format_args!("{message}"),
-    )?;
+    let line = render_log(log::Level::Warn, "aft", message);
     let mut file = open_private_log_file(path, false)?;
-    file.write_all(&crate::log_redact::aft_redact_bytes(&line))?;
+    file.write_all(&crate::log_redact::aft_redact_bytes(line.as_bytes()))?;
     aft_store::sync::sync_all(&file, path)
 }
 
@@ -1103,29 +1080,6 @@ impl std::fmt::Write for PanicText {
         self.truncated |= end != value.len();
         Ok(())
     }
-}
-
-/// Write one log line in the shared format used by both the stderr copy and
-/// the durable file copy (`TeeWriter` receives these exact bytes):
-/// `<timestamp> [aft] LEVEL <message>`.
-///
-/// The level sits after the `[aft]`/`[aft-lsp]` tag rather than before it so
-/// every existing reader that anchors on `<timestamp> [aft]` (the health
-/// sentinel's CLI-line filter, the plugins' stderr relay tag check, ad-hoc
-/// greps) keeps matching, while `grep ' WARN '` or `' ERROR '` now works.
-fn write_log_line<W: Write + ?Sized>(
-    out: &mut W,
-    timestamp: &str,
-    level: log::Level,
-    target: &str,
-    message: &std::fmt::Arguments<'_>,
-) -> io::Result<()> {
-    let prefix = if target.starts_with("aft::lsp") || target.starts_with("aft_lsp") {
-        "[aft-lsp]"
-    } else {
-        "[aft]"
-    };
-    writeln!(out, "{timestamp} {prefix} {level} {message}")
 }
 
 /// Render `now` as `YYYY-MM-DDTHH:MM:SSZ` without a date-time dependency.
@@ -1193,8 +1147,8 @@ fn initial_file_sink(
         Ok((sink, summary)) => (sink, Some(summary)),
         Err(error) => {
             LogWriteRecovery::new(health, LOG_WRITE_RETRY_MIN).failed(&error, 0, Instant::now());
-            write_stderr_once(&format!(
-                "[aft] WARN durable log will retry opening {}: {error}\n",
+            write_stderr_once(format_args!(
+                "durable log will retry opening {}: {error}",
                 file_path.display()
             ));
             (
@@ -1366,16 +1320,18 @@ impl LogWriteRecovery {
             } else {
                 format!("{}; last error: {}", outage.first_error, outage.last_error)
             };
-            let marker = format!(
-                "{recovered_at} [aft] WARN log writes failed from {} to {recovered_at} ({errors}); {} lines dropped\n",
-                outage.since, outage.dropped_lines
+            let marker = render_log(
+                log::Level::Warn,
+                "aft",
+                &format!(
+                    "log writes failed from {} to {recovered_at} ({errors}); {} lines dropped",
+                    outage.since, outage.dropped_lines
+                ),
             );
+            let marker = crate::log_redact::aft_redact_bytes(marker.as_bytes()).into_owned();
             // Flush the marker separately. No normal line may precede it on
             // the replacement handle, including buffered data from a failure.
-            if let Err(error) = sink
-                .reopen()
-                .and_then(|()| sink.write_batch(&[marker.into_bytes()]))
-            {
+            if let Err(error) = sink.reopen().and_then(|()| sink.write_batch(&[marker])) {
                 sink.discard_buffer();
                 self.failed(&error, dropped_lines, now);
                 return false;
@@ -1412,6 +1368,7 @@ static FILE_CONTROL: LazyLock<Mutex<FileControl>> =
 
 struct TeeWriter {
     file_tx: Option<SyncSender<LogMessage>>,
+    file_disconnected: AtomicBool,
     stderr: StderrOutput,
 }
 
@@ -1419,7 +1376,33 @@ impl TeeWriter {
     fn new(file_tx: Option<SyncSender<LogMessage>>) -> Self {
         Self {
             file_tx,
+            file_disconnected: AtomicBool::new(false),
             stderr: StderrOutput::for_process(),
+        }
+    }
+
+    fn record(&self, buf: &[u8], health: &LogWriteHealth) {
+        // Both destinations get the redacted bytes. A broken or stalled stderr
+        // mirror must not prevent the independent file queue from progressing.
+        let line = crate::log_redact::aft_redact_bytes(buf);
+        self.enqueue_file_line(&line, health);
+        self.stderr.record(&line);
+    }
+
+    fn enqueue_file_line(&self, line: &[u8], health: &LogWriteHealth) {
+        if let Some(tx) = self.file_tx.as_ref() {
+            if self.file_disconnected.load(Ordering::Relaxed) {
+                return;
+            }
+            match tx.try_send(LogMessage::Write(line.to_vec())) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => health.drop_lines(log_line_count(line)),
+                Err(TrySendError::Disconnected(_)) => {
+                    if !self.file_disconnected.swap(true, Ordering::Relaxed) {
+                        health.drop_lines(log_line_count(line));
+                    }
+                }
+            }
         }
     }
 }
@@ -1439,16 +1422,20 @@ impl StderrOutput {
             Self::Standalone
         }
     }
-}
 
-impl Write for StderrOutput {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+    fn record(&self, bytes: &[u8]) {
         match self {
             Self::Standalone => {
                 let _ = io::stderr().write_all(bytes);
             }
             Self::Subc(mirror) => mirror.record(bytes),
         }
+    }
+}
+
+impl Write for StderrOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.record(bytes);
         Ok(bytes.len())
     }
 
@@ -1463,42 +1450,16 @@ impl Write for StderrOutput {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // Mask credentials before either copy. Standalone writes stderr
-        // synchronously so the plugin can save it in its log; subc uses the
-        // best-effort mirror.
-        let line = crate::log_redact::aft_redact_bytes(buf);
-        // The durable file copy goes first and does not depend on stderr: in
-        // subc mode stderr is a pipe the daemon reads, and once the daemon is
-        // shutting down that pipe can be closed. A failed stderr write used to
-        // return early here and drop the file copy too, which is how a module
-        // exit could leave no line explaining it.
-        enqueue_file_line(&mut self.file_tx, &line, &LOG_WRITE_HEALTH);
-        let _ = self.stderr.write_all(&line);
+        self.record(buf, &LOG_WRITE_HEALTH);
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let _ = self.stderr.flush();
         Ok(())
-    }
-}
-
-fn enqueue_file_line(
-    file_tx: &mut Option<SyncSender<LogMessage>>,
-    line: &[u8],
-    health: &LogWriteHealth,
-) {
-    if let Some(tx) = file_tx.as_ref() {
-        match tx.try_send(LogMessage::Write(line.to_vec())) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => health.drop_lines(log_line_count(line)),
-            Err(TrySendError::Disconnected(_)) => {
-                health.drop_lines(log_line_count(line));
-                *file_tx = None;
-            }
-        }
     }
 }
 
@@ -1589,8 +1550,8 @@ fn run_file_writer<S: FileLogSink>(
                     }
                     log_sweep_summary(summary);
                 }
-                Err(error) => write_stderr_once(&format!(
-                    "[aft] WARN durable log could not switch to {}: {error}\n",
+                Err(error) => write_stderr_once(format_args!(
+                    "durable log could not switch to {}: {error}",
                     path.display()
                 )),
             }
@@ -1598,15 +1559,24 @@ fn run_file_writer<S: FileLogSink>(
     }
 }
 
-fn write_stderr_once(message: &str) {
-    write_stderr_diagnostic(message);
+fn write_stderr_once(message: std::fmt::Arguments<'_>) {
+    write_stderr_diagnostic(log::Level::Warn, &message.to_string());
 }
 
 /// Emit a process diagnostic without making subc callers wait on its stderr pipe.
 /// Standalone retains its synchronous stderr behavior.
-pub fn write_stderr_diagnostic(message: &str) {
-    let line = crate::log_redact::aft_redact_bytes(message.as_bytes());
-    let _ = StderrOutput::for_process().write_all(&line);
+pub fn write_stderr_diagnostic(level: log::Level, message: &str) {
+    let _ = StderrOutput::for_process().write_all(&render_diagnostic(level, message));
+}
+
+/// Prepare a diagnostic for a caller that cannot use the normal stderr sink,
+/// such as the watchdog that must bypass stderr locks during a stall.
+pub fn render_diagnostic(level: log::Level, message: &str) -> Vec<u8> {
+    let rendered = render_log(level, "aft", message);
+    match crate::log_redact::aft_redact_bytes(rendered.as_bytes()) {
+        std::borrow::Cow::Owned(masked) => masked,
+        std::borrow::Cow::Borrowed(_) => rendered.into_bytes(),
+    }
 }
 
 /// Wait, at most `timeout`, until the durable log writer has written every line
@@ -1681,15 +1651,8 @@ fn write_terminal_line(
     stderr: &mut impl Write,
     message: &str,
 ) -> io::Result<()> {
-    let mut line = Vec::new();
-    write_log_line(
-        &mut line,
-        &format_utc_timestamp(),
-        log::Level::Info,
-        "aft",
-        &format_args!("{message}"),
-    )?;
-    let line = crate::log_redact::aft_redact_bytes(&line);
+    let line = render_log(log::Level::Info, "aft", message);
+    let line = crate::log_redact::aft_redact_bytes(line.as_bytes());
     let _ = stderr.write_all(&line);
     let mut file = open_private_log_file(&sink.path, false)?;
     file.write_all(&line)?;
@@ -2509,7 +2472,7 @@ pub fn note_tool_call_trace(
         #[cfg(any(test, feature = "test-support"))]
         SLOW_TOOL_CALL_CAPTURE
             .with(|captured| captured.borrow_mut().push((level, message.clone())));
-        log::log!(level, "{}{}", crate::log_ctx::session_prefix(), message);
+        log::log!(level, "{}", message);
     }
 }
 
@@ -2792,7 +2755,7 @@ pub mod tests {
         super::write_watchdog_line(&path, "stall watchdog: exit deferred because paging").unwrap();
         super::write_watchdog_line(
             &path,
-            "stall watchdog: exiting Authorization: Bearer terminal-secret-value",
+            "stall watchdog: exiting DB_PASS=terminal-secret-value",
         )
         .unwrap();
         drop(control);
@@ -2816,8 +2779,14 @@ pub mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].ends_with(" [aft] WARN gh speech snapshot invalid: first"));
-        assert!(lines[1].ends_with(" [aft] WARN gh speech snapshot invalid: second"));
+        assert_eq!(
+            cortexkit_log::parse_line(lines[0]).unwrap().body,
+            "gh speech snapshot invalid: first"
+        );
+        assert_eq!(
+            cortexkit_log::parse_line(lines[1]).unwrap().body,
+            "gh speech snapshot invalid: second"
+        );
     }
 
     #[test]
@@ -2826,12 +2795,7 @@ pub mod tests {
         let path = directory.path().join("terminal.log");
         let sink = super::RotatingFile::unopened(path.clone(), 1024, 1, 1);
         let mut stderr = Vec::new();
-        super::write_terminal_line(
-            &sink,
-            &mut stderr,
-            "Authorization: Bearer terminal-secret-value",
-        )
-        .unwrap();
+        super::write_terminal_line(&sink, &mut stderr, "DB_PASS=terminal-secret-value").unwrap();
         let file = std::fs::read(&path).unwrap();
         assert_eq!(file, stderr);
         let line = String::from_utf8(file).unwrap();
@@ -2984,14 +2948,13 @@ pub mod tests {
     fn tee_and_process_diagnostics_cannot_bypass_transport_stderr_policy() {
         let source = include_str!("logging.rs");
         let tee = source
-            .split_once("impl Write for TeeWriter {")
+            .split_once("impl TeeWriter {")
             .unwrap()
             .1
             .split_once("fn enqueue_file_line(")
             .unwrap()
             .0;
-        assert!(tee.contains("self.stderr.write_all"));
-        assert!(tee.contains("self.stderr.flush"));
+        assert!(tee.contains("self.stderr.record"));
         assert!(!tee.contains("io::stderr"));
         let diagnostics = source
             .split_once("fn write_stderr_once(")
@@ -3061,6 +3024,7 @@ pub mod tests {
         .unwrap();
         let mut tee = TeeWriter {
             file_tx: Some(file_tx.clone()),
+            file_disconnected: AtomicBool::new(false),
             stderr: StderrOutput::Subc(mirror),
         };
         tee.write_all(b"Authorization: Bearer mirror-secret-value\n")
@@ -3322,10 +3286,10 @@ pub mod tests {
         sink.probe.lock().unwrap().fault = SinkFault::None;
         assert!(recovery.write_batch(&mut sink, &line("recovered"), now + Duration::from_secs(3)));
         let output = String::from_utf8(sink.probe.lock().unwrap().output.clone()).unwrap();
-        assert!(
-            output.lines().next().unwrap().contains("4 lines dropped"),
-            "{output}"
-        );
+        let marker = cortexkit_log::parse_line(output.lines().next().unwrap()).unwrap();
+        assert_eq!(marker.level, cortexkit_log::ParsedLevel::Warn);
+        assert_eq!(marker.logger, "aft");
+        assert!(marker.body.contains("4 lines dropped"), "{output}");
         assert!(output.ends_with("\nrecovered\n"), "{output}");
         assert_eq!(health.snapshot()["dropped_lines_total"], 4);
         assert_eq!(recovery.retry_delay, LOG_WRITE_RETRY_MIN);
@@ -3366,10 +3330,17 @@ pub mod tests {
         let caller_tx = tx.clone();
         let (finished, finishing) = mpsc::sync_channel(1);
         let caller = thread::spawn(move || {
-            let mut tx = Some(caller_tx);
-            enqueue_file_line(&mut tx, b"queued\n", &caller_health);
-            enqueue_file_line(&mut tx, b"queue full one\n", &caller_health);
-            enqueue_file_line(&mut tx, b"queue full two\n", &caller_health);
+            let tee = TeeWriter {
+                file_tx: Some(caller_tx),
+                file_disconnected: AtomicBool::new(false),
+                stderr: StderrOutput::Subc(stderr_mirror::Mirror::disabled(Arc::new(
+                    stderr_mirror::MirrorHealth::default(),
+                ))),
+            };
+            for message in ["queued", "queue full one", "queue full two"] {
+                let line = render_log(log::Level::Warn, "aft", message);
+                tee.record(line.as_bytes(), &caller_health);
+            }
             finished.send(caller_health.snapshot()).unwrap();
         });
         let while_stalled = finishing
@@ -3415,7 +3386,10 @@ pub mod tests {
         let lines: Vec<_> = output.lines().collect();
         assert_eq!(lines.len(), 3, "{output}");
         assert_eq!(lines[0], "before outage");
-        assert!(lines[1].contains("1 lines dropped"), "{output}");
+        let warning = cortexkit_log::parse_line(lines[1]).unwrap();
+        assert_eq!(warning.level, cortexkit_log::ParsedLevel::Warn);
+        assert_eq!(warning.logger, "aft");
+        assert!(warning.body.ends_with("1 lines dropped"), "{output}");
         assert_eq!(lines[2], "after outage");
         assert_eq!(health.snapshot()["dropped_lines_total"], 1);
     }
@@ -3500,6 +3474,11 @@ pub mod tests {
             let log = paths
                 .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
                 .collect::<String>();
+            assert_eq!(log.lines().count(), 1, "{log}");
+            let panic = cortexkit_log::parse_line(log.trim_end()).unwrap();
+            assert_eq!(panic.level, cortexkit_log::ParsedLevel::Error);
+            assert_eq!(panic.logger, "aft");
+            assert!(panic.body.starts_with("panic "), "{log}");
             assert!(log.contains("durable panic diagnostic probe"), "{log}");
             assert!(log.contains("forced backtrace:"), "{log}");
             assert!(log.contains("panic_hook_child_probe"), "{log}");
@@ -3520,12 +3499,112 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn shared_format_child_probe() {
+        if std::env::var_os("AFT_TEST_SHARED_LOG_CHILD").is_none() {
+            return;
+        }
+        init();
+        log::warn!("plain record");
+        crate::log_ctx::with_issuer("ses_example".into(), "opencode", || {
+            crate::slog_info!("known session");
+            tracing::warn!(target: "cortexkit_tls::computer_list", count = 2, source = "system store", "certificate event");
+            tracing::debug!(target: "cortexkit_tls", "disabled TLS debug");
+        });
+        crate::log_ctx::with_session(Some("ses_unknown".into()), || {
+            crate::slog_warn!("unknown session");
+        });
+        log::warn!(target: "aft::lsp::client", "first line\nsk-abcdefghijklmnopqrstuvwxyz0123456789 second line DB_PASS=unmistakable-test-password");
+        assert!(flush_durable_log(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn shared_format_round_trips_records_from_the_real_writer() {
+        use cortexkit_log::ParsedLevel::{Info, Warn};
+
+        let storage = TempDir::new().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "logging::tests::shared_format_child_probe",
+                "--nocapture",
+            ])
+            .env("AFT_TEST_SHARED_LOG_CHILD", "1")
+            .env("AFT_STORAGE_DIR", storage.path())
+            .env("RUST_LOG", "info,cortexkit_tls=debug")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let log = fs::read_dir(storage.path().join("logs"))
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<String>();
+        let parsed: Vec<_> = log
+            .lines()
+            .map(|line| {
+                assert!(!line.chars().any(char::is_control), "{line:?}");
+                cortexkit_log::parse_line(line).unwrap_or_else(|error| panic!("{error}: {line}"))
+            })
+            .collect();
+        let line = |body: &str| {
+            parsed
+                .iter()
+                .find(|line| line.body.starts_with(body))
+                .unwrap()
+        };
+        assert_eq!(
+            (line("plain record").logger, line("plain record").level),
+            ("aft", Warn)
+        );
+        assert_eq!(line("plain record").body, "plain record");
+        assert_eq!(
+            line("known session").session(),
+            Some("opencode:ses_example")
+        );
+        assert_eq!(line("known session").level, Info);
+        assert_eq!(line("unknown session").session(), None);
+        assert_eq!(
+            line("certificate event").body,
+            "certificate event count=2 source=\"system store\""
+        );
+        assert_eq!(
+            line("certificate event").session(),
+            Some("opencode:ses_example")
+        );
+        assert!(!log.contains("disabled TLS debug"));
+        let escaped = line("first line");
+        assert_eq!(escaped.logger, "aft.lsp");
+        assert!(escaped.body.starts_with(r"first line\n"));
+        assert!(escaped.body.contains("second line DB_PASS="));
+        assert!(!log.contains("sk-abcdefghijklmnopqrstuvwxyz0123456789"));
+        assert!(!log.contains("unmistakable-test-password"), "{log}");
+    }
+
+    #[test]
+    fn shared_format_capture_retains_the_sentence_and_fields() {
+        let ((), lines) = capture_log_lines(|| {
+            tracing::warn!(target: "cortexkit_tls::computer_list", reason = "not found", "list unavailable");
+            tracing::warn!(target: "other_library", count = 3, "retry");
+        });
+        assert_eq!(
+            lines,
+            [
+                "WARN list unavailable reason=not found",
+                "WARN retry count=3"
+            ]
+        );
+    }
+
     /// The child runs this same binary at another load address, so only an
     /// offset into the image can match this process's copy of the function.
     #[cfg(test)]
     fn assert_known_address(log: &str) {
         let line = log
-            .lines()
+            .split(r"\n")
             .find(|line| line.starts_with("build_id="))
             .unwrap_or_else(|| panic!("no address line: {log}"));
         let (id, frames) = line
@@ -3573,35 +3652,30 @@ pub mod tests {
     }
 
     fn render_log_line(level: log::Level, target: &str, message: &str) -> String {
-        let mut out = Vec::new();
-        write_log_line(
-            &mut out,
-            "2026-09-26T10:00:00Z",
-            level,
-            target,
-            &format_args!("{message}"),
-        )
-        .unwrap();
-        String::from_utf8(out).unwrap()
+        render_log(level, target, message)
+            .split_once(' ')
+            .unwrap()
+            .1
+            .to_owned()
     }
 
     #[test]
-    fn log_lines_carry_their_level_after_the_tag() {
+    fn log_lines_carry_their_level_before_the_logger() {
         assert_eq!(
             render_log_line(log::Level::Warn, "aft::subc", "slow tool_call name=read"),
-            "2026-09-26T10:00:00Z [aft] WARN slow tool_call name=read\n"
+            "WARN  aft: slow tool_call name=read\n"
         );
         assert_eq!(
             render_log_line(log::Level::Error, "aft::lsp::client", "server crashed"),
-            "2026-09-26T10:00:00Z [aft-lsp] ERROR server crashed\n"
+            "ERROR aft.lsp: server crashed\n"
         );
         assert_eq!(
             render_log_line(log::Level::Info, "aft", "started"),
-            "2026-09-26T10:00:00Z [aft] INFO started\n"
+            "INFO  aft: started\n"
         );
         assert_eq!(
             render_log_line(log::Level::Debug, "aft_lsp", "x"),
-            "2026-09-26T10:00:00Z [aft-lsp] DEBUG x\n"
+            "DEBUG aft.lsp: x\n"
         );
     }
 

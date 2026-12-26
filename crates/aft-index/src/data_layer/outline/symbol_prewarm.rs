@@ -114,7 +114,7 @@ pub fn root_bound(ctx: &dyn IndexHost, lifecycle: SubcLifecycleAdmission) {
         cache,
         generation,
         lifecycle,
-        session: crate::log_ctx::current_session(),
+        session: crate::log_ctx::current_context(),
         claim,
     };
     if checkout.only_workers() {
@@ -136,7 +136,7 @@ struct Fill {
     cache: SharedSymbolCache,
     generation: u64,
     lifecycle: SubcLifecycleAdmission,
-    session: Option<String>,
+    session: Option<crate::log_ctx::SessionContext>,
     claim: Claim,
 }
 
@@ -175,7 +175,7 @@ impl Fill {
         let Some(view) = self.checkout.upgrade().and_then(|checkout| checkout.view()) else {
             return;
         };
-        crate::log_ctx::with_session(self.session.clone(), || {
+        crate::log_ctx::with_context(self.session.clone(), || {
             let started = Instant::now();
             match super::prewarm(&view, &self.cache, self.generation, &|| self.stop()) {
                 Ok(report) => {

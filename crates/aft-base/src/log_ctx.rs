@@ -1,14 +1,12 @@
 //! Thread-local session context for log lines.
 //!
-//! AFT runs a single-threaded request loop. Each incoming request carries a
-//! `session_id` that identifies the OpenCode/Pi session. By storing it in a
-//! thread-local we can automatically prepend `[ses_xxx]` to every `slog_*`
-//! log macro call without threading the session id through every function
-//! signature.
+//! An incoming request's `session_id` can identify a harness session.
+//! A thread-local lets the logger
+//! attach `session=<issuer>:<id>` without passing it to each log call.
 //!
 //! Background threads spawned during request handling (search-index pre-warm,
-//! semantic-index build) **must** capture the session id before spawning and
-//! re-install it on the new thread via [`set_session`] or [`with_session`].
+//! semantic-index build) can capture [`current_context`] before spawning and
+//! re-install it on the new thread with [`with_context`].
 //!
 //! A line logged outside any session scope carries no session tag. Threads
 //! such as the request loop, the subc frame loop and executor workers serve
@@ -16,13 +14,48 @@
 //! nothing about who owns a later between-request line; tagging with it sent
 //! operators to the wrong session. Code that logs about a specific session
 //! from such a thread (a pending bind, a background task) must enter that
-//! session's scope with [`with_session`] first.
+//! session's scope with [`with_issuer`] or [`with_context`] first.
 
 use std::cell::RefCell;
 
+/// A session and its log binding, if the caller knows which harness owns it.
+#[derive(Clone, Debug)]
+pub struct SessionContext {
+    id: String,
+    bound: Option<[(String, String); 1]>,
+}
+
+impl SessionContext {
+    pub fn new(id: String, issuer: Option<&str>) -> Self {
+        // cortexkit-log splits bound fields on spaces, even inside quotes.
+        // Leave out a binding that could be misread rather than losing the line.
+        let is_token = |text: &str| {
+            !text.is_empty()
+                && !text
+                    .chars()
+                    .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, ']' | '"'))
+        };
+        let bound = issuer
+            .filter(|issuer| is_token(issuer) && is_token(&id) && !id.ends_with(':'))
+            .map(|issuer| [("session".to_owned(), format!("{issuer}:{id}"))]);
+        Self { id, bound }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Capture the current session when it belongs to this job; otherwise the
+    /// job has only an id and must not inherit another request's issuer.
+    pub fn capture_for(id: String) -> Self {
+        current_context()
+            .filter(|context| context.id() == id)
+            .unwrap_or_else(|| Self::new(id, None))
+    }
+}
+
 thread_local! {
-    /// Current session id for log tagging. `None` means "no session context".
-    static CURRENT_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
+    static CURRENT_SESSION: RefCell<Option<SessionContext>> = const { RefCell::new(None) };
 }
 
 /// Set the current thread-local session id.
@@ -31,11 +64,11 @@ thread_local! {
 /// from the parent request loop.
 pub fn set_session(session: Option<String>) {
     CURRENT_SESSION.with(|s| {
-        *s.borrow_mut() = session;
+        *s.borrow_mut() = session.map(|id| SessionContext::new(id, None));
     });
 }
 
-struct SessionGuard(Option<String>);
+struct SessionGuard(Option<SessionContext>);
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
@@ -45,25 +78,51 @@ impl Drop for SessionGuard {
     }
 }
 
-/// Run `f` with the given session id set on the current thread, restoring the
-/// previous value afterwards (RAII-style and panic-safe).
-///
-/// This is the primary entry point for the main request loop: wrap the
-/// dispatch call in `with_session(req.session_id.clone(), || { ... })`.
+/// Scope a session whose issuer is unknown, restoring the previous context
+/// even if `f` panics. The session remains available to callers but will not
+/// be written as a bound field.
 pub fn with_session<T>(session: Option<String>, f: impl FnOnce() -> T) -> T {
-    let prev = current_session();
-    set_session(session);
-    let _guard = SessionGuard(prev);
+    with_context(session.map(|id| SessionContext::new(id, None)), f)
+}
+
+/// Enter a session originating from a route with a known harness.
+pub fn with_issuer<T>(session: String, issuer: &str, f: impl FnOnce() -> T) -> T {
+    with_context(Some(SessionContext::new(session, Some(issuer))), f)
+}
+
+/// Install a captured context for the duration of a request or background job.
+pub fn with_context<T>(session: Option<SessionContext>, f: impl FnOnce() -> T) -> T {
+    let _guard = SessionGuard(CURRENT_SESSION.with(|slot| slot.replace(session)));
     f()
 }
 
 /// Return the current session id (e.g. `"abcd1234"`), or `None` if no session is set.
 pub fn current_session() -> Option<String> {
+    CURRENT_SESSION.with(|s| s.borrow().as_ref().map(|session| session.id.clone()))
+}
+
+/// Copy the session together with its issuer for work on another thread.
+pub fn current_context() -> Option<SessionContext> {
     CURRENT_SESSION.with(|s| s.borrow().clone())
 }
 
-/// Return the current session id prefix string, e.g. `"[ses_abcd1234] "`,
-/// or an empty string when no session scope is active on this thread.
+pub(crate) fn with_bound<T>(f: impl FnOnce(&[(String, String)]) -> T) -> T {
+    let mut f = Some(f);
+    let rendered = CURRENT_SESSION.try_with(|slot| {
+        let session = slot.try_borrow().ok();
+        let bound = session
+            .as_deref()
+            .and_then(Option::as_ref)
+            .and_then(|session| session.bound.as_ref())
+            .map_or(&[][..], |bound| &bound[..]);
+        f.take().unwrap()(bound)
+    });
+    rendered.unwrap_or_else(|_| f.take().unwrap()(&[]))
+}
+
+/// Return the legacy capture prefix, e.g. `"[ses_abcd1234] "`, or an empty
+/// string when no session scope is active. The process logger binds sessions
+/// separately from the message.
 ///
 /// The stored session id may already carry the `ses_` prefix (OpenCode's
 /// real session IDs do); detect that and avoid double-prefixing.
@@ -89,7 +148,7 @@ fn write_session_message(
     // A dependency's From<fmt::Error> implementation makes an inferred closure
     // error type ambiguous; this closure only writes formatting output.
     CURRENT_SESSION.with(|current| -> std::fmt::Result {
-        if let Some(sid) = current.borrow().as_deref() {
+        if let Some(sid) = current.borrow().as_ref().map(|session| session.id.as_str()) {
             writer.write_str(if sid.starts_with("ses_") {
                 "["
             } else {
@@ -105,33 +164,26 @@ fn write_session_message(
     writer.write_fmt(message)
 }
 
-/// Log at INFO level with the optional `[ses_xxx]` session tag.
-///
-/// Use this instead of `log::info!(...)` in per-request code paths.
-/// The macro automatically reads the thread-local session id and formats:
+/// Log at INFO level. The process logger binds the current session when its
+/// harness is known:
 ///
 /// ```text
-/// With session:    <ts> [aft] INFO [ses_abcd1234] semantic index: rebuilding from scratch
-/// Without session: <ts> [aft] INFO semantic index: rebuilding from scratch
+/// With session:    <ts> INFO  aft: [session=opencode:ses_abcd1234] semantic index: rebuilding from scratch
+/// Without session: <ts> INFO  aft: semantic index: rebuilding from scratch
 /// ```
-///
-/// The timestamp, `[aft]` / `[aft-lsp]` outer prefix and level are added by
-/// the env_logger format in `logging.rs` based on the log record — do NOT
-/// inline them into the macro body, that produces a doubled
-/// `[aft-lsp] [aft]` prefix when LSP modules log.
 #[macro_export]
 macro_rules! slog_info {
     ($($arg:tt)*) => {
         if $crate::logging::slog_info_enabled(module_path!()) {
             $crate::logging::emit_slog_info(
                 module_path!(),
-                $crate::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };
 }
 
-/// Log at WARN level with the optional `[ses_xxx]` session tag.
+/// Log at WARN level with optional session context.
 ///
 /// See [`slog_info!`] for format details.
 #[macro_export]
@@ -140,13 +192,13 @@ macro_rules! slog_warn {
         if $crate::logging::slog_warn_enabled(module_path!()) {
             $crate::logging::emit_slog_warn(
                 module_path!(),
-                $crate::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };
 }
 
-/// Log at ERROR level with the optional `[ses_xxx]` session tag.
+/// Log at ERROR level with optional session context.
 ///
 /// See [`slog_info!`] for format details.
 #[macro_export]
@@ -155,13 +207,13 @@ macro_rules! slog_error {
         if $crate::logging::slog_error_enabled(module_path!()) {
             $crate::logging::emit_slog_error(
                 module_path!(),
-                $crate::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };
 }
 
-/// Log at DEBUG level with the optional `[ses_xxx]` session tag.
+/// Log at DEBUG level with optional session context.
 ///
 /// Use for verbose-but-useful diagnostics that should be silent by default and
 /// only surface when `RUST_LOG=aft=debug` (or similar) is set.
@@ -173,7 +225,7 @@ macro_rules! slog_debug {
         if $crate::logging::slog_debug_enabled(module_path!()) {
             $crate::logging::emit_slog_debug(
                 module_path!(),
-                $crate::log_ctx::format_session_message(format_args!($($arg)*)),
+                format!($($arg)*),
             )
         }
     };
@@ -210,7 +262,7 @@ mod tests {
             }
         }
         with_session(Some("borrow-check".to_string()), || {
-            let sid = CURRENT_SESSION.with(|s| s.borrow().as_ref().unwrap().as_ptr());
+            let sid = CURRENT_SESSION.with(|s| s.borrow().as_ref().unwrap().id.as_ptr());
             let mut writer = Writer {
                 sid,
                 saw_sid: false,
@@ -275,7 +327,10 @@ mod tests {
         // Set inside with_session
         with_session(Some("test123".to_string()), || {
             CURRENT_SESSION.with(|s| {
-                assert_eq!(s.borrow().as_deref(), Some("test123"));
+                assert_eq!(
+                    s.borrow().as_ref().map(|session| session.id.as_str()),
+                    Some("test123")
+                );
             });
         });
 
@@ -321,7 +376,10 @@ mod tests {
         reset_session_state();
         set_session(Some("direct".to_string()));
         CURRENT_SESSION.with(|s| {
-            assert_eq!(s.borrow().as_deref(), Some("direct"));
+            assert_eq!(
+                s.borrow().as_ref().map(|session| session.id.as_str()),
+                Some("direct")
+            );
         });
         assert_eq!(session_prefix(), "[ses_direct] ");
         set_session(None);

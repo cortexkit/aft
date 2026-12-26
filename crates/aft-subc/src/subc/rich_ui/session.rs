@@ -384,7 +384,7 @@ pub(in crate::subc) async fn submit(
                 worker_session: false,
                 host_tool_names: None,
             };
-            let result = log_ctx::with_session(Some(identity.session.clone()), || {
+            let result = log_ctx::with_issuer(identity.session.clone(), &identity.harness, || {
                 session
                     .with_policy(ctx, &job_id, &name, args, |args| {
                         if let Err(response) = super::session_reads::preflight(

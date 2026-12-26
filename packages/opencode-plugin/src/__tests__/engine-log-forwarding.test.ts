@@ -10,7 +10,7 @@ test("durable plugin logging skips engine copies but keeps stderr and debug diag
       import { bridgeLogger } from "./src/logger.ts";
       const bridge = new BinaryBridge("/unused/aft", process.cwd(), { logger: bridgeLogger });
       for (const level of ["INFO", "DEBUG", "WARN", "ERROR"]) {
-        bridge.onStderrData("2026-10-23T21:26:36.123Z [aft] " + level + " engine-only\\n");
+        bridge.onStderrData("2026-10-23T21:26:36.123Z " + level.padEnd(5) + " aft: engine-only\\n");
       }
       bridge.onStderrData("unrecognized child diagnostic\\r\\n");
       bridgeLogger.debug("bridge debug", { sessionId: "ses_target" });
@@ -24,7 +24,5 @@ test("durable plugin logging skips engine copies but keeps stderr and debug diag
   expect(stderr).not.toContain("engine-only");
   expect(stderr).toContain("INFO [aft-plugin] [aft] unrecognized child diagnostic\n");
   expect(stderr).toContain("DEBUG [aft-plugin] [ses_target] bridge debug\n");
-  expect(child.stdout.toString()).toContain(
-    "[aft] 2026-10-23T21:26:36.123Z [aft] WARN engine-only",
-  );
+  expect(child.stdout.toString()).toContain("2026-10-23T21:26:36.123Z WARN  aft: engine-only");
 });

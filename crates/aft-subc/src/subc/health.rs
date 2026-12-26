@@ -1122,7 +1122,7 @@ impl DispatchPathMetrics {
                 logged.insert(key, now);
                 // One scan covers every session's watches, so log each inside
                 // its own session's scope to tag it with that session.
-                crate::log_ctx::with_session(Some(session.clone()), || {
+                crate::log_ctx::with_issuer(session.clone(), &identity.harness, || {
                     crate::slog_warn!(
                         "subc bg wake: pending watch remains unacked root={} session={} task={} watch={} age_ms={}",
                         root.as_path().display(),
@@ -1531,7 +1531,7 @@ pub(super) fn warn_slow_pending_binds(
         // The frame loop serves every session, so tag the line with the
         // session that requested this bind rather than whatever scope (if
         // any) the thread happens to be in.
-        crate::log_ctx::with_session(pending.session.clone(), || {
+        crate::log_ctx::with_context(pending.session.clone(), || {
             crate::slog_warn!("{breadcrumb}");
         });
     }

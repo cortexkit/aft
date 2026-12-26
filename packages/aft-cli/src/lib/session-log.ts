@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { engineLogLine } from "./engine-log-line.js";
 import { isErrorLogLine } from "./issue-body.js";
 import type { RecentSession } from "./sessions.js";
 
@@ -28,6 +29,7 @@ export function readLogHistory(
   files: string[],
   session: RecentSession | null,
   maxBytes = MAX_SCAN_BYTES,
+  issuer?: string,
 ): SessionLogResult {
   const lines: string[] = [];
   const errors: string[] = [];
@@ -37,12 +39,21 @@ export function readLogHistory(
 
   const accept = (line: string) => {
     if (!line) return;
-    const tag = tagPattern.exec(line)?.[0];
-    if (session && tag && !selectedTags.includes(tag)) return;
-    if (session && !tag) {
-      const stamp =
-        /^\[([^\]]+)\]/.exec(line)?.[1] ??
-        /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z) \[aft(?:-lsp)?\] /.exec(line)?.[1];
+    const engine = engineLogLine(line);
+    const tag = engine?.fleet ? undefined : tagPattern.exec(line)?.[0];
+    const bound = engine?.session;
+    if (session && bound) {
+      if (
+        issuer !== undefined
+          ? bound !== `${issuer}:${session.id}`
+          : !bound.endsWith(`:${session.id}`)
+      ) {
+        return;
+      }
+    } else if (session && tag) {
+      if (!selectedTags.includes(tag)) return;
+    } else if (session) {
+      const stamp = engine?.stamp ?? /^\[([^\]]+)\]/.exec(line)?.[1];
       const time = stamp ? Date.parse(stamp) : NaN;
       const inWindow =
         Number.isFinite(time) &&
@@ -57,7 +68,9 @@ export function readLogHistory(
       }
     }
     if (lines.length < 200) lines.push(line);
-    if (errors.length < 20 && isErrorLogLine(line)) errors.push(line);
+    if (errors.length < 20 && (engine?.level === "ERROR" || isErrorLogLine(line))) {
+      errors.push(line);
+    }
   };
 
   const { boundHit } = scanLogLines(

@@ -283,7 +283,7 @@ class ColdIndexMeasurementTests(unittest.TestCase):
         self.assertIn("measurement_profile", matrix.CSV_FIELDS)
 
     def test_millisecond_logs_retain_phase_timestamps(self):
-        line = "2026-10-18T08:02:17.561Z [aft] INFO index_event kind=build_started plane=search"
+        line = "2026-10-18T08:02:17.561Z INFO  aft: index_event kind=build_started plane=search"
         expected = datetime(2026, 10, 18, 8, 2, 17, 561000, tzinfo=timezone.utc).timestamp()
         self.assertEqual(matrix.log_seconds(line), expected)
         timeline = matrix.build_timeline([line])

@@ -43,10 +43,10 @@ fn seed(data: &Path, config: &Path) -> io::Result<()> {
         config.join("cortexkit/aft.jsonc"),
         r#"{"tool_surface":"all"}"#,
     )?;
-    let recent = DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%SZ");
+    let recent = DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%S%.3fZ");
     fs::write(
         logs.join("aft-123.log.1"),
-        format!("2000-01-01T00:00:00Z [aft] WARN older example\n{recent} [aft-lsp] WARN example\n"),
+        format!("2000-01-01T00:00:00Z [aft] WARN older example\n{recent} WARN  aft.lsp: example\n"),
     )?;
     fs::write(
         logs.join("aft-plugin.log"),

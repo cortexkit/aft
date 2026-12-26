@@ -527,6 +527,7 @@ mod frame_loop_lock_tests {
                 "remote-handback-lock".into(),
                 task.task_id().to_owned(),
                 task.session_id().to_owned(),
+                None,
                 Some(_dir.path().into()),
                 _dir.path().into(),
                 Instant::now(),
@@ -2213,6 +2214,15 @@ fn submit_admitted_bash(
     let scope_stamp = cancel.scope.clone();
     let speech_seed = cancel.speech_seed.clone();
     let secret_identity = super::secret_consent::current_identity();
+    let log_issuer = secret_identity
+        .as_ref()
+        .map(|identity| identity.harness.clone())
+        .or_else(|| match &spawn_principal {
+            crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind { harness, .. } => {
+                Some(harness.clone())
+            }
+            crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty => None,
+        });
     let allow_bg_completions = secret_identity
         .as_ref()
         .is_none_or(|identity| identity.allows_inline_bg_completions());
@@ -2563,6 +2573,7 @@ fn submit_admitted_bash(
     let root_for_spawn = root.clone();
     let request_id_for_spawn = request_id.clone();
     let session_for_spawn = session_id.clone();
+    let spawn_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
     let project_root_for_spawn = project_root.clone();
     // A runner head's rewritten `cat`/`head`/`tail` mints hashline tags like
     // its `read`, so it installs the binding its catalog's recorded edit mode
@@ -2639,7 +2650,7 @@ fn submit_admitted_bash(
                 let _progress = crate::context::progress_origin_guard(
                     &request_id_for_spawn, route.channel, route.epoch, corr,
                 );
-                log_ctx::with_session(Some(session_for_spawn.clone()), || {
+                log_ctx::with_context(Some(spawn_log_session), || {
                     admitted_for_spawn.store(true, Ordering::Relaxed);
                     receipt_for_spawn.enter_startup_step(
                         crate::bash_background::BashStartupStep::Setup,
@@ -3208,7 +3219,8 @@ fn submit_admitted_bash(
                             foreground_runon_reply(reply, foreground_runon_deadline.map(|at| reply_budget.io_deadline(at)), background_runon, &cancel, foreground_runon_timeout, startup_window, worker_session, format_context.bash_watch_available.unwrap_or(worker_session), format_context.bash_hint_names).0
                         };
                         // This task runs on the shared subc runtime outside any session scope.
-                        crate::log_ctx::with_session(Some(session_id.to_string()), || {
+                        let session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
+                        log_ctx::with_context(Some(session), || {
                             crate::slog_warn!("bash startup reply deadline channel={} corr={corr} elapsed_ms={} admitted={} code={} steps={}", route.channel, received_at.elapsed().as_millis(), admitted.load(Ordering::Relaxed), response.data.get("code").and_then(Value::as_str).unwrap_or("promoted"), startup_steps.format_steps());
                         });
                         let caller_waits = !cancel.connection.is_cancelled() && !cancel.route.is_cancelled() && claim.try_claim_for_wait_task();
@@ -3561,6 +3573,7 @@ fn submit_admitted_bash(
                     request_id.clone(),
                     task_id,
                     session_id,
+                    log_issuer,
                     project_root,
                     storage_dir,
                     deadline,
@@ -3984,6 +3997,7 @@ async fn run_deferred_bash_wait(
     request_id: String,
     task_id: String,
     session_id: String,
+    log_issuer: Option<String>,
     project_root: Option<PathBuf>,
     storage_dir: PathBuf,
     deadline: Instant,
@@ -4262,6 +4276,7 @@ async fn run_deferred_bash_wait(
                 let request_id_for_poll = request_id.clone();
                 let task_id_for_poll = task_id.clone();
                 let session_for_poll = session_id.clone();
+                let poll_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer.as_deref());
                 let storage_for_poll = storage_dir.clone();
                 let project_root_for_poll = project_root.clone();
                 let format_context_for_poll = format_context.clone();
@@ -4273,7 +4288,7 @@ async fn run_deferred_bash_wait(
                     Lane::PureRead,
                     request_id.clone(),
                     Box::new(move |ctx| {
-                        log_ctx::with_session(Some(session_for_poll.clone()), || {
+                        log_ctx::with_context(Some(poll_log_session), || {
                             let mut poll_text_tx = Some(poll_text_tx);
                             let mut poll_control_tx = Some(poll_control_tx);
 
@@ -4570,6 +4585,7 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
+                            log_issuer.as_deref(),
                             awaited_promotion.as_ref().filter(|_| matches!(control, BashPollControl::TimedHandback)),
                             reply_budget,
                         )
@@ -4603,6 +4619,7 @@ async fn run_deferred_bash_wait(
                             request_id.clone(),
                             task_id.clone(),
                             session_id.clone(),
+                            log_issuer.as_deref(),
                             timeout,
                             wait_window_ms,
                             wait_limit_caller,
@@ -4628,6 +4645,7 @@ async fn run_deferred_bash_wait(
                             &claim,
                             &task_id,
                             &session_id,
+                            log_issuer.as_deref(),
                             awaited_promotion.as_ref(),
                             reply_budget,
                         )
@@ -4649,6 +4667,7 @@ async fn submit_bash_promote(
     request_id: String,
     task_id: String,
     session_id: String,
+    log_issuer: Option<&str>,
     timeout: Option<u64>,
     wait_window_ms: u64,
     wait_limit_caller: WaitLimitCaller,
@@ -4661,6 +4680,7 @@ async fn submit_bash_promote(
     let request_id_for_promote = request_id.clone();
     let task_id_for_promote = task_id.clone();
     let session_for_promote = session_id.clone();
+    let promote_log_session = log_ctx::SessionContext::new(session_id.clone(), log_issuer);
     let format_context_for_promote = format_context.clone();
     let promote_rx = executor.submit_async(
         root,
@@ -4673,7 +4693,7 @@ async fn submit_bash_promote(
                 &task_id_for_promote,
                 detach_on_user_message,
             );
-            log_ctx::with_session(Some(session_for_promote.clone()), || {
+            log_ctx::with_context(Some(promote_log_session), || {
                 #[cfg(any(test, feature = "test-timing-hooks"))]
                 if let Some(dir) = std::env::var_os("AFT_TEST_SUBC_BASH_PROMOTE_GATE_DIR") {
                     let dir = std::path::PathBuf::from(dir);
@@ -4862,6 +4882,7 @@ async fn send_ready_bash_result(
     claim: &drain::BashCallClaim,
     task_id: &str,
     session_id: &str,
+    log_issuer: Option<&str>,
     awaited_promotion: Option<&AwaitedPromotion>,
     reply_budget: crate::blocking_wait::ReplyBudget,
 ) {
@@ -4902,7 +4923,8 @@ async fn send_ready_bash_result(
             .and_then(Value::as_str)
             .unwrap_or(&result.text);
         // Runs on the shared subc runtime; tag with the task's session.
-        crate::log_ctx::with_session(Some(session_id.to_string()), || {
+        let session = log_ctx::SessionContext::new(session_id.to_owned(), log_issuer);
+        log_ctx::with_context(Some(session), || {
             crate::slog_warn!(
                 "subc attach: late bash result discarded after handoff task_id={task_id:?} session={session_id:?} error={error:?}"
             );
@@ -5842,6 +5864,7 @@ mod grant_path_tests {
                 "late-task",
                 "late-session",
                 None,
+                None,
                 Instant::now().into(),
             ))
         });
@@ -6007,6 +6030,7 @@ mod grant_path_tests {
             &claim,
             "late-task",
             "late-session",
+            None,
             None,
             Instant::now().into(),
         )

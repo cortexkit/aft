@@ -1920,7 +1920,10 @@ mod exit_timeout_forensics_tests {
         );
         assert!(message.contains("child pid"), "missing pid: {message}");
         assert!(message.contains("stderr tail"), "missing stderr: {message}");
-        assert!(message.contains("[aft]"), "missing child stderr: {message}");
+        assert!(
+            message.contains("INFO  aft: started"),
+            "missing child stderr: {message}"
+        );
         assert!(
             message.contains("stack capture"),
             "missing stacks: {message}"
@@ -1947,7 +1950,7 @@ mod exit_timeout_forensics_tests {
     /// context string.
     ///
     /// We spawn `aft`, drive a ping round-trip so the child has emitted its
-    /// `[aft] ... started` stderr banner, then call `wait_for_child_exit` with
+    /// `INFO  aft: started` stderr banner, then call `wait_for_child_exit` with
     /// a 50 ms timeout. The child is still waiting on stdin, so the deadline
     /// elapses and the panic fires. `catch_unwind` lets us inspect the message
     /// without failing the test.
@@ -1955,7 +1958,7 @@ mod exit_timeout_forensics_tests {
     fn exit_timeout_panic_carries_stderr_tail_and_context() {
         let mut aft = AftProcess::spawn();
         // Drive the child through a request so it has fully initialized its
-        // logger and emitted the `[aft] ... started` banner to stderr. A ping
+        // logger and emitted the `INFO  aft: started` banner to stderr. A ping
         // round-trip proves the dispatch loop is live and the stderr drain
         // thread has had time to read the startup line into the tail buffer.
         let pong = aft.send(r#"{"id":"forensics-ping","command":"ping"}"#);
@@ -1984,8 +1987,8 @@ mod exit_timeout_forensics_tests {
             "panic message should label the stderr tail section; got: {message}"
         );
         assert!(
-            message.contains("[aft]"),
-            "panic message should carry the child's stderr tail marker `[aft]`; \
+            message.contains("INFO  aft: started"),
+            "panic message should carry the child's stderr startup record; \
              got: {message}"
         );
         assert!(
