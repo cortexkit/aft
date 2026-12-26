@@ -36,6 +36,9 @@ mod diagnostics;
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
 #[path = "tool_provider_subc_e2e/hosted_meaning.rs"]
 mod hosted_meaning;
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+#[path = "tool_provider_subc_e2e/settings_protection.rs"]
+mod settings_protection;
 
 /// An embedded daemon with supervised children, all using fixture-only paths.
 /// Aborting its task drops the supervisor and its kill-on-drop children.
@@ -46,6 +49,15 @@ struct HermeticDaemon {
 
 impl HermeticDaemon {
     async fn start(home: &Path) -> Self {
+        Self::start_with(home, |config| config).await
+    }
+
+    async fn start_with(
+        home: &Path,
+        adjust: impl FnOnce(
+            subc_daemon::bootstrap::BootstrapConfig,
+        ) -> subc_daemon::bootstrap::BootstrapConfig,
+    ) -> Self {
         diagnostics::phase("daemon_start");
         diagnostics::install_daemon_trace();
         let connection_file = home.join("runtime/subc-connection.json");
@@ -54,7 +66,7 @@ impl HermeticDaemon {
             .expect("isolated daemon config")
             .with_capture_logs_dir(home.join("logs"))
             .with_terminal_journal_path(home.join("terminals.jsonl"));
-        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(config));
+        let task = tokio::spawn(subc_daemon::bootstrap::run_with_config(adjust(config)));
         let deadline = Instant::now() + Duration::from_secs(60);
         while !connection_file.exists() {
             if task.is_finished() {
@@ -752,6 +764,13 @@ async fn request(
     consumer
         .request(route, serde_json::to_vec(&body).unwrap(), options(None))
         .await
+}
+
+#[cfg(all(target_os = "linux", feature = "test-scope-owner"))]
+#[tokio::test]
+#[ignore = "opt-in real-daemon settings test; Linux only, needs test-scope-owner"]
+async fn settings_real_daemon_refused_file_counts_while_protection_is_off() {
+    settings_protection::refused_file_counts_while_protection_is_off().await;
 }
 
 #[cfg(all(target_os = "linux", feature = "test-scope-owner"))]

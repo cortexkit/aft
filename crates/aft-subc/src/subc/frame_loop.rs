@@ -119,6 +119,9 @@ pub(super) async fn run_module_loop_with_task_scopes(
         control_replies.clone(),
         HELLO_CORR + 1,
     ));
+    if registration::module_consumer_allowed() {
+        control.approval_line.allow_client(connection_file_path);
+    }
     runner_notices::live_epoch::install(&control);
     let claim_lifetime =
         task_scope_runtime::start_claim_services(using_registration, &control, storage_dir)?;

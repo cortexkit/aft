@@ -1,16 +1,21 @@
-//! Whether settings approval is on, as the service tells it on AFT's own
-//! connection: a `config.watch` stream announces every change, and
-//! `config.modules` answers right before a file is written which files wait
-//! for the person's approval.
+//! Whether settings approval is on, as the service tells it: a `config.watch`
+//! stream announces every change, and `config.modules` answers right before a
+//! file is written which files wait for the person's approval. [`line`] says
+//! over which connection AFT asks.
 
 use super::*;
 use aft_base::settings_approval::{self, SettingsApproval};
 use subc_control::config::{ConfigWatchEvent, ConfigWatchResponse};
 
+mod line;
+pub(in crate::subc) use line::ApprovalLine;
+
 /// The service capability that serves `config.watch`.
 pub(super) const WATCH_CAPABILITY: &str = subc_control::config::CONFIG_SETTINGS_CAPABILITY;
 /// Longest wait for the answer to one question. A file tool waits for it.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest wait for the answer while AFT starts.
+const START_TIMEOUT: Duration = Duration::from_secs(2);
 const REOPEN_MIN: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 const WATCH: &str = "config.watch";
@@ -58,9 +63,44 @@ impl ModulesReply {
     }
 }
 
+impl From<subc_client_rs::ConfigModulesResponse> for ModulesReply {
+    fn from(reply: subc_client_rs::ConfigModulesResponse) -> Self {
+        Self {
+            op: MODULES.into(),
+            stamped: Some(reply.stamped),
+            modules: reply
+                .modules
+                .into_iter()
+                .map(|row| ModuleRow {
+                    module_id: row.module_id,
+                    gated: row.gated,
+                    project_id: row.project_id,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Ask on AFT's own connection, and on a client connection when the service
+/// serves the question only there. The caller limits the time.
+async fn modules(control: &readiness::DaemonControl) -> Option<ModulesReply> {
+    let line = &control.approval_line;
+    if !line.own_refused() {
+        match control.config_request(&json!({"op": MODULES})).await {
+            Err(readiness::ControlError::Refused { code, .. })
+                if line.refused_as_stranger(&code) => {}
+            reply => return reply.ok(),
+        }
+    }
+    let reply = line.client().await?.config_modules().await;
+    reply.ok().map(ModulesReply::from)
+}
+
 /// Whether settings approval is on, or `None` when the service doesn't say.
 pub(super) async fn is_on(control: &readiness::DaemonControl) -> Option<bool> {
-    let reply: ModulesReply = request_reply(control, &json!({"op": MODULES})).await.ok()?;
+    let reply = tokio::time::timeout(START_TIMEOUT, modules(control))
+        .await
+        .ok()??;
     (reply.op == MODULES).then_some(reply.stamped).flatten()
 }
 
@@ -76,13 +116,8 @@ impl SettingsApproval for ServiceApproval {
         let file = file.to_owned();
         let (answer, answered) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
-            let question = json!({"op": MODULES});
-            let reply = tokio::time::timeout(
-                ANSWER_TIMEOUT,
-                control.config_request::<_, ModulesReply>(&question),
-            )
-            .await;
-            let held = matches!(reply, Ok(Ok(reply)) if reply.holds_back(&file));
+            let reply = tokio::time::timeout(ANSWER_TIMEOUT, modules(&control)).await;
+            let held = matches!(reply, Ok(Some(reply)) if reply.holds_back(&file));
             let _ = answer.send(held);
         });
         // A tool runs on a thread of its own, so waiting here holds up neither
@@ -97,34 +132,66 @@ impl ServiceApproval {
         settings_approval::note_service_state(on);
     }
 
+    /// Take over the state that an event tells, if it tells one.
+    fn note(&self, event: &ConfigWatchEvent, told: &mut bool) {
+        if let ConfigWatchEvent::Resync { stamped, .. } = event {
+            if !*told || self.announced_on() != *stamped {
+                let state = if *stamped { "on" } else { "off" };
+                crate::slog_info!("settings approval is {state}");
+            }
+            *told = true;
+            self.announce(Some(*stamped));
+        }
+    }
+
     /// Follow one stream until it ends. Returns whether it told the state.
     async fn follow(&self, control: &readiness::DaemonControl) -> bool {
+        let line = &control.approval_line;
+        let mut told = false;
+        if !line.own_refused() {
+            self.follow_own(control, &mut told).await;
+        }
+        if !told && line.own_refused() {
+            self.follow_client(line, &mut told).await;
+        }
+        self.announce(None);
+        told
+    }
+
+    async fn follow_own(&self, control: &readiness::DaemonControl, told: &mut bool) {
         let request = subc_control::config::ConfigControlRequest::Watch {
             modules: Some(vec!["aft".into()]),
             projects: None,
         };
         let Ok(mut stream) = control.standing_stream(&request, WATCH).await else {
-            return false;
+            return;
         };
-        let mut told = false;
         while let Some(frame) = stream.frames.recv().await {
+            if frame.header.ty == FrameType::Error {
+                if let Ok(refusal) = serde_json::from_slice::<ErrorBody>(&frame.body) {
+                    control.approval_line.refused_as_stranger(&refusal.code);
+                }
+            }
             if frame.header.ty != FrameType::StreamData {
                 break;
             }
             let Ok(event) = serde_json::from_slice::<ConfigWatchResponse>(&frame.body) else {
                 break;
             };
-            if let ConfigWatchEvent::Resync { stamped, .. } = event.event {
-                if !told || self.announced_on() != stamped {
-                    let state = if stamped { "on" } else { "off" };
-                    crate::slog_info!("settings approval is {state}");
-                }
-                told = true;
-                self.announce(Some(stamped));
-            }
+            self.note(&event.event, told);
         }
-        self.announce(None);
-        told
+    }
+
+    async fn follow_client(&self, line: &ApprovalLine, told: &mut bool) {
+        let Some(client) = line.client().await else {
+            return;
+        };
+        let Ok(mut stream) = client.config_watch(Some(vec!["aft".into()])).await else {
+            return;
+        };
+        while let Ok(Some(event)) = stream.next().await {
+            self.note(&event, told);
+        }
     }
 }
 
@@ -132,6 +199,7 @@ impl ServiceApproval {
 /// state, so every settings file needs the usual permission again.
 pub(in crate::subc) struct ApprovalWatch {
     app: Arc<App>,
+    control: std::sync::Weak<readiness::DaemonControl>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -145,6 +213,7 @@ impl ApprovalWatch {
     ) -> Self {
         let mut watch = Self {
             app: app.clone(),
+            control: Arc::downgrade(control),
             task: None,
         };
         if !exists {
@@ -179,9 +248,14 @@ impl Drop for ApprovalWatch {
             task.abort();
             self.app.set_settings_approval(None);
         }
+        if let Some(control) = self.control.upgrade() {
+            control.approval_line.end();
+        }
         settings_approval::note_service_state(None);
     }
 }
 
+#[cfg(test)]
+pub(super) mod stand_in;
 #[cfg(test)]
 mod tests;

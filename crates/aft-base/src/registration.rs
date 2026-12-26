@@ -67,6 +67,25 @@ pub async fn connect_consumer(
     path: &Path,
     options: ConsumerOptions,
 ) -> Result<SubcConsumer, ConsumerError> {
+    connect_when_ready(owner, path, SubcConsumer::connect(path, options)).await
+}
+
+/// Like [`connect_consumer`], but over the service's local socket or pipe. The
+/// service sees there which user account asks, and answers some questions only
+/// to its own. Fails with a service that has no local endpoint.
+pub async fn connect_local_consumer(
+    owner: &'static str,
+    path: &Path,
+    options: ConsumerOptions,
+) -> Result<SubcConsumer, ConsumerError> {
+    connect_when_ready(owner, path, SubcConsumer::connect_local(path, options)).await
+}
+
+async fn connect_when_ready(
+    owner: &'static str,
+    path: &Path,
+    connect: impl std::future::Future<Output = Result<SubcConsumer, ConsumerError>>,
+) -> Result<SubcConsumer, ConsumerError> {
     if let Some(ready) = REGISTRATION.get() {
         ready
             .wait(READY_BUDGET)
@@ -77,7 +96,7 @@ pub async fn connect_consumer(
                 source: std::io::Error::other(error),
             })?;
     }
-    match SubcConsumer::connect(path, options).await {
+    match connect.await {
         Ok(consumer) => {
             track_consumer(owner, &consumer);
             Ok(consumer)

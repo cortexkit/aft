@@ -1,0 +1,2 @@
+- **One wrong entry in `aft.jsonc` no longer makes Code Tools drop the whole file when settings protection is off.** It renames old setting names and leaves out only what's wrong; before, it started with its standard settings and the strictest limits.
+- **Code Tools notices when settings protection is turned on or off.** With it on, agents' changes to a settings file that waits for your approval anyway no longer ask for permission as well.
