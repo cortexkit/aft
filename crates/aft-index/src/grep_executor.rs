@@ -25,6 +25,7 @@ use self::multi_path::{
     canonical_key, dedupe_nested_paths, resolve_path_or_multi, SearchPathResolution,
 };
 use crate::data_layer::host::{IndexHost, TextView};
+use crate::data_layer::text_scope::CandidatePlan;
 use crate::large_read::{MatchVisit, ScanLines};
 use crate::pattern_compile::CompiledPattern;
 use crate::protocol::Response;
@@ -1118,12 +1119,14 @@ pub fn execute_profiled_with_filters_in_order(
     let project_root = project_root(ctx);
     let query_started = Instant::now();
     let query = decompose_grep_pattern(pattern);
+    let plan = CandidatePlan::new(pattern);
     let query_decomposition = query_started.elapsed();
     if scope.roots.len() == 1 {
         let (result, mut phases) = execute_root_profiled(
             ctx,
             pattern,
             &query,
+            &plan,
             &scope.roots[0],
             params,
             filters,
@@ -1142,6 +1145,7 @@ pub fn execute_profiled_with_filters_in_order(
             ctx,
             pattern,
             &query,
+            &plan,
             root,
             params,
             filters,
@@ -1298,6 +1302,7 @@ fn execute_root_profiled(
     ctx: &impl IndexHost,
     pattern: &CompiledPattern,
     query: &RegexQuery,
+    plan: &CandidatePlan<'_>,
     root: &ResolvedRoot,
     params: &GrepParams,
     filters: &PathFilters,
@@ -1372,6 +1377,7 @@ fn execute_root_profiled(
                     source,
                     pattern,
                     query,
+                    plan,
                     root,
                     params,
                     filters,
@@ -1465,6 +1471,7 @@ fn execute_root_from_view(
     source: crate::data_layer::host::TextSource,
     pattern: &CompiledPattern,
     query: &RegexQuery,
+    plan: &CandidatePlan<'_>,
     root: &ResolvedRoot,
     params: &GrepParams,
     filters: &PathFilters,
@@ -1499,7 +1506,7 @@ fn execute_root_from_view(
             },
         ));
     }
-    let snapshot = match scope.candidates(pattern) {
+    let snapshot = match scope.candidates_for(plan) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             // A view that cannot be read fails the call with its cause; no

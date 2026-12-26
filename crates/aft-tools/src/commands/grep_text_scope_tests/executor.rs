@@ -115,6 +115,38 @@ mod tests {
         ctx
     }
 
+    #[test]
+    fn a_grep_of_several_indexed_roots_plans_its_pattern_once() {
+        use crate::data_layer::text_scope::test_hooks::take_plans;
+
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        for folder in ["first", "second", "third"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("a.txt"), "planned_needle\n").unwrap();
+        }
+        std::fs::write(root.join("outside.txt"), "planned_needle\n").unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let ctx = grep_io_data_layer_context(&root, storage.path());
+        let grep = |path: serde_json::Value| {
+            let request = serde_json::from_value(serde_json::json!({
+                "id": "grep-shared-plan", "command": "grep",
+                "pattern": "planned_needle", "path": path,
+            }))
+            .unwrap();
+            take_plans();
+            let response = crate::commands::grep::handle_grep(&request, &ctx);
+            assert!(response.success, "{}", response.data);
+            assert_eq!(response.data["index_status"], "Ready", "{}", response.data);
+            (response.data["total_matches"].clone(), take_plans())
+        };
+        assert_eq!(
+            grep(serde_json::json!(["first", "second", "third"])),
+            (serde_json::json!(3), 1)
+        );
+        assert_eq!(grep(serde_json::json!("second")), (serde_json::json!(1), 1));
+    }
+
     /// The grep measurement on a data-layer context, checking that the data
     /// layer answered: a walk of the fixture reports `Fallback`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]

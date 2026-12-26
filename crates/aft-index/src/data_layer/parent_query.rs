@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::data_layer::host::IndexHost;
 use crate::data_layer::read_fence::read_deny;
+use crate::data_layer::text_scope::CandidatePlan;
 use crate::grep_executor::{GrepExecutionPhaseTimings, GrepParams, GrepScope};
 use crate::pattern_compile::CompiledPattern;
 use crate::search_index::{GrepResult, IndexStatus, PathFilters, SearchIndexSnapshot};
@@ -316,14 +317,12 @@ impl ChildText {
         }
     }
 
-    /// A snapshot holding every file of the child that may match `pattern`.
-    fn candidates(
-        &self,
-        pattern: &CompiledPattern,
-    ) -> Result<Cow<'_, SearchIndexSnapshot>, String> {
+    /// A snapshot holding every file of the child that may match the
+    /// planned pattern.
+    fn candidates(&self, plan: &CandidatePlan<'_>) -> Result<Cow<'_, SearchIndexSnapshot>, String> {
         match self {
             Self::Data(scope) => scope
-                .candidates(pattern)
+                .candidates_for(plan)
                 .map(Cow::Owned)
                 .map_err(|error| error.to_string()),
             Self::Loading => unreachable!("loading children use the bounded walk"),
@@ -404,6 +403,7 @@ pub fn grep_fan_out(
 ) -> Option<(GrepResult, GrepExecutionPhaseTimings, Vec<Value>)> {
     let project_root = crate::grep_executor::project_root(ctx);
     let query = crate::search_index::decompose_grep_pattern(pattern);
+    let plan = CandidatePlan::new(pattern);
     let mut results = Vec::new();
     let mut gaps = Gaps::default();
     let mut phases = GrepExecutionPhaseTimings::default();
@@ -500,7 +500,7 @@ pub fn grep_fan_out(
                     crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
                 let _judged = crate::data_layer::read_fence::carry_judged_call(judged.clone());
                 let has_files = text.has_files_matching(search_root, filters);
-                let snapshot = match text.candidates(pattern) {
+                let snapshot = match text.candidates(&plan) {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         // A child view that cannot be read fails the call
