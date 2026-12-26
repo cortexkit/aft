@@ -1,0 +1,2 @@
+- A checkpoint of a link to a file, for example `CLAUDE.md` that links to `AGENTS.md`, now also saves that file, and restoring the link brings its text back. Before, only the link was saved, and the edited text stayed.
+- Editing a file through a link such as `app.ts` works fully again when the file behind it has no extension, for example `store/3f2a`: the change is checked for broken syntax and formatted, and symbols are found. Before, the language came only from the name of the file behind the link.

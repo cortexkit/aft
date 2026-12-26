@@ -311,3 +311,260 @@ fn undo_still_brings_back_a_link_that_was_deleted() {
     assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new("agents.ts"));
     assert_eq!(text(&f.target), BEFORE);
 }
+
+fn save(ctx: &AppContext, files: Value) -> Response {
+    let request = request("checkpoint", json!({"name": "before", "files": files}));
+    super::checkpoint::handle_checkpoint(&request, ctx)
+}
+
+/// Restore the checkpoint, and check first that the preview, from which the
+/// plugins ask the person, names the same files.
+fn restore(ctx: &AppContext, mut scope: Value) -> Response {
+    scope["name"] = json!("before");
+    let preview = super::checkpoint::handle_checkpoint_paths(
+        &request("checkpoint_paths", scope.clone()),
+        ctx,
+    );
+    let restored = super::restore_checkpoint::handle_restore_checkpoint(
+        &request("restore_checkpoint", scope),
+        ctx,
+    );
+    assert_eq!(
+        sorted(&preview.data["paths"]),
+        sorted(&restored.data["paths"])
+    );
+    restored
+}
+
+fn sorted(paths: &Value) -> Vec<String> {
+    let mut paths: Vec<_> = paths
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap().to_owned())
+        .collect();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn a_checkpoint_of_a_link_brings_back_the_text_behind_it() {
+    for restarted in [false, true] {
+        for by_link in [false, true] {
+            let case = format!("by link: {by_link}, restarted: {restarted}");
+            let f = fixture();
+            let both = json!([f.target, f.link]);
+            let saved = save(&f.ctx, json!([f.link]));
+            assert!(saved.success, "{case}: {saved:?}");
+            assert_eq!(saved.data["paths"], both, "{case}");
+            assert_eq!(saved.data["requested_count"], saved.data["file_count"]);
+            run(&f.ctx, editors(&f.link).swap_remove(1));
+            assert_ne!(text(&f.target), BEFORE, "{case}");
+            let ctx = if restarted {
+                drop(f.ctx);
+                start(&f.root)
+            } else {
+                f.ctx
+            };
+
+            let restored = restore(
+                &ctx,
+                if by_link {
+                    json!({"file": f.link})
+                } else {
+                    json!({})
+                },
+            );
+
+            assert!(restored.success, "{case}: {restored:?}");
+            assert_eq!(sorted(&restored.data["paths"]), sorted(&both), "{case}");
+            assert_eq!(restored.data["unchanged"], json!([f.link]), "{case}");
+            assert_eq!(text(&f.target), BEFORE, "{case}");
+            assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new("agents.ts"));
+        }
+    }
+}
+
+/// The checkpoint knows where the link led, whatever stands there today.
+#[test]
+fn a_restored_link_leads_to_its_old_text_again() {
+    let f = fixture();
+    let other = f.root.join("other.ts");
+    std::fs::write(&other, "other\n").unwrap();
+    assert!(save(&f.ctx, json!([f.link])).success);
+    for path in [&f.link, &f.target] {
+        std::fs::remove_file(path).unwrap();
+        symlink("other.ts", path).unwrap();
+    }
+
+    let restored = restore(&f.ctx, json!({"files": [f.link]}));
+
+    assert!(restored.success, "{restored:?}");
+    assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new("agents.ts"));
+    assert!(!f.target.is_symlink());
+    assert_eq!(text(&f.target), BEFORE);
+    assert_eq!(text(&other), "other\n");
+}
+
+#[test]
+fn a_checkpoint_of_a_link_without_text_behind_it_holds_the_link() {
+    let f = fixture();
+    let folder = f.root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    for target in ["folder", "missing.ts"] {
+        std::fs::remove_file(&f.link).unwrap();
+        symlink(target, &f.link).unwrap();
+        let saved = save(&f.ctx, json!([f.link]));
+        assert!(saved.success, "{target}: {saved:?}");
+        assert_eq!(saved.data["paths"], json!([f.link]), "{target}");
+        std::fs::remove_file(&f.link).unwrap();
+        let restored = restore(&f.ctx, json!({"file": f.link}));
+        assert!(restored.success, "{target}: {restored:?}");
+        assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new(target));
+    }
+}
+
+/// Up to AFT 0.75 a checkpoint of a link held only the link.
+#[test]
+fn an_older_checkpoint_of_only_the_link_still_restores() {
+    let f = fixture();
+    let session = request("checkpoint", json!({})).session().to_owned();
+    f.ctx
+        .checkpoint()
+        .lock()
+        .create_for_files(&session, "before", vec![f.link.clone()])
+        .unwrap();
+    std::fs::remove_file(&f.link).unwrap();
+    let restored = restore(&f.ctx, json!({"file": f.link}));
+    assert!(restored.success, "{restored:?}");
+    assert_eq!(restored.data["paths"], json!([f.link]));
+    assert_eq!(std::fs::read_link(&f.link).unwrap(), Path::new("agents.ts"));
+}
+
+#[test]
+fn a_checkpoint_of_a_link_is_refused_where_an_edit_through_it_is() {
+    let f = fixture();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(outside.path(), BEFORE).unwrap();
+    std::fs::remove_file(&f.link).unwrap();
+    symlink(outside.path(), &f.link).unwrap();
+    f.ctx.update_config(|config| {
+        config.file_access.outside_project = aft_base::config::OutsideProject::Refuse;
+    });
+    let (command, handler, params) = editors(&f.link).swap_remove(1);
+    let edited = handler(&request(command, params), &f.ctx);
+    assert!(!edited.success, "{edited:?}");
+
+    let saved = save(&f.ctx, json!([f.target, f.link]));
+
+    assert!(!saved.success, "{saved:?}");
+    assert_eq!(saved.data, edited.data);
+}
+
+/// `app.ts` leads to `store/3f2a`, whose own name tells no language. The
+/// project's prettier adds a line with the file name it was given.
+fn unnamed_target() -> Fixture {
+    let mut f = fixture();
+    let store = f.root.join("store");
+    std::fs::create_dir(&store).unwrap();
+    f.target = store.join("3f2a");
+    f.link = f.root.join("app.ts");
+    std::fs::write(&f.target, BEFORE).unwrap();
+    symlink("store/3f2a", &f.link).unwrap();
+    let bin = f.root.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    crate::executable_cache::write_executable(
+        &bin.join("prettier"),
+        b"#!/bin/sh\ncat\necho \"// $2\"\n",
+    )
+    .unwrap();
+    f.ctx.update_config(|config| {
+        config.formatter = [("typescript".to_owned(), "prettier".to_owned())].into();
+        config.formatter_timeout_secs = 60;
+    });
+    f
+}
+
+#[test]
+fn a_link_tells_the_language_of_a_file_whose_own_name_does_not() {
+    for index in 0..editors(Path::new("")).len() {
+        let f = unnamed_target();
+        f.ctx.update_config(|config| config.format_on_edit = true);
+        let editor = editors(&f.link).swap_remove(index);
+        let command = editor.0;
+
+        let response = run(&f.ctx, editor);
+
+        assert_eq!(response.data["syntax_valid"], true, "{command}");
+        assert_eq!(response.data["formatted"], true, "{command}: {response:?}");
+        // The formatter gets the link's name, but looks for settings from the
+        // folder of the file itself.
+        let line = format!("// {}\n", f.root.join("store/app.ts").display());
+        assert!(text(&f.target).contains(&line), "{command}");
+        assert!(f.link.is_symlink(), "{command}");
+        assert!(undo(&f.ctx, json!({"file": f.link})).success, "{command}");
+        assert_eq!(text(&f.target), BEFORE, "{command}");
+    }
+}
+
+#[test]
+fn a_change_that_breaks_the_language_of_the_link_is_taken_back() {
+    let editors: [(&str, Handler, Value); 2] = [
+        (
+            "write",
+            super::write::handle_write,
+            json!({"file": "app.ts", "content": "const broken = {;\n"}),
+        ),
+        (
+            "batch",
+            super::batch::handle_batch,
+            json!({"file": "app.ts", "edits": [{"match": "return 1;", "replacement": "return {;"}]}),
+        ),
+    ];
+    for editor in editors {
+        let f = unnamed_target();
+        let command = editor.0;
+        let response = run(&f.ctx, editor);
+        assert_eq!(response.data["rolled_back"], true, "{command}");
+        assert_eq!(text(&f.target), BEFORE, "{command}");
+    }
+    let several_files: [(&str, &str, Handler, Value); 2] = [
+        (
+            "syntax_invalid",
+            "edit_match",
+            super::edit_match::handle_edit_match,
+            json!({"file": "app*.ts", "match": "return 1;", "replacement": "return {;"}),
+        ),
+        (
+            "invalid_rewrite",
+            "ast_replace",
+            super::ast_replace::handle_ast_replace,
+            json!({"pattern": "return 1", "rewrite": "return {", "lang": "typescript",
+                "paths": ["app.ts"], "dry_run": false}),
+        ),
+    ];
+    for (code, command, handler, params) in several_files {
+        let f = unnamed_target();
+        let response = handler(&request(command, params), &f.ctx);
+        assert_eq!(response.data["code"], code, "{command}: {response:?}");
+        assert_eq!(text(&f.target), BEFORE, "{command}");
+    }
+}
+
+/// The target's own extension counts, whatever the link is called.
+#[test]
+fn a_file_with_an_extension_keeps_its_language_behind_any_link() {
+    let f = unnamed_target();
+    let link = f.root.join("notes.md");
+    symlink("agents.ts", &link).unwrap();
+    let written = run(
+        &f.ctx,
+        (
+            "write",
+            super::write::handle_write,
+            json!({"file": link, "content": "# A note, not a script\n"}),
+        ),
+    );
+    assert_eq!(written.data["rolled_back"], true, "{written:?}");
+    assert_eq!(text(&f.root.join("agents.ts")), BEFORE);
+}

@@ -113,6 +113,7 @@ fn output_cut_short_at_the_size_limit_is_never_installed() {
         let written = WrittenFile {
             bytes: source.as_bytes(),
             lock_held: false,
+            language_link: None,
         };
         auto_format(&CutShort(cut_short), &file, &config, written)
     };

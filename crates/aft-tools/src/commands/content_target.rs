@@ -34,6 +34,32 @@ pub(crate) fn validate_content_path(
     ctx.validate_path(req_id, &target)
 }
 
+/// The link that the caller named as `named`, if only its name tells the
+/// language of `target`, the file it leads to. Shared files are often kept
+/// under names without an extension, for example `store/3f2a` behind `app.ts`.
+/// Everything that is saved, locked or written still goes by `target`.
+pub(crate) fn language_link(ctx: &AppContext, named: &Path, target: &Path) -> Option<PathBuf> {
+    let tells_language = |path: &Path| {
+        crate::parser::language_for_extension(path).is_some()
+            || crate::parser::dynamic_language_for_extension(path, true).is_some()
+    };
+    (!tells_language(target) && tells_language(named)).then(|| ctx.resolve_relative_path(named))
+}
+
+/// The file whose text a caller also means who names the link at `path`,
+/// checked as for an edit through that link. `None` if there is no link, or if
+/// it leads to a folder or to nothing, because then it stands for no text.
+pub(crate) fn text_behind_link(
+    ctx: &AppContext,
+    req_id: &str,
+    path: &Path,
+) -> Result<Option<PathBuf>, Response> {
+    if !path.is_symlink() || !std::fs::metadata(path).is_ok_and(|target| target.is_file()) {
+        return Ok(None);
+    }
+    validate_content_path(ctx, req_id, path).map(Some)
+}
+
 fn unresolved_link(req_id: &str, path: &Path, link: &Path) -> Response {
     match std::fs::metadata(link) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Response::error(

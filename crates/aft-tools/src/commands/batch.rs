@@ -12,7 +12,7 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
-use super::content_target::validate_content_path;
+use super::content_target::{language_link, validate_content_path};
 
 /// A validated edit ready to apply, carrying byte offsets into the original content.
 struct ResolvedEdit {
@@ -76,6 +76,8 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             format!("file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
@@ -97,7 +99,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
             edit_val,
             i,
             &req.id,
-            Some(path.as_path()),
+            Some(language_path),
         ) {
             Ok(item_edits) => resolved.extend(item_edits),
             Err(resp) => return resp,
@@ -202,7 +204,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         &path,
         &content,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -224,7 +226,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(final_content) = write_result.final_content(&path) {
-        write_result.lsp_outcome = ctx.lsp_post_write(&path, final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
     }
 
     log::debug!("batch: {} edits in {}", edits.len(), file);

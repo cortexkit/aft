@@ -1417,8 +1417,8 @@ Backup and recovery for risky edits.
 |----|-------------|
 | `undo` | Undo the entire last tool call (omit `path`), or the last edit to one file (pass `path`) |
 | `history` | List all edit snapshots for a file |
-| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. Omit `files` to snapshot only files already edited in this session |
-| `restore` | Restore files to a named checkpoint |
+| `checkpoint` | Save a named snapshot; explicit files may be untracked or gitignored. If you name a link to a file, that file is saved too. Omit `files` to snapshot only files already edited in this session |
+| `restore` | Restore files to a named checkpoint. Naming a link also restores the file it leads to |
 | `list` | List all available checkpoints |
 | `purge` | Permanently delete this session's undo backups and checkpoint copies of `path` (a file, or everything under a directory, up to the project root); asks edit permission for the path and cannot be undone |
 

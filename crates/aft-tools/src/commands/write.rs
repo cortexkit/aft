@@ -9,7 +9,7 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
-use super::content_target::{dangling_symlink_error, validate_content_path};
+use super::content_target::{dangling_symlink_error, language_link, validate_content_path};
 
 /// Handle a `write` request.
 ///
@@ -63,6 +63,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         }
         Err(resp) => return resp,
     };
+    let link = language_link(ctx, Path::new(file), &path);
     let metadata = path.metadata();
     let existed = metadata.is_ok();
 
@@ -176,7 +177,7 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
         tool_policy,
         path.as_path(),
         content,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         original,
         &observation,
@@ -223,7 +224,8 @@ pub fn handle_write(req: &RawRequest, ctx: &AppContext) -> Response {
             FileChangeType::CREATED
         };
         ctx.lsp_notify_watched_config_file(path.as_path(), config_change_type);
-        write_result.lsp_outcome = ctx.lsp_post_write(path.as_path(), final_content, &req.params);
+        write_result.lsp_outcome =
+            ctx.lsp_post_write(link.as_deref().unwrap_or(&path), final_content, &req.params);
     }
 
     log::debug!("write: {}", file);

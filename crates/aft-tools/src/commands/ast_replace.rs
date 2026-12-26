@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use aft_base::held_entry::HeldEntry;
 use rayon::prelude::*;
 
-use super::content_target::validate_content_path;
+use super::content_target::{language_link, validate_content_path};
 use crate::ast_grep_hints::{detect_compile_error_hint, detect_pattern_hint};
 use crate::ast_grep_lang::systemverilog::{HdlRewrite, SystemVerilogLang};
 use crate::commands::ast_scope::collect_ast_files;
@@ -556,13 +556,16 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     Err(resp) => return resp,
                 };
 
+            let link = language_link(ctx, &change.file_path, &validated_path);
+            let language_path = link.as_deref().unwrap_or(&validated_path);
+
             // HDL files were checked before the locks were taken.
             let syntax_valid = if lang.is_hdl() {
                 Some(true)
             } else {
-                crate::edit::validate_syntax_str(&change.new_content, validated_path.as_path())
+                crate::edit::validate_syntax_str(&change.new_content, language_path)
             };
-            if broke_syntax(syntax_valid, validated_path.as_path(), &change.original) {
+            if broke_syntax(syntax_valid, language_path, &change.original) {
                 invalid_rewrites.push(change.file_path.display().to_string());
                 continue;
             }

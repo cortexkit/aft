@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use aft_base::call_places;
 use aft_base::held_entry::HeldEntry;
 
-use super::content_target::validate_content_path;
+use super::content_target::{language_link, validate_content_path};
 use crate::access_policy::AccessOperation;
 use crate::backup::CapturedRegularFile;
 use crate::commands::multi_file::{
@@ -201,6 +201,8 @@ fn handle_append_with_open(
         Ok(path) => path,
         Err(resp) => return resp,
     };
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let existed = path.exists();
 
@@ -445,6 +447,7 @@ fn handle_append_with_open(
     let written = format::WrittenFile {
         bytes: &written_bytes,
         lock_held: false,
+        language_link: link.as_deref(),
     };
     let format::FormatOutcome {
         formatted,
@@ -479,7 +482,7 @@ fn handle_append_with_open(
     // LSP layer that the file changed but doesn't wait for diagnostics.
     let lsp_outcome = final_content
         .as_deref()
-        .and_then(|content| ctx.lsp_post_write(path.as_path(), content, &req.params));
+        .and_then(|content| ctx.lsp_post_write(language_path, content, &req.params));
     // Validate the observed post-format bytes, as the shared write pipeline does.
     // Path validation can cache a missing parent before append creates it; asking
     // the file parser to stat that parent again would reuse the stale failure.
@@ -490,14 +493,14 @@ fn handle_append_with_open(
     } else {
         final_content
             .as_deref()
-            .map(|content| edit::check_created_file_syntax(tool_policy, path.as_path(), content))
+            .map(|content| edit::check_created_file_syntax(tool_policy, language_path, content))
     };
     let (syntax_valid, syntax_skipped_reason) = match created_syntax {
         Some(check) => (check.valid, check.skipped_reason),
         None => {
             let check = final_content
                 .as_deref()
-                .map(|content| edit::check_edited_source_syntax(path.as_path(), content))
+                .map(|content| edit::check_edited_source_syntax(language_path, content))
                 .unwrap_or_default();
             (check.valid, check.skipped_reason)
         }
@@ -512,7 +515,7 @@ fn handle_append_with_open(
         "syntax_valid": syntax_valid,
         "formatted": formatted,
     });
-    if crate::parser::detect_language(path.as_path()) == Some(crate::parser::LangId::Markdown) {
+    if crate::parser::detect_language(language_path) == Some(crate::parser::LangId::Markdown) {
         result.as_object_mut().unwrap().remove("syntax_valid");
     }
     if !warnings.is_empty() {
@@ -578,7 +581,7 @@ fn handle_append_with_open(
     }
 
     if let Some(content) = final_content.as_deref().or(deleted.then_some("")) {
-        if let Some(advisory) = edit::markdown_table_advisory(path.as_path(), content) {
+        if let Some(advisory) = edit::markdown_table_advisory(language_path, content) {
             result["markdown_table_advisory"] = serde_json::json!(advisory);
         }
         edit::attach_edit_diff(&mut result, &req.params, file, before_content, content);
@@ -975,12 +978,19 @@ fn handle_glob_edit_match_inner(
     // --- Phase 1: Bulk edit — backup + write all files (fast) ---
     struct PendingEdit {
         path: std::path::PathBuf,
+        /// See [`language_link`].
+        link: Option<std::path::PathBuf>,
         file_str: String,
         original_source: String,
         new_source: String,
         capture: Option<CapturedRegularFile>,
         version: edit::mutation::Version,
         count: usize,
+    }
+    impl PendingEdit {
+        fn language_path(&self) -> &Path {
+            self.link.as_deref().unwrap_or(&self.path)
+        }
     }
     let mut pending: Vec<PendingEdit> = Vec::new();
     // A link and its target can both match. They are one file, so it is changed
@@ -1061,6 +1071,7 @@ fn handle_glob_edit_match_inner(
         version.set_bytes(std::sync::Arc::from(source.as_bytes()));
 
         pending.push(PendingEdit {
+            link: language_link(ctx, path, &validated_path),
             path: validated_path,
             file_str,
             original_source: source,
@@ -1287,6 +1298,7 @@ fn handle_glob_edit_match_inner(
         let written = format::WrittenFile {
             bytes: edit.new_source.as_bytes(),
             lock_held: false,
+            language_link: edit.link.as_deref(),
         };
         let format::FormatOutcome {
             formatted,
@@ -1299,7 +1311,7 @@ fn handle_glob_edit_match_inner(
             format_skip_reasons.insert(reason.clone());
         }
         left.push(formatted_text.map_or(Cow::Borrowed(edit.new_source.as_str()), Cow::Owned));
-        let syntax = match check_edited_file_syntax(&edit.path) {
+        let syntax = match check_edited_file_syntax(edit.language_path()) {
             Ok(valid) => valid,
             Err(e) => {
                 let note = roll_back(&left)
@@ -1309,13 +1321,13 @@ fn handle_glob_edit_match_inner(
             }
         };
 
-        if broke_syntax(syntax.valid, &edit.path, &edit.original_source) {
+        if broke_syntax(syntax.valid, edit.language_path(), &edit.original_source) {
             syntax_failures.push(file_str.clone());
         }
 
         let markdown_advisory = if let Ok(final_content) = call_places::read_to_string(&edit.path) {
-            ctx.lsp_notify_file_changed(&edit.path, &final_content);
-            edit::markdown_table_advisory(&edit.path, &final_content)
+            ctx.lsp_notify_file_changed(edit.language_path(), &final_content);
+            edit::markdown_table_advisory(edit.language_path(), &final_content)
         } else {
             None
         };
@@ -1329,7 +1341,7 @@ fn handle_glob_edit_match_inner(
         if let Some(reason) = syntax.skipped_reason {
             file_result.as_object_mut().unwrap().remove("syntax_valid");
             file_result["syntax_skipped_reason"] = serde_json::json!(reason);
-        } else if crate::parser::detect_language(&edit.path)
+        } else if crate::parser::detect_language(edit.language_path())
             == Some(crate::parser::LangId::Markdown)
         {
             file_result.as_object_mut().unwrap().remove("syntax_valid");
@@ -1353,7 +1365,7 @@ fn handle_glob_edit_match_inner(
         // files reflect the restored content, not the broken edits.
         for edit in &pending {
             if let Ok(restored) = call_places::read_to_string(&edit.path) {
-                ctx.lsp_notify_file_changed(&edit.path, &restored);
+                ctx.lsp_notify_file_changed(edit.language_path(), &restored);
             }
         }
         let summary = summarize_files(&syntax_failures);
@@ -2054,6 +2066,8 @@ fn handle_single_file_edit_match(
             format!("file not found: {}", file),
         );
     }
+    let link = language_link(ctx, Path::new(file), &path);
+    let language_path = link.as_deref().unwrap_or(&path);
 
     let (source, observation) = match edit::read_edit_source(&path) {
         Ok(s) => s,
@@ -2177,7 +2191,7 @@ fn handle_single_file_edit_match(
             &fuzzy_matches,
             match_str,
             replacement,
-            Some(path.as_path()),
+            Some(language_path),
             line_ending,
         ) {
             Ok(updated) => updated,
@@ -2192,7 +2206,7 @@ fn handle_single_file_edit_match(
             &source,
             match_str,
             replacement,
-            Some(path.as_path()),
+            Some(language_path),
             std::slice::from_ref(matched),
         );
         if let Err(e) = push_fuzzy_replacement(&mut effective_replacement, &plan, 0, line_ending) {
@@ -2273,7 +2287,7 @@ fn handle_single_file_edit_match(
         tool_policy,
         path.as_path(),
         &new_source,
-        edit::WriteConfig::for_target(&ctx.config()),
+        edit::WriteConfig::for_target(&ctx.config()).with_language_of(link.as_deref()),
         &req.params,
         &source,
         &observation,
@@ -2295,7 +2309,7 @@ fn handle_single_file_edit_match(
     }
 
     if let Some(final_content) = write_result.final_content(path.as_path()) {
-        write_result.lsp_outcome = ctx.lsp_post_write(path.as_path(), final_content, &req.params);
+        write_result.lsp_outcome = ctx.lsp_post_write(language_path, final_content, &req.params);
     }
 
     log::debug!("edit_match: {} in {}", match_str, file);
