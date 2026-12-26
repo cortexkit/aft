@@ -1415,7 +1415,10 @@ mod tests {
 
             let response = fixture.status(task_id, SESSION);
             assert!(response.success, "{:?}", response.data);
-            assert_eq!(response.data["status"], json!(status));
+            assert_eq!(
+                response.data["status"],
+                serde_json::to_value(&status).unwrap()
+            );
             assert_eq!(response.data["exit_code"], exit);
             assert_eq!(
                 response

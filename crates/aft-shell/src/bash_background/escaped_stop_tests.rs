@@ -150,6 +150,7 @@ fn finished(registry: &BgTaskRegistry, id: &str) -> BgTaskSnapshot {
 
 #[test]
 fn macos_every_stop_ends_a_child_in_its_own_group() {
+    let mut survived = Vec::new();
     for pty in [false, true] {
         for (name, status, stop) in STOPS {
             let case = format!("{name}, pty={pty}");
@@ -160,15 +161,15 @@ fn macos_every_stop_ends_a_child_in_its_own_group() {
 
             stop(&registry, &id);
 
-            assert!(
-                within(Duration::from_secs(2), || !running(&child)),
-                "{case}: the child in its own group survived"
-            );
             let snapshot = finished(&registry, &id);
             assert_eq!(snapshot.info.status, status, "{case}");
             assert_eq!(snapshot.timeout_cleanup_warning(), None, "{case}");
+            if !within(Duration::from_secs(2), || !running(&child)) {
+                survived.push(case);
+            }
         }
     }
+    assert!(survived.is_empty(), "the child survived: {survived:#?}");
 }
 
 /// `nohup` and `disown` only guard against a hangup. Their programs are still
