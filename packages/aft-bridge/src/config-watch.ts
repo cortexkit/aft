@@ -26,7 +26,7 @@ import {
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { formatConfigParseErrorMessage } from "./config-error.js";
-import { resolveCortexKitConfigPaths } from "./paths.js";
+import { projectConfigText } from "./paths.js";
 import { outsideProjectRank, type ProjectFilters } from "./settings-shape.js";
 
 /** How long a burst of file events must be quiet before the files are read. */
@@ -234,8 +234,12 @@ export function applyLiveConfigKeys<C>(
 
 /** Options for {@link watchAftConfigFiles}. */
 export interface WatchAftConfigFilesOptions {
-  /** The config files to watch (user and project `aft.jsonc`). */
-  paths: readonly string[];
+  /**
+   * The config files to watch (user and project `aft.jsonc`). A function is
+   * asked again after every accepted change, so the watch can follow a config
+   * that moved to another path.
+   */
+  paths: readonly string[] | (() => readonly string[]);
   /**
    * Called after a quiet debounce window when any file's text changed.
    * Returning `false` means the new text was not accepted (for example a
@@ -365,9 +369,11 @@ function canonicalDirectory(dir: string): string {
  */
 export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => void {
   const debounceMs = options.debounceMs ?? CONFIG_WATCH_DEBOUNCE_MS;
+  const { paths } = options;
+  const currentPaths = typeof paths === "function" ? paths : () => paths;
   // `undefined` for a path means "not known", which differs from every text.
   const lastSeen = new Map<string, string | null | undefined>();
-  for (const path of options.paths) {
+  for (const path of currentPaths()) {
     if (options.initialTexts) lastSeen.set(path, options.initialTexts[path] ?? null);
     else lastSeen.set(path, options.checkAtStart ? undefined : readTextOrNull(path));
   }
@@ -396,7 +402,8 @@ export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => 
     if (stopped) return;
     if (revalidate()) recheckAfterArming = true;
     const seen = new Map<string, string | null>();
-    for (const path of options.paths) {
+    const checked = currentPaths();
+    for (const path of checked) {
       const text = readTextOrNull(path);
       if (text !== lastSeen.get(path)) seen.set(path, text);
     }
@@ -414,10 +421,16 @@ export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => 
       return;
     }
     rejectedRetries = 0;
+    const accepted = currentPaths();
     if (outcome instanceof Map) {
-      for (const path of options.paths) lastSeen.set(path, outcome.get(path) ?? null);
+      for (const path of accepted) lastSeen.set(path, outcome.get(path) ?? null);
     } else {
       for (const [path, text] of seen) lastSeen.set(path, text);
+    }
+    if (accepted.length !== checked.length || accepted.some((path) => !checked.includes(path))) {
+      for (const path of checked) if (!accepted.includes(path)) lastSeen.delete(path);
+      // Watch the new file's folder now, not at the next periodic check.
+      if (revalidate()) recheckAfterArming = true;
     }
   };
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -438,6 +451,12 @@ export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => 
 
   /** Bring the watches in line with the directories on disk. */
   function revalidate(): boolean {
+    const configPaths = currentPaths();
+    for (const path of targets.keys()) {
+      if (configPaths.includes(path)) continue;
+      targets.delete(path);
+      fallbackSeen.delete(path);
+    }
     const wanted = new Set<string>();
     const wantedCanonical = new Set<string>();
     const wantDirectory = (dir: string): void => {
@@ -448,9 +467,9 @@ export function watchAftConfigFiles(options: WatchAftConfigFilesOptions): () => 
     };
     // Keep the literal folder watch when an ancestor alias (such as /var on
     // macOS) resolves to the same folder as the target. One watch sees both names.
-    for (const path of options.paths) wantDirectory(watchDirFor(path));
+    for (const path of configPaths) wantDirectory(watchDirFor(path));
     let moved = false;
-    for (const path of options.paths) {
+    for (const path of configPaths) {
       try {
         // realpath follows links in any component, not just aft.jsonc itself.
         const resolved = realpathSync(path);
@@ -611,13 +630,13 @@ export function projectLiveConfigLoad<C>(load: {
       message: `AFT config at ${invalid.path} has an invalid setting: ${invalid.message}`,
     };
   }
-  const { projectConfigPath } = resolveCortexKitConfigPaths(load.directory);
+  const texts = Object.fromEntries(load.texts);
   return {
     ok: true,
     config: load.config,
     sources: [...load.sources],
-    projectText: load.texts.get(projectConfigPath) ?? null,
-    texts: Object.fromEntries(load.texts),
+    projectText: projectConfigText(load.directory, texts),
+    texts,
   };
 }
 
@@ -690,10 +709,16 @@ export function aftLiveSecurityKeys<C>(keys: readonly LiveConfigKey<C>[]): LiveS
 
 /** Options for {@link startLiveConfigReload}. */
 export interface LiveConfigReloadOptions<C> {
-  /** The user and project `aft.jsonc` files. */
+  /**
+   * The user and project `aft.jsonc` files at their current locations. They
+   * are always watched; a file the config was actually read from is watched
+   * too while it stands in for one of them.
+   */
   paths: readonly string[];
   /** The project config file path, whose confirmed absence removes that tier. */
   projectPath: string;
+  /** Every path a project config may be read from; only `projectPath` when omitted. */
+  projectReadPaths?: readonly string[];
   /** Load and resolve both files. Anything but a clean load is `ok: false`. */
   load(): LiveConfigLoad<C>;
   /** The config files the startup load that produced `getConfig()` read. */
@@ -745,7 +770,12 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
   let lastError: string | null = null;
   // The files the last accepted load read. A missing user config remains an
   // error, but a missing project config is a valid no-project-tier result.
+  // Each tier reads one file, which may move from a legacy path to the current
+  // one; only a tier that no longer reads any file has lost its config.
   let acceptedSources = new Set(options.initialSources);
+  const projectPaths = new Set([options.projectPath, ...(options.projectReadPaths ?? [])]);
+  const isProjectPath = (path: string): boolean => projectPaths.has(path);
+  const watchedPaths = (): string[] => [...new Set([...options.paths, ...acceptedSources])];
   // The accepted project text is the reference for the security keys listed
   // in `aftLiveSecurityKeys`. Edits or deletion that weaken them wait for restart.
   let acceptedProjectText = options.initialProjectText ?? null;
@@ -754,12 +784,15 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
   let acceptedTexts: Readonly<Record<string, string>> | undefined;
   const reload = (): LiveConfigApply<C> | null => {
     let loaded = options.load();
-    let deletedProjectConfig = false;
     if (loaded.ok) {
       const read = new Set(loaded.sources);
-      const deleted = [...acceptedSources].find((path) => !read.has(path));
-      deletedProjectConfig = deleted === options.projectPath && loaded.projectText === null;
-      if (deleted !== undefined && !deletedProjectConfig) {
+      const { projectText } = loaded;
+      const deleted = [...acceptedSources].find((path) => {
+        const project = isProjectPath(path);
+        if ([...read].some((source) => isProjectPath(source) === project)) return false;
+        return !project || projectText !== null;
+      });
+      if (deleted !== undefined) {
         loaded = { ok: false, message: `AFT config at ${deleted} was deleted` };
       } else {
         acceptedSources = read;
@@ -806,7 +839,7 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
       if (reload() === null) return false;
       const texts = acceptedTexts;
       if (!texts) return true;
-      return new Map(options.paths.map((path) => [path, texts[path] ?? null]));
+      return new Map(watchedPaths().map((path) => [path, texts[path] ?? null]));
     } catch (err) {
       options.reportError(
         `AFT config reload failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -821,7 +854,7 @@ export function startLiveConfigReload<C>(options: LiveConfigReloadOptions<C>): L
   // accepted-text and retry path as every later one, so an edit made while
   // the host was starting is applied and a transient rejection is retried.
   const stop = watchAftConfigFiles({
-    paths: options.paths,
+    paths: watchedPaths,
     debounceMs: options.debounceMs,
     onChange: safeReload,
     initialTexts: options.initialTexts,

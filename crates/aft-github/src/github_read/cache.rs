@@ -272,7 +272,13 @@ impl GithubReadFreshness {
 /// A completed GitHub read ready for the transport-specific response adapter.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GithubReadCompletion {
+    /// The selected page. A page of a cached copy starts with the notice that
+    /// says so; see `notice_lines`.
     pub content: String,
+    /// How many lines at the start of `content` are that notice. They have no
+    /// line number: `total_lines` and the caller's selection count only the
+    /// document, so a page holds the same lines live and cached.
+    pub notice_lines: usize,
     pub total_lines: usize,
     pub freshness: GithubReadFreshness,
     pub attachments: Vec<GithubImageAttachment>,
@@ -317,10 +323,17 @@ impl GithubReadLateAnswer {
         );
         match &self.fallback {
             Some((entry, selector, kind)) => Ok(complete(
-                cached_fallback_text(entry, &GithubReadError::FetchFailed(still_running), *kind),
+                &entry.canonical_text,
                 selector.clone(),
                 Vec::new(),
-                DocumentSource::Cached(entry),
+                DocumentSource::Cached {
+                    entry,
+                    notice: cached_fallback_notice(
+                        entry,
+                        &GithubReadError::FetchFailed(still_running),
+                        *kind,
+                    ),
+                },
             )),
             None => Err(GithubReadError::Pending(format!(
                 "{still_running} and its result will be cached; retry this call shortly"
@@ -719,7 +732,7 @@ impl GithubReadEngine {
                                     complete_with_optional_attachments(
                                         &waiter.request,
                                         waiter.selector,
-                                        canonical_text,
+                                        &canonical_text,
                                         &downloads,
                                         waiter.view,
                                         DocumentSource::Fetched(document),
@@ -730,10 +743,17 @@ impl GithubReadEngine {
                             Some(entry) => complete_with_optional_attachments(
                                 &waiter.request,
                                 waiter.selector,
-                                cached_fallback_text(&entry, error, waiter.request.resource.kind),
+                                &entry.canonical_text,
                                 &downloads,
                                 waiter.view,
-                                DocumentSource::Cached(&entry),
+                                DocumentSource::Cached {
+                                    entry: &entry,
+                                    notice: cached_fallback_notice(
+                                        &entry,
+                                        error,
+                                        waiter.request.resource.kind,
+                                    ),
+                                },
                             ),
                             None => Err(error.clone()),
                         },
@@ -811,7 +831,11 @@ fn render_for_view(
 
 enum DocumentSource<'a> {
     Fetched(&'a GithubDocument),
-    Cached(&'a GithubReadCacheEntry),
+    /// `notice` tells the reader that the page comes from a stored copy.
+    Cached {
+        entry: &'a GithubReadCacheEntry,
+        notice: String,
+    },
 }
 
 fn wants_images(request: &GithubReadRequest, view: GithubReadView) -> bool {
@@ -841,13 +865,13 @@ impl GithubImageDownloader for AwaitedImageDownloads<'_> {
 fn complete_with_optional_attachments(
     request: &GithubReadRequest,
     selector: GithubReadSelector,
-    canonical_text: String,
+    canonical_text: &str,
     downloader: &dyn GithubImageDownloader,
     view: GithubReadView,
     source: DocumentSource<'_>,
 ) -> Result<GithubReadCompletion, GithubReadError> {
     let attachments = if wants_images(request, view) {
-        download_github_image_attachments(&canonical_text, downloader)
+        download_github_image_attachments(canonical_text, downloader)
     } else {
         Vec::new()
     };
@@ -855,27 +879,35 @@ fn complete_with_optional_attachments(
 }
 
 fn complete(
-    canonical_text: String,
+    canonical_text: &str,
     selector: GithubReadSelector,
     attachments: Vec<GithubImageAttachment>,
     source: DocumentSource<'_>,
 ) -> GithubReadCompletion {
     let total_lines = canonical_text.lines().count();
-    let (content, page_cut_by_size) = select(&canonical_text, selector);
+    let (mut content, page_cut_by_size) = select(canonical_text, selector);
+    let mut notice_lines = 0;
     let (freshness, document, document_gap) = match source {
         DocumentSource::Fetched(document) => (
             GithubReadFreshness::Fetched,
             Some(document.clone()),
             document.has_fetch_gap(),
         ),
-        DocumentSource::Cached(entry) => (
-            GithubReadFreshness::CachedFallback,
-            None,
-            entry.document_gap.unwrap_or(true),
-        ),
+        DocumentSource::Cached { entry, notice } => {
+            // Added after selecting: a notice inside the document would move
+            // every line below it and be missing from later pages.
+            notice_lines = notice.lines().count();
+            content.insert_str(0, &notice);
+            (
+                GithubReadFreshness::CachedFallback,
+                None,
+                entry.document_gap.unwrap_or(true),
+            )
+        }
     };
     GithubReadCompletion {
         content,
+        notice_lines,
         total_lines,
         freshness,
         attachments,
@@ -997,7 +1029,8 @@ fn cache_failure(error: String) -> GithubReadError {
     GithubReadError::FetchFailed(format!("GitHub read cache is unavailable: {error}"))
 }
 
-fn cached_fallback_text(
+/// The lines put before a page of a cached copy. They end with a newline.
+fn cached_fallback_notice(
     entry: &GithubReadCacheEntry,
     error: &GithubReadError,
     kind: GithubResourceKind,
@@ -1008,10 +1041,9 @@ fn cached_fallback_text(
         ""
     };
     format!(
-        "[cached copy from {}; live fetch failed: {}]\n{thread_warning}{}",
+        "[cached copy from {}; live fetch failed: {}]\n{thread_warning}",
         iso8601_utc(entry.fetched_at_ms),
         short_failure_reason(error),
-        entry.canonical_text
     )
 }
 

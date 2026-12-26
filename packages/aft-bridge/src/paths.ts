@@ -127,6 +127,29 @@ export function resolveProjectConfigReadPath(
   return ordered.find((source) => existsSync(source.path))?.path ?? canonical;
 }
 
+/**
+ * Every file a project's config may be read from: the shared file first, then
+ * the legacy files. A load reads at most one of them.
+ */
+export function projectConfigReadPaths(projectDirectory: string): string[] {
+  return [
+    resolveCortexKitProjectConfigPath(projectDirectory),
+    ...resolveLegacyAftConfigSources(projectDirectory).project.map((source) => source.path),
+  ];
+}
+
+/**
+ * The text of the project config file among the files a load read (`texts`,
+ * keyed by path), wherever that file is; null when the load read none.
+ */
+export function projectConfigText(
+  projectDirectory: string,
+  texts: Readonly<Record<string, string>>,
+): string | null {
+  const path = projectConfigReadPaths(projectDirectory).find((path) => Object.hasOwn(texts, path));
+  return path === undefined ? null : (texts[path] ?? null);
+}
+
 export function legacyProjectConfigLocationNotice(
   projectDirectory: string,
   path: string,

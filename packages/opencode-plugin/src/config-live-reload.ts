@@ -1,6 +1,7 @@
 /**
  * Live reload of the plugin's own copy of the AFT config (`ctx.config`) when
- * `~/.config/cortexkit/aft.jsonc` or `<project>/.cortexkit/aft.jsonc` changes.
+ * `~/.config/cortexkit/aft.jsonc` or `<project>/.cortexkit/aft.jsonc` changes,
+ * or the legacy project file that is read while the shared one does not exist.
  * Shared by the OpenCode 1 plugin and the OpenCode 2 server entry. The engine
  * applies its own keys from the same files separately.
  */
@@ -10,6 +11,8 @@ import {
   aftLiveSecurityKeys,
   type LiveConfigLoad,
   type LiveConfigReload,
+  projectConfigReadPaths,
+  projectConfigText,
   projectLiveConfigLoad,
   resolveCortexKitConfigPaths,
   startLiveConfigReload,
@@ -71,9 +74,10 @@ export function startOpenCodeLiveConfigReload(
   return startLiveConfigReload<AftConfig>({
     paths: [userConfigPath, projectConfigPath],
     projectPath: projectConfigPath,
+    projectReadPaths: projectConfigReadPaths(options.directory),
     load: () => loadOpenCodeConfigForLiveReload(options.directory),
     initialSources: options.initialSources,
-    initialProjectText: options.initialSourceTexts?.[projectConfigPath] ?? null,
+    initialProjectText: projectConfigText(options.directory, options.initialSourceTexts ?? {}),
     initialTexts: options.initialSourceTexts,
     securityKeys: aftLiveSecurityKeys(OPENCODE_LIVE_CONFIG_KEYS),
     keys: OPENCODE_LIVE_CONFIG_KEYS,

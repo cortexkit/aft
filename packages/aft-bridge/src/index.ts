@@ -391,6 +391,8 @@ export {
   hasPendingWindowsUserConfigMove,
   legacyProjectConfigLocationNotice,
   markAnnouncementSeen,
+  projectConfigReadPaths,
+  projectConfigText,
   repairRootScopedStorageFile,
   resolveCortexKitConfigPaths,
   resolveCortexKitProjectConfigPath,

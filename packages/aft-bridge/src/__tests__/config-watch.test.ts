@@ -320,6 +320,48 @@ describe("startLiveConfigReload", () => {
     expect(h.errors).toEqual([]);
   });
 
+  test("a tier that reads its config from another path has not lost it", () => {
+    const user = "/cfg/user/aft.jsonc";
+    const oldUser = "/cfg/old-user/aft.jsonc";
+    const current = "/project/.cortexkit/aft.jsonc";
+    const legacy = "/project/.pi/aft.jsonc";
+    let config: TestConfig = { bash: { watch_sync_max_ms: 1_000 } };
+    let sources = [oldUser, legacy];
+    const errors: string[] = [];
+    const reload = startLiveConfigReload<TestConfig>({
+      paths: [user, current],
+      projectPath: current,
+      projectReadPaths: [current, legacy],
+      load: () => ({
+        ok: true,
+        config: { bash: { watch_sync_max_ms: 2_000 } },
+        sources,
+        projectText: sources.some((path) => path !== user && path !== oldUser) ? "{}" : null,
+      }),
+      initialSources: sources,
+      initialProjectText: "{}",
+      keys: KEYS,
+      getConfig: () => config,
+      setConfig: (next) => {
+        config = next;
+      },
+      log: () => {},
+      reportError: (message) => errors.push(message),
+      watch: false,
+    });
+
+    sources = [user, current];
+    expect(reload.reload()?.applied).toEqual(["bash.watch_sync_max_ms"]);
+    expect(errors).toEqual([]);
+
+    // The project config never stands in for a deleted user config.
+    sources = [current];
+    expect(reload.reload()).toBeNull();
+    expect(errors).toEqual([`AFT config at ${user} was deleted. ${CONFIG_LIVE_KEEP_NOTE}`]);
+    sources = [user];
+    expect(reload.reload()).not.toBeNull();
+  });
+
   test("a file absent at startup may appear later", () => {
     const h = harness({}, []);
     h.loads({

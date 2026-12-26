@@ -1,3 +1,9 @@
+import {
+  ConfigRejectedError,
+  stripJsoncSymbols,
+  translateConfigDocument,
+  unionDisabledTools,
+} from "@cortexkit/aft-bridge";
 import modernV1VersionText from "../../../../.github/opencode-version.txt" with { type: "text" };
 import { compareSemver } from "../lib/semver.js";
 
@@ -442,31 +448,63 @@ export function setHostToolPluginDisabled(
  * tool refuses every command when the `bash` runtime gate is off (`bash:
  * false` or `bash.enabled: false`). Disabling the host's shell only makes
  * sense when AFT's bash can take its place, so this is the offer's default.
- * AFT disabled as a whole (`enabled: false`) counts as bash disabled.
+ * The retired `enabled: false` counts as every tool disabled, unless
+ * `disabled_tools` is set and so decides on its own.
  */
 export function aftBashEnabled(userConfig: Record<string, unknown> | null): boolean {
   return aftHostReplacementEnabled(userConfig, "shell");
 }
 
-/** Whether AFT can replace the host tool; shell also has a separate runtime gate. */
+/**
+ * The user settings that decide whether a tool is offered in OpenCode, resolved
+ * the way the OpenCode plugin resolves them when it registers its tools:
+ * retired keys are translated first, then `harnesses.opencode` is applied over
+ * the top level. Its disables add to the top-level ones, and its `bash.enabled`
+ * wins. Blocks for other hosts are ignored. Returns null for a document the
+ * plugin refuses to load.
+ */
+function effectiveOpenCodeUserConfig(
+  userConfig: Record<string, unknown>,
+): { disabledTools: readonly string[]; bashEnabled: boolean } | null {
+  const isRecord = (value: unknown): value is Record<string, unknown> =>
+    Object.prototype.toString.call(value) === "[object Object]";
+  if (!isRecord(userConfig)) return null;
+  // The translation edits in place; the caller's parsed file must stay as it is.
+  const config = stripJsoncSymbols(userConfig);
+  try {
+    translateConfigDocument(config, "user");
+  } catch (error) {
+    if (error instanceof ConfigRejectedError) return null;
+    throw error;
+  }
+  const harnesses = isRecord(config.harnesses) ? config.harnesses : {};
+  const override = isRecord(harnesses.opencode) ? harnesses.opencode : {};
+  const disabledIn = (block: Record<string, unknown>) =>
+    Array.isArray(block.disabled_tools)
+      ? block.disabled_tools.filter((name): name is string => typeof name === "string")
+      : undefined;
+  // The translation has already turned a boolean `bash` into `bash.enabled`.
+  const bashEnabledIn = (block: Record<string, unknown>) =>
+    isRecord(block.bash) && typeof block.bash.enabled === "boolean"
+      ? block.bash.enabled
+      : undefined;
+  return {
+    disabledTools: unionDisabledTools(disabledIn(config), disabledIn(override)) ?? [],
+    bashEnabled: bashEnabledIn(override) ?? bashEnabledIn(config) ?? true,
+  };
+}
+
+/**
+ * Whether AFT can replace the host tool; shell also has a separate runtime gate.
+ * `userConfig` is the parsed user settings file, or null when there is none.
+ */
 export function aftHostReplacementEnabled(
   userConfig: Record<string, unknown> | null,
   hostTool: OpenCodeHostTool,
 ): boolean {
   if (!userConfig) return true;
-  if (userConfig.enabled === false) return false;
-  const disabled = userConfig.disabled_tools;
-  if (Array.isArray(disabled) && disabled.includes(OPENCODE_HOST_TOOLS[hostTool].aftTool))
-    return false;
-  if (hostTool !== "shell") return true;
-  const bash = userConfig.bash;
-  if (bash === false) return false;
-  if (
-    typeof bash === "object" &&
-    bash !== null &&
-    (bash as { enabled?: unknown }).enabled === false
-  ) {
-    return false;
-  }
-  return true;
+  const effective = effectiveOpenCodeUserConfig(userConfig);
+  if (!effective) return false;
+  if (effective.disabledTools.includes(OPENCODE_HOST_TOOLS[hostTool].aftTool)) return false;
+  return hostTool !== "shell" || effective.bashEnabled;
 }
