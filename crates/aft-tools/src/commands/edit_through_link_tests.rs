@@ -258,7 +258,7 @@ fn undo_says_that_an_older_step_holds_only_the_link_and_goes_on_below_it() {
         assert_eq!(refused.data["code"], "no_undo_history");
         assert_eq!(
             refused.data["message"],
-            "undo is unavailable for this change because its backup snapshot was skipped (link_only)"
+            "undo is unavailable for this change: an older version of AFT made it through a link and saved only the link, not the text"
         );
         assert_eq!(text(&f.target), "newer text\n");
         assert!(f.link.is_symlink());
@@ -286,7 +286,7 @@ fn undo_of_several_files_names_the_one_with_only_a_link_saved() {
     assert_eq!(
         undone.data["warnings"],
         json!([format!(
-            "{}: undo unavailable because backup was skipped (link_only)",
+            "{}: undo unavailable for this change: an older version of AFT made it through a link and saved only the link, not the text",
             f.link.display()
         )])
     );
