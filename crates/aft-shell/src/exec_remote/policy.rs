@@ -91,7 +91,7 @@ pub struct ResolvedDemand {
 
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const MACOS_MEMORY_REFUSAL: &str =
-    "only Linux and Windows jobs take a memory size; macOS jobs have fixed memory";
+    "only Linux jobs take a memory size; every Mac gets the same machine";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
 const INVALID_SIZE_REFUSAL: &str = "options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example \"linux,2c,16gb\"";
 // Agent-visible text, approved by Ufuk; change it only with his approval.
@@ -281,7 +281,7 @@ mod tests {
     fn runon_memory_refuses_macos_sizes() {
         assert_eq!(
             super::parse_demand("macos,16gb").unwrap_err(),
-            "runon \"macos,16gb\" is not valid: only Linux and Windows jobs take a memory size; macOS jobs have fixed memory"
+            "runon \"macos,16gb\" is not valid: only Linux jobs take a memory size; every Mac gets the same machine"
         );
     }
 
