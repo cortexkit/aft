@@ -145,6 +145,68 @@ function shownReference(taskId: string): string {
   return `\`${line.length <= 60 ? line : `${line.slice(0, 57)}...`}\``;
 }
 
+const PLACEHOLDER_WORDS = new Set([
+  "placeholder",
+  "place-holder",
+  "id",
+  "task",
+  "taskid",
+  "task-id",
+  "latest",
+  "last",
+  "current",
+  "new",
+  "pending",
+  "next",
+  "none",
+  "null",
+  "nil",
+  "undefined",
+  "unknown",
+  "n/a",
+  "na",
+  "x",
+  "xx",
+  "xxx",
+  "xxxx",
+  "any",
+  "example",
+  "sample",
+  "dummy",
+  "fake",
+  "todo",
+  "tbd",
+]);
+
+/**
+ * Whether `taskId` is plainly a stand-in the caller invented before it could
+ * know an ID. IDs in the shapes AFT hands out (`bash-` plus 16 hex characters,
+ * or a remote job's UUID), and near misses of them, are concrete references:
+ * their callers mean that task and no other. Only placeholders may borrow the
+ * task of their message in `bash_status`.
+ */
+export function isPlaceholderTaskId(taskId: string): boolean {
+  const bare = taskId
+    .trim()
+    .toLowerCase()
+    .replace(/^[`"']+|[`"']+$/g, "")
+    .trim();
+  if (!bare) return false;
+  // Template stand-ins such as <task_id>, ${id}, [id], task-... or bash-….
+  if (/[<>{[\]$]|[.]{2,}|…/.test(bare)) return true;
+  const withoutPrefix = bare.replace(/^bash[-_]/, "");
+  const word = withoutPrefix.replace(/[_\s]+/g, "-");
+  if (PLACEHOLDER_WORDS.has(word)) return true;
+  // Short decimal counters ("0", "bash-1") never match AFT's 16-hex suffix.
+  if (/^\d{1,6}$/.test(word)) return true;
+  return (
+    word.startsWith("your-") ||
+    word.endsWith("-here") ||
+    word.startsWith("placeholder-") ||
+    word.endsWith("-placeholder")
+  );
+}
+
 /**
  * Run `call` with the given task ID. If this session does not know the ID and
  * the same message started one background task, run it again with that task. A

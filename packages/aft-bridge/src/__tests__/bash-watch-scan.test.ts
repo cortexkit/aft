@@ -184,6 +184,89 @@ describe("matches across output pages", () => {
     capture.running = false;
     expect(await scanToEnd(scan, capture)).toBeUndefined();
   });
+
+  test("a growing match that starts in the first page survives trimming on later pages", async () => {
+    // 16 KiB preamble, then BEGIN and payload up to 129 KiB of output: the match
+    // is about 113 KiB long, past the 64 KiB window and within twice the window.
+    const total = 129 * 1024;
+    const start = 16 * 1024;
+    const bytes = Buffer.concat([
+      Buffer.alloc(start, "p"),
+      Buffer.from("BEGIN"),
+      Buffer.alloc(total - start - 5, "x"),
+    ]);
+    const { scan } = scanFor({ kind: "regex", source: "BEGIN[\\s\\S]*" });
+    const found = await scanToEnd(scan, new Capture(bytes, 64 * 1024));
+    expect(found).toEqual({
+      match: bytes.subarray(start).toString("utf8"),
+      match_offset: start,
+      match_stream: "stdout",
+    });
+  });
+
+  test.each([
+    64 * 1024,
+    20 * 1024,
+    7 * 1024,
+  ])("a long held match keeps its raw start after multi-byte and invalid bytes (page %i)", async (pageBytes) => {
+    const pre = Buffer.concat([
+      Buffer.alloc(19 * 1024, "a"),
+      Buffer.from([0xff]),
+      Buffer.from("😀€"),
+    ]);
+    const middle = Buffer.alloc(90 * 1024, 0x78);
+    middle[100] = 0xff;
+    middle[500] = 0x80;
+    const bytes = Buffer.concat([pre, Buffer.from("BEGIN"), middle, Buffer.from("€END")]);
+    const expectedMatch = bytes.subarray(pre.length).toString("utf8");
+    const capture = new Capture(bytes, pageBytes);
+    const { scan } = scanFor({ kind: "regex", source: "BEGIN[\\s\\S]*" });
+    const found = await scanToEnd(scan, capture);
+    expect(found).toMatchObject({
+      match: expectedMatch,
+      match_offset: pre.length,
+      match_stream: "stdout",
+    });
+    // The offset is a raw capture offset that bash_status can page from directly.
+    const rawPage = Buffer.from(
+      String(capture.status({ output: found?.match_offset ?? -1 }).output_chunk_base64),
+      "base64",
+    );
+    expect(rawPage.subarray(0, 5).toString()).toBe("BEGIN");
+  });
+
+  test("a held match is still returned on a final page with no new bytes", async () => {
+    const { scan } = scanFor({ kind: "regex", source: "BEGIN[\\s\\S]*" });
+    const first = await scan.scan({
+      status: "running",
+      mode: "pipes",
+      output_chunk_base64: Buffer.from("BEGINabc").toString("base64"),
+      output_next_offset: 8,
+      output_has_more: true,
+    });
+    expect(first).toBeUndefined();
+    const last = await scan.scan({
+      status: "completed",
+      mode: "pipes",
+      output_chunk_base64: "",
+      output_next_offset: 8,
+      output_has_more: false,
+    });
+    expect(last).toEqual({ match: "BEGINabc", match_offset: 0, match_stream: "stdout" });
+  });
+
+  test("a held match that outgrows twice the window is let go within the bound", async () => {
+    const bytes = Buffer.concat([Buffer.from("BEGIN"), Buffer.alloc(300 * 1024, "x")]);
+    const { scan, sent } = scanFor({ kind: "regex", source: "BEGIN[\\s\\S]*" });
+    expect(await scanToEnd(scan, new Capture(bytes, 64 * 1024))).toBeUndefined();
+    // The held match grew to fill twice the 64 KiB window, and never retained more.
+    expect(Math.max(...sent)).toBeGreaterThanOrEqual(128 * 1024);
+    expect(Math.max(...sent)).toBeLessThanOrEqual(128 * 1024 + 4);
+    expect(scan.incomplete(true)).toEqual({
+      scan_incomplete: true,
+      scan_incomplete_reasons: ["regex_window"],
+    });
+  });
 });
 
 describe("output removed from the front of a capture", () => {

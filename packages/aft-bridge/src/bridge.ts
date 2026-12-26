@@ -1241,12 +1241,13 @@ export class BinaryBridge implements AftProjectTransport {
       options ?? {};
     const editSlotSurvives = this.editSlotSurvives;
     if (editRegistration) {
+      const hashline = editRegistration.format === "hashline";
       params[EDIT_REGISTRATION_FIELD] = editRegistration;
-      this.logHashlineRegistrationCarrier(
-        "tool_call",
-        sessionId,
-        editRegistration.format === "hashline",
-      );
+      // A 0.75.0 program reads only the boolean on each tool_call. Send it beside
+      // the registration with the same value; newer programs bind the session
+      // from the registration and ignore the boolean when one is present.
+      params.edit_slot_survives = hashline;
+      this.logHashlineRegistrationCarrier("tool_call", sessionId, hashline);
     } else if (this.editSlotSurvivesCaptured && typeof editSlotSurvives === "boolean") {
       params.edit_slot_survives = editSlotSurvives;
       this.logHashlineRegistrationCarrier("tool_call", sessionId, editSlotSurvives);
