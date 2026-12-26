@@ -387,10 +387,15 @@ mod tests {
     use super::*;
 
     fn request(params: Value) -> RawRequest {
-        serde_json::from_value(serde_json::json!({
-            "id": "output", "command": "read", "params": params,
-        }))
-        .unwrap()
+        // On the wire the parameters stand beside "command", so a request built
+        // from JSON would take a nested "params" for one more parameter.
+        RawRequest {
+            id: "output".to_string(),
+            command: "read".to_string(),
+            lsp_hints: None,
+            session_id: None,
+            params,
+        }
     }
 
     /// The reply data for a text file, from the whole text and a list of all
