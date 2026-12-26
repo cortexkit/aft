@@ -220,12 +220,60 @@ fn accepted_part(schema: &Schema, mut value: Value) -> (ConfigView, Vec<String>)
             },
             Err(refusal) => refusal.path,
         };
-        if !leave_out(&mut value, &refused, &mut left_out) {
-            break;
+        if repair_deny_list(&mut value, &refused) {
+            continue;
+        }
+        let names = refused_variables(&value, &refused);
+        let pieces = if names.is_empty() {
+            vec![refused]
+        } else {
+            names
+        };
+        for piece in &pieces {
+            if !leave_out(&mut value, piece, &mut left_out) {
+                return whole_file_left_out(schema, left_out);
+            }
         }
     }
+    whole_file_left_out(schema, left_out)
+}
+
+fn whole_file_left_out(schema: &Schema, mut left_out: Vec<String>) -> (ConfigView, Vec<String>) {
     left_out.push("/".into());
     (standard(schema, "").view, left_out)
+}
+
+/// A list of closed paths that was written as one path keeps that path closed.
+fn repair_deny_list(value: &mut Value, refused: &str) -> bool {
+    if !refused.ends_with("/sandbox/read_deny") && !refused.ends_with("/sandbox/write_deny") {
+        return false;
+    }
+    match value.pointer_mut(refused) {
+        Some(list @ Value::String(_)) => {
+            *list = json!([list.take()]);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The variables that AFT refuses, when it refused the map of variables as a
+/// whole. A command can depend on the others.
+fn refused_variables(value: &Value, refused: &str) -> Vec<String> {
+    let Some(variables) = (refused == "/bash/env")
+        .then(|| value.pointer(refused)?.as_object())
+        .flatten()
+    else {
+        return Vec::new();
+    };
+    variables
+        .iter()
+        .filter(|(name, content)| {
+            let one = serde_json::Map::from_iter([((*name).clone(), (*content).clone())]);
+            validate_user(&json!({"bash": {"env": one}})).is_err()
+        })
+        .map(|(name, _)| format!("{refused}/{}", review::pointer_segment(name)))
+        .collect()
 }
 
 /// The top-level setting without which AFT accepts the rest, for a
@@ -310,6 +358,21 @@ fn tighten(value: &mut Value, refused: &str) {
     };
     let group = path.split('/').nth(1).unwrap_or_default();
     let whole = path.is_empty();
+    // A coding app's own block may only override the access outside the project.
+    // The other limits are set for all. The block could loosen two of them again,
+    // so its own part of those goes away.
+    let mut block = block;
+    if !block.is_empty() && group != "file_access" && group != "restrict_to_project_root" {
+        if !matches!(group, "sandbox" | "remote_exec" | "github") {
+            return;
+        }
+        if group != "sandbox" {
+            if let Some(fields) = value.pointer_mut(&block).and_then(Value::as_object_mut) {
+                fields.remove(group);
+            }
+        }
+        block.clear();
+    }
     let Some(fields) = value.pointer_mut(&block).and_then(Value::as_object_mut) else {
         return;
     };

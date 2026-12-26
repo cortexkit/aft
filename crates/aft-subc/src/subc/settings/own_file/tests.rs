@@ -93,12 +93,25 @@ fn a_refused_limit_counts_as_the_strictest_one() {
         let (config, _) = read(text);
         assert_eq!(config.sandbox.profile, strict, "{text}");
     }
+    // The other settings survive a limit that is wrong in a coding app's block.
+    let (config, notice) = read(
+        r#"{"format_on_edit": true, "harnesses": {"runner": {"sandbox": {"read_deny": [5]}, "format_on_edit": true}}}"#,
+    );
+    assert_eq!(config.sandbox.profile, strict);
+    assert!(config.format_on_edit, "{notice}");
+    assert!(
+        notice.contains(": harnesses.runner.sandbox.read_deny.0."),
+        "{notice}"
+    );
     let (config, _) = read(r#"{"file_access": {"outside_project": "never"}}"#);
     assert_eq!(
         config.file_access.outside_project,
         crate::config::OutsideProject::Refuse,
         "a refused word opened the computer"
     );
+    // A closed path stays closed when it isn't written as a list.
+    let (config, _) = read(r#"{"my_note": 1, "sandbox": {"read_deny": "/data/private"}}"#);
+    assert_eq!(config.sandbox.read_deny, [PathBuf::from("/data/private")]);
     // A limit that the service accepts stays as the person set it.
     let (config, _) = read(r#"{"my_note": 1, "sandbox": {"profile": {"head": "credentials"}}}"#);
     assert_eq!(config.sandbox.profile.head, SandboxMode::Credentials);
@@ -254,7 +267,7 @@ async fn aft_starts_with_a_file_that_the_service_refuses() {
 /// variable that would load code into every program.
 #[tokio::test]
 async fn a_value_that_only_aft_refuses_leaves_the_rest_in_force() {
-    let text = r#"{"format_on_edit": true, "sandbox": {"profile": {"head": "standard"}}, "bash": {"env": {"NODE_OPTIONS": "--require ./x.js"}}}"#;
+    let text = r#"{"format_on_edit": true, "sandbox": {"profile": {"head": "standard"}}, "bash": {"env": {"NODE_OPTIONS": "--require ./x.js", "EXAMPLE_FLAG": "1"}}}"#;
     let (_dir, path) = file(text);
     let schema = schema();
     let served =
@@ -267,7 +280,12 @@ async fn a_value_that_only_aft_refuses_leaves_the_rest_in_force() {
         ctx.config_unpinned().sandbox.profile.head,
         crate::config::SandboxMode::Standard
     );
-    assert!(health(&session).unwrap().contains("bash.env"));
+    let env = &ctx.config_unpinned().bash.env;
+    assert_eq!(env.get("EXAMPLE_FLAG").map(String::as_str), Some("1"));
+    assert!(!env.contains_key("NODE_OPTIONS"));
+    assert!(health(&session)
+        .unwrap()
+        .contains(": bash.env.NODE_OPTIONS."));
     assert_eq!(asked[..2], ["config.declare", "config.get"]);
 }
 
