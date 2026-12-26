@@ -70,13 +70,27 @@ async fn starts(registration_channel: bool, case: &Case) {
     let consumer = SubcConsumer::connect_local(&daemon.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
-    wait_for_aft_ready(&consumer).await;
+    let logs = || fixture_logs(&home.join("logs"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !consumer
+        .catalog_list()
+        .await
+        .unwrap()
+        .modules
+        .iter()
+        .any(|module| module.is_running() && module.module_id == "aft" && module.ready)
+    {
+        if Instant::now() >= deadline {
+            let health = consumer.supervisor_health_probe("aft").await;
+            panic!("AFT isn't ready: {health:?}\n{}", logs());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // The service says that protection is off, and refuses the unchanged file.
     assert!(!consumer.config_modules().await.unwrap().stamped);
     (case.check)(&std::fs::read_to_string(&file).unwrap(), case.file);
     let health = consumer.supervisor_health_probe("aft").await.unwrap();
-    let logs = || fixture_logs(&home.join("logs"));
     let metrics = health.metrics.clone().unwrap();
     assert_eq!(
         metrics["memory_profile"]["value"],
