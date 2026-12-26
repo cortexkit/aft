@@ -996,9 +996,9 @@ fn project_control_mode(
     force_restrict: bool,
     worker: bool,
 ) -> Option<SandboxMode> {
-    // The caller of a confined request isn't the person's own agent: a
-    // connected app or an agent on another computer. The person's level for
-    // workers doesn't apply to it.
+    // A confined request comes from a connected app, an agent on another
+    // computer or a worker that may not leave its checkout. The person's
+    // sandbox level for workers must not relax it.
     if force_restrict {
         return Some(SandboxMode::Strict);
     }
