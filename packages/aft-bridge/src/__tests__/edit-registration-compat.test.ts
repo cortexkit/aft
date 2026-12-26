@@ -1,6 +1,6 @@
 /// <reference path="../bun-test.d.ts" />
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -124,7 +124,8 @@ function createCurrentProgram(): ProgramModel {
 let workDir: string;
 
 beforeEach(() => {
-  workDir = mkdtempSync(join(tmpdir(), "aft-edit-compat-"));
+  // The pool names a project by its real path; macOS's temporary folder is a link.
+  workDir = realpathSync(mkdtempSync(join(tmpdir(), "aft-edit-compat-")));
 });
 
 afterEach(() => {
