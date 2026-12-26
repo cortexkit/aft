@@ -197,7 +197,7 @@ async fn shells_v1_last_watch_stops_collection_and_reopens_with_current_first_fr
     queued.await.unwrap();
     assert_eq!(settled_calls(&service).await, before_close);
     assert!(service.subscriptions.lock().await.is_empty());
-    let cached_key = service.db_facts.read().await.key.clone();
+    let cached_key = lock_facts(&service.db_facts).key.clone();
     assert!(cached_key.is_some());
 
     replace_command(&ctx, &task, "printf while-idle");
@@ -209,7 +209,7 @@ async fn shells_v1_last_watch_stops_collection_and_reopens_with_current_first_fr
         "metadata and timer wakes collected without a viewer"
     );
     assert!(
-        service.db_facts.read().await.key == cached_key,
+        lock_facts(&service.db_facts).key == cached_key,
         "idle service discarded its warm facts"
     );
 

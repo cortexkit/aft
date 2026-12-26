@@ -326,6 +326,9 @@ mod legacy;
 
 #[path = "runtime_idle_tests.rs"]
 mod idle;
+
+#[path = "runtime_cost_tests.rs"]
+mod cost;
 #[cfg(target_os = "linux")]
 #[path = "running_samples_tests.rs"]
 mod running_samples;

@@ -180,9 +180,13 @@ pub(in crate::subc) struct Service {
     executor: Arc<Executor>,
     state: RwLock<state::State>,
     sources: RwLock<HashMap<String, ShellReader>>,
-    db_facts: RwLock<DbFacts>,
+    /// What the last collection read, for the next one to reuse. Only the
+    /// blocking job of the refresh that holds `refresh_gate` takes it out, and
+    /// it puts it back before the gate opens, so this large cache moves from
+    /// job to job and is never copied.
+    db_facts: Arc<std::sync::Mutex<DbFacts>>,
     changed: watch::Sender<u64>,
-    refresh_gate: Mutex<()>,
+    refresh_gate: Arc<Mutex<()>>,
     subscriptions: Mutex<HashMap<(RouteChannel, u64), Subscription>>,
     /// Counts the subscriptions above for every project's watchdog pass. The
     /// service's own metadata subscription is not a viewer.
@@ -195,6 +199,15 @@ pub(in crate::subc) struct Service {
     driver_done: CancellationToken,
     #[cfg(test)]
     fixed_revisions: Option<(u64, u64)>,
+    /// Runs in the next refresh's blocking job, between collecting and storing.
+    #[cfg(test)]
+    after_collect: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+fn lock_facts(facts: &std::sync::Mutex<DbFacts>) -> std::sync::MutexGuard<'_, DbFacts> {
+    facts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn now() -> u64 {
@@ -228,9 +241,9 @@ impl Service {
             executor,
             state: RwLock::new(state::State::new(blake3::hash(&epoch).to_hex().to_string())),
             sources: RwLock::new(HashMap::new()),
-            db_facts: RwLock::new(DbFacts::default()),
+            db_facts: Arc::default(),
             changed: watch::channel(0).0,
-            refresh_gate: Mutex::new(()),
+            refresh_gate: Arc::default(),
             subscriptions: Mutex::new(HashMap::new()),
             viewers: Arc::default(),
             draining: AtomicBool::new(false),
@@ -241,6 +254,8 @@ impl Service {
             driver_done: CancellationToken::new(),
             #[cfg(test)]
             fixed_revisions,
+            #[cfg(test)]
+            after_collect: std::sync::Mutex::new(None),
         });
         let weak = Arc::downgrade(&service);
         let stop = service.stop.clone();
@@ -318,7 +333,7 @@ impl Service {
             }
         };
         mark("refresh_gate");
-        let _refresh = self.refresh_gate.lock().await;
+        let gate = Arc::clone(&self.refresh_gate).lock_owned().await;
         // A viewer may leave while a background refresh waits for a direct
         // request's refresh. Recheck after acquiring the collection gate so
         // queued background work cannot restart collection without a viewer.
@@ -328,12 +343,13 @@ impl Service {
         let executor = self.executor.clone();
         mark("refresh_db_slot");
         let db = self.app.db();
-        mark("refresh_facts_read");
-        let previous = self.db_facts.read().await.clone();
+        let cache = Arc::clone(&self.db_facts);
         #[cfg(test)]
         self.collect_calls.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         let fixed_revisions = self.fixed_revisions;
+        #[cfg(test)]
+        let after_collect = self.after_collect.lock().unwrap().take();
         mark("refresh_collect");
         let viewers = Arc::clone(&self.viewers);
         let collected = tokio::task::spawn_blocking(move || {
@@ -342,27 +358,45 @@ impl Service {
             for ctx in executor.actor_contexts() {
                 ctx.bash_background().share_shell_viewers(&viewers);
             }
+            // If this job panics, the empty cache it leaves makes the next
+            // refresh read everything again.
+            let previous = std::mem::take(&mut *lock_facts(&cache));
+            #[cfg(not(test))]
+            let mut collected = collect(&executor, db.as_deref(), sampling, previous);
             #[cfg(test)]
-            if let Some((revision, generation)) = fixed_revisions {
-                return collect_with_revisions(
+            let mut collected = match fixed_revisions {
+                Some((revision, generation)) => collect_with_revisions(
                     &executor,
                     db.as_deref(),
                     sampling,
                     previous,
                     revision,
                     generation,
-                );
+                ),
+                None => collect(&executor, db.as_deref(), sampling, previous),
+            };
+            #[cfg(test)]
+            if let Some(hook) = after_collect {
+                hook();
             }
-            collect(&executor, db.as_deref(), sampling, previous)
+            let mut facts = std::mem::take(&mut collected.db);
+            facts.unpublished |= collected.rows_refreshed;
+            *lock_facts(&cache) = facts;
+            // A caller that stops waiting drops its refresh but not this job.
+            // Handing the gate back with the result keeps the next refresh
+            // from starting before this job has returned the cache.
+            (gate, collected)
         })
         .await;
-        let Ok(mut collected) = collected else {
+        let Ok((_refresh, mut collected)) = collected else {
             return;
         };
-        mark("refresh_facts_write");
-        *self.db_facts.write().await = collected.db;
         mark("refresh_state_write");
         let mut state = self.state.write().await;
+        mark("refresh_sources_write");
+        let mut sources = self.sources.write().await;
+        // Nothing below waits, so a dropped refresh has published either all
+        // of this or none of it.
         mark("refresh_publish");
         for root in &mut collected.status.roots {
             if root.lsp.is_none() {
@@ -377,9 +411,8 @@ impl Service {
         let before = state.sequence;
         if collected.rows_refreshed && collected.db_available {
             state.replace(collected.rows, collected.status);
-            mark("refresh_sources_write");
-            *self.sources.write().await = collected.sources;
-            mark("refresh_publish");
+            *sources = collected.sources;
+            lock_facts(&self.db_facts).unpublished = false;
         } else {
             state.update_status(collected.status);
         }
@@ -1126,9 +1159,14 @@ fn readiness(value: &Value) -> Readiness {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct DbFacts {
     key: Option<FactsKey>,
+    /// The last rows collected with these facts were not published: their
+    /// refresh was dropped, or the database became busy halfway. The keys in
+    /// here then describe rows nobody has seen, so the next collection must
+    /// not take equal keys to mean that nothing changed.
+    unpublished: bool,
     root_agents: BTreeMap<String, Vec<String>>,
     truncated_roots: std::collections::BTreeSet<String>,
     holders: HashMap<ScopeKey, GrantHolder>,
@@ -1291,6 +1329,7 @@ fn read_db_facts(
         facts.saved = std::mem::take(&mut previous.saved);
         facts.saved_key = previous.saved_key;
         facts.samples = previous.samples;
+        facts.unpublished = previous.unpublished;
         (facts, true)
     } else {
         (previous, false)
@@ -1420,7 +1459,7 @@ fn collect_with_revisions(
         roots: bound_roots.clone(),
         db_identity: db.map(|db| std::ptr::from_ref(db) as usize),
     };
-    let mut dirty = previous.key.as_ref() != Some(&key);
+    let mut dirty = previous.unpublished || previous.key.as_ref() != Some(&key);
     let mut facts = previous;
     let mut db_available = true;
     if let Some(db) = db {
@@ -1468,7 +1507,7 @@ fn collect_with_revisions(
     }
     if observe {
         let observed_at = now();
-        for saved in facts.saved.iter().cloned() {
+        for saved in &facts.saved {
             if sources.contains_key(&saved.task_id) {
                 continue;
             }

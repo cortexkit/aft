@@ -152,7 +152,7 @@ impl BgTask {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 #[doc(hidden)]
 pub struct ShellSnapshotCache {
     live: HashMap<String, (Vec<u8>, OutputKey, ShellSnapshot)>,
@@ -200,7 +200,9 @@ fn saved_stamps(paths: &TaskPaths, mode: &BgMode) -> Vec<Option<FileStamp>> {
 #[doc(hidden)]
 pub struct ShellReader {
     live: Option<BgTaskRegistry>,
-    metadata: PersistedTask,
+    /// Shared by the reader's copies, so that a cached reader can be handed
+    /// out and dropped again without copying the task's record.
+    metadata: Arc<PersistedTask>,
     paths: TaskPaths,
     order: Arc<DbWriteOrder>,
     format_scans: Arc<Mutex<HashMap<TaskArtifact, FormatScan>>>,
@@ -211,15 +213,15 @@ pub struct ShellReader {
 impl ShellReader {
     #[doc(hidden)]
     pub fn persisted_cached(
-        row: BashTaskRow,
+        row: &BashTaskRow,
         cache: &mut ShellSnapshotCache,
     ) -> Option<(ShellSnapshot, Self)> {
         if let Some((saved, stamps, snapshot, reader)) = cache.saved.get(&row.task_id) {
-            if saved == &row && *stamps == saved_stamps(&reader.paths, &reader.metadata.mode) {
+            if saved == row && *stamps == saved_stamps(&reader.paths, &reader.metadata.mode) {
                 return Some((snapshot.clone(), reader.clone()));
             }
         }
-        let (snapshot, reader, stamps) = Self::persisted_observed(row.clone())?;
+        let (snapshot, reader, stamps) = Self::persisted_observed(row)?;
         // A running process can disappear without writing an exit marker. Its
         // liveness still needs the recovery checks on every observation.
         if snapshot.metadata.is_terminal()
@@ -227,7 +229,7 @@ impl ShellReader {
         {
             cache.saved.insert(
                 row.task_id.clone(),
-                (row, stamps, snapshot.clone(), reader.clone()),
+                (row.clone(), stamps, snapshot.clone(), reader.clone()),
             );
         } else {
             cache.saved.remove(&row.task_id);
@@ -267,11 +269,11 @@ impl ShellReader {
     // this crate calls it directly, so plain test builds leave it unused.
     #[cfg(feature = "test-support")]
     pub(crate) fn persisted(row: BashTaskRow) -> Option<(ShellSnapshot, Self)> {
-        Self::persisted_observed(row).map(|(snapshot, reader, _)| (snapshot, reader))
+        Self::persisted_observed(&row).map(|(snapshot, reader, _)| (snapshot, reader))
     }
 
     fn persisted_observed(
-        row: BashTaskRow,
+        row: &BashTaskRow,
     ) -> Option<(ShellSnapshot, Self, Vec<Option<FileStamp>>)> {
         let output = Path::new(row.stdout_path.as_deref()?);
         let parent = output.parent()?;
@@ -332,7 +334,7 @@ impl ShellReader {
         let reader = Self {
             live: None,
             order: DbWriteOrder::for_task(&metadata.session_id, &metadata.task_id),
-            metadata: metadata.clone(),
+            metadata: Arc::new(metadata.clone()),
             paths: task.paths,
             format_scans: Default::default(),
             stop: None,
@@ -581,7 +583,7 @@ impl BgTaskRegistry {
         let state = task.lock_state().ok()?;
         Some(ShellReader {
             live: Some(self.clone()),
-            metadata: state.metadata.clone(),
+            metadata: Arc::new(state.metadata.clone()),
             paths: task.paths.clone(),
             order: task.db_write_order.clone(),
             format_scans: Default::default(),
