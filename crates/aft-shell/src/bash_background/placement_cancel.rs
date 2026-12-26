@@ -273,29 +273,46 @@ async fn remote_admission_restart_uses_the_saved_deadline() {
     original.dual_write_task(&paths, &saved);
     drop(original);
 
-    clock.advance(ADMISSION_WAIT - Duration::from_millis(1));
+    // The limit passed while AFT was off. An attach must confirm that the job
+    // is still in placement, not give it a new interval or cancel it blindly.
+    clock.advance(ADMISSION_WAIT + Duration::from_millis(1));
     let restarted = registry();
     restarted.replay_session(dir.path(), "session").unwrap();
-    daemon.wait_for_requests("exec.attach", 1).await;
-    let task = restarted.task(&task_id).unwrap();
-    let replayed = read_task(&paths.json).unwrap().remote.unwrap();
-    assert_eq!(replayed.admission_deadline_ms, Some(deadline));
-    assert_no_admission_cancel(&daemon, &task).await;
-    clock.advance(Duration::from_millis(1));
     let done = tokio::time::timeout(Duration::from_secs(3), terminal(&restarted, &task_id))
         .await
         .expect("restarting AFT must not restart the admission wait");
     assert_eq!(done.info.status, BgTaskStatus::Failed);
     assert!(done.output_preview.contains(ADMISSION_EXPIRED), "{done:?}");
-    assert_eq!(cancel_requests(&daemon).len(), 1);
+    assert_eq!(
+        read_task(&paths.json)
+            .unwrap()
+            .remote
+            .unwrap()
+            .admission_deadline_ms,
+        Some(deadline)
+    );
+    let order: Vec<_> = daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, body)| match body["method"].as_str() {
+            Some("exec.attach") => Some("exec.attach"),
+            Some("exec.cancel") => Some("exec.cancel"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["exec.attach", "exec.cancel"],
+        "inspect the saved job before cancelling it"
+    );
     assert!(exec_runs(&daemon).is_empty(), "replay must not resubmit");
     remote_worker_exited(&task_id).await;
 }
 
-/// AFT starts after a queued job's admission time has passed, so its worker
-/// connects only to cancel the job and read its result. The runner answers the
-/// first attach with an error. After the worker reports the unknown outcome it
-/// must go on following the job and record the real one.
+/// A failed first attach does not show that the job is still in the queue.
+/// Follow the same job without either cancelling or renewing its queue wait.
 #[tokio::test]
 async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed() {
     use crate::exec_remote::wire_fixture::{outage_daemon_with_replay, OutageReplay};
@@ -320,11 +337,17 @@ async fn remote_admission_expired_at_restart_follows_a_job_whose_attach_failed()
     clock.advance(ADMISSION_WAIT + Duration::from_secs(60));
 
     let restarted = registry();
+    let mut pauses = clock.control_pauses();
     restarted.replay_session(dir.path(), "session").unwrap();
+    let backoff = tokio::select! {
+        pause = pauses.wait_for(|delay| !delay.is_zero()) => *pause.unwrap(),
+        () = daemon.wait_for_requests("exec.cancel", 1) => panic!("a failed attach does not authorize cancellation"),
+    };
+    clock.advance(backoff);
     remote_worker_exited(&task_id).await;
     assert!(
-        !daemon.methods("exec.cancel").is_empty(),
-        "the job's admission time must have expired"
+        daemon.methods("exec.cancel").is_empty(),
+        "no attach reported that the job was still waiting"
     );
     let saved = read_task(&paths.json).unwrap();
     assert_eq!(saved.status, BgTaskStatus::Completed);

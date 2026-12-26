@@ -1350,7 +1350,7 @@ fn runner_notices_optional_member_fallback_accepts_plain_active_reply() {
         assert!(first.request["params"]["dedupe_key"].is_string());
         assert_eq!(
             first.request["params"]["expires_at_ms"],
-            task.finished + MAX_AGE_MS
+            task.finished + MAX_ACCOUNT_AGE_MS
         );
         let fallback = capture.receiver.try_recv().unwrap();
         let mut expected = first.request;
@@ -1384,21 +1384,17 @@ fn runner_notices_optional_member_fallback_accepts_plain_active_reply() {
 }
 
 #[test]
-fn runner_notices_completion_expiry_uses_finish_or_start_and_saturates() {
+fn runner_notices_completion_wire_expiry_uses_offer_time_and_saturates() {
     let policy = crate::bash_background::persistence::RunnerNoticePolicy {
         dedupe: true,
         reminder_interval_ms: 600_000,
     };
-    for (finished, expected) in [
-        (Some(500), 500 + MAX_AGE_MS),
-        (None, 100 + MAX_AGE_MS),
-        (Some(u64::MAX - 1), u64::MAX),
-    ] {
+    for (offered_at, expected) in [(500, 500 + MAX_ACCOUNT_AGE_MS), (u64::MAX - 1, u64::MAX)] {
         let request = task_request(
             request("notice".into(), "completion".into(), true, true),
             "bash-1",
             100,
-            finished,
+            offered_at,
             None,
             policy,
         );
@@ -1410,7 +1406,42 @@ fn runner_notices_completion_expiry_uses_finish_or_start_and_saturates() {
 }
 
 #[test]
-fn runner_notices_expired_and_superseded_completions_settle_without_resend() {
+fn runner_notices_only_count_reachable_awake_time_and_keep_account_refusals_longer() {
+    let hours = |hours| Duration::from_secs(hours * 60 * 60);
+    let mut window = CompletionWindow::default();
+    assert_eq!(window.observe(hours(0), &Outcome::Pending), Some(hours(24)));
+    assert_eq!(window.observe(hours(3), &Outcome::Pending), Some(hours(21)));
+    assert_eq!(
+        window.observe(hours(4), &retry(FailureClass::Connect, "offline")),
+        None
+    );
+    assert_eq!(
+        window.observe(hours(70), &Outcome::Pending),
+        Some(hours(21))
+    );
+    let account = Outcome::NotDelivered(ROUTING_REFUSED.into());
+    assert_eq!(window.observe(hours(71), &account), Some(hours(168)));
+    assert_eq!(window.observe(hours(110), &account), Some(hours(129)));
+    assert_eq!(window.observe(hours(239), &account), Some(Duration::ZERO));
+    assert_eq!(
+        window.observe(hours(240), &Outcome::Pending),
+        Some(hours(21))
+    );
+}
+
+#[test]
+fn runner_notices_account_retries_get_unique_ids_after_the_saved_generation_saturates() {
+    let request = SendRequest::new("complete", "aft:bash:task:254");
+    let first = next_notice_send(request, "aft:bash:task", 254, 1);
+    assert_eq!(first.send_id, "aft:bash:task:255");
+    let second = next_notice_send(first, "aft:bash:task", 255, 1);
+    assert_eq!(second.send_id, "aft:bash:task:255:1");
+    let third = next_notice_send(second, "aft:bash:task", 255, 1);
+    assert_eq!(third.send_id, "aft:bash:task:255:2");
+}
+
+#[test]
+fn runner_notices_renews_a_wire_expired_send_but_never_a_superseded_send() {
     for (index, state) in ["expired", "superseded"].into_iter().enumerate() {
         for (mode, following) in [false, true].into_iter().enumerate() {
             let task = Completion::new(&format!("bash-00000000003{index:03x}{mode:02x}"), 0);
@@ -1429,13 +1460,34 @@ fn runner_notices_expired_and_superseded_completions_settle_without_resend() {
             let first = capture.receiver.try_recv().unwrap();
             assert_eq!(
                 first.request["params"]["expires_at_ms"],
-                task.finished + MAX_AGE_MS
+                task.finished + MAX_ACCOUNT_AGE_MS
             );
             if following {
                 assert!(matches!(next, Next::Retry(delay) if delay == Duration::from_secs(5)));
                 assert!(!task.delivered());
                 next = advance_notice(&scheduler, &clock, &mut due, Duration::from_secs(5));
                 assert_sample_followup(&capture.receiver.try_recv().unwrap(), &first, true, state);
+            }
+            if state == "expired" {
+                let Next::Retry(delay) = next else {
+                    panic!("the wire expiry did not spend the local budget");
+                };
+                assert!(!task.delivered());
+                assert!(matches!(
+                    advance_notice(&scheduler, &clock, &mut due, delay),
+                    Next::Done
+                ));
+                let fresh = capture.receiver.try_recv().unwrap();
+                assert_eq!(
+                    fresh.request["params"]["send_id"],
+                    format!("aft:bash:{}:2", task.task)
+                );
+                assert!(
+                    fresh.request["params"]["expires_at_ms"].as_u64().unwrap()
+                        >= task.finished + MAX_ACCOUNT_AGE_MS
+                );
+                assert!(task.delivered());
+                continue;
             }
             assert!(matches!(next, Next::Done), "{state}");
             assert!(task.delivered(), "{state}");
@@ -1753,13 +1805,26 @@ impl Completion {
     }
 
     fn offer(&self, scheduler: &Scheduler, now: Arc<AtomicU64>) {
-        assert!(offer(
+        let awake = now.clone();
+        self.offer_with_awake(scheduler, now, move || {
+            Duration::from_millis(awake.load(Ordering::Relaxed))
+        });
+    }
+
+    fn offer_with_awake(
+        &self,
+        scheduler: &Scheduler,
+        now: Arc<AtomicU64>,
+        awake: impl Fn() -> Duration + Send + 'static,
+    ) {
+        assert!(offer_with_clock(
             scheduler,
             self.registry.clone(),
             self.frame(),
             PathBuf::new(),
             false,
-            move || now.load(Ordering::Relaxed)
+            move || now.load(Ordering::Relaxed),
+            awake,
         ));
     }
 
@@ -2369,14 +2434,18 @@ fn runner_notices_pending_check_not_delivered_sends_exactly_one_new_generation()
 }
 
 #[test]
-fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
+fn runner_notices_pending_stays_durable_until_24_reachable_hours_and_checks_at_limit() {
     let task = Completion::new("bash-00000000000f0020", 0);
     let capture = test_endpoint::capture(&task.task, false);
     capture.send_status(true);
     capture.reply(SendReply::new("pending"));
     let scheduler = Scheduler::default();
     let clock = Arc::new(AtomicU64::new(task.finished));
-    task.offer(&scheduler, clock.clone());
+    let awake = Arc::new(AtomicU64::new(0));
+    task.offer_with_awake(&scheduler, clock.clone(), {
+        let awake = awake.clone();
+        move || Duration::from_millis(awake.load(Ordering::Relaxed))
+    });
     let before = PENDING_UNRESOLVED.load(Ordering::Relaxed);
     let mut due = std::time::Instant::now();
     let mut next = step(&scheduler, due);
@@ -2384,11 +2453,13 @@ fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
         capture.receiver.try_recv().unwrap().request["method"],
         "session.send"
     );
+    clock.fetch_add(3 * MAX_AGE_MS, Ordering::Relaxed);
     let mut delays = Vec::new();
     let mut logs = Vec::new();
     while let Next::Retry(delay) = next {
         assert!(!task.delivered());
         delays.push(delay.as_secs());
+        awake.fetch_add(delay.as_millis() as u64, Ordering::Relaxed);
         let (result, lines) = crate::logging::capture_log_lines(|| {
             advance_notice(&scheduler, &clock, &mut due, delay)
         });
@@ -2396,18 +2467,20 @@ fn runner_notices_pending_stays_durable_until_24h_without_new_send() {
         logs.extend(lines);
     }
     assert_eq!(&delays[..4], &[5, 30, 120, 600]);
-    assert_eq!(clock.load(Ordering::Relaxed), task.finished + MAX_AGE_MS);
+    assert_eq!(awake.load(Ordering::Relaxed), MAX_AGE_MS);
     let calls: Vec<_> = capture.receiver.try_iter().collect();
-    assert_eq!(calls.len(), 146);
+    assert_eq!(calls.len(), 147);
     assert!(calls
         .iter()
         .all(|call| call.request["method"] == "session.send_status"
             && call.request["params"]["send_id"] == format!("aft:bash:{}", task.task)));
     assert_eq!(PENDING_UNRESOLVED.load(Ordering::Relaxed) - before, 1);
     assert_eq!(
-        logs,
-        vec![format!(
-            "INFO runner notice task={} session={} send still pending after 24 hours",
+        logs.iter()
+            .filter(|line| line.contains("send still pending"))
+            .collect::<Vec<_>>(),
+        vec![&format!(
+            "INFO runner notice task={} session={} send still pending after 24 reachable hours",
             task.task, task.task
         )]
     );
@@ -2570,24 +2643,22 @@ fn runner_notices_completion_survives_long_outage_and_acks_only_acceptance() {
 }
 
 #[test]
-fn runner_notices_completion_expires_from_finish_even_with_exhausted_old_budget() {
+fn runner_notices_old_completion_gets_a_first_offer_after_an_outage() {
     let task = Completion::new("bash-00000000000b0002", 100);
     let capture = test_endpoint::capture(&task.task, false);
     let scheduler = Scheduler::default();
-    let before = EXPIRED.load(Ordering::Relaxed);
     task.offer(
         &scheduler,
-        Arc::new(AtomicU64::new(task.finished + MAX_AGE_MS)),
+        Arc::new(AtomicU64::new(task.finished + 3 * MAX_AGE_MS)),
     );
     assert!(matches!(
         step(&scheduler, std::time::Instant::now()),
         Next::Done
     ));
     assert!(task.delivered());
-    assert!(EXPIRED.load(Ordering::Relaxed) > before);
-    assert!(
-        capture.receiver.try_recv().is_err(),
-        "expired task must not be sent"
+    assert_eq!(
+        capture.receiver.try_recv().unwrap().request["method"],
+        "session.send"
     );
 }
 
@@ -4070,7 +4141,7 @@ fn runner_notices_optional_members_are_gated_and_task_choice_is_frozen() {
             "notice":true,"delivery":["tool_result","steer"]});
         // A new send can use a capability that the first reminder could not confirm.
         expected["dedupe_key"] = json!(format!("aft:bash-task:{}", task.task));
-        expected["expires_at_ms"] = json!(task.finished + MAX_AGE_MS);
+        expected["expires_at_ms"] = json!(task.finished + MAX_ACCOUNT_AGE_MS);
         assert_eq!(
             completion.request,
             json!({"method":"session.send","params":expected})

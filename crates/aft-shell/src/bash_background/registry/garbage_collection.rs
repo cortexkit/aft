@@ -256,8 +256,9 @@ fn gc_harness_stores(base: &Path) -> Vec<PathBuf> {
     roots
 }
 
-fn abandoned_completion(metadata: &PersistedTask, now_ms: u64) -> bool {
-    metadata.status.is_terminal()
+fn abandoned_completion(metadata: &PersistedTask, now_ms: u64, awake: Duration) -> bool {
+    awake >= aft_base::awake_time::RETURN_GRACE
+        && metadata.status.is_terminal()
         && !metadata.completion_delivered
         && super::super::gc_memo::abandonment_due(metadata.finished_at, now_ms)
 }
@@ -449,6 +450,7 @@ impl BgTaskRegistry {
             SystemTime::now,
             Some(ValidationSlice::EXPLICIT),
             None,
+            aft_base::awake_time::process_elapsed(),
         )
     }
 
@@ -460,7 +462,13 @@ impl BgTaskRegistry {
     ) -> Result<usize, String> {
         let memo =
             super::super::gc_memo::GcMemo::new(canonicalized_path(&storage_dir.join("bash-tasks")));
-        self.gc_persisted(storage_dir, clock, memo.validation_due(now), Some(now))
+        self.gc_persisted(
+            storage_dir,
+            clock,
+            memo.validation_due(now),
+            Some(now),
+            aft_base::awake_time::process_elapsed(),
+        )
     }
 
     #[cfg(test)]
@@ -470,11 +478,28 @@ impl BgTaskRegistry {
         clock: impl FnMut() -> SystemTime,
         validate: bool,
     ) -> Result<usize, String> {
+        self.gc_persisted_with_awake_clock(
+            storage_dir,
+            clock,
+            validate,
+            aft_base::awake_time::RETURN_GRACE,
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn gc_persisted_with_awake_clock(
+        &self,
+        storage_dir: &Path,
+        clock: impl FnMut() -> SystemTime,
+        validate: bool,
+        awake: Duration,
+    ) -> Result<usize, String> {
         self.gc_persisted(
             storage_dir,
             clock,
             validate.then_some(ValidationSlice::EXPLICIT),
             None,
+            awake,
         )
     }
 
@@ -484,6 +509,7 @@ impl BgTaskRegistry {
         mut clock: impl FnMut() -> SystemTime,
         validation: Option<ValidationSlice>,
         scheduled_at: Option<Instant>,
+        awake: Duration,
     ) -> Result<usize, String> {
         let now = clock();
         #[cfg(test)]
@@ -825,7 +851,7 @@ impl BgTaskRegistry {
                             }
                         }
                     }
-                    let abandoned = abandoned_completion(&metadata, now_ms);
+                    let abandoned = abandoned_completion(&metadata, now_ms, awake);
                     if !metadata.status.is_terminal()
                         || (!metadata.completion_delivered && !abandoned)
                     {

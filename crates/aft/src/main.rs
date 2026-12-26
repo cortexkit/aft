@@ -363,6 +363,7 @@ mod local_secret_helper_dispatch_tests {
 const ENTRY_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> std::process::ExitCode {
+    aft_base::awake_time::mark_process_start();
     #[cfg(windows)]
     clear_stdio_inheritance();
     // Run everything on a thread with an explicit stack size, so every platform

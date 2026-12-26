@@ -60,7 +60,7 @@ pub mod consent {
     }
 
     pub mod expiry {
-        pub use super::super::super::consent::expiry::{start, touch, Sweep, IDLE_MS};
+        pub use super::super::super::consent::expiry::{start, touch, Sweep, SweepTime, IDLE_MS};
     }
 
     pub mod sandbox_escape {

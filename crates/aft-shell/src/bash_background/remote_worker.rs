@@ -552,6 +552,14 @@ fn run(
             .state
             .lock()
             .is_ok_and(|state| terminal_proof::record_cancel_job(&state.metadata).is_some());
+        let replayed_job = if fresh {
+            None
+        } else {
+            task.state
+                .lock()
+                .ok()
+                .and_then(|state| state.metadata.remote.as_ref()?.job_id)
+        };
         let result = runtime.as_ref().map_err(|e| e.to_string()).and_then(|rt| {
             rt.block_on(on_heap(|| async {
                 let follow_job = on_heap(|| async {
@@ -566,7 +574,7 @@ fn run(
                         biased;
                         result = on_heap(|| registry.run_remote_task(task.clone(), initial, timings, &mut active)) => WorkerEnd::Runner(result),
                         deadline = source_cancel::wait_kill_deadline(&task) => WorkerEnd::KillDeadline(deadline),
-                        job_id = admission::wait_admission(&task) => WorkerEnd::AdmissionExpired(job_id),
+                        job_id = admission::wait_admission(&task, replayed_job) => WorkerEnd::AdmissionExpired(job_id),
                     };
                     match result {
                         WorkerEnd::Runner(result) => return result,
