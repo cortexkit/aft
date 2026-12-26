@@ -130,7 +130,11 @@ impl PreparedSpawn {
                 error: LspError::ProjectClosed,
                 ..
             }
-        ) {
+        ) || self
+            .start_signal
+            .as_ref()
+            .is_some_and(|signal| signal.cancelled.load(std::sync::atomic::Ordering::Acquire))
+        {
             return first;
         }
         path.installer
@@ -145,8 +149,8 @@ impl PreparedSpawn {
             }
         }
         // Keep the reservation but give the fallback its own reader identity.
-        // Any receipts already queued by the first reader must not be replayed
-        // against the replacement's documents.
+        // Queued diagnostics and other events from the first process do not
+        // describe the replacement's documents.
         self.instance = ServerInstanceId::next();
         if let Some(signal) = &self.start_signal {
             *signal.fallback_instance.lock() = Some(self.instance);
