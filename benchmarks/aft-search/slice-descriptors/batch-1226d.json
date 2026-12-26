@@ -1,0 +1,9 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "harness-goldens"
+  ],
+  "note": "One Windows repair: the profile folder in the registry's Path is filled in without USERPROFILE. Nothing in search changes."
+}
