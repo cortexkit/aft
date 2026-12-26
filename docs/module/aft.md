@@ -140,7 +140,7 @@ The part after `vault:` is the credential's name in Credential Vault. AFT refuse
 
 ### Use a secret in a command
 
-An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, for `https` requests on the usual port 443, and only to the web address that the secret is meant for. The card stays open for up to a day, also when the command has ended or AFT restarts. If you allow it later, the agent gets a message and can run the command again. The same goes for SSH, Git and `sudo` with a secret from Credential Vault. If AFT couldn't put the value in, the agent sees that in the command's result.
+An agent can use a secret from Credential Vault in a web request without ever seeing it. It writes a placeholder such as `{{ck-secret:weather-api}}` where the key belongs. When the command sends the request, AFT asks you if needed, and puts the real value in on the way out. This works on macOS and Linux, only for `https` requests, and only to the web address that the secret is meant for. A secret can also be meant for a server at another port or at an IP address. The card stays open for up to a day, also when the command has ended or AFT restarts. If you allow it later, the agent gets a message and can run the command again. The same goes for SSH, Git and `sudo` with a secret from Credential Vault. If AFT couldn't put the value in, the agent sees that in the command's result.
 
 If your company inspects encrypted traffic, it can read these keys, too.
 
