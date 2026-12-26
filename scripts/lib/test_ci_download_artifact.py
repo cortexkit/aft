@@ -43,6 +43,7 @@ class ArtifactDownloadTests(unittest.TestCase):
         (self.dest / "unrelated.json").write_text("keep", encoding="ascii")
         self.zip_body = make_zip({"nested/data.txt": b"downloaded"})
         self.lookup_failures = 0
+        self.artifacts = [{"id": 11, "name": NAME, "expired": False, "created_at": "2026-12-26T09:27:04Z"}]
         self.stall = False
         self.stall_started = threading.Event()
         self.release = threading.Event()
@@ -61,7 +62,7 @@ class ArtifactDownloadTests(unittest.TestCase):
                     if parse_qs(url.query) != {"name": [NAME]}:
                         self.send_error(400)
                         return
-                    data = {"artifacts": [{"id": 11, "name": NAME, "expired": False}]}
+                    data = {"artifacts": testcase.artifacts}
                     body = json.dumps(data).encode()
                 elif url.path == "/repos/owner/repo/actions/artifacts/11/zip":
                     self.send_response(302)
@@ -121,6 +122,19 @@ class ArtifactDownloadTests(unittest.TestCase):
         self.assertEqual([auth for _, auth in self.requests], ["Bearer test-token"] * 3 + [None])
         self.assertEqual((self.dest / "nested/data.txt").read_bytes(), b"downloaded")
         self.assertEqual({path.name for path in self.dest.iterdir()}, {"nested", "unrelated.json"})
+
+    def test_the_newest_file_of_a_repeated_job_counts(self):
+        # GitHub's ids don't follow the time: the older file can have the higher one.
+        older = {"id": 12, "name": NAME, "expired": False, "created_at": "2026-12-26T08:39:35Z"}
+        gone = {"id": 13, "name": NAME, "expired": True, "created_at": "2026-12-26T10:00:00Z"}
+        for artifacts in ([*self.artifacts, older, gone], [gone, older, *self.artifacts]):
+            self.artifacts = artifacts
+            download.download_attempt(*self.args, "", 5)
+        self.assertEqual({path for path, _ in self.requests if path.endswith("/zip")},
+                         {"/repos/owner/repo/actions/artifacts/11/zip"})
+        self.artifacts = [gone]
+        with self.assertRaisesRegex(download.DownloadError, "No unexpired artifact"):
+            download.download_attempt(*self.args, "", 5)
 
     def test_corrupt_zip_fails_closed_after_three_attempts(self):
         self.zip_body = b"not a zip file"

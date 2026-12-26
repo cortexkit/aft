@@ -65,10 +65,13 @@ def download_attempt(repo_api, run_id, token, name, dest, zstd_name, seconds):
     deadline = monotonic() + seconds
     query = urlencode({"name": name})
     listing = curl(deadline, "Artifact lookup", f"{repo_api}/actions/runs/{run_id}/artifacts?{query}", token=token)
-    ids = [artifact["id"] for artifact in json.loads(listing)["artifacts"]
-           if artifact["name"] == name and not artifact["expired"]]
-    if len(ids) != 1:
-        raise DownloadError(f"Expected one unexpired artifact named {name!r} in run {run_id}, found {len(ids)}")
+    found = [artifact for artifact in json.loads(listing)["artifacts"]
+             if artifact["name"] == name and not artifact["expired"]]
+    if not found:
+        raise DownloadError(f"No unexpired artifact named {name!r} in run {run_id}")
+    # A repeated job uploads its files again, and GitHub keeps the earlier ones in
+    # the same run. The ids aren't in order of time.
+    artifact_id = max(found, key=lambda artifact: (artifact["created_at"], artifact["id"]))["id"]
 
     # Keep incomplete ZIPs and unverified files off the shared destination.
     # Staging on the same volume lets us publish by rename, not a second copy.
@@ -77,7 +80,7 @@ def download_attempt(repo_api, run_id, token, name, dest, zstd_name, seconds):
         staging = Path(temporary)
         archive = staging / "artifact.zip"
         extracted = staging / "files"
-        blob = curl(deadline, "Artifact ZIP redirect", f"{repo_api}/actions/artifacts/{ids[0]}/zip",
+        blob = curl(deadline, "Artifact ZIP redirect", f"{repo_api}/actions/artifacts/{artifact_id}/zip",
                     "--output", os.devnull, "--write-out", "%{redirect_url}", token=token)
         if not blob:
             raise DownloadError("Artifact ZIP endpoint did not return a download URL")

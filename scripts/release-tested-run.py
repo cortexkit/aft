@@ -31,11 +31,14 @@ import tempfile
 
 WORKFLOW = "release.yml"
 INSTALLER_ASSETS = Path(__file__).with_name("release-installer-assets.py")
-# Files that only check or describe publishing. They aren't part of any program or
-# package, so a fix in them doesn't need a new build and new tests by people. Never
-# add a file that a build reads, or one that prepares what is published.
+# Files that only check or describe publishing, or fetch files between the jobs of
+# a test run. They aren't part of any program or package, so a fix in them doesn't
+# need a new build and new tests by people. Never add a file that a build reads, or
+# one that prepares what is published.
 PUBLISHING_ONLY = {
     "docs/governed-publication.md",
+    "scripts/ci-download-artifact.py",
+    "scripts/lib/test_ci_download_artifact.py",
     "scripts/lib/test_native_release_workflow.py",
     "scripts/lib/test_release_tested_run.py",
     "scripts/release-tested-run.py",
