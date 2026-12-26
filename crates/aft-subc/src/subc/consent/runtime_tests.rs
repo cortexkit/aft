@@ -703,3 +703,37 @@ async fn cingulates_capabilities_are_read_without_the_whole_module_list() {
     daemon.publish(vec![entry("other")]);
     assert!(!consent.supports_card_presence(UNARY_TIMEOUT).await);
 }
+
+#[tokio::test]
+async fn partly_read_capability_is_read_from_cingulates_live_entry() {
+    let entry = |id: &str, provides: Vec<&str>| {
+        json!({"module_id":id, "state":"running", "roles":[], "control_ops":[], "capabilities":{
+            "provides": provides, "requires":[]}})
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("connection.json");
+    let modules = vec![
+        entry("other", vec![sandbox_escape::PARTLY_READ_CAPABILITY]),
+        entry(
+            CINGULATE_MODULE_ID,
+            vec![sandbox_escape::PARTLY_READ_CAPABILITY],
+        ),
+    ];
+    let daemon = aft_base::subc_fake::ListDaemon::start(&path, modules).await;
+    let consumer = subc_client_rs::SubcConsumer::connect(&path, Default::default())
+        .await
+        .unwrap();
+    let transport = Arc::new(SubcConsentTransport::new(path));
+    *transport.consumer.lock().await = Some(Arc::new(consumer));
+    let consent = SharedSubcConsent(transport);
+    assert!(consent.sandbox_escape_partly_read().await);
+
+    // An entry without the capability doesn't enable it, nor another module's.
+    daemon.publish(vec![entry(CINGULATE_MODULE_ID, vec![])]);
+    assert!(!consent.sandbox_escape_partly_read().await);
+    daemon.publish(vec![entry(
+        "other",
+        vec![sandbox_escape::PARTLY_READ_CAPABILITY],
+    )]);
+    assert!(!consent.sandbox_escape_partly_read().await);
+}

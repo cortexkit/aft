@@ -191,6 +191,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             None,
             false,
             Some((&f.ctx, advertised)),
+            false,
         )
         .unwrap() else {
             panic!("the two-choice card must still file")
@@ -220,6 +221,7 @@ async fn sandbox_escape_always_requires_advertisement_analysis_and_a_usable_stor
             None,
             false,
             Some((&f.ctx, true)),
+            false,
         )
         .unwrap() else {
             panic!("the two-choice card must still file")
@@ -261,6 +263,7 @@ async fn sandbox_escape_always_resend_uses_live_member_and_never_rebuilds_after_
             None,
             false,
             Some((&f.ctx, advertised)),
+            false,
         )
         .unwrap()
     };
@@ -327,6 +330,7 @@ fn offer_with_change(
                 None,
                 false,
                 Some((&f.ctx, true)),
+                false,
             )
             .unwrap()
         },
@@ -438,6 +442,7 @@ async fn sandbox_escape_always_offers_nothing_once_its_proof_is_stale() {
         None,
         false,
         Some((&f.ctx, true)),
+        false,
     )
     .unwrap() else {
         panic!("the two-choice card must still file")
@@ -675,6 +680,7 @@ async fn sandbox_escape_always_requires_verified_presence_to_save_or_run() {
             None,
             false,
             Some((&f.ctx, true)),
+            false,
         )
         .unwrap() else {
             panic!("card should file")

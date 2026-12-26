@@ -1,0 +1,234 @@
+{
+  "desktop-get": {
+    "method": "consent.get",
+    "params": {
+      "clientFeatures": [
+        "sandbox-escape-approval"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "result": {
+        "commandNote": "AFT couldn't read every part of this command, so it may use files that aren't shown here.",
+        "createdAtMs": 1800000000000,
+        "default": "decline",
+        "elicitationId": "el_1",
+        "expiresAtMs": 1800000600000,
+        "facts": [],
+        "kind": "sandbox_escape",
+        "lateExecution": "notify_only",
+        "materialDamage": false,
+        "onExpiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          }
+        ],
+        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "sandboxEscape": {
+          "background": true,
+          "call_key": "sample-partly-read",
+          "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+          "cwd": "/example/orchard",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "reason": "Show the inventory report in the example folder.",
+          "shell": "/example/bin/sh"
+        },
+        "scope": {},
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-lark",
+          "headAgentId": "agent-lark",
+          "label": "Lark"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal"
+      }
+    }
+  },
+  "file": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "background": true,
+        "call_key": "sample-partly-read",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "partly_read": true,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "result": {
+        "elicitation_id": "el_1"
+      }
+    }
+  },
+  "phone-get": {
+    "method": "consent.get",
+    "params": {
+      "clientFeatures": [
+        "sandbox-escape-approval"
+      ],
+      "elicitationId": "el_1"
+    },
+    "reply": {
+      "result": {
+        "commandNote": "AFT couldn't read every part of this command, so it may use files that aren't shown here.",
+        "createdAtMs": 1800000000000,
+        "default": "decline",
+        "elicitationId": "el_1",
+        "expiresAtMs": 1800000600000,
+        "facts": [],
+        "kind": "sandbox_escape",
+        "lateExecution": "notify_only",
+        "materialDamage": false,
+        "onExpiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          }
+        ],
+        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "requesterLabel": "reserved:aft",
+        "requesterName": "Agent Foundational Toolkit",
+        "requirePresence": false,
+        "sandboxEscape": {
+          "background": true,
+          "call_key": "sample-partly-read",
+          "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+          "cwd": "/example/orchard",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "reason": "Show the inventory report in the example folder.",
+          "shell": "/example/bin/sh"
+        },
+        "scope": {},
+        "state": "pending",
+        "subject": {
+          "agentId": "agent-lark",
+          "headAgentId": "agent-lark",
+          "label": "Lark"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal"
+      }
+    }
+  },
+  "requester-get": {
+    "method": "consent.get",
+    "params": {
+      "elicitation_id": "el_1"
+    },
+    "reply": {
+      "result": {
+        "created_at_ms": 1800000000000,
+        "default": "decline",
+        "elicitation_id": "el_1",
+        "expires_at_ms": 1800000600000,
+        "facts": [],
+        "kind": "sandbox_escape",
+        "late_execution": "notify_only",
+        "material_damage": false,
+        "on_expiry": "deny",
+        "options": [
+          {
+            "effect": "grant",
+            "id": "run_once",
+            "label": "Run once"
+          },
+          {
+            "effect": "decline",
+            "id": "decline",
+            "label": "Don't run"
+          }
+        ],
+        "prompt": "Runs outside the standard sandbox, with full access to your logins and files.",
+        "requester_label": "reserved:aft",
+        "sandbox_escape": {
+          "background": true,
+          "call_key": "sample-partly-read",
+          "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+          "cwd": "/example/orchard",
+          "escapes_level": "standard",
+          "expires_in_ms": 600000,
+          "partly_read": true,
+          "reason": "Show the inventory report in the example folder.",
+          "shell": "/example/bin/sh"
+        },
+        "scope": {},
+        "state": "pending",
+        "subject": {
+          "agent_id": "agent-lark",
+          "head_agent_id": "agent-lark",
+          "label": "Lark"
+        },
+        "target": {
+          "kind": "sandbox_escape",
+          "label": "Shell command"
+        },
+        "title": "Run one command outside the sandbox?",
+        "urgency": "normal"
+      }
+    }
+  },
+  "with-always-programs-refused": {
+    "method": "consent.request",
+    "params": {
+      "kind": "sandbox_escape",
+      "sandbox_escape": {
+        "always_programs": {
+          "programs": [
+            "/example/bin/inventory",
+            "/example/bin/report"
+          ],
+          "project_root": "/example/orchard"
+        },
+        "background": true,
+        "call_key": "sample-partly-read-always",
+        "command": "  printf '%s\\n' 'Garden inventory'\n\tprintf '%s\\n' 'End of example'  ",
+        "cwd": "/example/orchard",
+        "escapes_level": "standard",
+        "expires_in_ms": 600000,
+        "partly_read": true,
+        "reason": "Show the inventory report in the example folder.",
+        "shell": "/example/bin/sh"
+      }
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "sandbox_escape always_programs cannot be combined with partly_read"
+      }
+    }
+  }
+}

@@ -189,6 +189,58 @@ impl Drop for RestorePart {
     }
 }
 
+/// Whether the scanner's own permission scan says it couldn't read every
+/// part of `command` (`shell` names the shell, or `None` for the tool's own
+/// shell): the report has an unreadable part, a scan limit or the time ended
+/// the scan, or an ask is unreadable (other than a copy-link budget-only ask)
+/// or carries a reason. Runs its own scan and changes no permission asks and
+/// no `shell.scan` report.
+pub fn partly_read_of(
+    command: &str,
+    project: &Path,
+    cwd: &Path,
+    shell: Option<Shell>,
+    time: Duration,
+) -> bool {
+    let Some(syntax) = launch_syntax(shell) else {
+        return true;
+    };
+    let _shares = network_share_scope(project);
+    let project = scan::resolve_on_disk(project);
+    let cwd = scan::resolve_on_disk(cwd);
+    let active = Active::start(project.clone(), Instant::now() + time);
+    let asks = catch_unwind(AssertUnwindSafe(|| {
+        if matches!(syntax, LaunchSyntax::Posix(_))
+            && !crate::agent_child_env::bash_launch_locale_is_safe(None)
+        {
+            return vec![scan::parse_failed_ask(true)];
+        }
+        scan::scan_in_launch_shell(
+            command,
+            &project,
+            &cwd,
+            None,
+            Some(syntax),
+            ExecutableNames::HOST,
+            None,
+            scan::inherited_cdpath(None),
+        )
+    }));
+    DEADLINE.set(None);
+    let asks = match asks {
+        Ok(asks) => asks,
+        Err(payload) if payload.is::<Stopped>() => return true,
+        Err(payload) => resume_unwind(payload),
+    };
+    let Some(collector) = active.finish() else {
+        return true;
+    };
+    let ask_unread = asks
+        .iter()
+        .any(|ask| (ask.unreadable && !ask.copy_budget_only) || ask.reason.is_some());
+    collector.limited || !collector.unreadable.is_empty() || ask_unread
+}
+
 fn note_unreadable_part(text: &str) {
     UNREADABLE_PART.with_borrow_mut(|part| {
         if let Some(part @ None) = part {

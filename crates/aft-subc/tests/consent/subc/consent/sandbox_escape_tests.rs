@@ -29,6 +29,9 @@ mod outside_folder;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/outside_targets.rs"]
 mod outside_targets;
+#[cfg(any(unix, windows))]
+#[path = "sandbox_escape_tests/partly_read.rs"]
+mod partly_read;
 #[cfg(unix)]
 #[path = "sandbox_escape_tests/quick_session.rs"]
 mod quick_session;
@@ -375,6 +378,7 @@ fn request_plan(request_id: &str, command: &str, cwd: &Path) -> (Response, Value
             escapes_level: SandboxMode::Strict,
             background: false,
             reason: "Read this file with the person's login.".into(),
+            partly_read: false,
         }}),
     );
     (response, arguments)
@@ -2780,6 +2784,7 @@ async fn sandbox_escape_card_approved_after_a_restart_runs_with_the_retry_grant(
             None,
             false,
             None,
+            false,
         )
         .unwrap() else {
             panic!("the saved card was not opened");
@@ -3261,6 +3266,7 @@ async fn card_check_saved_escape_card_keeps_its_outer_require_presence() {
             None,
             true,
             None,
+            false,
         )
         .unwrap() else {
             panic!("card should file")
@@ -3448,6 +3454,7 @@ fn sandbox_escape_windows_card_accepts_absolute_windows_paths() {
         background: false,
         reason: "Windows request".into(),
         expires_in_ms: 10_000,
+        partly_read: None,
     };
     assert_eq!(fields.validate(), Ok(()));
     for shell in [
@@ -3533,6 +3540,7 @@ fn sandbox_escape_windows_request_matches_the_sample_of_approvals() {
             escapes_level: "standard".into(),
             background: false,
             reason: "Build the garden report.".into(),
+            partly_read: false,
         };
         let sent = escape::request_params("windows-sandbox", &permission);
         assert_eq!(sent, wanted);

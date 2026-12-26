@@ -313,6 +313,10 @@ pub trait ConsentTransport: Send + Sync {
         Box::pin(async { false })
     }
 
+    fn sandbox_escape_partly_read(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(async { false })
+    }
+
     /// Apply a reply before asynchronous transport cleanup can release or
     /// delay the held call. Simple transports have no separate cleanup phase.
     fn call_with_receipt(&self, call: ConsentCall, receipt: ConsentReceipt) -> ConsentFuture {
@@ -942,6 +946,22 @@ impl ConsentTransport for SharedSubcConsent {
                             caps.provides
                                 .iter()
                                 .any(|claim| claim == sandbox_escape::ALWAYS_CAPABILITY)
+                        })
+                })
+            })
+        })
+    }
+
+    fn sandbox_escape_partly_read(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        let transport = Arc::clone(&self.0);
+        Box::pin(async move {
+            transport.cingulate().await.is_some_and(|listed| {
+                listed.iter().any(|module| {
+                    module.is_running()
+                        && module.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides
+                                .iter()
+                                .any(|claim| claim == sandbox_escape::PARTLY_READ_CAPABILITY)
                         })
                 })
             })
@@ -2896,7 +2916,7 @@ async fn withdraw(call: &HeldCall, prep: &Prepared, elicitation: &str) {
                     call,
                     prep,
                     "consent.request",
-                    prep.request.clone(),
+                    sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await,
                     UNARY_TIMEOUT,
                 ),
             )
@@ -3015,6 +3035,17 @@ pub async fn hold(
     };
     #[cfg(not(unix))]
     let advertised_always = false;
+    let advertised_partly_read = if sandbox_escape::is_escape(&asked) {
+        if let Some(transport) = sandbox_escape::card_transport() {
+            tokio::time::timeout(UNARY_TIMEOUT, transport.sandbox_escape_partly_read())
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let prepared = with_db_handle(call, move |db, ctx| match &asked {
         Permission::File(grant) => prepare(
             db,
@@ -3036,6 +3067,7 @@ pub async fn hold(
             own_holder.as_deref(),
             everyday,
             Some((ctx, advertised_always)),
+            advertised_partly_read,
         ),
         Permission::Shell { .. } => {
             let conn = db.lock().map_err(|error| error.to_string())?;
@@ -3102,15 +3134,10 @@ pub async fn hold(
     // Register before sending: a sibling's folder answer can arrive while
     // Cingulate is still returning this request's elicitation id.
     let live = track_live_coverable(call, &prep);
+    let file_request = sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await;
     let reply = presence::file(
         &*transport,
-        consent_call(
-            call,
-            &prep,
-            "consent.request",
-            prep.request.clone(),
-            UNARY_TIMEOUT,
-        ),
+        consent_call(call, &prep, "consent.request", file_request, UNARY_TIMEOUT),
     )
     .await;
     let elicitation = match reply {
@@ -3865,12 +3892,10 @@ async fn reconcile_scope_answer(
         timeout: UNARY_TIMEOUT,
     };
     if resend || elicitation.is_none() {
-        let id = presence::file(
-            &*transport,
-            method_call("consent.request", prep.request.clone()),
-        )
-        .await
-        .ok()?;
+        let request = sandbox_escape::wire_request(prep.request.clone(), transport.as_ref()).await;
+        let id = presence::file(&*transport, method_call("consent.request", request))
+            .await
+            .ok()?;
         let key = prep.key.clone();
         let call_key = prep.call_key.clone();
         let saved_id = id.clone();

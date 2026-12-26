@@ -1,0 +1,1 @@
+- A permission card for a command outside the sandbox now says when AFT couldn't read every part of the command.

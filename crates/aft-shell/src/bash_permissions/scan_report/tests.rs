@@ -484,3 +484,73 @@ fn powershell_lines_are_read_as_powershell() {
 
 mod commands;
 mod known_starts;
+
+#[test]
+fn partly_read_of_marks_only_what_the_scan_reports_unreadable() {
+    let world = world();
+    std::fs::write(world.project.join("build.sh"), "echo hi").unwrap();
+    for (line, expected) in [
+        // Ordinary commands and words/patterns the scanner's scan models.
+        ("git commit -m 'fix: x'", false),
+        ("cargo test mod::test", false),
+        ("curl -o out https://example.com/x", false),
+        ("git push origin HEAD:main", false),
+        ("git checkout HEAD~1", false),
+        ("ls src", false),
+        ("ls *.rs", false),
+        ("python3 -c 'print(1)'", false),
+        ("bash ./build.sh", false),
+        ("cd src && ls", false),
+        ("echo hello", false),
+        ("cat notes.txt", false),
+        ("bash -c 'echo hi'", false),
+        // Bare redirects are read; they only lack an always-pattern.
+        ("> notes.txt", false),
+        // Parts the scanner itself reports as unreadable.
+        ("docker build -t app:latest .", true),
+        ("cat \"$FILE\"", true),
+        ("eval \"$CMD\"", true),
+        ("cd \"$DIR\"; make test", true),
+        ("alias ll='ls -l'; ll src", true),
+        ("strace git stash", true),
+        ("sh -c \"$CMD\"", true),
+        ("echo sample '", true),
+        ("if [ -f x ]; then", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::Posix),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+        // Running it changes neither the asks nor the report.
+        let asks = scan_with_project_root(line, &world.project, &world.project);
+        let plain = scan_with_project_root(line, &world.project, &world.project);
+        assert_eq!(format!("{asks:?}"), format!("{plain:?}"), "{line}");
+        let report = world.report(line);
+        let again = world.report(line);
+        assert_eq!(report.unreadable, again.unreadable, "{line}");
+    }
+    assert!(super::COLLECTOR.with(|slot| slot.borrow().is_none()));
+    assert!(super::DEADLINE.with(|slot| slot.get().is_none()));
+
+    for (line, expected) in [
+        ("Get-Date", false),
+        ("Write-Output hello", false),
+        ("Get-Content README.md", false),
+        ("Get-Content $file", true),
+        ("Invoke-Expression $cmd", true),
+        ("pwsh -c $cmd", true),
+    ] {
+        let partly = super::partly_read_of(
+            line,
+            &world.project,
+            &world.project,
+            Some(Shell::PowerShell),
+            TIME,
+        );
+        assert_eq!(partly, expected, "{line}");
+    }
+}

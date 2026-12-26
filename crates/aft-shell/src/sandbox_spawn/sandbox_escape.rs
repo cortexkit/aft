@@ -420,6 +420,10 @@ pub struct EscapePlan {
     pub escapes_level: SandboxMode,
     pub background: bool,
     pub reason: String,
+    /// The scanner couldn't read every part of `command`. A mark for
+    /// Approvals only; never changes what the card asks or allows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partly_read: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

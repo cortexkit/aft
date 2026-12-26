@@ -946,6 +946,8 @@ fn handle_with_preflight(
                     list_scanner_checked = true;
                 }
                 Ok(None) => {
+                    card_cover.partly_read =
+                        escape_card_partly_read(analysis_command, analysis_workdir, &root, &params);
                     return escape.file_card(&req.id, &params, prepared, card_cover);
                 }
                 Err(response) => return response,
@@ -972,7 +974,7 @@ fn handle_with_preflight(
                 &crate::sandbox_spawn::HostEscalationAttempt {
                     grant_id: String::new(),
                     command: execution_command.as_bytes().to_vec(),
-                    root,
+                    root: root.clone(),
                     cwd: cwd.clone(),
                     shell_path: shell_path.clone(),
                     environment,
@@ -997,7 +999,10 @@ fn handle_with_preflight(
                     .escape_sandbox
                     .clone()
                     .expect("Windows escape reason"),
+                partly_read: false,
             };
+            card_cover.partly_read =
+                escape_card_partly_read(analysis_command, analysis_workdir, &root, &params);
             return escape_card_required(ctx, &req.id, plan, card_cover);
         }
     }
@@ -1663,6 +1668,30 @@ fn retain_escape_safety_asks(
     Ok(cover)
 }
 
+/// Whether AFT's scanner couldn't read every part of the command about to be
+/// carded. Computed at filing only, so it never runs on commands that saved
+/// programs already cover or that another question stops first.
+#[cfg(any(unix, windows))]
+fn escape_card_partly_read(
+    command: &str,
+    workdir: &Path,
+    root: &Path,
+    params: &BashParams,
+) -> bool {
+    let shell = if params.shell.is_powershell() {
+        Some(crate::bash_permissions::scan_report::Shell::PowerShell)
+    } else {
+        None
+    };
+    crate::bash_permissions::scan_report::partly_read_of(
+        command,
+        root,
+        workdir,
+        shell,
+        std::time::Duration::from_secs(2),
+    )
+}
+
 /// The reply that asks for the escape card. `cover` tells what the card stands
 /// for beside the command.
 #[cfg(any(unix, windows))]
@@ -1678,6 +1707,8 @@ fn escape_card_required(
     if covers_outside {
         sandbox_escape::cover_outside_targets(ctx, &plan.grant_id, cover.outside, cover.unread);
     }
+    let mut plan = plan;
+    plan.partly_read = cover.partly_read;
     let mut response = Response::error_with_data(
         req_id,
         sandbox_escape::REQUIRED_CODE,

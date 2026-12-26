@@ -35,6 +35,8 @@ pub enum Permission {
         escapes_level: String,
         background: bool,
         reason: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partly_read: bool,
     },
     Shell {
         command: String,
