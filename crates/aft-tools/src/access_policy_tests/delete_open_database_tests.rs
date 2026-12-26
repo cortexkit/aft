@@ -438,6 +438,28 @@ fn delete_open_database_with_only_a_companion_open_is_refused() {
     assert!(file.exists());
 }
 
+/// SQLite follows a link at the name of the log.
+#[test]
+fn delete_open_database_with_a_linked_log_that_is_open_is_refused() {
+    let f = Fixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    let _route = f.plugin();
+    let (folder, file) = scratch(&temp);
+    let log = temp.path().join("live-log");
+    std::fs::write(&log, "log").unwrap();
+    let link = PathBuf::from(format!("{}-wal", file.display()));
+    std::os::unix::fs::symlink(&log, &link).unwrap();
+    let holder = Holder::opens(&log);
+    for target in [&folder, &file] {
+        assert_held(&delete(&f, &[target]), &log, holder.pid(), "sh");
+        assert!(file.exists());
+    }
+    drop(holder);
+    let response = delete(&f, &[&folder]);
+    assert!(response.success, "{:?}", response.data);
+    assert!(log.exists());
+}
+
 /// One held member stops the call before the first member is deleted.
 #[test]
 fn delete_open_database_in_a_batch_keeps_every_member() {
