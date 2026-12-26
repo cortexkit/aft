@@ -5,13 +5,20 @@ use crate::pinned_dir::PinnedDir;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_MS: u64 = 86_400_000;
 const JUMP_MS: u64 = 30 * DAY_MS;
+/// How long a check counts for the later passes of this process. A pass can run
+/// every minute, and each check on the disk saves and flushes a file. Much
+/// shorter than a jump, so a jump is still found.
+const CHECK_AGAIN_MS: u64 = DAY_MS / 24;
+/// How long to wait for another pass that is at its own check, which reads and
+/// saves one small file.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Pass {
@@ -127,8 +134,29 @@ pub fn begin_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> AgePass {
     result
 }
 
+/// The time and the index pause that this process last saved for a store.
+static CHECKED: Mutex<BTreeMap<(PathBuf, Pass), (u64, u64)>> = Mutex::new(BTreeMap::new());
+
 fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<AgePass> {
     let now = unix_ms(now)?;
+    let checked = || {
+        CHECKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (storage.to_path_buf(), pass);
+    if let Some(&(last, pause_until)) = checked().get(&key) {
+        if now
+            .checked_sub(last)
+            .is_some_and(|gap| gap < CHECK_AGAIN_MS)
+        {
+            return Ok(AgePass {
+                may_delete: true,
+                may_retire_unused_indexes: now >= pause_until,
+                error: None,
+            });
+        }
+    }
     let marker = format!(".aft-{}-clock", pass.name());
     crate::production_storage::refuse_write(&storage.join(&marker))?;
     let lock = format!("{marker}.lock");
@@ -146,8 +174,17 @@ fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<Age
         result => result,
     }
     .and_then(|lease| {
-        lease.try_lock().map_err(io::Error::from)?;
-        Ok(lease)
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match lease.try_lock().map_err(io::Error::from) {
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result.map(|()| lease),
+            }
+        }
     });
     if let Err(error) = &lease {
         if error.kind() == io::ErrorKind::WouldBlock {
@@ -194,6 +231,9 @@ fn check_age_pass(storage: &Path, pass: Pass, now: SystemTime) -> io::Result<Age
             pass.name()
         );
     }
+    if error.is_none() {
+        checked().insert(key, (now, pause_until));
+    }
     // Missing or malformed content gives no evidence of a jump. A full disk
     // that prevents saving the next time does not stop ordinary cleanup.
     let may_delete = jump.is_none();
@@ -228,7 +268,6 @@ fn unix_ms(now: SystemTime) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn at(days: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(days * 86_400)
@@ -260,6 +299,27 @@ mod tests {
             assert!(!check(pass, 240).may_delete);
             assert!(check(pass, 240).may_delete);
         }
+    }
+
+    #[test]
+    fn clock_pass_saves_once_an_hour_and_still_finds_a_jump() {
+        let storage = tempfile::tempdir().unwrap();
+        let check = |seconds| {
+            let now = at(180) + Duration::from_secs(seconds);
+            begin_age_pass(storage.path(), Pass::Commands, now)
+        };
+        let saved = || {
+            let marker = storage.path().join(".aft-commands-clock");
+            parse_marker(&std::fs::read(marker).unwrap()).unwrap().0 - 180 * DAY_MS
+        };
+        assert!(check(0).may_delete);
+        assert!(check(3_599).may_delete);
+        assert_eq!(saved(), 0);
+        assert!(check(3_600).may_delete);
+        assert_eq!(saved(), 3_600_000);
+        assert!(!check(3_599).may_delete, "backwards");
+        assert!(check(3_600).may_delete);
+        assert!(!check(31 * 86_400 + 3_600).may_delete, "forward");
     }
 
     #[test]
