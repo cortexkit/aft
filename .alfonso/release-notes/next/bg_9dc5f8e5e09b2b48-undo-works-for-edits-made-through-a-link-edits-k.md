@@ -1,0 +1,2 @@
+- Undo now works for edits made through a link, for example `CLAUDE.md` that links to `AGENTS.md`. Before, it said that it had restored the file, but the old text was lost.
+- Several inserts at the same place in one `edit` call now come out in the order of the list, and an insert before a line works together with a replacement of that line, whichever comes first.

@@ -245,6 +245,21 @@ fn save_external_change(
     Ok(name)
 }
 
+/// Why there is nothing to restore for an edit that an older version made
+/// through a link: it saved the link instead of the text.
+const ONLY_A_LINK: &str = "link_only";
+
+/// Check the location whose newest undo step the caller means with `named`,
+/// which was checked already. An edit through a link is saved for the file the
+/// link leads to, so undoing it writes there.
+fn step_location(ctx: &AppContext, req: &RawRequest, named: PathBuf) -> Result<PathBuf, Response> {
+    let step = ctx.backup().lock().newest_step_path(req.session(), &named);
+    if step == named {
+        return Ok(named);
+    }
+    ctx.validate_write_location(&req.id, &step)
+}
+
 /// How many times an operation undo re-plans after the operation changed
 /// while its authorization was pending, before refusing.
 const MAX_UNDO_PLAN_ATTEMPTS: usize = 3;
@@ -347,11 +362,19 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
             .lock()
             .take_latest_skipped_reason_for_undo(req.session(), None)
         {
-            return backup_skipped_response(req, reason);
+            return backup_skipped_response(req, reason.as_str());
         }
+        let mut without_text = Vec::new();
         for _ in 0..MAX_UNDO_PLAN_ATTEMPTS {
-            let plan = match ctx.backup().lock().plan_last_operation(req.session()) {
-                Ok(plan) => plan,
+            let plan = {
+                let mut backup = ctx.backup().lock();
+                backup
+                    .plan_last_operation(session)
+                    .and_then(|plan| backup.drop_link_steps(session, plan, &mut without_text))
+            };
+            let plan = match plan {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return backup_skipped_response(req, ONLY_A_LINK),
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             };
             if let Err(response) = authorize_stored_keys(ctx, &req.id, &plan.touched) {
@@ -369,8 +392,19 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
             match restored {
                 // The operation changed while it was being authorized: that
                 // decision was about something else, so plan and ask again.
-                Ok(None) => continue,
-                Ok(Some(operation)) => return operation_response(req, operation),
+                // After a step without text was dropped, though, a new plan
+                // could be for an earlier operation.
+                Ok(None) if without_text.is_empty() => continue,
+                Ok(None) => return backup_skipped_response(req, ONLY_A_LINK),
+                Ok(Some(mut operation)) => {
+                    operation.warnings.extend(without_text.iter().map(|path| {
+                        format!(
+                            "{}: undo unavailable because backup was skipped ({ONLY_A_LINK})",
+                            path.display()
+                        )
+                    }));
+                    return operation_response(req, operation);
+                }
                 Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
             }
         }
@@ -389,7 +423,10 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
     // passed straight to `canonicalize_key` would be joined against the daemon's
     // cwd, missing the stack and reporting a false `no_undo_history`.
     let input = ctx.resolve_relative_path(Path::new(file));
-    let resolved = match ctx.validate_write_location(&req.id, &input) {
+    let resolved = match ctx
+        .validate_write_location(&req.id, &input)
+        .and_then(|path| step_location(ctx, req, path))
+    {
         Ok(path) => crate::backup::keys::path_on_disk(&path),
         Err(resp) => return resp,
     };
@@ -398,7 +435,12 @@ pub fn handle_undo(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(reason) =
         backup.take_latest_skipped_reason_for_undo(req.session(), Some(resolved.as_path()))
     {
-        return backup_skipped_response(req, reason);
+        return backup_skipped_response(req, reason.as_str());
+    }
+    match backup.drop_link_step(req.session(), &resolved) {
+        Ok(false) => {}
+        Ok(true) => return backup_skipped_response(req, ONLY_A_LINK),
+        Err(e) => return Response::error(&req.id, e.code(), e.to_string()),
     }
 
     let _mutation = crate::runtime_drain::record_file_mutation(ctx, [resolved.as_path()]);
@@ -444,18 +486,26 @@ fn operation_response(req: &RawRequest, operation: crate::backup::RestoredOperat
     Response::success(&req.id, result)
 }
 
-fn backup_skipped_response(
-    req: &RawRequest,
-    reason: crate::backup::BackupSkippedReason,
-) -> Response {
+fn backup_skipped_response(req: &RawRequest, reason: &str) -> Response {
     Response::error_with_data(
         &req.id,
         "no_undo_history",
         format!(
-            "undo is unavailable for this change because its backup snapshot was skipped ({})",
-            reason.as_str()
+            "undo is unavailable for this change because its backup snapshot was skipped ({reason})"
         ),
-        serde_json::json!({ "backup_skipped_reason": reason.as_str() }),
+        serde_json::json!({ "backup_skipped_reason": reason }),
+    )
+}
+
+fn undo_unavailable_preview(req: &RawRequest, paths: &[PathBuf], reason: &str) -> Response {
+    Response::success(
+        &req.id,
+        serde_json::json!({
+            "paths": paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+            "count": paths.len(),
+            "backup_skipped_reason": reason,
+            "undo_unavailable": true,
+        }),
     )
 }
 
@@ -475,7 +525,10 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
             let input = ctx.resolve_relative_path(Path::new(file));
             #[cfg(test)]
             authorization_hook_for_test(&req.id);
-            match ctx.validate_write_location(&req.id, &input) {
+            match ctx
+                .validate_write_location(&req.id, &input)
+                .and_then(|path| step_location(ctx, req, path))
+            {
                 Ok(path) => Some(path),
                 Err(response) => return response,
             }
@@ -485,15 +538,7 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let backup = ctx.backup().lock();
     if let Some(reason) = backup.latest_skipped_reason_for_undo(req.session(), path.as_deref()) {
-        return Response::success(
-            &req.id,
-            serde_json::json!({
-                "paths": path.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
-                "count": path.iter().count(),
-                "backup_skipped_reason": reason.as_str(),
-                "undo_unavailable": true,
-            }),
-        );
+        return undo_unavailable_preview(req, path.as_slice(), reason.as_str());
     }
 
     let preview = path
@@ -511,6 +556,13 @@ pub fn handle_undo_preview(req: &RawRequest, ctx: &AppContext) -> Response {
         });
 
     match preview {
+        Ok(paths)
+            if paths
+                .iter()
+                .all(|path| backup.newest_step_is_only_a_link(req.session(), path)) =>
+        {
+            undo_unavailable_preview(req, &paths, ONLY_A_LINK)
+        }
         Ok(paths) => Response::success(
             &req.id,
             serde_json::json!({

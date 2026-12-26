@@ -12,6 +12,8 @@ use crate::context::AppContext;
 use crate::edit;
 use crate::protocol::{RawRequest, Response};
 
+use super::content_target::validate_content_path;
+
 /// A validated edit ready to apply, carrying byte offsets into the original content.
 struct ResolvedEdit {
     byte_start: usize,
@@ -63,7 +65,7 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
         );
     }
 
-    let path = match ctx.validate_path(&req.id, Path::new(file)) {
+    let path = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
@@ -111,8 +113,13 @@ pub fn handle_batch(req: &RawRequest, ctx: &AppContext) -> Response {
     // changes to the same range. Compare after matching and reindentation.
     resolved.retain(|r| source.get(r.byte_start..r.byte_end) != Some(r.replacement.as_str()));
 
-    // Phase 2: Sort edits by byte_start descending (bottom-to-top) to prevent drift
-    resolved.sort_by(|a, b| b.byte_start.cmp(&a.byte_start));
+    // Phase 2: Sort edits by byte_start descending. The output is built from the
+    // other end, so sort ascending first: text inserted at one place then keeps
+    // the order of the list. An insert before a line goes in front of a
+    // replacement of that line, also if the list names it second. The two don't
+    // overlap.
+    resolved.sort_by_key(|r| (r.byte_start, r.byte_start != r.byte_end));
+    resolved.reverse();
 
     // Phase 3.5: Detect overlapping byte ranges after sort (sorted descending by byte_start)
     for i in 0..resolved.len().saturating_sub(1) {
@@ -372,8 +379,7 @@ fn build_batch_output(
     BATCH_OUTPUT_ALLOCATIONS.with(|count| count.set(count.get() + 1));
     let mut output = String::with_capacity(output_len);
     let mut cursor = 0;
-    // Reverse the stable descending sort, including ties: the last insertion
-    // applied at an offset appears first in the old bottom-to-top result.
+    // From the last entry to the first, also among insertions at one place.
     for r in resolved.iter().rev() {
         output.push_str(&source[cursor..r.byte_start]);
         output.push_str(&r.replacement);
@@ -962,6 +968,49 @@ mod a03_tests {
             message.starts_with("batch: edit[0] match '    let absent_0 = 0;…' (400 lines, 9490 bytes) not found in "),
             "{message}"
         );
+    }
+
+    /// Text for one place comes out in the order of the list, and an insert
+    /// before a line works beside a replacement of it, whichever comes first.
+    #[test]
+    fn edits_at_one_place_keep_the_order_of_the_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("lines.txt");
+        let ctx = crate::test_context(Box::new(StubProvider), Config::default());
+        let edit = |start: usize, end: usize, content: &str| serde_json::json!({"line_start": start, "line_end": end, "content": content});
+        for (edits, expected) in [
+            (
+                vec![edit(4, 4, "A"), edit(4, 4, "B"), edit(4, 4, "C")],
+                "one\ntwo\nthree\nA\nB\nC\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 1, "B"), edit(2, 1, "C")],
+                "one\nA\nB\nC\ntwo\nthree\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 2, "TWO")],
+                "one\nA\nTWO\nthree\n",
+            ),
+            (
+                vec![edit(2, 2, "TWO"), edit(2, 1, "A")],
+                "one\nA\nTWO\nthree\n",
+            ),
+            (
+                vec![edit(2, 1, "A"), edit(2, 3, "REST"), edit(2, 1, "B")],
+                "one\nA\nB\nREST\n",
+            ),
+        ] {
+            std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+            let edits = serde_json::json!(edits);
+            let response = handle_batch(&request(&path, edits.clone(), false), &ctx);
+            assert!(response.success, "{edits}: {response:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected, "{edits}");
+        }
+        // Two replacements of one line still contradict each other.
+        let edits = serde_json::json!([edit(2, 2, "A"), edit(2, 2, "B")]);
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let response = handle_batch(&request(&path, edits, false), &ctx);
+        assert_eq!(response.data["code"], "overlapping_edits", "{response:?}");
     }
 
     #[test]

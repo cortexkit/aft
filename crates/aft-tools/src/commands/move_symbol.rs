@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use aft_base::call_places;
 use aft_base::held_entry::HeldEntry;
 
+use super::content_target::validate_content_path;
 use super::edit_symbol::{defined_in_another_file, display_from_root};
 use crate::backup::CapturedRegularFile;
 use crate::context::AppContext;
@@ -71,11 +72,11 @@ pub fn handle_move_symbol(req: &RawRequest, ctx: &AppContext) -> Response {
 
     let scope = req.params.get("scope").and_then(|v| v.as_str());
 
-    let source_path_raw = match ctx.validate_path(&req.id, Path::new(file)) {
+    let source_path_raw = match validate_content_path(ctx, &req.id, Path::new(file)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
-    let dest_path_raw = match ctx.validate_path(&req.id, Path::new(destination)) {
+    let dest_path_raw = match validate_content_path(ctx, &req.id, Path::new(destination)) {
         Ok(path) => path,
         Err(resp) => return resp,
     };
