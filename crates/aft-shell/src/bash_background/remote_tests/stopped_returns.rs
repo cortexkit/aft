@@ -82,6 +82,9 @@ fn runon_stopped_job_keeps_existing_files_and_returns_new_ones() {
         ended(Outcome::Exit { code: 137 }, Some(Killed::Deadline)),
         ended(Outcome::Signal { signal: 9 }, None),
         ended(Outcome::OutcomeUnknown, None),
+        // An access violation, and a program that Windows stopped itself.
+        ended(Outcome::WindowsExit { code: 0xc000_0005 }, None),
+        ended(Outcome::WindowsExit { code: 0xc000_0409 }, None),
     ] {
         let label = format!("{record:?}");
         let (existing, new, report) = returned_by(record);
@@ -95,7 +98,18 @@ fn runon_stopped_job_keeps_existing_files_and_returns_new_ones() {
         );
     }
     // A command that ended by itself, also with an error, wrote its file.
-    let (existing, new, report) = returned_by(ended(Outcome::Exit { code: 1 }, None));
-    assert_eq!((existing.as_str(), new.as_str()), (half, half));
-    assert!(report.contains("src/a.rs: returned (11 bytes)"), "{report}");
+    for outcome in [
+        Outcome::Exit { code: 1 },
+        Outcome::WindowsExit { code: 1 },
+        // `exit(-1)` in a program.
+        Outcome::WindowsExit { code: u32::MAX },
+    ] {
+        let label = format!("{outcome:?}");
+        let (existing, new, report) = returned_by(ended(outcome, None));
+        assert_eq!((existing.as_str(), new.as_str()), (half, half), "{label}");
+        assert!(
+            report.contains("src/a.rs: returned (11 bytes)"),
+            "{label}: {report}"
+        );
+    }
 }
