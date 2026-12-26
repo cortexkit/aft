@@ -60,6 +60,7 @@ impl Checkout {
         view.published.only_graph_differs
             && self.only_workers.load(Ordering::SeqCst)
             && !self.graph_was_read()
+            && !view.uncompared
     }
 
     /// Resolves and publishes the call graph for the files that differ from

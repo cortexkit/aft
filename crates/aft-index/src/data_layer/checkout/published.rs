@@ -17,7 +17,7 @@ impl Published {
         // here, a merged-away vector segment would keep its disk space.
         let segments = segments
             .into_iter()
-            .filter(|segment| !super::vectors::vector_only(segment))
+            .filter(|segment| !super::super::vectors::vector_only(segment))
             .collect::<Vec<_>>();
         let mut sections = Vec::new();
         let mut texts = Vec::new();
