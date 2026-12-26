@@ -1,1 +1,0 @@
-- On Windows, AFT no longer leaves an empty `.aft-…` folder behind when a virus scanner has it open for a moment.
