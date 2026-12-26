@@ -1,6 +1,2 @@
-- On Linux without bubblewrap, a command in a sandbox now connects only to local sockets in the project's folder, in its own temporary folder and to AFT's own. It no longer reaches the session bus or the user's service manager. Docker, a database's socket outside the project, your own SSH agent and desktop windows don't work there until bubblewrap works. With bubblewrap nothing changes.
-- On Linux without bubblewrap, a command no longer reaches any local socket if your home folder or a folder like `/tmp` is itself the project, except those in its temporary folder and AFT's own.
-- On Linux without bubblewrap, a command can't send messages to the system log or to systemd any more, and its programs can't exchange single messages through local sockets, not even in the project.
-- On Linux without bubblewrap, a command can't use any local socket if your system lets no program look into another one's memory.
-- On Linux before 6.12 and without bubblewrap, the programs of a command can't reach each other through local sockets that have no file.
-- In a container that keeps AFT from controlling local sockets, such as Docker with its default settings, commands without bubblewrap reach all local sockets, as before.
+- On Linux without bubblewrap, a command can no longer start a program outside its limits. It connects only to programs that listen in the project's folder, in its own temporary folder, or on the network. Programs that write to the system's log through a local connection can't do that there.
+- If the system forbids programs to look at each other completely (`kernel.yama.ptrace_scope` 2 or 3), no local connection works in a command.

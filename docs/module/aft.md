@@ -255,7 +255,7 @@ On Linux with bubblewrap, a small program that hides files from a command:
 
 On Linux without bubblewrap:
 
-- A command can't open your saved keys itself. But it can start a program outside its limits, and that program can open them.
+- A command can't open your saved keys itself, and it can't ask the system to start a program outside its limits. It reaches only programs that listen in the project's folder. So Docker, a database outside the project, your own SSH agent and desktop windows don't work. In some containers this protection can't work; `ck doctor` says so there.
 - At `credentials` and `standard`, nothing stops a command from changing files, not even in the folders in `/sandbox/write_deny`.
 - CortexKit's own files aren't protected.
 - `strict` still limits where a command can write, but doesn't protect settings files inside the project.
