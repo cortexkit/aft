@@ -115,6 +115,9 @@ use real_gh::{executing_image, executing_image_path_positions, resolve_real_gh};
 use repo_scope::{
     attached_repo_value, canonical_repository_key, explicit_repo, valid_repository_component,
 };
+#[cfg(test)]
+use route_census::record_unexpected_gh_route_advertisers;
+use route_census::unexpected_gh_route_advertisers;
 use rung_cache::{load_rung_record, write_rung_record_silently, RungRecord, RungRecordProvenance};
 pub(crate) use speech_policy::{
     capture_speech_policy, speech_start_classification, validate_speech_policy,
@@ -5954,31 +5957,6 @@ fn visit_bypass_audit(paths: &StatePaths, mut visit: impl FnMut(Value)) -> Resul
         visit(record);
     }
     Ok(())
-}
-
-fn unexpected_gh_route_advertisers(paths: &StatePaths) -> Option<Vec<String>> {
-    serde_json::from_slice(&read_plain(&paths.unexpected_gh_route_advertisers).ok()?)
-        .ok()
-        .filter(|advertisers: &Vec<String>| !advertisers.is_empty())
-}
-
-fn record_unexpected_gh_route_advertisers(paths: &StatePaths, advertisers: &[String]) {
-    if advertisers.is_empty() {
-        return;
-    }
-    let mut recorded = unexpected_gh_route_advertisers(paths)
-        .unwrap_or_default()
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    recorded.extend(advertisers.iter().cloned());
-    let Ok(bytes) = serde_json::to_vec(&recorded.into_iter().collect::<Vec<_>>()) else {
-        return;
-    };
-    let _ = crate::private_storage::open_root(&paths.root);
-    let temporary = paths.unexpected_gh_route_advertisers.with_extension("tmp");
-    if write_plain(&temporary, &bytes).is_ok() {
-        let _ = fs::rename(temporary, &paths.unexpected_gh_route_advertisers);
-    }
 }
 
 fn self_report_executing_image() -> Result<PathBuf, String> {
@@ -12551,10 +12529,8 @@ INHERITED FLAGS
                                                     // Governed writes are relayed by the AFT
                                                     // daemon, so discovery looks for `aft`
                                                     // serving the relay operation.
-                                                    let response_body = json!({
-                                                        "op": "catalog.list",
-                                                        "generation": 1,
-                                                        "modules": [{
+                                                    let asked: Value = serde_json::from_slice(&frame.body).expect("catalog request");
+                                                    let response_body = crate::subc_fake::catalog_reply(&asked, 1, &json!([{
                                                             "module_id": "aft",
                                                             "module_version": "0.1.0",
                                                             "roles": [{
@@ -12565,9 +12541,7 @@ INHERITED FLAGS
                                                                 "identity_scope": ["project"]
                                                             }],
                                                             "control_ops": []
-                                                        }],
-                                                        "subc_ops": ["catalog.list", "route.open"]
-                                                    });
+                                                        }]));
                                                     let resp = Frame::build_with_version(
                                                         frame.header.ver,
                                                         FrameType::Response,

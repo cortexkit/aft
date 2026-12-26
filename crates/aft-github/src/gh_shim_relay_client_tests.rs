@@ -1254,10 +1254,45 @@ pub(in crate::gh_shim) struct FakeRelayDaemon {
     /// Every relay request body the daemon received, in order.
     pub(in crate::gh_shim) requests: Arc<Mutex<Vec<Value>>>,
     pub(in crate::gh_shim) connections: Arc<Mutex<usize>>,
+    /// The body of every `catalog.list` request.
+    pub(in crate::gh_shim) catalog_lists: Arc<Mutex<Vec<Value>>>,
+    /// Answer `catalog.list` with every module, whichever one the client names,
+    /// as an older daemon does.
+    pub(in crate::gh_shim) whole_lists_only: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn control_flags() -> Flags {
     Flags::new(false, Priority::Passive, false)
+}
+
+/// AFT, and another module that offers the same operations and `gh.route`. It
+/// must neither be taken for AFT nor be asked for when a command only needs AFT.
+fn catalog_modules() -> Value {
+    let module = |id: &str, operations: Value| {
+        json!({
+            "module_id": id,
+            "module_version": "0.0.0",
+            "roles": [{
+                "role": "management_surface",
+                "operations": operations,
+                "config_schema": {},
+                "observability": [],
+                "identity_scope": []
+            }],
+            "control_ops": []
+        })
+    };
+    let relay = [
+        json!({"name": BOT_REQUEST_OPERATION, "kind": "mutate"}),
+        json!({"name": BINDINGS_READ_OPERATION, "kind": "query"}),
+    ];
+    json!([
+        module(
+            "other",
+            json!([relay[0], relay[1], {"name": "gh.route", "kind": "mutate"}])
+        ),
+        module("aft", json!(relay)),
+    ])
 }
 
 impl FakeRelayDaemon {
@@ -1287,6 +1322,9 @@ impl FakeRelayDaemon {
         let connections = Arc::new(Mutex::new(0));
         let server_requests = Arc::clone(&requests);
         let server_connections = Arc::clone(&connections);
+        let catalog_lists = Arc::new(Mutex::new(Vec::new()));
+        let whole_lists_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_catalog = (Arc::clone(&catalog_lists), Arc::clone(&whole_lists_only));
         let server_key = key.clone();
         let server = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1304,6 +1342,7 @@ impl FakeRelayDaemon {
                             let key = server_key.clone();
                             let handler = Arc::clone(&handler);
                             let requests = Arc::clone(&server_requests);
+                            let (catalog_lists, whole_lists_only) = server_catalog.clone();
                             tokio::spawn(async move {
                                 if subc_transport::authenticate_server(
                                     &mut stream, &key, &daemon_id, "0.39.0", Duration::from_secs(5),
@@ -1327,26 +1366,15 @@ impl FakeRelayDaemon {
                                             let body: Value = serde_json::from_slice(&frame.body).unwrap_or(Value::Null);
                                             let mut reply_type = FrameType::Response;
                                             let response = match body.get("op").and_then(Value::as_str) {
-                                                Some("catalog.list") => json!({
-                                                    "op": "catalog.list",
-                                                    "generation": 1,
-                                                    "modules": [{
-                                                        "module_id": "aft",
-                                                        "module_version": "0.0.0",
-                                                        "roles": [{
-                                                            "role": "management_surface",
-                                                            "operations": [
-                                                                {"name": BOT_REQUEST_OPERATION, "kind": "mutate"},
-                                                                {"name": BINDINGS_READ_OPERATION, "kind": "query"},
-                                                            ],
-                                                            "config_schema": {},
-                                                            "observability": [],
-                                                            "identity_scope": []
-                                                        }],
-                                                        "control_ops": []
-                                                    }],
-                                                    "subc_ops": ["catalog.list", "route.open"]
-                                                }),
+                                                Some("catalog.list") => {
+                                                    catalog_lists.lock().unwrap().push(body.clone());
+                                                    let modules = catalog_modules();
+                                                    if whole_lists_only.load(std::sync::atomic::Ordering::SeqCst) {
+                                                        crate::subc_fake::old_catalog_reply(1, &modules)
+                                                    } else {
+                                                        crate::subc_fake::catalog_reply(&body, 1, &modules)
+                                                    }
+                                                }
                                                 Some("route.open") => json!({"op": "route.open", "route_channel": 42, "route_epoch": 1}),
                                                 Some("route.close") => json!({"op": "route.close"}),
                                                 _ if frame.header.channel == 42 => {
@@ -1389,7 +1417,19 @@ impl FakeRelayDaemon {
             server: Some(server),
             requests,
             connections,
+            catalog_lists,
+            whole_lists_only,
         }
+    }
+
+    /// The modules that the `catalog.list` requests so far named.
+    pub(in crate::gh_shim) fn listed_for(&self) -> Vec<Option<String>> {
+        self.catalog_lists
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| body["module_id"].as_str().map(str::to_owned))
+            .collect()
     }
 
     pub(in crate::gh_shim) fn write_connection_file(&self, path: &Path) {
@@ -1603,6 +1643,28 @@ fn worker_session_with_typed_head_session_and_fabricated_ticket_is_refused() {
         RefusalCode::UnboundIdentity.as_str(),
         "gh_shim_unbound_identity"
     );
+}
+
+#[test]
+fn a_governed_write_asks_the_daemon_for_aft_alone() {
+    let live = crate::gh_shim_ticket::ScopedTicket::issue("ses-narrow", "call-narrow", "/p");
+    for whole_lists_only in [false, true] {
+        let harness = harness(ticket_gated(Vec::new()));
+        harness
+            .daemon
+            .whole_lists_only
+            .store(whole_lists_only, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            dispatch_comment(&harness, live.value(), "hello"),
+            (0, false)
+        );
+        let asked = harness.daemon.listed_for();
+        assert!(!asked.is_empty());
+        assert!(
+            asked.iter().all(|module| module.as_deref() == Some("aft")),
+            "{asked:?}"
+        );
+    }
 }
 
 #[test]

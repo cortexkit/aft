@@ -585,10 +585,12 @@ pub mod pause_test_support {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
                     let catalog = aft_base::subc_fake::read_frame(&mut stream).await.unwrap().unwrap();
-                    respond(&mut stream, &catalog, json!({"op":"catalog.list","generation":1,"modules":[{
+                    let asked: Value = serde_json::from_slice(&catalog.body).unwrap();
+                    assert_eq!(asked["module_id"], SYNAPSE_MODULE_ID, "AFT asked for every module");
+                    respond(&mut stream, &catalog, aft_base::subc_fake::catalog_reply(&asked, 1, &json!([{
                         "module_id":"synapse","module_version":"1","roles":[{"role":"management_surface",
                         "operations":[{"name":"models.list","kind":"query"},{"name":"embed.query","kind":"query"},{"name":"embed.batch","kind":"query"}],
-                        "config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]}],"subc_ops":["catalog.list","route.open"]})).await;
+                        "config_schema":{"type":"object"},"observability":[],"identity_scope":[]}],"control_ops":[]}]))).await;
                     let route = aft_base::subc_fake::read_frame(&mut stream).await.unwrap().expect("project-free Synapse route.open");
                     let route_body: Value = serde_json::from_slice(&route.body).unwrap();
                     assert_eq!(route_body["op"], "route.open");

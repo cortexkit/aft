@@ -163,13 +163,9 @@ impl ModuleList {
             .cloned()
     }
 
-    /// Whether a running watch announced another generation than `generation`.
-    pub fn changed_since(&self, generation: u64) -> bool {
-        self.state
-            .lock()
-            .watch
-            .as_ref()
-            .is_some_and(|watch| watch.latest != generation)
+    /// The generation that a running watch announced last.
+    pub fn announced(&self) -> Option<u64> {
+        self.state.lock().watch.as_ref().map(|watch| watch.latest)
     }
 
     /// The daemon's list as it is now. The kept copy is confirmed with a request

@@ -655,10 +655,10 @@ async fn serve_connection(
                 match op.as_deref() {
                     Some("catalog.list") => Some(response_frame(
                         &frame,
-                        serde_json::to_vec(&json!({
-                            "op": "catalog.list",
-                            "generation": 1,
-                            "modules": [{
+                        serde_json::to_vec(&crate::subc_fake::catalog_reply(
+                            decoded.as_ref().expect("catalog request"),
+                            1,
+                            &json!([{
                                 "module_id": "aft",
                                 "module_version": "0.1.0",
                                 "roles": [{
@@ -672,9 +672,8 @@ async fn serve_connection(
                                     "identity_scope": ["project"]
                                 }],
                                 "control_ops": []
-                            }],
-                            "subc_ops": ["catalog.list", "route.open"]
-                        }))
+                            }]),
+                        ))
                         .expect("catalog body"),
                     )),
                     Some("route.open") => Some(response_frame(

@@ -1186,11 +1186,10 @@ impl DisplayProvider {
             self.presence = CatalogPresence::default();
             self.catalog_epoch = epoch;
         }
+        let announced = self.modules.announced();
         // With the process's catalog watch running this costs no request.
         // Without it, a request for one module proves the list current.
-        let watched = self.modules.watched();
-        let from_watch = watched.is_some();
-        let listing = match watched {
+        let listing = match self.modules.watched() {
             Some(listing) => listing,
             None => match self.listing(client, epoch).await {
                 Some(listing) => listing,
@@ -1203,7 +1202,7 @@ impl DisplayProvider {
                 if let Some(route) = stale {
                     close_display_route(client, &route.handle).await;
                 }
-                let Some(route) = self.resolve(client, epoch, listing, from_watch).await else {
+                let Some(route) = self.resolve(client, epoch, listing, announced).await else {
                     return true;
                 };
                 *writer_limits.lock() = route.limits.clone();
@@ -1270,11 +1269,11 @@ impl DisplayProvider {
         client: &Arc<SubcConsumer>,
         epoch: u64,
         mut listing: Listing,
-        from_watch: bool,
+        announced: Option<u64>,
     ) -> Option<DisplayRoute> {
         let mut modules = listing.modules.to_vec();
         self.presence.update(&mut modules);
-        if from_watch && declared_display(&modules).is_none() {
+        if announced.is_some() && declared_display(&modules).is_none() {
             // The announcement of a display server that has just started can
             // still be on its way, so ask before holding the record back.
             let current = self.listing(client, epoch).await?;
@@ -1330,9 +1329,11 @@ impl DisplayProvider {
                 None
             }
         };
-        if let Some(limits) = limits
-            .filter(|_| client.current_epoch() == epoch && !self.modules.changed_since(generation))
-        {
+        // A change that was announced meanwhile can mean another provider. An
+        // announcement that hasn't arrived yet for this list doesn't.
+        let latest = self.modules.announced();
+        let unchanged = latest == announced || latest == Some(generation);
+        if let Some(limits) = limits.filter(|_| client.current_epoch() == epoch && unchanged) {
             Some(DisplayRoute {
                 handle,
                 limits,

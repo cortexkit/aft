@@ -315,7 +315,7 @@ async fn a_watch_answers_without_a_request_until_it_reports_a_change_or_ends() {
     let consumer = connect(&path).await;
     let generation = list.current(&consumer).await.unwrap().generation;
     assert!(list.watched().is_none(), "nothing is watching");
-    assert!(!list.changed_since(generation));
+    assert_eq!(list.announced(), None);
 
     let watch = list.watch(generation);
     assert_eq!(list.watched().unwrap().generation, generation);
@@ -323,7 +323,7 @@ async fn a_watch_answers_without_a_request_until_it_reports_a_change_or_ends() {
     for other in [generation + 1, generation.wrapping_sub(1)] {
         watch.announced(other);
         assert!(list.watched().is_none());
-        assert!(list.changed_since(generation));
+        assert_eq!(list.announced(), Some(other));
     }
     watch.announced(generation);
     assert!(list.watched().is_some());

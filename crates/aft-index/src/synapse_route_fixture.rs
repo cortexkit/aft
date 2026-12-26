@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, PoisonError};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::connection_file::{self, ConnectionInfo, Endpoint, SCHEMA_VERSION};
@@ -115,6 +116,8 @@ pub struct Daemon {
     pub(super) release: tokio::sync::watch::Sender<bool>,
     release_open: tokio::sync::watch::Sender<bool>,
     _disconnect: tokio::sync::watch::Sender<bool>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    whole_lists_only: Arc<AtomicBool>,
 }
 
 impl Daemon {
@@ -133,6 +136,14 @@ impl Daemon {
     #[cfg(test)]
     pub(super) fn with_catalog_state(state: Option<&'static str>) -> Self {
         Self::start_inner(1, false, None, state, None)
+    }
+
+    /// A daemon that ignores the module a `catalog.list` request names.
+    #[cfg(test)]
+    pub(super) fn with_whole_lists_only() -> Self {
+        let daemon = Self::start(1, false);
+        daemon.whole_lists_only.store(true, Ordering::SeqCst);
+        daemon
     }
 
     fn start_inner(
@@ -166,6 +177,8 @@ impl Daemon {
         .unwrap();
         let counts = Arc::new((Mutex::new(Counts::default()), Condvar::new()));
         let recorded = counts.clone();
+        let whole_lists_only = Arc::new(AtomicBool::new(false));
+        let served_whole = Arc::clone(&whole_lists_only);
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::watch::channel(false);
         let (release_open, open_released) = tokio::sync::watch::channel(false);
@@ -187,6 +200,7 @@ impl Daemon {
                             let mut disconnected = disconnected.clone();
                             let held_open_scope = held_open_scope.clone();
                             let computer = computer.clone();
+                            let served_whole = served_whole.clone();
                             tasks.spawn(async move {
                                 subc_transport::authenticate_server(&mut stream, &key, &daemon_id, FAKE_DAEMON_VERSION, Duration::from_secs(2)).await.unwrap();
                                 let connection = {
@@ -253,8 +267,18 @@ impl Daemon {
                                                 module["state"] = json!(state);
                                             }
                                             let listed = computer.as_ref().is_none_or(|computer| computer.listed);
-                                            let modules = if listed { vec![module] } else { Vec::new() };
-                                            json!({"op":"catalog.list","generation":1,"modules":modules,"subc_ops":["catalog.list","route.open"]})
+                                            // This module offers the same operations and must
+                                            // not be taken for Synapse.
+                                            let mut other = module.clone();
+                                            other["module_id"] = json!("other");
+                                            let modules = if listed { json!([other, module]) } else { json!([other]) };
+                                            // The whole list is large, and every workspace asks.
+                                            assert_eq!(value["module_id"], SYNAPSE_MODULE_ID, "AFT asked for every module");
+                                            if served_whole.load(Ordering::SeqCst) {
+                                                aft_base::subc_fake::old_catalog_reply(1, &modules)
+                                            } else {
+                                                aft_base::subc_fake::catalog_reply(&value, 1, &modules)
+                                            }
                                         },
                                         Some("route.open") => {
                                             {
@@ -358,6 +382,7 @@ impl Daemon {
             release,
             release_open,
             _disconnect: disconnect,
+            whole_lists_only,
         }
     }
 

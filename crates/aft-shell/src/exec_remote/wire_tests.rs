@@ -1,5 +1,6 @@
 use super::{tests::MemorySink, types::*, wire_fixture::*, *};
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subc_protocol::{BindIdentity, FrameType};
 async fn client(daemon: &Daemon) -> ExecRemoteClient {
@@ -194,17 +195,21 @@ async fn catalog_state_gates_exec_remote_provider_and_route_capabilities() {
 
 #[tokio::test]
 async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
-    let daemon = daemon_with_catalog_sequence(&[
-        "running",
-        "restarting",
-        "restarting",
-        "running",
-        "stopped",
-    ])
-    .await;
+    let catalog = Arc::new(Mutex::new(Catalog {
+        state: Some("running"),
+        ..Catalog::default()
+    }));
+    let become_state = |state| {
+        let mut now = catalog.lock().unwrap();
+        now.state = Some(state);
+        now.generation += 1;
+    };
+    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
     let client = client(&daemon).await;
+    become_state("restarting");
     assert!(client.supports_submission_key().await.unwrap());
     client.reopen_route().await.unwrap();
+    become_state("running");
     assert!(client.supports_submission_key().await.unwrap());
     let route_opens = || {
         daemon
@@ -217,6 +222,7 @@ async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
     };
     let opens_before_stop = route_opens();
     assert!(opens_before_stop > 0);
+    become_state("stopped");
     assert!(matches!(
         client.reopen_route().await,
         Err(Error::Transport(
@@ -224,6 +230,81 @@ async fn catalog_state_keeps_runon_provider_during_restart_until_stopped() {
         ))
     ));
     assert_eq!(route_opens(), opens_before_stop);
+}
+
+/// The modules that the `catalog.list` requests so far named.
+fn catalog_requests(daemon: &Daemon) -> Vec<Option<String>> {
+    daemon
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body["op"] == "catalog.list")
+        .map(|(_, body)| body["module_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn reopened_routes_find_the_executor_without_the_whole_list() {
+    let catalog = Arc::new(Mutex::new(Catalog::default()));
+    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
+    let client = client(&daemon).await;
+    for _ in 0..3 {
+        client.reopen_route().await.unwrap();
+        assert!(client.supports_submission_key().await.unwrap());
+    }
+    let whole_lists = || {
+        catalog_requests(&daemon)
+            .iter()
+            .filter(|module| module.is_none())
+            .count()
+    };
+    assert_eq!(whole_lists(), 1, "{:?}", catalog_requests(&daemon));
+
+    // Only a changed list is read whole again.
+    catalog.lock().unwrap().generation += 1;
+    client.reopen_route().await.unwrap();
+    assert_eq!(whole_lists(), 2);
+}
+
+#[tokio::test]
+async fn an_older_daemon_still_leads_to_the_executor() {
+    let catalog = Arc::new(Mutex::new(Catalog {
+        old_daemon: true,
+        ..Catalog::default()
+    }));
+    let daemon = daemon_with_catalog(catalog, 1).await;
+    let client = client(&daemon).await;
+    // The answer names a second module, which must not be taken for the executor.
+    assert!(client.supports_submission_key().await.unwrap());
+    client.reopen_route().await.unwrap();
+    assert!(client.supports_submission_key().await.unwrap());
+}
+
+#[tokio::test]
+async fn a_watched_list_leads_to_the_executor_without_a_request() {
+    let catalog = Arc::new(Mutex::new(Catalog::default()));
+    let daemon = daemon_with_catalog(Arc::clone(&catalog), 1).await;
+    let list = aft_base::protocol::module_list::ModuleList::of(&daemon.connection);
+    let first = client(&daemon).await;
+    let watching = list.watch(1);
+    first.reopen_route().await.unwrap();
+    assert_eq!(catalog_requests(&daemon), [None]);
+
+    // Once the watch reports a change, the list is read again.
+    {
+        let mut now = catalog.lock().unwrap();
+        now.state = Some("stopped");
+        now.generation = 2;
+    }
+    watching.announced(2);
+    assert!(matches!(
+        first.reopen_route().await,
+        Err(Error::Transport(
+            subc_client_rs::CallError::CapabilityUnprovided { .. }
+        ))
+    ));
+    assert_eq!(catalog_requests(&daemon).len(), 3);
 }
 
 /// One submission checks several capabilities of the executor (submission
