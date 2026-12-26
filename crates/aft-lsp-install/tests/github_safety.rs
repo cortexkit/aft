@@ -455,6 +455,64 @@ async fn retries_after_an_abandoned_partial_download() {
     cache.assert_clean();
 }
 
+/// Tinymist's archives for macOS and Linux hold one folder with the program in
+/// it. Only a folder that holds the whole archive is removed: with a second
+/// entry beside it, the installer can't tell which one is the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn installs_a_program_from_the_only_top_folder_of_its_archive() {
+    let mut fixture = Fixture::new().await;
+    let script = b"#!/bin/sh\ntest \"$1\" = --version\n".as_slice();
+    let stem = "tinymist-x86_64-unknown-linux-gnu";
+    let member = format!("{stem}/tinymist");
+    let regular = tar::EntryType::Regular;
+    for second_entry in [false, true] {
+        let cache = Cache::new();
+        let installer = GithubInstaller::new(fixture.client.clone(), None).unwrap();
+        let paths = cache.paths.clone();
+        let attempt = tokio::spawn(async move {
+            installer
+                .install(
+                    &paths,
+                    server("tinymist").unwrap(),
+                    GithubInstallOptions {
+                        host: HOST,
+                        pin: Some("v0.15.12"),
+                        grace_days: 7,
+                        now: &now,
+                    },
+                    || false,
+                    || {},
+                )
+                .await
+        });
+        let release = json!({"tag_name":"v0.15.12", "assets":[{
+            "name":format!("{stem}.tar.gz"), "browser_download_url":format!("https://{ASSET}/download"),
+        }]});
+        fixture
+            .next("/repos/Myriad-Dreamin/tinymist/releases/tags/v0.15.12")
+            .await
+            .respond(Reply::ok(release.to_string()));
+        let mut entries = vec![(member.as_str(), regular, "", script)];
+        if second_entry {
+            entries.push(("other/tinymist", regular, "", script));
+        }
+        fixture
+            .next("/download")
+            .await
+            .respond(Reply::ok(tar_gz(&entries)));
+        let result = finish(attempt).await;
+        if second_entry {
+            failed(result, "staged archive lacks its executable");
+            continue;
+        }
+        let GithubOutcome::Installed { install, .. } = result.unwrap() else {
+            panic!("tinymist should install from its own folder");
+        };
+        assert_eq!(fs::read(install.folder.join("tinymist")).unwrap(), script);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn refuses_a_symlink_at_the_archive_path() {

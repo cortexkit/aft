@@ -646,6 +646,7 @@ impl Prepare {
             let extracted = root.path().join("extracted");
             fs::create_dir(&extracted)?;
             extract::extract(&self.archive.0, self.kind, &extracted, cancelled)?;
+            extract::unwrap_single_folder(&extracted, &self.relative_binary)?;
             let binary = extracted.join(&self.relative_binary);
             if !fs::symlink_metadata(&binary).is_ok_and(|meta| meta.file_type().is_file()) {
                 return Err(invalid("staged archive lacks its executable"));
