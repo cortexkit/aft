@@ -86,6 +86,20 @@ fn automatic_and_named_checkpoints_do_not_push_each_other_out() {
     assert_eq!(fixture.before_undo(&mut store, 21), [saved_change(1)]);
 }
 
+/// Both kinds at their limit are a normal state, not one that needs a cleanup.
+#[test]
+fn the_status_counts_both_kinds_up_to_their_limits() {
+    let fixture = Fixture::new();
+    let mut store = fixture.start();
+    for index in 0..20 {
+        fixture.named(&mut store, &format!("mine-{index:02}"));
+        fixture.before_undo(&mut store, index);
+    }
+    let source = store.status_count_source(SESSION).unwrap();
+    assert_eq!(source.count_for_push().unwrap().session, 40);
+    assert_eq!(source.count_for_request().unwrap().session, 40);
+}
+
 #[test]
 fn a_checkpoint_for_a_rollback_counts_as_automatic() {
     let fixture = Fixture::new();

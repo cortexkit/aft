@@ -550,7 +550,8 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
     let entries = fs::read_dir(dir).ok()?;
     let mut evidence = vec![(dir.to_path_buf(), dir_version)];
     let mut bytes_left = manifest_bytes;
-    let mut count = 0;
+    let mut named = 0;
+    let mut automatic = 0;
     let mut examined = 0;
     for entry in entries.take(STATUS_DIRECTORY_ENTRIES) {
         examined += 1;
@@ -603,8 +604,15 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
         {
             return None;
         }
-        count += 1;
-        if count > MAX_NAMED_CHECKPOINTS_PER_SESSION {
+        if meta.automatic || is_name_of_saved_change(&name) {
+            automatic += 1;
+        } else {
+            named += 1;
+        }
+        // More of a kind than its limit allows means that a cleanup is due.
+        if named > MAX_NAMED_CHECKPOINTS_PER_SESSION
+            || automatic > MAX_AUTOMATIC_CHECKPOINTS_PER_SESSION
+        {
             return None;
         }
     }
@@ -615,7 +623,7 @@ fn count_checkpoint_manifests(dir: &Path, session: &str, manifest_bytes: usize) 
     evidence
         .iter()
         .all(|(path, version)| StatusFileVersion::of_path(path) == Some(*version))
-        .then_some(count)
+        .then_some(named + automatic)
 }
 
 impl CheckpointStore {
