@@ -347,8 +347,8 @@ argumentMetadata.get = ((schema: { meta?: () => Record<string, unknown> | undefi
 function optionalAboveZero(schema: ReturnType<typeof assertV2Contract>): string[] {
   return Object.entries(schema.properties ?? {})
     .filter(([key, property]) => {
-      const minimum = typeof property === "object" ? property.minimum : undefined;
-      return typeof minimum === "number" && minimum > 0 && !schema.required?.includes(key);
+      if (typeof property !== "object" || schema.required?.includes(key)) return false;
+      return Number(property.minimum) > 0 || Number(property.exclusiveMinimum) >= 0;
     })
     .map(([key]) => key);
 }
