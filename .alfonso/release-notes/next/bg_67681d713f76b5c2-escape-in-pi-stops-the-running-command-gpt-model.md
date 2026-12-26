@@ -1,0 +1,1 @@
+- In Pi and OMP, Escape now stops the shell command that is running, also one that runs on a build server. Before, the session stayed busy, the command went on in the background, and its end woke the agent again. Commands that were started in the background keep running.

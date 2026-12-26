@@ -28,6 +28,7 @@ import {
   isLiveBackgroundTaskReply,
   isTerminalStatus,
   LONGEST_TIMER_DELAY_MS,
+  listenForForegroundAbort,
   maxWatchTimeoutMs,
   maybeAppendConflictsHint,
   maybeAppendGrepSearchHint,
@@ -75,6 +76,7 @@ import {
   unmarkTaskWaiting,
 } from "../bg-notifications.js";
 import { remoteRunsOffered, resolveBashConfig, toolEnabled } from "../config.js";
+import { flushLogs, sessionLog, sessionWarn } from "../logger.js";
 import { isNestedToolCall } from "../nested-calls.js";
 import { isPiWorkerSession } from "../session-kind.js";
 import { clearSyncWatchAbort, isSyncWatchAborted } from "../sync-watch-abort.js";
@@ -619,11 +621,94 @@ function piPowerShellAskText(command: string): string {
 }
 
 /**
+ * The signal that cancels this bash call: the one Pi or OMP passes to the
+ * tool, the session's own, or both.
+ */
+function callCancelSignal(
+  signal: AbortSignal | undefined,
+  extCtx: ExtensionContext,
+): AbortSignal | undefined {
+  const sessionSignal = extCtx.signal;
+  if (!signal || !sessionSignal || signal === sessionSignal) return signal ?? sessionSignal;
+  return AbortSignal.any([signal, sessionSignal]);
+}
+
+/**
+ * What stopping a cancelled call's command needs, read before the call starts:
+ * the person may cancel by opening another session, and Pi's context then
+ * names that one.
+ */
+interface CancellableCall {
+  bridge: AftProjectTransport;
+  sessionID: string | undefined;
+  directory: string;
+}
+
+/**
+ * Send a request that stops the command of a cancelled call. `callBridge` sends
+ * nothing more for a cancelled call, which would hold back this request too.
+ */
+function sendForCancelledCall(
+  { bridge, sessionID }: CancellableCall,
+  command: "bash_abort_inflight" | "bash_kill",
+  params: Record<string, unknown>,
+  transportTimeoutMs: number,
+): Promise<Record<string, unknown>> {
+  return bridge.send(
+    command,
+    { ...params, ...(sessionID ? { session_id: sessionID } : {}) },
+    { transportTimeoutMs, keepBridgeOnTimeout: true },
+  );
+}
+
+/**
+ * Stop a foreground command that AFT handed back as a background task although
+ * its call was cancelled. Returns the text for the cancelled call, or
+ * `undefined` when the command could not be stopped: it then runs on as an
+ * ordinary background task.
+ */
+async function stopCancelledTask(
+  ctx: PluginContext,
+  call: CancellableCall,
+  taskId: string,
+): Promise<string | undefined> {
+  const { sessionID, directory } = call;
+  // The end of this command must not wake the agent the person just stopped.
+  markTaskWaiting(sessionID, taskId);
+  try {
+    const reply = await sendForCancelledCall(
+      call,
+      "bash_kill",
+      { task_id: taskId },
+      BASH_TRANSPORT_TIMEOUT_MS,
+    );
+    if (reply.success === false) throw new Error(String(reply.message ?? "bash_kill failed"));
+    if (typeof reply.cancel_pending === "string") {
+      // The build server has not confirmed the stop, so the job may still run
+      // and its end is worth a reminder.
+      unmarkTaskWaiting(sessionID, taskId);
+      return `The command was cancelled. ${reply.cancel_pending}`;
+    }
+    await markBgCompletionDelivered({ ctx, directory, sessionID }, taskId);
+    return typeof reply.remote_cancel === "string"
+      ? `The command was cancelled. ${reply.remote_cancel}`
+      : "The command was cancelled and stopped.";
+  } catch (error) {
+    unmarkTaskWaiting(sessionID, taskId);
+    sessionWarn(
+      sessionID ?? "",
+      `[bash] could not stop cancelled task ${taskId}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+}
+
+/**
  * Wait for a script's bash task to finish after AFT handed it back still
  * running, then return its terminal status with the structured output. The
  * wait marks the task as consumed so its completion is not also announced to
- * the model. Returns `undefined` when the call is cancelled first; the task
- * then stays an ordinary background task.
+ * the model. Returns `undefined` when the call is cancelled first; the caller
+ * then has to stop the task.
  */
 async function waitForNestedBash(
   ctx: PluginContext,
@@ -655,6 +740,8 @@ async function waitForNestedBash(
     }
   } catch (error) {
     unmarkTaskWaiting(sessionID, taskId);
+    // A cancellation also refuses a status request that is about to be sent.
+    if (signal?.aborted) return undefined;
     throw error;
   }
 }
@@ -919,6 +1006,29 @@ export function registerBashTool(
       let streamed = "";
       let usedHostFallback = false;
       let response: Record<string, unknown>;
+      // Pi waits for this call to return even after the person cancelled it, so
+      // the command has to be killed for the session to come free. A call that
+      // is already cancelled here never sends its command, so it needs no abort.
+      const cancelSignal = callCancelSignal(signal, extCtx);
+      const cancellable = {
+        bridge,
+        sessionID: resolveSessionId(extCtx),
+        directory: extCtx.cwd,
+      };
+      const stopListeningForAbort =
+        effectiveBackground || cancelSignal?.aborted
+          ? () => {}
+          : listenForForegroundAbort({
+              signal: cancelSignal,
+              requestAbort: (transportTimeoutMs) =>
+                sendForCancelledCall(cancellable, "bash_abort_inflight", {}, transportTimeoutMs),
+              // Pi may exit right after a cancelled call, before a buffered
+              // log line would be written.
+              report: async (message, data) => {
+                sessionLog(cancellable.sessionID ?? "", message, data);
+                await flushLogs();
+              },
+            });
       try {
         // Pi registers this tool directly as well as through the funnel, so
         // bind the call's own cancellation signal and outside-access policy
@@ -975,7 +1085,7 @@ export function registerBashTool(
           // Registered directly (not through the funnel) this call has no
           // policy yet, so take it from the current config.
           currentOutsideAccessPolicy() ?? outsideAccessPolicyFor(ctx),
-        );
+        ).finally(stopListeningForAbort);
       } catch (error) {
         const fallbackCause = classifyBashHostFallbackError(error);
         if (fallbackCause === undefined) throw error;
@@ -1073,7 +1183,7 @@ export function registerBashTool(
         // A script's call that reached AFT's blocking-wait limit (or a remote
         // hand-back) is still waited out here, so the script gets the result.
         const finished = nestedForeground
-          ? await waitForNestedBash(ctx, bridge, extCtx, response.task_id, signal)
+          ? await waitForNestedBash(ctx, bridge, extCtx, response.task_id, cancelSignal)
           : undefined;
         if (finished) {
           return withStructuredContent(
@@ -1084,6 +1194,13 @@ export function registerBashTool(
             }),
             bashFinishedContent(finished),
           );
+        }
+        // Cancelled while AFT was handing the command back, or after that: an
+        // abort request no longer finds the command, so stop it by its task ID.
+        // A task the agent asked to run in the background is left alone.
+        if (!effectiveBackground && cancelSignal?.aborted) {
+          const stopped = await stopCancelledTask(ctx, cancellable, response.task_id);
+          if (stopped !== undefined) throw new Error(stopped);
         }
         trackBgTask(resolveSessionId(extCtx), response.task_id);
         // The Rust engine words this hand-off text for the caller's role

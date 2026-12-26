@@ -20,6 +20,7 @@ export {
   PROJECT_ONLY_BLOCKED_BASH_ENV_SUBSTRINGS,
   PROJECT_ONLY_NETWORK_BLOCKED_BASH_ENV_NAMES,
 } from "./bash-env.js";
+export { type ForegroundAbortOptions, listenForForegroundAbort } from "./bash-foreground-abort.js";
 // --- bash output hints (shared by both plugin hosts) ---
 export {
   formatForegroundResult,
