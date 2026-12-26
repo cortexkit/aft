@@ -1175,9 +1175,6 @@ mod local_launch_tests {
         }
         aft_base::platform_tls::install_default_provider();
         let company = "http://proxy.test:8080";
-        for key in PROXY_KEYS.iter().chain(&REMOVE_KEYS) {
-            std::env::set_var(key, company);
-        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let scope = crate::secret::SecretScope::from_stamp(
@@ -1211,42 +1208,71 @@ mod local_launch_tests {
             ended_ssh_lines: Vec::new(),
         }));
         let own = runtime.lock().unwrap().proxy.proxy_url().to_string();
-        let task = super::super::persistence::allocate_task_layout(&root, "company-proxy").unwrap();
-        let request = HashMap::new();
-        let policy = SpawnPlan::Unenforced {
-            mode: crate::config::SandboxMode::Credentials,
-            worker_gh_fence: false,
+        // First the proxy from the computer's settings, then the one from variables.
+        let proxy = || {
+            Some(aft_base::system_proxy::ProxyForCommands {
+                address: company.into(),
+                in_local_network: false,
+            })
         };
-        let environment = crate::sandbox_spawn::approved_environment_for_plan(&policy, &request);
-        let prepared = crate::sandbox_spawn::prepare_task_payload(
-            &task,
-            b"true",
-            &root,
-            &root,
-            &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
-            Path::new("/bin/sh"),
-            &environment,
-        )
-        .unwrap();
-        let plan = policy.with_prepared_task(prepared);
-        let values = |expected: [Option<&str>; 2]| {
-            let mut command = std::process::Command::new("true");
-            crate::sandbox_spawn::apply_sandbox_environment(&plan, &mut command, &request);
-            for (keys, expected) in [PROXY_KEYS, REMOVE_KEYS].into_iter().zip(expected) {
-                for key in keys {
-                    let value = command.get_envs().find(|(name, _)| *name == key);
-                    let value = value.and_then(|(_, value)| value?.to_str());
-                    assert_eq!(value, expected, "{key}");
+        aft_base::system_proxy::set_for_test(Some(aft_base::system_proxy::SystemProxies {
+            http: proxy(),
+            https: proxy(),
+            exceptions: company.into(),
+        }));
+        for from_variables in [false, true] {
+            if from_variables {
+                for key in PROXY_KEYS.iter().chain(&REMOVE_KEYS) {
+                    std::env::set_var(key, company);
                 }
             }
-        };
-        values([Some(company), Some(company)]);
-        plan.prepared_task()
-            .unwrap()
-            .set_secret_runtime(runtime.clone());
-        values([Some(&own), None]);
-        runtime.lock().unwrap().local = true;
-        values([None, None]);
+            let task =
+                super::super::persistence::allocate_task_layout(&root, "company-proxy").unwrap();
+            let request = HashMap::new();
+            let policy = SpawnPlan::Unenforced {
+                mode: crate::config::SandboxMode::Credentials,
+                worker_gh_fence: false,
+            };
+            let environment =
+                crate::sandbox_spawn::approved_environment_for_plan(&policy, &request);
+            let prepared = crate::sandbox_spawn::prepare_task_payload(
+                &task,
+                b"true",
+                &root,
+                &root,
+                &crate::sandbox_spawn::AuthenticatedPrincipal::FirstParty,
+                Path::new("/bin/sh"),
+                &environment,
+            )
+            .unwrap();
+            let plan = policy.with_prepared_task(prepared);
+            let values = |expected: [Option<&str>; 2]| {
+                let mut command = std::process::Command::new("true");
+                crate::sandbox_spawn::apply_sandbox_environment(&plan, &mut command, &request);
+                for (keys, expected) in [PROXY_KEYS, REMOVE_KEYS].into_iter().zip(expected) {
+                    for key in keys {
+                        let value = command.get_envs().find(|(name, _)| *name == key);
+                        let value = value.and_then(|(_, value)| value?.to_str());
+                        assert_eq!(value, expected, "{key}");
+                    }
+                }
+            };
+            if from_variables {
+                values([Some(company), Some(company)]);
+            } else {
+                for key in PROXY_KEYS.iter().chain(&["NO_PROXY", "no_proxy"]) {
+                    let value = environment.get(std::ffi::OsStr::new(key));
+                    assert_eq!(value, Some(&company.into()), "{key}");
+                }
+            }
+            runtime.lock().unwrap().local = false;
+            plan.prepared_task()
+                .unwrap()
+                .set_secret_runtime(runtime.clone());
+            values([Some(&own), None]);
+            runtime.lock().unwrap().local = true;
+            values([None, None]);
+        }
     }
 
     #[test]

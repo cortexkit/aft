@@ -92,6 +92,7 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
+ "system-configuration",
  "tempfile",
  "tikv-jemalloc-ctl",
  "tikv-jemalloc-sys",

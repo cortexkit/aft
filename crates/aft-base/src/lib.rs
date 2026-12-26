@@ -192,6 +192,7 @@ pub mod subc_config;
 #[cfg(any(test, feature = "test-support"))]
 pub mod subc_fake;
 pub mod symbols;
+pub mod system_proxy;
 pub mod system_temp;
 #[doc(hidden)]
 pub mod task_entry;

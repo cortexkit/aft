@@ -282,7 +282,7 @@ The Windows sandbox needs Windows 11, build 26100.9278 or a later 26100 build, o
 On every system:
 
 - **Protect your other projects.** Put the folder that holds them in `/sandbox/write_deny`. Then commands at `credentials` and `standard` can change only their own project in it, and folders that you approved.
-- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network. If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for AFT, commands in the sandbox get the proxy's address without its name and password.
+- **The sandbox isn't a network filter.** Commands can use the internet. On Windows, they can't reach other computers in your local network. If `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` is set for AFT, commands in the sandbox get the proxy's address without its name and password. If none of them is set, they get the address of the proxy in the network settings of macOS or Windows.
 - **On macOS, and on Linux with bubblewrap, a command in a sandbox can't open apps, files or links on your desktop.**
 - **On macOS, `ps` and `top` don't work in a sandbox.** `pgrep` does.
 - **A project can choose a stricter level than you, never a looser one.**
