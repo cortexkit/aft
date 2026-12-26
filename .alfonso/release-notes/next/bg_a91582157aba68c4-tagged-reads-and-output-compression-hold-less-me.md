@@ -1,0 +1,1 @@
+- With tagged lines switched on, reading a large part of a very long file takes much less memory: AFT now keeps only the lines the reply can show, not every line that was asked for.

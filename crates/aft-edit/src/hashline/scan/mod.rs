@@ -18,7 +18,9 @@ use std::time::SystemTime;
 pub use crate::hashline::oracle::{normalize_for_tag, tag_for};
 
 mod line_set;
+mod line_slices;
 pub use line_set::LineSet;
+pub(crate) use line_slices::{LineSlice, LineSlices};
 
 /// The maximum size of a read for which callers may choose to publish a
 /// taggable snapshot.  The scanner itself does not enforce this policy: the
@@ -408,6 +410,31 @@ impl Snapshot {
     pub fn verify_record(&self, line_number: usize, expected: &RawLineRecord) -> bool {
         self.raw_record(line_number) == Some(expected)
     }
+
+    /// Keep records of `lines`, which must come in order from the bytes this
+    /// snapshot was made of. They become its only seen lines.
+    pub(crate) fn see_only<'a>(&mut self, lines: impl Iterator<Item = LineSlice<'a>>) {
+        self.records.clear();
+        self.retained_lines.clear();
+        for line in lines {
+            let record = RawLineRecord::new(line.content.to_vec(), line.terminator);
+            self.records.insert(line.line_number, record.clone());
+            self.retained_lines.insert(
+                line.line_number,
+                RetainedLine {
+                    line_number: line.line_number,
+                    record,
+                    byte_start: line.byte_start,
+                    byte_end: line.byte_end,
+                },
+            );
+        }
+        let seen: BTreeSet<usize> = self.records.keys().copied().collect();
+        self.boundary.first_seen = seen.first().copied();
+        self.boundary.last_seen = seen.last().copied();
+        self.coverage.retained_lines = seen.clone();
+        self.coverage.seen_lines = seen;
+    }
 }
 
 /// Result of a completed forward scan.  `snapshot` is `Some` only after EOF
@@ -615,11 +642,7 @@ impl ForwardScanner {
             .iter()
             .map(|(&line_number, retained)| (line_number, retained.record.clone()))
             .collect();
-        let normalized_bytes = normalize_for_tag(&self.raw_bytes);
-        let tag = format!(
-            "{:04X}",
-            crate::hashline::oracle::xxhash32_seed_zero(&normalized_bytes) & 0xFFFF
-        );
+        let (normalized_bytes, tag) = normalize_and_tag(&self.raw_bytes);
         let mut capture_provenance = self.capture_provenance.clone();
         capture_provenance.byte_len = Some(self.raw_bytes.len() as u64);
         let snapshot = Snapshot {
@@ -702,6 +725,54 @@ pub fn scan_reader_with_provenance<R: Read>(
 pub fn count_lines(bytes: &[u8]) -> usize {
     let terminated = bytes.iter().filter(|byte| **byte == b'\n').count();
     terminated + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+}
+
+fn normalize_and_tag(bytes: &[u8]) -> (Vec<u8>, String) {
+    let normalized_bytes = normalize_for_tag(bytes);
+    let tag = format!(
+        "{:04X}",
+        crate::hashline::oracle::xxhash32_seed_zero(&normalized_bytes) & 0xFFFF
+    );
+    (normalized_bytes, tag)
+}
+
+/// The snapshot a scan of `bytes` gives, but with no line seen yet.
+///
+/// Which of the requested lines a reply can show depends on its size limit,
+/// and rendering them needs the tag first. A reader therefore renders from
+/// [`LineSlices`] and adds the shown lines with [`Snapshot::see_only`], so a
+/// request for a million lines makes no record of those the reply leaves out.
+pub(crate) fn scan_bytes_without_lines(bytes: &[u8], request: ScanRequest) -> Snapshot {
+    let (normalized_bytes, tag) = normalize_and_tag(bytes);
+    let total_lines = count_lines(bytes);
+    let byte_count = bytes.len() as u64;
+    Snapshot {
+        tag,
+        normalized_bytes,
+        records: BTreeMap::new(),
+        retained_lines: BTreeMap::new(),
+        coverage: ScanCoverage {
+            requested_lines: request.coverage.requested_lines,
+            retain_all: request.coverage.retain_all,
+            retained_lines: BTreeSet::new(),
+            seen_lines: BTreeSet::new(),
+            scanned_line_count: total_lines,
+            total_lines,
+            byte_count,
+            eof_observed: true,
+        },
+        boundary: BoundaryEvidence {
+            empty_file: bytes.is_empty(),
+            bof_observed: true,
+            eof_observed: true,
+            first_seen: None,
+            last_seen: None,
+        },
+        total_lines,
+        byte_count,
+        capture_provenance: request.provenance.clone().with_byte_len(byte_count),
+        provenance: request.provenance,
+    }
 }
 
 /// Convenience whole-file scan for in-memory bytes.

@@ -1191,7 +1191,7 @@ pub static EXCLUSIONS: &[ExclusionEntry] = &[
     },
     ExclusionEntry {
         file: "hashline/snapshot/mod.rs",
-        enclosing_item: "read_body_limit, render_tagged_snapshot_with_options, render_tagless_snapshot_with_options",
+        enclosing_item: "read_body_limit, render_tagged_rows, render_tagless_rows",
         location_or_primitive: "hashline display and raw-text JSON byte budgets with reserved finalization headroom",
         reason: "source-text byte ceilings, not a result list; one contiguous selection is decided before publishing exactly the rendered seen-line set, and existing footers plus read continuation fields disclose elision; finalization preserves published rows and spends reserved headroom on notices",
     },
