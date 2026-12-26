@@ -386,6 +386,113 @@ fn child_texts(
 // grep and glob
 // ---------------------------------------------------------------------------
 
+/// Bytes that the answers of child repositories may hold together while they
+/// wait for the ones before them to be merged. A reply that keeps all of its
+/// 100,000 rows takes about 40 MiB with lines of ordinary length.
+const WAITING_ANSWER_BYTES: usize = 64 * 1024 * 1024;
+
+fn waiting_answer_bytes(root: &Path) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(limit) = held_answers_for_test::byte_limit(root) {
+        return limit;
+    }
+    let _ = root;
+    WAITING_ANSWER_BYTES
+}
+
+fn answer_bytes(result: &GrepResult) -> usize {
+    result
+        .matches
+        .iter()
+        .map(|row| {
+            std::mem::size_of_val(row)
+                + row.file.as_os_str().len()
+                + row.line_text.capacity()
+                + row.match_text.capacity()
+        })
+        .sum()
+}
+
+fn add_query_timings(
+    phases: &mut GrepExecutionPhaseTimings,
+    timings: crate::search_index::GrepQueryPhaseTimings,
+) {
+    phases.query.trigram_lookup += timings.trigram_lookup;
+    phases.query.pread_verify += timings.pread_verify;
+    phases.query.candidate_count += timings.candidate_count;
+    phases.query.bytes_verified += timings.bytes_verified;
+}
+
+/// A child's search has finished and its rows are in memory.
+fn note_answer_found(root: &Path, result: &GrepResult) {
+    #[cfg(any(test, feature = "test-support"))]
+    held_answers_for_test::found(root, result.matches.len(), answer_bytes(result));
+    let _ = (root, result);
+}
+
+/// A child's rows are merged into the reply, or given up.
+fn note_answer_gone(root: &Path, result: &GrepResult) {
+    #[cfg(any(test, feature = "test-support"))]
+    held_answers_for_test::gone(root, result.matches.len(), answer_bytes(result));
+    let _ = (root, result);
+}
+
+/// Rows and bytes that the answers of child repositories hold between the end
+/// of their search and their merge, by parent folder.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod held_answers_for_test {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct Held {
+        rows: usize,
+        bytes: usize,
+        pub most_rows: usize,
+        pub most_bytes: usize,
+        pub searches: usize,
+    }
+
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, Held>>> = OnceLock::new();
+    static BYTE_LIMITS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+
+    pub(super) fn found(root: &Path, rows: usize, bytes: usize) {
+        let mut held = HELD.get_or_init(Default::default).lock().unwrap();
+        let held = held.entry(root.to_path_buf()).or_default();
+        held.searches += 1;
+        held.rows += rows;
+        held.bytes += bytes;
+        held.most_rows = held.most_rows.max(held.rows);
+        held.most_bytes = held.most_bytes.max(held.bytes);
+    }
+
+    pub(super) fn gone(root: &Path, rows: usize, bytes: usize) {
+        let mut held = HELD.get_or_init(Default::default).lock().unwrap();
+        let held = held.entry(root.to_path_buf()).or_default();
+        held.rows -= rows;
+        held.bytes -= bytes;
+    }
+
+    /// The counts since the last call for `root`.
+    pub fn take(root: &Path) -> Held {
+        let mut held = HELD.get_or_init(Default::default).lock().unwrap();
+        held.remove(root).unwrap_or_default()
+    }
+
+    /// Lets the waiting answers of the parent folder `root` hold `bytes`.
+    pub fn set_byte_limit(root: &Path, bytes: usize) {
+        let mut limits = BYTE_LIMITS.get_or_init(Default::default).lock().unwrap();
+        limits.insert(root.to_path_buf(), bytes);
+    }
+
+    pub(super) fn byte_limit(root: &Path) -> Option<usize> {
+        let limits = BYTE_LIMITS.get_or_init(Default::default).lock().unwrap();
+        limits.get(root).copied()
+    }
+}
+
 /// The parent session's grep: every directory root is answered from the
 /// warm trigram snapshots of the children it overlaps, walking children whose
 /// indexes are still building. Explicit files and
@@ -492,16 +599,48 @@ pub fn grep_fan_out(
         use rayon::prelude::*;
         let own_workspace = crate::project_content::own_agent_workspace();
         let judged = crate::data_layer::read_fence::judged_call();
+        // Rayon's threads know nothing about the call they work for.
+        let as_this_call = || {
+            (
+                crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone()),
+                crate::data_layer::read_fence::carry_judged_call(judged.clone()),
+            )
+        };
+        let search = |snapshot: &SearchIndexSnapshot, max_results: usize| {
+            let (result, timings) = snapshot
+                .search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
+                    pattern,
+                    &query,
+                    filters,
+                    search_root,
+                    max_results,
+                    params.path_exclusion,
+                    order,
+                    row_budget,
+                )
+                .unwrap_or_else(|error| {
+                    (
+                        crate::grep_executor::failed_index_grep(error),
+                        crate::search_index::GrepQueryPhaseTimings::default(),
+                    )
+                });
+            note_answer_found(&project_root, &result);
+            (result, timings)
+        };
         // As many children at once as there are threads to search them, so that
         // the rows of the others are not held until the last one is done.
         for group in sources.chunks(rayon::current_num_threads().max(1)) {
+            // The answers are merged in the order of the children, so all but
+            // the first have to wait. Together the waiting ones may hold as
+            // many rows as the reply itself. A child with more than its share
+            // gives them up and is searched again, alone, when its turn comes.
+            let waiting_rows = (max_results / group.len()).max(1);
+            let waiting_bytes = waiting_answer_bytes(&project_root) / group.len();
             let answers = group
                 .par_iter()
-                .map(|(child, text)| {
-                    // Rayon's threads know nothing about the call they work for.
-                    let _own_workspace =
-                        crate::data_layer::read_fence::own_workspace_guard(own_workspace.clone());
-                    let _judged = crate::data_layer::read_fence::carry_judged_call(judged.clone());
+                .enumerate()
+                .map(|(place, (child, text))| {
+                    let _call = as_this_call();
                     let has_files = text.has_files_matching(search_root, filters);
                     let snapshot = match text.candidates(&plan) {
                         Ok(snapshot) => snapshot,
@@ -511,39 +650,49 @@ pub fn grep_fan_out(
                             let error = session.note_child_failure(child, "parent_trigram", &error);
                             return (
                                 has_files,
-                                crate::grep_executor::failed_index_grep(std::io::Error::other(
-                                    crate::data_layer::status::view_load_failure_message(error),
+                                Ok(crate::grep_executor::failed_index_grep(
+                                    std::io::Error::other(
+                                        crate::data_layer::status::view_load_failure_message(error),
+                                    ),
                                 )),
                                 crate::search_index::GrepQueryPhaseTimings::default(),
                             );
                         }
                     };
-                    let (result, timings) = match snapshot
-                        .search_grep_profiled_with_filters_and_query_in_order_with_row_budget(
-                            pattern,
-                            &query,
-                            filters,
-                            search_root,
-                            max_results,
-                            params.path_exclusion,
-                            order,
-                            row_budget,
-                        ) {
-                        Ok(result) => result,
-                        Err(error) => (
-                            crate::grep_executor::failed_index_grep(error),
-                            crate::search_index::GrepQueryPhaseTimings::default(),
-                        ),
-                    };
-                    (has_files, result, timings)
+                    if place == 0 {
+                        let (result, timings) = search(&snapshot, max_results);
+                        return (has_files, Ok(result), timings);
+                    }
+                    let (result, mut timings) = search(&snapshot, waiting_rows);
+                    // Only a search that its row limit stopped can answer
+                    // differently when it may keep more rows.
+                    let rows_cut = waiting_rows < max_results
+                        && result.truncated
+                        && result.matches.len() >= waiting_rows;
+                    if rows_cut || answer_bytes(&result) > waiting_bytes {
+                        note_answer_gone(&project_root, &result);
+                        // The second search counts the same files.
+                        timings.candidate_count = 0;
+                        return (has_files, Err(snapshot), timings);
+                    }
+                    (has_files, Ok(result), timings)
                 })
                 .collect::<Vec<_>>();
-            for (has_files, result, timings) in answers {
+            for (has_files, answer, timings) in answers {
                 scope_has_files |= has_files;
-                phases.query.trigram_lookup += timings.trigram_lookup;
-                phases.query.pread_verify += timings.pread_verify;
-                phases.query.candidate_count += timings.candidate_count;
-                phases.query.bytes_verified += timings.bytes_verified;
+                add_query_timings(&mut phases, timings);
+                let result = answer.unwrap_or_else(|snapshot| {
+                    let again = || {
+                        let _call = as_this_call();
+                        search(&snapshot, max_results)
+                    };
+                    // On a thread of the pool, as the first time: this thread
+                    // may carry limits of the call that those don't.
+                    let ((result, timings), ()) = rayon::join(again, || ());
+                    add_query_timings(&mut phases, timings);
+                    result
+                });
+                note_answer_gone(&project_root, &result);
                 merge.add(result);
             }
         }

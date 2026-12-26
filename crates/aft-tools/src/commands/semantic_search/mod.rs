@@ -6945,11 +6945,11 @@ fn execute_degraded_grep_fallback(
             walk_truncated: walk_budget_reached,
             skipped_foreign_mounts,
             missing_on_disk: 0,
-            // The degraded walk's time budget is reported through
-            // `walk_truncated` above.
+            // The walk's time budget is reported through `walk_truncated` above.
             scan_deadline_reached: false,
             files_read_directly: files_searched,
             walk_bound: walk_budget_reached.then_some(crate::search_index::WalkBound::TimeBudget),
+            file_kinds: Default::default(),
         },
         file_cap_reached,
         file_limit: DEGRADED_GREP_FILE_LIMIT,
@@ -12826,6 +12826,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: Default::default(),
         };
         let text = format_grep_lexical_unavailable_text(
             "Semantic index is loading.",

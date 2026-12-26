@@ -93,6 +93,9 @@ impl<'a, C: FnMut(&Path) -> PathBuf> GrepMerge<'a, C> {
         merged.scan_deadline_reached |= result.scan_deadline_reached;
         merged.files_read_directly += result.files_read_directly;
         merged.walk_bound = merged.walk_bound.or(result.walk_bound);
+        for (path, kind) in result.file_kinds {
+            merged.file_kinds.entry(path).or_insert(kind);
+        }
         #[cfg(test)]
         MOST_ROWS_HELD.with(|most| {
             let held = self.merged.matches.len() + result.matches.len();

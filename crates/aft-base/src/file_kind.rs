@@ -127,6 +127,48 @@ impl FileKind {
     }
 }
 
+/// What the first bytes of a file say about its content, for a file whose name
+/// leaves the answer to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeadKind {
+    content: ContentKind,
+    marker: Option<&'static str>,
+}
+
+/// Judge `path` by `bytes`, the file's content from its start. `None` when the
+/// file name decides the kind, or when no content check applies to it: those
+/// files need no bytes.
+pub fn judge_head(path: &Path, bytes: &[u8]) -> Option<HeadKind> {
+    let file_name = path.file_name()?.to_string_lossy();
+    if classify_by_name(None, &file_name).is_some() {
+        return None;
+    }
+    let checks = ContentChecks::for_name(&file_name);
+    if !checks.any() {
+        return None;
+    }
+    let (content, marker) = checks.decide(&file_name, bytes);
+    Some(HeadKind { content, marker })
+}
+
+/// Kinds of the files that a search read whole, collected by its threads, so
+/// that laying out the answer doesn't open the same files again.
+#[derive(Debug, Default)]
+pub struct HeldKinds(std::sync::Mutex<HashMap<std::path::PathBuf, HeadKind>>);
+
+impl HeldKinds {
+    /// Note the kind of `path` from the bytes that the search holds.
+    pub fn note(&self, path: &Path, bytes: &[u8]) {
+        if let (Some(kind), Ok(mut kinds)) = (judge_head(path, bytes), self.0.lock()) {
+            kinds.entry(path.to_path_buf()).or_insert(kind);
+        }
+    }
+
+    pub fn into_kinds(self) -> HashMap<std::path::PathBuf, HeadKind> {
+        self.0.into_inner().unwrap_or_default()
+    }
+}
+
 /// Lockfiles by exact file name, compared ASCII case-insensitively.
 const LOCKFILE_NAMES: &[&str] = &[
     "bun.lock",
@@ -227,6 +269,34 @@ pub struct FileKindCache {
 impl FileKindCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// As [`Self::classify`], but a file that a search has already judged by
+    /// its bytes is not opened again. A file rewritten since then keeps the
+    /// kind of the content that was searched.
+    pub fn classify_searched(
+        &mut self,
+        project_root: &Path,
+        path: &Path,
+        judged: Option<&HeadKind>,
+    ) -> FileKind {
+        let Some(head) = judged else {
+            return self.classify(project_root, path, None);
+        };
+        let relative = relative_within(project_root, path);
+        let test = test_role(relative.as_deref().unwrap_or(path));
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        // The folders below the project can still decide the kind.
+        let (content, marker) = classify_by_name(relative.as_deref(), &file_name)
+            .unwrap_or((head.content, head.marker));
+        FileKind {
+            content,
+            test,
+            marker,
+        }
     }
 
     /// Name the kind of `path`. Only the part of `path` below
@@ -1150,6 +1220,36 @@ mod tests {
         assert!(first > 0);
         cache.classify(root, &file, None);
         assert_eq!(read_probe::bytes_read(&file), first);
+    }
+
+    #[test]
+    fn file_kind_judged_from_searched_bytes_is_the_kind_a_fresh_look_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let header = "// @generated\nconst x = 1;\n".to_string();
+        let long_line = format!("{{\"blob\": \"{}\"}}\n", "a".repeat(300));
+        for (relative, body, judged) in [
+            ("src/api.ts", header.clone(), true),
+            ("src/app.ts", "const x = 1;\n".to_string(), true),
+            ("data/rows.json", long_line, true),
+            ("dist/bundle.js", "x".repeat(20 * 1024), true),
+            // Nothing in these can change their kind.
+            ("docs/api.md", header.clone(), false),
+            ("bun.lock", header.clone(), false),
+            // The folder decides, whatever the content says.
+            ("src/generated/types.ts", "const x = 1;\n".to_string(), true),
+            ("tests/fixtures/api.ts", header, true),
+        ] {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &body).unwrap();
+            let head = judge_head(&path, body.as_bytes());
+            assert_eq!(head.is_some(), judged, "{relative}");
+            let mut cache = FileKindCache::new();
+            let searched = cache.classify_searched(root, &path, head.as_ref());
+            assert_eq!(read_probe::bytes_read(&path), 0, "{relative}");
+            assert_eq!(searched, classify(root, &path, None), "{relative}");
+        }
     }
 
     #[test]

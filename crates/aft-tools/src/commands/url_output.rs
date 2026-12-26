@@ -196,9 +196,10 @@ pub(crate) fn disclose_download(path: &Path, response: &mut Response) {
     }
 }
 
-struct Member<'a> {
+struct Member {
     name: String,
-    value: &'a str,
+    /// Where the value is in the scanned text.
+    value: std::ops::Range<usize>,
     complete: bool,
 }
 
@@ -220,7 +221,9 @@ fn skip_space(bytes: &[u8], i: &mut usize) {
     }
 }
 
-fn top_level_members(source: &str) -> Vec<Member<'_>> {
+fn top_level_members(source: &str) -> Vec<Member> {
+    #[cfg(test)]
+    JSON_KEY_SCANS.with(|count| count.set(count.get() + 1));
     let bytes = source.as_bytes();
     let mut i = 0;
     skip_space(bytes, &mut i);
@@ -273,7 +276,7 @@ fn top_level_members(source: &str) -> Vec<Member<'_>> {
         complete &= i < bytes.len() && depth == 0;
         members.push(Member {
             name,
-            value: source[start..i].trim_end(),
+            value: start..start + source[start..i].trim_end().len(),
             complete,
         });
         if bytes.get(i) != Some(&b',') {
@@ -284,63 +287,96 @@ fn top_level_members(source: &str) -> Vec<Member<'_>> {
     members
 }
 
-pub(crate) fn json_preview(req: &RawRequest, source: &str, symbol: Option<&str>) -> Response {
-    let members = top_level_members(source);
-    if let Some(symbol) = symbol {
-        if let Some(member) = members.iter().find(|m| m.name == symbol) {
-            let mut content = member.value.to_string();
-            if !member.complete {
-                content.insert_str(
-                    0,
-                    "Partial value from downloaded prefix (not complete JSON):\n",
-                );
-            }
-            let complete = member.complete && content.len() <= URL_OUTPUT_BYTES - 1024;
-            cap_text(
-                &mut content,
-                URL_OUTPUT_BYTES - 1024,
-                "a filtered URL selecting a smaller value",
-            );
-            return Response::success(
-                &req.id,
-                serde_json::json!({
-                    "name": symbol, "kind": "json_value", "content": content,
-                    "complete": complete,
-                }),
-            );
+#[cfg(test)]
+thread_local! {
+    /// Passes over a JSON document for its top-level keys on this thread.
+    pub(super) static JSON_KEY_SCANS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The top-level keys of one downloaded JSON document. Finding them reads the
+/// whole document, so lookups of several keys share them.
+pub(crate) struct JsonKeys {
+    members: Vec<Member>,
+    /// The keys as a reply lists them, once a reply did.
+    listing: std::cell::OnceCell<String>,
+}
+
+impl JsonKeys {
+    pub(crate) fn scan(source: &str) -> Self {
+        Self {
+            members: top_level_members(source),
+            listing: std::cell::OnceCell::new(),
         }
     }
-    let mut text = match symbol {
-        Some(symbol) => format!("Top-level key {symbol:?} not found in downloaded prefix.\n"),
-        None => String::new(),
-    };
-    text.push_str("JSON top-level keys and value sizes in downloaded prefix:\n");
-    if members.is_empty() {
+
+    fn listing(&self) -> &str {
+        self.listing.get_or_init(|| {
+            let mut text = String::new();
+            if self.members.is_empty() {
+                text.push_str(
+                    "No top-level object keys available (array, scalar, or incomplete object).\n",
+                );
+            }
+            for member in &self.members {
+                text.push_str(&format!(
+                    "- {:?}: {}{} bytes\n",
+                    member.name,
+                    if member.complete { "" } else { "≥" },
+                    member.value.len()
+                ));
+            }
+            text
+        })
+    }
+
+    /// The value of the top-level key `symbol` of `source`, the text that was
+    /// scanned, or the list of its keys.
+    pub(crate) fn preview(&self, req: &RawRequest, source: &str, symbol: Option<&str>) -> Response {
+        if let Some(symbol) = symbol {
+            if let Some(member) = self.members.iter().find(|m| m.name == symbol) {
+                let mut content = source[member.value.clone()].to_string();
+                if !member.complete {
+                    content.insert_str(
+                        0,
+                        "Partial value from downloaded prefix (not complete JSON):\n",
+                    );
+                }
+                let complete = member.complete && content.len() <= URL_OUTPUT_BYTES - 1024;
+                cap_text(
+                    &mut content,
+                    URL_OUTPUT_BYTES - 1024,
+                    "a filtered URL selecting a smaller value",
+                );
+                return Response::success(
+                    &req.id,
+                    serde_json::json!({
+                        "name": symbol, "kind": "json_value", "content": content,
+                        "complete": complete,
+                    }),
+                );
+            }
+        }
+        let mut text = match symbol {
+            Some(symbol) => format!("Top-level key {symbol:?} not found in downloaded prefix.\n"),
+            None => String::new(),
+        };
+        text.push_str("JSON top-level keys and value sizes in downloaded prefix:\n");
+        text.push_str(self.listing());
         text.push_str(
-            "No top-level object keys available (array, scalar, or incomplete object).\n",
+            "Select a listed top-level key with symbols, or narrow the URL with server-side filters.",
         );
+        let complete = text.len() <= URL_OUTPUT_BYTES - 1024;
+        cap_text(
+            &mut text,
+            URL_OUTPUT_BYTES - 1024,
+            "a filtered URL with fewer top-level keys",
+        );
+        Response::success(
+            &req.id,
+            serde_json::json!({"content": text, "kind": "json_keys", "complete": complete}),
+        )
     }
-    for member in members {
-        text.push_str(&format!(
-            "- {:?}: {}{} bytes\n",
-            member.name,
-            if member.complete { "" } else { "≥" },
-            member.value.len()
-        ));
-    }
-    text.push_str(
-        "Select a listed top-level key with symbols, or narrow the URL with server-side filters.",
-    );
-    let complete = text.len() <= URL_OUTPUT_BYTES - 1024;
-    cap_text(
-        &mut text,
-        URL_OUTPUT_BYTES - 1024,
-        "a filtered URL with fewer top-level keys",
-    );
-    Response::success(
-        &req.id,
-        serde_json::json!({"content": text, "kind": "json_keys", "complete": complete}),
-    )
 }
 
 #[cfg(test)]
@@ -353,9 +389,12 @@ mod tests {
         let members = top_level_members(source);
         assert_eq!(members.len(), 3);
         assert_eq!(members[0].name, "a.b");
-        assert_eq!(members[0].value, r#"{"nested":["},\"",1]}"#);
+        assert_eq!(
+            &source[members[0].value.clone()],
+            r#"{"nested":["},\"",1]}"#
+        );
         assert!(members[0].complete);
-        assert_eq!(members[1].value, "\"界\"");
+        assert_eq!(&source[members[1].value.clone()], "\"界\"");
         assert!(!members[2].complete);
     }
 

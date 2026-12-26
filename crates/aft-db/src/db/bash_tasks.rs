@@ -491,6 +491,40 @@ pub fn recorded_task_ids(
     Ok(found)
 }
 
+/// Which of `task_ids` have a row for this session, under any harness, whose
+/// metadata holds `text`. A row can be older than the task's file, so this
+/// only says which files to look at first.
+///
+/// It reads the metadata of every row it checks, some kilobytes each. A caller
+/// with many names passes a part of them at a time, and lets go of the
+/// connection in between.
+pub fn task_ids_with_metadata_text(
+    conn: &Connection,
+    session_id: &str,
+    task_ids: &[String],
+    text: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut found = Vec::new();
+    for harness in bash_task_harnesses(conn)? {
+        for chunk in task_ids.chunks(PROCESS_ID_LOOKUP_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT task_id FROM bash_tasks
+                 WHERE harness = ? AND session_id = ? AND task_id IN ({placeholders})
+                   AND instr(metadata, ?) > 0"
+            ))?;
+            let params = [harness.as_str(), session_id]
+                .into_iter()
+                .chain(chunk.iter().map(String::as_str))
+                .chain([text]);
+            for id in stmt.query_map(params_from_iter(params), |row| row.get(0))? {
+                found.push(id?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub fn delete_delivered_terminal_bash_task(
     conn: &Connection,
     harness: &str,
@@ -1170,6 +1204,35 @@ mod tests {
             !lines.iter().any(|line| line.starts_with("WARN ")),
             "routine persisted GC deletion was warning-logged: {lines:?}"
         );
+    }
+
+    #[test]
+    fn metadata_text_is_looked_for_in_the_named_rows_of_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(&temp.path().join("aft.db")).unwrap();
+        for (harness, session, task, metadata) in [
+            ("opencode", "session", "named", "holds job-1"),
+            ("pi", "session", "other-harness", "holds job-1 too"),
+            ("opencode", "session", "unnamed", "holds job-1"),
+            ("opencode", "session", "without", "holds job-2"),
+            ("opencode", "foreign", "foreign", "holds job-1"),
+        ] {
+            conn.execute(
+                "INSERT INTO bash_tasks
+                 (harness, session_id, task_id, project_key, command, cwd, status, started_at, metadata)
+                 VALUES (?1, ?2, ?3, 'project', 'job-1', '.', 'completed', 1, ?4)",
+                params![harness, session, task, metadata],
+            )
+            .unwrap();
+        }
+        let names = ["foreign", "named", "other-harness", "without"].map(String::from);
+        assert_eq!(
+            task_ids_with_metadata_text(&conn, "session", &names, "job-1").unwrap(),
+            ["named", "other-harness"]
+        );
+        assert!(task_ids_with_metadata_text(&conn, "session", &[], "job-1")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

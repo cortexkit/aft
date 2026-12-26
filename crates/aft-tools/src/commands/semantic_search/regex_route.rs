@@ -379,6 +379,7 @@ pub(crate) fn rank_collection(
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: Default::default(),
         },
         files,
         candidate_files: collection.candidate_files,
