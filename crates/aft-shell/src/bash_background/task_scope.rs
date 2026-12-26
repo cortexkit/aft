@@ -198,7 +198,7 @@ mod linux {
                 LocalScopeLookup::Present(handle) => Ok(Some(handle)),
                 LocalScopeLookup::Absent => Ok(None),
                 LocalScopeLookup::Unknown => {
-                    log::warn!("task scope kill could not locate the cgroup for {task_id}");
+                    tracing::warn!(task_id = %task_id, reason = "cgroup_missing", "could not locate the cgroup to stop a task scope");
                     Err(format!(
                         "task scope aft-task-{task_id}.scope could not be killed"
                     ))

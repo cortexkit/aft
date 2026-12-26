@@ -278,7 +278,7 @@ pub(crate) fn apply_mxc(
         OUTPUT_LIMIT + 1,
     )
     .map_err(|error| {
-        crate::slog_warn!("could not run the Windows sandbox environment provider: {error}");
+        tracing::warn!(error = %error, "could not run the Windows sandbox environment provider");
         windows_mxc::START_FAILED.to_owned()
     })?;
     let export = match result {

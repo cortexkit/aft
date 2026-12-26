@@ -161,7 +161,7 @@ pub(super) fn resolve(
     }) {
         Ok(plan) => plan,
         Err(error) => {
-            crate::slog_warn!("could not build Windows sandbox profile: {error}");
+            tracing::warn!(error = %error, "could not build the Windows sandbox profile");
             refusal(START_FAILED)
         }
     }

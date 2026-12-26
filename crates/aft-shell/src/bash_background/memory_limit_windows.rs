@@ -418,11 +418,11 @@ unsafe fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 }
 
 pub(in crate::bash_background) fn warn_fallback(task_id: &str, error: &str) {
-    crate::slog_warn!("Windows bash task {task_id} will use taskkill without a Job Object or job memory cap: {error}");
+    tracing::warn!(task_id = %task_id, error = %error, "Windows bash task will use taskkill without a Job Object or memory cap");
 }
 
 fn refuse_job(task_id: &str, error: &str) -> String {
-    crate::slog_warn!("Windows bash task {task_id} cannot enforce its memory limit: {error}");
+    tracing::warn!(task_id = %task_id, error = %error, "Windows bash task cannot enforce its memory limit");
     JOB_REFUSAL.into()
 }
 

@@ -75,7 +75,7 @@ pub(super) fn settle_record_cancel(registry: &BgTaskRegistry, task: &BgTask, job
             crate::slog_warn!("runon: cancel for job {job_id} did not settle a replacement record")
         }
         Err(error) => {
-            crate::slog_warn!("runon: could not settle cancel debt for job {job_id}: {error}")
+            tracing::warn!(job_id = %job_id, error = %error, "could not settle a pending cancel for a remote job")
         }
     }
 }
@@ -127,8 +127,12 @@ pub(super) async fn retry_record_cancel(registry: &BgTaskRegistry, task: &BgTask
                 settle_record_cancel(registry, task, job_id);
                 return;
             }
-            Ok(Err(error)) => crate::slog_warn!("runon: owed cancel for job {job_id}: {error}"),
-            Err(_) => crate::slog_warn!("runon: owed cancel for job {job_id} timed out"),
+            Ok(Err(error)) => {
+                tracing::warn!(job_id = %job_id, error = %error, "cancel failed for a remote job")
+            }
+            Err(_) => {
+                tracing::warn!(job_id = %job_id, reason = "timeout", "cancel timed out for a remote job")
+            }
         }
         if replay_once {
             return;

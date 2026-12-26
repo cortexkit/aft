@@ -58,6 +58,7 @@ hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }
 libc = "0.2"
 log = "0.4"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 notify = "8"
 parking_lot = "0.12"
 portable-pty = "0.9"

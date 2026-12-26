@@ -231,7 +231,7 @@ impl BgTaskRegistry {
             }
         }
         if let Err(error) = self.stop_scope_tasks(scope, false, None, None) {
-            log::warn!("scope revocation kill failed: {error}");
+            tracing::warn!(error = %error, "could not stop a task after its scope was revoked");
         }
         // Finished commands of the ended scope keep no scratch for later reads.
         self.release_scope_scratch(scope);
