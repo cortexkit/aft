@@ -123,15 +123,17 @@ impl Vocabulary {
         }) {
             return Ok(Some(action.definition_digest.as_str()));
         }
-        // A kind that exists only as a pre-read of a write (v1.6's collaborator
+        // A kind that exists only as a pre-read of a write (the collaborator
         // permission and review-comment reads) has no standalone read action
         // whose digest a `github.repo.get` call could carry. Such a read keeps
         // the fallback action's digest, as it had before that kind existed.
         let fallback = self
             .kinds
             .iter()
-            .find(|kind| kind.get("fallback") == Some(&Value::Bool(true)))?;
-        Ok(self.read_digest(fallback["kind"].as_str()?))
+            .find(|kind| kind.get("fallback") == Some(&Value::Bool(true)))
+            .ok_or(())?;
+        let id = fallback["kind"].as_str().ok_or(())?;
+        Ok(self.read_digest(id))
     }
 
     fn write_digest(&self, request: &Value) -> Option<&str> {
