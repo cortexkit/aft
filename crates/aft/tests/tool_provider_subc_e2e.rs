@@ -1244,10 +1244,11 @@ fn assert_ordered_completion_expiry(params: &Value, fixture_started_at: u64) {
     let expires_at = params["expires_at_ms"]
         .as_u64()
         .expect("ordered completion expiry");
+    const SEVEN_DAYS: u64 = 7 * 86_400_000;
     assert!(
-        (fixture_started_at + 86_400_000..=notice_fixture_now_ms() + 86_400_000)
+        (fixture_started_at + SEVEN_DAYS..=notice_fixture_now_ms() + SEVEN_DAYS)
             .contains(&expires_at),
-        "a newly completed fixture task expires 24 hours after it finished: {params}"
+        "a notice expires seven days after it is offered: {params}"
     );
 }
 
