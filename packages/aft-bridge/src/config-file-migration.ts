@@ -395,8 +395,12 @@ function visibleConfigMigrationWarning(
 /** Whether both paths name one file, also through links or another spelling. */
 function isSameFile(left: string, right: string): boolean {
   if (resolve(left) === resolve(right)) return true;
-  if (!existsSync(left) || !existsSync(right)) return false;
-  return realpathSync.native(left) === realpathSync.native(right);
+  try {
+    return realpathSync.native(left) === realpathSync.native(right);
+  } catch {
+    // One of them doesn't exist, or another process is moving it right now.
+    return false;
+  }
 }
 
 export function migrateAftConfigFile(
