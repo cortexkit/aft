@@ -2177,6 +2177,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 4,
             walk_bound: None,
+            file_kinds: Default::default(),
         };
         let list = PatternList::from_bounded_scan(result, Path::new("/p"), "load");
         assert_eq!(list.len(), 2);

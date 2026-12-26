@@ -888,6 +888,11 @@ pub struct GrepResult {
     /// Why a fallback walk stopped before reaching every file, when it did.
     /// `None` for an index answer and for a walk that covered every file.
     pub walk_bound: Option<WalkBound>,
+    /// Kinds of the matching files that a path-ordered search read whole and
+    /// whose name leaves the kind to their content. A file that is missing
+    /// here (its name decides, or it was read in steps) has to be looked at
+    /// by whoever needs its kind.
+    pub file_kinds: HashMap<PathBuf, crate::file_kind::HeadKind>,
 }
 
 /// The limit that stopped a fallback directory walk early. Files the walk
@@ -1770,6 +1775,8 @@ impl SearchIndexSnapshot {
         let files_with_matches = AtomicUsize::new(0);
         let bytes_verified = AtomicUsize::new(0);
         let missing_on_disk = IndexedGrepMisses::new(self.missing_source_repair.is_some());
+        // Only the grep tool, which searches in path order, asks for kinds.
+        let held_kinds = crate::file_kind::HeldKinds::default();
         let truncated = AtomicBool::new(false);
         let engine_capped = AtomicBool::new(false);
         let stop_after = max_results.saturating_mul(2);
@@ -1843,6 +1850,7 @@ impl SearchIndexSnapshot {
                                 job_cancellation.as_ref(),
                                 &deadline,
                                 order.kept_text(),
+                                Some(&held_kinds),
                             );
                             total_matches
                                 .fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1872,6 +1880,7 @@ impl SearchIndexSnapshot {
                         job_cancellation.as_ref(),
                         &deadline,
                         order.kept_text(),
+                        None,
                     );
                     // The batch counted `allowance + 1` matches for it.
                     total_matches.fetch_add(
@@ -1949,6 +1958,7 @@ impl SearchIndexSnapshot {
                             job_cancellation.as_ref(),
                             &deadline,
                             order.kept_text(),
+                            None,
                         )
                     },
                 )
@@ -1984,6 +1994,7 @@ impl SearchIndexSnapshot {
                     job_cancellation.as_ref(),
                     &deadline,
                     order.kept_text(),
+                    None,
                 ));
 
                 if should_stop_search(&truncated, &total_matches, stop_after) || deadline.reached()
@@ -2043,6 +2054,7 @@ impl SearchIndexSnapshot {
             scan_deadline_reached,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: held_kinds.into_kinds(),
         };
         let post_filter = candidate_filter + post_filter_started.elapsed();
         let phases = GrepQueryPhaseTimings {
@@ -2152,6 +2164,7 @@ impl SearchIndexSnapshot {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: HashMap::new(),
         }
     }
 
@@ -2404,6 +2417,7 @@ fn search_candidate_file(
     job_cancellation: Option<&crate::executor::JobCancellation>,
     deadline: &GrepScanDeadline,
     kept_text: crate::large_read::MatchTextKept,
+    held_kinds: Option<&crate::file_kind::HeldKinds>,
 ) -> Vec<SharedGrepMatch> {
     if grep_scan_should_stop(
         stop_scan,
@@ -2509,6 +2523,9 @@ fn search_candidate_file(
             )
         },
     );
+    if let Some(kinds) = held_kinds.filter(|_| state.matched_this_file) {
+        kinds.note(&file.path, &content);
+    }
     state.finish(files_with_matches)
 }
 
@@ -6894,6 +6911,7 @@ mod streamed_scan_tests {
             job_cancellation,
             deadline,
             Default::default(),
+            None,
         );
         (
             rows.into_iter()
@@ -6950,6 +6968,7 @@ mod streamed_scan_tests {
                         None,
                         &GrepScanDeadline::after_with_clock(Duration::from_secs(600), Instant::now),
                         kept_text,
+                        None,
                     )
                 })
             };

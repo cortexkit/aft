@@ -1590,6 +1590,7 @@ fn empty_grep_result(index_status: IndexStatus, fully_degraded: bool) -> GrepRes
         scan_deadline_reached: false,
         files_read_directly: 0,
         walk_bound: None,
+        file_kinds: HashMap::new(),
     }
 }
 
@@ -1661,6 +1662,7 @@ fn grep_explicit_file_until(
     let engine_capped = AtomicBool::new(false);
     let stop_after = max_results.saturating_mul(2);
     let job_cancellation = crate::executor::current_job_cancellation();
+    let held_kinds = crate::file_kind::HeldKinds::default();
     let matches = fallback_search_file(
         &file.to_path_buf(),
         pattern,
@@ -1675,6 +1677,10 @@ fn grep_explicit_file_until(
         deadline,
         authorized_task_artifact,
         kept_text,
+        // A call may search its own task output although project files at that
+        // place are closed to it. Laying out the answer then judges the file
+        // by what the call may open there.
+        (!authorized_task_artifact).then_some(&held_kinds),
     );
     let engine_capped = engine_capped.load(Ordering::Relaxed);
     let files_searched = files_searched.load(Ordering::Relaxed);
@@ -1696,6 +1702,7 @@ fn grep_explicit_file_until(
         scan_deadline_reached: deadline.reached(),
         files_read_directly: files_searched,
         walk_bound: None,
+        file_kinds: held_kinds.into_kinds(),
     }
 }
 
@@ -3133,6 +3140,7 @@ fn fallback_grep_with_limits_counted(
     let io_budget = crate::bounded_io::capture();
     let alloc_label = crate::alloc_trace::carry();
     let confinement = crate::data_layer::read_fence::capture();
+    let held_kinds = crate::file_kind::HeldKinds::default();
 
     let flush_batch = |batch: &mut Vec<PathBuf>, matches: &mut Vec<GrepMatch>| {
         if batch.is_empty() {
@@ -3178,6 +3186,7 @@ fn fallback_grep_with_limits_counted(
                             &scan_deadline,
                             false,
                             order.kept_text(),
+                            None,
                         );
                         if let Some(token) = &job_cancellation {
                             token.report_progress();
@@ -3269,6 +3278,7 @@ fn fallback_grep_with_limits_counted(
                 &scan_deadline,
                 false,
                 order.kept_text(),
+                Some(&held_kinds),
             );
             total_matches.fetch_add(file_matches.load(Ordering::Relaxed), Ordering::Relaxed);
             (rows, file_truncated.load(Ordering::Relaxed))
@@ -3324,6 +3334,7 @@ fn fallback_grep_with_limits_counted(
                 &scan_deadline,
                 false,
                 order.kept_text(),
+                None,
             );
             // The batch counted `allowance + 1` matches for it.
             total_matches.fetch_add(
@@ -3384,6 +3395,7 @@ fn fallback_grep_with_limits_counted(
         scan_deadline_reached: false,
         files_read_directly: files_searched,
         walk_bound,
+        file_kinds: held_kinds.into_kinds(),
     }
 }
 
@@ -3401,6 +3413,7 @@ fn fallback_search_file(
     deadline: &GrepScanDeadline,
     authorized_task_artifact: bool,
     kept_text: crate::large_read::MatchTextKept,
+    held_kinds: Option<&crate::file_kind::HeldKinds>,
 ) -> Vec<GrepMatch> {
     if deadline.passed()
         || should_stop_fallback_search(truncated, total_matches, stop_after, job_cancellation)
@@ -3495,6 +3508,9 @@ fn fallback_search_file(
         CompiledPattern::Regex { compiled, .. } => {
             compiled.for_each_line_match(&content, stop, visit);
         }
+    }
+    if let Some(kinds) = held_kinds.filter(|_| state.matched_this_file) {
+        kinds.note(file, &content);
     }
     state.finish(files_with_matches)
 }
@@ -4198,6 +4214,7 @@ mod tests {
             &GrepScanDeadline::at(None, Instant::now),
             false,
             Default::default(),
+            None,
         )
     }
 
@@ -4362,6 +4379,7 @@ mod tests {
                 &GrepScanDeadline::after(Duration::from_millis(80)),
                 false,
                 Default::default(),
+                None,
             );
             tx.send((
                 matches,
@@ -4471,6 +4489,7 @@ mod tests {
             scan_deadline_reached: false,
             files_read_directly: 0,
             walk_bound: None,
+            file_kinds: HashMap::new(),
         }
     }
 
@@ -5514,6 +5533,7 @@ mod streamed_fallback_tests {
             &GrepScanDeadline::at(Some(deadline), Instant::now),
             false,
             Default::default(),
+            None,
         );
         (
             rows,
