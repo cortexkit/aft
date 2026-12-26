@@ -1928,7 +1928,11 @@ fn watchdog_cost_gc_recovers_unobserved_exit_in_an_unloaded_worktree() {
     let old = filetime::FileTime::from_unix_time((unix_millis() / 1000) as i64 - 8 * 24 * 3600, 0);
     filetime::set_file_mtime(&paths.exit, old).unwrap();
     filetime::set_file_mtime(&paths.json, old).unwrap();
-    registry.maybe_gc_persisted(storage.path()).unwrap();
+    // Nobody was told of the end, so the record stays until the computer has
+    // been awake long enough for somebody to come back.
+    registry
+        .gc_persisted_with_clock(storage.path(), SystemTime::now, true)
+        .unwrap();
     assert!(
         !paths.json.exists(),
         "a dead task with an exit marker stayed running forever"

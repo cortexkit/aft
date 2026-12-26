@@ -434,11 +434,17 @@ impl Guard {
     }
 
     fn check_registration(&mut self, node: Node<'_>, path: &Path, source: &str, aliases: &[&str]) {
-        if !constructs_context(node, source, aliases) {
+        if path == self.root.join(REGISTERING_HELPER) {
+            // The helper names the application, so it needs the longer
+            // constructor. Its imports of the name itself don't count.
+            let called = node.kind() == "call_expression"
+                && node
+                    .child_by_field_name("function")
+                    .is_some_and(|it| text(it, source) == "AppContext::with_app_and_provider");
+            self.helper_calls += usize::from(called);
             return;
         }
-        if path == self.root.join(REGISTERING_HELPER) {
-            self.helper_calls += 1;
+        if !constructs_context(node, source, aliases) {
             return;
         }
         self.report(node, path, source);
