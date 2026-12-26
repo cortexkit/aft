@@ -177,6 +177,7 @@ mod tests {
                 &mut |_, _| panic!("multi-link descriptor reached the source writer"),
                 Vec::new(),
                 None,
+                &super::super::expects_nothing,
             )
         })
         .unwrap_err();

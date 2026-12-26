@@ -110,6 +110,9 @@ mod meaning_query_tests;
 pub mod memory_census;
 pub mod move_file;
 pub mod move_symbol;
+mod multi_file;
+#[cfg(test)]
+mod multi_file_tests;
 #[cfg(test)]
 mod mutation_scan_tests;
 pub mod policy_environment;

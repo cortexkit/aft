@@ -15,7 +15,9 @@ use crate::commands::ast_scope::language::{
     hdl_gap, hdl_timeout_gap, hdl_timeout_response, io_error, within_deadline, AstDocument,
     AstLanguage,
 };
+use crate::commands::multi_file::{describe_left, discard_undo_steps_except};
 use crate::context::AppContext;
+use crate::edit::guarded::ReplacedFiles;
 use crate::error::AftError;
 use crate::protocol::{RawRequest, Response};
 
@@ -614,15 +616,18 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
             }
         }
 
-        let mut written_changes: Vec<(PathBuf, String)> = Vec::new();
-        for (change, validated_path, backup_id) in changes_to_apply {
-            match crate::edit::atomic_write_source(
+        // Saving the undo steps and writing the files before this one took
+        // time, so every file is compared again right before it is replaced.
+        let mut replaced = ReplacedFiles::default();
+        for (change, validated_path, backup_id) in &changes_to_apply {
+            match replaced.replace(
                 validated_path.as_path(),
+                change.original.as_bytes(),
                 change.new_content.as_bytes(),
+                change.observation.seen(),
             ) {
                 Ok(outcome) => {
                     ctx.lsp_notify_file_changed(validated_path.as_path(), &change.new_content);
-                    written_changes.push((validated_path.clone(), change.original.clone()));
                     let mut entry = serde_json::json!({
                         "file": change.file_path.display().to_string(),
                         "replacements": change.replacement_count,
@@ -633,7 +638,7 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     if let (Some(obj), Some(backup_id)) = (entry.as_object_mut(), backup_id) {
                         obj.insert(
                             "backup_id".to_string(),
-                            serde_json::Value::String(backup_id),
+                            serde_json::Value::String(backup_id.clone()),
                         );
                     }
                     crate::edit::attach_backup_skipped_reason(
@@ -647,25 +652,28 @@ pub fn handle_ast_replace(req: &RawRequest, ctx: &AppContext) -> Response {
                     crate::tool_progress::report();
                 }
                 Err(e) => {
-                    let rollback_error = rollback_written_changes(
-                        &written_changes,
-                        Some((validated_path.as_path(), change.original.as_str())),
+                    let left = roll_back(replaced, ctx);
+                    discard_undo_steps_except(
                         ctx,
+                        req.session(),
+                        &op_id,
+                        changes_to_apply.iter().map(|(_, path, _)| path.as_path()),
+                        &left,
                     );
-                    let rollback_ok = rollback_error.is_none();
-                    if rollback_ok {
-                        ctx.backup()
-                            .lock()
-                            .discard_operation_entries(req.session(), &op_id);
-                    }
+                    let rollback_ok = left.is_empty();
+                    let rollback_error = describe_left(&left);
                     return Response::error_with_data(
                         &req.id,
-                        "io_error",
+                        e.code("io_error"),
                         format!(
-                            "ast_replace: failed to write '{}': {}; rolled_back: {}",
+                            "ast_replace: failed to write '{}': {}; rolled_back: {}{}",
                             change.file_path.display(),
                             e,
-                            rollback_ok
+                            rollback_ok,
+                            rollback_error
+                                .as_ref()
+                                .map(|files| format!(" ({files})"))
+                                .unwrap_or_default(),
                         ),
                         serde_json::json!({
                             "rolled_back": rollback_ok,
@@ -718,32 +726,6 @@ fn first_hdl_gap(gaps: &[serde_json::Value]) -> String {
         first["file"].as_str().unwrap_or("unknown file"),
         first["reason"].as_str().unwrap_or("unknown reason")
     )
-}
-
-#[cfg(test)]
-mod audit_regressions {
-    use super::*;
-
-    #[test]
-    fn ast_rollback_attempts_every_file_after_restore_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let restored = dir.path().join("restored.txt");
-        std::fs::write(&restored, "after").unwrap();
-        let failed = dir.path().join("missing/failed.txt");
-        let attempted = dir.path().join("missing/attempted.txt");
-        let changes = vec![
-            (restored.clone(), "before".to_string()),
-            (failed.clone(), "before".to_string()),
-        ];
-        let ctx = crate::test_context(
-            Box::new(crate::parser::TreeSitterProvider::new()),
-            crate::config::Config::default(),
-        );
-        let error = rollback_written_changes(&changes, Some((&attempted, "before")), &ctx).unwrap();
-        assert_eq!(std::fs::read_to_string(restored).unwrap(), "before");
-        assert!(error.contains(failed.to_str().unwrap()));
-        assert!(error.contains(attempted.to_str().unwrap()));
-    }
 }
 
 #[cfg(test)]
@@ -836,16 +818,22 @@ mod lsp_tests {
     fn ast_rollback_notifies_restored_contents() {
         let (_dir, file, ctx) = open_document();
         let after = "fn main(){let changed=1;}\n";
-        std::fs::write(&file, after).unwrap();
+        let (before, observation) = crate::edit::read_edit_source(&file).unwrap();
+        let mut replaced = ReplacedFiles::default();
+        replaced
+            .replace(
+                &file,
+                before.as_bytes(),
+                after.as_bytes(),
+                observation.seen(),
+            )
+            .unwrap();
         ctx.lsp_notify_file_changed(&file, after);
         assert_eq!(
             changed_contents(&ctx, "arrange")["contentChanges"][0]["text"],
             after
         );
-        assert!(
-            rollback_written_changes(&[(file.clone(), "fn main() {}\n".into())], None, &ctx)
-                .is_none()
-        );
+        assert!(roll_back(replaced, &ctx).is_empty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
         let restored = changed_contents(&ctx, "post-restore");
         assert_eq!(
@@ -857,27 +845,13 @@ mod lsp_tests {
     }
 }
 
-fn rollback_written_changes(
-    written_changes: &[(PathBuf, String)],
-    attempted: Option<(&Path, &str)>,
-    ctx: &AppContext,
-) -> Option<String> {
-    let mut failures = Vec::new();
-    if let Some((path, original)) = attempted {
-        if let Err(e) = crate::edit::atomic_write_source(path, original.as_bytes()) {
-            failures.push(format!("{}: {}", path.display(), e));
-        } else {
+/// Put the replaced files back, and return the ones that could not be.
+fn roll_back(replaced: ReplacedFiles<'_>, ctx: &AppContext) -> Vec<(PathBuf, String)> {
+    replaced.restore(|path, original| {
+        if let Ok(original) = std::str::from_utf8(original) {
             ctx.lsp_notify_file_changed(path, original);
         }
-    }
-    for (path, original) in written_changes.iter().rev() {
-        if let Err(e) = crate::edit::atomic_write_source(path, original.as_bytes()) {
-            failures.push(format!("{}: {}", path.display(), e));
-        } else {
-            ctx.lsp_notify_file_changed(path, original);
-        }
-    }
-    (!failures.is_empty()).then(|| failures.join("; "))
+    })
 }
 
 fn validate_matched_file_path(

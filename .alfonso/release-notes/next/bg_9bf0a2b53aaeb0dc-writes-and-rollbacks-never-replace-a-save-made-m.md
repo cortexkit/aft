@@ -1,0 +1,1 @@
+- `ast_grep_replace` keeps a file that you save while it is still changing others. It then puts the others back and names your file. The rollback also leaves alone what you saved in a file it had already changed.

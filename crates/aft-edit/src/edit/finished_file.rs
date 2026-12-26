@@ -85,6 +85,7 @@ pub fn put_over(destination: &Path, finished: &Path) -> io::Result<Put> {
         },
         Vec::new(),
         None,
+        &super::expects_nothing,
     )
     // The rename's error names the cause: another program holds the file.
     .map_err(|error| if is_held(&error) { held } else { error })?;
