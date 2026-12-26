@@ -467,6 +467,9 @@ mod receiver {
     use std::path::{Component, Path, PathBuf};
     use std::sync::Arc;
 
+    /// How many differing copies of one returned file AFT keeps beside it.
+    const MAX_COPIES_BESIDE: usize = 100;
+
     /// Saves staging files and directories in the task record before the
     /// receiver creates them, so a restart can remove them.
     pub(crate) type Recorder<'a> = dyn FnMut(&StagingRecord) -> io::Result<()> + 'a;
@@ -973,7 +976,7 @@ mod receiver {
             if is_newer() {
                 return self.place_beside(file, staged, &spot, record);
             }
-            match self.publish(file, staged, &spot, &is_newer, record) {
+            match self.publish(file, staged, &spot, &is_newer, self.keep_existing, record) {
                 Ok(()) => Ok(None),
                 // The look above was before the bytes were copied. A file saved
                 // here during that time stays too.
@@ -1005,43 +1008,56 @@ mod receiver {
                 self.allow_execution(file, here, record).map_err(local)?;
                 return Ok(None);
             }
-            let path = format!("{}{}", self.paths[file.index], self.beside_suffix);
-            let mut name = here.name.to_owned();
-            name.push(&self.beside_suffix);
-            // Only this job writes this name, so an earlier copy is replaced.
-            Spot::look(here.directory, here.directory_path, &name)
-                .and_then(|beside| {
-                    if beside.existing.is_some()
-                        && same_bytes(&beside.path(), &staged.file).unwrap_or(false)
-                    {
-                        #[cfg(unix)]
-                        self.allow_execution(file, &beside, record).map_err(local)?;
-                        return Ok(());
+            let failed = |path: &str, reason: String| NotReturned::LocalWrite {
+                error: format!("{NEWER_HERE}; writing {path} failed: {reason}"),
+            };
+            let mut suffix = self.beside_suffix.clone();
+            // The files of a job can arrive twice, and the person can have
+            // edited the first copy by then. So a copy that differs stays, and
+            // this one gets the next number.
+            for number in 2..=MAX_COPIES_BESIDE + 1 {
+                let path = format!("{}{suffix}", self.paths[file.index]);
+                let mut name = here.name.to_owned();
+                name.push(&suffix);
+                let placed = match Spot::look(here.directory, here.directory_path, &name) {
+                    Ok(beside) if beside.existing.is_none() => {
+                        match self.publish(file, staged, &beside, &|| false, true, record) {
+                            Ok(()) => true,
+                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                            Err(error) => return Err(failed(&path, error.to_string())),
+                        }
                     }
-                    self.publish(file, staged, &beside, &|| false, record)
-                        .map_err(local)
-                })
-                .map_err(|reason| NotReturned::LocalWrite {
-                    error: match reason {
-                        NotReturned::LocalWrite { error } => {
-                            format!("{NEWER_HERE}; writing {path} failed: {error}")
-                        }
-                        other => {
-                            format!("{NEWER_HERE}; writing {path} failed: {}", other.describe(0))
-                        }
-                    },
-                })?;
-            Ok(Some(path))
+                    Ok(beside) if same_bytes(&beside.path(), &staged.file).unwrap_or(false) => {
+                        #[cfg(unix)]
+                        self.allow_execution(file, &beside, record)
+                            .map_err(|error| failed(&path, error.to_string()))?;
+                        true
+                    }
+                    Ok(_) | Err(NotReturned::NotRegular) => false,
+                    Err(NotReturned::LocalWrite { error }) => return Err(failed(&path, error)),
+                    Err(other) => return Err(failed(&path, other.describe(0))),
+                };
+                if placed {
+                    return Ok(Some(path));
+                }
+                suffix = format!("{}-{number}", self.beside_suffix);
+            }
+            Err(failed(
+                &format!("{}{}", self.paths[file.index], self.beside_suffix),
+                format!("{MAX_COPIES_BESIDE} other copies are there already"),
+            ))
         }
 
         /// Put the staged file at `spot`. Fails with `AlreadyExists` when
-        /// `is_newer` says just before that the local file must stay.
+        /// `is_newer` says just before that the local file must stay, or when
+        /// `only_new` is set and a file is there.
         fn publish(
             &self,
             file: Verified,
             staged: &Staged,
             spot: &Spot<'_>,
             is_newer: &dyn Fn() -> bool,
+            only_new: bool,
             record: &mut Recorder<'_>,
         ) -> io::Result<()> {
             // Windows keeps no executable flag; there the name decides.
@@ -1067,7 +1083,7 @@ mod receiver {
                     name: spot.name,
                     #[cfg(windows)]
                     replaces: spot.existing.is_some(),
-                    only_new: self.keep_existing,
+                    only_new,
                     is_newer,
                     #[cfg(unix)]
                     mode,

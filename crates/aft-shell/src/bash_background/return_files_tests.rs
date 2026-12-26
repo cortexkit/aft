@@ -431,20 +431,38 @@ mod receiving {
         );
     }
 
-    /// A restart can receive the files of a job again. Nobody else writes a
-    /// file with the job's number in its name.
+    /// A restart can receive the files of a job again, after the person edited
+    /// the first copy.
     #[test]
-    fn an_earlier_file_beside_the_local_one_is_replaced() {
+    fn a_job_received_again_never_replaces_an_edited_copy() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        let edits = submitted(&root);
+        let before = submitted(&root);
         fs::create_dir(root.join("dist")).unwrap();
         fs::write(root.join("dist/hello.txt"), "created while it ran").unwrap();
-        fs::write(root.join(BESIDE), "an earlier copy").unwrap();
-        let (line, _) = receive_one(&root, edits);
-        assert_eq!(line, RETURNED_BESIDE);
-        assert_eq!(fs::read(root.join(BESIDE)).unwrap(), b"hello");
-        assert_eq!(files_under(&root), ["dist/hello.txt", BESIDE]);
+        fs::write(root.join(BESIDE), "edited by the person").unwrap();
+        let second = format!("{BESIDE}-2");
+        let expected = RETURNED_BESIDE.replace(BESIDE, &second);
+        // The third delivery finds the second one's copy and uses it again.
+        for submitted in [before.submitted.clone(), before.submitted] {
+            let (line, _) = receive_one(
+                &root,
+                LocalEdits {
+                    submitted,
+                    started_at_ms: 0,
+                },
+            );
+            assert_eq!(line, expected);
+            assert_eq!(
+                fs::read_to_string(root.join(BESIDE)).unwrap(),
+                "edited by the person"
+            );
+            assert_eq!(fs::read(root.join(&second)).unwrap(), b"hello");
+            assert_eq!(
+                files_under(&root),
+                ["dist/hello.txt", BESIDE, second.as_str()]
+            );
+        }
     }
 
     /// A job that an older AFT started has no record of the submitted files.
