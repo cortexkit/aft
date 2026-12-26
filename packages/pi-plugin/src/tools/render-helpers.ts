@@ -108,6 +108,30 @@ export function renderErrorResult(
   return text;
 }
 
+export function renderCollapsedSummary(summary: string, context: RenderContextLike): Text {
+  const text = reuseText(context.lastComponent);
+  text.setText(`\n${summary.replace(/[\r\n]+/g, " ").trim()}`);
+  return text;
+}
+
+/** Prove that a numbered diff will collapse without laying it out. */
+export function numberedDiffsExceedCollapseLimit(
+  diffs: readonly { diff?: string }[],
+  leadingRows: number,
+): boolean {
+  let rows = leadingRows;
+  for (const { diff } of diffs) {
+    // Text can omit a wholly blank body. Otherwise diff styling preserves LF
+    // separators and wrapping can only add rows. CR does not survive styling.
+    if (!diff || !/\S/.test(diff)) continue;
+    if (++rows > NATIVE_COLLAPSED_RESULT_MAX_LINES) return true;
+    for (let lf = diff.indexOf("\n"); lf !== -1; lf = diff.indexOf("\n", lf + 1)) {
+      if (++rows > NATIVE_COLLAPSED_RESULT_MAX_LINES) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Keep custom result views aligned with Pi's native collapse behavior: short
  * results remain readable, while larger bodies become one useful summary line.
@@ -134,9 +158,7 @@ export function collapsibleResult({
     return terminalSafeFull;
   }
 
-  const text = reuseText(context.lastComponent);
-  text.setText(`\n${summary.replace(/[\r\n]+/g, " ").trim()}`);
-  return text;
+  return renderCollapsedSummary(summary, context);
 }
 
 export function renderSections(sections: string[], context: RenderContextLike): Container {

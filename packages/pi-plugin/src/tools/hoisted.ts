@@ -71,7 +71,9 @@ import {
   asString,
   collapsibleResult,
   formatUnifiedDiffForPi,
+  numberedDiffsExceedCollapseLimit,
   type RenderResultOptionsLike,
+  renderCollapsedSummary,
   renderNumberedDiff,
 } from "./render-helpers.js";
 import {
@@ -1482,12 +1484,32 @@ export function renderMutationResult(
     });
   }
 
-  // Separate numbered diff rows from the call with a blank line.
+  const files = details?.files ?? [];
+  const rawPath =
+    context.args &&
+    typeof context.args === "object" &&
+    typeof (context.args as { path?: unknown }).path === "string"
+      ? (context.args as { path: string }).path
+      : undefined;
+  // Hashline calls carry no `path` argument; their result names the files.
+  const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
+  const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
+  const summary = partialSummary || `edited${summaryPath} (${counts})`;
+
+  // The spacer and numbered rows can prove collapse without styling any body
+  // text. Shorter diffs still need the width probe because they can wrap.
+  const spacerRows = 1;
+  if (
+    options.expanded !== true &&
+    numberedDiffsExceedCollapseLimit(files.length > 1 ? files : [{ diff }], spacerRows)
+  ) {
+    return renderCollapsedSummary(summary, context);
+  }
+
   const container = reuseContainer(context.lastComponent);
   container.clear();
-  container.addChild(new Spacer(1));
+  container.addChild(new Spacer(spacerRows));
   if (partialSummary) container.addChild(new Text(partialSummary, 0, 0));
-  const files = details?.files ?? [];
   if (files.length > 1) {
     // A multi-file hashline patch: each file's diff restarts its line
     // numbers, so name every file above its diff.
@@ -1500,16 +1522,6 @@ export function renderMutationResult(
   } else {
     container.addChild(new Text(renderNumberedDiff(diff, theme), 1, 0));
   }
-  const rawPath =
-    context.args &&
-    typeof context.args === "object" &&
-    typeof (context.args as { path?: unknown }).path === "string"
-      ? (context.args as { path: string }).path
-      : undefined;
-  // Hashline calls carry no `path` argument; their result names the files.
-  const summaryLabel = rawPath ? shortenPath(rawPath) : mutationFilesLabel(details?.files);
-  const summaryPath = summaryLabel ? ` ${summaryLabel}` : "";
-  const summary = partialSummary || `edited${summaryPath} (${counts})`;
   return collapsibleResult({
     summary,
     full: container,
