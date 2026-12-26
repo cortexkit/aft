@@ -56,23 +56,12 @@ fn bounded_output(
     Ok((output.stdout, capped))
 }
 
-fn metadata(
+fn metadata_json(
     runner: &impl GhCommandRunner,
     request: &GithubFetchRequest,
+    args: &[String],
 ) -> Result<Value, GithubReadError> {
-    let mut args = vec![
-        "pr".to_string(),
-        "view".to_string(),
-        request.resource.number.to_string(),
-    ];
-    if let Some(repo) = &request.resource.repository {
-        args.extend(["--repo".to_string(), repo.clone()]);
-    }
-    args.extend([
-        "--json".to_string(),
-        "headRefOid,changedFiles,url".to_string(),
-    ]);
-    let (bytes, capped) = bounded_output(runner, request, &args)?;
+    let (bytes, capped) = bounded_output(runner, request, args)?;
     if capped {
         return Err(GithubReadError::FetchFailed(format!("PR diff metadata reached the {MAX_DIFF_BYTES}-byte fetch ceiling; changed paths are incomplete. No diff returned.")));
     }
@@ -83,20 +72,8 @@ fn metadata(
     })
 }
 
-pub(super) fn fetch_diff(
-    runner: &impl GhCommandRunner,
-    request: &GithubFetchRequest,
-) -> Result<GithubDiff, GithubReadError> {
-    let data = metadata(runner, request)?;
-    let sha = data["headRefOid"]
-        .as_str()
-        .filter(|sha| sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| {
-            GithubReadError::InvalidStructuredResponse(
-                "GitHub diff metadata is missing the PR head SHA".to_string(),
-            )
-        })?;
-    let url = data["url"]
+fn repository_from_pr_url(url: &Value, number: u64) -> Result<String, GithubReadError> {
+    let url = url
         .as_str()
         .and_then(|url| url::Url::parse(url).ok())
         .filter(|url| url.host_str() == Some("github.com"))
@@ -106,15 +83,42 @@ pub(super) fn fetch_diff(
             )
         })?;
     let segments: Vec<_> = url.path().trim_matches('/').split('/').collect();
-    if segments.len() != 4
-        || segments[2] != "pull"
-        || segments[3] != request.resource.number.to_string()
-    {
+    if segments.len() != 4 || segments[2] != "pull" || segments[3] != number.to_string() {
         return Err(GithubReadError::InvalidStructuredResponse(
             "GitHub diff metadata returned an invalid PR URL".to_string(),
         ));
     }
-    let repository = format!("{}/{}", segments[0], segments[1]);
+    Ok(format!("{}/{}", segments[0], segments[1]))
+}
+
+pub(super) fn fetch_diff(
+    runner: &impl GhCommandRunner,
+    request: &GithubFetchRequest,
+) -> Result<GithubDiff, GithubReadError> {
+    let number = request.resource.number;
+    let lookup_repository = match &request.resource.repository {
+        Some(repository) => repository.clone(),
+        None => {
+            let args = ["pr", "view", &number.to_string(), "--json", "url"].map(str::to_string);
+            repository_from_pr_url(&metadata_json(runner, request, &args)?["url"], number)?
+        }
+    };
+    // Older GitHub CLI versions don't expose `headRefOid` through `pr view`.
+    // Read the head and changed-file count from the REST pull request instead.
+    let metadata_args = [
+        "api".to_string(),
+        format!("repos/{lookup_repository}/pulls/{number}"),
+    ];
+    let data = metadata_json(runner, request, &metadata_args)?;
+    let sha = data["head"]["sha"]
+        .as_str()
+        .filter(|sha| sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            GithubReadError::InvalidStructuredResponse(
+                "GitHub diff metadata is missing the PR head SHA".to_string(),
+            )
+        })?;
+    let repository = repository_from_pr_url(&data["html_url"], number)?;
     // pr view's GraphQL file connection can omit paths on a large PR. Use the
     // paginated REST file list, projecting away its duplicate patch payloads.
     let file_args = vec![
@@ -163,7 +167,7 @@ pub(super) fn fetch_diff(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if data["changedFiles"].as_u64() != Some(paths.len() as u64) {
+    if data["changed_files"].as_u64() != Some(paths.len() as u64) {
         return Err(GithubReadError::FetchFailed(
             "GitHub returned an incomplete changed-path list; no diff returned".to_string(),
         ));
@@ -214,7 +218,7 @@ pub(super) fn fetch_diff(
     let (bytes, cap_hit) = bounded_output(runner, request, &args)?;
     // A push during the two live requests would otherwise label new patch text
     // with an old SHA. Refuse that race rather than inventing a stable snapshot.
-    if metadata(runner, request)?["headRefOid"].as_str() != Some(sha) {
+    if metadata_json(runner, request, &metadata_args)?["head"]["sha"].as_str() != Some(sha) {
         return Err(GithubReadError::FetchFailed(format!(
             "{header}\nPR head moved while fetching the diff; use read again."
         )));
@@ -472,16 +476,15 @@ mod tests {
             assert_eq!(cap, MAX_DIFF_BYTES);
             let mut calls = self.calls.lock().unwrap();
             calls.push(args.to_vec());
-            if args.iter().any(|arg| arg == "--slurp")
-                && args.iter().any(|arg| arg == "--jq" || arg == "--template")
-            {
+            if let Some(flag) = args.iter().find(|arg| {
+                arg.starts_with('-')
+                    && !matches!(arg.as_str(), "--repo" | "--json" | "--paginate" | "--jq")
+            }) {
                 return Ok((
                     GhCommandOutput {
                         success: false,
                         stdout: vec![],
-                        stderr:
-                            b"Error: the --slurp option is not supported with --jq or --template"
-                                .to_vec(),
+                        stderr: format!("unknown flag: {flag}").into_bytes(),
                     },
                     false,
                 ));
@@ -498,13 +501,31 @@ mod tests {
             }
             let bytes = match args[1].as_str() {
                 "view" => {
-                    assert_eq!(
-                        &args[args.len() - 2..],
-                        ["--json", "headRefOid,changedFiles,url"]
-                    );
+                    if args
+                        .last()
+                        .is_some_and(|fields| fields.contains("headRefOid"))
+                    {
+                        return Ok((
+                            GhCommandOutput {
+                                success: false,
+                                stdout: vec![],
+                                stderr: b"Unknown JSON field: \"headRefOid\"".to_vec(),
+                            },
+                            false,
+                        ));
+                    }
+                    assert_eq!(args, ["pr", "view", "42", "--json", "url"]);
+                    serde_json::to_vec(&serde_json::json!({"url": self.metadata["html_url"]}))
+                        .unwrap()
+                }
+                "repos/owner/repo/pulls/42" => {
+                    assert_eq!(args, ["api", "repos/owner/repo/pulls/42"]);
                     let mut metadata = self.metadata.clone();
-                    if self.moved && calls.len() == 4 {
-                        metadata["headRefOid"] =
+                    metadata.as_object_mut().unwrap().remove("files");
+                    if self.moved
+                        && calls.iter().filter(|call| call.as_slice() == args).count() == 2
+                    {
+                        metadata["head"]["sha"] =
                             Value::String("abcdef0123456789abcdef0123456789abcdef01".to_string());
                     }
                     serde_json::to_vec(&metadata).unwrap()
@@ -565,6 +586,23 @@ mod tests {
     }
 
     #[test]
+    fn older_gh_reads_and_rechecks_rest_metadata_for_both_diff_forms() {
+        for (link, view_calls) in [("pr://42/diff", 1), ("pr://owner/repo/42/diff", 0)] {
+            let runner = FixtureRunner::recorded();
+            let request = GithubFetchRequest {
+                resource: parse_resource(link).unwrap(),
+                working_directory: "fixture-checkout".into(),
+            };
+            let diff = fetch_diff(&runner, &request).unwrap();
+            assert!(diff.header.ends_with("head 0123456"));
+            let calls = runner.calls.lock().unwrap();
+            assert_eq!(calls.len(), 4 + view_calls);
+            assert_eq!(calls[view_calls], ["api", "repos/owner/repo/pulls/42"]);
+            assert_eq!(calls.last(), Some(&calls[view_calls]));
+        }
+    }
+
+    #[test]
     fn multi_page_file_list_preserves_renamed_paths() {
         let mut runner = FixtureRunner::recorded();
         let files = runner.metadata["files"].as_array().unwrap().clone();
@@ -578,7 +616,7 @@ mod tests {
     #[test]
     fn zero_file_pr_returns_an_empty_diff() {
         let mut runner = FixtureRunner::recorded();
-        runner.metadata["changedFiles"] = serde_json::json!(0);
+        runner.metadata["changed_files"] = serde_json::json!(0);
         runner.metadata["files"] = serde_json::json!([]);
         runner.file_list_response = Some(Vec::new());
         runner.patch = Vec::new();
@@ -661,7 +699,7 @@ mod tests {
                 .map(|i| serde_json::json!({"path": format!("file-{i}")}))
                 .collect(),
         );
-        runner.metadata["changedFiles"] = serde_json::json!(105);
+        runner.metadata["changed_files"] = serde_json::json!(105);
         let error = fetch(runner, "pr://42/diff/missing")
             .unwrap_err()
             .to_string();
