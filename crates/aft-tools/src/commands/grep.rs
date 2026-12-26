@@ -277,7 +277,16 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
             );
         }
     };
-    crate::context::confinement::set_floor_filter(&project_root, &filters);
+    let explicitly_named = if !req.params["path"].is_null() {
+        scope
+            .roots
+            .iter()
+            .map(|root| root.search_root.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    crate::context::confinement::set_floor_name_filter(&project_root, &filters, explicitly_named);
     // Search roots that are files: naming a file as `path` prints its lines
     // whatever kind of file it is.
     let file_roots: Vec<PathBuf> = scope
@@ -346,6 +355,9 @@ fn handle_grep_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         || result.skipped_foreign_mounts > 0
         || !result.index_read_gaps.is_empty();
     let scan_incomplete = result.scan_deadline_reached;
+    if walk_incomplete || scan_incomplete {
+        crate::context::confinement::note_incomplete_floor_walk();
+    }
     let scope_presence = phases
         .indexed_scope_has_files
         .or_else(|| {

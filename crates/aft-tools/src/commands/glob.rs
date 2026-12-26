@@ -192,7 +192,6 @@ fn handle_glob_inner(
         .clone()
         .unwrap_or_else(|| env::current_dir().unwrap_or_default());
     let project_root = crate::bounded_io::canonicalize(&project_root).unwrap_or(project_root);
-    crate::context::confinement::set_floor_filter(&project_root, &filters);
     let search_roots = match req.params.get("path").and_then(|value| value.as_str()) {
         Some(path) => match resolve_path_or_multi(
             path,
@@ -213,6 +212,12 @@ fn handle_glob_inner(
         },
         None => vec![resolve_search_scope(&project_root, None).root],
     };
+    let explicitly_named = if req.params["path"].is_string() {
+        search_roots.clone()
+    } else {
+        Vec::new()
+    };
+    crate::context::confinement::set_floor_name_filter(&project_root, &filters, explicitly_named);
     // In a confined call, refuse a search root outside the confined root or
     // denied by the read policy before any walk starts there.
     for root in &search_roots {
@@ -486,6 +491,9 @@ fn handle_glob_inner(
     let total = admitted_count;
     let all_candidates_checked = presence.unexamined == 0;
     let result_truncated = presence.unexamined > 0 || presence_budget_exhausted;
+    if walk_failed || walk_truncated || skipped_foreign_mounts > 0 || result_truncated {
+        crate::context::confinement::note_incomplete_floor_walk();
+    }
 
     let total_bound = crate::list_surfaces::glob::glob_total_bound(
         total,

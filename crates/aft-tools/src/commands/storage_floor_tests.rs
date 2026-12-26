@@ -91,7 +91,7 @@ fn audit1432_mixed_floor_and_ceiling_grep_preserves_both_omissions() {
     );
     assert!(response.success, "{response:?}");
     assert!(
-        has_floor_skip(&response, f.store.parent().unwrap()),
+        !has_floor_skip(&response, f.store.parent().unwrap()),
         "{response:?}"
     );
     let skipped = response.data["skipped_files"].as_array().unwrap();
@@ -106,7 +106,10 @@ fn audit1432_mixed_floor_and_ceiling_grep_preserves_both_omissions() {
     assert_eq!(response.data["complete"], false);
     assert_eq!(response.data["skipped_files_remaining"], 0);
     let text = response.data["text"].as_str().unwrap();
-    assert!(text.contains("denied_floor"), "{text}");
+    assert!(
+        text.contains("1 file or folder that AFT keeps closed was left out."),
+        "{text}"
+    );
     assert!(
         text.contains(crate::large_read_counts::WHOLE_READ_SKIP_REASON),
         "{text}"
@@ -578,13 +581,38 @@ fn storage_floor_grep_and_glob_report_walk_exclusions_without_aborting() {
     let f = Fixture::new();
     let unrelated_db = f._root.path().join("ordinary.db");
     std::fs::write(&unrelated_db, "original\n").unwrap();
-    for response in [
-        super::grep::handle_grep(&request("grep", json!({"pattern": "original"})), &f.ctx),
-        super::glob::handle_glob(&request("glob", json!({"pattern": "**/*"})), &f.ctx),
+    for (tool, names_closed_path, response) in [
+        (
+            "grep",
+            false,
+            super::grep::handle_grep(&request("grep", json!({"pattern": "original"})), &f.ctx),
+        ),
+        (
+            "grep",
+            true,
+            super::grep::handle_grep(
+                &request(
+                    "grep",
+                    json!({"pattern": "original", "include": ["storage", "*.txt"]}),
+                ),
+                &f.ctx,
+            ),
+        ),
+        (
+            "glob",
+            true,
+            super::glob::handle_glob(&request("glob", json!({"pattern": "**/*"})), &f.ctx),
+        ),
+        (
+            "glob",
+            false,
+            super::glob::handle_glob(&request("glob", json!({"pattern": "*.txt"})), &f.ctx),
+        ),
     ] {
         assert!(response.success, "{response:?}");
-        assert!(
+        assert_eq!(
             has_floor_skip(&response, f.store.parent().unwrap()),
+            names_closed_path,
             "{response:?}"
         );
         assert!(!has_floor_skip(&response, &unrelated_db));
@@ -596,7 +624,27 @@ fn storage_floor_grep_and_glob_report_walk_exclusions_without_aborting() {
                 .contains("neighbor.txt"),
             "{response:?}"
         );
+        let text = crate::subc_format::format_response(tool, &response, false);
+        assert_eq!(
+            text.matches("1 file or folder that AFT keeps closed was left out.")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.contains("denied_floor"), names_closed_path, "{text}");
     }
+    f.assert_refused(|| {
+        super::grep::handle_grep(
+            &request("grep", json!({"pattern": "original", "path": f.store})),
+            &f.ctx,
+        )
+    });
+    f.assert_refused(|| {
+        super::glob::handle_glob(
+            &request("glob", json!({"pattern": "*.txt", "path": f.store})),
+            &f.ctx,
+        )
+    });
 }
 
 #[test]
@@ -622,12 +670,18 @@ fn storage_floor_list_skip_disclosure_keeps_cut_trailer_last() {
         ),
     ] {
         assert!(response.success, "{response:?}");
-        assert!(has_floor_skip(&response, f.store.parent().unwrap()));
+        assert_eq!(
+            has_floor_skip(&response, f.store.parent().unwrap()),
+            tool == "glob"
+        );
         let envelope = serde_json::from_value(response.data[envelope_key].clone()).unwrap();
         let trailer =
             crate::subc_format::render_envelope_trailer(&envelope).expect("cut list trailer");
         let rendered = crate::subc_format::format_response(tool, &response, false);
-        assert!(rendered.contains("denied_floor"), "{rendered}");
+        assert!(
+            rendered.contains("file or folder that AFT keeps closed was left out."),
+            "{rendered}"
+        );
         assert!(rendered.ends_with(&trailer), "{rendered}");
     }
 }
