@@ -32,7 +32,7 @@ fn read(text: &str) -> (Config, String) {
     let (_dir, path) = file(text);
     let own = own_view(&schema(), &path);
     let (_, config) = resolve_user(&own.view).expect("AFT accepts its own reading");
-    (config, own.notice)
+    (config, own.notice.detail)
 }
 
 #[test]
@@ -220,7 +220,7 @@ async fn start(
 
 fn health(session: &Session) -> Option<String> {
     let mut report = subc_protocol::session::HealthReport::ok();
-    note_health(&mut report, Some(session));
+    let _ = note_health(&mut report, Some(session));
     assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
     report.detail
 }
@@ -261,6 +261,24 @@ async fn aft_starts_with_a_file_that_the_service_refuses() {
     assert!(ctx.config_unpinned().format_on_edit);
     assert!(health(&session).unwrap().contains("my_note"));
     assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    let mut report = subc_protocol::session::HealthReport::ok();
+    report.metrics = Some(json!({}));
+    let notice = note_health(&mut report, Some(&session)).unwrap();
+    assert_eq!(notice, Reason::SettingsEntriesSkipped);
+    assert!(!notice.text().contains("my_note"));
+    assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(
+        report.metrics.as_ref().unwrap()["settings"]["file_refused"],
+        true
+    );
+
+    report.status = subc_protocol::session::HealthStatus::Degraded;
+    report.detail = Some("index storage is full".into());
+    assert_eq!(note_health(&mut report, Some(&session)), Some(notice));
+    let detail = report.detail.unwrap();
+    assert!(detail.starts_with("index storage is full\n"), "{detail}");
+    assert!(detail.contains("my_note"));
 }
 
 /// The service's check lets some values pass that AFT refuses, such as a
@@ -304,6 +322,12 @@ async fn an_unapproved_file_is_not_read_while_approval_is_on_or_unknown() {
             crate::config::SandboxMode::Strict
         );
         assert!(health(&session).unwrap().contains("standard settings"));
+        let mut report = subc_protocol::session::HealthReport::ok();
+        assert_eq!(
+            note_health(&mut report, Some(&session)),
+            Some(Reason::SettingsFileUnread)
+        );
+        assert_eq!(report.status, subc_protocol::session::HealthStatus::Ok);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

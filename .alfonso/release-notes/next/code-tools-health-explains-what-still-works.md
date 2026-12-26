@@ -1,0 +1,2 @@
+- **Code Tools explains what's wrong in Health.** Instead of a generic warning, the status page and `ck health` can say what isn't working, what you can still use, and what to do next.
+- **`ck health aft` shows problems that don't stop Code Tools.** For example, it can say that some settings couldn't be used or that agents can't write as your GitHub bot while Service Connections is unavailable. These notices don't change the health verdict.

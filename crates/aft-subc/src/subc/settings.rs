@@ -275,7 +275,7 @@ async fn report(
 pub(super) struct Session {
     /// What the health report says while AFT runs on its own reading of a
     /// settings file that the service refuses.
-    file_notice: parking_lot::Mutex<Option<String>>,
+    file_notice: parking_lot::Mutex<Option<own_file::FileNotice>>,
     user_file: String,
     schema: Arc<Schema>,
     process_context: Arc<AppContext>,
@@ -315,7 +315,7 @@ impl Session {
         }
     }
 
-    fn with_user_file(mut self, file: String, notice: Option<String>) -> Self {
+    fn with_user_file(mut self, file: String, notice: Option<own_file::FileNotice>) -> Self {
         self.user_file = file;
         self.file_notice = parking_lot::Mutex::new(notice);
         self
@@ -491,19 +491,35 @@ impl Session {
 pub(super) fn note_health(
     report: &mut subc_protocol::session::HealthReport,
     session: Option<&Session>,
-) {
+) -> Option<super::health::summary::Reason> {
+    use super::health::summary::Reason;
     let notice = session.and_then(|session| session.file_notice.lock().clone());
-    if let Some(notice) = notice {
-        report.detail = Some(notice);
-        if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
-            metrics.insert("settings".into(), json!({"file_refused": true}));
-        }
+    let (detail, reason, metric) = if let Some(notice) = notice {
+        (notice.detail, notice.reason, "file_refused")
     } else if session.is_some_and(Session::pending) {
-        report.detail = Some(PENDING_HEALTH.into());
-        if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
-            metrics.insert("settings".into(), json!({"declaration_pending": true}));
+        (
+            PENDING_HEALTH.into(),
+            Reason::SettingsApprovalPending,
+            "declaration_pending",
+        )
+    } else {
+        return None;
+    };
+    match &mut report.detail {
+        Some(existing) if !existing.is_empty() => {
+            if report.status == subc_protocol::session::HealthStatus::Ok {
+                *existing = format!("{detail}\n{existing}");
+            } else {
+                existing.push('\n');
+                existing.push_str(&detail);
+            }
         }
+        existing => *existing = Some(detail),
     }
+    if let Some(metrics) = report.metrics.as_mut().and_then(Value::as_object_mut) {
+        metrics.insert("settings".into(), json!({(metric): true}));
+    }
+    Some(reason)
 }
 
 fn is_changed(frame: &Frame) -> bool {

@@ -222,10 +222,12 @@ mod wire;
 mod work_step;
 use self::reader::spawn_reader_task;
 
+#[cfg(test)]
+use self::health::build_health_report;
 use self::health::{
-    build_health_report, route_bind_deadline_refusal, warn_slow_pending_binds,
-    warn_slow_running_interactive_jobs, DeferredBashWaitGuard, DispatchPathMetrics,
-    HealthRollupCache, HealthRollupWorker, ReapBlockerCensus, ResponseTaskGuard, UnboundRetention,
+    route_bind_deadline_refusal, warn_slow_pending_binds, warn_slow_running_interactive_jobs,
+    DeferredBashWaitGuard, DispatchPathMetrics, HealthRollupCache, HealthRollupWorker,
+    ReapBlockerCensus, ResponseTaskGuard, UnboundRetention,
 };
 pub(crate) use self::manifest::is_subc_native_plumbing_tool;
 use self::manifest::{
