@@ -457,7 +457,8 @@ list built into AFT has every row, except those refused as destructive.
 | `api` POST `/repos/*/*/environments/*/deployment-branch-policies` | ADMINISTRATION | v30 |
 | `secret set NAME --env ENV` (repository scope, value from stdin) | ADMINISTRATION | v30 |
 | `api` GET `/repos/*/*/security-advisories`, GET and PATCH `/repos/*/*/security-advisories/*` | ADMINISTRATION | v34 |
-| `api` DELETE `/repos/*/*/issues/comments/*` and `/repos/*/*/pulls/comments/*` (comment id in digits) | ADMINISTRATION | v34 |
+| `api` DELETE `/repos/*/*/issues/comments/*` and `/repos/*/*/pulls/comments/*` (strangers' comments, at most ten in 24 hours per bot) | SPEECH-AS-BOT | v34 |
+| `api` DELETE `/repos/*/*/issues/comments/*` and `/repos/*/*/pulls/comments/*` under `GH_SHIM_BYPASS=operator` (comment id in digits) | ADMINISTRATION | v34 |
 | `variable set NAME` (repository or repository environment scope) | ADMINISTRATION | v30 |
 | `variable list` (repository or repository environment scope) | MECHANICAL | v30 |
 | `repo rename`, `repo create` | ADMINISTRATION-AS-OPERATOR | v19 |
@@ -718,19 +719,40 @@ Without the bypass the refusal says the way out first:
 gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_admin_tier: `api:GET:/repos/*/*/security-advisories` runs under the operator's identity, not the bot's.
 ```
 
-A harmful comment is deleted only as administration under
-`GH_SHIM_BYPASS=operator`, with the audit line first:
-`gh api -X DELETE repos/OWNER/REPO/issues/comments/ID` or
-`gh api -X DELETE repos/OWNER/REPO/pulls/comments/ID`, where `ID` is digits only.
-It is for removing a harmful comment, such as one that tells readers to paste
-and run malware. Deleting a comment cannot be undone, so save its text before
-deleting it. A warning for readers is a separate comment, not part of the
-deletion. Nothing else on comments runs on this path, also not with the bypass:
-no comment list, reaction, commit comment, issue or review, no field or
-`--input`, no query string, no `--hostname`, and no header except `Accept` and
-`X-GitHub-Api-Version`. The shim sends the request to `github.com`. A worker
-never deletes a comment, and without the bypass the refusal says the way out
-first, as above.
+A comment on an issue or pull request is deleted as bot speech on a repository
+with a bot: `gh api -X DELETE repos/OWNER/REPO/issues/comments/ID` or
+`gh api -X DELETE repos/OWNER/REPO/pulls/comments/ID` (`ID` digits) sends the
+`api:DELETE:/repos/*/*/issues/comments/*` or `api:DELETE:/repos/*/*/pulls/comments/*`
+request (`comment_id` in `target` only, actions `comment_delete` and
+`review_comment_delete`). It is for removing a harmful comment, such as one
+that tells readers to paste and run malware. It deletes only comments of
+strangers: the author is a person's `User` account (never a bot's), with
+`author_association` `NONE`, `FIRST_TIMER` or `FIRST_TIME_CONTRIBUTOR`, and
+collaborator `permission` and `role_name` both `read` or both `none` — never a
+member's. At most ten per bot in 24 hours. Service Connections checks this right
+before deleting and saves the text. A completed deletion prints one JSON object
+with `deleted` and `comment` (the saved text). A refusal prints the service's own
+sentence with its code (`comment_author_has_ties`, `deletion_limit_reached`, or
+`not_present` when the comment is already gone); a bot without the permission or
+a Service Connections that doesn't know the action yet gives today's
+missing-permission or unknown-action sentence. On `outcome_unknown` nobody knows
+whether the comment is gone: the shim says so, exits 87, and still prints the
+saved `comment`; `comment` is printed whenever the reply has one. Deleting a
+comment cannot be undone, so save its text before deleting it (Service
+Connections also keeps it in its 30-day receipt). A warning for readers is a
+separate comment (`gh issue comment` or `gh pr comment`), not part of the
+deletion. A worker never deletes a comment.
+
+With `GH_SHIM_BYPASS=operator` the same two commands stay the operator form, for
+repositories without a bot as well as for running a deletion under your own
+login on `github.com`, with the audit line first. On a repository without a bot
+and without the variable, the deletion refuses with `gh_shim_unbound_target`
+and names `GH_SHIM_BYPASS=operator` as the way out. Only the strict spelling of
+these two comment endpoints runs on the operator path: no field or `--input`,
+no query string, no `--hostname`, and no header except `Accept` and
+`X-GitHub-Api-Version`. Every other DELETE (a comment list, a reaction, a commit
+comment, an issue, a label, or a review) keeps its earlier route and its earlier
+answer.
 
 `repo rename`, `repo create`, and the PUT/DELETE private vulnerability reporting
 setting run only as administration under `GH_SHIM_BYPASS=operator`, with the audit

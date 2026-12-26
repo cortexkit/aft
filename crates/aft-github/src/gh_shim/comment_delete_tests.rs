@@ -145,7 +145,7 @@ fn harmful_comments_run_as_the_operator_and_leave_an_audit_line() {
                 platform,
             );
             assert!(
-                matches!(classification, Classification::Admin { tuple: ref found } if found == tuple),
+                matches!(classification, Classification::Governed { tuple: ref found, .. } if found == tuple),
                 "{platform} {endpoint}: {classification:?}"
             );
         }
@@ -153,8 +153,9 @@ fn harmful_comments_run_as_the_operator_and_leave_an_audit_line() {
 }
 
 #[test]
-fn harmful_comments_without_the_marker_say_the_way_out_first() {
+fn without_the_marker_on_a_repository_without_a_bot_the_operator_way_out_is_named() {
     let fixture = Fixture::new();
+    let manifest = list_in_force(&fixture.paths).unwrap();
     let _env = Env::set("GH_SHIM_BYPASS", None);
     for (raw, tuple) in [
         (vec!["api", "-X", "DELETE", ISSUE_COMMENT], ISSUE_TUPLE),
@@ -164,11 +165,17 @@ fn harmful_comments_without_the_marker_say_the_way_out_first() {
             ISSUE_TUPLE,
         ),
     ] {
+        // Classified as bot speech first; the unbound target then refuses it
+        // and names the operator bypass because no bot owns the repository.
+        assert!(
+            matches!(classify(&argv(&raw), &manifest, current_platform()), Classification::Governed { tuple: ref found, .. } if found == tuple),
+            "{raw:?}"
+        );
         let (status, forwarded, lines) = fixture.run(&raw);
         assert_eq!((status, forwarded), (REFUSAL_EXIT_STATUS, None), "{raw:?}");
-        assert_eq!(
-            lines,
-            [format!("gh-shim: This GitHub command is not a bot operation. If it should run as the operator, run it again with GH_SHIM_BYPASS=operator; the shim records that use. gh_shim_admin_tier: `{tuple}` runs under the operator's identity, not the bot's.")]
+        assert!(
+            matches!(lines.as_slice(), [line] if line.starts_with("gh-shim: gh_shim_unbound_target:") && line.contains("GH_SHIM_BYPASS=operator")),
+            "{raw:?}: {lines:?}"
         );
     }
     assert!(!fixture.paths.bypass_audit.exists());
@@ -195,6 +202,20 @@ fn comment_deletion_is_always_refused_for_a_worker() {
             // daemon cannot be asked about the session.
             let _env = Env::set("AFT_GH_READ_SOCKET", Some("/nonexistent/read.sock"));
             fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
+        }
+        {
+            // Bot path (no bypass) in a repository that has a bot: refused too.
+            let _no_bypass = Env::set("GH_SHIM_BYPASS", None);
+            crate::gh_shim::live_owners::decide_for_test(
+                &fixture.paths.root,
+                Some(&json!({
+                    "format_version": 1,
+                    "generation": 2,
+                    "repositories": {"test-org/unbound": "bot-agent"},
+                })),
+            );
+            fixture.refuses(&["api", "-X", "DELETE", endpoint], "gh_shim_worker_");
+            connect_no_bot(&fixture.paths);
         }
     }
 }
@@ -468,11 +489,21 @@ fn comment_reads_and_bot_edits_keep_their_own_routes() {
 }
 
 #[test]
-fn comment_deletion_needs_its_admin_rows_on_this_system() {
+fn comment_deletion_rows_are_governed_and_checked_on_this_system() {
     let fixture = Fixture::new();
     let base = list_in_force(&fixture.paths).unwrap();
-    for endpoint in [ISSUE_COMMENT, PULL_COMMENT] {
+    for (endpoint, tuple) in [(ISSUE_COMMENT, ISSUE_TUPLE), (PULL_COMMENT, PULL_TUPLE)] {
         let args = argv(&["api", "-X", "DELETE", endpoint]);
+        match classify(&args, &base, current_platform()) {
+            Classification::Governed {
+                tuple: found,
+                canonical,
+            } => {
+                assert_eq!(found, tuple);
+                assert_eq!(json!(canonical), json!(shape()));
+            }
+            other => panic!("{endpoint} should be governed bot speech: {other:?}"),
+        }
 
         let mut older = base.clone();
         older.manifest_version = VERSION - 1;
@@ -484,11 +515,11 @@ fn comment_deletion_needs_its_admin_rows_on_this_system() {
         let mut wrong_platform = base.clone();
         for rule in &mut wrong_platform.api_rules {
             if rule.method == "DELETE" && rule.path_glob.ends_with("/comments/*") {
-                rule.platform = vec!["linux".to_string()];
+                rule.platform = vec![];
             }
         }
         assert!(matches!(
-            classify(&args, &wrong_platform, "windows"),
+            classify(&args, &wrong_platform, "linux"),
             Classification::Unclassified
         ));
 
@@ -500,20 +531,9 @@ fn comment_deletion_needs_its_admin_rows_on_this_system() {
             classify(&args, &missing, "linux"),
             Classification::Unclassified
         ));
-
-        let mut wrong_tier = base.clone();
-        for rule in &mut wrong_tier.api_rules {
-            if rule.method == "DELETE" && rule.path_glob.ends_with("/comments/*") {
-                rule.tier = Tier::Governed;
-            }
-        }
-        assert!(matches!(
-            classify(&args, &wrong_tier, "linux"),
-            Classification::Unclassified
-        ));
     }
 
-    // Also on the live list: dropping the row refuses even with the bypass.
+    // Dropping the row refuses the operator form too, even with the bypass.
     let _other = command_list::OtherVersionForTest::with(PULL_COMMENT_GLOB, None);
     fixture.refuses(
         &["api", "-X", "DELETE", PULL_COMMENT],
@@ -545,4 +565,141 @@ fn comment_deletion_refuses_bot_credentials_and_no_list() {
         &["api", "-X", "DELETE", ISSUE_COMMENT],
         "gh_shim_manifest_unavailable",
     );
+}
+
+#[test]
+fn bot_requests_carry_only_comment_id_and_pass_policy_replay() {
+    use std::io::Cursor;
+
+    let manifest = command_list::from_snapshot(&command_list::snapshot()).unwrap();
+    let snapshot = command_list::snapshot();
+    for (path, tuple) in [
+        ("repos/Test-Org/unbound/issues/comments/123", ISSUE_TUPLE),
+        ("repos/Test-Org/unbound/pulls/comments/123", PULL_TUPLE),
+    ] {
+        let slashed = format!("/{path}");
+        for raw in [
+            vec!["api", "-X", "DELETE", path],
+            vec!["api", "--method=DELETE", slashed.as_str()],
+            vec!["api", path, "-Xdelete"],
+        ] {
+            let args = argv(&raw);
+            for platform in ["macos", "linux", "windows"] {
+                assert!(
+                    matches!(classify(&args, &manifest, platform), Classification::Governed { tuple: ref found, .. } if found == tuple),
+                    "{raw:?} on {platform}"
+                );
+            }
+            let request =
+                canonicalize_governed_api(&args, tuple, &shape(), manifest.manifest_version)
+                    .expect("strict delete canonicalizes");
+            assert_eq!(request.action, tuple);
+            assert_eq!(request.target, json!({"comment_id": "123"}));
+            assert!(request.body.is_empty());
+            assert_eq!(request.repository.as_deref(), Some("test-org/unbound"));
+            assert!(!request.edit_last);
+            assert!(request.author_scope.is_none());
+
+            let wire = governed_wire_request(
+                &crate::gh_shim::v22_tests::rung(),
+                "bot-agent",
+                request.clone(),
+            );
+            assert_eq!(wire["target"], json!({"comment_id": "123"}));
+            assert_eq!(wire["action"], tuple);
+            assert!(wire.get("body").is_none(), "no body key on wire: {wire}");
+            assert!(
+                wire.get("author_scope").is_none(),
+                "no author_scope: {wire}"
+            );
+            assert!(wire.get("edit_last").is_none());
+            let invocation = request.invocation.clone().unwrap();
+            assert!(
+                validate_speech_policy(&snapshot, &snapshot, &wire, &invocation).is_ok(),
+                "policy replay accepts its own request"
+            );
+            let mut changed = wire.clone();
+            changed["target"]["comment_id"] = json!("124");
+            assert!(
+                validate_speech_policy(&snapshot, &snapshot, &changed, &invocation).is_err(),
+                "changed comment id must fail policy replay"
+            );
+        }
+
+        // Refused bot forms: payload, zero/non-digit id, output filter, wrong method/tuple.
+        let rejected: Vec<Vec<&str>> = vec![
+            vec!["api", "-X", "DELETE", path, "-f", "body=x"],
+            vec!["api", "-X", "DELETE", path, "--input", "-"],
+            vec!["api", "-X", "DELETE", path, "--jq", ".id"],
+            vec!["api", "-X", "DELETE", path, "--silent"],
+            vec!["api", "-X", "POST", path],
+        ];
+        for raw in rejected {
+            let args = argv(&raw);
+            let mut stdin = Cursor::new("");
+            assert!(
+                canonicalize_governed_api_from(
+                    &args,
+                    tuple,
+                    &shape(),
+                    manifest.manifest_version,
+                    &mut stdin
+                )
+                .is_err(),
+                "{raw:?} must not canonicalize as bot comment deletion"
+            );
+        }
+        for bad_endpoint in [
+            format!("{path}/extra"),
+            path.replace("123", "0"),
+            path.replace("123", "abc"),
+            format!("{path}?x=1"),
+        ] {
+            let args = argv(&["api", "-X", "DELETE", &bad_endpoint]);
+            let mut stdin = Cursor::new("");
+            assert!(
+                canonicalize_governed_api_from(
+                    &args,
+                    tuple,
+                    &shape(),
+                    manifest.manifest_version,
+                    &mut stdin
+                )
+                .is_err(),
+                "{bad_endpoint} must not canonicalize"
+            );
+        }
+        // Mismatched tuple (pulls tuple with issues endpoint) refuses.
+        let other_tuple = if tuple == ISSUE_TUPLE {
+            PULL_TUPLE
+        } else {
+            ISSUE_TUPLE
+        };
+        let args = argv(&["api", "-X", "DELETE", path]);
+        let mut stdin = Cursor::new("");
+        assert!(canonicalize_governed_api_from(
+            &args,
+            other_tuple,
+            &shape(),
+            manifest.manifest_version,
+            &mut stdin
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn completed_output_is_one_json_object_and_unknown_text_names_comment() {
+    let request = json!({"action": ISSUE_TUPLE});
+    let result = json!({"deleted": true, "comment": {"body": "paste this", "id": 123}});
+    let out = confirmation(&result, &request).unwrap();
+    assert!(out.ends_with('\n'));
+    assert_eq!(out.lines().count(), 1);
+    let parsed: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        parsed,
+        json!({"deleted": true, "comment": result["comment"]})
+    );
+    assert!(confirmation(&result, &json!({"action": "issue comment"})).is_none());
+    assert!(OUTCOME_UNKNOWN_TEXT.contains("nobody knows whether the comment is gone"));
 }

@@ -223,7 +223,9 @@ pub(super) fn classify_code(code: &str) -> CodeClass {
         | "policy_blocked"
         | "agent_grant_absent"
         | "agent_grant_excludes_request"
-        | "bot_permission_not_given" => CodeClass::Terminal,
+        | "bot_permission_not_given"
+        | "comment_author_has_ties"
+        | "deletion_limit_reached" => CodeClass::Terminal,
         "module_grant_absent"
         | "agent_handle_unknown"
         | "agent_handle_mismatch"
@@ -356,6 +358,7 @@ pub(super) struct RefusalFacts {
     legs_sent: Vec<Value>,
     not_sent: bool,
     detail_message: Option<String>,
+    comment: Option<Value>,
 }
 
 impl RefusalFacts {
@@ -372,6 +375,7 @@ impl RefusalFacts {
                 .pointer("/detail/message")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            comment: refusal.get("comment").cloned(),
         }
     }
 }
@@ -1427,6 +1431,10 @@ async fn exchange(
                     std::io::stdout().is_terminal(),
                 ) {
                     RouteOutcome::Result(output)
+                } else if let Some(output) =
+                    super::comment_delete::confirmation(&result, &body["params"]["request"])
+                {
+                    RouteOutcome::Result(output)
                 } else {
                     match render_completed(&result) {
                         Ok(output) => RouteOutcome::Result(output),
@@ -1477,6 +1485,16 @@ async fn exchange(
                     if !write_may_have_run {
                         return outcome;
                     }
+                }
+                if code_prefix(&code) == "outcome_unknown"
+                    && body["params"]["request"]["action"]
+                        .as_str()
+                        .is_some_and(super::comment_delete::is_api)
+                {
+                    return RouteOutcome::CommentOutcomeUnknown {
+                        text: super::comment_delete::OUTCOME_UNKNOWN_TEXT.to_string(),
+                        comment: facts.comment.clone(),
+                    };
                 }
                 if stage != PLEXUS_REPLY_STAGE {
                     return daemon_refusal(&code, &stage, &message, &facts);

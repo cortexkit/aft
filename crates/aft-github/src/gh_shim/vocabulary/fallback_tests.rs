@@ -7,6 +7,8 @@ const READ_OTHER_DIGEST: &str = "04419c85b09e95dc34f4cd04bfb5fdf4d0611e1139295af
 const V1_1: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.1.json");
 /// The vocabulary v1.3, from before there were kinds that name what is denied.
 const V1_3: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.3.json");
+/// The vocabulary v1.5 that preceded the comment deletion actions.
+const V1_5: &[u8] = include_bytes!("../../../fixtures/gh_shim/github-vocabulary-v1.5.json");
 /// Repository reads with the kind they select, or "refused". The provider runs
 /// the same file against its own matcher. It was written for v1.3; none of its
 /// reads has a path that a later vocabulary denies.
@@ -122,12 +124,14 @@ fn the_embedded_vocabulary_selects_the_listed_kind_for_every_read() {
             );
         }
     }
+    // Pre-read-only kinds have no standalone read action, so they are not
+    // expected to be named by a read-selection case of their own.
     for kind in &loaded().unwrap().kinds {
         let in_repository = kind["requests"][0]["rest"]["path"]
             .as_str()
             .is_some_and(|path| path.starts_with("/repos/"));
-        if kind["class"] == "read" && in_repository {
-            let id = kind["kind"].as_str().unwrap();
+        let id = kind["kind"].as_str().unwrap();
+        if kind["class"] == "read" && in_repository && loaded().unwrap().actions.contains_key(id) {
             assert!(kinds.contains(id), "no listed read selects {id}");
         }
     }
@@ -470,7 +474,6 @@ fn a_read_of_each_denied_kind_is_refused_whatever_its_query_is() {
 fn a_read_beside_a_denied_path_still_goes_through() {
     let vocabulary = loaded().unwrap();
     for path in [
-        "collaborators/octocat/permission",
         "actions/artifacts/1/zip",
         "tarball/main",
         "installation",
@@ -487,41 +490,131 @@ fn a_read_beside_a_denied_path_still_goes_through() {
             "{path}"
         );
     }
+    // Pre-read-only kinds (no standalone action) are found by the raw matcher,
+    // but a `github.repo.get` read keeps its fallback digest and still goes through.
+    for (path, pre_read_kind) in [
+        (
+            "collaborators/octocat/permission",
+            "github.collaborator_permission.get",
+        ),
+        ("pulls/comments/123", "github.review_comment.get"),
+    ] {
+        assert_eq!(selected(vocabulary, path), Some(pre_read_kind), "{path}");
+        let request = read(path);
+        assert!(!denies_read(&request), "{path}");
+        assert_eq!(
+            read_request_digest(&request),
+            Ok(Some(READ_OTHER_DIGEST)),
+            "{path}"
+        );
+    }
     assert_eq!(selected(vocabulary, "issues/42"), Some("github.issue.get"));
 }
 
-/// Since the fallback, the vocabulary has only gained denied kinds and the
-/// writes on test runs. A kind without an action is no error. An action that
-/// offered a denied kind would be one.
+/// v1.6 keeps every v1.5 action, kind and group unchanged and adds only the
+/// comment deletion group, its two write actions and their four request kinds.
+/// Every existing action resolves to the same definition and digest.
 #[test]
-fn later_versions_only_add_denied_kinds_and_writes_on_test_runs() {
-    let runs = [
-        "github.actions.job.rerun",
-        "github.actions.run.cancel",
-        "github.actions.run.force_cancel",
-        "github.actions.run.rerun",
-        "github.actions.run.rerun_failed",
-        "github.actions.workflow.dispatch",
-    ];
-    let before: Value = serde_json::from_slice(V1_3).unwrap();
+fn v1_6_preserves_every_v1_5_action_and_adds_comment_deletion() {
+    assert_eq!(
+        format!("{:x}", Sha256::digest(V1_5)),
+        "0c28061ded9c6217d032a0fcb8356bfa7b3852ae1807258ca4fa82c3cda5eab9"
+    );
+    let before: Value = serde_json::from_slice(V1_5).unwrap();
     let now = document();
-    assert_eq!(now["kind"], "github-vocabulary/v1.5");
-    let earlier = |list: &str, id: &str| -> Value {
-        now[list]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|entry| entry["class"] != "denied")
-            .filter(|entry| !runs.contains(&entry[id].as_str().unwrap()))
-            .cloned()
-            .collect()
-    };
-    assert_eq!(earlier("actions", "id"), before["actions"]);
-    assert_eq!(earlier("kinds", "kind"), before["kinds"]);
-    for id in runs {
-        assert_eq!(loaded().unwrap().actions[id].effect, Effect::Send, "{id}");
-    }
+    assert_eq!(now["kind"], "github-vocabulary/v1.6");
 
+    for list in ["actions", "kinds", "groups"] {
+        let before_items = before[list].as_array().unwrap();
+        let now_items = now[list].as_array().unwrap();
+        for item in before_items {
+            assert!(
+                now_items.contains(item),
+                "v1.5 {list} entry changed: {item}"
+            );
+        }
+    }
+    let added_actions: BTreeSet<&str> = now["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| !before["actions"].as_array().unwrap().contains(item))
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        added_actions,
+        BTreeSet::from(["comment_delete", "review_comment_delete"]),
+        "only the two comment deletion actions were added"
+    );
+    let added_kinds: BTreeSet<&str> = now["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| !before["kinds"].as_array().unwrap().contains(item))
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        added_kinds,
+        BTreeSet::from([
+            "delete_issue_comment",
+            "delete_review_comment",
+            "github.collaborator_permission.get",
+            "github.review_comment.get",
+        ]),
+        "only the two writes and two pre-reads were added as kinds"
+    );
+    let added_groups: Vec<Value> = now["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| !before["groups"].as_array().unwrap().contains(item))
+        .cloned()
+        .collect();
+    assert_eq!(added_groups.len(), 1);
+    assert_eq!(added_groups[0]["id"], "github.group.delete_comments");
+    assert_eq!(
+        added_groups[0]["members"],
+        json!(["comment_delete", "review_comment_delete"])
+    );
+
+    let before_vocab = Vocabulary::load(V1_5).unwrap();
+    let now_vocab = loaded().unwrap();
+    assert_eq!(before_vocab.actions.len() + 2, now_vocab.actions.len());
+    for (id, action) in &before_vocab.actions {
+        let now_action = &now_vocab.actions[id];
+        assert_eq!(
+            now_action.definition_digest, action.definition_digest,
+            "{id}"
+        );
+        assert_eq!(now_action.effect, action.effect, "{id}");
+        assert_eq!(now_action.definition, action.definition, "{id}");
+        assert_eq!(
+            now_vocab.read_digest(id),
+            before_vocab.read_digest(id),
+            "{id} read digest"
+        );
+    }
+    // Existing write requests and repository reads keep their exact digests.
+    for vector in crate::gh_shim::plexus_contract_judge::load_vectors() {
+        assert_eq!(
+            now_vocab.write_digest(&vector.request),
+            before_vocab.write_digest(&vector.request),
+            "{}",
+            vector.name
+        );
+    }
+    for case in selection_cases() {
+        assert_eq!(
+            now_vocab.read_request_digest(&case["request"]),
+            before_vocab.read_request_digest(&case["request"]),
+            "{}",
+            case["request"]
+        );
+    }
+}
+
+#[test]
+fn an_action_offering_a_denied_kind_is_refused() {
     let mut offered = document();
     offered["actions"][0]["definition"] = json!(["github.denied.hooks"]);
     let id = offered["actions"][0]["id"].as_str().unwrap().to_string();

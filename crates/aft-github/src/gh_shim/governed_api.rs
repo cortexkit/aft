@@ -4,10 +4,10 @@ use super::*;
 
 /// True for the API rules that may be governed rather than admin: the v14
 /// own-comment PATCH; from v22 the review-comment reply POST, the pull request
-/// PATCH (title and body) and the three stack writes; and from v33 cancelling
-/// and rerunning a workflow run and starting a workflow. Every other governed API rule stays
-/// undeclared, so a rule in the list alone cannot widen raw API writes into bot
-/// speech.
+/// PATCH (title and body) and the three stack writes; from v33 cancelling
+/// and rerunning a workflow run and starting a workflow; and from v34 deleting
+/// a comment. Every other governed API rule stays undeclared, so a rule in the
+/// list alone cannot widen raw API writes into bot speech.
 pub(super) fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRule) -> bool {
     let is = |method: &str, glob: &str| {
         rule.method.eq_ignore_ascii_case(method) && rule.path_glob == glob
@@ -20,6 +20,7 @@ pub(super) fn is_reviewed_governed_api_rule(manifest_version: u64, rule: &ApiRul
                 || is(STACK_WRITE_METHOD, STACK_ADD_PATH_GLOB)
                 || is(STACK_WRITE_METHOD, STACK_UNSTACK_PATH_GLOB)))
         || (manifest_version >= actions_runs::VERSION && actions_runs::is_api(&api_tuple(rule)))
+        || (manifest_version >= comment_delete::VERSION && comment_delete::is_api(&api_tuple(rule)))
 }
 
 /// The fixed canonicalization of a reviewed governed API rule. API rules carry
@@ -56,6 +57,7 @@ pub(super) fn governed_api_canonicalization(rule: &ApiRule) -> Canonicalization 
         glob if actions_runs::GLOBS.contains(&glob) => {
             actions_runs::shape(actions_runs::action_of(glob))
         }
+        glob if comment_delete::GLOBS.contains(&glob) => comment_delete::shape(),
         _ => own_comment_patch_canonicalization(),
     }
 }

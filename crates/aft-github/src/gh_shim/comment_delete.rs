@@ -1,30 +1,55 @@
-//! One issue or pull-request comment deleted by the operator.
+//! One harmful issue or pull-request comment deleted as the bot, or as the operator.
 //!
 //! `gh api -X DELETE repos/OWNER/REPO/issues/comments/ID` and the same path under
-//! `pulls` reach GitHub's delete endpoints for a single comment. A harmful
-//! comment, such as one telling readers to run malware, sometimes has to come
-//! down at once; the bot's own-comment edit does not cover someone else's
-//! comment, so deletion runs under the person's login with an audit line and
-//! only with `GH_SHIM_BYPASS=operator`.
+//! `pulls` reach GitHub's delete endpoints for a single comment. Without
+//! `GH_SHIM_BYPASS=operator` the command is governed bot speech on a repository
+//! that has a bot: Service Connections checks that the author is a stranger
+//! with no ties to the repository and that the bot is within its limit of ten
+//! deletions in 24 hours, saves the text, and answers with it. With
+//! `GH_SHIM_BYPASS=operator` the command instead runs under the person's login
+//! with an audit line, which also serves a repository without a bot.
 //!
-//! Only the exact two endpoint paths with a single id segment and DELETE are
-//! this module's business. Within them only the strict spelling runs; every
-//! other DELETE returns `None` and keeps the route and answer it had before.
-//! Reads and bot-speech edits of comments likewise keep their own routes.
+//! Only these two endpoint paths with a single id segment and DELETE are this
+//! module's business. Within them only the strict spelling runs; every other
+//! DELETE returns `None` and keeps the route and answer it had before. Comment
+//! reads and the bot's own-comment PATCH likewise keep their own routes.
 
 use super::api_rules::{api_args, with_path_segments, Invocation};
 use super::repo_scope::valid_repository_component;
 use super::*;
 
 /// The version of the command list from which the classifier admits the rows.
-const VERSION: u64 = 34;
+pub(super) const VERSION: u64 = 34;
 pub(super) const ISSUE_COMMENT_GLOB: &str = "/repos/*/*/issues/comments/*";
 pub(super) const PULL_COMMENT_GLOB: &str = "/repos/*/*/pulls/comments/*";
+pub(super) const GLOBS: &[&str] = &[ISSUE_COMMENT_GLOB, PULL_COMMENT_GLOB];
 const HOST: &str = "github.com";
 
-/// One admitted deletion.
+/// Sentence for a deletion whose outcome nobody can determine. The saved text
+/// itself is printed as JSON on standard output beside the exit status.
+pub(super) const OUTCOME_UNKNOWN_TEXT: &str =
+    "nobody knows whether the comment is gone (the bot's deletion did not finish with a known result); the saved comment text is printed on stdout. Check GitHub before deleting again.";
+
+/// Whether this is the tuple of one of the two comment DELETE rules.
+pub(super) fn is_api(tuple: &str) -> bool {
+    tuple
+        .strip_prefix("api:DELETE:")
+        .is_some_and(|glob| GLOBS.contains(&glob))
+}
+
+/// The fixed request shape of both rules: only a comment id in `target`.
+pub(super) fn shape() -> Canonicalization {
+    Canonicalization {
+        argv_forms: vec!["target-only".to_string()],
+        target_fields: vec!["comment_id".to_string()],
+        body_fields: Vec::new(),
+    }
+}
+
+/// One admitted strict request.
 struct Request {
     repository: String,
+    comment_id: String,
     glob: &'static str,
 }
 
@@ -48,17 +73,18 @@ fn admitted(invocation: &Invocation) -> Option<Request> {
         .strip_prefix('/')
         .unwrap_or(invocation.endpoint);
     let segments: Vec<_> = path.split('/').collect();
-    let (owner, name, glob) = match segments.as_slice() {
+    let (owner, name, id, glob) = match segments.as_slice() {
         ["repos", owner, name, "issues", "comments", id] if is_comment_id(id) => {
-            (owner, name, ISSUE_COMMENT_GLOB)
+            (*owner, *name, *id, ISSUE_COMMENT_GLOB)
         }
         ["repos", owner, name, "pulls", "comments", id] if is_comment_id(id) => {
-            (owner, name, PULL_COMMENT_GLOB)
+            (*owner, *name, *id, PULL_COMMENT_GLOB)
         }
         _ => return None,
     };
     (valid_repository_component(owner) && valid_repository_component(name)).then(|| Request {
         repository: format!("{owner}/{name}").to_ascii_lowercase(),
+        comment_id: id.to_string(),
         glob,
     })
 }
@@ -96,8 +122,9 @@ fn names_comment_endpoint(endpoint: &str) -> bool {
     with_path_segments(endpoint, |segments| named(segments)).unwrap_or(false)
 }
 
-/// How a call is judged for comment deletion. `None` for any other call, which
-/// keeps every other DELETE, comment read and bot edit on today's route.
+/// How a DELETE is judged for comment deletion. `None` for any other call, so
+/// every other DELETE, comment read and bot edit keeps today's route. `Some(None)`
+/// is a DELETE within the two endpoints that may never run in any identity.
 fn judge(args: &[OsString]) -> Option<Option<Request>> {
     let api = api_args(args)?;
     match Invocation::parse(api) {
@@ -123,31 +150,74 @@ fn judge(args: &[OsString]) -> Option<Option<Request>> {
     }
 }
 
-pub(super) fn classify_api(
+/// Read a comment deletion for the bot: only `target.comment_id`, no body, no
+/// local output filters (the governed route never runs upstream `gh`).
+pub(super) fn canonicalize_api<R: Read>(
     args: &[OsString],
-    manifest: &Manifest,
-    platform: &str,
-) -> Option<Classification> {
-    let request = judge(args)?;
-    Some(
-        request
-            .filter(|_| manifest.manifest_version >= VERSION)
-            .and_then(|request| {
-                manifest
-                    .api_rules
-                    .iter()
-                    .find(|rule| {
-                        rule.path_glob == request.glob
-                            && rule.method.eq_ignore_ascii_case("DELETE")
-                            && rule.tier == Tier::Admin
-                            && platform_matches(&rule.platform, platform)
-                    })
-                    .map(|rule| Classification::Admin {
-                        tuple: api_tuple(rule),
-                    })
-            })
-            .unwrap_or(Classification::Unclassified),
-    )
+    tuple: &str,
+    canonical: &Canonicalization,
+    manifest_version: u64,
+    stdin: &mut R,
+) -> Result<GovernedRequest, CanonicalizeError> {
+    let undeclared =
+        || CanonicalizeError::unclassified("comment deletion is not declared in this form");
+    let api = api_args(args).ok_or_else(undeclared)?;
+    if manifest_version < VERSION || !is_api(tuple) || api.len() != args.len() {
+        return Err(undeclared());
+    }
+    if json!(canonical) != json!(shape()) {
+        return Err(undeclared());
+    }
+    let invocation = Invocation::parse(api).ok_or_else(undeclared)?;
+    let request = admitted(&invocation).ok_or_else(undeclared)?;
+    if request.tuple() != tuple {
+        return Err(undeclared());
+    }
+    if request
+        .comment_id
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .is_none()
+    {
+        return Err(CanonicalizeError::unclassified(
+            "the governed comment deletion requires a positive numeric comment id",
+        ));
+    }
+    // Refuses --jq/--template and switches that a governed route cannot run.
+    // Fields and --input were already refused by `admitted`, so stdin is never read.
+    if !v22_rows::api_payload_items(args, "the governed comment deletion", stdin)?.is_empty() {
+        return Err(undeclared());
+    }
+    Ok(GovernedRequest {
+        action: tuple.to_string(),
+        target: Map::from_iter([("comment_id".into(), Value::String(request.comment_id))]),
+        body: Map::new(),
+        repository: Some(request.repository),
+        manifest_version,
+        edit_last: false,
+        author_scope: None,
+        invocation: None,
+    })
+}
+
+/// A completed deletion prints one JSON object with `deleted` and the saved
+/// `comment` so the agent can report what it removed.
+pub(super) fn confirmation(result: &Value, request: &Value) -> Option<String> {
+    if !request
+        .get("action")
+        .and_then(Value::as_str)
+        .is_some_and(is_api)
+    {
+        return None;
+    }
+    Some(format!(
+        "{}\n",
+        json!({
+            "deleted": result.get("deleted").cloned().unwrap_or(Value::Bool(true)),
+            "comment": result.get("comment").cloned().unwrap_or(Value::Null),
+        })
+    ))
 }
 
 pub(super) fn dispatch(
@@ -156,7 +226,7 @@ pub(super) fn dispatch(
     now: u64,
     delegate: impl FnOnce(&[OsString]) -> i32,
 ) -> Option<i32> {
-    let request = judge(args)?;
+    let judged = judge(args)?;
     // A worker never gets the person's login, whatever it asks for.
     let relay = RelayContext::from_process();
     let worker_refusal = native_guard::permission_from_process().err().or_else(|| {
@@ -165,9 +235,14 @@ pub(super) fn dispatch(
     if let Some(text) = worker_refusal {
         return Some(refuse(RefusalCode::WorkerNativeGh, &text));
     }
-    let Some(request) = request else {
+    let Some(request) = judged else {
         return Some(refuse_undeclared());
     };
+    if !operator_bypass_requested() {
+        // Without the bypass the strict form belongs to the bot's governed
+        // route (or refuses there when the repository has no bot).
+        return None;
+    }
     let Some(manifest) = list_in_force(paths) else {
         return Some(refuse(
             RefusalCode::ManifestUnavailable,
@@ -176,19 +251,16 @@ pub(super) fn dispatch(
     };
     let tuple = request.tuple();
     let listed = |manifest: &Manifest| {
-        matches!(
-            classify_api(args, manifest, current_platform()),
-            Some(Classification::Admin { .. })
-        )
+        manifest.manifest_version >= VERSION
+            && manifest.api_rules.iter().any(|rule| {
+                rule.path_glob == request.glob
+                    && rule.method.eq_ignore_ascii_case("DELETE")
+                    && rule.tier == Tier::Governed
+                    && platform_matches(&rule.platform, current_platform())
+            })
     };
     if !listed(&manifest) {
         return Some(refuse_undeclared());
-    }
-    if !operator_bypass_requested() {
-        return Some(refuse_operator_command(
-            RefusalCode::AdminTier,
-            &format!("`{tuple}` runs under the operator's identity, not the bot's."),
-        ));
     }
     // The person's settings can name another GitHub server.
     let mut forwarded = args.to_vec();
@@ -215,7 +287,7 @@ fn refuse_undeclared() -> i32 {
     refuse(
         RefusalCode::Unclassified,
         &format!(
-            "{}; the operator can run `gh api` with method DELETE on repos/OWNER/REPO/issues/comments/ID or repos/OWNER/REPO/pulls/comments/ID (ID in digits)",
+            "{}; the declared form is `gh api` with method DELETE on repos/OWNER/REPO/issues/comments/ID or repos/OWNER/REPO/pulls/comments/ID (ID in digits)",
             command_list::texts::undeclared_operation("this comment deletion")
         ),
     )

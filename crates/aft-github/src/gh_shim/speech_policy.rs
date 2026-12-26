@@ -4,6 +4,91 @@
 use super::*;
 use crate::gh_shim_speech::model::PolicySnapshot;
 
+/// The semantic content of a governed request, ignoring envelope fields that
+/// legitimately differ between a first send and its policy replay.
+pub(super) fn mutation_semantics(request: &GovernedRequest) -> Value {
+    json!({"action":request.action,"repository":request.repository,"target":request.target,"body":request.body,"edit_last":request.edit_last,"author_scope":request.author_scope})
+}
+
+/// Read the same semantic content back from the wire envelope, refusing any
+/// key outside the closed envelope shape.
+pub(super) fn wire_mutation_semantics(request: &Value) -> Option<Value> {
+    let object = request.as_object()?;
+    if object.get("operation").and_then(Value::as_str) != Some(ROUTING_OPERATION)
+        || object.get("gh_route_schema").and_then(Value::as_u64) != Some(1)
+    {
+        return None;
+    }
+    let metadata = object.get("metadata")?.as_object()?;
+    if metadata
+        .keys()
+        .any(|key| !matches!(key.as_str(), "agent_id" | "pid"))
+    {
+        return None;
+    }
+    let action = object
+        .get("action")
+        .or_else(|| object.get("verb"))?
+        .as_str()?;
+    let state = V12_GOVERNED_TUPLES.contains(&action) || action == "pr ready";
+    let allowed = if state {
+        &[
+            "operation",
+            "gh_route_schema",
+            "verb",
+            "repository",
+            "number",
+            "manifest_version",
+            "rung_as_of_unix_secs",
+            "metadata",
+            "undo",
+            "reason",
+            "comment",
+        ][..]
+    } else {
+        &[
+            "operation",
+            "gh_route_schema",
+            "action",
+            "repository",
+            "target",
+            "body",
+            "manifest_version",
+            "rung_as_of_unix_secs",
+            "metadata",
+            "author_scope",
+            "edit_last",
+        ][..]
+    };
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return None;
+    }
+    let edit_last = match object.get("edit_last") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return None,
+    };
+    let (target, body) = if state {
+        let mut body = Map::new();
+        for field in ["undo", "reason", "comment"] {
+            if let Some(value) = object.get(field) {
+                body.insert(field.into(), value.clone());
+            }
+        }
+        (json!({"number":object.get("number")?}), Value::Object(body))
+    } else {
+        let body = match object.get("body") {
+            Some(body) => body.clone(),
+            None if omits_empty_body(action) => json!({}),
+            None => return None,
+        };
+        (object.get("target")?.clone(), body)
+    };
+    Some(
+        json!({"action":action,"repository":object.get("repository")?,"target":target,"body":body,"edit_last":edit_last,"author_scope":object.get("author_scope").cloned().unwrap_or(Value::Null)}),
+    )
+}
+
 /// The list the daemon saves for a shell that starts now, or `None` while no
 /// list is in force.
 pub(crate) fn capture_speech_policy() -> Option<PolicySnapshot> {

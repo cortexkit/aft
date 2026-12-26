@@ -38,6 +38,8 @@ pub(super) fn from_request(request: &Value) -> Option<&'static str> {
         (Some("api:POST:/repos/*/*/stacks/*/add"), _, _) => "stack_add",
         (Some("api:POST:/repos/*/*/stacks/*/unstack"), _, _) => "stack_unstack",
         (Some("api:PATCH:/repos/*/*/issues/comments/*"), _, _) => "comment_edit",
+        (Some("api:DELETE:/repos/*/*/issues/comments/*"), _, _) => "comment_delete",
+        (Some("api:DELETE:/repos/*/*/pulls/comments/*"), _, _) => "review_comment_delete",
         (_, Some("issue close" | "pr close"), _) => "close",
         (_, Some("issue reopen" | "pr reopen"), _) => "reopen",
         (_, Some("pr ready"), _) if request.get("undo") == Some(&Value::Bool(true)) => "pr_draft",
