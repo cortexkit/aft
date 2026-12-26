@@ -455,7 +455,7 @@ enum MacosStop {
 }
 
 /// Stops a background or terminal command whose two children each left its
-/// group. AFT can read only the first: it must end that one, leave the second
+/// group. AFT can verify only the first: it must end that one, leave the second
 /// alone, and say in the reply and in the status that it could not check all.
 #[cfg(target_os = "macos")]
 fn assert_macos_launched_stop(stop: MacosStop, pty: bool) {
