@@ -1,0 +1,2 @@
+- Purging a file's saved history also removes what was saved before only the case of its name changed, for example from `Name.txt` to `name.txt`. Before, that text stayed, although the purge reported that it was complete.
+- Patches through a link such as `app.ts` are checked for broken syntax and formatted when the file behind the link has no extension, for example `store/3f2a`. Symbols can be moved from and to such files, and imports use the name of the link.
