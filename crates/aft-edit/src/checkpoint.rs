@@ -2850,7 +2850,7 @@ fn checkpoint_sweep_error(
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn sweep_expired_durable_checkpoints(checkpoints_dir: &Path, now: u64) -> bool {
     let mut failure = None;
     let swept = sweep_expired_durable_checkpoints_with_report(checkpoints_dir, now, &mut failure);
