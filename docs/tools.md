@@ -420,8 +420,7 @@ remote runner (`this session has no remote runner`), the demand is not one AFT k
 (`unknown runner demand`; AFT only runs Linux, macOS, and Windows jobs), an option is malformed (for example,
 `runon "linux,4" is not valid: options are net, a vCPU count like 4c and a whole number of GiB like 16gb, for example "linux,2c,16gb"`),
 or the call also sets `pty: true`, a
-PowerShell shell, or `escape_sandbox`. On Windows `runon` is refused by name: remote dispatch
-needs AFT on macOS or Linux. If no `exec-remote/v1` provider answers, or daemon discovery fails before dispatch,
+PowerShell shell, or `escape_sandbox`. If no `exec-remote/v1` provider answers, or daemon discovery fails before dispatch,
 the task is refused by name and the command is not run locally. `background: true` works as
 for local commands, and a background remote task re-attaches after a restart.
 

@@ -206,7 +206,6 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
             remote["properties"]["default_demand"]["x-ck-shown-when"],
             json!({"setting": "/remote_exec/enabled", "equals": true})
         );
-        assert_eq!(remote["x-ck-platforms"], json!(["macos", "linux"]));
         assert_eq!(
             fields["durability"]["properties"]["macos_full_sync"]["x-ck-platforms"],
             json!(["macos"])
@@ -217,14 +216,20 @@ fn config_settings_dependencies_validate_and_survive_normalization() {
             ("disclaim_privacy", json!(["macos"])),
             ("linux_scope", json!(["linux"])),
             ("linux_scope_max_runtime_secs", json!(["linux"])),
-            ("runon_env", json!(["macos", "linux"])),
         ] {
             assert_eq!(bash[key]["x-ck-platforms"], platforms, "bash.{key}");
         }
-        assert_eq!(
-            fields["sandbox"]["properties"]["write_allow"]["x-ck-platforms"],
-            json!(["macos", "linux"])
-        );
+        for (path, node) in [
+            ("remote_exec", remote),
+            ("bash.runon_env", &bash["runon_env"]),
+            (
+                "sandbox.write_allow",
+                &fields["sandbox"]["properties"]["write_allow"],
+            ),
+        ] {
+            assert!(node.is_object(), "missing setting: {path}");
+            assert!(node.get("x-ck-platforms").is_none(), "{path}");
+        }
 
         for (backend, values) in [
             (
@@ -883,6 +888,14 @@ fn gh_shim_declares_no_default_because_unset_is_a_state_of_its_own() {
     let declaration = settings_declaration();
     let shim = &declaration["properties"]["github"]["properties"]["shim"];
     assert!(shim.get("default").is_none(), "{shim}");
+}
+
+#[test]
+fn config_settings_github_bots_explains_all_three_states() {
+    let schema = validated();
+    let bots = &schema.normalized()["properties"]["github"]["properties"]["shim"];
+    assert_eq!(bots["title"], "GitHub bots");
+    assert_eq!(bots["description"], "Not set: agents write on GitHub as a bot wherever one is connected, and use gh as usual everywhere else. On: they can write only where a bot is connected. Off: they always use your own sign-in.");
 }
 
 #[test]
